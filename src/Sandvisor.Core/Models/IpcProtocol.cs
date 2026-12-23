@@ -139,6 +139,7 @@ public static class IpcErrorCodes
     public const string GuiHelperUnavailable = "GuiHelperUnavailable";
     public const string FocusFailed = "FocusFailed";
     public const string DesktopLocked = "DesktopLocked";
+    public const string GuestElevationRequired = "GuestElevationRequired";
     public const string InternalError = "InternalError";
 }
 

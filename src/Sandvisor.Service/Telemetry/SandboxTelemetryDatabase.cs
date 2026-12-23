@@ -54,6 +54,11 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     private const int MinRetainedProcessRows = 100;
     private const int MaxProcessIconRows = 512;
     private const int MaxProcessIconsQueryBase64Chars = 4 * 1024 * 1024;
+    internal const int MaxBatchProcesses = 2_000;
+    internal const int MaxBatchProcessIcons = 128;
+    internal const int MaxBatchFileEvents = 4_000;
+    internal const int MaxBatchRegistryEvents = 4_000;
+    internal const int MaxBatchNetworkEvents = 4_000;
     private const int MaxPathChars = 2048;
     private const int MaxImageNameChars = 260;
     private const int MaxCommandLineChars = 4096;
@@ -1574,7 +1579,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         SqliteParameter pSource = cmd.Parameters.Add("@source", SqliteType.Integer);
 
         int changedCount = 0;
-        for (int i = 0; i < processes.Count; i++)
+        int limit = Math.Min(processes.Count, MaxBatchProcesses);
+        for (int i = 0; i < limit; i++)
         {
             TelemetryProcessRecord incoming = processes[i];
             long startedAtTicks = incoming.StartedAtUtc.UtcTicks;
@@ -1719,19 +1725,23 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         IReadOnlyDictionary<string, string> iconsBase64,
         ref long estimatedBatchBytes)
     {
-        long existingCount = 0;
-        using (SqliteCommand countCmd = _connection.CreateCommand())
+        // Load the bounded set of existing icon keys (<= 512 rows) once so untrusted guest
+        // batches with thousands of bogus icon entries never issue per-entry SQL SELECT queries.
+        var existingKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (SqliteCommand keysCmd = _connection.CreateCommand())
         {
-            countCmd.Transaction = tx;
-            countCmd.CommandText = "SELECT COUNT(*) FROM process_icons;";
-            object? scalar = countCmd.ExecuteScalar();
-            existingCount = scalar is null or DBNull ? 0L : Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+            keysCmd.Transaction = tx;
+            keysCmd.CommandText = "SELECT image_path FROM process_icons LIMIT @limit;";
+            keysCmd.Parameters.AddWithValue("@limit", MaxProcessIconRows + 1);
+            using SqliteDataReader reader = keysCmd.ExecuteReader();
+            while (reader.Read())
+            {
+                if (!reader.IsDBNull(0))
+                {
+                    existingKeys.Add(reader.GetString(0));
+                }
+            }
         }
-
-        using SqliteCommand existsCmd = _connection.CreateCommand();
-        existsCmd.Transaction = tx;
-        existsCmd.CommandText = "SELECT 1 FROM process_icons WHERE image_path = @imagePath LIMIT 1;";
-        SqliteParameter pExistsPath = existsCmd.Parameters.Add("@imagePath", SqliteType.Text);
 
         using SqliteCommand cmd = _connection.CreateCommand();
         cmd.Transaction = tx;
@@ -1746,22 +1756,28 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         SqliteParameter pIcon = cmd.Parameters.Add("@iconPng", SqliteType.Blob);
 
         int changedCount = 0;
+        int inspectedCount = 0;
+        var seenBatchKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (KeyValuePair<string, string> pair in iconsBase64)
         {
+            if (++inspectedCount > MaxBatchProcessIcons)
+            {
+                break;
+            }
+
             if (string.IsNullOrWhiteSpace(pair.Key) || string.IsNullOrWhiteSpace(pair.Value))
             {
                 continue;
             }
 
             string normalizedKey = TruncateNonNull(pair.Key.Trim(), MaxPathChars);
-            if (normalizedKey.Length == 0)
+            if (normalizedKey.Length == 0 || !seenBatchKeys.Add(normalizedKey))
             {
                 continue;
             }
 
-            pExistsPath.Value = normalizedKey;
-            bool alreadyExists = existsCmd.ExecuteScalar() is not null;
-            if (!alreadyExists && existingCount >= MaxProcessIconRows)
+            bool alreadyExists = existingKeys.Contains(normalizedKey);
+            if (!alreadyExists && existingKeys.Count >= MaxProcessIconRows)
             {
                 continue;
             }
@@ -1771,14 +1787,14 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 continue;
             }
 
-            if (!alreadyExists)
-            {
-                existingCount++;
-            }
-
             pPath.Value = normalizedKey;
             pIcon.Value = pngBytes;
             int delta = cmd.ExecuteNonQuery();
+            if (!alreadyExists)
+            {
+                existingKeys.Add(normalizedKey);
+            }
+
             if (delta > 0)
             {
                 changedCount += delta;
@@ -1819,7 +1835,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         SqliteParameter pSource = cmd.Parameters.Add("@source", SqliteType.Integer);
 
         int inserted = 0;
-        for (int i = 0; i < files.Count; i++)
+        int limit = Math.Min(files.Count, MaxBatchFileEvents);
+        for (int i = 0; i < limit; i++)
         {
             TelemetryFileEvent ev = files[i];
             if (ev.Sequence <= previousGuestSequence)
@@ -1894,7 +1911,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         SqliteParameter pSource = cmd.Parameters.Add("@source", SqliteType.Integer);
 
         int inserted = 0;
-        for (int i = 0; i < registry.Count; i++)
+        int limit = Math.Min(registry.Count, MaxBatchRegistryEvents);
+        for (int i = 0; i < limit; i++)
         {
             TelemetryRegistryEvent ev = registry[i];
             if (ev.Sequence <= previousGuestSequence)
@@ -1969,7 +1987,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         SqliteParameter pSource = cmd.Parameters.Add("@source", SqliteType.Integer);
 
         int inserted = 0;
-        for (int i = 0; i < network.Count; i++)
+        int limit = Math.Min(network.Count, MaxBatchNetworkEvents);
+        for (int i = 0; i < limit; i++)
         {
             TelemetryNetworkEvent ev = network[i];
             if (ev.Sequence <= previousGuestSequence)

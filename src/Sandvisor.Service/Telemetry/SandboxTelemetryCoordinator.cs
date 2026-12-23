@@ -7,6 +7,7 @@ using System.Text;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
@@ -70,6 +71,10 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
     private const int CopyBufferSizeBytes = 65536;
     private const long MaxArtifactFileBytes = 512L * 1024 * 1024;
     private const long MaxArtifactBatchBytes = 2L * 1024 * 1024 * 1024;
+    internal const int MaxArtifactExtractCount = 1_000;
+    private const long MinArtifactBudgetChargeBytes = 4L * 1024L;
+    private const int MaxManifestSkippedEntries = 200;
+    private const long FreeSpaceCheckIntervalBytes = 32L * 1024 * 1024;
     private const long MaxMemoryDumpBytes = 8L * 1024 * 1024 * 1024;
     private const long MinHostFreeDiskReserveBytes = 1024L * 1024 * 1024;
 
@@ -1312,6 +1317,19 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
             List<StagedArtifact> stagedArtifacts = [];
             List<string> skippedEntries = [];
+            int omittedSkippedCount = 0;
+
+            void RecordSkippedEntry(string entry)
+            {
+                if (skippedEntries.Count < MaxManifestSkippedEntries)
+                {
+                    skippedEntries.Add(entry);
+                }
+                else
+                {
+                    omittedSkippedCount++;
+                }
+            }
 
             try
             {
@@ -1322,9 +1340,15 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     {
                         cancellationToken.ThrowIfCancellationRequested();
                         string guestPath = requestedGuestPaths[i];
+                        if (stagedArtifacts.Count >= MaxArtifactExtractCount)
+                        {
+                            RecordSkippedEntry($"{guestPath} (Exceeded artifact item limit)");
+                            continue;
+                        }
+
                         if (remainingBatchBytes <= 0)
                         {
-                            skippedEntries.Add($"{guestPath} (Exceeded artifact batch size limit)");
+                            RecordSkippedEntry($"{guestPath} (Exceeded artifact batch size limit)");
                             continue;
                         }
 
@@ -1347,7 +1371,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                                 stagedFile,
                                 DateTimeOffset.UtcNow,
                                 cancellationToken).ConfigureAwait(false);
-                            remainingBatchBytes = Math.Max(0L, remainingBatchBytes - artifact.SizeBytes);
+                            long chargedBytes = Math.Max(MinArtifactBudgetChargeBytes, artifact.SizeBytes);
+                            remainingBatchBytes = Math.Max(0L, remainingBatchBytes - chargedBytes);
                             stagedArtifacts.Add(artifact);
                         }
                         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1361,7 +1386,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                             or UnauthorizedAccessException)
                         {
                             LogArtifactExtractionSkipped(_logger, trimmedId, guestPath, ex);
-                            skippedEntries.Add($"{guestPath} ({ex.Message})");
+                            RecordSkippedEntry($"{guestPath} ({ex.Message})");
                         }
                     }
                 }
@@ -1389,29 +1414,35 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     {
                         cancellationToken.ThrowIfCancellationRequested();
                         string guestPath = requestedGuestPaths[i];
+                        if (stagedArtifacts.Count >= MaxArtifactExtractCount)
+                        {
+                            RecordSkippedEntry($"{guestPath} (Exceeded artifact item limit)");
+                            continue;
+                        }
+
                         string? resolvedSourcePath = TryMapGuestPathIntoVolume(fullVolumeRoot, guestPath);
                         if (string.IsNullOrWhiteSpace(resolvedSourcePath))
                         {
-                            skippedEntries.Add($"{guestPath} (Not found on offline disk)");
+                            RecordSkippedEntry($"{guestPath} (Not found on offline disk)");
                             continue;
                         }
 
                         string relativeTargetPath = resolvedSourcePath[fullVolumeRoot.Length..];
                         if (VhdxOfflineDiffer.ContainsReparsePointInRelativePath(fullVolumeRoot, relativeTargetPath))
                         {
-                            skippedEntries.Add($"{guestPath} (Blocked reparse point)");
+                            RecordSkippedEntry($"{guestPath} (Blocked reparse point)");
                             continue;
                         }
 
                         if (!File.Exists(resolvedSourcePath))
                         {
-                            skippedEntries.Add($"{guestPath} (Not found on offline disk)");
+                            RecordSkippedEntry($"{guestPath} (Not found on offline disk)");
                             continue;
                         }
 
                         if (remainingBatchBytes <= 0)
                         {
-                            skippedEntries.Add($"{guestPath} (Exceeded artifact batch size limit)");
+                            RecordSkippedEntry($"{guestPath} (Exceeded artifact batch size limit)");
                             continue;
                         }
 
@@ -1428,7 +1459,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                                 stagedFile,
                                 new DateTimeOffset(DateTime.SpecifyKind(lastWriteUtc, DateTimeKind.Utc)),
                                 cancellationToken).ConfigureAwait(false);
-                            remainingBatchBytes = Math.Max(0L, remainingBatchBytes - artifact.SizeBytes);
+                            long chargedBytes = Math.Max(MinArtifactBudgetChargeBytes, artifact.SizeBytes);
+                            remainingBatchBytes = Math.Max(0L, remainingBatchBytes - chargedBytes);
                             stagedArtifacts.Add(artifact);
                         }
                         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1438,7 +1470,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                         {
                             LogArtifactExtractionSkipped(_logger, trimmedId, guestPath, ex);
-                            skippedEntries.Add($"{guestPath} ({ex.Message})");
+                            RecordSkippedEntry($"{guestPath} ({ex.Message})");
                         }
                     }
                 }
@@ -1458,12 +1490,14 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     sandboxName,
                     stagedArtifacts,
                     skippedEntries,
+                    omittedSkippedCount,
                     cancellationToken).ConfigureAwait(false);
 
                 try
                 {
                     if (writeAsCaller)
                     {
+                        GuestControlClient.EnsureHostFreeSpaceReserve(outputZipPath, MinHostFreeDiskReserveBytes);
                         await using FileStream destinationStream = PipeSecurityHelper.OpenFileStreamAsCaller(
                             caller,
                             outputZipPath,
@@ -1482,13 +1516,31 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                             bufferSize: CopyBufferSizeBytes,
                             FileOptions.Asynchronous | FileOptions.SequentialScan);
 
-                        await stagedReadStream
-                            .CopyToAsync(destinationStream, CopyBufferSizeBytes, cancellationToken)
-                            .ConfigureAwait(false);
+                        byte[] copyBuf = new byte[CopyBufferSizeBytes];
+                        long copiedSinceCheck = 0;
+                        while (true)
+                        {
+                            int read = await stagedReadStream.ReadAsync(copyBuf, cancellationToken).ConfigureAwait(false);
+                            if (read <= 0)
+                            {
+                                break;
+                            }
+
+                            copiedSinceCheck += read;
+                            if (copiedSinceCheck >= FreeSpaceCheckIntervalBytes)
+                            {
+                                GuestControlClient.EnsureHostFreeSpaceReserve(outputZipPath, MinHostFreeDiskReserveBytes);
+                                copiedSinceCheck = 0;
+                            }
+
+                            await destinationStream.WriteAsync(copyBuf.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                        }
+
                         await destinationStream.FlushAsync(cancellationToken).ConfigureAwait(false);
                     }
                     else
                     {
+                        GuestControlClient.EnsureHostFreeSpaceReserve(outputZipPath, MinHostFreeDiskReserveBytes);
                         string? parentDir = Path.GetDirectoryName(outputZipPath);
                         if (!string.IsNullOrWhiteSpace(parentDir))
                         {
@@ -1647,6 +1699,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                             deleteAfterRead: true,
                             maxBytes: MaxMemoryDumpBytes,
                             overallTimeout: s_memoryDumpTransferTimeout,
+                            onPeriodicFreeSpaceCheck: () => GuestControlClient.EnsureHostFreeSpaceReserve(outputPath, MinHostFreeDiskReserveBytes),
                             cancellationToken: cancellationToken)
                         .ConfigureAwait(false);
 
@@ -2040,10 +2093,11 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
     {
         List<string> paths = [];
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int maxCandidates = MaxArtifactExtractCount + 1;
 
         if (explicitGuestPaths is { Count: > 0 })
         {
-            for (int i = 0; i < explicitGuestPaths.Count; i++)
+            for (int i = 0; i < explicitGuestPaths.Count && paths.Count < maxCandidates; i++)
             {
                 string? raw = explicitGuestPaths[i];
                 if (string.IsNullOrWhiteSpace(raw))
@@ -2066,8 +2120,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             return paths;
         }
 
-        List<string> dbPaths = db.GetExtractableArtifactPaths();
-        for (int i = 0; i < dbPaths.Count; i++)
+        List<string> dbPaths = db.GetExtractableArtifactPaths(maxCandidates);
+        for (int i = 0; i < dbPaths.Count && paths.Count < maxCandidates; i++)
         {
             string cleaned = dbPaths[i].Trim();
             if (cleaned.Length > 0 && seen.Add(cleaned))
@@ -2159,6 +2213,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
         byte[] buffer = new byte[CopyBufferSizeBytes];
         long totalCopied = 0;
+        long copiedSinceSpaceCheck = 0;
         while (true)
         {
             int bytesRead = await sourceStream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
@@ -2172,6 +2227,13 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             {
                 throw new IOException(
                     $"File '{sourcePath}' exceeded the maximum allowed extraction limit ({maxBytes} bytes) during copy.");
+            }
+
+            copiedSinceSpaceCheck += bytesRead;
+            if (copiedSinceSpaceCheck >= FreeSpaceCheckIntervalBytes)
+            {
+                GuestControlClient.EnsureHostFreeSpaceReserve(destinationPath, MinHostFreeDiskReserveBytes);
+                copiedSinceSpaceCheck = 0;
             }
 
             await destStream.WriteAsync(buffer.AsMemory(0, bytesRead), cancellationToken).ConfigureAwait(false);
@@ -2218,6 +2280,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         string sandboxName,
         List<StagedArtifact> artifacts,
         List<string> skippedEntries,
+        int omittedSkippedCount,
         CancellationToken cancellationToken)
     {
         string? parentDir = Path.GetDirectoryName(outputZipPath);
@@ -2227,17 +2290,12 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         }
 
         string tempZipPath = outputZipPath + string.Create(CultureInfo.InvariantCulture, $".{Guid.NewGuid():N}.tmp");
+        GuestControlClient.EnsureHostFreeSpaceReserve(tempZipPath, MinHostFreeDiskReserveBytes);
+
         try
         {
-            var manifest = new StringBuilder(artifacts.Count * 160 + 256);
-            manifest.AppendLine("Sandvisor Extracted Artifacts Manifest");
-            manifest.AppendLine("======================================");
-            manifest.AppendLine(string.Create(CultureInfo.InvariantCulture, $"SandboxId: {sandboxId}"));
-            manifest.AppendLine(string.Create(CultureInfo.InvariantCulture, $"SandboxName: {sandboxName}"));
-            manifest.AppendLine(string.Create(CultureInfo.InvariantCulture, $"ExportedAtUtc: {DateTimeOffset.UtcNow:O}"));
-            manifest.AppendLine(string.Create(CultureInfo.InvariantCulture, $"ExtractedCount: {artifacts.Count}"));
-            manifest.AppendLine("Note: Files are stored with a .artifact suffix to prevent accidental host execution.");
-            manifest.AppendLine();
+            var entryNames = new string[artifacts.Count];
+            long zippedBytesSinceSpaceCheck = 0;
 
             await using (var zipStream = new FileStream(
                 tempZipPath,
@@ -2251,6 +2309,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 leaveOpen: false,
                 entryNameEncoding: Encoding.UTF8))
             {
+                byte[] copyBuffer = new byte[CopyBufferSizeBytes];
                 for (int i = 0; i < artifacts.Count; i++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -2258,6 +2317,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     int index = i + 1;
                     string safeLeaf = SanitizeFileName(artifact.LeafFileName);
                     string entryName = string.Create(CultureInfo.InvariantCulture, $"files/{index:D3}_{safeLeaf}.artifact");
+                    entryNames[i] = entryName;
 
                     ZipArchiveEntry fileEntry = archive.CreateEntry(entryName, CompressionLevel.Optimal);
                     await using (Stream entryStream = fileEntry.Open())
@@ -2269,34 +2329,71 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                         bufferSize: CopyBufferSizeBytes,
                         FileOptions.Asynchronous | FileOptions.SequentialScan))
                     {
-                        await sourceStream
-                            .CopyToAsync(entryStream, CopyBufferSizeBytes, cancellationToken)
-                            .ConfigureAwait(false);
-                    }
+                        while (true)
+                        {
+                            int read = await sourceStream.ReadAsync(copyBuffer, cancellationToken).ConfigureAwait(false);
+                            if (read <= 0)
+                            {
+                                break;
+                            }
 
-                    manifest.AppendLine(string.Create(CultureInfo.InvariantCulture, $"[{index:D3}] {entryName}"));
-                    manifest.AppendLine(string.Create(CultureInfo.InvariantCulture, $"  OriginalGuestPath: {artifact.OriginalGuestPath}"));
-                    manifest.AppendLine(string.Create(CultureInfo.InvariantCulture, $"  SizeBytes: {artifact.SizeBytes}"));
-                    manifest.AppendLine(string.Create(CultureInfo.InvariantCulture, $"  Sha256: {artifact.Sha256}"));
-                    manifest.AppendLine(string.Create(CultureInfo.InvariantCulture, $"  TimestampUtc: {artifact.TimestampUtc:O}"));
-                    manifest.AppendLine();
-                }
+                            zippedBytesSinceSpaceCheck += read;
+                            if (zippedBytesSinceSpaceCheck >= FreeSpaceCheckIntervalBytes)
+                            {
+                                GuestControlClient.EnsureHostFreeSpaceReserve(tempZipPath, MinHostFreeDiskReserveBytes);
+                                zippedBytesSinceSpaceCheck = 0;
+                            }
 
-                if (skippedEntries.Count > 0)
-                {
-                    manifest.AppendLine("Skipped Paths");
-                    manifest.AppendLine("-------------");
-                    for (int i = 0; i < skippedEntries.Count; i++)
-                    {
-                        manifest.Append("- ");
-                        manifest.AppendLine(skippedEntries[i]);
+                            await entryStream.WriteAsync(copyBuffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                        }
                     }
                 }
 
+                // Stream manifest.txt directly into the ZIP entry (never materializing a giant StringBuilder)
+                // and neutralize CR/LF/ANSI/bidi characters on guest-controlled strings to prevent line forging.
                 ZipArchiveEntry manifestEntry = archive.CreateEntry("manifest.txt", CompressionLevel.Optimal);
                 await using Stream manifestStream = manifestEntry.Open();
-                byte[] manifestBytes = s_utf8NoBom.GetBytes(manifest.ToString());
-                await manifestStream.WriteAsync(manifestBytes, cancellationToken).ConfigureAwait(false);
+                await using var manifestWriter = new StreamWriter(manifestStream, s_utf8NoBom, bufferSize: 16384, leaveOpen: false);
+
+                await manifestWriter.WriteLineAsync("Sandvisor Extracted Artifacts Manifest").ConfigureAwait(false);
+                await manifestWriter.WriteLineAsync("======================================").ConfigureAwait(false);
+                await manifestWriter.WriteLineAsync(string.Create(CultureInfo.InvariantCulture, $"SandboxId: {DiagnosticExceptionFormatter.SanitizeInlineText(sandboxId)}")).ConfigureAwait(false);
+                await manifestWriter.WriteLineAsync(string.Create(CultureInfo.InvariantCulture, $"SandboxName: {DiagnosticExceptionFormatter.SanitizeInlineText(sandboxName)}")).ConfigureAwait(false);
+                await manifestWriter.WriteLineAsync(string.Create(CultureInfo.InvariantCulture, $"ExportedAtUtc: {DateTimeOffset.UtcNow:O}")).ConfigureAwait(false);
+                await manifestWriter.WriteLineAsync(string.Create(CultureInfo.InvariantCulture, $"ExtractedCount: {artifacts.Count}")).ConfigureAwait(false);
+                await manifestWriter.WriteLineAsync("Note: Files are stored with a .artifact suffix to prevent accidental host execution.").ConfigureAwait(false);
+                await manifestWriter.WriteLineAsync().ConfigureAwait(false);
+
+                for (int i = 0; i < artifacts.Count; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    StagedArtifact artifact = artifacts[i];
+                    int index = i + 1;
+                    await manifestWriter.WriteLineAsync(string.Create(CultureInfo.InvariantCulture, $"[{index:D3}] {DiagnosticExceptionFormatter.SanitizeInlineText(entryNames[i])}")).ConfigureAwait(false);
+                    await manifestWriter.WriteLineAsync(string.Create(CultureInfo.InvariantCulture, $"  OriginalGuestPath: {DiagnosticExceptionFormatter.SanitizeInlineText(artifact.OriginalGuestPath)}")).ConfigureAwait(false);
+                    await manifestWriter.WriteLineAsync(string.Create(CultureInfo.InvariantCulture, $"  SizeBytes: {artifact.SizeBytes}")).ConfigureAwait(false);
+                    await manifestWriter.WriteLineAsync(string.Create(CultureInfo.InvariantCulture, $"  Sha256: {DiagnosticExceptionFormatter.SanitizeInlineText(artifact.Sha256)}")).ConfigureAwait(false);
+                    await manifestWriter.WriteLineAsync(string.Create(CultureInfo.InvariantCulture, $"  TimestampUtc: {artifact.TimestampUtc:O}")).ConfigureAwait(false);
+                    await manifestWriter.WriteLineAsync().ConfigureAwait(false);
+                }
+
+                if (skippedEntries.Count > 0 || omittedSkippedCount > 0)
+                {
+                    await manifestWriter.WriteLineAsync("Skipped Paths").ConfigureAwait(false);
+                    await manifestWriter.WriteLineAsync("-------------").ConfigureAwait(false);
+                    for (int i = 0; i < skippedEntries.Count; i++)
+                    {
+                        await manifestWriter.WriteLineAsync($"- {DiagnosticExceptionFormatter.SanitizeInlineText(skippedEntries[i])}").ConfigureAwait(false);
+                    }
+
+                    if (omittedSkippedCount > 0)
+                    {
+                        await manifestWriter.WriteLineAsync(
+                            string.Create(CultureInfo.InvariantCulture, $"... and {omittedSkippedCount} additional skipped path(s) omitted.")).ConfigureAwait(false);
+                    }
+                }
+
+                await manifestWriter.FlushAsync(cancellationToken).ConfigureAwait(false);
             }
 
             File.Move(tempZipPath, outputZipPath, overwrite: true);

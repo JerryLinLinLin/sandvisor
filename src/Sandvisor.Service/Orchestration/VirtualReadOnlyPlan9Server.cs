@@ -516,43 +516,55 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
 
         _customStop?.Invoke();
 
-        if (_acceptLoopTask is not null)
+        try
         {
-            try
+            if (_acceptLoopTask is not null)
             {
-                await _acceptLoopTask.ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                // Expected during shutdown.
-            }
-        }
-
-        Task[] clients = [.. _activeClientTasks.Values];
-        if (clients.Length > 0)
-        {
-            await Task.WhenAll(clients).ConfigureAwait(false);
-        }
-
-        List<PinnedVirtualFileEntry> allEntries = [];
-        lock (_sharesLock)
-        {
-            foreach (VirtualShareTable share in _shares.Values)
-            {
-                allEntries.AddRange(share.EntriesByName.Values);
-                share.EntriesByName.Clear();
+                try
+                {
+                    await _acceptLoopTask.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // Expected during shutdown.
+                }
             }
 
-            _shares.Clear();
+            Task[] clients = [.. _activeClientTasks.Values];
+            if (clients.Length > 0)
+            {
+                try
+                {
+                    await Task.WhenAll(clients).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    LogClientDisconnected(_logger, _runtimeVmId, ex);
+                }
+            }
         }
-
-        for (int i = 0; i < allEntries.Count; i++)
+        finally
         {
-            allEntries[i].DisposeHandle();
-        }
+            List<PinnedVirtualFileEntry> allEntries = [];
+            lock (_sharesLock)
+            {
+                foreach (VirtualShareTable share in _shares.Values)
+                {
+                    allEntries.AddRange(share.EntriesByName.Values);
+                    share.EntriesByName.Clear();
+                }
 
-        _connectionSlots.Dispose();
-        _shutdownCts.Dispose();
+                _shares.Clear();
+            }
+
+            for (int i = 0; i < allEntries.Count; i++)
+            {
+                allEntries[i].DisposeHandle();
+            }
+
+            _connectionSlots.Dispose();
+            _shutdownCts.Dispose();
+        }
     }
 
     private async Task AcceptLoopAsync(CancellationToken cancellationToken)
@@ -704,6 +716,12 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
                         break;
                     }
 
+                    if (!Plan9Protocol.IsRequestMessageType(frameBuffer[sizeof(uint)]))
+                    {
+                        throw new InvalidDataException(
+                            $"Guest sent non-request 9P message type 0x{frameBuffer[sizeof(uint)]:X2} to host Plan 9 server.");
+                    }
+
                     P9Message request = Plan9Protocol.Decode(frameBuffer.AsSpan(0, (int)frameSize));
                     P9Message response = DispatchMessage(request, ref negotiatedMSize, fids);
                     await SendResponseAsync(stream, response, cancellationToken).ConfigureAwait(false);
@@ -718,7 +736,7 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
         {
             // Expected on shutdown.
         }
-        catch (Exception ex) when (ex is IOException or SocketException or InvalidDataException or ObjectDisposedException)
+        catch (Exception ex) when (ex is IOException or SocketException or InvalidDataException or OverflowException or ObjectDisposedException)
         {
             LogClientDisconnected(_logger, _runtimeVmId, ex);
         }

@@ -149,6 +149,21 @@ public static class IpcFraming
         int maxFrameSizeBytes,
         CancellationToken cancellationToken = default)
     {
+        return await ReceiveValidatedAsync(
+            stream,
+            jsonTypeInfo,
+            maxFrameSizeBytes,
+            payloadValidator: null,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    public static async ValueTask<T?> ReceiveValidatedAsync<T>(
+        Stream stream,
+        JsonTypeInfo<T> jsonTypeInfo,
+        int maxFrameSizeBytes,
+        Action<ReadOnlySpan<byte>>? payloadValidator,
+        CancellationToken cancellationToken = default)
+    {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(jsonTypeInfo);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxFrameSizeBytes);
@@ -169,7 +184,9 @@ public static class IpcFraming
         try
         {
             await stream.ReadExactlyAsync(buffer.AsMemory(0, frameLength), cancellationToken).ConfigureAwait(false);
-            return JsonSerializer.Deserialize(buffer.AsSpan(0, frameLength), jsonTypeInfo);
+            ReadOnlySpan<byte> payload = buffer.AsSpan(0, frameLength);
+            payloadValidator?.Invoke(payload);
+            return JsonSerializer.Deserialize(payload, jsonTypeInfo);
         }
         finally
         {

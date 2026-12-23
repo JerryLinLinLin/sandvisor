@@ -71,8 +71,8 @@ public static class Program
             if (options.Uninstall && !options.IsUninstallWorker)
             {
                 InstalledVersionInfo existing = InstallerEngine.DetectExistingInstallation();
-                string targetDir = options.InstallDirOverride
-                    ?? existing.InstallLocation
+                string targetDir = existing.InstallLocation
+                    ?? InstallerEngine.TryGetRegisteredServiceInstallDirectory()
                     ?? InstallerEngine.DefaultInstallDirectory;
 
                 InstallerEngine.ResetWorkingDirectoryIfInside(targetDir);
@@ -190,6 +190,7 @@ public static class Program
         string targetDir = options.UninstallTargetDir
             ?? options.InstallDirOverride
             ?? existing.InstallLocation
+            ?? InstallerEngine.TryGetRegisteredServiceInstallDirectory()
             ?? InstallerEngine.DefaultInstallDirectory;
 
         var progress = new Progress<SetupProgress>(report =>
@@ -277,6 +278,8 @@ public static class Program
             (bool installContextMenu, bool createDesktopShortcut, bool enableAutoStart) = ResolveSilentInstallPreferences(
                 options,
                 existing);
+            bool persistMachineWideContextMenuOptOut = options.NoContextMenu
+                || (existing.IsInstalled && !InstallerEngine.ReadMachineWideContextMenuPreference());
 
             var installRequest = new InstallRequest(
                 InstallDirectory: targetDir,
@@ -286,7 +289,8 @@ public static class Program
                 PayloadDirectory: options.PayloadDirectory,
                 CreateDesktopShortcut: createDesktopShortcut,
                 EnableAutoStart: enableAutoStart,
-                IsUpdate: options.Update);
+                IsUpdate: options.Update,
+                PersistMachineWideContextMenuOptOut: persistMachineWideContextMenuOptOut);
 
             engine.InstallAsync(installRequest, progress).GetAwaiter().GetResult();
 

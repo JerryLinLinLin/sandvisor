@@ -13,6 +13,15 @@ public static class DirectoryAclHelper
     private const InheritanceFlags InheritSubtree = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
     private const int MaxEnsureDirectoryAttempts = 2;
     private const int MinimumBinaryAclLength = 8;
+    private const string TrustedInstallerSidValue = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+    private const uint Win32GenericAllMask = 0x10000000u;
+    private const uint DangerousRootAncestorRightsMask =
+        (uint)(FileSystemRights.DeleteSubdirectoriesAndFiles
+            | FileSystemRights.ChangePermissions
+            | FileSystemRights.TakeOwnership)
+        | Win32GenericAllMask;
+    private const uint DangerousNonRootAncestorRightsMask =
+        DangerousRootAncestorRightsMask | (uint)FileSystemRights.Delete;
 
     private static readonly Lock s_privilegeScopeLock = new();
     private static readonly byte[] s_builtinAdministratorsSidBytes = CreateBuiltinAdministratorsSidBinaryForm();
@@ -466,12 +475,189 @@ public static class DirectoryAclHelper
         return dirPath;
     }
 
+    public static bool IsTrustedInstallAncestorDirectory(
+        string directoryPath,
+        bool isVolumeRoot,
+        out string? failureReason)
+    {
+        failureReason = null;
+        if (string.IsNullOrWhiteSpace(directoryPath))
+        {
+            failureReason = "Ancestor directory path is empty.";
+            return false;
+        }
+
+        string queryPath = isVolumeRoot
+            ? Path.GetFullPath(directoryPath)
+            : NormalizePathWithoutTrailingSeparator(Path.GetFullPath(directoryPath));
+
+        if (!Directory.Exists(queryPath))
+        {
+            failureReason = $"Ancestor directory '{queryPath}' does not exist.";
+            return false;
+        }
+
+        try
+        {
+            var directoryInfo = new DirectoryInfo(queryPath);
+            DirectorySecurity security = directoryInfo.GetAccessControl(
+                AccessControlSections.Owner | AccessControlSections.Access);
+
+            if (security.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier ownerSid
+                || !IsPrivilegedInstallTrustee(ownerSid))
+            {
+                failureReason = $"Ancestor directory '{queryPath}' is not owned by SYSTEM, Administrators, or TrustedInstaller.";
+                return false;
+            }
+
+            // A NULL or empty DACL grants Everyone FullControl on Windows; always fail closed.
+            var rawSd = new RawSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(), 0);
+            if (rawSd.DiscretionaryAcl is null || rawSd.DiscretionaryAcl.Count == 0)
+            {
+                failureReason = $"Ancestor directory '{queryPath}' has a NULL or empty discretionary ACL.";
+                return false;
+            }
+
+            uint dangerousMask = isVolumeRoot
+                ? DangerousRootAncestorRightsMask
+                : DangerousNonRootAncestorRightsMask;
+
+            AuthorizationRuleCollection rules = security.GetAccessRules(
+                includeExplicit: true,
+                includeInherited: true,
+                targetType: typeof(SecurityIdentifier));
+
+            for (int i = 0; i < rules.Count; i++)
+            {
+                if (rules[i] is not FileSystemAccessRule rule
+                    || rule.AccessControlType != AccessControlType.Allow)
+                {
+                    continue;
+                }
+
+                // Inherit-only ACEs (e.g., CREATOR OWNER or C:\ Authenticated Users:(IO)(M))
+                // apply to newly created children, not to the ancestor directory itself.
+                if ((rule.PropagationFlags & PropagationFlags.InheritOnly) != 0)
+                {
+                    continue;
+                }
+
+                if (rule.IdentityReference is not SecurityIdentifier trusteeSid
+                    || IsPrivilegedInstallTrustee(trusteeSid))
+                {
+                    continue;
+                }
+
+                uint rightsMask = unchecked((uint)rule.FileSystemRights);
+                if ((rightsMask & dangerousMask) != 0)
+                {
+                    failureReason = $"Ancestor directory '{queryPath}' grants non-privileged write/rename permissions to '{trusteeSid.Value}'.";
+                    return false;
+                }
+            }
+
+            return true;
+        }
+        catch (Exception ex) when (ex is DirectoryNotFoundException or UnauthorizedAccessException or IOException or PrivilegeNotHeldException)
+        {
+            failureReason = $"Unable to verify ancestor directory '{queryPath}' permissions: {ex.Message}";
+            return false;
+        }
+    }
+
+    public static void EnsureSecureInstallDirectoryAncestors(string path)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+
+        string trimmedInput = path.Trim().Trim('"');
+        if (trimmedInput.StartsWith(@"\\", StringComparison.Ordinal)
+            || trimmedInput.StartsWith("//", StringComparison.Ordinal))
+        {
+            throw new UnauthorizedAccessException(
+                $"Install directory '{trimmedInput}' cannot be a UNC or device path.");
+        }
+
+        string fullPath = NormalizePathWithoutTrailingSeparator(Path.GetFullPath(trimmedInput));
+        string? root = Path.GetPathRoot(fullPath);
+        if (string.IsNullOrWhiteSpace(root)
+            || root.Length < 3
+            || !char.IsAsciiLetter(root[0])
+            || root[1] != ':'
+            || root[2] != '\\')
+        {
+            throw new UnauthorizedAccessException(
+                $"Install directory '{fullPath}' must reside on a local drive path.");
+        }
+
+        try
+        {
+            var driveInfo = new DriveInfo(root);
+            if (driveInfo.DriveType == DriveType.Network)
+            {
+                throw new UnauthorizedAccessException(
+                    $"Install directory '{fullPath}' cannot reside on a network drive.");
+            }
+
+            if (driveInfo.IsReady
+                && !string.Equals(driveInfo.DriveFormat, "NTFS", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(driveInfo.DriveFormat, "ReFS", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Install directory '{fullPath}' must reside on an NTFS or ReFS volume that enforces Windows ACLs (found '{driveInfo.DriveFormat}').");
+            }
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException)
+        {
+            throw new UnauthorizedAccessException(
+                $"Unable to verify local filesystem ACL support for install directory '{fullPath}': {ex.Message}",
+                ex);
+        }
+
+        EnsureNoNameSurrogateReparsePointsInAncestors(fullPath);
+
+        string normalizedRoot = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string? current = Path.GetDirectoryName(fullPath);
+
+        while (!string.IsNullOrEmpty(current))
+        {
+            string trimmedCurrent = current.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            bool isVolumeRoot = string.Equals(trimmedCurrent, normalizedRoot, StringComparison.OrdinalIgnoreCase);
+
+            string checkPath = isVolumeRoot ? root : NormalizePathWithoutTrailingSeparator(current);
+            if (Directory.Exists(checkPath))
+            {
+                if (!IsTrustedInstallAncestorDirectory(checkPath, isVolumeRoot, out string? failureReason))
+                {
+                    throw new UnauthorizedAccessException(
+                        failureReason ?? $"Install directory '{fullPath}' has an insecure ancestor '{checkPath}'.");
+                }
+            }
+
+            if (isVolumeRoot)
+            {
+                break;
+            }
+
+            current = Path.GetDirectoryName(checkPath);
+        }
+    }
+
+    private static bool IsPrivilegedInstallTrustee(SecurityIdentifier sid)
+    {
+        return sid.IsWellKnown(WellKnownSidType.LocalSystemSid)
+            || sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid)
+            || string.Equals(sid.Value, TrustedInstallerSidValue, StringComparison.OrdinalIgnoreCase);
+    }
+
     public static void HardenInstallDirectoryAcl(string installDir)
     {
         HardenInstallDirectoryAclCore(installDir, recurseSubtree: true);
     }
 
-    public static void EnsureInstallReadableDirectoryRootAtomically(string path, bool recurseSubtree = false)
+    public static void EnsureInstallReadableDirectoryRootAtomically(
+        string path,
+        bool recurseSubtree = false,
+        bool requireProtectedAncestors = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
 
@@ -479,11 +665,23 @@ public static class DirectoryAclHelper
         bool isElevated = PipeSecurityHelper.IsCurrentProcessElevatedAdmin();
         if (!isElevated)
         {
+            if (requireProtectedAncestors)
+            {
+                EnsureSecureInstallDirectoryAncestors(fullPath);
+            }
+
             Directory.CreateDirectory(fullPath);
             return;
         }
 
-        EnsureNoNameSurrogateReparsePointsInAncestors(fullPath);
+        if (requireProtectedAncestors)
+        {
+            EnsureSecureInstallDirectoryAncestors(fullPath);
+        }
+        else
+        {
+            EnsureNoNameSurrogateReparsePointsInAncestors(fullPath);
+        }
 
         for (int attempt = 0; attempt < MaxEnsureDirectoryAttempts; attempt++)
         {
@@ -514,7 +712,14 @@ public static class DirectoryAclHelper
                 string? parentDirectory = Path.GetDirectoryName(fullPath);
                 if (!string.IsNullOrEmpty(parentDirectory) && !Directory.Exists(parentDirectory))
                 {
-                    Directory.CreateDirectory(parentDirectory);
+                    if (requireProtectedAncestors)
+                    {
+                        CreateMissingInstallParentDirectoriesProtected(parentDirectory);
+                    }
+                    else
+                    {
+                        Directory.CreateDirectory(parentDirectory);
+                    }
                 }
 
                 _ = FileSystemAclExtensions.CreateDirectory(CreateInstallDirectorySecurity(), fullPath);
@@ -528,12 +733,60 @@ public static class DirectoryAclHelper
                 // Admin-only subfolders (e.g. 'SandvisorUpdates\.tmp') preserve their own DACL.
                 // Installers pass recurseSubtree: true to verify/harden the full install tree.
                 HardenInstallDirectoryAclCore(fullPath, recurseSubtree: recurseSubtree);
+                if (requireProtectedAncestors)
+                {
+                    // Re-verify all ancestors after directory creation to close any pre-creation TOCTOU race.
+                    EnsureSecureInstallDirectoryAncestors(fullPath);
+                }
+
                 return;
             }
         }
 
         throw new UnauthorizedAccessException(
             $"Staging root directory '{fullPath}' could not be verified as an administrator-owned non-reparse directory.");
+    }
+
+    private static void CreateMissingInstallParentDirectoriesProtected(string targetParentDirectory)
+    {
+        var missingStack = new Stack<string>();
+        string? current = NormalizePathWithoutTrailingSeparator(Path.GetFullPath(targetParentDirectory));
+        string? root = Path.GetPathRoot(current);
+        string? normalizedRoot = string.IsNullOrWhiteSpace(root)
+            ? null
+            : root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        while (!string.IsNullOrEmpty(current) && !Directory.Exists(current))
+        {
+            if (!string.IsNullOrEmpty(normalizedRoot)
+                && string.Equals(
+                    current.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                    normalizedRoot,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                break;
+            }
+
+            missingStack.Push(current);
+            current = Path.GetDirectoryName(current);
+        }
+
+        while (missingStack.Count > 0)
+        {
+            string dirToCreate = missingStack.Pop();
+            _ = FileSystemAclExtensions.CreateDirectory(CreateInstallDirectorySecurity(), dirToCreate);
+
+            // FileSystemAclExtensions.CreateDirectory silently succeeds if another process raced
+            // to create the directory first (ERROR_ALREADY_EXISTS). Immediately verify ownership,
+            // DACL, and non-reparse status on every created intermediate segment.
+            string? failureReason = null;
+            if (IsDirectoryReparsePoint(dirToCreate)
+                || !IsTrustedInstallAncestorDirectory(dirToCreate, isVolumeRoot: false, out failureReason))
+            {
+                throw new UnauthorizedAccessException(
+                    failureReason ?? $"Intermediate install directory '{dirToCreate}' failed post-creation security verification.");
+            }
+        }
     }
 
     private static void HardenInstallDirectoryAclCore(string installDir, bool recurseSubtree)
@@ -585,7 +838,7 @@ public static class DirectoryAclHelper
         }
     }
 
-    private static unsafe void EnsureNoNameSurrogateReparsePointsInAncestors(string fullPath)
+    public static unsafe void EnsureNoNameSurrogateReparsePointsInAncestors(string fullPath)
     {
         string? root = Path.GetPathRoot(fullPath);
         string? current = Path.GetDirectoryName(fullPath);

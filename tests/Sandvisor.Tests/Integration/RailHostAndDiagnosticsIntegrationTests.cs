@@ -2240,6 +2240,8 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         bool railManualSyncActive = false;
         bool railManualSyncPropReadback = false;
         bool railNonScriptable7Available = false;
+        bool railServerRedirDisabled = false;
+        bool desktopServerRedirDisabled = false;
         bool desktopManualSyncActive = false;
         bool desktopManualSyncPropReadback = false;
         bool bidirManualSyncActive = true;
@@ -2285,6 +2287,14 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
                         96u);
                     object? propVal = ((IMsRdpExtendedSettings)client).GetProperty(new BinaryString("ManualClipboardSyncEnabled"));
                     railManualSyncPropReadback = propVal is true;
+                    object? railCoreObj = ((IMsRdpExtendedSettings)client).GetProperty(new BinaryString("CoreProperties"));
+                    if (railCoreObj is not null
+                        && MSTSCLibExtensions.TryGetInterface(railCoreObj, out IMsRdpExtendedSettings? railCoreProps)
+                        && railCoreProps is not null)
+                    {
+                        object? redirVal = railCoreProps.GetProperty(new BinaryString("EnableServerRedirectionPduProcessing"));
+                        railServerRedirDisabled = redirVal is not null && !Convert.ToBoolean(redirVal, CultureInfo.InvariantCulture);
+                    }
                 }
 
                 // (b) Full-Desktop + HostToGuestOnly
@@ -2302,6 +2312,14 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
                         96u);
                     object? propVal = ((IMsRdpExtendedSettings)client).GetProperty(new BinaryString("ManualClipboardSyncEnabled"));
                     desktopManualSyncPropReadback = propVal is true;
+                    object? deskCoreObj = ((IMsRdpExtendedSettings)client).GetProperty(new BinaryString("CoreProperties"));
+                    if (deskCoreObj is not null
+                        && MSTSCLibExtensions.TryGetInterface(deskCoreObj, out IMsRdpExtendedSettings? deskCoreProps)
+                        && deskCoreProps is not null)
+                    {
+                        object? redirVal = deskCoreProps.GetProperty(new BinaryString("EnableServerRedirectionPduProcessing"));
+                        desktopServerRedirDisabled = redirVal is not null && !Convert.ToBoolean(redirVal, CultureInfo.InvariantCulture);
+                    }
                 }
 
                 // (c) Bidirectional -> ManualClipboardSyncEnabled explicitly false
@@ -2352,6 +2370,8 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         Assert.True(await Task.Run(() => rdpStaThread.Join(TimeSpan.FromSeconds(15)), ct));
         Assert.Null(rdpStaException);
         Assert.True(railNonScriptable7Available, "Windows 11 mstscax.dll must support IMsRdpClientNonScriptable7.");
+        Assert.True(railServerRedirDisabled, "RAIL session must disable CoreProperties.EnableServerRedirectionPduProcessing (F-02).");
+        Assert.True(desktopServerRedirDisabled, "Full-Desktop session must disable CoreProperties.EnableServerRedirectionPduProcessing (F-02).");
         Assert.True(railManualSyncActive);
         Assert.True(railManualSyncPropReadback);
         Assert.True(desktopManualSyncActive);
@@ -2359,6 +2379,35 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         Assert.False(bidirManualSyncActive);
         Assert.False(bidirManualSyncPropReadback);
         Assert.False(disabledRedirectClipboard);
+
+        // 3. F-10: DiagnosticRedactor EmailUpnRegex must complete in linear time on pathological
+        //    64 KiB+ guest log lines (previously quadratic ReDoS ~2.47s at 64 KiB / ~11 min at 1 MiB).
+        var redactor = new DiagnosticRedactor();
+        string pathologicalLine = string.Concat(Enumerable.Repeat("a.", 32_000)) + "@a";
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        string redactedPathological = redactor.RedactText(pathologicalLine);
+        sw.Stop();
+        Assert.True(
+            sw.Elapsed < TimeSpan.FromSeconds(2),
+            $"DiagnosticRedactor took {sw.Elapsed.TotalMilliseconds:F0} ms on 64 KiB ReDoS payload.");
+        Assert.Equal(pathologicalLine, redactedPathological);
+
+        string legitEmailRedacted = redactor.RedactText("User contact alice.smith@example.com logged in.");
+        Assert.DoesNotContain("alice.smith@example.com", legitEmailRedacted, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("<EMAIL-", legitEmailRedacted, StringComparison.Ordinal);
+
+        // Multi-line text > 16 KiB must split on newline boundaries so secrets near the chunk edge are still redacted.
+        var boundaryBuilder = new StringBuilder();
+        while (boundaryBuilder.Length < 16_370)
+        {
+            boundaryBuilder.AppendLine("{\"info\":\"padding-log-entry-0123456789abcdef\"}");
+        }
+
+        boundaryBuilder.AppendLine("{\"protectedPasswordBase64\":\"BoundarySecretToken987654321=\"}");
+        boundaryBuilder.AppendLine("{\"tail\":\"end-of-log\"}");
+        string boundaryRedacted = redactor.RedactText(boundaryBuilder.ToString());
+        Assert.DoesNotContain("BoundarySecretToken987654321", boundaryRedacted, StringComparison.Ordinal);
+        Assert.Contains("[REDACTED]", boundaryRedacted, StringComparison.Ordinal);
     }
 
     [LibraryImport("user32.dll")]

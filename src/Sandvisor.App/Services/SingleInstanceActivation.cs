@@ -107,6 +107,7 @@ public sealed class SingleInstanceActivationServer : IDisposable
                 TokenImpersonationLevel.Identification);
 
             pipe.Connect(ForwardConnectTimeoutMs);
+            PipeSecurityHelper.VerifyServerPipeOwnedByCurrentUser(pipe, pipeName);
             if (!TrayDaemonHost.IsPureTrayFlagOnly(args))
             {
                 _ = ForegroundWindowHelper.TryAllowSetForegroundWindowForPipeServer(pipe.SafePipeHandle);
@@ -150,42 +151,97 @@ public sealed class SingleInstanceActivationServer : IDisposable
 
     private async Task ListenLoopAsync(CancellationToken cancellationToken)
     {
-        while (!cancellationToken.IsCancellationRequested)
+        const int InitialErrorBackoffMs = 100;
+        const int MaxErrorBackoffMs = 2000;
+
+        int errorBackoffMs = InitialErrorBackoffMs;
+        NamedPipeServerStream? pendingPipe = null;
+
+        try
         {
-            NamedPipeServerStream? serverPipe = null;
-            try
+            while (!cancellationToken.IsCancellationRequested)
             {
-                serverPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
-                    _pipeName,
-                    _currentUserSid,
-                    maxNumberOfServerInstances: 4);
-                await serverPipe.WaitForConnectionAsync(cancellationToken).ConfigureAwait(false);
-
-                _ = PipeSecurityHelper.VerifyClientCaller(serverPipe, _currentUserSid);
-                AppActivationMessage? message = await IpcFraming.ReceiveAsync(
-                    serverPipe,
-                    SandvisorIpcJsonContext.Default.AppActivationMessage,
-                    cancellationToken).ConfigureAwait(false);
-
-                if (message is not null)
+                NamedPipeServerStream? serverPipe = null;
+                try
                 {
-                    DispatchOrBufferActivation(message.Arguments ?? []);
+                    if (pendingPipe is not null)
+                    {
+                        serverPipe = pendingPipe;
+                        pendingPipe = null;
+                    }
+                    else
+                    {
+                        // Whenever no pipe instance is currently held, require FirstPipeInstance so
+                        // the server never attaches to a foreign user's squatted pipe object.
+                        serverPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
+                            _pipeName,
+                            _currentUserSid,
+                            maxNumberOfServerInstances: 4,
+                            firstPipeInstance: true);
+                    }
+
+                    await serverPipe.WaitForConnectionAsync(cancellationToken).ConfigureAwait(false);
+                    errorBackoffMs = InitialErrorBackoffMs;
+
+                    // Pre-create the next server pipe instance BEFORE disposing the active one so
+                    // there is never a zero-instance gap another local user could squat.
+                    try
+                    {
+                        pendingPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
+                            _pipeName,
+                            _currentUserSid,
+                            maxNumberOfServerInstances: 4,
+                            firstPipeInstance: false);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception)
+                    {
+                        pendingPipe = null;
+                    }
+
+                    _ = PipeSecurityHelper.VerifyClientCaller(serverPipe, _currentUserSid);
+                    AppActivationMessage? message = await IpcFraming.ReceiveAsync(
+                        serverPipe,
+                        SandvisorIpcJsonContext.Default.AppActivationMessage,
+                        cancellationToken).ConfigureAwait(false);
+
+                    if (message is not null)
+                    {
+                        DispatchOrBufferActivation(message.Arguments ?? []);
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception or JsonException or InvalidDataException)
+                {
+                    // Back off on errors (e.g., another user squatting the pipe with a denying DACL)
+                    // so the activation listener never spins a CPU core at 100%.
+                    try
+                    {
+                        await Task.Delay(errorBackoffMs, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        break;
+                    }
+
+                    errorBackoffMs = Math.Min(errorBackoffMs * 2, MaxErrorBackoffMs);
+                }
+                finally
+                {
+                    if (serverPipe is not null)
+                    {
+                        await serverPipe.DisposeAsync().ConfigureAwait(false);
+                    }
                 }
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        }
+        finally
+        {
+            if (pendingPipe is not null)
             {
-                break;
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception or JsonException or InvalidDataException)
-            {
-                // Ignore malformed or rejected client connection and continue listening.
-            }
-            finally
-            {
-                if (serverPipe is not null)
-                {
-                    await serverPipe.DisposeAsync().ConfigureAwait(false);
-                }
+                await pendingPipe.DisposeAsync().ConfigureAwait(false);
             }
         }
     }

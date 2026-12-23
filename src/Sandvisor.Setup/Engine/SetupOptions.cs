@@ -188,6 +188,11 @@ internal sealed record SetupOptions(
             throw new ArgumentException("Option '--payload' cannot be combined with '--update'.");
         }
 
+        if (uninstall && installDirOverride is not null)
+        {
+            throw new ArgumentException("Option '--dir' cannot be combined with '--uninstall' or '--uninstall-worker'.");
+        }
+
         return new SetupOptions(
             Silent: silent,
             Uninstall: uninstall,

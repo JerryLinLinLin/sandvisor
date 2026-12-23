@@ -2522,6 +2522,191 @@ public sealed partial class BehaviorTelemetryEndToEndTests
         return response;
     }
 
+    [Fact]
+    public async Task Round2SecurityTelemetryBatchCapsLegacyReadBoundsAndExtractLimitsWorkEndToEnd()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string workspace = Path.Combine(Path.GetTempPath(), $"SandvisorRound2Tel_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+        string dbPath = SandboxTelemetryDatabase.GetDatabasePath(workspace, "sbx-r2-tel");
+
+        try
+        {
+            using (var db = new SandboxTelemetryDatabase("sbx-r2-tel", "Round2 Tel", dbPath, NullLogger.Instance))
+            {
+                // 1. F-05: Per-batch caps bound icon and file-event ingestion per MergeGuestBatch call.
+                var bogusIcons = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < SandboxTelemetryDatabase.MaxBatchProcessIcons + 100; i++)
+                {
+                    bogusIcons[$@"C:\App\bogus-{i}.exe"] = "not-a-png";
+                }
+
+                var manyFiles = new List<TelemetryFileEvent>(SandboxTelemetryDatabase.MaxBatchFileEvents + 200);
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+                for (int i = 0; i < SandboxTelemetryDatabase.MaxBatchFileEvents + 200; i++)
+                {
+                    manyFiles.Add(new TelemetryFileEvent(
+                        Sequence: i + 1,
+                        TimestampUtc: now,
+                        Action: "Created",
+                        Path: $@"C:\Users\admin\Desktop\f-{i}.bin",
+                        ProcessName: "dropper.exe",
+                        ProcessId: 1234,
+                        SizeBytes: 0,
+                        Sha256: null,
+                        CanExtract: true,
+                        Source: TelemetrySource.LiveKernel));
+                }
+
+                db.MergeGuestBatch(
+                    "Round2 Tel",
+                    new GuestTelemetryBatch(
+                        Processes: [],
+                        Files: manyFiles,
+                        Registry: [],
+                        Network: [],
+                        LastSequence: manyFiles.Count,
+                        ProcessIconsBase64: bogusIcons));
+
+                // 2. F-07 & F-08: GetExtractableArtifactPaths applies a hard SQL LIMIT instead of enumerating unbounded rows.
+                List<string> extractable = db.GetExtractableArtifactPaths();
+                Assert.Equal(SandboxTelemetryDatabase.DefaultMaxExtractableArtifactPaths, extractable.Count);
+
+                TelemetrySummaryResponse summary = db.GetSummary(
+                    sandboxNameOverride: "Round2 Tel",
+                    isRunning: true,
+                    isMonitoringEnabled: true,
+                    canOfflineScan: false);
+                Assert.Equal(SandboxTelemetryDatabase.MaxBatchFileEvents, summary.FileCount);
+            }
+
+            // 3. F-09: Legacy DB rows with oversized strings are clamped non-destructively on read.
+            var connBuilder = new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false };
+            using (var rawConn = new SqliteConnection(connBuilder.ToString()))
+            {
+                rawConn.Open();
+                using SqliteCommand insertCmd = rawConn.CreateCommand();
+                insertCmd.CommandText = """
+                    INSERT INTO processes (
+                        instance_key, process_id, parent_process_id,
+                        process_start_key, parent_process_start_key, creator_process_id, creation_method,
+                        image_name, image_path, command_line,
+                        started_at_ticks, exited_at_ticks, exit_code, is_alive, is_tracked_root, source)
+                    VALUES (
+                        'legacy-huge', 4242, 4,
+                        0, 0, 0, 'legacy',
+                        'huge.exe', @hugePath, @hugeCmd,
+                        @ticks, NULL, NULL, 1, 0, 0);
+                    """;
+                insertCmd.Parameters.AddWithValue("@hugePath", @"C:\legacy\" + new string('p', 12_000));
+                insertCmd.Parameters.AddWithValue("@hugeCmd", new string('c', 32_000));
+                insertCmd.Parameters.AddWithValue("@ticks", DateTimeOffset.UtcNow.UtcTicks);
+                insertCmd.ExecuteNonQuery();
+            }
+
+            using (var reopened = new SandboxTelemetryDatabase("sbx-r2-tel", "Round2 Tel", dbPath, NullLogger.Instance))
+            {
+                TelemetryPageResponse page = reopened.QueryPage(
+                    new TelemetryPageQueryRequest(
+                        SandboxId: "sbx-r2-tel",
+                        Tab: TelemetryPageTab.ProcessTree,
+                        Page: 1,
+                        PageSize: 50));
+
+                TelemetryProcessRecord hugeProc = Assert.Single(page.Processes!, static p => p.ProcessId == 4242);
+                Assert.True(hugeProc.ImagePath!.Length <= 2048);
+                Assert.True(hugeProc.CommandLine!.Length <= 4096);
+            }
+
+            // 4. Round 2 Review #1: KernelTelemetryCollector.DrainOrGetSince paginates bursts > 4,000 events
+            //    via a shared sequence watermark so zero events are dropped and GetTelemetry never livelocks.
+            using (var collector = new KernelTelemetryCollector(
+                sessionName: $"SandvisorRound2Paged_{Guid.NewGuid():N}",
+                enableEtwSession: false))
+            {
+                collector.SetTelemetryEnabled(true);
+                collector.RegisterTrackedRootProcess(7777, @"C:\Apps\installer.exe", "installer.exe /S");
+
+                const int BurstFiles = KernelTelemetryCollector.MaxDrainEventsPerCategory + 1_200;
+                int expectedRegistry = 0;
+                for (int i = 0; i < BurstFiles; i++)
+                {
+                    collector.RecordFileEvent("Created", $@"C:\Users\admin\Desktop\burst-{i}.txt", processId: 7777, sizeBytes: 16);
+                    if (i % 20 == 0)
+                    {
+                        collector.RecordRegistryEvent("SetValue", $@"HKCU\Software\BurstTest\K{i}", "V", "data", processId: 7777);
+                        expectedRegistry++;
+                    }
+                }
+
+                string pagedDbPath = SandboxTelemetryDatabase.GetDatabasePath(workspace, "sbx-r2-paged");
+                try
+                {
+                    using var pagedDb = new SandboxTelemetryDatabase("sbx-r2-paged", "Round2 Paged", pagedDbPath, NullLogger.Instance);
+                    long afterSeq = 0;
+                    long? afterProcRev = null;
+                    int pages = 0;
+                    int totalDrainedFiles = 0;
+                    int totalDrainedReg = 0;
+
+                    while (pages < 10)
+                    {
+                        GuestTelemetryBatch batch = collector.DrainOrGetSince(afterSeq, "agent-paged", afterProcRev);
+                        Assert.True(batch.Files.Count <= KernelTelemetryCollector.MaxDrainEventsPerCategory);
+                        Assert.True(batch.Registry.Count <= KernelTelemetryCollector.MaxDrainEventsPerCategory);
+
+                        if (batch.Files.Count == 0 && batch.Registry.Count == 0 && batch.LastSequence <= afterSeq)
+                        {
+                            break;
+                        }
+
+                        byte[] wireJson = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
+                            new GuestControlResponse("p", true, Telemetry: batch),
+                            SandvisorIpcJsonContext.Default.GuestControlResponse);
+                        GuestControlClient.ValidateGuestControlResponseJson(wireJson, GuestControlCommands.GetTelemetry);
+
+                        pagedDb.MergeGuestBatch("Round2 Paged", batch);
+                        totalDrainedFiles += batch.Files.Count;
+                        totalDrainedReg += batch.Registry.Count;
+                        Assert.True(batch.LastSequence > afterSeq);
+                        afterSeq = batch.LastSequence;
+                        afterProcRev = batch.ProcessRevision;
+                        pages++;
+                    }
+
+                    Assert.True(pages >= 2, $"Expected multi-page drain for {BurstFiles} files, got {pages} page(s).");
+                    Assert.Equal(BurstFiles, totalDrainedFiles);
+                    Assert.Equal(expectedRegistry, totalDrainedReg);
+
+                    TelemetrySummaryResponse pagedSummary = pagedDb.GetSummary("Round2 Paged", isRunning: true, isMonitoringEnabled: true, canOfflineScan: false);
+                    Assert.Equal(BurstFiles, pagedSummary.FileCount);
+                    Assert.Equal(expectedRegistry, pagedSummary.RegistryCount);
+                }
+                finally
+                {
+                    SandboxTelemetryDatabase.DeleteDatabaseFiles(pagedDbPath);
+                }
+            }
+        }
+        finally
+        {
+            SandboxTelemetryDatabase.DeleteDatabaseFiles(dbPath);
+            if (Directory.Exists(workspace))
+            {
+                try
+                {
+                    Directory.Delete(workspace, recursive: true);
+                }
+                catch (IOException)
+                {
+                }
+            }
+        }
+
+        await Task.CompletedTask;
+        Assert.False(ct.IsCancellationRequested);
+    }
+
     private static int QueryParentProcessId(int processId)
     {
         using Process process = Process.GetProcessById(processId);

@@ -724,21 +724,21 @@ internal static class TelemetryCommand
             case TelemetryPageTab.Artifacts when page.Artifacts is not null:
                 for (int i = 0; i < page.Artifacts.Count; i++)
                 {
-                    stdout.WriteLine(page.Artifacts[i].NormalizedPath);
+                    stdout.WriteLine(CliTextFormatter.SanitizeDisplay(page.Artifacts[i].NormalizedPath));
                 }
 
                 break;
             case TelemetryPageTab.Files when page.Files is not null:
                 for (int i = 0; i < page.Files.Count; i++)
                 {
-                    stdout.WriteLine(page.Files[i].Path);
+                    stdout.WriteLine(CliTextFormatter.SanitizeDisplay(page.Files[i].Path));
                 }
 
                 break;
             case TelemetryPageTab.Registry when page.Registry is not null:
                 for (int i = 0; i < page.Registry.Count; i++)
                 {
-                    stdout.WriteLine(page.Registry[i].KeyPath);
+                    stdout.WriteLine(CliTextFormatter.SanitizeDisplay(page.Registry[i].KeyPath));
                 }
 
                 break;
@@ -746,7 +746,8 @@ internal static class TelemetryCommand
                 for (int i = 0; i < page.Network.Count; i++)
                 {
                     TelemetryNetworkEvent n = page.Network[i];
-                    string dest = string.IsNullOrWhiteSpace(n.DomainName) ? n.RemoteEndpoint : n.DomainName;
+                    string dest = CliTextFormatter.SanitizeDisplay(
+                        string.IsNullOrWhiteSpace(n.DomainName) ? n.RemoteEndpoint : n.DomainName);
                     stdout.WriteLine(string.Create(CultureInfo.InvariantCulture, $"{dest}:{n.RemotePort}"));
                 }
 

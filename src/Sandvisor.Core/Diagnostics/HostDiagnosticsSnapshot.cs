@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.IO.Compression;
 using System.Reflection;
@@ -5,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
+using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Updates;
 
@@ -309,16 +311,67 @@ public static partial class HostDiagnosticsSnapshot
         try
         {
             string statePath = UpdateCoordinator.GetDefaultStateFilePath();
-            if (!File.Exists(statePath) || IsFileReparsePoint(statePath))
+            string? stateDir = Path.GetDirectoryName(statePath);
+            if (string.IsNullOrWhiteSpace(stateDir))
+            {
+                return $"StateFile={statePath}\r\nStatus=SkippedUnsafePath";
+            }
+
+            string fullStateDir = Path.GetFullPath(stateDir)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            try
+            {
+                DirectoryAclHelper.EnsureNoNameSurrogateReparsePointsInAncestors(fullStateDir);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                return $"StateFile={statePath}\r\nStatus=SkippedUnsafePath";
+            }
+
+            if (IsPrivilegedSystemDirectory(fullStateDir) || DirectoryAclHelper.IsDirectoryReparsePoint(fullStateDir))
+            {
+                return $"StateFile={statePath}\r\nStatus=SkippedUnsafePath";
+            }
+
+            if (!Directory.Exists(fullStateDir))
             {
                 return $"StateFile={statePath}\r\nStatus=NotFound";
             }
 
-            string raw = File.ReadAllText(statePath, Encoding.UTF8);
-            if (raw.Length > MaxUpdaterStateChars)
+            if (!TryResolveSafeClientDiagnosticsDirectory(fullStateDir, out string? resolvedStateDir, filePath: statePath))
             {
-                raw = raw[..MaxUpdaterStateChars] + "\r\n[...truncated...]";
+                return $"StateFile={statePath}\r\nStatus=SkippedUnsafePath";
             }
+
+            using SafeFileHandle? handle = RollingDiagnosticLogger.OpenVerifiedLogFileHandle(
+                statePath,
+                resolvedStateDir!,
+                PipeSecurityNative.GenericRead,
+                PipeSecurityNative.OpenExisting,
+                out _);
+            if (handle is null || handle.IsInvalid)
+            {
+                return $"StateFile={statePath}\r\nStatus=NotFound";
+            }
+
+            using var stream = new FileStream(handle, FileAccess.Read, bufferSize: 4096, isAsync: false);
+            using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            char[] buffer = new char[MaxUpdaterStateChars + 1];
+            int totalRead = 0;
+            while (totalRead < buffer.Length)
+            {
+                int read = reader.Read(buffer, totalRead, buffer.Length - totalRead);
+                if (read <= 0)
+                {
+                    break;
+                }
+
+                totalRead += read;
+            }
+
+            string raw = totalRead > MaxUpdaterStateChars
+                ? new string(buffer, 0, MaxUpdaterStateChars) + "\r\n[...truncated...]"
+                : new string(buffer, 0, totalRead);
 
             return $"StateFile={statePath}\r\n{raw}";
         }
@@ -532,14 +585,20 @@ public static partial class HostDiagnosticsSnapshot
             return;
         }
 
+        if (!TryResolveSafeClientDiagnosticsDirectory(logDirectory, out string? resolvedLogDir))
+        {
+            warningSink?.LogWarning("DiagnosticsExport", $"Skipped unsafe client log directory '{logDirectory}'.");
+            return;
+        }
+
         string[] files;
         try
         {
-            files = Directory.GetFiles(logDirectory, "*.log", SearchOption.TopDirectoryOnly);
+            files = Directory.GetFiles(resolvedLogDir!, "*.log", SearchOption.TopDirectoryOnly);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            warningSink?.LogWarning("DiagnosticsExport", $"Unable to enumerate client logs in '{logDirectory}'.", ex);
+            warningSink?.LogWarning("DiagnosticsExport", $"Unable to enumerate client logs in '{resolvedLogDir}'.", ex);
             return;
         }
 
@@ -584,13 +643,25 @@ public static partial class HostDiagnosticsSnapshot
 
             try
             {
-                await using var sourceStream = new FileStream(
+                using SafeFileHandle? verifiedHandle = RollingDiagnosticLogger.OpenVerifiedLogFileHandle(
                     filePath,
-                    FileMode.Open,
+                    resolvedLogDir,
+                    PipeSecurityNative.GenericRead,
+                    PipeSecurityNative.OpenExisting,
+                    out _);
+                if (verifiedHandle is null || verifiedHandle.IsInvalid)
+                {
+                    warningSink?.LogWarning(
+                        "DiagnosticsExport",
+                        $"Skipped client log file '{filePath}' because it failed handle reparse/path verification.");
+                    continue;
+                }
+
+                await using var sourceStream = new FileStream(
+                    verifiedHandle,
                     FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete,
                     bufferSize: 65536,
-                    FileOptions.Asynchronous | FileOptions.SequentialScan);
+                    isAsync: false);
 
                 string entryName = string.Concat(ClientLogsEntryPrefix, fileName);
                 if (archive.Mode == ZipArchiveMode.Update)
@@ -614,6 +685,76 @@ public static partial class HostDiagnosticsSnapshot
                     ex);
             }
         }
+    }
+
+    private static bool TryResolveSafeClientDiagnosticsDirectory(
+        string candidateDirectory,
+        [NotNullWhen(true)] out string? resolvedDirectory,
+        string? filePath = null)
+    {
+        resolvedDirectory = null;
+        if (string.IsNullOrWhiteSpace(candidateDirectory))
+        {
+            return false;
+        }
+
+        string fullCandidate;
+        try
+        {
+            fullCandidate = Path.GetFullPath(candidateDirectory)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            DirectoryAclHelper.EnsureNoNameSurrogateReparsePointsInAncestors(fullCandidate);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+
+        if (!RollingDiagnosticLogger.IsLogTailSafe(fullCandidate, filePath))
+        {
+            return false;
+        }
+
+        string? resolved = RollingDiagnosticLogger.TryResolveVerifiedLogDirectory(fullCandidate);
+        if (string.IsNullOrWhiteSpace(resolved))
+        {
+            return false;
+        }
+
+        // Prevent HKCU LocalAppData redirection or ancestor junction races from tricking an
+        // elevated diagnostics export into reading privileged system/service directories.
+        if (IsPrivilegedSystemDirectory(resolved))
+        {
+            return false;
+        }
+
+        resolvedDirectory = resolved;
+        return true;
+    }
+
+    private static bool IsPrivilegedSystemDirectory(string resolvedPath)
+    {
+        string normalized = resolvedPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        return IsSameOrDescendantPath(normalized, SandvisorConstants.DefaultDataRoot)
+            || IsSameOrDescendantPath(normalized, SandvisorConstants.DefaultUpdatesStagingRoot)
+            || (!string.IsNullOrEmpty(programData) && IsSameOrDescendantPath(normalized, programData))
+            || (!string.IsNullOrEmpty(windowsDir) && IsSameOrDescendantPath(normalized, windowsDir));
+    }
+
+    private static bool IsSameOrDescendantPath(string candidate, string root)
+    {
+        string normalizedRoot = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (string.Equals(candidate, normalizedRoot, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return candidate.StartsWith(normalizedRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
     }
 
     private static string BuildClientDisplaySummary(bool clientDebugLoggingEnabled, IDiagnosticSink? warningSink)

@@ -125,6 +125,7 @@ internal sealed partial class UpdateProgressViewModel : ObservableObject
             }
 
             bool installContextMenu = InstallerEngine.ReadPersistedContextMenuPreference();
+            bool persistMachineWideOptOut = !InstallerEngine.ReadMachineWideContextMenuPreference();
             bool createDesktopShortcut = ShortcutHelper.DoesDesktopShortcutExist();
 
             var request = new InstallRequest(
@@ -134,7 +135,8 @@ internal sealed partial class UpdateProgressViewModel : ObservableObject
                 CreateShortcuts: true,
                 PayloadDirectory: _options.PayloadDirectory,
                 CreateDesktopShortcut: createDesktopShortcut,
-                IsUpdate: true);
+                IsUpdate: true,
+                PersistMachineWideContextMenuOptOut: persistMachineWideOptOut);
 
             var progress = new Progress<SetupProgress>(report =>
             {

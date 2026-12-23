@@ -2356,4 +2356,201 @@ public sealed class HostSecurityHardeningIntegrationTests : IAsyncDisposable
         Assert.Equal(64, hugeCmdResp.RequestId.Length);
         Assert.True(hugeCmdResp.ErrorMessage!.Length < 200);
     }
+
+    [Fact]
+    public async Task Round2SecurityWfpOverflowGuestJsonBudgetErrorCodeCpAndActivationPipeHardenBoundaries()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // 1. F-11: Unchecked 32-bit int overflow payloads MUST be rejected by TryValidateNetworkProfile
+        //    and dropped by SanitizeNetworkProfileForLoad.
+        string tenThousandTargets = string.Join(",", Enumerable.Repeat("1.1.1.1", 10_000));
+        string hundredTenThousandPorts = string.Join(",", Enumerable.Repeat("1", 110_000));
+        var overflowRule = new NetworkWhitelistRule(
+            Id: "r-overflow",
+            Description: "Overflow PoC",
+            RemoteAddressPrefix: tenThousandTargets,
+            Protocol: "ANY",
+            RemotePorts: hundredTenThousandPorts);
+        var overflowProfile = new NetworkProfileConfig(
+            Mode: NetworkIsolationMode.StandardNat,
+            WhitelistRules: [overflowRule]);
+
+        Assert.False(WfpIsolationManager.TryValidateNetworkProfile(overflowProfile, out string? overflowErr));
+        Assert.NotNull(overflowErr);
+
+        NetworkProfileConfig sanitizedProfile = WfpIsolationManager.SanitizeNetworkProfileForLoad(overflowProfile);
+        Assert.True(sanitizedProfile.WhitelistRules is null or { Count: 0 });
+
+        // Duplicate tokens within valid length/count caps deduplicate cleanly and stay allowed.
+        var dedupProfile = new NetworkProfileConfig(
+            Mode: NetworkIsolationMode.StandardNat,
+            WhitelistRules: [new NetworkWhitelistRule("r-dedup", "Dedup", "192.168.1.10, 192.168.1.10", "TCP", "443, 443")]);
+        Assert.True(WfpIsolationManager.TryValidateNetworkProfile(dedupProfile, out _));
+
+        // 2. F-03: GuestControlClient rejects JSON collection amplification (thousands of `{}`) BEFORE deserialization.
+        string amplificationJson = "{\"requestId\":\"r1\",\"success\":true,\"telemetry\":{\"processes\":["
+            + string.Join(",", Enumerable.Repeat("{}", 1_000))
+            + "]}}";
+        byte[] ampPayload = Encoding.UTF8.GetBytes(amplificationJson);
+        using (var ampStream = new MemoryStream())
+        {
+            await IpcFraming.WriteFrameAsync(ampStream, ampPayload, ct);
+            ampStream.Position = 0;
+
+            await Assert.ThrowsAsync<IOException>(
+                () => GuestControlClient.ReceiveGuestResponseAsync(
+                    ampStream,
+                    ct,
+                    GuestControlCommands.GetActiveProcesses));
+        }
+
+        // Bulk GetTelemetry still rejects > MaxTelemetryArrayElements (24,000) before materialization.
+        string bulkAmpJson = "{\"requestId\":\"r2\",\"success\":true,\"telemetry\":{\"processes\":["
+            + string.Join(",", Enumerable.Repeat("{}", 25_000))
+            + "]}}";
+        using (var bulkStream = new MemoryStream())
+        {
+            await IpcFraming.WriteFrameAsync(bulkStream, Encoding.UTF8.GetBytes(bulkAmpJson), ct);
+            bulkStream.Position = 0;
+
+            await Assert.ThrowsAsync<IOException>(
+                () => GuestControlClient.ReceiveGuestResponseAsync(
+                    bulkStream,
+                    ct,
+                    GuestControlCommands.GetTelemetry));
+        }
+
+        // Unspecified command (null) fails closed to lightweight limits.
+        using (var nullCmdStream = new MemoryStream())
+        {
+            await IpcFraming.WriteFrameAsync(nullCmdStream, ampPayload, ct);
+            nullCmdStream.Position = 0;
+
+            await Assert.ThrowsAsync<IOException>(
+                () => GuestControlClient.ReceiveGuestResponseAsync(nullCmdStream, ct, command: null));
+        }
+
+        // ExecStreamFrame guest receives reject array-amplified warnings payloads before deserialization.
+        string execAmpJson = "{\"type\":\"stdout\",\"warnings\":["
+            + string.Join(",", Enumerable.Repeat("\"a\"", 400))
+            + "]}";
+        using (var execAmpStream = new MemoryStream())
+        {
+            await IpcFraming.WriteFrameAsync(execAmpStream, Encoding.UTF8.GetBytes(execAmpJson), ct);
+            execAmpStream.Position = 0;
+
+            await Assert.ThrowsAsync<InvalidDataException>(
+                async () => await SandboxExecCoordinator.ReceiveValidatedGuestExecFrameAsync(execAmpStream, ct));
+        }
+
+        // Depth-16 nested GUI element tree (JSON nesting depth ~36) must still succeed under GuiCommand.
+        var deepGuiJson = new StringBuilder("{\"requestId\":\"r-gui16\",\"success\":true,\"guiResult\":{\"sandboxId\":\"sbx-1\",\"sandboxName\":\"Box\",\"action\":\"snapshot\",\"snapshotId\":\"snap1\",\"elements\":[");
+        for (int depth = 0; depth < 16; depth++)
+        {
+            deepGuiJson.Append("{\"ref\":\"e").Append(depth).Append("\",\"controlType\":\"Pane\",\"rect\":{\"x\":0,\"y\":0,\"width\":10,\"height\":10},\"enabled\":true,\"focusable\":false,\"children\":[");
+        }
+
+        deepGuiJson.Append("{\"ref\":\"leaf\",\"controlType\":\"Button\",\"rect\":{\"x\":0,\"y\":0,\"width\":10,\"height\":10},\"enabled\":true,\"focusable\":true}");
+        for (int depth = 0; depth < 16; depth++)
+        {
+            deepGuiJson.Append("]}");
+        }
+
+        deepGuiJson.Append("]}}");
+        using (var deepGuiStream = new MemoryStream())
+        {
+            await IpcFraming.WriteFrameAsync(deepGuiStream, Encoding.UTF8.GetBytes(deepGuiJson.ToString()), ct);
+            deepGuiStream.Position = 0;
+
+            GuestControlResponse? deepGuiResp = await GuestControlClient.ReceiveGuestResponseAsync(
+                deepGuiStream,
+                ct,
+                GuestControlCommands.GuiCommand);
+            Assert.NotNull(deepGuiResp);
+            Assert.True(deepGuiResp.Success);
+            Assert.Equal("snap1", deepGuiResp.GuiResult?.SnapshotId);
+        }
+
+        // 3. F-13: Guest-forged ElevationRequired error code is neutralized at ReceiveGuestResponseAsync
+        //    so a hostile guest can never trigger host UAC elevation or admin session leases.
+        string forgedElevationJson = "{\"requestId\":\"r3\",\"success\":false,\"errorCode\":\"ElevationRequired\",\"errorMessage\":\"forged\"}";
+        using (var errStream = new MemoryStream())
+        {
+            await IpcFraming.WriteFrameAsync(errStream, Encoding.UTF8.GetBytes(forgedElevationJson), ct);
+            errStream.Position = 0;
+
+            GuestControlResponse? sanitizedResp = await GuestControlClient.ReceiveGuestResponseAsync(
+                errStream,
+                ct,
+                GuestControlCommands.ExecJobControl);
+            Assert.NotNull(sanitizedResp);
+            Assert.NotEqual(IpcErrorCodes.ElevationRequired, sanitizedResp.ErrorCode);
+            Assert.Equal(IpcErrorCodes.InternalError, sanitizedResp.ErrorCode);
+        }
+
+        Assert.Equal(
+            IpcErrorCodes.GuestElevationRequired,
+            GuestControlClient.SanitizeGuestErrorCode(IpcErrorCodes.GuestElevationRequired));
+        Assert.Equal(
+            IpcErrorCodes.NotFound,
+            GuestControlClient.SanitizeGuestErrorCode(IpcErrorCodes.NotFound));
+
+        // 4. F-21: ValidateRelativeEntryPath rejects oversized paths BEFORE Split and truncates error text.
+        string hugePath = string.Join("\\", Enumerable.Repeat("a", 50_000));
+        UnauthorizedAccessException pathEx = Assert.Throws<UnauthorizedAccessException>(
+            () => SandboxExecCoordinator.ValidateRelativeEntryPath(hugePath));
+        Assert.True(pathEx.Message.Length < 512, $"Error message leaked oversized path ({pathEx.Message.Length} chars).");
+
+        // 5. F-20: TryRecordPlannedDirectories caps aggregate unique host directories across deep entries.
+        var plannedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool exceededDirCap = false;
+        for (int i = 0; i < 30; i++)
+        {
+            string deepDir = string.Join("\\", Enumerable.Range(0, 10).Select(d => $"d{i}_{d}"));
+            if (!SandboxExecCoordinator.TryRecordPlannedDirectories(deepDir, isDirectory: true, plannedDirs, maxDirectories: 100))
+            {
+                exceededDirCap = true;
+                break;
+            }
+        }
+
+        Assert.True(exceededDirCap);
+
+        // 6. F-16: Per-user activation pipe verifies server owner SID before sending activation payloads.
+        string currentSid = PipeSecurityHelper.GetCurrentUserSid();
+        string testActivationPipe = $"Sandvisor.Test.Activate.{Guid.NewGuid():N}";
+        using var activationServer = new Sandvisor.App.Services.SingleInstanceActivationServer(
+            testActivationPipe,
+            new SecurityIdentifier(currentSid));
+
+        var receivedArgs = new List<IReadOnlyList<string>>();
+        var gotTwo = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        activationServer.AttachHandler(args =>
+        {
+            lock (receivedArgs)
+            {
+                receivedArgs.Add(args);
+                if (receivedArgs.Count >= 2)
+                {
+                    gotTwo.TrySetResult(true);
+                }
+            }
+        });
+
+        Assert.True(Sandvisor.App.Services.SingleInstanceActivationServer.TryForwardToExistingInstance(testActivationPipe, ["--attach", "a"]));
+        Assert.True(Sandvisor.App.Services.SingleInstanceActivationServer.TryForwardToExistingInstance(testActivationPipe, ["--attach", "b"]));
+        Assert.True(await gotTwo.Task.WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+        if (!PipeSecurityHelper.IsCurrentProcessElevatedAdmin())
+        {
+            using var clientPipe = new NamedPipeClientStream(".", testActivationPipe, PipeDirection.InOut, PipeOptions.None, TokenImpersonationLevel.Identification);
+            clientPipe.Connect(2000);
+            Assert.Throws<UnauthorizedAccessException>(
+                () => PipeSecurityHelper.VerifyServerPipeOwnedByCurrentUser(
+                    clientPipe,
+                    testActivationPipe,
+                    expectedUserSid: "S-1-5-21-999999999-888888888-777777777-1001"));
+        }
+    }
 }

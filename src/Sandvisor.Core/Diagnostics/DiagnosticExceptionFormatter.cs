@@ -52,10 +52,173 @@ public static class DiagnosticExceptionFormatter
             return string.Empty;
         }
 
-        return text.Replace("\r\n", "\\n", StringComparison.Ordinal)
+        string singleLine = text.Replace("\r\n", "\\n", StringComparison.Ordinal)
             .Replace('\r', ' ')
-            .Replace('\n', ' ')
-            .Trim();
+            .Replace('\n', ' ');
+        return SanitizeTerminalAndDisplayText(singleLine, preserveNewLines: false).Trim();
+    }
+
+    /// <summary>
+    /// Neutralizes untrusted terminal control sequences (ANSI CSI/OSC/ESC), C0/C1 control
+    /// characters, and Unicode bidirectional override/isolate format characters while preserving
+    /// normal UTF-8 and CJK text. Intended strictly for human-readable display, log, and plain-text
+    /// manifest sinks—never for mutating raw forensic database records or structured JSON output.
+    /// </summary>
+    public static string SanitizeTerminalAndDisplayText(string? text, bool preserveNewLines = false)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return string.Empty;
+        }
+
+        bool needsSanitization = false;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (IsUnsafeDisplayChar(c, preserveNewLines))
+            {
+                needsSanitization = true;
+                break;
+            }
+        }
+
+        if (!needsSanitization)
+        {
+            return text;
+        }
+
+        var sb = new StringBuilder(text.Length);
+        int index = 0;
+        while (index < text.Length)
+        {
+            char c = text[index];
+            if (c == '\x1B')
+            {
+                index = SkipAnsiEscapeSequence(text, index);
+                continue;
+            }
+
+            if (c is '\r' or '\n')
+            {
+                if (preserveNewLines)
+                {
+                    sb.Append(c);
+                }
+                else
+                {
+                    sb.Append(' ');
+                }
+
+                index++;
+                continue;
+            }
+
+            if (c == '\t')
+            {
+                sb.Append(' ');
+                index++;
+                continue;
+            }
+
+            if (IsUnsafeDisplayChar(c, preserveNewLines: false))
+            {
+                index++;
+                continue;
+            }
+
+            sb.Append(c);
+            index++;
+        }
+
+        return sb.ToString();
+    }
+
+    private static bool IsUnsafeDisplayChar(char c, bool preserveNewLines)
+    {
+        if (c == '\x1B' || c == '\x7F')
+        {
+            return true;
+        }
+
+        if (c < 0x20)
+        {
+            if (preserveNewLines && (c is '\r' or '\n'))
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        if (c is >= '\u0080' and <= '\u009F')
+        {
+            return true;
+        }
+
+        // Unicode bidirectional override / isolate / directional mark controls.
+        return c is '\u061C'
+            or '\u200E'
+            or '\u200F'
+            or (>= '\u202A' and <= '\u202E')
+            or (>= '\u2066' and <= '\u2069');
+    }
+
+    private static int SkipAnsiEscapeSequence(string text, int escIndex)
+    {
+        int i = escIndex + 1;
+        if (i >= text.Length)
+        {
+            return i;
+        }
+
+        char next = text[i];
+        if (next == '[')
+        {
+            // CSI sequence: ESC [ <parameter/intermediate bytes 0x20..0x3F>* <final byte 0x40..0x7E>
+            i++;
+            while (i < text.Length && text[i] is >= '\u0020' and <= '\u003F')
+            {
+                i++;
+            }
+
+            if (i < text.Length && text[i] is >= '\u0040' and <= '\u007E')
+            {
+                i++;
+            }
+
+            return i;
+        }
+
+        if (next == ']')
+        {
+            // OSC sequence: ESC ] ... (BEL 0x07 or ST ESC \)
+            i++;
+            int maxScan = Math.Min(text.Length, i + 4096);
+            while (i < maxScan)
+            {
+                if (text[i] == '\u0007')
+                {
+                    return i + 1;
+                }
+
+                if (text[i] == '\x1B' && i + 1 < text.Length && text[i + 1] == '\\')
+                {
+                    return i + 2;
+                }
+
+                i++;
+            }
+
+            return i;
+        }
+
+        // 2-byte escape sequence (e.g., ESC c, ESC 7, ESC =).
+        if (next is >= '\u0020' and <= '\u007E')
+        {
+            return i + 1;
+        }
+
+        return i;
     }
 
     public static string TruncateSingleLine(string text, int maxChars)

@@ -553,19 +553,252 @@ internal sealed partial class GuestControlClient
         return true;
     }
 
+    private const int MaxGuestErrorCodeChars = 64;
+    private const int MaxGuestJsonDepth = 64;
+    private const int MaxLightweightGuestResponseBytes = 256 * 1024;
+    private const int MaxLightweightJsonContainers = 512;
+    private const int MaxLightweightJsonProperties = 4_096;
+    private const int MaxLightweightArrayElements = 256;
+    private const int MaxBulkJsonContainers = 25_000;
+    private const int MaxBulkJsonProperties = 200_000;
+    private const int MaxBulkArrayElements = 12_000;
+    // Allow slightly higher bulk ceilings specifically for GetTelemetry so a resumed
+    // hibernated .vmrs running a pre-update GuestAgent (up to 20,000 events/category
+    // before hot-update pagination kicks in) never livelocks telemetry polling.
+    private const int MaxTelemetryJsonContainers = 45_000;
+    private const int MaxTelemetryJsonProperties = 450_000;
+    private const int MaxTelemetryArrayElements = 24_000;
+
+    private static readonly HashSet<string> s_allowedGuestErrorCodes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        IpcErrorCodes.AccessDenied,
+        IpcErrorCodes.NotFound,
+        IpcErrorCodes.PreconditionFailed,
+        IpcErrorCodes.InvalidArgument,
+        IpcErrorCodes.Conflict,
+        IpcErrorCodes.Timeout,
+        IpcErrorCodes.PayloadTooLarge,
+        IpcErrorCodes.OperationCanceled,
+        IpcErrorCodes.GuiSessionNotActive,
+        IpcErrorCodes.ClipboardPolicyConflict,
+        IpcErrorCodes.StaleElementRef,
+        IpcErrorCodes.GuiHelperUnavailable,
+        IpcErrorCodes.FocusFailed,
+        IpcErrorCodes.DesktopLocked,
+        IpcErrorCodes.GuestElevationRequired,
+        IpcErrorCodes.InternalError,
+        "ExecStartFailed",
+        "ExecFailed",
+        "CopyFailed",
+    };
+
+    private static readonly HashSet<string> s_heavyTopLevelResponseProperties = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "telemetry",
+        "pathInspect",
+        "contentBase64",
+        "diagnosticsLog",
+        "guiResult",
+        "installedSoftwareScan",
+    };
+
+    /// <summary>
+    /// Validates and allowlists error codes received from the untrusted GuestAgent so a hostile
+    /// guest can never forge host control-plane codes (such as <see cref="IpcErrorCodes.ElevationRequired"/>)
+    /// to trigger host UAC prompts or admin session leases.
+    /// </summary>
+    internal static string? SanitizeGuestErrorCode(string? rawErrorCode, string? fallbackCode = null)
+    {
+        if (string.IsNullOrWhiteSpace(rawErrorCode))
+        {
+            return fallbackCode;
+        }
+
+        string trimmed = rawErrorCode.Trim();
+        if (trimmed.Length > MaxGuestErrorCodeChars)
+        {
+            return fallbackCode ?? IpcErrorCodes.InternalError;
+        }
+
+        if (s_allowedGuestErrorCodes.TryGetValue(trimmed, out string? canonical))
+        {
+            return canonical;
+        }
+
+        return fallbackCode ?? IpcErrorCodes.InternalError;
+    }
+
+    internal static void ValidateGuestControlResponseJson(ReadOnlySpan<byte> utf8Payload, string? command)
+    {
+        bool allowBulkContainers = command is GuestControlCommands.GetTelemetry
+            or GuestControlCommands.InspectPath
+            or GuestControlCommands.ExecJobControl
+            or GuestControlCommands.ScanInstalledSoftware
+            or GuestControlCommands.GuiCommand;
+
+        bool allowHeavyTopLevelProperties = allowBulkContainers
+            || command is GuestControlCommands.ReadFile
+                or GuestControlCommands.GetDiagnostics;
+
+        bool isTelemetry = command is GuestControlCommands.GetTelemetry;
+        int maxContainers = isTelemetry
+            ? MaxTelemetryJsonContainers
+            : allowBulkContainers ? MaxBulkJsonContainers : MaxLightweightJsonContainers;
+        int maxProperties = isTelemetry
+            ? MaxTelemetryJsonProperties
+            : allowBulkContainers ? MaxBulkJsonProperties : MaxLightweightJsonProperties;
+        int maxArrayElements = isTelemetry
+            ? MaxTelemetryArrayElements
+            : allowBulkContainers ? MaxBulkArrayElements : MaxLightweightArrayElements;
+
+        var options = new JsonReaderOptions
+        {
+            MaxDepth = MaxGuestJsonDepth,
+            AllowTrailingCommas = false,
+            CommentHandling = JsonCommentHandling.Disallow,
+        };
+
+        var reader = new Utf8JsonReader(utf8Payload, options);
+        int totalContainers = 0;
+        int totalProperties = 0;
+        Span<int> arrayElementCounts = stackalloc int[MaxGuestJsonDepth + 2];
+        Span<bool> containerIsArray = stackalloc bool[MaxGuestJsonDepth + 2];
+        int depth = 0;
+        bool rejectNextHeavyTopLevelValue = false;
+
+        try
+        {
+            while (reader.Read())
+            {
+                JsonTokenType token = reader.TokenType;
+
+                if (rejectNextHeavyTopLevelValue)
+                {
+                    rejectNextHeavyTopLevelValue = false;
+                    if (token != JsonTokenType.Null)
+                    {
+                        throw new InvalidDataException(
+                            $"GuestAgent response for lightweight command '{command}' unexpectedly included a bulky payload property.");
+                    }
+                }
+
+                bool isValueStart = token is JsonTokenType.StartObject
+                    or JsonTokenType.StartArray
+                    or JsonTokenType.String
+                    or JsonTokenType.Number
+                    or JsonTokenType.True
+                    or JsonTokenType.False
+                    or JsonTokenType.Null;
+
+                if (isValueStart && depth > 0 && containerIsArray[depth - 1])
+                {
+                    int nextCount = ++arrayElementCounts[depth - 1];
+                    if (nextCount > maxArrayElements)
+                    {
+                        throw new InvalidDataException(
+                            $"GuestAgent JSON response exceeded maximum array element count ({maxArrayElements}) for command '{command ?? "unknown"}'.");
+                    }
+                }
+
+                switch (token)
+                {
+                    case JsonTokenType.StartObject:
+                    case JsonTokenType.StartArray:
+                        if (++totalContainers > maxContainers)
+                        {
+                            throw new InvalidDataException(
+                                $"GuestAgent JSON response exceeded maximum container count ({maxContainers}) for command '{command ?? "unknown"}'.");
+                        }
+
+                        if (depth >= MaxGuestJsonDepth)
+                        {
+                            throw new InvalidDataException(
+                                $"GuestAgent JSON response exceeded maximum nesting depth ({MaxGuestJsonDepth}).");
+                        }
+
+                        containerIsArray[depth] = token == JsonTokenType.StartArray;
+                        arrayElementCounts[depth] = 0;
+                        depth++;
+                        break;
+
+                    case JsonTokenType.EndObject:
+                    case JsonTokenType.EndArray:
+                        if (depth > 0)
+                        {
+                            depth--;
+                        }
+
+                        break;
+
+                    case JsonTokenType.PropertyName:
+                        if (++totalProperties > maxProperties)
+                        {
+                            throw new InvalidDataException(
+                                $"GuestAgent JSON response exceeded maximum property count ({maxProperties}) for command '{command ?? "unknown"}'.");
+                        }
+
+                        if (!allowHeavyTopLevelProperties && depth == 1)
+                        {
+                            string? propName = reader.GetString();
+                            if (propName is not null && s_heavyTopLevelResponseProperties.Contains(propName))
+                            {
+                                rejectNextHeavyTopLevelValue = true;
+                            }
+                        }
+
+                        break;
+                }
+            }
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidDataException($"GuestAgent returned malformed JSON: {ex.Message}", ex);
+        }
+    }
+
+    private static int GetMaxFrameSizeForGuestCommand(string? command)
+    {
+        return command is GuestControlCommands.GetTelemetry
+            or GuestControlCommands.ReadFile
+            or GuestControlCommands.GetDiagnostics
+            or GuestControlCommands.InspectPath
+            or GuestControlCommands.ExecJobControl
+            or GuestControlCommands.ScanInstalledSoftware
+            or GuestControlCommands.GuiCommand
+            ? IpcFraming.MaxFrameSizeBytes
+            : MaxLightweightGuestResponseBytes;
+    }
+
     internal static async Task<GuestControlResponse?> ReceiveGuestResponseAsync(
         Stream stream,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? command = null)
     {
         try
         {
-            GuestControlResponse? response = await IpcFraming.ReceiveAsync(
+            int maxFrameBytes = GetMaxFrameSizeForGuestCommand(command);
+            GuestControlResponse? response = await IpcFraming.ReceiveValidatedAsync(
                 stream,
                 SandvisorIpcJsonContext.Default.GuestControlResponse,
+                maxFrameBytes,
+                payload => ValidateGuestControlResponseJson(payload, command),
                 cancellationToken).ConfigureAwait(false);
-            if (response is not null && response.ErrorMessage is { Length: > MaxGuestErrorMessageChars })
+            if (response is not null)
             {
-                response = response with { ErrorMessage = response.ErrorMessage[..MaxGuestErrorMessageChars] };
+                string? safeMessage = response.ErrorMessage is { Length: > MaxGuestErrorMessageChars }
+                    ? response.ErrorMessage[..MaxGuestErrorMessageChars]
+                    : response.ErrorMessage;
+                string? safeErrorCode = SanitizeGuestErrorCode(response.ErrorCode);
+
+                if (!ReferenceEquals(safeMessage, response.ErrorMessage)
+                    || !string.Equals(safeErrorCode, response.ErrorCode, StringComparison.Ordinal))
+                {
+                    response = response with
+                    {
+                        ErrorMessage = safeMessage,
+                        ErrorCode = safeErrorCode,
+                    };
+                }
             }
 
             return response;
@@ -730,7 +963,8 @@ internal sealed partial class GuestControlClient
 
             GuestControlResponse? response = await ReceiveGuestResponseAsync(
                 stream,
-                timeoutCts.Token).ConfigureAwait(false);
+                timeoutCts.Token,
+                request.Command).ConfigureAwait(false);
 
             if (response is null)
             {
@@ -2125,7 +2359,8 @@ internal sealed partial class GuestControlClient
 
             GuestControlResponse? response = await ReceiveGuestResponseAsync(
                 stream,
-                timeoutCts.Token).ConfigureAwait(false);
+                timeoutCts.Token,
+                request.Command).ConfigureAwait(false);
 
             if (response is null)
             {
@@ -2207,7 +2442,8 @@ internal sealed partial class GuestControlClient
 
             GuestControlResponse? response = await ReceiveGuestResponseAsync(
                 stream,
-                chunkTimeoutCts.Token).ConfigureAwait(false);
+                chunkTimeoutCts.Token,
+                GuestControlCommands.ReceiveFile).ConfigureAwait(false);
 
             if (response is null || !response.Success)
             {
@@ -2291,7 +2527,8 @@ internal sealed partial class GuestControlClient
                     deleteAfterRead,
                     maxBytes,
                     overallTimeout,
-                    cancellationToken).ConfigureAwait(false);
+                    onPeriodicFreeSpaceCheck: () => EnsureHostFreeSpaceReserve(fullDestinationPath, MinHostFreeDiskReserveBytes),
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
             }
 
             File.Move(tempPath, fullDestinationPath, overwrite: true);
@@ -2310,6 +2547,7 @@ internal sealed partial class GuestControlClient
         bool deleteAfterRead = false,
         long? maxBytes = null,
         TimeSpan? overallTimeout = null,
+        Action? onPeriodicFreeSpaceCheck = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(guestFilePath);
@@ -2332,6 +2570,7 @@ internal sealed partial class GuestControlClient
                 overallCts.Token).ConfigureAwait(false);
 
             long offset = 0;
+            long nextFreeSpaceCheckAt = FreeSpaceCheckIntervalBytes;
 
             while (true)
             {
@@ -2357,7 +2596,8 @@ internal sealed partial class GuestControlClient
 
                 GuestControlResponse? response = await ReceiveGuestResponseAsync(
                     stream,
-                    chunkTimeoutCts.Token).ConfigureAwait(false);
+                    chunkTimeoutCts.Token,
+                    GuestControlCommands.ReadFile).ConfigureAwait(false);
 
                 if (response is null || !response.Success)
                 {
@@ -2373,6 +2613,12 @@ internal sealed partial class GuestControlClient
                     {
                         throw new IOException(
                             $"Guest file '{guestFilePath}' exceeded the maximum allowed transfer limit ({effectiveMaxBytes} bytes).");
+                    }
+
+                    if (onPeriodicFreeSpaceCheck is not null && offset + chunk.Length >= nextFreeSpaceCheckAt)
+                    {
+                        onPeriodicFreeSpaceCheck();
+                        nextFreeSpaceCheckAt = offset + chunk.Length + FreeSpaceCheckIntervalBytes;
                     }
 
                     await destinationStream.WriteAsync(chunk, overallCts.Token).ConfigureAwait(false);
@@ -2719,7 +2965,8 @@ internal sealed partial class GuestControlClient
 
                 response = await ReceiveGuestResponseAsync(
                     controlStream,
-                    chunkTimeoutCts.Token).ConfigureAwait(false);
+                    chunkTimeoutCts.Token,
+                    GuestControlCommands.ReceiveFile).ConfigureAwait(false);
             }
             catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
             {
@@ -2811,7 +3058,8 @@ internal sealed partial class GuestControlClient
 
                 GuestControlResponse? response = await ReceiveGuestResponseAsync(
                     controlStream,
-                    chunkTimeoutCts.Token).ConfigureAwait(false);
+                    chunkTimeoutCts.Token,
+                    GuestControlCommands.ReadFile).ConfigureAwait(false);
 
                 if (response is null)
                 {

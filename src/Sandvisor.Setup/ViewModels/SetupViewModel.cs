@@ -54,6 +54,7 @@ public sealed partial class SetupViewModel : ObservableObject
         InstallDirectory = options.UninstallTargetDir
             ?? options.InstallDirOverride
             ?? _existingInstall.InstallLocation
+            ?? InstallerEngine.TryGetRegisteredServiceInstallDirectory()
             ?? InstallerEngine.DefaultInstallDirectory;
 
         RefreshPrerequisites(force: true);
@@ -287,7 +288,8 @@ public sealed partial class SetupViewModel : ObservableObject
             CreateShortcuts: CreateShortcuts,
             PayloadDirectory: _options.PayloadDirectory,
             CreateDesktopShortcut: CreateShortcuts && !_options.NoDesktopShortcut,
-            EnableAutoStart: !_options.NoAutoStart);
+            EnableAutoStart: !_options.NoAutoStart,
+            PersistMachineWideContextMenuOptOut: !InstallContextMenu);
 
         var progress = new Progress<SetupProgress>(report =>
         {

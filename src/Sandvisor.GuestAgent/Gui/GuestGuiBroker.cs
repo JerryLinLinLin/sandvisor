@@ -872,7 +872,7 @@ internal sealed class GuestGuiBroker : IAsyncDisposable
                     return new GuestControlResponse(
                         requestId,
                         Success: false,
-                        ErrorCode: IpcErrorCodes.ElevationRequired,
+                        ErrorCode: IpcErrorCodes.GuestElevationRequired,
                         ErrorMessage: "Guest session user does not have an elevated token for --elevated.");
                 }
             }
@@ -925,7 +925,7 @@ internal sealed class GuestGuiBroker : IAsyncDisposable
                         return new GuestControlResponse(
                             requestId,
                             Success: false,
-                            ErrorCode: IpcErrorCodes.ElevationRequired,
+                            ErrorCode: IpcErrorCodes.GuestElevationRequired,
                             ErrorMessage: "Launch target requires elevation; re-run 'gui launch' with --elevated.");
                     }
                     catch (Win32Exception ex) when (ex.NativeErrorCode is ErrorElevationRequired
