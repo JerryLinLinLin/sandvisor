@@ -395,5 +395,9 @@
   "Activity.SoftwareJobCompletedWithErrors": "Finished updating software in {0} with errors",
   "Activity.SoftwareJobAutoSealedDetail": "Template finalized and locked",
   "Activity.SoftwareJobCanceled": "Canceled software update on {0}",
-  "Activity.SoftwareJobFailed": "Software update failed on {0}"
+  "Activity.SoftwareJobFailed": "Software update failed on {0}",
+  "ServiceErr.InvalidResourceName": "Name cannot be empty, contain control characters, or exceed {0} characters.",
+  "Activity.SandboxRenamed": "Renamed {0} to {1}",
+  "Activity.TemplateRenamed": "Renamed template {0} to {1}",
+  "Activity.BaseImageRenamed": "Renamed base image {0} to {1}"
 }

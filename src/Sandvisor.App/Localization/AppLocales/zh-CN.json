@@ -74,7 +74,6 @@
   "Sandboxes.StatusRestoringSnapshot": "正在还原快照…",
   "Sandboxes.StatusCompacting": "正在压缩磁盘…",
   "Sandboxes.StatusDeleting": "正在删除…",
-  "Sandboxes.NameLabel": "名称",
   "Sandboxes.TemplateLabel": "软件模板",
   "Sandboxes.BorderAccentLabel": "窗口边框",
   "Sandboxes.PinOnHome": "固定到主页",
@@ -1061,5 +1060,9 @@
   "SoftwareStore.ToastCompletedSealedBody": "软件安装已完成，模板已自动锁定并可供使用。",
   "SoftwareStore.ToastReadyForDesktopBody": "软件安装已完成，点击打开编辑桌面。",
   "SoftwareStore.ToastFailedTitleFormat": "{0} 软件更新出现异常",
-  "SoftwareStore.ToastFailedBody": "部分软件包未能完成安装，点击查看详情。"
+  "SoftwareStore.ToastFailedBody": "部分软件包未能完成安装，点击查看详情。",
+  "Common.RenameTooltip": "点击重命名",
+  "Common.RenameConfirmTooltip": "保存 (Enter)",
+  "Common.RenameEmptyError": "名称不能为空",
+  "Common.RenamedStatus": "已重命名为 {0}"
 }

@@ -64,14 +64,17 @@ public static class IpcCommandNames
     public const string BuildBaseImage = "BuildBaseImage";
     public const string GetBuildProgress = "GetBuildProgress";
     public const string DeleteBaseImage = "DeleteBaseImage";
+    public const string RenameBaseImage = "RenameBaseImage";
     public const string CreateTemplate = "CreateTemplate";
     public const string GetTemplateBuildProgress = "GetTemplateBuildProgress";
     public const string CancelTemplateBuild = "CancelTemplateBuild";
     public const string CloneTemplate = "CloneTemplate";
+    public const string RenameTemplate = "RenameTemplate";
     public const string StartTemplateMaintenance = "StartTemplateMaintenance";
     public const string SealTemplate = "SealTemplate";
     public const string DeleteTemplate = "DeleteTemplate";
     public const string UpsertSandbox = "UpsertSandbox";
+    public const string RenameSandbox = "RenameSandbox";
     public const string DeleteSandbox = "DeleteSandbox";
     public const string LaunchSandbox = "LaunchSandbox";
     public const string StopSandbox = "StopSandbox";

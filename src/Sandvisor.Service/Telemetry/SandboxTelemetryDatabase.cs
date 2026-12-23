@@ -157,6 +157,28 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         }
     }
 
+    public void UpdateSandboxName(string sandboxName)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxName))
+        {
+            return;
+        }
+
+        string trimmed = sandboxName.Trim();
+        lock (_syncLock)
+        {
+            if (_disposed || string.Equals(_sandboxName, trimmed, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            _sandboxName = trimmed;
+            using SqliteTransaction tx = _connection.BeginTransaction();
+            UpsertMetaLocked(tx, MetaKeySandboxName, _sandboxName);
+            tx.Commit();
+        }
+    }
+
     public string? OwnerSid
     {
         get

@@ -10,6 +10,7 @@ public static class IpcCommands
     public const string RestartSandbox = IpcCommandNames.RestartSandbox;
     public const string SaveSandboxState = IpcCommandNames.SaveSandboxState;
     public const string SaveSandbox = IpcCommandNames.UpsertSandbox;
+    public const string RenameSandbox = IpcCommandNames.RenameSandbox;
     public const string DeleteSandbox = IpcCommandNames.DeleteSandbox;
     public const string CreateSnapshot = IpcCommandNames.CreateSnapshot;
     public const string RollbackSnapshot = IpcCommandNames.RollbackSnapshot;
@@ -19,12 +20,14 @@ public static class IpcCommands
     public const string GetTemplateBuildProgress = IpcCommandNames.GetTemplateBuildProgress;
     public const string CancelTemplateBuild = IpcCommandNames.CancelTemplateBuild;
     public const string CloneTemplate = IpcCommandNames.CloneTemplate;
+    public const string RenameTemplate = IpcCommandNames.RenameTemplate;
     public const string StartTemplateMaintenance = IpcCommandNames.StartTemplateMaintenance;
     public const string SealTemplate = IpcCommandNames.SealTemplate;
     public const string DeleteTemplate = IpcCommandNames.DeleteTemplate;
     public const string InspectIso = IpcCommandNames.InspectIso;
     public const string BuildBaseImage = IpcCommandNames.BuildBaseImage;
     public const string GetBuildProgress = IpcCommandNames.GetBuildProgress;
+    public const string RenameBaseImage = IpcCommandNames.RenameBaseImage;
     public const string DeleteBaseImage = IpcCommandNames.DeleteBaseImage;
     public const string UpdateNetworkAcl = IpcCommandNames.UpdateNetworkAcl;
     public const string EnumerateHostAdapters = IpcCommandNames.EnumerateHostAdapters;

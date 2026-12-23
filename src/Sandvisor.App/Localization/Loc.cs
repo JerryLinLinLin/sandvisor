@@ -188,7 +188,6 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string SandboxesStatusRestoringSnapshot => GetApp("Sandboxes.StatusRestoringSnapshot");
     public string SandboxesStatusCompacting => GetApp("Sandboxes.StatusCompacting");
     public string SandboxesStatusDeleting => GetApp("Sandboxes.StatusDeleting");
-    public string SandboxesNameLabel => GetApp("Sandboxes.NameLabel");
     public string SandboxesTemplateLabel => GetApp("Sandboxes.TemplateLabel");
     public string SandboxesBorderAccentLabel => GetApp("Sandboxes.BorderAccentLabel");
     public string SandboxesPinOnHome => GetApp("Sandboxes.PinOnHome");
@@ -1050,6 +1049,10 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string SoftwareStoreViewProgressTooltip => GetApp("SoftwareStore.ViewProgressTooltip");
     public string SoftwareStoreViewInventoryOrCloneTooltip => GetApp("SoftwareStore.ViewInventoryOrCloneTooltip");
     public string SoftwareStoreRdpClosedWhileInstallingToast => GetApp("SoftwareStore.RdpClosedWhileInstallingToast");
+
+    public string CommonRenameTooltip => GetApp("Common.RenameTooltip");
+    public string CommonRenameConfirmTooltip => GetApp("Common.RenameConfirmTooltip");
+    public string CommonRenameEmptyError => GetApp("Common.RenameEmptyError");
 
     public static bool HasAppKey(string? key) => AppStrings.HasKey(key);
 

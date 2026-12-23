@@ -33,6 +33,7 @@ internal sealed partial class SandboxStorageCoordinator
     private TemplateSoftwareIconStore? _templateIconStore;
     private Func<string, bool>? _hasActiveSoftwareJob;
     private Func<SoftwareTemplateRecord, ActiveSandboxSession, CancellationToken, Task<SoftwareTemplateRecord>>? _scanInventoryBeforeSealAsync;
+    private Action<string, string>? _renameSandboxTelemetry;
 
     public SandboxStorageCoordinator(
         SandvisorConfigStore configStore,
@@ -77,6 +78,382 @@ internal sealed partial class SandboxStorageCoordinator
         _templateIconStore = templateIconStore;
         _hasActiveSoftwareJob = hasActiveSoftwareJob;
         _scanInventoryBeforeSealAsync = scanInventoryBeforeSealAsync;
+    }
+
+    public void AttachTelemetryRename(Action<string, string> renameSandboxTelemetry)
+    {
+        ArgumentNullException.ThrowIfNull(renameSandboxTelemetry);
+        _renameSandboxTelemetry = renameSandboxTelemetry;
+    }
+
+    public async Task<IpcResponse> HandleRenameBaseImageAsync(
+        string requestId,
+        string? baseImageId,
+        string? rawName,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(baseImageId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"),
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        string trimmedBaseImageId = baseImageId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedBaseImageId))
+        {
+            return InvalidResourceIdResponse(requestId, trimmedBaseImageId);
+        }
+
+        if (!ResourceNameValidator.TryNormalize(rawName, out string normalizedName))
+        {
+            return InvalidResourceNameResponse(requestId);
+        }
+
+        BaseImageRecord? existing = await _configStore
+            .GetBaseImageAsync(trimmedBaseImageId, cancellationToken)
+            .ConfigureAwait(false);
+        if (existing is null)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.BaseImageNotFound", trimmedBaseImageId),
+                ErrorCode: IpcErrorCodes.NotFound);
+        }
+
+        if (GuestEnvironmentCompatibility.IsBaseImageOutdated(existing))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.BaseImageOutdated", existing.Name),
+                ErrorCode: IpcErrorCodes.PreconditionFailed);
+        }
+
+        string previousName = existing.Name;
+        BaseImageRecord updated;
+        if (string.Equals(previousName, normalizedName, StringComparison.Ordinal))
+        {
+            updated = existing;
+        }
+        else
+        {
+            BaseImageRecord? persisted = await _configStore
+                .TryUpdateBaseImageAsync(
+                    trimmedBaseImageId,
+                    current => current with { Name = normalizedName },
+                    cancellationToken)
+                .ConfigureAwait(false);
+            if (persisted is null)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.BaseImageNotFound", trimmedBaseImageId),
+                    ErrorCode: IpcErrorCodes.NotFound);
+            }
+
+            updated = persisted;
+        }
+
+        if (!string.Equals(previousName, normalizedName, StringComparison.Ordinal))
+        {
+            _activityLog?.Record(
+                ActivityCategory.Image,
+                ActivitySeverity.Info,
+                SandvisorLocalizer.Format("Activity.BaseImageRenamed", previousName, normalizedName),
+                targetId: updated.Id,
+                titleKey: "Activity.BaseImageRenamed",
+                titleArgs: [previousName, normalizedName],
+                diagnosticTrace: $"baseImageId={updated.Id}\noldName={previousName}\nnewName={normalizedName}",
+                isPublicSystemEvent: true);
+        }
+
+        SandvisorStateDocument updatedState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            State: updatedState,
+            BaseImage: updated);
+    }
+
+    public async Task<IpcResponse> HandleRenameTemplateAsync(
+        string requestId,
+        string? templateId,
+        string? rawName,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(templateId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"),
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        string trimmedTemplateId = templateId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedTemplateId))
+        {
+            return InvalidResourceIdResponse(requestId, trimmedTemplateId);
+        }
+
+        if (!ResourceNameValidator.TryNormalize(rawName, out string normalizedName))
+        {
+            return InvalidResourceNameResponse(requestId);
+        }
+
+        SemaphoreSlim templateLock = _runtime.GetTemplateLock(trimmedTemplateId);
+        string maintenanceSandboxId = SandboxRuntimeCoordinator.GetMaintenanceSandboxId(trimmedTemplateId);
+        SemaphoreSlim maintenanceLock = _runtime.GetSandboxLock(maintenanceSandboxId);
+
+        await templateLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await maintenanceLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+                SoftwareTemplateRecord? existing = FindTemplate(state, trimmedTemplateId);
+                if (existing is null)
+                {
+                    return new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", trimmedTemplateId),
+                        ErrorCode: IpcErrorCodes.NotFound);
+                }
+
+                if (GuestEnvironmentCompatibility.IsTemplateOutdated(state, existing))
+                {
+                    return new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateOutdated", existing.Name),
+                        ErrorCode: IpcErrorCodes.PreconditionFailed);
+                }
+
+                if (_hasActiveSoftwareJob?.Invoke(existing.Id) == true)
+                {
+                    return new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateSoftwareJobBlockingAction", existing.Name),
+                        ErrorCode: IpcErrorCodes.Conflict);
+                }
+
+                string previousName = existing.Name;
+                SoftwareTemplateRecord updated = string.Equals(previousName, normalizedName, StringComparison.Ordinal)
+                    ? existing
+                    : await _configStore
+                        .UpsertTemplateAsync(
+                            existing with
+                            {
+                                Name = normalizedName,
+                                UpdatedAtUtc = DateTimeOffset.UtcNow,
+                            },
+                            cancellationToken)
+                        .ConfigureAwait(false);
+
+                _warmStandbyPool.UpdateTemplateName(updated.Id, normalizedName);
+
+                if (_runtime.TryGetRunningSession(maintenanceSandboxId, out ActiveSandboxSession? maintSession)
+                    && maintSession is not null)
+                {
+                    await maintSession.SessionLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        maintSession.Name = $"{normalizedName} (Editor)";
+                    }
+                    finally
+                    {
+                        maintSession.SessionLock.Release();
+                    }
+                }
+
+                if (!string.Equals(previousName, normalizedName, StringComparison.Ordinal))
+                {
+                    _activityLog?.Record(
+                        ActivityCategory.Template,
+                        ActivitySeverity.Info,
+                        SandvisorLocalizer.Format("Activity.TemplateRenamed", previousName, normalizedName),
+                        targetId: updated.Id,
+                        titleKey: "Activity.TemplateRenamed",
+                        titleArgs: [previousName, normalizedName],
+                        diagnosticTrace: $"templateId={updated.Id}\nbaseImageId={updated.BaseImageId}\noldName={previousName}\nnewName={normalizedName}",
+                        isPublicSystemEvent: true);
+                }
+
+                SandvisorStateDocument updatedState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+                return new IpcResponse(
+                    RequestId: requestId,
+                    Success: true,
+                    State: updatedState,
+                    Template: updated);
+            }
+            finally
+            {
+                maintenanceLock.Release();
+            }
+        }
+        finally
+        {
+            templateLock.Release();
+        }
+    }
+
+    public async Task<IpcResponse> HandleRenameSandboxAsync(
+        string requestId,
+        string? sandboxId,
+        string? rawName,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"),
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        string trimmedSandboxId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedSandboxId) || IsReservedMaintenanceId(trimmedSandboxId))
+        {
+            return InvalidResourceIdResponse(requestId, trimmedSandboxId);
+        }
+
+        if (!ResourceNameValidator.TryNormalize(rawName, out string normalizedName))
+        {
+            return InvalidResourceNameResponse(requestId);
+        }
+
+        SemaphoreSlim sandboxLock = _runtime.GetSandboxLock(trimmedSandboxId);
+        await sandboxLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+            SandboxProfile? existing = FindSandbox(state, trimmedSandboxId);
+            bool isRunning = _runtime.TryGetRunningSession(trimmedSandboxId, out ActiveSandboxSession? runningSession)
+                && runningSession is not null;
+
+            if (isRunning && runningSession!.IsTemplateMaintenance)
+            {
+                return InvalidResourceIdResponse(requestId, trimmedSandboxId);
+            }
+
+            if (existing is null && !isRunning)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedSandboxId),
+                    ErrorCode: IpcErrorCodes.NotFound);
+            }
+
+            if (isRunning && !IsAuthorizedForSession(caller, runningSession!))
+            {
+                return ElevationRequiredResponse(requestId);
+            }
+
+            if (existing is not null && !IsAuthorizedForSandbox(caller, existing.OwnerSid))
+            {
+                return ElevationRequiredResponse(requestId);
+            }
+
+            if (existing is not null && GuestEnvironmentCompatibility.IsSandboxOutdated(state, existing))
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxOutdated", existing.Name),
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
+            }
+
+            if (existing is null && isRunning)
+            {
+                bool isTransientOutdated = !string.IsNullOrWhiteSpace(runningSession!.TemplateId)
+                    ? GuestEnvironmentCompatibility.IsSandboxOutdated(
+                        state,
+                        BuildTransientSandboxProfile(runningSession, incomingProfile: null))
+                    : !GuestEnvironmentCompatibility.HasAnyCompatibleBaseImage(state);
+                if (isTransientOutdated)
+                {
+                    return new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxOutdated", runningSession.Name),
+                        ErrorCode: IpcErrorCodes.PreconditionFailed);
+                }
+            }
+
+            string previousName = existing?.Name ?? runningSession!.Name;
+            SandboxProfile resultProfile;
+            if (existing is not null)
+            {
+                resultProfile = string.Equals(existing.Name, normalizedName, StringComparison.Ordinal)
+                    ? existing
+                    : await _configStore
+                        .UpsertSandboxAsync(existing with { Name = normalizedName }, cancellationToken)
+                        .ConfigureAwait(false);
+            }
+            else
+            {
+                resultProfile = BuildTransientSandboxProfile(runningSession!, incomingProfile: null) with
+                {
+                    Name = normalizedName,
+                };
+            }
+
+            if (isRunning && runningSession is not null)
+            {
+                await runningSession.SessionLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    runningSession.Name = normalizedName;
+                }
+                finally
+                {
+                    runningSession.SessionLock.Release();
+                }
+
+                if (existing is null)
+                {
+                    resultProfile = BuildTransientSandboxProfile(runningSession, incomingProfile: null);
+                }
+            }
+
+            _renameSandboxTelemetry?.Invoke(trimmedSandboxId, normalizedName);
+
+            if (!string.Equals(previousName, normalizedName, StringComparison.Ordinal))
+            {
+                _activityLog?.Record(
+                    ActivityCategory.Sandbox,
+                    ActivitySeverity.Info,
+                    SandvisorLocalizer.Format("Activity.SandboxRenamed", previousName, normalizedName),
+                    targetId: trimmedSandboxId,
+                    titleKey: "Activity.SandboxRenamed",
+                    titleArgs: [previousName, normalizedName],
+                    diagnosticTrace: $"sandboxId={trimmedSandboxId}\noldName={previousName}\nnewName={normalizedName}\nisRunning={isRunning}\nisTransient={existing is null}",
+                    ownerSid: existing?.OwnerSid ?? runningSession?.OwnerSid);
+            }
+
+            SandvisorStateDocument updatedState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+            return new IpcResponse(
+                RequestId: requestId,
+                Success: true,
+                State: updatedState,
+                Sandbox: resultProfile,
+                LiveAppliedChanges: isRunning ? ["Name"] : null);
+        }
+        finally
+        {
+            sandboxLock.Release();
+        }
     }
 
     public async Task<IpcResponse> HandleDeleteBaseImageAsync(
@@ -817,6 +1194,11 @@ internal sealed partial class SandboxStorageCoordinator
                 ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"));
         }
 
+        if (!ResourceNameValidator.TryNormalize(incomingProfile.Name, out string normalizedIncomingName))
+        {
+            return InvalidResourceNameResponse(requestId);
+        }
+
         string sandboxId = string.IsNullOrWhiteSpace(incomingProfile.Id)
             ? $"sbx-{Guid.NewGuid().ToString("N")[..12]}"
             : incomingProfile.Id.Trim();
@@ -1166,7 +1548,7 @@ internal sealed partial class SandboxStorageCoordinator
                     SandboxProfile normalized = incomingProfile with
                     {
                         Id = sandboxId,
-                        Name = incomingProfile.Name.Trim(),
+                        Name = normalizedIncomingName,
                         TemplateId = template.Id,
                         ActiveVhdxPath = activeVhdxPath,
                         SavedStateFilePath = resolvedSavedStatePath,
@@ -1198,6 +1580,11 @@ internal sealed partial class SandboxStorageCoordinator
                     }
 
                     await _configStore.UpsertSandboxAsync(normalized, cancellationToken).ConfigureAwait(false);
+
+                    if (existing is not null && !string.Equals(existing.Name, normalized.Name, StringComparison.Ordinal))
+                    {
+                        _renameSandboxTelemetry?.Invoke(normalized.Id, normalized.Name);
+                    }
 
                     List<string> liveApplied = [];
                     List<string> restartRequiredFields = [];
@@ -2110,10 +2497,14 @@ internal sealed partial class SandboxStorageCoordinator
     {
         HostEnvironmentService.EnforceCallerAuthorizedForSession(caller, runningSession, IsEffectiveAdmin(caller));
 
+        string nextTransientName = ResourceNameValidator.TryNormalize(incomingProfile.Name, out string normalizedTransientName)
+            ? normalizedTransientName
+            : runningSession.Name;
+
         SandboxProfile targetProfile = incomingProfile with
         {
             Id = runningSession.SandboxId,
-            Name = runningSession.Name,
+            Name = nextTransientName,
             TemplateId = runningSession.TemplateId,
             LifecycleMode = runningSession.LifecycleMode,
             BorderAccentHex = string.IsNullOrWhiteSpace(incomingProfile.BorderAccentHex)
@@ -2138,6 +2529,7 @@ internal sealed partial class SandboxStorageCoordinator
         List<string> liveApplied = [];
         List<string> ignoredRestartFields = [];
 
+        string previousTransientName = runningSession.Name;
         string? vpnWarning = await ApplyRunningSandboxChangesAsync(
             runningSession,
             previousProfile: null,
@@ -2146,6 +2538,11 @@ internal sealed partial class SandboxStorageCoordinator
             liveApplied,
             ignoredRestartFields,
             cancellationToken).ConfigureAwait(false);
+
+        if (!string.Equals(previousTransientName, runningSession.Name, StringComparison.Ordinal))
+        {
+            _renameSandboxTelemetry?.Invoke(runningSession.SandboxId, runningSession.Name);
+        }
 
         _activityLog?.RecordDebug(
             ActivityCategory.Sandbox,
@@ -2248,6 +2645,14 @@ internal sealed partial class SandboxStorageCoordinator
         await session.SessionLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            // 0. Name -> always live-applicable.
+            if (!string.IsNullOrWhiteSpace(updatedProfile.Name)
+                && !string.Equals(session.Name, updatedProfile.Name, StringComparison.Ordinal))
+            {
+                session.Name = updatedProfile.Name;
+                liveApplied.Add("Name");
+            }
+
             // 1. BorderAccentHex -> always live-applicable.
             if (!string.Equals(session.BorderAccentHex, updatedProfile.BorderAccentHex, StringComparison.OrdinalIgnoreCase))
             {
@@ -3420,6 +3825,15 @@ internal sealed partial class SandboxStorageCoordinator
     {
         return !string.IsNullOrWhiteSpace(path)
             && ResourceIdValidator.IsPathWithinDirectory(path, _configStore.DataRootPath);
+    }
+
+    private static IpcResponse InvalidResourceNameResponse(string requestId)
+    {
+        return new IpcResponse(
+            requestId,
+            Success: false,
+            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.InvalidResourceName", ResourceNameValidator.MaxLength),
+            ErrorCode: IpcErrorCodes.InvalidArgument);
     }
 
     private static IpcResponse ElevationRequiredResponse(string requestId)

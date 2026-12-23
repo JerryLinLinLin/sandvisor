@@ -395,5 +395,9 @@
   "Activity.SoftwareJobCompletedWithErrors": "{0} 軟體更新已完成（含失敗項目）",
   "Activity.SoftwareJobAutoSealedDetail": "範本已自動完成並鎖定",
   "Activity.SoftwareJobCanceled": "已取消 {0} 軟體更新",
-  "Activity.SoftwareJobFailed": "{0} 軟體更新失敗"
+  "Activity.SoftwareJobFailed": "{0} 軟體更新失敗",
+  "ServiceErr.InvalidResourceName": "名稱不可為空白、包含控制字元，或超過 {0} 個字元。",
+  "Activity.SandboxRenamed": "已將 {0} 重新命名為 {1}",
+  "Activity.TemplateRenamed": "已將範本 {0} 重新命名為 {1}",
+  "Activity.BaseImageRenamed": "已將系統映像 {0} 重新命名為 {1}"
 }

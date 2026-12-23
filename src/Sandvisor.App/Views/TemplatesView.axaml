@@ -184,10 +184,14 @@
                   </Panel>
 
                   <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
-                    <TextBlock Classes="RowName"
-                               Opacity="{Binding OutdatedDimOpacity}"
-                               Text="{Binding Name}"
-                               TextTrimming="CharacterEllipsis" />
+                    <controls:InlineEditableTitle EntityKey="{Binding Id}"
+                                                  Text="{Binding Name}"
+                                                  IsEditable="{Binding CanRename}"
+                                                  TextOpacity="{Binding OutdatedDimOpacity}"
+                                                  HoverTooltip="{Binding CommonRenameTooltip, Source={x:Static loc:Loc.Instance}}"
+                                                  ConfirmTooltip="{Binding CommonRenameConfirmTooltip, Source={x:Static loc:Loc.Instance}}"
+                                                  EmptyErrorMessage="{Binding CommonRenameEmptyError, Source={x:Static loc:Loc.Instance}}"
+                                                  RenameRequested="OnTemplateRenameRequested" />
                     <Grid ColumnDefinitions="*,Auto"
                           ColumnSpacing="8"
                           HorizontalAlignment="Left"

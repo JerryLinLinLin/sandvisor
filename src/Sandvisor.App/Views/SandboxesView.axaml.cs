@@ -1,3 +1,4 @@
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
@@ -5,14 +6,53 @@ using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
 using Sandvisor.App.Localization;
 using Sandvisor.App.ViewModels;
+using Sandvisor.UI.Controls;
 
 namespace Sandvisor.App.Views;
 
 public sealed partial class SandboxesView : UserControl
 {
+    private const double NarrowHeaderActionsCollapseThreshold = 420.0;
+
     public SandboxesView()
     {
         InitializeComponent();
+        SelectedSandboxHeaderTitle.PropertyChanged += OnHeaderTitlePropertyChanged;
+        SelectedSandboxHeaderGrid.SizeChanged += OnHeaderGridSizeChanged;
+    }
+
+    private void OnHeaderTitlePropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+    {
+        if (e.Property == InlineEditableTitle.IsEditingProperty)
+        {
+            UpdateHeaderEditingLayout();
+        }
+    }
+
+    private void OnHeaderGridSizeChanged(object? sender, SizeChangedEventArgs e)
+    {
+        if (SelectedSandboxHeaderTitle.IsEditing)
+        {
+            UpdateHeaderEditingLayout();
+        }
+    }
+
+    private void UpdateHeaderEditingLayout()
+    {
+        bool isEditing = SelectedSandboxHeaderTitle.IsEditing;
+        SelectedSandboxHeaderStatusPanel.IsVisible = !isEditing;
+
+        double headerWidth = SelectedSandboxHeaderGrid.Bounds.Width;
+        bool collapseActions = isEditing && headerWidth is > 0.0 and < NarrowHeaderActionsCollapseThreshold;
+        SelectedSandboxHeaderActions.IsVisible = !collapseActions;
+    }
+
+    private void OnSandboxTitleRenameRequested(object? sender, InlineRenameRequestedEventArgs e)
+    {
+        if (DataContext is SandboxesViewModel vm)
+        {
+            e.CommitTask = vm.RenameSelectedSandboxAsync(e.NewText);
+        }
     }
 
     private void OnSandboxListResizeStarted(object? sender, VectorEventArgs e)

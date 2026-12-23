@@ -395,5 +395,9 @@
   "Activity.SoftwareJobCompletedWithErrors": "{0} 软件更新已完成（含失败项）",
   "Activity.SoftwareJobAutoSealedDetail": "模板已自动完成并锁定",
   "Activity.SoftwareJobCanceled": "已取消 {0} 软件更新",
-  "Activity.SoftwareJobFailed": "{0} 软件更新失败"
+  "Activity.SoftwareJobFailed": "{0} 软件更新失败",
+  "ServiceErr.InvalidResourceName": "名称不能为空、包含控制字符，或超过 {0} 个字符。",
+  "Activity.SandboxRenamed": "已将 {0} 重命名为 {1}",
+  "Activity.TemplateRenamed": "已将模板 {0} 重命名为 {1}",
+  "Activity.BaseImageRenamed": "已将系统镜像 {0} 重命名为 {1}"
 }

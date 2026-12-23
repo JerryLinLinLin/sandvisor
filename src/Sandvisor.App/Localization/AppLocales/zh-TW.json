@@ -74,7 +74,6 @@
   "Sandboxes.StatusRestoringSnapshot": "正在還原快照…",
   "Sandboxes.StatusCompacting": "正在壓縮磁碟…",
   "Sandboxes.StatusDeleting": "正在刪除…",
-  "Sandboxes.NameLabel": "名稱",
   "Sandboxes.TemplateLabel": "軟體範本",
   "Sandboxes.BorderAccentLabel": "視窗邊框",
   "Sandboxes.PinOnHome": "釘選至首頁",
@@ -1061,5 +1060,9 @@
   "SoftwareStore.ToastCompletedSealedBody": "軟體安裝已完成，範本已自動鎖定並可供使用。",
   "SoftwareStore.ToastReadyForDesktopBody": "軟體安裝已完成，點擊開啟編輯桌面。",
   "SoftwareStore.ToastFailedTitleFormat": "{0} 軟體更新發生問題",
-  "SoftwareStore.ToastFailedBody": "部分套件未能完成安裝，點擊檢視詳細資訊。"
+  "SoftwareStore.ToastFailedBody": "部分套件未能完成安裝，點擊檢視詳細資訊。",
+  "Common.RenameTooltip": "點擊重新命名",
+  "Common.RenameConfirmTooltip": "儲存 (Enter)",
+  "Common.RenameEmptyError": "名稱不可為空白",
+  "Common.RenamedStatus": "已重新命名為 {0}"
 }

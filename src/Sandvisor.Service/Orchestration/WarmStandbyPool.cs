@@ -61,7 +61,7 @@ public sealed class ActiveVmHandle
         RuntimeVmId = runtimeVmId;
         SystemHandle = systemHandle;
         TemplateId = templateId;
-        TemplateName = templateName;
+        _templateName = templateName;
         TemplateVhdxPath = templateVhdxPath ?? string.Empty;
         BaseImageId = baseImageId;
         GuestUsername = guestUsername;
@@ -88,6 +88,8 @@ public sealed class ActiveVmHandle
         GuestUserProfilePath = string.IsNullOrWhiteSpace(guestUserProfilePath) ? null : guestUserProfilePath.Trim();
     }
 
+    private string _templateName;
+
     public string ComputeSystemId { get; }
 
     public Guid RuntimeVmId { get; }
@@ -96,7 +98,15 @@ public sealed class ActiveVmHandle
 
     public string TemplateId { get; }
 
-    public string TemplateName { get; }
+    public string TemplateName
+    {
+        get => Volatile.Read(ref _templateName);
+        internal set
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(value);
+            Volatile.Write(ref _templateName, value.Trim());
+        }
+    }
 
     public string TemplateVhdxPath { get; }
 
@@ -1202,6 +1212,21 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         return GpuDriverCacheManager.ComputeDriverClosureHash(targetGpus, out _, out _, out _);
     }
 
+    public void UpdateTemplateName(string templateId, string newTemplateName)
+    {
+        if (string.IsNullOrWhiteSpace(templateId) || string.IsNullOrWhiteSpace(newTemplateName))
+        {
+            return;
+        }
+
+        StandbyEntry? current = Volatile.Read(ref _standby);
+        if (current is not null
+            && string.Equals(current.Handle.TemplateId, templateId.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            current.Handle.TemplateName = newTemplateName.Trim();
+        }
+    }
+
     public WarmStandbyStatus GetStatus()
     {
         bool enabled = _lastKnownEnabled;
@@ -1287,11 +1312,22 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             Volatile.Write(ref _lastMemoryQueryTimestamp, Stopwatch.GetTimestamp());
         }
 
+        string effectiveTemplateName = current.Handle.TemplateName;
+        for (int i = 0; i < state.Templates.Count; i++)
+        {
+            if (string.Equals(state.Templates[i].Id, current.Handle.TemplateId, StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(state.Templates[i].Name))
+            {
+                effectiveTemplateName = state.Templates[i].Name;
+                break;
+            }
+        }
+
         return new WarmStandbyStatus(
             Enabled: enabled,
             Ready: true,
             TemplateId: current.Handle.TemplateId,
-            TemplateName: current.Handle.TemplateName,
+            TemplateName: effectiveTemplateName,
             ComputeSystemId: current.Handle.ComputeSystemId,
             EstimatedMemoryMb: Volatile.Read(ref _estimatedMemoryMb),
             IsPreparing: false,
