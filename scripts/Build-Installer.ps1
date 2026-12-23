@@ -3,7 +3,7 @@
     Builds and packages all Sandvisor Native AOT binaries into a single standalone Sandvisor-Setup-<version>-<runtime>.exe installer.
 
 .DESCRIPTION
-    Publishes Sandvisor.App, Sandvisor.Service, Sandvisor.GuestAgent, sandvisor-cli, and Sandvisor.ShellExt
+    Publishes Sandvisor.App, Sandvisor.Service, Sandvisor.GuestAgent, sandvisor, and Sandvisor.ShellExt
     as Native AOT binaries for the target RuntimeIdentifier (default: win-x64) with unified SemVer and PE
     version metadata, stages sparse MSIX visual assets and SHA-256 verifies bundled vendor runtimes
     (WinFsp MSI, HevSocks5Tunnel, and Wintun) via a local cache under artifacts/vendor-cache, generates a
@@ -462,7 +462,7 @@ $requiredBinaries = @(
     'Sandvisor.App.exe',
     'Sandvisor.Service.exe',
     'Sandvisor.GuestAgent.exe',
-    'sandvisor-cli.exe',
+    'sandvisor.exe',
     'ShellExt\Sandvisor.ShellExt.dll',
     'Assets\StoreLogo.png',
     'Assets\Square150x150Logo.png',

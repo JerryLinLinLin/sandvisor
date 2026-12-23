@@ -150,7 +150,7 @@ internal static class MenuCommand
         if (parsed.Positionals.Count > 0)
         {
             throw CliException.Usage(
-                $"Unrecognized argument '{parsed.Positionals[0]}'. Usage: sandvisor-cli menu uninstall [--all-users]",
+                $"Unrecognized argument '{parsed.Positionals[0]}'. Usage: sandvisor menu uninstall [--all-users]",
                 command: "menu uninstall");
         }
 
@@ -201,7 +201,7 @@ internal static class MenuCommand
     {
         string? suggestion = CliArgumentParser.SuggestClosest(sub, s_subcommands);
         string hint = suggestion is not null
-            ? $"Did you mean 'sandvisor-cli menu {suggestion}'? Valid subcommands: {string.Join(", ", s_subcommands)}."
+            ? $"Did you mean 'sandvisor menu {suggestion}'? Valid subcommands: {string.Join(", ", s_subcommands)}."
             : $"Valid subcommands: {string.Join(", ", s_subcommands)}.";
         return CliException.Usage($"Unknown 'menu' subcommand '{sub}'.", hint: hint, command: "menu");
     }

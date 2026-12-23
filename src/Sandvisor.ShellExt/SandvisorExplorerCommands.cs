@@ -466,7 +466,7 @@ public static unsafe class LauncherHelper
     }
 
     private const string AppExecutableName = "Sandvisor.App.exe";
-    private const string CliExecutableName = "sandvisor-cli.exe";
+    private const string CliExecutableName = "sandvisor.exe";
     private const int InitialPathBufferLength = 512;
     private const int MaxPathBufferLength = 32768;
     private const int PidlPathBufferLength = 4096;
@@ -1093,7 +1093,7 @@ public static unsafe class LauncherHelper
         {
             ShellExtFailureLog.RecordInvokeFailure(
                 commandPrefix,
-                $"Neither Sandvisor.App.exe nor sandvisor-cli.exe found (cliPath='{cliPath ?? "null"}', moduleDir='{GetModuleDirectory() ?? "null"}').",
+                $"Neither Sandvisor.App.exe nor sandvisor.exe found (cliPath='{cliPath ?? "null"}', moduleDir='{GetModuleDirectory() ?? "null"}').",
                 HResult.FileNotFound);
             return HResult.FileNotFound;
         }

@@ -13,6 +13,12 @@ internal static partial class Kernel32
     public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
     public const uint SYNCHRONIZE = 0x00100000;
 
+    public const int ERROR_INVALID_FUNCTION = 1;
+    public const int ERROR_ACCESS_DENIED = 5;
+    public const int ERROR_GEN_FAILURE = 31;
+    public const int ERROR_SHARING_VIOLATION = 32;
+    public const int ERROR_LOCK_VIOLATION = 33;
+    public const int ERROR_NOT_SUPPORTED = 50;
     public const int ERROR_INVALID_PARAMETER = 87;
     public const int ERROR_INSUFFICIENT_BUFFER = 122;
 
@@ -29,6 +35,13 @@ internal static partial class Kernel32
         string lpExistingFileName,
         string? lpNewFileName,
         uint dwFlags);
+
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    public static partial int CreateHardLinkW(
+        string lpFileName,
+        string lpExistingFileName,
+        nint lpSecurityAttributes);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

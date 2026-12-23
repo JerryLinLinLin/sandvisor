@@ -12,7 +12,7 @@ This guide documents how **Sandvisor** is published and automatically updated in
 | **InstallerType / Scope** | `exe` / `machine` | `ElevationRequirement: elevationRequired`, `MinimumOSVersion: 10.0.22000.0`, `ProductCode: Sandvisor`. |
 | **InstallerSwitches** | `Silent` / `SilentWithProgress`: `--silent --no-launch`<br>`InstallLocation`: `--dir "<INSTALLPATH>"`<br>`Repair`: `--silent --no-launch` | Fresh installs create shortcuts, context menu, and sign-in tray autostart; upgrades preserve user preferences. |
 | **InstallerUrl Source** | GitHub Releases (`https://github.com/JerryLinLinLin/sandvisor/releases/download/v<ver>/Sandvisor-Setup-<ver>-win-x64.exe`) | Official domain matching `PackageUrl`, version-immutable, zero redirect restrictions in WinGet. |
-| **Commands** | `sandvisor-cli` | Installed into machine `PATH` and `App Paths`. |
+| **Commands** | `sandvisor`, `sandvisor-cli` | Installed into machine `PATH` and `App Paths` (`sandvisor-cli` kept as compatibility alias). |
 | **Exit Codes Reference** | `docs/store/installer-exit-codes.md` | Mapped via `ExpectedReturnCodes` (`2`, `3`, `4`, `5`, `6`, `3010`). |
 
 ## 2. One-Time Setup Requirements

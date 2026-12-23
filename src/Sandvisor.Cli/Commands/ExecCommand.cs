@@ -123,7 +123,7 @@ internal static class ExecCommand
         {
             throw CliException.Usage(
                 "Options '--detach' and '--output-encoding' cannot be used together.",
-                hint: "Pass '--output-encoding' when retrieving output with 'sandvisor-cli sandbox job status' or 'sandvisor-cli sandbox job wait'.",
+                hint: "Pass '--output-encoding' when retrieving output with 'sandvisor sandbox job status' or 'sandvisor sandbox job wait'.",
                 command: commandName);
         }
 
@@ -141,7 +141,7 @@ internal static class ExecCommand
         {
             throw CliException.Usage(
                 "Options --template, --network, --target, --monitoring/--no-monitoring, and --keep can only be used together with '--ephemeral'.",
-                hint: "For advanced launch options, use 'sandvisor-cli run --no-attach ...' followed by 'sandvisor-cli exec <sandbox-id> -- <command>'.",
+                hint: "For advanced launch options, use 'sandvisor run --no-attach ...' followed by 'sandvisor exec <sandbox-id> -- <command>'.",
                 command: commandName);
         }
 
@@ -156,7 +156,7 @@ internal static class ExecCommand
         {
             throw CliException.Usage(
                 "Option '--detach' with '--ephemeral' requires '--keep' so the ephemeral sandbox is not destroyed immediately.",
-                hint: "Add --keep and stop the sandbox later with 'sandvisor-cli sandbox stop <id>'.",
+                hint: "Add --keep and stop the sandbox later with 'sandvisor sandbox stop <id>'.",
                 command: commandName);
         }
 
@@ -171,7 +171,7 @@ internal static class ExecCommand
                 {
                     throw CliException.Usage(
                         $"Unexpected positional argument '{parsed.Positionals[0]}' when using '--ephemeral'.",
-                        hint: "Usage: sandvisor-cli exec --ephemeral [options] -- <command> [args...]",
+                        hint: "Usage: sandvisor exec --ephemeral [options] -- <command> [args...]",
                         command: commandName);
                 }
 
@@ -190,7 +190,7 @@ internal static class ExecCommand
                 {
                     throw CliException.Usage(
                         "Missing <sandbox-id-or-name> before '--'.",
-                        hint: "Usage: sandvisor-cli exec <sandbox-id-or-name> [options] -- <command> [args...]",
+                        hint: "Usage: sandvisor exec <sandbox-id-or-name> [options] -- <command> [args...]",
                         command: commandName);
                 }
 
@@ -210,7 +210,7 @@ internal static class ExecCommand
                 if (parsed.Positionals.Count < 2)
                 {
                     throw CliException.Usage(
-                        "Usage: sandvisor-cli exec <sandbox-id-or-name> [options] -- <command> [args...]",
+                        "Usage: sandvisor exec <sandbox-id-or-name> [options] -- <command> [args...]",
                         hint: "Or use '--ephemeral' for a one-shot clean sandbox.",
                         command: commandName);
                 }
@@ -224,7 +224,7 @@ internal static class ExecCommand
         {
             throw CliException.Usage(
                 "Missing guest command to execute.",
-                hint: "Pass the command after '--', for example: sandvisor-cli exec <sandbox> -- whoami",
+                hint: "Pass the command after '--', for example: sandvisor exec <sandbox> -- whoami",
                 command: commandName);
         }
 
@@ -235,7 +235,7 @@ internal static class ExecCommand
             {
                 throw CliException.Usage(
                     "--shell cmd does not support multiline scripts.",
-                    hint: "Use --shell powershell or copy a .cmd/.ps1 script with 'sandvisor-cli cp' and execute it.",
+                    hint: "Use --shell powershell or copy a .cmd/.ps1 script with 'sandvisor cp' and execute it.",
                     command: commandName);
             }
         }
@@ -727,7 +727,7 @@ internal static class ExecCommand
                         throw CliException.PreconditionFailed(
                             "DriveRootReadWriteConfirmationRequired",
                             eval.Message ?? $"Mapping drive root '{entry.HostPath}' read-write requires explicit confirmation.",
-                            hint: "Run 'sandvisor-cli run --mode ephemeral --no-attach --target map-rw:<drive-root> --confirm-drive-root-rw' first, then 'sandvisor-cli exec <sandbox-id> -- <command>'.",
+                            hint: "Run 'sandvisor run --mode ephemeral --no-attach --target map-rw:<drive-root> --confirm-drive-root-rw' first, then 'sandvisor exec <sandbox-id> -- <command>'.",
                             command: commandName);
                     }
                 }

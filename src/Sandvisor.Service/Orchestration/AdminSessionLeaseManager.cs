@@ -52,11 +52,11 @@ internal sealed class AdminSessionLeaseManager
     private const string ServiceExecutableName = "Sandvisor.Service.exe";
 
     private static readonly HashSet<string> s_signedLeaseTargetExecutables = new(
-        ["Sandvisor.App.exe", "sandvisor-cli.exe"],
+        ["Sandvisor.App.exe", "sandvisor.exe", "sandvisor-cli.exe"],
         StringComparer.OrdinalIgnoreCase);
 
     private static readonly HashSet<string> s_unsignedDevLeaseTargetExecutables = new(
-        ["Sandvisor.App.exe", "sandvisor-cli.exe", "Sandvisor.Tests.exe", "testhost.exe", "dotnet.exe"],
+        ["Sandvisor.App.exe", "sandvisor.exe", "sandvisor-cli.exe", "Sandvisor.Tests.exe", "testhost.exe", "dotnet.exe"],
         StringComparer.OrdinalIgnoreCase);
 
     private readonly ConcurrentDictionary<int, AdminLease> _leases = new();

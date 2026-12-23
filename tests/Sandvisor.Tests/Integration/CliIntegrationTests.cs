@@ -15,6 +15,7 @@ using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Core.Skills;
 using Sandvisor.Core.Storage;
 using Sandvisor.Core.Updates;
 using Sandvisor.Core.Virtualization;
@@ -1030,10 +1031,12 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         Assert.Equal(0, showExit);
         Assert.True(string.IsNullOrWhiteSpace(showErr), showErr);
         Assert.StartsWith("---\nname: sandvisor\n", showOut, StringComparison.Ordinal);
+        Assert.Contains("cli: sandvisor\n", showOut, StringComparison.Ordinal);
         Assert.DoesNotContain("{{CLI_VERSION}}", showOut, StringComparison.Ordinal);
 
         (int refExit, string refOut, _) = await InvokeCliAsync(["skill", "show", "--ref", "commands"], (o, e) => MakeEnv(o, e));
         Assert.Equal(0, refExit);
+        Assert.Contains("sandvisor exec", refOut, StringComparison.Ordinal);
         Assert.Contains("sandvisor-cli", refOut, StringComparison.Ordinal);
 
         (int bundleExit, string bundleOut, _) = await InvokeCliAsync(["skill", "show", "--bundle"], (o, e) => MakeEnv(o, e));
@@ -1124,6 +1127,52 @@ public sealed class CliIntegrationTests : IAsyncDisposable
 
         // --force overwrites cleanly.
         Assert.Equal(0, (await InvokeCliAsync(["skill", "install", "--agent", "antigravity", "--scope", "global", "--force"], (o, e) => MakeEnv(o, e))).ExitCode);
+
+        // 7b. Pre-Scheme-B installed skill (old sandvisor-cli content matching its recorded manifest)
+        //     is detected as 'outdated' and updates cleanly without --force.
+        string legacySkillMd = "---\nname: sandvisor\nmetadata:\n  cli: sandvisor-cli\n---\n\nLegacy sandvisor-cli instructions.\n";
+        string legacySkillMdPath = Path.Combine(claudeSkillDir, "SKILL.md");
+        await File.WriteAllTextAsync(legacySkillMdPath, legacySkillMd, Encoding.UTF8, ct);
+        string legacyManifest = $$"""
+            {
+              "schemaVersion": 1,
+              "skillName": "sandvisor",
+              "cliVersion": "1.6.0",
+              "installedAtUtc": "2026-01-01T00:00:00Z",
+              "files": {
+                "SKILL.md": "{{SkillCatalog.ComputeLfSha256Hex(legacySkillMd)}}"
+              }
+            }
+            """;
+        await File.WriteAllTextAsync(Path.Combine(claudeSkillDir, ".sandvisor-skill.json"), legacyManifest, Encoding.UTF8, ct);
+
+        (int outdatedStatusExit, string outdatedStatusOut, _) = await InvokeCliAsync(
+            ["skill", "status", "--scope", "global", "--json"],
+            (o, e) => MakeEnv(o, e));
+        Assert.Equal(0, outdatedStatusExit);
+        using (JsonDocument outdatedDoc = JsonDocument.Parse(outdatedStatusOut))
+        {
+            JsonElement claudeTarget = outdatedDoc.RootElement.GetProperty("data").GetProperty("targets")
+                .EnumerateArray()
+                .Single(e => e.GetProperty("harnessId").GetString() == "claude");
+            Assert.Equal("outdated", claudeTarget.GetProperty("status").GetString());
+        }
+
+        (int upgradeSkillExit, string upgradeSkillOut, string upgradeSkillErr) = await InvokeCliAsync(
+            ["skill", "install", "--agent", "claude", "--scope", "global", "--json"],
+            (o, e) => MakeEnv(o, e));
+        Assert.Equal(0, upgradeSkillExit);
+        Assert.True(string.IsNullOrWhiteSpace(upgradeSkillErr), upgradeSkillErr);
+        using (JsonDocument upgradeDoc = JsonDocument.Parse(upgradeSkillOut))
+        {
+            JsonElement upgradedResult = upgradeDoc.RootElement.GetProperty("data").GetProperty("results")
+                .EnumerateArray()
+                .Single();
+            Assert.Equal("updated", upgradedResult.GetProperty("action").GetString());
+        }
+
+        string upgradedSkillContent = await File.ReadAllTextAsync(legacySkillMdPath, Encoding.UTF8, ct);
+        Assert.Contains("cli: sandvisor\n", upgradedSkillContent, StringComparison.Ordinal);
 
         // 8. Non-destructive uninstall preserves user's extra note file inside skill directory.
         string userNote = Path.Combine(claudeSkillDir, "my-custom-note.md");

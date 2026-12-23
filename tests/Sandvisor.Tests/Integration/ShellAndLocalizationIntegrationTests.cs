@@ -315,9 +315,10 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
         int helpExitCode = await Sandvisor.Cli.Program.RunAsync(["--help"], outputWriter: helpOut, errorWriter: helpErr);
         Assert.Equal(0, helpExitCode);
         string helpText = helpOut.ToString();
-        Assert.Contains("sandvisor-cli install-menu", helpText, StringComparison.Ordinal);
+        Assert.Contains("sandvisor install-menu", helpText, StringComparison.Ordinal);
         Assert.DoesNotContain("[icon-path]", helpText, StringComparison.Ordinal);
-        Assert.Contains("sandvisor-cli uninstall-menu", helpText, StringComparison.Ordinal);
+        Assert.Contains("sandvisor uninstall-menu", helpText, StringComparison.Ordinal);
+        Assert.Contains("Legacy compatibility alias: sandvisor-cli", helpText, StringComparison.Ordinal);
 
         using var badFlagOut = new StringWriter();
         using var badFlagErr = new StringWriter();
@@ -337,7 +338,7 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
             errorWriter: badDeliveryErr);
         Assert.Equal(2, badDeliveryExit);
 
-        // 5. LauncherHelper resolves Sandvisor.App.exe, sandvisor-cli.exe, and icon strictly from the parent of ShellExt\.
+        // 5. LauncherHelper resolves Sandvisor.App.exe, sandvisor.exe, and icon strictly from the parent of ShellExt\.
         VerifyShellExtIsolatedInstallResolution();
     }
 
@@ -348,7 +349,7 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
         Directory.CreateDirectory(mockShellExtDir);
 
         string expectedAppPath = Path.Combine(mockInstallDir, "Sandvisor.App.exe");
-        string expectedCliPath = Path.Combine(mockInstallDir, "sandvisor-cli.exe");
+        string expectedCliPath = Path.Combine(mockInstallDir, "sandvisor.exe");
 
         string shellExtAssemblyPath = ResolveManagedShellExtAssemblyPath();
         byte[] assemblyBytes = File.ReadAllBytes(shellExtAssemblyPath);
@@ -376,7 +377,7 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
             Assert.Null(resolveCliPath.Invoke(null, [mockInstallDir]));
             Assert.Null(resolveIconLocation.Invoke(null, [mockInstallDir]));
 
-            // Icon falls back to sandvisor-cli.exe when only CLI exists, and prefers Sandvisor.App.exe when present.
+            // Icon falls back to sandvisor.exe when only CLI exists, and prefers Sandvisor.App.exe when present.
             File.WriteAllBytes(expectedCliPath, [0x4D, 0x5A]);
             Assert.Equal($"{expectedCliPath},0", resolveIconLocation.Invoke(null, [mockShellExtDir]) as string);
 
@@ -469,7 +470,7 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
 
             object?[] invokeArgs =
             [
-                @"C:\Program Files\Sandvisor\sandvisor-cli.exe",
+                @"C:\Program Files\Sandvisor\sandvisor.exe",
                 "run --mode ephemeral --delivery auto",
                 fortyPaths,
                 null,
@@ -855,13 +856,14 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
         Assert.Contains("Sandvisor.App.exe", installerScript, StringComparison.Ordinal);
         Assert.Contains("Sandvisor.Service.exe", installerScript, StringComparison.Ordinal);
         Assert.Contains("Sandvisor.GuestAgent.exe", installerScript, StringComparison.Ordinal);
-        Assert.Contains("sandvisor-cli.exe", installerScript, StringComparison.Ordinal);
+        Assert.Contains("sandvisor.exe", installerScript, StringComparison.Ordinal);
 
-        // 3. Release signing workflow signs ShellExt\Sandvisor.ShellExt.dll and packs ShellExt\Sandvisor.ShellExt.msix.
+        // 3. Release signing workflow signs sandvisor.exe and ShellExt\Sandvisor.ShellExt.dll, and packs ShellExt\Sandvisor.ShellExt.msix.
         string releaseWorkflowPath = Path.Combine(repoRoot, ".github", "workflows", "release.yml");
         Assert.True(File.Exists(releaseWorkflowPath), $"release.yml not found: '{releaseWorkflowPath}'.");
 
         string releaseWorkflow = File.ReadAllText(releaseWorkflowPath);
+        Assert.Contains("sandvisor.exe", releaseWorkflow, StringComparison.Ordinal);
         Assert.Contains(@"ShellExt\Sandvisor.ShellExt.dll", releaseWorkflow, StringComparison.Ordinal);
         Assert.Contains(@"ShellExt\Sandvisor.ShellExt.msix", releaseWorkflow, StringComparison.Ordinal);
     }

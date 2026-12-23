@@ -360,7 +360,7 @@
   "ServiceErr.PathBlockedHostWrite": "路径“{0}”属于受保护的系统、程序、用户根目录或 Sandvisor 数据目录，禁止写入。",
   "ServiceErr.GuestExecUnsupported": "沙盒“{0}”中的沙盒组件版本较旧，不支持无头命令执行。请重启该沙盒以自动更新组件。",
   "ServiceErr.GuestSessionKeyRequired": "无法与沙盒“{0}”建立受认证的控制通道，请重启沙盒后重试。",
-  "ServiceErr.ExecConcurrencyLimit": "沙盒“{0}”同时运行的命令数量已达上限（{1}）。请等待现有命令结束，或使用“sandvisor-cli sandbox job kill”终止任务。",
+  "ServiceErr.ExecConcurrencyLimit": "沙盒“{0}”同时运行的命令数量已达上限（{1}）。请等待现有命令结束，或使用“sandvisor sandbox job kill”终止任务。",
   "ServiceErr.ExecJobNotFound": "在沙盒“{1}”中未找到执行任务“{0}”。",
   "ServiceErr.CopyDestinationExists": "目标路径“{0}”已存在。如需覆盖，请添加 --overwrite 参数重试。",
   "ServiceErr.CopyLimitExceeded": "传输“{0}”的大小超过了允许的上限（{1} MB）。如确需传输，请调高 --max-mb 参数。",

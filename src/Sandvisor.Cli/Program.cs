@@ -51,7 +51,7 @@ internal static class Program
     {
         ProcessHardening.HardenDllSearchOrder();
 
-        // Guard UTF-8 console encoding because Setup invokes sandvisor-cli with no attached console window.
+        // Guard UTF-8 console encoding because Setup invokes sandvisor with no attached console window.
         try
         {
             Console.OutputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
@@ -160,7 +160,7 @@ internal static class Program
 
             var verUsageErr = CliException.Usage(
                 "Option '--version' (-V) cannot be combined with other commands.",
-                hint: "Run 'sandvisor-cli --version [--check-service]' by itself.").Error;
+                hint: "Run 'sandvisor --version [--check-service]' by itself.").Error;
             output.WriteError(verUsageErr);
             return verUsageErr.ExitCode;
         }
@@ -301,8 +301,8 @@ internal static class Program
     {
         string? suggestion = CliArgumentParser.SuggestClosest(command, s_topLevelCommands);
         string hint = suggestion is not null
-            ? $"Did you mean 'sandvisor-cli {suggestion}'? Run 'sandvisor-cli --help' to see all commands."
-            : "Run 'sandvisor-cli --help' to see all available commands.";
+            ? $"Did you mean 'sandvisor {suggestion}'? Run 'sandvisor --help' to see all commands."
+            : "Run 'sandvisor --help' to see all available commands.";
         return CliException.Usage($"Unknown command '{command}'.", hint: hint);
     }
 

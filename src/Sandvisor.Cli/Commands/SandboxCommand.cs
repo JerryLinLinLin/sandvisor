@@ -113,7 +113,7 @@ internal static class SandboxCommand
             "job" or "jobs" => await HandleJobGroupAsync(rest, ctx, cancellationToken).ConfigureAwait(false),
             _ => throw CliException.Usage(
                 $"Unknown subcommand 'sandbox {args[0]}'.",
-                hint: "Run 'sandvisor-cli sandbox --help' to see available subcommands.",
+                hint: "Run 'sandvisor sandbox --help' to see available subcommands.",
                 command: "sandbox"),
         };
     }
@@ -126,7 +126,7 @@ internal static class SandboxCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, [], "sandbox stop");
         if (parsed.Positionals.Count != 1 || string.IsNullOrWhiteSpace(parsed.Positionals[0]))
         {
-            throw CliException.Usage("Usage: sandvisor-cli stop <sandbox-id-or-name>", command: "sandbox stop");
+            throw CliException.Usage("Usage: sandvisor stop <sandbox-id-or-name>", command: "sandbox stop");
         }
 
         string sandboxId = await ResourceResolver
@@ -168,7 +168,7 @@ internal static class SandboxCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, [], "sandbox save-state");
         if (parsed.Positionals.Count != 1 || string.IsNullOrWhiteSpace(parsed.Positionals[0]))
         {
-            throw CliException.Usage("Usage: sandvisor-cli save-state <sandbox-id-or-name>", command: "sandbox save-state");
+            throw CliException.Usage("Usage: sandvisor save-state <sandbox-id-or-name>", command: "sandbox save-state");
         }
 
         string sandboxId = await ResourceResolver
@@ -210,7 +210,7 @@ internal static class SandboxCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, s_restartOptions, "sandbox restart");
         if (parsed.Positionals.Count != 1 || string.IsNullOrWhiteSpace(parsed.Positionals[0]))
         {
-            throw CliException.Usage("Usage: sandvisor-cli restart <sandbox-id-or-name> [--no-attach]", command: "sandbox restart");
+            throw CliException.Usage("Usage: sandvisor restart <sandbox-id-or-name> [--no-attach]", command: "sandbox restart");
         }
 
         bool noAttach = parsed.HasFlag("no-attach");
@@ -403,7 +403,7 @@ internal static class SandboxCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, [], "sandbox get");
         if (parsed.Positionals.Count != 1 || string.IsNullOrWhiteSpace(parsed.Positionals[0]))
         {
-            throw CliException.Usage("Usage: sandvisor-cli sandbox get <id-or-name>", command: "sandbox get");
+            throw CliException.Usage("Usage: sandvisor sandbox get <id-or-name>", command: "sandbox get");
         }
 
         (_, IpcResponse status, SandboxProfile? profile, RunningSandboxInfo? running) =
@@ -560,7 +560,7 @@ internal static class SandboxCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, s_configOptions, "sandbox update");
         if (parsed.Positionals.Count != 1 || string.IsNullOrWhiteSpace(parsed.Positionals[0]))
         {
-            throw CliException.Usage("Usage: sandvisor-cli sandbox update <id-or-name> [options]", command: "sandbox update");
+            throw CliException.Usage("Usage: sandvisor sandbox update <id-or-name> [options]", command: "sandbox update");
         }
 
         if (parsed.HasOption("template"))
@@ -635,7 +635,7 @@ internal static class SandboxCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, s_deleteOptions, "sandbox delete");
         if (parsed.Positionals.Count != 1 || string.IsNullOrWhiteSpace(parsed.Positionals[0]))
         {
-            throw CliException.Usage("Usage: sandvisor-cli sandbox delete <id-or-name> [--yes]", command: "sandbox delete");
+            throw CliException.Usage("Usage: sandvisor sandbox delete <id-or-name> [--yes]", command: "sandbox delete");
         }
 
         string sandboxId = await ResourceResolver
@@ -682,7 +682,7 @@ internal static class SandboxCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, s_startOptions, "sandbox start");
         if (parsed.Positionals.Count != 1 || string.IsNullOrWhiteSpace(parsed.Positionals[0]))
         {
-            throw CliException.Usage("Usage: sandvisor-cli sandbox start <id-or-name> [--no-attach] [--network ...]", command: "sandbox start");
+            throw CliException.Usage("Usage: sandvisor sandbox start <id-or-name> [--no-attach] [--network ...]", command: "sandbox start");
         }
 
         string sandboxId = await ResourceResolver
@@ -774,7 +774,7 @@ internal static class SandboxCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, [], "sandbox compact");
         if (parsed.Positionals.Count != 1 || string.IsNullOrWhiteSpace(parsed.Positionals[0]))
         {
-            throw CliException.Usage("Usage: sandvisor-cli sandbox compact <id-or-name>", command: "sandbox compact");
+            throw CliException.Usage("Usage: sandvisor sandbox compact <id-or-name>", command: "sandbox compact");
         }
 
         string sandboxId = await ResourceResolver
@@ -819,7 +819,7 @@ internal static class SandboxCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, [], "sandbox attach");
         if (parsed.Positionals.Count != 1 || string.IsNullOrWhiteSpace(parsed.Positionals[0]))
         {
-            throw CliException.Usage("Usage: sandvisor-cli sandbox attach <id-or-name>", command: "sandbox attach");
+            throw CliException.Usage("Usage: sandvisor sandbox attach <id-or-name>", command: "sandbox attach");
         }
 
         (string sandboxId, _, SandboxProfile? persisted, RunningSandboxInfo? running) =
@@ -836,7 +836,7 @@ internal static class SandboxCommand
                 throw CliException.PreconditionFailed(
                     IpcErrorCodes.PreconditionFailed,
                     $"Sandbox '{persisted.Name}' ({sandboxId}) is not currently running.",
-                    hint: $"Start it first with 'sandvisor-cli sandbox start {sandboxId}'.",
+                    hint: $"Start it first with 'sandvisor sandbox start {sandboxId}'.",
                     command: "sandbox attach");
             }
 
@@ -850,7 +850,7 @@ internal static class SandboxCommand
             .ConfigureAwait(false);
         if (!ok)
         {
-            throw CliException.General("DesktopAppUnavailable", err ?? "Sandvisor.App.exe not found next to sandvisor-cli.exe.", command: "sandbox attach");
+            throw CliException.General("DesktopAppUnavailable", err ?? "Sandvisor.App.exe not found next to sandvisor.exe.", command: "sandbox attach");
         }
 
         var dto = new CliSandboxActionDto(running.SandboxId, "attached", Attached: true, Sandbox: CliRunningSandboxDto.FromRunningInfo(running));
@@ -878,7 +878,7 @@ internal static class SandboxCommand
         if (args.Length == 0)
         {
             throw CliException.Usage(
-                "Usage: sandvisor-cli sandbox share <list|add|remove|unmount> <sandbox-id-or-name> ...",
+                "Usage: sandvisor sandbox share <list|add|remove|unmount> <sandbox-id-or-name> ...",
                 command: "sandbox share");
         }
 
@@ -905,7 +905,7 @@ internal static class SandboxCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, [], "sandbox share list");
         if (parsed.Positionals.Count != 1 || string.IsNullOrWhiteSpace(parsed.Positionals[0]))
         {
-            throw CliException.Usage("Usage: sandvisor-cli sandbox share list <sandbox-id-or-name>", command: "sandbox share list");
+            throw CliException.Usage("Usage: sandvisor sandbox share list <sandbox-id-or-name>", command: "sandbox share list");
         }
 
         (string sandboxId, _, SandboxProfile? profile, RunningSandboxInfo? running) =
@@ -976,7 +976,7 @@ internal static class SandboxCommand
         if (parsed.Positionals.Count != 1 || string.IsNullOrWhiteSpace(parsed.Positionals[0]))
         {
             throw CliException.Usage(
-                "Usage: sandvisor-cli sandbox share add <sandbox-id-or-name> --host <path> --mode <ro|rw|copy> [--guest <guest-path>] [--confirm-drive-root-rw]",
+                "Usage: sandvisor sandbox share add <sandbox-id-or-name> --host <path> --mode <ro|rw|copy> [--guest <guest-path>] [--confirm-drive-root-rw]",
                 command: "sandbox share add");
         }
 
@@ -1060,7 +1060,7 @@ internal static class SandboxCommand
         if (parsed.Positionals.Count != 2)
         {
             throw CliException.Usage(
-                "Usage: sandvisor-cli sandbox share remove <sandbox-id-or-name> <share-id-or-host-path>",
+                "Usage: sandvisor sandbox share remove <sandbox-id-or-name> <share-id-or-host-path>",
                 command: "sandbox share remove");
         }
 
@@ -1102,7 +1102,7 @@ internal static class SandboxCommand
                         throw CliException.PreconditionFailed(
                             IpcErrorCodes.PreconditionFailed,
                             $"'{targetSelector}' is a temporary session mount, not a profile share.",
-                            hint: $"Unmount it with 'sandvisor-cli sandbox share unmount {sandboxId} {running.ActiveSessionMounts[i].ShareId}'.",
+                            hint: $"Unmount it with 'sandvisor sandbox share unmount {sandboxId} {running.ActiveSessionMounts[i].ShareId}'.",
                             command: "sandbox share remove");
                     }
                 }
@@ -1110,7 +1110,7 @@ internal static class SandboxCommand
 
             throw CliException.NotFound(
                 $"Share '{targetSelector}' was not found on sandbox '{sandboxId}'.",
-                hint: $"Run 'sandvisor-cli sandbox share list {sandboxId}' to see configured shares.",
+                hint: $"Run 'sandvisor sandbox share list {sandboxId}' to see configured shares.",
                 command: "sandbox share remove");
         }
 
@@ -1161,7 +1161,7 @@ internal static class SandboxCommand
         if (parsed.Positionals.Count != 2)
         {
             throw CliException.Usage(
-                "Usage: sandvisor-cli sandbox share unmount <sandbox-id-or-name> <share-id>",
+                "Usage: sandvisor sandbox share unmount <sandbox-id-or-name> <share-id>",
                 command: "sandbox share unmount");
         }
 
@@ -1506,7 +1506,7 @@ internal static class SandboxCommand
         if (args.Length == 0)
         {
             throw CliException.Usage(
-                "Usage: sandvisor-cli sandbox job <list|status|wait|kill> <sandbox-id-or-name> [execution-id]",
+                "Usage: sandvisor sandbox job <list|status|wait|kill> <sandbox-id-or-name> [execution-id]",
                 command: "sandbox job");
         }
 
@@ -1534,7 +1534,7 @@ internal static class SandboxCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, [], Cmd);
         if (parsed.Positionals.Count != 1 || string.IsNullOrWhiteSpace(parsed.Positionals[0]))
         {
-            throw CliException.Usage("Usage: sandvisor-cli sandbox job list <sandbox-id-or-name>", command: Cmd);
+            throw CliException.Usage("Usage: sandvisor sandbox job list <sandbox-id-or-name>", command: Cmd);
         }
 
         string sandboxId = await ResourceResolver
@@ -1631,7 +1631,7 @@ internal static class SandboxCommand
             || string.IsNullOrWhiteSpace(parsed.Positionals[0])
             || string.IsNullOrWhiteSpace(parsed.Positionals[1]))
         {
-            throw CliException.Usage($"Usage: sandvisor-cli {cmd} <sandbox-id-or-name> <execution-id>", command: cmd);
+            throw CliException.Usage($"Usage: sandvisor {cmd} <sandbox-id-or-name> <execution-id>", command: cmd);
         }
 
         bool hasEncoding = parsed.HasOption("output-encoding");
@@ -1792,7 +1792,7 @@ internal static class SandboxCommand
             || string.IsNullOrWhiteSpace(parsed.Positionals[0])
             || string.IsNullOrWhiteSpace(parsed.Positionals[1]))
         {
-            throw CliException.Usage("Usage: sandvisor-cli sandbox job kill <sandbox-id-or-name> <execution-id>", command: Cmd);
+            throw CliException.Usage("Usage: sandvisor sandbox job kill <sandbox-id-or-name> <execution-id>", command: Cmd);
         }
 
         string sandboxId = await ResourceResolver

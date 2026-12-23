@@ -48,7 +48,7 @@ internal static class SnapshotCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, [], "snapshot list");
         if (parsed.Positionals.Count != 1 || string.IsNullOrWhiteSpace(parsed.Positionals[0]))
         {
-            throw CliException.Usage("Usage: sandvisor-cli snapshot list <sandbox-id-or-name>", command: "snapshot list");
+            throw CliException.Usage("Usage: sandvisor snapshot list <sandbox-id-or-name>", command: "snapshot list");
         }
 
         (string sandboxId, _, SandboxProfile? profile, _) =
@@ -110,7 +110,7 @@ internal static class SnapshotCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, s_createOptions, "snapshot create");
         if (parsed.Positionals.Count != 1 || string.IsNullOrWhiteSpace(parsed.Positionals[0]))
         {
-            throw CliException.Usage("Usage: sandvisor-cli snapshot create <sandbox-id-or-name> [--name <name>]", command: "snapshot create");
+            throw CliException.Usage("Usage: sandvisor snapshot create <sandbox-id-or-name> [--name <name>]", command: "snapshot create");
         }
 
         string sandboxId = await ResourceResolver
@@ -158,7 +158,7 @@ internal static class SnapshotCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, s_confirmOptions, "snapshot rollback");
         if (parsed.Positionals.Count != 2)
         {
-            throw CliException.Usage("Usage: sandvisor-cli snapshot rollback <sandbox-id-or-name> <snapshot-id-or-name> [--yes]", command: "snapshot rollback");
+            throw CliException.Usage("Usage: sandvisor snapshot rollback <sandbox-id-or-name> <snapshot-id-or-name> [--yes]", command: "snapshot rollback");
         }
 
         (string sandboxId, string snapshotId) = await ResourceResolver
@@ -210,7 +210,7 @@ internal static class SnapshotCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, s_confirmOptions, "snapshot delete");
         if (parsed.Positionals.Count != 2)
         {
-            throw CliException.Usage("Usage: sandvisor-cli snapshot delete <sandbox-id-or-name> <snapshot-id-or-name> [--yes]", command: "snapshot delete");
+            throw CliException.Usage("Usage: sandvisor snapshot delete <sandbox-id-or-name> <snapshot-id-or-name> [--yes]", command: "snapshot delete");
         }
 
         (string sandboxId, string snapshotId) = await ResourceResolver

@@ -360,7 +360,7 @@
   "ServiceErr.PathBlockedHostWrite": "パス「{0}」は保護されたシステム、プログラム、プロファイルルート、または Sandvisor データ領域のため書き込めません。",
   "ServiceErr.GuestExecUnsupported": "サンドボックス「{0}」のゲストヘルパーが古いため、ヘッドレスコマンド実行に対応していません。サンドボックスを再起動して自動更新してください。",
   "ServiceErr.GuestSessionKeyRequired": "サンドボックス「{0}」との認証済み制御チャネルを確立できませんでした。サンドボックスを再起動して再試行してください。",
-  "ServiceErr.ExecConcurrencyLimit": "サンドボックス「{0}」で同時実行中のコマンド数が上限（{1}）に達しています。完了を待つか、「sandvisor-cli sandbox job kill」で停止してください。",
+  "ServiceErr.ExecConcurrencyLimit": "サンドボックス「{0}」で同時実行中のコマンド数が上限（{1}）に達しています。完了を待つか、「sandvisor sandbox job kill」で停止してください。",
   "ServiceErr.ExecJobNotFound": "サンドボックス「{1}」に実行ジョブ「{0}」が見つかりません。",
   "ServiceErr.CopyDestinationExists": "コピー先「{0}」はすでに存在します。上書きするには --overwrite を指定して再実行してください。",
   "ServiceErr.CopyLimitExceeded": "「{0}」の転送サイズが上限（{1} MB）を超えています。必要に応じて --max-mb の値を増やしてください。",

@@ -342,7 +342,7 @@ jobs:
           $hostSignAllowlist = @(
             'Sandvisor.App.exe',
             'Sandvisor.Service.exe',
-            'sandvisor-cli.exe',
+            'sandvisor.exe',
             'ShellExt\Sandvisor.ShellExt.dll',
             'e_sqlite3.dll'
           )

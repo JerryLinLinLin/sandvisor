@@ -137,25 +137,25 @@
 
 ## CLI & AI Agent Skills
 
-`sandvisor-cli` provides scriptable, Native AOT control over sandboxes, headless command execution (`exec`, `sandbox job`), bidirectional file copy (`cp`), multi-sandbox GUI inspection and automation (`gui`), snapshots, networking, behavior telemetry, templates, base images, settings, and diagnostics with structured `--json` output, deterministic exit codes, and Windows UAC privilege alignment:
+`sandvisor` (legacy alias: `sandvisor-cli`) provides scriptable, Native AOT control over sandboxes, headless command execution (`exec`, `sandbox job`), bidirectional file copy (`cp`), multi-sandbox GUI inspection and automation (`gui`), snapshots, networking, behavior telemetry, templates, base images, settings, and diagnostics with structured `--json` output, deterministic exit codes, and Windows UAC privilege alignment:
 
 ```powershell
 # Inspect service health and running sandboxes
-sandvisor-cli status --json
+sandvisor status --json
 
 # Run a command headlessly inside an auto-cleaned ephemeral sandbox (no GUI/RDP required)
-sandvisor-cli exec --ephemeral --network air-gapped --json -- whoami /groups
+sandvisor exec --ephemeral --network air-gapped --json -- whoami /groups
 
 # Inspect and automate GUI apps inside a running sandbox while watching live in RAIL windows
-sandvisor-cli gui snapshot Dev-Box --annotate --screenshot .\ui.png --overwrite --json
-sandvisor-cli gui click Dev-Box --ref e12 --snapshot-id snap-1 --json
+sandvisor gui snapshot Dev-Box --annotate --screenshot .\ui.png --overwrite --json
+sandvisor gui click Dev-Box --ref e12 --snapshot-id snap-1 --json
 
 # Copy files into a sandbox and run an untrusted file with behavior monitoring
-sandvisor-cli run --mode ephemeral --network internet-only --monitoring C:\Downloads\sample.exe
+sandvisor run --mode ephemeral --network internet-only --monitoring C:\Downloads\sample.exe
 
 # Query behavior telemetry or install the built-in AI agent skill into Claude Code, Antigravity, Gemini CLI, Codex, Copilot, etc.
-sandvisor-cli skill show
-sandvisor-cli skill install --detected
+sandvisor skill show
+sandvisor skill install --detected
 ```
 
 ## Documentation

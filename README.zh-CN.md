@@ -137,25 +137,25 @@
 
 ## 命令行与 AI Agent Skills
 
-`sandvisor-cli` 提供面向脚本与 AI Agent 的 Native AOT 命令行界面，完整支持沙盒、无界面命令执行（`exec`、`sandbox job`）、双向文件传输（`cp`）、多沙盒图形界面检查与交互自动化（`gui`）、快照、网络策略、行为遥测、模板、基础镜像、系统设置与诊断导出，支持结构化 `--json` 输出、标准退出码与 Windows UAC 权限对齐：
+`sandvisor`（同时兼容旧命令 `sandvisor-cli`）提供面向脚本与 AI Agent 的 Native AOT 命令行界面，完整支持沙盒、无界面命令执行（`exec`、`sandbox job`）、双向文件传输（`cp`）、多沙盒图形界面检查与交互自动化（`gui`）、快照、网络策略、行为遥测、模板、基础镜像、系统设置与诊断导出，支持结构化 `--json` 输出、标准退出码与 Windows UAC 权限对齐：
 
 ```powershell
 # 查看服务状态与运行中的沙盒
-sandvisor-cli status --json
+sandvisor status --json
 
 # 在自动清理的临时沙盒中无界面直接执行命令（无需 GUI/RDP）
-sandvisor-cli exec --ephemeral --network air-gapped --json -- whoami /groups
+sandvisor exec --ephemeral --network air-gapped --json -- whoami /groups
 
 # 在运行中沙盒内检查并操作图形界面应用（原生 RAIL 窗口同步可见，不抢占本机键鼠）
-sandvisor-cli gui snapshot Dev-Box --annotate --screenshot .\ui.png --overwrite --json
-sandvisor-cli gui click Dev-Box --ref e12 --snapshot-id snap-1 --json
+sandvisor gui snapshot Dev-Box --annotate --screenshot .\ui.png --overwrite --json
+sandvisor gui click Dev-Box --ref e12 --snapshot-id snap-1 --json
 
 # 在仅外网隔离的临时沙盒中运行文件并开启行为监控
-sandvisor-cli run --mode ephemeral --network internet-only --monitoring C:\Downloads\sample.exe
+sandvisor run --mode ephemeral --network internet-only --monitoring C:\Downloads\sample.exe
 
 # 输出内置 AI Agent 技能文档，或一键安装到 Claude Code / Antigravity / Gemini CLI / Codex / Copilot 等环境
-sandvisor-cli skill show
-sandvisor-cli skill install --detected
+sandvisor skill show
+sandvisor skill install --detected
 ```
 
 ## 相关文档

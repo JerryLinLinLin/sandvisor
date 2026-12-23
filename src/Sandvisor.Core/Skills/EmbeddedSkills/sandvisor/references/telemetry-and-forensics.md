@@ -31,23 +31,23 @@ Repeatable; combine with `--logic and` (default) or `--logic or`. Split strictly
 
 1. Launch with monitoring enabled and offline or internet-only isolation:
    ```powershell
-   sandvisor-cli run --mode persistent --network air-gapped --monitoring --json "C:\Samples\installer.exe"
+   sandvisor run --mode persistent --network air-gapped --monitoring --json "C:\Samples\installer.exe"
    ```
 2. Query live summary, spawned process hierarchy, persistence registry keys, and blocked network probes:
    ```powershell
-   sandvisor-cli telemetry summary <id> --json
-   sandvisor-cli telemetry query <id> --tab processes --page-size 200 --json
-   sandvisor-cli telemetry query <id> --tab registry --filter persistence:eq:true --json
-   sandvisor-cli telemetry query <id> --tab network --filter status:eq:blocked --json
+   sandvisor telemetry summary <id> --json
+   sandvisor telemetry query <id> --tab processes --page-size 200 --json
+   sandvisor telemetry query <id> --tab registry --filter persistence:eq:true --json
+   sandvisor telemetry query <id> --tab network --filter status:eq:blocked --json
    ```
 3. Optional: capture bounded memory dump of a live guest process while running:
    ```powershell
-   sandvisor-cli telemetry dump-memory <id> --pid <guest-pid> -o "C:\Temp\proc.dmp" --json
+   sandvisor telemetry dump-memory <id> --pid <guest-pid> -o "C:\Temp\proc.dmp" --json
    ```
 4. Stop sandbox and run bounded offline VHDX disk diff + Artifact extraction:
    ```powershell
-   sandvisor-cli sandbox stop <id> --json
-   sandvisor-cli telemetry scan <id> --json
-   sandvisor-cli telemetry query <id> --tab artifacts --filter extractable:eq:true --json
-   sandvisor-cli telemetry extract <id> -o "C:\Temp\artifacts.zip" --json
+   sandvisor sandbox stop <id> --json
+   sandvisor telemetry scan <id> --json
+   sandvisor telemetry query <id> --tab artifacts --filter extractable:eq:true --json
+   sandvisor telemetry extract <id> -o "C:\Temp\artifacts.zip" --json
    ```
