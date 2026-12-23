@@ -49,6 +49,7 @@ internal static partial class RailProcessLauncher
     private static readonly TimeSpan s_windowlessRemnantGrace = TimeSpan.FromSeconds(6);
     private static readonly TimeSpan s_disconnectedRemnantGrace = TimeSpan.FromMilliseconds(1500);
     private static readonly TimeSpan s_defaultDisconnectedSessionGrace = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan s_automationKeepAlivePollInterval = TimeSpan.FromMilliseconds(1500);
 
     public static async Task<int> RunAsync(
         RailExecOptions options,
@@ -165,6 +166,7 @@ internal static partial class RailProcessLauncher
                 int launchedPid = launch.ProcessId;
                 bool hasElevatedAttach = launch.RequiresElevatedAttach && launchedPid > 0;
                 int initialSession0Active = 0;
+                bool initialAutomationKeepAlive = false;
 
                 if (hasElevatedAttach)
                 {
@@ -183,6 +185,7 @@ internal static partial class RailProcessLauncher
                     if (attachAck is { Success: true })
                     {
                         initialSession0Active = Math.Max(0, attachAck.Session0ActiveProcessCount);
+                        initialAutomationKeepAlive |= attachAck.AutomationKeepAlive;
                     }
                     else
                     {
@@ -221,6 +224,7 @@ internal static partial class RailProcessLauncher
                 if (startAck is { Success: true })
                 {
                     initialSession0Active = Math.Max(initialSession0Active, startAck.Session0ActiveProcessCount);
+                    initialAutomationKeepAlive |= startAck.AutomationKeepAlive;
                 }
 
                 bool exitedDueToDisconnect;
@@ -237,6 +241,7 @@ internal static partial class RailProcessLauncher
                         initialActiveCount,
                         hasElevatedAttach,
                         initialSession0Active,
+                        initialAutomationKeepAlive,
                         graceSeconds,
                         cancellationToken).ConfigureAwait(false);
                 }
@@ -301,6 +306,7 @@ internal static partial class RailProcessLauncher
         int lastReportedCount,
         bool hasElevatedAttach,
         int initialSession0Active,
+        bool initialAutomationKeepAlive,
         int graceSeconds,
         CancellationToken cancellationToken)
     {
@@ -332,6 +338,8 @@ internal static partial class RailProcessLauncher
         bool observedFastDirectExeStubExit = false;
         int lastSentCount = lastReportedCount;
         int session0ElevatedActive = Math.Max(0, initialSession0Active);
+        bool automationKeepAlive = initialAutomationKeepAlive;
+        long lastSession0PollTimestamp = Stopwatch.GetTimestamp();
 
         while (!cancellationToken.IsCancellationRequested)
         {
@@ -364,14 +372,21 @@ internal static partial class RailProcessLauncher
                 }
             }
 
+            bool sessionDisconnected = (monitorWindows || options.CustomSessionDisconnectedCheck is not null)
+                && isSessionDisconnected();
+
             int localActive = jobActive + (elevatedAlive ? 1 : 0) + userWindows;
+            bool needsKeepAliveHeartbeat = (userWindows == 0 || sessionDisconnected || automationKeepAlive)
+                && Stopwatch.GetElapsedTime(lastSession0PollTimestamp) >= s_automationKeepAlivePollInterval;
             bool shouldPollSession0 = trackerPipe is not null
                 && (localActive != lastSentCount
-                    || ((hasElevatedAttach || session0ElevatedActive > 0) && localActive == 0));
+                    || ((hasElevatedAttach || session0ElevatedActive > 0) && localActive == 0)
+                    || needsKeepAliveHeartbeat);
 
             if (shouldPollSession0)
             {
                 lastSentCount = localActive;
+                lastSession0PollTimestamp = Stopwatch.GetTimestamp();
                 RailTrackerAck? updateAck = await TrySendTrackerMessageAsync(
                     trackerPipe,
                     pipeWriteLock,
@@ -386,12 +401,10 @@ internal static partial class RailProcessLauncher
                 session0ElevatedActive = updateAck is { Success: true }
                     ? Math.Max(0, updateAck.Session0ActiveProcessCount)
                     : 0;
+                automationKeepAlive = updateAck is { Success: true, AutomationKeepAlive: true };
             }
 
-            bool sessionDisconnected = (monitorWindows || options.CustomSessionDisconnectedCheck is not null)
-                && isSessionDisconnected();
-
-            if (sessionDisconnected)
+            if (sessionDisconnected && !automationKeepAlive)
             {
                 sessionDisconnectedSinceTimestamp ??= Stopwatch.GetTimestamp();
                 if (Stopwatch.GetElapsedTime(sessionDisconnectedSinceTimestamp.Value) >= disconnectedSessionGrace)
@@ -405,7 +418,12 @@ internal static partial class RailProcessLauncher
             }
 
             int activeUnits = localActive + session0ElevatedActive;
-            if (monitorWindows && sawUserWindow && userWindows == 0 && !elevatedAlive && session0ElevatedActive == 0)
+            if (!automationKeepAlive
+                && monitorWindows
+                && sawUserWindow
+                && userWindows == 0
+                && !elevatedAlive
+                && session0ElevatedActive == 0)
             {
                 // Modern Windows 11 GUI apps (MSIX Notepad + WebView2, Edge/Chrome Crashpad, Electron)
                 // frequently leave windowless background helper processes alive inside jobTracker after
@@ -424,7 +442,7 @@ internal static partial class RailProcessLauncher
                 windowlessSinceTimestamp = null;
             }
 
-            if (activeUnits > 0)
+            if (automationKeepAlive || activeUnits > 0)
             {
                 idleSinceTimestamp = null;
             }

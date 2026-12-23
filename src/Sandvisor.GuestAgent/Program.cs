@@ -4,6 +4,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Console;
 using Sandvisor.Core.Models;
+using Sandvisor.GuestAgent.Gui;
 using Sandvisor.GuestAgent.Services;
 using Sandvisor.GuestAgent.WinFsp;
 
@@ -23,6 +24,16 @@ internal static class Program
         if (options.RailExec is not null)
         {
             return await RailProcessLauncher.RunAsync(options.RailExec).ConfigureAwait(false);
+        }
+
+        if (options.GuiHelper is not null)
+        {
+            return await GuestGuiHelperHost.RunAsync(options.GuiHelper).ConfigureAwait(false);
+        }
+
+        if (options.GuiLaunch is not null)
+        {
+            return await GuestGuiLauncherHost.RunAsync(options.GuiLaunch).ConfigureAwait(false);
         }
 
         if (options.InitPolicy)
@@ -218,18 +229,25 @@ internal sealed record GuestAgentOptions(
     string? EtwSessionName = null,
     string? VpnTunnelExecutablePath = null,
     string? VpnAdapterName = null,
-    bool InitPolicy = false)
+    bool InitPolicy = false,
+    GuiHelperOptions? GuiHelper = null,
+    GuiLaunchOptions? GuiLaunch = null)
 {
     public static GuestAgentOptions Parse(string[] args)
     {
         bool consoleMode = false;
         bool showHelp = false;
         bool railExecMode = false;
+        bool guiHelperMode = false;
+        bool guiLaunchMode = false;
+        bool guiLaunchElevated = false;
         bool initPolicyMode = false;
         int? controlListenPort = null;
         int? rdpListenPort = null;
         int rdpTargetPort = GuestRdpBridge.DefaultRdpPort;
         string? railTrackerPipeName = null;
+        string? resultPipeName = null;
+        int parentProcessId = 0;
         string? serviceName = null;
         string? etwSessionName = null;
         string? vpnTunnelExecutablePath = null;
@@ -270,6 +288,23 @@ internal sealed record GuestAgentOptions(
             if (TryConsumeOptionValue(args, ref i, "--pipe", out string? pipeValue))
             {
                 railTrackerPipeName = pipeValue;
+                continue;
+            }
+
+            if (TryConsumeOptionValue(args, ref i, "--result-pipe", out string? resultPipeValue))
+            {
+                resultPipeName = resultPipeValue;
+                continue;
+            }
+
+            if (TryConsumeOptionValue(args, ref i, "--parent-pid", out string? parentPidValue))
+            {
+                if (int.TryParse(parentPidValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedPid)
+                    && parsedPid > 0)
+                {
+                    parentProcessId = parsedPid;
+                }
+
                 continue;
             }
 
@@ -317,6 +352,15 @@ internal sealed record GuestAgentOptions(
                 case "--rail-exec":
                     railExecMode = true;
                     break;
+                case "--gui-helper":
+                    guiHelperMode = true;
+                    break;
+                case "--gui-launch":
+                    guiLaunchMode = true;
+                    break;
+                case "--elevated":
+                    guiLaunchElevated = true;
+                    break;
                 case "--init-policy":
                     initPolicyMode = true;
                     break;
@@ -350,6 +394,23 @@ internal sealed record GuestAgentOptions(
                 GracePeriodSeconds: railGraceSeconds)
             : null;
 
+        GuiHelperOptions? guiHelper = guiHelperMode
+            ? new GuiHelperOptions(
+                PipeName: railTrackerPipeName ?? string.Empty,
+                ParentProcessId: parentProcessId)
+            : null;
+
+        GuiLaunchOptions? guiLaunch = guiLaunchMode
+            ? new GuiLaunchOptions(
+                ExecutablePath: railExe,
+                FilePath: railFile,
+                WorkingDirectory: railWorkDir,
+                Arguments: railArgs,
+                ResultPipeName: resultPipeName ?? string.Empty,
+                RailTrackerPipeName: railTrackerPipeName,
+                Elevated: guiLaunchElevated)
+            : null;
+
         return new GuestAgentOptions(
             ConsoleMode: consoleMode,
             ShowHelp: showHelp,
@@ -362,7 +423,9 @@ internal sealed record GuestAgentOptions(
             EtwSessionName: etwSessionName,
             VpnTunnelExecutablePath: vpnTunnelExecutablePath,
             VpnAdapterName: vpnAdapterName,
-            InitPolicy: initPolicyMode);
+            InitPolicy: initPolicyMode,
+            GuiHelper: guiHelper,
+            GuiLaunch: guiLaunch);
     }
 
     private static bool TryConsumeOptionValue(

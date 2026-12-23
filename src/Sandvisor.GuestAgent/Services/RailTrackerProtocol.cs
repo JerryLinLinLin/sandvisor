@@ -28,7 +28,8 @@ internal sealed record RailTrackerMessage(
 internal sealed record RailTrackerAck(
     bool Success,
     string? ErrorMessage = null,
-    int Session0ActiveProcessCount = 0);
+    int Session0ActiveProcessCount = 0,
+    bool AutomationKeepAlive = false);
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,

@@ -13,7 +13,7 @@ Sandvisor 以日常任务意图作为界面起点。打开软件后的第一屏�
 
 ## 2. 全量功能清单
 
-表 1 按八个功能域汇总了 Sandvisor 提供的 51 项产品能力与实际体验价值。
+表 1 按八个功能域汇总了 Sandvisor 提供的 52 项产品能力与实际体验价值。
 
 表 1：Sandvisor 产品功能清单
 
@@ -70,6 +70,7 @@ Sandvisor 以日常任务意图作为界面起点。打开软件后的第一屏�
 | F-49 | 桌面壳、诊断与自动更新 | 可回滚原子升级与沙盒运行时自动更新 | 加固安装器动态库搜索路径与管理员独占锁，保留右键菜单与快捷方式偏好，升级前备份支持失败回滚，基础镜像保持不可变，沙盒代理与 VPN 运行时经认证 HvSocket 自动部署更新 |
 | F-50 | 命令行自动化与 AI 集成 | 完整 `sandvisor-cli`、结构化 JSON 输出与 AI Agent Skills 技能集成 | 提供 Native AOT 英文命令行工具，完整覆盖沙盒、快照、网络与 NAT 白名单、行为遥测与衍生物提取、模板、基础镜像、本机体检修复、设置、诊断、更新与右键菜单管理；具备版本化 `--json` 输出、规范退出码与按需进程绑定 UAC 提权租约，并内置 `agentskills.io` 开放标准技能直出（`sandvisor-cli skill show`）与一键安装器（`sandvisor-cli skill install`），适配 Claude Code、Antigravity、Gemini CLI、Codex、GitHub Copilot、Cursor、Windsurf 与 OpenCode |
 | F-51 | 命令行自动化与 AI 集成 | 无界面沙盒命令执行、后台作业与双向文件传输 | 经双向认证 HvSocket 直接在沙盒内执行前台流式或后台分离命令（`sandvisor-cli exec`、`sandbox job list/status/wait/kill`）及本机与沙盒双向文件/目录传输（`sandvisor-cli cp`），无需图形界面或 RDP 会话；具备单次作业对象进程树隔离、沙盒内标准/管理员权限控制、调用方模拟与防重解析点路径加固以及 `--ephemeral` 一次性沙盒自动清理能力 |
+| F-52 | 命令行自动化与 AI 集成 | 多沙盒图形界面检查与交互自动化 | 支持通过命令行（`sandvisor-cli gui ...`）并发检查一个或多个运行中交互沙盒的 Windows UI Automation 控件树、截取带标注的窗口画面、管理窗口、启动应用、等待界面条件并执行键鼠与文本输入，用户可在原生 RAIL 窗口中同步旁观且不抢占本机键鼠或断开远程显示会话 |
 
 ## 3. 典型用户故事
 

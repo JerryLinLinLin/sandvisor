@@ -66,4 +66,12 @@ namespace Sandvisor.Cli.Infrastructure;
 [JsonSerializable(typeof(CliExecJobListDto))]
 [JsonSerializable(typeof(CliExecJobActionDto))]
 [JsonSerializable(typeof(CliCopyResultDto))]
+[JsonSerializable(typeof(GuiCommandResponse))]
+[JsonSerializable(typeof(GuiWindowInfo))]
+[JsonSerializable(typeof(IReadOnlyList<GuiWindowInfo>))]
+[JsonSerializable(typeof(GuiElementNode))]
+[JsonSerializable(typeof(IReadOnlyList<GuiElementNode>))]
+[JsonSerializable(typeof(GuiScreenshotInfo))]
+[JsonSerializable(typeof(GuiRect))]
+[JsonSerializable(typeof(GuiPoint))]
 internal sealed partial class CliJsonContext : JsonSerializerContext;

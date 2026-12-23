@@ -2638,6 +2638,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                 if (session.RuntimeVmId != Guid.Empty)
                 {
                     _ = await _guestControlClient
+                        .TryPrepareGuestForSaveStateAsync(session.RuntimeVmId, TimeSpan.FromSeconds(2), cancellationToken)
+                        .ConfigureAwait(false);
+                    _ = await _guestControlClient
                         .TryFlushVolumesAsync(session.RuntimeVmId, TimeSpan.FromSeconds(2), cancellationToken)
                         .ConfigureAwait(false);
                 }

@@ -57,6 +57,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     private readonly SandboxStorageCoordinator _storageCoordinator;
     private readonly SandboxTelemetryCoordinator _telemetryCoordinator;
     private readonly SandboxExecCoordinator _execCoordinator;
+    private readonly SandboxGuiCoordinator _guiCoordinator;
     private readonly UpdateStagingCoordinator _updateStagingCoordinator;
     private readonly TemplateSoftwareIconStore _templateIconStore;
     private readonly TemplateSoftwareJobCoordinator _softwareJobCoordinator;
@@ -262,6 +263,12 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             _guestControlClient,
             _runtimeCoordinator,
             _telemetryCoordinator,
+            _logger,
+            isEffectiveAdmin: c => _adminLeases.IsEffectiveAdmin(c, touchLease: false));
+        _guiCoordinator = new SandboxGuiCoordinator(
+            _configStore,
+            _guestControlClient,
+            _runtimeCoordinator,
             _logger,
             isEffectiveAdmin: c => _adminLeases.IsEffectiveAdmin(c, touchLease: false));
         _updateStagingCoordinator = new UpdateStagingCoordinator(_configStore.DataRootPath, _logger);
@@ -573,6 +580,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                     await _execCoordinator.HandleExecJobControlAsync(requestId, request.ExecJobControl, caller, cancellationToken).ConfigureAwait(false),
                 "COPYSANDBOXFILES" =>
                     await _execCoordinator.HandleCopySandboxFilesAsync(requestId, request.CopySandboxFiles, caller, cancellationToken).ConfigureAwait(false),
+                "GUICOMMAND" =>
+                    await _guiCoordinator.HandleGuiCommandAsync(requestId, request.GuiCommand, caller, cancellationToken).ConfigureAwait(false),
                 _ => new IpcResponse(
                     requestId,
                     Success: false,
@@ -1949,7 +1958,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             or "DUMPPROCESSMEMORY"
             or "EXECCOMMAND"
             or "EXECJOBCONTROL"
-            or "COPYSANDBOXFILES" => true,
+            or "COPYSANDBOXFILES"
+            or "GUICOMMAND" => true,
             _ => false,
         };
     }

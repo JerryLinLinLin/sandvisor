@@ -116,7 +116,7 @@ internal static class GuestProcessStarter
     }
 
     public static unsafe int LaunchAndTrackWithExplorerParent(
-        ProcessTreeJobTracker tracker,
+        ProcessTreeJobTracker? tracker,
         string fileName,
         string? arguments = null,
         string? workingDirectory = null,
@@ -124,7 +124,6 @@ internal static class GuestProcessStarter
         Action<int>? onProcessCreatedSuspended = null,
         bool createNoWindow = false)
     {
-        ArgumentNullException.ThrowIfNull(tracker);
         ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
 
         if (!spoofExplorerParent || IsExplorerExecutable(fileName))
@@ -277,7 +276,7 @@ internal static class GuestProcessStarter
                                     try
                                     {
                                         int createdPid = checked((int)processInfo.ProcessId);
-                                        tracker.AssignProcess(createdPid);
+                                        tracker?.AssignProcess(createdPid);
                                         onProcessCreatedSuspended?.Invoke(createdPid);
 
                                         if (GuestSystemNative.ResumeThread(threadHandle) == uint.MaxValue)
@@ -335,17 +334,17 @@ internal static class GuestProcessStarter
     }
 
     public static GuestProcessLaunchResult LaunchTarget(
-        ProcessTreeJobTracker tracker,
+        ProcessTreeJobTracker? tracker,
         string? executablePath,
         string? filePath,
         string? workingDirectory,
         string? arguments,
         bool forceSeparateExplorer,
         Action<int>? onProcessCreatedSuspended = null,
-        bool createNoWindow = false)
+        bool createNoWindow = false,
+        bool spoofExplorerParent = true,
+        bool allowInteractiveUacPrompt = true)
     {
-        ArgumentNullException.ThrowIfNull(tracker);
-
         bool hasExecutable = !string.IsNullOrWhiteSpace(executablePath);
         bool hasFile = !string.IsNullOrWhiteSpace(filePath);
         if (!hasExecutable && !hasFile)
@@ -370,7 +369,9 @@ internal static class GuestProcessStarter
                 effectiveArgs,
                 resolvedWorkingDirectory,
                 onProcessCreatedSuspended,
-                createNoWindow);
+                createNoWindow,
+                spoofExplorerParent,
+                allowInteractiveUacPrompt);
         }
 
         return LaunchOrShellOpenFile(
@@ -380,7 +381,9 @@ internal static class GuestProcessStarter
             resolvedWorkingDirectory,
             forceSeparateExplorer,
             onProcessCreatedSuspended,
-            createNoWindow);
+            createNoWindow,
+            spoofExplorerParent,
+            allowInteractiveUacPrompt);
     }
 
     public static string? ResolveWorkingDirectory(string? explicitWorkingDirectory, string targetPath)
@@ -454,14 +457,14 @@ internal static class GuestProcessStarter
     }
 
     private static unsafe int LaunchAndTrackDirect(
-        ProcessTreeJobTracker tracker,
+        ProcessTreeJobTracker? tracker,
         string fileName,
         string? arguments,
         string? workingDirectory,
         Action<int>? onProcessCreatedSuspended,
         bool createNoWindow)
     {
-        if (onProcessCreatedSuspended is null)
+        if (tracker is not null && onProcessCreatedSuspended is null)
         {
             return tracker.LaunchAndTrackProcess(fileName, arguments, workingDirectory, createNoWindow);
         }
@@ -514,8 +517,8 @@ internal static class GuestProcessStarter
         try
         {
             int createdPid = checked((int)processInfo.ProcessId);
-            tracker.AssignProcess(createdPid);
-            onProcessCreatedSuspended(createdPid);
+            tracker?.AssignProcess(createdPid);
+            onProcessCreatedSuspended?.Invoke(createdPid);
 
             if (GuestSystemNative.ResumeThread(threadHandle) == uint.MaxValue)
             {
@@ -538,12 +541,14 @@ internal static class GuestProcessStarter
     }
 
     private static GuestProcessLaunchResult LaunchExecutableWithElevationFallback(
-        ProcessTreeJobTracker tracker,
+        ProcessTreeJobTracker? tracker,
         string executablePath,
         string? arguments,
         string? workingDirectory,
         Action<int>? onProcessCreatedSuspended,
-        bool createNoWindow)
+        bool createNoWindow,
+        bool spoofExplorerParent,
+        bool allowInteractiveUacPrompt)
     {
         try
         {
@@ -552,11 +557,12 @@ internal static class GuestProcessStarter
                 executablePath,
                 arguments,
                 workingDirectory,
+                spoofExplorerParent: spoofExplorerParent,
                 onProcessCreatedSuspended: onProcessCreatedSuspended,
                 createNoWindow: createNoWindow);
             return new GuestProcessLaunchResult(pid);
         }
-        catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorElevationRequired)
+        catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorElevationRequired && allowInteractiveUacPrompt)
         {
             // Installers requesting UAC elevation cannot be started via CreateProcessW directly;
             // invoke ShellExecuteExW with verb "runas" and without SEE_MASK_FLAG_NO_UI so UAC
@@ -571,13 +577,15 @@ internal static class GuestProcessStarter
     }
 
     private static GuestProcessLaunchResult LaunchOrShellOpenFile(
-        ProcessTreeJobTracker tracker,
+        ProcessTreeJobTracker? tracker,
         string filePath,
         string? arguments,
         string? workingDirectory,
         bool forceSeparateExplorer,
         Action<int>? onProcessCreatedSuspended,
-        bool createNoWindow)
+        bool createNoWindow,
+        bool spoofExplorerParent,
+        bool allowInteractiveUacPrompt)
     {
         if (Directory.Exists(filePath))
         {
@@ -617,7 +625,9 @@ internal static class GuestProcessStarter
                 effectiveArgs,
                 workingDirectory,
                 onProcessCreatedSuspended,
-                createNoWindow);
+                createNoWindow,
+                spoofExplorerParent,
+                allowInteractiveUacPrompt);
         }
 
         if (extension.Equals(".bat", StringComparison.OrdinalIgnoreCase)
@@ -632,6 +642,7 @@ internal static class GuestProcessStarter
                     ResolveSystemShellHostPath(extension),
                     cmdArgs,
                     workingDirectory,
+                    spoofExplorerParent: spoofExplorerParent,
                     onProcessCreatedSuspended: onProcessCreatedSuspended,
                     createNoWindow: createNoWindow));
         }
@@ -647,6 +658,7 @@ internal static class GuestProcessStarter
                     ResolveSystemShellHostPath(extension),
                     msiArgs,
                     workingDirectory,
+                    spoofExplorerParent: spoofExplorerParent,
                     onProcessCreatedSuspended: onProcessCreatedSuspended,
                     createNoWindow: createNoWindow));
         }
@@ -662,6 +674,7 @@ internal static class GuestProcessStarter
                     ResolveSystemShellHostPath(extension),
                     psArgs,
                     workingDirectory,
+                    spoofExplorerParent: spoofExplorerParent,
                     onProcessCreatedSuspended: onProcessCreatedSuspended,
                     createNoWindow: createNoWindow));
         }
@@ -675,7 +688,7 @@ internal static class GuestProcessStarter
                 workingDirectory,
                 requireElevation: false);
         }
-        catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorElevationRequired)
+        catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorElevationRequired && allowInteractiveUacPrompt)
         {
             return ShellOpenAndAssignToTracker(
                 tracker,
@@ -687,7 +700,7 @@ internal static class GuestProcessStarter
     }
 
     private static unsafe GuestProcessLaunchResult ShellOpenAndAssignToTracker(
-        ProcessTreeJobTracker tracker,
+        ProcessTreeJobTracker? tracker,
         string filePath,
         string? arguments,
         string? workingDirectory,
@@ -740,6 +753,11 @@ internal static class GuestProcessStarter
                 }
 
                 int processId = checked((int)rawProcessId);
+                if (tracker is null)
+                {
+                    return new GuestProcessLaunchResult(processId);
+                }
+
                 try
                 {
                     tracker.AssignProcess(processId);

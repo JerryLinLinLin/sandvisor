@@ -130,4 +130,111 @@ public static class PngHeaderValidator
         height = (int)parsedHeight;
         return true;
     }
+
+    public static bool TryReadValidatedJpegDimensions(
+        ReadOnlySpan<byte> bytes,
+        out int width,
+        out int height,
+        int maxBytes = 8 * 1024 * 1024,
+        int maxDimension = 8192)
+    {
+        width = 0;
+        height = 0;
+
+        if (bytes.Length < 4 || bytes.Length > maxBytes)
+        {
+            return false;
+        }
+
+        // Must begin with SOI (FF D8) and end with EOI (FF D9).
+        if (bytes[0] != 0xFF || bytes[1] != 0xD8
+            || bytes[^2] != 0xFF || bytes[^1] != 0xD9)
+        {
+            return false;
+        }
+
+        int offset = 2;
+        while (offset + 4 <= bytes.Length)
+        {
+            if (bytes[offset] != 0xFF)
+            {
+                return false;
+            }
+
+            while (offset < bytes.Length && bytes[offset] == 0xFF)
+            {
+                offset++;
+            }
+
+            if (offset >= bytes.Length)
+            {
+                return false;
+            }
+
+            byte marker = bytes[offset++];
+            if (marker is 0x00 or 0xD8)
+            {
+                return false;
+            }
+
+            if (marker == 0xD9)
+            {
+                break;
+            }
+
+            // Standalone markers without a length payload (RST0..RST7, TEM).
+            if (marker is 0x01 or >= 0xD0 and <= 0xD7)
+            {
+                continue;
+            }
+
+            if (offset + 2 > bytes.Length)
+            {
+                return false;
+            }
+
+            int segmentLength = BinaryPrimitives.ReadUInt16BigEndian(bytes.Slice(offset, 2));
+            if (segmentLength < 2 || offset + segmentLength > bytes.Length)
+            {
+                return false;
+            }
+
+            // SOF0 (Baseline), SOF1 (Extended Sequential), SOF2 (Progressive).
+            if (marker is 0xC0 or 0xC1 or 0xC2)
+            {
+                if (segmentLength < 11)
+                {
+                    return false;
+                }
+
+                byte componentCount = bytes[offset + 7];
+                if (componentCount == 0 || segmentLength != 8 + (3 * componentCount))
+                {
+                    return false;
+                }
+
+                int parsedHeight = BinaryPrimitives.ReadUInt16BigEndian(bytes.Slice(offset + 3, 2));
+                int parsedWidth = BinaryPrimitives.ReadUInt16BigEndian(bytes.Slice(offset + 5, 2));
+                if (parsedWidth <= 0 || parsedHeight <= 0
+                    || parsedWidth > maxDimension || parsedHeight > maxDimension)
+                {
+                    return false;
+                }
+
+                width = parsedWidth;
+                height = parsedHeight;
+                return true;
+            }
+
+            // Stop before entropy-coded scan data (SOS) if no SOF preceded it.
+            if (marker == 0xDA)
+            {
+                return false;
+            }
+
+            offset += segmentLength;
+        }
+
+        return false;
+    }
 }

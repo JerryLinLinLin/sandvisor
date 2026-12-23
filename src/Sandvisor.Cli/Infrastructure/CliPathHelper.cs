@@ -210,6 +210,44 @@ internal static class CliPathHelper
             return;
         }
 
+        string normalizedRoot = root.EndsWith('\\') ? root : root + @"\";
+        if (!PipeSecurityHelper.TryInspectLocalPathNoReparse(
+            normalizedRoot,
+            out bool rootExists,
+            out _,
+            out bool rootIsReparsePoint,
+            out string? rootCanonicalPath,
+            out int rootWin32Error))
+        {
+            throw CliException.AccessDenied(
+                IpcErrorCodes.AccessDenied,
+                $"Unable to inspect drive root '{normalizedRoot}' safely (Win32 error {rootWin32Error}).",
+                command: command);
+        }
+
+        if (rootExists)
+        {
+            if (rootIsReparsePoint)
+            {
+                throw CliException.PreconditionFailed(
+                    IpcErrorCodes.SensitivePathBlocked,
+                    $"Refusing to traverse reparse point at drive root '{normalizedRoot}'.",
+                    command: command);
+            }
+
+            if (!string.IsNullOrWhiteSpace(rootCanonicalPath)
+                && !string.Equals(
+                    rootCanonicalPath.TrimEnd('\\'),
+                    normalizedRoot.TrimEnd('\\'),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                throw CliException.PreconditionFailed(
+                    IpcErrorCodes.SensitivePathBlocked,
+                    $"Refusing path '{normalized}' because drive root '{normalizedRoot}' resolves to '{rootCanonicalPath}'.",
+                    command: command);
+            }
+        }
+
         string remainder = normalized[root.Length..];
         string[] segments = remainder.Split(
             [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
