@@ -12,7 +12,13 @@ namespace Sandvisor.Service.Orchestration;
 internal readonly record struct CopiedInBaselineFile(
     string GuestPath,
     long SizeBytes,
-    DateTime LastWriteTimeUtc);
+    DateTime LastWriteTimeUtc,
+    string? Sha256 = null);
+
+internal readonly record struct CopiedInBaselineEntry(
+    long SizeBytes,
+    DateTime LastWriteTimeUtc,
+    string? Sha256 = null);
 
 internal sealed partial class SandboxTelemetryDatabase : IDisposable
 {
@@ -36,18 +42,28 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     internal const int MaxProcessTreePageSize = 500;
 
     private const int QuotaCheckInsertThreshold = 2000;
+    private const long QuotaCheckBatchBytesThreshold = 2L * 1024L * 1024L;
+    private const int MaxQuotaPrunePasses = 6;
     private const int GraphMaxProcesses = 12;
     private const int GraphMaxFiles = 5;
     private const int GraphMaxRegistry = 4;
     private const int GraphMaxNetwork = 5;
     private const int VacuumMaxPages = 2048;
+    private const int MaxVacuumPagesPerPass = 65_536;
+    private const int MaxProcessRows = 10_000;
+    private const int MinRetainedProcessRows = 100;
     private const int MaxProcessIconRows = 512;
     private const int MaxProcessIconsQueryBase64Chars = 4 * 1024 * 1024;
+    private const int MaxPathChars = 2048;
+    private const int MaxImageNameChars = 260;
+    private const int MaxCommandLineChars = 4096;
+    private const int MaxValueDataChars = 4096;
+    private const int MaxCreationMethodChars = 64;
     private const double QuotaTriggerRatio = 0.95;
     private const double QuotaPruneFraction = 0.15;
 
-    private const int CurrentSchemaVersionNumber = 3;
-    private const string CurrentSchemaVersion = "3";
+    private const int CurrentSchemaVersionNumber = 4;
+    private const string CurrentSchemaVersion = "4";
     private const string MetaKeySchemaVersion = "schema_version";
     private const string MetaKeySandboxName = "sandbox_name";
     private const string MetaKeyLastRuntimeVmId = "last_runtime_vm_id";
@@ -75,6 +91,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     private bool _hasOfflineScan;
     private DateTimeOffset? _lastOfflineScanUtc;
     private int _insertsSinceQuotaCheck;
+    private long _bytesSinceQuotaCheck;
     private DateTimeOffset _lastQuotaCheckUtc = DateTimeOffset.MinValue;
     private bool _disposed;
 
@@ -333,9 +350,10 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
 
-            string normalizedAgentId = string.IsNullOrWhiteSpace(newAgentInstanceId)
-                ? string.Empty
-                : newAgentInstanceId.Trim();
+            string normalizedAgentId = GuestControlClient.TryNormalizeAgentInstanceId(newAgentInstanceId, out string? safeAgentId)
+                && !string.IsNullOrEmpty(safeAgentId)
+                ? safeAgentId
+                : string.Empty;
 
             if (!string.IsNullOrEmpty(normalizedAgentId)
                 && string.Equals(_lastAgentInstanceId, normalizedAgentId, StringComparison.Ordinal))
@@ -366,9 +384,10 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
 
-            string normalizedAgentId = string.IsNullOrWhiteSpace(agentInstanceId)
-                ? string.Empty
-                : agentInstanceId.Trim();
+            string normalizedAgentId = GuestControlClient.TryNormalizeAgentInstanceId(agentInstanceId, out string? safeAgentId)
+                && !string.IsNullOrEmpty(safeAgentId)
+                ? safeAgentId
+                : string.Empty;
             string? normalizedOwnerSid = string.IsNullOrWhiteSpace(ownerSid)
                 ? null
                 : ownerSid.Trim();
@@ -464,18 +483,20 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             using SqliteCommand cmd = _connection.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText = """
-                INSERT INTO copied_in_files (normalized_path, size_bytes, last_write_utc_ticks, recorded_at_utc)
-                VALUES (@path, @sizeBytes, @lastWriteTicks, @recordedAt)
+                INSERT INTO copied_in_files (normalized_path, size_bytes, last_write_utc_ticks, recorded_at_utc, sha256)
+                VALUES (@path, @sizeBytes, @lastWriteTicks, @recordedAt, @sha256)
                 ON CONFLICT(normalized_path) DO UPDATE SET
                     size_bytes = excluded.size_bytes,
                     last_write_utc_ticks = excluded.last_write_utc_ticks,
-                    recorded_at_utc = excluded.recorded_at_utc;
+                    recorded_at_utc = excluded.recorded_at_utc,
+                    sha256 = excluded.sha256;
                 """;
 
             SqliteParameter pPath = cmd.Parameters.Add("@path", SqliteType.Text);
             SqliteParameter pSize = cmd.Parameters.Add("@sizeBytes", SqliteType.Integer);
             SqliteParameter pLastWrite = cmd.Parameters.Add("@lastWriteTicks", SqliteType.Integer);
             SqliteParameter pRecordedAt = cmd.Parameters.Add("@recordedAt", SqliteType.Text);
+            SqliteParameter pSha256 = cmd.Parameters.Add("@sha256", SqliteType.Text);
             pRecordedAt.Value = nowUtc;
 
             for (int i = 0; i < files.Count; i++)
@@ -489,9 +510,10 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 DateTime utc = file.LastWriteTimeUtc.Kind == DateTimeKind.Utc
                     ? file.LastWriteTimeUtc
                     : file.LastWriteTimeUtc.ToUniversalTime();
-                pPath.Value = normalizedPath;
+                pPath.Value = TruncateNonNull(normalizedPath, MaxPathChars);
                 pSize.Value = Math.Max(0L, file.SizeBytes);
                 pLastWrite.Value = utc.Ticks;
+                pSha256.Value = ToDbValue(NormalizeOptionalSha256(file.Sha256));
                 cmd.ExecuteNonQuery();
             }
 
@@ -499,15 +521,15 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         }
     }
 
-    public Dictionary<string, (long SizeBytes, DateTime LastWriteTimeUtc)> GetCopiedInBaselineFiles()
+    public Dictionary<string, CopiedInBaselineEntry> GetCopiedInBaselineFiles()
     {
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
 
-            var map = new Dictionary<string, (long SizeBytes, DateTime LastWriteTimeUtc)>(StringComparer.OrdinalIgnoreCase);
+            var map = new Dictionary<string, CopiedInBaselineEntry>(StringComparer.OrdinalIgnoreCase);
             using SqliteCommand cmd = _connection.CreateCommand();
-            cmd.CommandText = "SELECT normalized_path, size_bytes, last_write_utc_ticks FROM copied_in_files;";
+            cmd.CommandText = "SELECT normalized_path, size_bytes, last_write_utc_ticks, sha256 FROM copied_in_files;";
 
             using SqliteDataReader reader = cmd.ExecuteReader();
             while (reader.Read())
@@ -515,7 +537,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 string path = reader.GetString(0);
                 long sizeBytes = reader.GetInt64(1);
                 long ticks = Math.Clamp(reader.GetInt64(2), 0L, DateTime.MaxValue.Ticks);
-                map[path] = (sizeBytes, new DateTime(ticks, DateTimeKind.Utc));
+                string? sha256 = reader.IsDBNull(3) ? null : NormalizeOptionalSha256(reader.GetString(3));
+                map[path] = new CopiedInBaselineEntry(sizeBytes, new DateTime(ticks, DateTimeKind.Utc), sha256);
             }
 
             return map;
@@ -556,9 +579,10 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 }
             }
 
-            string normalizedBatchAgentId = string.IsNullOrWhiteSpace(batch.AgentInstanceId)
-                ? string.Empty
-                : batch.AgentInstanceId.Trim();
+            string normalizedBatchAgentId = GuestControlClient.TryNormalizeAgentInstanceId(batch.AgentInstanceId, out string? safeBatchAgentId)
+                && !string.IsNullOrEmpty(safeBatchAgentId)
+                ? safeBatchAgentId
+                : string.Empty;
 
             bool shouldMarkProcessesExited = false;
             if (runtimeVmId.HasValue && runtimeVmId.Value != Guid.Empty && _lastRuntimeVmId != runtimeVmId.Value)
@@ -605,6 +629,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
             int insertedEvents = 0;
             int processesChanged = 0;
+            int iconsChanged = 0;
+            long estimatedBatchBytes = 0;
 
             using (SqliteTransaction tx = _connection.BeginTransaction())
             {
@@ -616,12 +642,12 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
                 if (hasProcesses)
                 {
-                    processesChanged = MergeProcessesLocked(tx, batch.Processes!);
+                    processesChanged = MergeProcessesLocked(tx, batch.Processes!, ref estimatedBatchBytes);
                 }
 
                 if (hasIcons)
                 {
-                    MergeProcessIconsLocked(tx, batch.ProcessIconsBase64!);
+                    iconsChanged = MergeProcessIconsLocked(tx, batch.ProcessIconsBase64!, ref estimatedBatchBytes);
                 }
 
                 long previousGuestSequence = _lastGuestSequence;
@@ -633,7 +659,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                         tx,
                         batch.Files!,
                         previousGuestSequence,
-                        ref maxMergedSequence);
+                        ref maxMergedSequence,
+                        ref estimatedBatchBytes);
                 }
 
                 if (hasRegistry)
@@ -642,7 +669,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                         tx,
                         batch.Registry!,
                         previousGuestSequence,
-                        ref maxMergedSequence);
+                        ref maxMergedSequence,
+                        ref estimatedBatchBytes);
                 }
 
                 if (hasNetwork)
@@ -651,10 +679,11 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                         tx,
                         batch.Network!,
                         previousGuestSequence,
-                        ref maxMergedSequence);
+                        ref maxMergedSequence,
+                        ref estimatedBatchBytes);
                 }
 
-                if (processesChanged > 0 && insertedEvents == 0)
+                if ((processesChanged > 0 || iconsChanged > 0) && insertedEvents == 0)
                 {
                     _globalSequence++;
                 }
@@ -668,6 +697,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 if (metaChanged
                     || markedExited > 0
                     || processesChanged > 0
+                    || iconsChanged > 0
                     || insertedEvents > 0
                     || sequenceChanged)
                 {
@@ -685,10 +715,16 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 tx.Commit();
             }
 
-            if (insertedEvents > 0)
+            int totalRowsWritten = insertedEvents + processesChanged + iconsChanged;
+            if (totalRowsWritten > 0)
             {
-                LogTelemetryBatchMerged(_logger, SandboxId, insertedEvents, _globalSequence);
-                _insertsSinceQuotaCheck += insertedEvents;
+                if (insertedEvents > 0)
+                {
+                    LogTelemetryBatchMerged(_logger, SandboxId, insertedEvents, _globalSequence);
+                }
+
+                _insertsSinceQuotaCheck += totalRowsWritten;
+                _bytesSinceQuotaCheck += estimatedBatchBytes;
                 EnforceRollingQuotaIfDueLocked(maxStorageBytes);
             }
         }
@@ -768,6 +804,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             _insertsSinceQuotaCheck = 0;
+            _bytesSinceQuotaCheck = 0;
             _lastQuotaCheckUtc = DateTimeOffset.UtcNow;
             EnforceRollingQuotaCoreLocked(maxStorageBytes);
         }
@@ -943,9 +980,42 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 normalized_path TEXT PRIMARY KEY COLLATE NOCASE,
                 size_bytes INTEGER NOT NULL,
                 last_write_utc_ticks INTEGER NOT NULL,
-                recorded_at_utc TEXT NOT NULL
+                recorded_at_utc TEXT NOT NULL,
+                sha256 TEXT
             );
             """);
+
+        UpgradeCopiedInFilesTableIfMissingSha256Locked();
+    }
+
+    private void UpgradeCopiedInFilesTableIfMissingSha256Locked()
+    {
+        bool hasSha256 = false;
+        using (SqliteCommand cmd = _connection.CreateCommand())
+        {
+            cmd.CommandText = "PRAGMA table_info(copied_in_files);";
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                if (string.Equals(reader.GetString(1), "sha256", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasSha256 = true;
+                    break;
+                }
+            }
+        }
+
+        if (hasSha256)
+        {
+            return;
+        }
+
+        using SqliteTransaction tx = _connection.BeginTransaction();
+        using SqliteCommand alterCmd = _connection.CreateCommand();
+        alterCmd.Transaction = tx;
+        alterCmd.CommandText = "ALTER TABLE copied_in_files ADD COLUMN sha256 TEXT;";
+        alterCmd.ExecuteNonQuery();
+        tx.Commit();
     }
 
     private int? ValidateExistingSchemaVersionLocked()
@@ -1412,7 +1482,10 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         return rowsChanged;
     }
 
-    private int MergeProcessesLocked(SqliteTransaction tx, IReadOnlyList<TelemetryProcessRecord> processes)
+    private int MergeProcessesLocked(
+        SqliteTransaction tx,
+        IReadOnlyList<TelemetryProcessRecord> processes,
+        ref long estimatedBatchBytes)
     {
         using SqliteCommand cmd = _connection.CreateCommand();
         cmd.Transaction = tx;
@@ -1485,16 +1558,21 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             long startedAtTicks = incoming.StartedAtUtc.UtcTicks;
             string instanceKey = ResolveProcessInstanceKeyLocked(tx, incoming, startedAtTicks);
 
+            string? creationMethod = TruncateNullable(incoming.CreationMethod, MaxCreationMethodChars);
+            string imageName = TruncateNonNull(incoming.ImageName, MaxImageNameChars);
+            string? imagePath = TruncateNullable(incoming.ImagePath, MaxPathChars);
+            string? commandLine = TruncateNullable(incoming.CommandLine, MaxCommandLineChars);
+
             pInstanceKey.Value = instanceKey;
             pPid.Value = incoming.ProcessId;
             pPpid.Value = incoming.ParentProcessId;
             pStartKey.Value = unchecked((long)incoming.ProcessStartKey);
             pParentStartKey.Value = unchecked((long)incoming.ParentProcessStartKey);
             pCreatorPid.Value = incoming.CreatorProcessId;
-            pCreationMethod.Value = ToDbValue(incoming.CreationMethod);
-            pImgName.Value = incoming.ImageName ?? string.Empty;
-            pImgPath.Value = ToDbValue(incoming.ImagePath);
-            pCmdLine.Value = ToDbValue(incoming.CommandLine);
+            pCreationMethod.Value = ToDbValue(creationMethod);
+            pImgName.Value = imageName;
+            pImgPath.Value = ToDbValue(imagePath);
+            pCmdLine.Value = ToDbValue(commandLine);
             pStartedAtTicks.Value = startedAtTicks;
             pExitedAtTicks.Value = incoming.ExitedAtUtc.HasValue
                 ? incoming.ExitedAtUtc.Value.UtcTicks
@@ -1503,10 +1581,58 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             pIsAlive.Value = incoming.IsAlive ? 1 : 0;
             pIsRoot.Value = incoming.IsTrackedRoot ? 1 : 0;
             pSource.Value = (int)incoming.Source;
-            changedCount += cmd.ExecuteNonQuery();
+
+            int delta = cmd.ExecuteNonQuery();
+            if (delta > 0)
+            {
+                changedCount += delta;
+                estimatedBatchBytes += 128L
+                    + instanceKey.Length
+                    + imageName.Length
+                    + (creationMethod?.Length ?? 0)
+                    + (imagePath?.Length ?? 0)
+                    + (commandLine?.Length ?? 0);
+            }
+        }
+
+        if (changedCount > 0)
+        {
+            EnforceMaxProcessRowsLocked(tx);
         }
 
         return changedCount;
+    }
+
+    private void EnforceMaxProcessRowsLocked(SqliteTransaction tx)
+    {
+        long count;
+        using (SqliteCommand countCmd = _connection.CreateCommand())
+        {
+            countCmd.Transaction = tx;
+            countCmd.CommandText = "SELECT COUNT(*) FROM processes;";
+            object? scalar = countCmd.ExecuteScalar();
+            count = scalar is null or DBNull ? 0L : Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+        }
+
+        long excess = count - MaxProcessRows;
+        if (excess <= 0)
+        {
+            return;
+        }
+
+        using SqliteCommand deleteCmd = _connection.CreateCommand();
+        deleteCmd.Transaction = tx;
+        deleteCmd.CommandText = """
+            DELETE FROM processes
+            WHERE rowid IN (
+                SELECT rowid
+                FROM processes
+                ORDER BY is_alive ASC, started_at_ticks ASC, rowid ASC
+                LIMIT @excess
+            );
+            """;
+        deleteCmd.Parameters.AddWithValue("@excess", excess);
+        deleteCmd.ExecuteNonQuery();
     }
 
     private string ResolveProcessInstanceKeyLocked(
@@ -1566,7 +1692,10 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             : string.Create(CultureInfo.InvariantCulture, $"p:{incoming.ProcessId}:0");
     }
 
-    private void MergeProcessIconsLocked(SqliteTransaction tx, IReadOnlyDictionary<string, string> iconsBase64)
+    private int MergeProcessIconsLocked(
+        SqliteTransaction tx,
+        IReadOnlyDictionary<string, string> iconsBase64,
+        ref long estimatedBatchBytes)
     {
         long existingCount = 0;
         using (SqliteCommand countCmd = _connection.CreateCommand())
@@ -1594,9 +1723,23 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         SqliteParameter pPath = cmd.Parameters.Add("@imagePath", SqliteType.Text);
         SqliteParameter pIcon = cmd.Parameters.Add("@iconPng", SqliteType.Blob);
 
+        int changedCount = 0;
         foreach (KeyValuePair<string, string> pair in iconsBase64)
         {
             if (string.IsNullOrWhiteSpace(pair.Key) || string.IsNullOrWhiteSpace(pair.Value))
+            {
+                continue;
+            }
+
+            string normalizedKey = TruncateNonNull(pair.Key.Trim(), MaxPathChars);
+            if (normalizedKey.Length == 0)
+            {
+                continue;
+            }
+
+            pExistsPath.Value = normalizedKey;
+            bool alreadyExists = existsCmd.ExecuteScalar() is not null;
+            if (!alreadyExists && existingCount >= MaxProcessIconRows)
             {
                 continue;
             }
@@ -1606,30 +1749,30 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 continue;
             }
 
-            string normalizedKey = pair.Key.Trim();
-            pExistsPath.Value = normalizedKey;
-            bool alreadyExists = existsCmd.ExecuteScalar() is not null;
             if (!alreadyExists)
             {
-                if (existingCount >= MaxProcessIconRows)
-                {
-                    continue;
-                }
-
                 existingCount++;
             }
 
             pPath.Value = normalizedKey;
             pIcon.Value = pngBytes;
-            cmd.ExecuteNonQuery();
+            int delta = cmd.ExecuteNonQuery();
+            if (delta > 0)
+            {
+                changedCount += delta;
+                estimatedBatchBytes += normalizedKey.Length + pngBytes.Length + 64L;
+            }
         }
+
+        return changedCount;
     }
 
     private int MergeFileEventsLocked(
         SqliteTransaction tx,
         IReadOnlyList<TelemetryFileEvent> files,
         long previousGuestSequence,
-        ref long maxMergedSequence)
+        ref long maxMergedSequence,
+        ref long estimatedBatchBytes)
     {
         using SqliteCommand cmd = _connection.CreateCommand();
         cmd.Transaction = tx;
@@ -1668,20 +1811,32 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 maxMergedSequence = ev.Sequence;
             }
 
+            string action = TruncateNonNull(ev.Action, MaxCreationMethodChars);
+            string path = TruncateNonNull(ev.Path, MaxPathChars);
+            string? procName = TruncateNullable(ev.ProcessName, MaxImageNameChars);
+            string? sha256 = TruncateNullable(ev.Sha256, MaxCreationMethodChars);
+            TelemetryFileEvent sanitizedEv = ReferenceEquals(action, ev.Action)
+                && ReferenceEquals(path, ev.Path)
+                && ReferenceEquals(procName, ev.ProcessName)
+                && ReferenceEquals(sha256, ev.Sha256)
+                ? ev
+                : ev with { Action = action, Path = path, ProcessName = procName, Sha256 = sha256 };
+
             pSeq.Value = globalSeq;
             pTs.Value = FormatUtc(ev.TimestampUtc);
-            pAction.Value = ev.Action ?? string.Empty;
-            pPath.Value = ev.Path ?? string.Empty;
-            pProcName.Value = ToDbValue(ev.ProcessName);
+            pAction.Value = action;
+            pPath.Value = path;
+            pProcName.Value = ToDbValue(procName);
             pPid.Value = ev.ProcessId;
             pSize.Value = ev.SizeBytes;
-            pSha.Value = ToDbValue(ev.Sha256);
+            pSha.Value = ToDbValue(sha256);
             pCanExtract.Value = ev.CanExtract ? 1 : 0;
             pSource.Value = (int)ev.Source;
             cmd.ExecuteNonQuery();
 
-            UpsertOrRemoveLiveArtifactLocked(tx, ev, globalSeq);
+            UpsertOrRemoveLiveArtifactLocked(tx, sanitizedEv, globalSeq);
             inserted++;
+            estimatedBatchBytes += 128L + action.Length + path.Length + (procName?.Length ?? 0) + (sha256?.Length ?? 0);
         }
 
         return inserted;
@@ -1691,7 +1846,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         SqliteTransaction tx,
         IReadOnlyList<TelemetryRegistryEvent> registry,
         long previousGuestSequence,
-        ref long maxMergedSequence)
+        ref long maxMergedSequence,
+        ref long estimatedBatchBytes)
     {
         using SqliteCommand cmd = _connection.CreateCommand();
         cmd.Transaction = tx;
@@ -1730,19 +1886,31 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 maxMergedSequence = ev.Sequence;
             }
 
+            string action = TruncateNonNull(ev.Action, MaxCreationMethodChars);
+            string keyPath = TruncateNonNull(ev.KeyPath, MaxPathChars);
+            string? valueName = TruncateNullable(ev.ValueName, MaxImageNameChars);
+            string? valueData = TruncateNullable(ev.ValueData, MaxValueDataChars);
+            string? procName = TruncateNullable(ev.ProcessName, MaxImageNameChars);
+
             pSeq.Value = globalSeq;
             pTs.Value = FormatUtc(ev.TimestampUtc);
-            pAction.Value = ev.Action ?? string.Empty;
-            pKeyPath.Value = ev.KeyPath ?? string.Empty;
-            pValueName.Value = ToDbValue(ev.ValueName);
-            pValueData.Value = ToDbValue(ev.ValueData);
-            pProcName.Value = ToDbValue(ev.ProcessName);
+            pAction.Value = action;
+            pKeyPath.Value = keyPath;
+            pValueName.Value = ToDbValue(valueName);
+            pValueData.Value = ToDbValue(valueData);
+            pProcName.Value = ToDbValue(procName);
             pPid.Value = ev.ProcessId;
             pPersist.Value = ev.IsPersistence ? 1 : 0;
             pSource.Value = (int)ev.Source;
             cmd.ExecuteNonQuery();
 
             inserted++;
+            estimatedBatchBytes += 128L
+                + action.Length
+                + keyPath.Length
+                + (valueName?.Length ?? 0)
+                + (valueData?.Length ?? 0)
+                + (procName?.Length ?? 0);
         }
 
         return inserted;
@@ -1752,7 +1920,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         SqliteTransaction tx,
         IReadOnlyList<TelemetryNetworkEvent> network,
         long previousGuestSequence,
-        ref long maxMergedSequence)
+        ref long maxMergedSequence,
+        ref long estimatedBatchBytes)
     {
         using SqliteCommand cmd = _connection.CreateCommand();
         cmd.Transaction = tx;
@@ -1792,13 +1961,18 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 maxMergedSequence = ev.Sequence;
             }
 
+            string protocol = TruncateNonNull(ev.Protocol, MaxCreationMethodChars);
+            string remoteEndpoint = TruncateNonNull(ev.RemoteEndpoint, MaxImageNameChars);
+            string? domainName = TruncateNullable(ev.DomainName, MaxImageNameChars);
+            string? procName = TruncateNullable(ev.ProcessName, MaxImageNameChars);
+
             pSeq.Value = globalSeq;
             pTs.Value = FormatUtc(ev.TimestampUtc);
-            pProto.Value = ev.Protocol ?? string.Empty;
-            pEndpoint.Value = ev.RemoteEndpoint ?? string.Empty;
-            pDomain.Value = ToDbValue(ev.DomainName);
+            pProto.Value = protocol;
+            pEndpoint.Value = remoteEndpoint;
+            pDomain.Value = ToDbValue(domainName);
             pPort.Value = (int)ev.RemotePort;
-            pProcName.Value = ToDbValue(ev.ProcessName);
+            pProcName.Value = ToDbValue(procName);
             pPid.Value = ev.ProcessId;
             pBlocked.Value = ev.IsBlocked ? 1 : 0;
             pBytes.Value = ev.BytesSent;
@@ -1806,6 +1980,11 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             cmd.ExecuteNonQuery();
 
             inserted++;
+            estimatedBatchBytes += 128L
+                + protocol.Length
+                + remoteEndpoint.Length
+                + (domainName?.Length ?? 0)
+                + (procName?.Length ?? 0);
         }
 
         return inserted;
@@ -2105,63 +2284,131 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
         if (_insertsSinceQuotaCheck < QuotaCheckInsertThreshold
+            && _bytesSinceQuotaCheck < QuotaCheckBatchBytesThreshold
             && (now - _lastQuotaCheckUtc) < s_quotaCheckInterval)
         {
             return;
         }
 
         _insertsSinceQuotaCheck = 0;
+        _bytesSinceQuotaCheck = 0;
         _lastQuotaCheckUtc = now;
         EnforceRollingQuotaCoreLocked(maxStorageBytes);
     }
 
-    private void EnforceRollingQuotaCoreLocked(long maxStorageBytes)
+    private long GetTrackedDatabaseBytesLocked()
     {
         long pageCount = ExecuteScalarLongLocked("PRAGMA page_count;");
         long pageSize = ExecuteScalarLongLocked("PRAGMA page_size;");
-        long walBytes = 0;
-        string walPath = DbPath + "-wal";
-        if (File.Exists(walPath))
-        {
-            walBytes = new FileInfo(walPath).Length;
-        }
+        long walBytes = GetFileLengthSafe(DbPath + "-wal");
+        return (pageCount * pageSize) + walBytes;
+    }
 
-        long totalBytes = (pageCount * pageSize) + walBytes;
+    private void EnforceRollingQuotaCoreLocked(long maxStorageBytes)
+    {
+        long initialTotalBytes = GetTrackedDatabaseBytesLocked();
         long thresholdBytes = (long)(maxStorageBytes * QuotaTriggerRatio);
-        if (totalBytes < thresholdBytes)
+        if (initialTotalBytes < thresholdBytes)
         {
             return;
         }
 
         long startedAt = Stopwatch.GetTimestamp();
-        int totalDeleted = 0;
-        using (SqliteTransaction tx = _connection.BeginTransaction())
-        {
-            totalDeleted += DeleteOldestRowsFractionLocked(tx, "file_events");
-            totalDeleted += DeleteOldestRowsFractionLocked(tx, "registry_events");
-            totalDeleted += DeleteOldestRowsFractionLocked(tx, "network_events");
+        long currentBytes = initialTotalBytes;
+        bool includeSecondaryTables = false;
+        int cumulativeDeleted = 0;
 
-            if (totalDeleted == 0)
+        for (int pass = 0; pass < MaxQuotaPrunePasses && currentBytes >= thresholdBytes; pass++)
+        {
+            int passDeleted = 0;
+            using (SqliteTransaction tx = _connection.BeginTransaction())
             {
-                totalDeleted += DeleteOldestByRowIdFractionLocked(tx, "artifacts");
-                totalDeleted += DeleteOldestByRowIdFractionLocked(tx, "process_icons");
+                int eventDeleted = 0;
+                eventDeleted += DeleteOldestRowsFractionLocked(tx, "file_events");
+                eventDeleted += DeleteOldestRowsFractionLocked(tx, "registry_events");
+                eventDeleted += DeleteOldestRowsFractionLocked(tx, "network_events");
+                passDeleted += eventDeleted;
+
+                if (eventDeleted == 0 || includeSecondaryTables)
+                {
+                    passDeleted += DeleteOldestByRowIdFractionLocked(tx, "artifacts");
+                    passDeleted += DeleteOldestByRowIdFractionLocked(tx, "process_icons");
+                    passDeleted += DeleteOldestProcessesWithFloorLocked(tx);
+                }
+
+                tx.Commit();
             }
 
-            tx.Commit();
+            if (passDeleted == 0)
+            {
+                if (!includeSecondaryTables)
+                {
+                    includeSecondaryTables = true;
+                    continue;
+                }
+
+                break;
+            }
+
+            cumulativeDeleted += passDeleted;
+            long freelistCount = ExecuteScalarLongLocked("PRAGMA freelist_count;");
+            long vacuumPages = freelistCount > 0
+                ? Math.Clamp(freelistCount, VacuumMaxPages, MaxVacuumPagesPerPass)
+                : VacuumMaxPages;
+            ExecuteNonQueryLocked(string.Create(CultureInfo.InvariantCulture, $"PRAGMA incremental_vacuum({vacuumPages});"));
+            ExecuteNonQueryLocked("PRAGMA wal_checkpoint(TRUNCATE);");
+
+            long nextBytes = GetTrackedDatabaseBytesLocked();
+            long reclaimed = currentBytes - nextBytes;
+            if (!includeSecondaryTables
+                && nextBytes >= thresholdBytes
+                && reclaimed < Math.Max(65_536L, (currentBytes - thresholdBytes) / 8))
+            {
+                // Event pruning reclaimed negligible storage (e.g., decoy events masking process/icon bloat).
+                includeSecondaryTables = true;
+            }
+
+            currentBytes = nextBytes;
         }
 
-        if (totalDeleted == 0)
-        {
-            return;
-        }
-
-        ExecuteNonQueryLocked(string.Create(CultureInfo.InvariantCulture, $"PRAGMA incremental_vacuum({VacuumMaxPages});"));
-        ExecuteNonQueryLocked("PRAGMA wal_checkpoint(TRUNCATE);");
-        if (_logger.IsEnabled(LogLevel.Debug))
+        if (cumulativeDeleted > 0 && _logger.IsEnabled(LogLevel.Debug))
         {
             double elapsedMs = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
-            LogTelemetryQuotaEvicted(_logger, SandboxId, totalBytes, maxStorageBytes, elapsedMs);
+            LogTelemetryQuotaEvicted(_logger, SandboxId, initialTotalBytes, maxStorageBytes, elapsedMs);
         }
+    }
+
+    private int DeleteOldestProcessesWithFloorLocked(SqliteTransaction tx)
+    {
+        long count;
+        using (SqliteCommand countCmd = _connection.CreateCommand())
+        {
+            countCmd.Transaction = tx;
+            countCmd.CommandText = "SELECT COUNT(*) FROM processes;";
+            object? scalar = countCmd.ExecuteScalar();
+            count = scalar is null or DBNull ? 0L : Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+        }
+
+        long prunable = count - MinRetainedProcessRows;
+        if (prunable <= 0)
+        {
+            return 0;
+        }
+
+        long dropCount = Math.Min(prunable, Math.Max(1L, (long)Math.Ceiling(count * QuotaPruneFraction)));
+        using SqliteCommand deleteCmd = _connection.CreateCommand();
+        deleteCmd.Transaction = tx;
+        deleteCmd.CommandText = """
+            DELETE FROM processes
+            WHERE rowid IN (
+                SELECT rowid
+                FROM processes
+                ORDER BY is_alive ASC, started_at_ticks ASC, rowid ASC
+                LIMIT @dropCount
+            );
+            """;
+        deleteCmd.Parameters.AddWithValue("@dropCount", dropCount);
+        return deleteCmd.ExecuteNonQuery();
     }
 
     private int DeleteOldestRowsFractionLocked(SqliteTransaction tx, string tableName)
@@ -2269,6 +2516,50 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     {
         long clamped = Math.Clamp(ticks, 0L, DateTime.MaxValue.Ticks);
         return new DateTimeOffset(clamped, TimeSpan.Zero);
+    }
+
+    private static string TruncateNonNull(string? value, int maxChars)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return string.Empty;
+        }
+
+        return value.Length <= maxChars ? value : value[..maxChars];
+    }
+
+    private static string? TruncateNullable(string? value, int maxChars)
+    {
+        if (value is null)
+        {
+            return null;
+        }
+
+        return value.Length <= maxChars ? value : value[..maxChars];
+    }
+
+    private static string? NormalizeOptionalSha256(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+
+        string trimmed = value.Trim();
+        if (trimmed.Length != 64)
+        {
+            return null;
+        }
+
+        for (int i = 0; i < trimmed.Length; i++)
+        {
+            if (!char.IsAsciiHexDigit(trimmed[i]))
+            {
+                return null;
+            }
+        }
+
+        return trimmed.ToLowerInvariant();
     }
 
     private static object ToDbValue(string? value)

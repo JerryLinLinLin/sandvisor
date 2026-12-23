@@ -474,21 +474,38 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 return;
             }
 
-            string batchAgentId = string.IsNullOrWhiteSpace(batch.AgentInstanceId)
-                ? string.Empty
-                : batch.AgentInstanceId.Trim();
+            string batchAgentId = GuestControlClient.TryNormalizeAgentInstanceId(batch.AgentInstanceId, out string? safeBatchAgentId)
+                && !string.IsNullOrEmpty(safeBatchAgentId)
+                ? safeBatchAgentId
+                : string.Empty;
             bool batchAgentRestarted = !string.IsNullOrEmpty(batchAgentId)
                 && !string.IsNullOrEmpty(cursor.AgentInstanceId)
                 && !string.Equals(cursor.AgentInstanceId, batchAgentId, StringComparison.Ordinal);
+
+            GuestTelemetryBatch effectiveBatch = batch;
             if (batchAgentRestarted)
             {
-                cursor.AgentInstanceId = batchAgentId;
-                cursor.LastGuestSequence = 0;
-                cursor.LastProcessRevision = null;
+                if (session.TryConsumeAgentRestartBudget(batchAgentId))
+                {
+                    cursor.AgentInstanceId = batchAgentId;
+                    cursor.LastGuestSequence = 0;
+                    cursor.LastProcessRevision = null;
+                }
+                else
+                {
+                    batchAgentRestarted = false;
+                    // Suppress the throttled spoofed/rotating AgentInstanceId so SQLite does not
+                    // churn running process states or reset cursors on every telemetry poll.
+                    effectiveBatch = batch with { AgentInstanceId = null };
+                }
             }
             else if (!string.IsNullOrEmpty(batchAgentId) && string.IsNullOrEmpty(cursor.AgentInstanceId))
             {
                 cursor.AgentInstanceId = batchAgentId;
+            }
+            else if (string.IsNullOrEmpty(batchAgentId) && !string.IsNullOrWhiteSpace(batch.AgentInstanceId))
+            {
+                effectiveBatch = batch with { AgentInstanceId = null };
             }
 
             // If the GuestAgent restarted and our stale AfterProcessRevision happened to match the
@@ -526,7 +543,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 {
                     db.MergeGuestBatch(
                         session.Name,
-                        batch,
+                        effectiveBatch,
                         session.RuntimeVmId,
                         Volatile.Read(ref _maxStorageBytes),
                         session.OwnerSid);
@@ -1025,14 +1042,14 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             IReadOnlyList<string> exclusionPrefixes =
                 GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(template, baseImage);
 
-            Dictionary<string, (long SizeBytes, DateTime LastWriteTimeUtc)>? copiedInBaseline = null;
+            Dictionary<string, CopiedInBaselineEntry>? copiedInBaseline = null;
             if (TryExecuteWithDatabase(
                 profile.Id,
                 profile.Name,
                 createIfMissing: false,
                 preOpenGuard: null,
                 db => db.GetCopiedInBaselineFiles(),
-                out Dictionary<string, (long SizeBytes, DateTime LastWriteTimeUtc)> loadedCopiedBaseline,
+                out Dictionary<string, CopiedInBaselineEntry> loadedCopiedBaseline,
                 ownerSid: profile.OwnerSid)
                 && loadedCopiedBaseline.Count > 0)
             {

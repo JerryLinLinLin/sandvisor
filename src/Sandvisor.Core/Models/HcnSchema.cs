@@ -33,10 +33,14 @@ public sealed record HcnDns(
 
 public sealed record HcnNetworkPolicy(
     string Type,
-    HcnNetAdapterNamePolicySettings Settings);
+    JsonElement Settings);
 
 public sealed record HcnNetAdapterNamePolicySettings(
     string NetworkAdapterName);
+
+public sealed record HcnVSwitchExtensionPolicySettings(
+    Guid ExtensionID,
+    bool Enable);
 
 public sealed record HcnEndpointDocument(
     SchemaVersion SchemaVersion,
@@ -94,7 +98,9 @@ public sealed record HcnNetworkProperties(
     string Name,
     string Type,
     uint Flags,
-    IReadOnlyList<HcnIpam>? Ipams = null);
+    IReadOnlyList<HcnIpam>? Ipams = null,
+    JsonElement? AdditionalParams = null,
+    JsonElement? Health = null);
 
 public sealed record HcnEndpointProperties(
     Guid ID,
@@ -103,7 +109,9 @@ public sealed record HcnEndpointProperties(
     string? MacAddress = null,
     IReadOnlyList<HcnIpConfiguration>? IpConfigurations = null,
     IReadOnlyList<HcnRoute>? Routes = null,
-    IReadOnlyList<HcnEndpointPolicy>? Policies = null);
+    IReadOnlyList<HcnEndpointPolicy>? Policies = null,
+    JsonElement? AdditionalParams = null,
+    JsonElement? Health = null);
 
 public sealed record HcnIpConfiguration(
     string IpAddress,
@@ -128,6 +136,9 @@ public static class HcnEndpointFlags
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     WriteIndented = false)]
 [JsonSerializable(typeof(HcnNetworkDocument))]
+[JsonSerializable(typeof(HcnNetworkPolicy))]
+[JsonSerializable(typeof(HcnNetAdapterNamePolicySettings))]
+[JsonSerializable(typeof(HcnVSwitchExtensionPolicySettings))]
 [JsonSerializable(typeof(HcnEndpointDocument))]
 [JsonSerializable(typeof(HcnEndpointPolicy))]
 [JsonSerializable(typeof(HcnEndpointPolicyList))]

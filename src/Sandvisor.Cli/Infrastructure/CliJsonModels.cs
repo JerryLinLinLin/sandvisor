@@ -233,7 +233,7 @@ internal sealed record CliSandboxDto(
         Resources: new ResourceQuotaSettings(),
         Gpu: new GpuSettings(running.HasGpuPv ? GpuMode.Default : GpuMode.Disabled),
         Network: running.EffectiveNetwork ?? new NetworkProfileConfig(running.NetworkMode),
-        Redirection: new DeviceRedirectionSettings(),
+        Redirection: running.EffectiveRedirection ?? new DeviceRedirectionSettings(),
         SharedFolders: running.ActiveSharedFolders ?? [],
         ActiveSessionMounts: running.ActiveSessionMounts,
         Snapshots: [],

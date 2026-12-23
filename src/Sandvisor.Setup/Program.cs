@@ -285,7 +285,8 @@ public static class Program
                 CreateShortcuts: true,
                 PayloadDirectory: options.PayloadDirectory,
                 CreateDesktopShortcut: createDesktopShortcut,
-                EnableAutoStart: enableAutoStart);
+                EnableAutoStart: enableAutoStart,
+                IsUpdate: options.Update);
 
             engine.InstallAsync(installRequest, progress).GetAwaiter().GetResult();
 

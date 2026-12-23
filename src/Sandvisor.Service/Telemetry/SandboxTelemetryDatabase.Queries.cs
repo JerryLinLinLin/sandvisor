@@ -8,6 +8,15 @@ namespace Sandvisor.Service.Orchestration;
 
 internal sealed partial class SandboxTelemetryDatabase
 {
+    private const int MaxTreeDepth = 64;
+    private const int TimelineIndexThreshold = 16;
+    private const int SnapshotMaxProcesses = 4_000;
+    private const int SnapshotMaxFileEvents = 5_000;
+    private const int SnapshotMaxRegistryEvents = 5_000;
+    private const int SnapshotMaxNetworkEvents = 5_000;
+    private const int SnapshotMaxOfflineArtifacts = 5_000;
+    private const int SnapshotMaxJsonBytes = 12 * 1024 * 1024;
+
     private const string ProcessSelectColumns = """
         process_id, parent_process_id, image_name, image_path, command_line,
         started_at_ticks, exited_at_ticks, exit_code, is_alive, is_tracked_root, source,
@@ -246,53 +255,65 @@ internal sealed partial class SandboxTelemetryDatabase
                 : _sandboxName;
             long cursor = afterSequence is > 0 ? afterSequence.Value : 0;
 
-            List<TelemetryProcessRecord> processes = ReadProcessesLocked(
+            List<TelemetryProcessRecord> rawProcesses = ReadProcessesLocked(
                 $"""
                 SELECT {ProcessSelectColumns}
                 FROM processes
-                ORDER BY started_at_ticks ASC, process_id ASC;
+                ORDER BY started_at_ticks ASC, process_id ASC
+                LIMIT {SnapshotMaxProcesses};
                 """);
 
-            List<TelemetryFileEvent> files = ReadFileEventsLocked(
-                """
+            List<TelemetryFileEvent> rawFiles = ReadFileEventsLocked(
+                $"""
                 SELECT sequence, timestamp_utc, action, path, process_name, process_id,
                        size_bytes, sha256, can_extract, source
                 FROM file_events
                 WHERE sequence > @cursor
-                ORDER BY sequence ASC;
+                ORDER BY sequence ASC
+                LIMIT {SnapshotMaxFileEvents};
                 """,
                 cursor);
 
-            List<TelemetryRegistryEvent> registry = ReadRegistryEventsLocked(
-                """
+            List<TelemetryRegistryEvent> rawRegistry = ReadRegistryEventsLocked(
+                $"""
                 SELECT sequence, timestamp_utc, action, key_path, value_name, value_data,
                        process_name, process_id, is_persistence, source
                 FROM registry_events
                 WHERE sequence > @cursor
-                ORDER BY sequence ASC;
+                ORDER BY sequence ASC
+                LIMIT {SnapshotMaxRegistryEvents};
                 """,
                 cursor);
 
-            List<TelemetryNetworkEvent> network = ReadNetworkEventsLocked(
-                """
+            List<TelemetryNetworkEvent> rawNetwork = ReadNetworkEventsLocked(
+                $"""
                 SELECT sequence, timestamp_utc, protocol, remote_endpoint, domain_name, remote_port,
                        process_name, process_id, is_blocked, bytes_sent, source
                 FROM network_events
                 WHERE sequence > @cursor
-                ORDER BY sequence ASC;
+                ORDER BY sequence ASC
+                LIMIT {SnapshotMaxNetworkEvents};
                 """,
                 cursor);
 
-            List<TelemetryArtifactRecord> offlineArtifacts = ReadArtifactsLocked(
-                """
+            List<TelemetryArtifactRecord> rawOfflineArtifacts = ReadArtifactsLocked(
+                $"""
                 SELECT normalized_path, file_name, initial_action, first_sequence, latest_sequence,
                        last_write_utc, size_bytes, sha256, process_name, process_id, can_extract,
                        source, is_from_disk_scan
                 FROM artifacts
                 WHERE is_from_disk_scan = 1 AND latest_sequence > @cursor
-                ORDER BY latest_sequence DESC;
+                ORDER BY latest_sequence DESC
+                LIMIT {SnapshotMaxOfflineArtifacts};
                 """,
                 cursor);
+
+            int remainingJsonBytes = SnapshotMaxJsonBytes;
+            List<TelemetryProcessRecord> processes = ApplySnapshotJsonByteBudget(rawProcesses, ref remainingJsonBytes, EstimateProcessJsonBytes);
+            List<TelemetryFileEvent> files = ApplySnapshotJsonByteBudget(rawFiles, ref remainingJsonBytes, EstimateFileEventJsonBytes);
+            List<TelemetryRegistryEvent> registry = ApplySnapshotJsonByteBudget(rawRegistry, ref remainingJsonBytes, EstimateRegistryEventJsonBytes);
+            List<TelemetryNetworkEvent> network = ApplySnapshotJsonByteBudget(rawNetwork, ref remainingJsonBytes, EstimateNetworkEventJsonBytes);
+            List<TelemetryArtifactRecord> offlineArtifacts = ApplySnapshotJsonByteBudget(rawOfflineArtifacts, ref remainingJsonBytes, EstimateArtifactJsonBytes);
 
             var allProcessPaths = new List<string?>(processes.Count);
             for (int i = 0; i < processes.Count; i++)
@@ -303,7 +324,10 @@ internal sealed partial class SandboxTelemetryDatabase
                 }
             }
 
-            Dictionary<string, string> icons = ReadAllProcessIconsLocked(allProcessPaths);
+            int maxIconJsonBytes = Math.Min(MaxProcessIconsQueryBase64Chars, Math.Max(0, remainingJsonBytes));
+            Dictionary<string, string> icons = maxIconJsonBytes > 0
+                ? ReadAllProcessIconsLocked(allProcessPaths, maxIconJsonBytes)
+                : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             long dbSizeBytes = GetDatabaseSizeBytesLocked();
 
             return new SandboxTelemetrySnapshot(
@@ -393,8 +417,10 @@ internal sealed partial class SandboxTelemetryDatabase
             }
         }
 
-        foreach (List<int> startKeyList in byStartKey.Values)
+        var byStartKeyIndex = new Dictionary<ulong, CandidateTimelineIndex>();
+        foreach (KeyValuePair<ulong, List<int>> entry in byStartKey)
         {
+            List<int> startKeyList = entry.Value;
             if (startKeyList.Count > 1)
             {
                 startKeyList.Sort((leftIdx, rightIdx) =>
@@ -402,11 +428,18 @@ internal sealed partial class SandboxTelemetryDatabase
                     int cmp = processes[leftIdx].StartedAtUtc.CompareTo(processes[rightIdx].StartedAtUtc);
                     return cmp != 0 ? cmp : leftIdx.CompareTo(rightIdx);
                 });
+
+                if (startKeyList.Count > TimelineIndexThreshold)
+                {
+                    byStartKeyIndex[entry.Key] = new CandidateTimelineIndex(processes, startKeyList);
+                }
             }
         }
 
-        foreach (List<int> pidList in byPid.Values)
+        var byPidIndex = new Dictionary<int, CandidateTimelineIndex>();
+        foreach (KeyValuePair<int, List<int>> entry in byPid)
         {
+            List<int> pidList = entry.Value;
             if (pidList.Count > 1)
             {
                 pidList.Sort((leftIdx, rightIdx) =>
@@ -414,6 +447,11 @@ internal sealed partial class SandboxTelemetryDatabase
                     int cmp = processes[leftIdx].StartedAtUtc.CompareTo(processes[rightIdx].StartedAtUtc);
                     return cmp != 0 ? cmp : leftIdx.CompareTo(rightIdx);
                 });
+
+                if (pidList.Count > TimelineIndexThreshold)
+                {
+                    byPidIndex[entry.Key] = new CandidateTimelineIndex(processes, pidList);
+                }
             }
         }
 
@@ -423,7 +461,7 @@ internal sealed partial class SandboxTelemetryDatabase
         for (int i = 0; i < count; i++)
         {
             TelemetryProcessRecord child = processes[i];
-            int parentIndex = ResolveParentIndex(processes, byStartKey, byPid, i, child);
+            int parentIndex = ResolveParentIndex(processes, byStartKey, byStartKeyIndex, byPid, byPidIndex, i, child);
 
             if (parentIndex >= 0 && parentIndex != i)
             {
@@ -470,27 +508,38 @@ internal sealed partial class SandboxTelemetryDatabase
 
         var rows = new List<(TelemetryProcessRecord Process, int Depth)>(count);
         var visited = new HashSet<int>(count);
+        var stack = new Stack<(int NodeIndex, int Depth)>();
 
-        void Visit(int nodeIndex, int depth)
+        void VisitIterative(int startNodeIndex)
         {
-            if (!visited.Add(nodeIndex))
+            stack.Push((startNodeIndex, 0));
+            while (stack.Count > 0)
             {
-                return;
-            }
-
-            rows.Add((processes[nodeIndex], depth));
-            if (childrenByParent.TryGetValue(nodeIndex, out List<int>? kids))
-            {
-                for (int i = 0; i < kids.Count; i++)
+                (int nodeIndex, int depth) = stack.Pop();
+                if (!visited.Add(nodeIndex))
                 {
-                    Visit(kids[i], depth + 1);
+                    continue;
+                }
+
+                rows.Add((processes[nodeIndex], depth));
+                if (childrenByParent.TryGetValue(nodeIndex, out List<int>? kids))
+                {
+                    int childDepth = Math.Min(depth + 1, MaxTreeDepth);
+                    for (int k = kids.Count - 1; k >= 0; k--)
+                    {
+                        int childIdx = kids[k];
+                        if (!visited.Contains(childIdx))
+                        {
+                            stack.Push((childIdx, childDepth));
+                        }
+                    }
                 }
             }
         }
 
         for (int i = 0; i < roots.Count; i++)
         {
-            Visit(roots[i], 0);
+            VisitIterative(roots[i]);
         }
 
         if (visited.Count < count)
@@ -507,7 +556,7 @@ internal sealed partial class SandboxTelemetryDatabase
             remaining.Sort(CompareTreeIndexOrder);
             for (int i = 0; i < remaining.Count; i++)
             {
-                Visit(remaining[i], 0);
+                VisitIterative(remaining[i]);
             }
         }
 
@@ -572,21 +621,39 @@ internal sealed partial class SandboxTelemetryDatabase
             var pagedDepths = new List<int>(take);
             var imagePathsByPid = new Dictionary<int, string>();
             var processPaths = new List<string?>(take);
+            int remainingJsonBytes = SnapshotMaxJsonBytes;
 
             for (int i = 0; i < take; i++)
             {
                 (TelemetryProcessRecord proc, int depth) = treeRows[skip + i];
+                int rowBytes = EstimateProcessJsonBytes(proc) + 16;
+                string? trimmedPath = proc.ProcessId > 0 && !string.IsNullOrWhiteSpace(proc.ImagePath)
+                    ? proc.ImagePath.Trim()
+                    : null;
+                int pidMapBytes = trimmedPath is not null && !imagePathsByPid.ContainsKey(proc.ProcessId)
+                    ? 24 + EstimateJsonUtf8Bytes(trimmedPath)
+                    : 0;
+
+                if (pagedProcesses.Count > 0 && rowBytes + pidMapBytes > remainingJsonBytes)
+                {
+                    break;
+                }
+
+                remainingJsonBytes = Math.Max(0, remainingJsonBytes - rowBytes - pidMapBytes);
                 pagedProcesses.Add(proc);
                 pagedDepths.Add(depth);
 
-                if (proc.ProcessId > 0 && !string.IsNullOrWhiteSpace(proc.ImagePath))
+                if (trimmedPath is not null)
                 {
-                    imagePathsByPid[proc.ProcessId] = proc.ImagePath.Trim();
+                    imagePathsByPid[proc.ProcessId] = trimmedPath;
                     processPaths.Add(proc.ImagePath);
                 }
             }
 
-            Dictionary<string, string>? icons = includeIcons ? QueryIconsForPathsLocked(processPaths) : null;
+            int maxIconBytes = Math.Min(MaxProcessIconsQueryBase64Chars, remainingJsonBytes);
+            Dictionary<string, string>? icons = includeIcons && maxIconBytes > 0
+                ? QueryIconsForPathsLocked(processPaths, maxIconBytes)
+                : (includeIcons ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) : null);
 
             return new TelemetryPageResponse(
                 SandboxId: SandboxId,
@@ -666,22 +733,42 @@ internal sealed partial class SandboxTelemetryDatabase
             pageSize,
             offset);
 
+        var boundedRows = new List<TelemetryProcessRecord>(rows.Count);
         var depths = new List<int>(rows.Count);
         var pidPaths = new Dictionary<int, string>();
         var iconPaths = new List<string?>(rows.Count);
+        int sqlRemainingJsonBytes = SnapshotMaxJsonBytes;
 
         for (int i = 0; i < rows.Count; i++)
         {
-            depths.Add(0);
             TelemetryProcessRecord proc = rows[i];
-            if (proc.ProcessId > 0 && !string.IsNullOrWhiteSpace(proc.ImagePath))
+            int rowBytes = EstimateProcessJsonBytes(proc) + 16;
+            string? trimmedPath = proc.ProcessId > 0 && !string.IsNullOrWhiteSpace(proc.ImagePath)
+                ? proc.ImagePath.Trim()
+                : null;
+            int pidMapBytes = trimmedPath is not null && !pidPaths.ContainsKey(proc.ProcessId)
+                ? 24 + EstimateJsonUtf8Bytes(trimmedPath)
+                : 0;
+
+            if (boundedRows.Count > 0 && rowBytes + pidMapBytes > sqlRemainingJsonBytes)
             {
-                pidPaths[proc.ProcessId] = proc.ImagePath.Trim();
+                break;
+            }
+
+            sqlRemainingJsonBytes = Math.Max(0, sqlRemainingJsonBytes - rowBytes - pidMapBytes);
+            boundedRows.Add(proc);
+            depths.Add(0);
+            if (trimmedPath is not null)
+            {
+                pidPaths[proc.ProcessId] = trimmedPath;
                 iconPaths.Add(proc.ImagePath);
             }
         }
 
-        Dictionary<string, string>? pageIcons = includeIcons ? QueryIconsForPathsLocked(iconPaths) : null;
+        int sqlMaxIconBytes = Math.Min(MaxProcessIconsQueryBase64Chars, sqlRemainingJsonBytes);
+        Dictionary<string, string>? pageIcons = includeIcons && sqlMaxIconBytes > 0
+            ? QueryIconsForPathsLocked(iconPaths, sqlMaxIconBytes)
+            : (includeIcons ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) : null);
 
         return new TelemetryPageResponse(
             SandboxId: SandboxId,
@@ -692,7 +779,7 @@ internal sealed partial class SandboxTelemetryDatabase
             TotalPages: sqlTotalPages,
             LastSequence: _globalSequence,
             LocatedRowIndexOnPage: sqlLocatedRowIndex,
-            Processes: rows,
+            Processes: boundedRows,
             ProcessDepths: depths,
             ProcessImagePathsByPid: pidPaths,
             ProcessIconsBase64: pageIcons);
@@ -1324,7 +1411,9 @@ internal sealed partial class SandboxTelemetryDatabase
         return result;
     }
 
-    private Dictionary<string, string> QueryIconsForPathsLocked(IEnumerable<string?> rawPaths)
+    private Dictionary<string, string> QueryIconsForPathsLocked(
+        IEnumerable<string?> rawPaths,
+        int maxIconJsonBytes = MaxProcessIconsQueryBase64Chars)
     {
         var requested = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1344,14 +1433,16 @@ internal sealed partial class SandboxTelemetryDatabase
         }
 
         var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        if (requested.Count == 0)
+        if (requested.Count == 0 || maxIconJsonBytes <= 0)
         {
             return result;
         }
 
+        int effectiveMaxBytes = Math.Min(maxIconJsonBytes, MaxProcessIconsQueryBase64Chars);
         var found = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        int totalBase64Chars = 0;
         const int ChunkSize = 250;
-        for (int start = 0; start < requested.Count; start += ChunkSize)
+        for (int start = 0; start < requested.Count && totalBase64Chars < effectiveMaxBytes; start += ChunkSize)
         {
             int count = Math.Min(ChunkSize, requested.Count - start);
             using SqliteCommand cmd = _connection.CreateCommand();
@@ -1375,17 +1466,36 @@ internal sealed partial class SandboxTelemetryDatabase
             {
                 string path = reader.GetString(0);
                 byte[] pngBytes = ReadBlobBytes(reader, 1);
-                if (pngBytes.Length > 0)
+                if (pngBytes.Length == 0)
                 {
-                    found[path] = Convert.ToBase64String(pngBytes);
+                    continue;
                 }
+
+                string encoded = Convert.ToBase64String(pngBytes);
+                int entryBytes = 8 + EstimateJsonUtf8Bytes(path) + EstimateJsonUtf8Bytes(encoded);
+                if (totalBase64Chars + entryBytes > effectiveMaxBytes)
+                {
+                    totalBase64Chars = effectiveMaxBytes;
+                    break;
+                }
+
+                totalBase64Chars += entryBytes;
+                found[path] = encoded;
             }
         }
 
+        int emittedBase64Chars = 0;
         for (int i = 0; i < requested.Count; i++)
         {
             if (found.TryGetValue(requested[i], out string? iconBase64))
             {
+                int entryBytes = 8 + EstimateJsonUtf8Bytes(requested[i]) + EstimateJsonUtf8Bytes(iconBase64);
+                if (emittedBase64Chars + entryBytes > effectiveMaxBytes)
+                {
+                    break;
+                }
+
+                emittedBase64Chars += entryBytes;
                 result[requested[i]] = iconBase64;
             }
         }
@@ -1393,15 +1503,22 @@ internal sealed partial class SandboxTelemetryDatabase
         return result;
     }
 
-    private Dictionary<string, string> ReadAllProcessIconsLocked(List<string?> preferredProcessPaths)
+    private Dictionary<string, string> ReadAllProcessIconsLocked(
+        List<string?> preferredProcessPaths,
+        int maxIconJsonBytes = MaxProcessIconsQueryBase64Chars)
     {
         var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (maxIconJsonBytes <= 0)
+        {
+            return result;
+        }
+
         using SqliteCommand cmd = _connection.CreateCommand();
         cmd.CommandText = string.Create(
             CultureInfo.InvariantCulture,
             $"SELECT image_path, icon_png FROM process_icons LIMIT {MaxProcessIconRows};");
 
-        int totalBase64Chars = 0;
+        int totalIconJsonBytes = 0;
         using SqliteDataReader reader = cmd.ExecuteReader();
         while (reader.Read())
         {
@@ -1413,22 +1530,29 @@ internal sealed partial class SandboxTelemetryDatabase
             }
 
             string encoded = Convert.ToBase64String(pngBytes);
-            if (totalBase64Chars + encoded.Length > MaxProcessIconsQueryBase64Chars)
+            int entryBytes = 8 + EstimateJsonUtf8Bytes(path) + EstimateJsonUtf8Bytes(encoded);
+            if (totalIconJsonBytes + entryBytes > maxIconJsonBytes)
             {
                 break;
             }
 
-            totalBase64Chars += encoded.Length;
+            totalIconJsonBytes += entryBytes;
             result[path] = encoded;
         }
 
-        // Align keys to exact casing used on processes so Ordinal dictionary lookups also succeed.
+        // Align keys to exact casing used on processes so Ordinal dictionary lookups also succeed
+        // without adding duplicate entries or exceeding the icon JSON byte budget.
+        var alignedKeys = new HashSet<string>(StringComparer.Ordinal);
         for (int i = 0; i < preferredProcessPaths.Count; i++)
         {
             string? procPath = preferredProcessPaths[i];
-            if (!string.IsNullOrWhiteSpace(procPath) && result.TryGetValue(procPath, out string? icon))
+            if (!string.IsNullOrWhiteSpace(procPath))
             {
-                result[procPath.Trim()] = icon;
+                string trimmed = procPath.Trim();
+                if (alignedKeys.Add(trimmed) && result.Remove(trimmed, out string? icon))
+                {
+                    result[trimmed] = icon;
+                }
             }
         }
 
@@ -1685,10 +1809,313 @@ internal sealed partial class SandboxTelemetryDatabase
         return results;
     }
 
+    private sealed class CandidateTimelineIndex
+    {
+        private readonly List<int> _candidates;
+        private readonly long[] _startedTicks;
+        private readonly long[] _tree;
+        private readonly int _size;
+        private readonly int _lastLivePos;
+
+        public CandidateTimelineIndex(List<TelemetryProcessRecord> processes, List<int> sortedCandidates)
+        {
+            _candidates = sortedCandidates;
+            int n = sortedCandidates.Count;
+            _startedTicks = new long[n];
+            int size = 1;
+            while (size < n)
+            {
+                size <<= 1;
+            }
+
+            _size = size;
+            _tree = new long[size * 2];
+            Array.Fill(_tree, long.MinValue);
+
+            int lastLivePos = -1;
+            for (int i = 0; i < n; i++)
+            {
+                TelemetryProcessRecord proc = processes[sortedCandidates[i]];
+                _startedTicks[i] = proc.StartedAtUtc.UtcTicks;
+                _tree[size + i] = proc.IsAlive || !proc.ExitedAtUtc.HasValue
+                    ? long.MaxValue
+                    : proc.ExitedAtUtc.Value.UtcTicks;
+                if (proc.IsAlive)
+                {
+                    lastLivePos = i;
+                }
+            }
+
+            for (int i = size - 1; i >= 1; i--)
+            {
+                _tree[i] = Math.Max(_tree[i << 1], _tree[(i << 1) | 1]);
+            }
+
+            _lastLivePos = lastLivePos;
+        }
+
+        public int FindNearest(int childIndex, DateTimeOffset childStartedAtUtc, bool allowLiveFallback)
+        {
+            long targetTicks = childStartedAtUtc.UtcTicks;
+            int upperIdx = FindUpperBound(targetTicks);
+            int childPos = FindPosition(childIndex, targetTicks);
+
+            int bestLiveAtSpawn = -1;
+            int bestEarlierAny = -1;
+
+            if (upperIdx >= 0)
+            {
+                if (childPos < 0 || childPos > upperIdx)
+                {
+                    bestEarlierAny = _candidates[upperIdx];
+                    int livePos = FindRightmostAtLeast(0, upperIdx, targetTicks);
+                    if (livePos >= 0)
+                    {
+                        bestLiveAtSpawn = _candidates[livePos];
+                    }
+                }
+                else
+                {
+                    bestEarlierAny = childPos < upperIdx
+                        ? _candidates[upperIdx]
+                        : (childPos > 0 ? _candidates[childPos - 1] : -1);
+
+                    int rightPos = childPos < upperIdx
+                        ? FindRightmostAtLeast(childPos + 1, upperIdx, targetTicks)
+                        : -1;
+                    if (rightPos >= 0)
+                    {
+                        bestLiveAtSpawn = _candidates[rightPos];
+                    }
+                    else if (childPos > 0)
+                    {
+                        int leftPos = FindRightmostAtLeast(0, childPos - 1, targetTicks);
+                        if (leftPos >= 0)
+                        {
+                            bestLiveAtSpawn = _candidates[leftPos];
+                        }
+                    }
+                }
+            }
+
+            if (bestLiveAtSpawn >= 0)
+            {
+                return bestLiveAtSpawn;
+            }
+
+            if (bestEarlierAny >= 0)
+            {
+                return bestEarlierAny;
+            }
+
+            return allowLiveFallback && _lastLivePos > upperIdx
+                ? _candidates[_lastLivePos]
+                : -1;
+        }
+
+        private int FindUpperBound(long targetTicks)
+        {
+            int lo = 0;
+            int hi = _startedTicks.Length - 1;
+            int ans = -1;
+            while (lo <= hi)
+            {
+                int mid = lo + ((hi - lo) >> 1);
+                if (_startedTicks[mid] <= targetTicks)
+                {
+                    ans = mid;
+                    lo = mid + 1;
+                }
+                else
+                {
+                    hi = mid - 1;
+                }
+            }
+
+            return ans;
+        }
+
+        private int FindPosition(int targetIndex, long targetTicks)
+        {
+            int lo = 0;
+            int hi = _candidates.Count - 1;
+            while (lo <= hi)
+            {
+                int mid = lo + ((hi - lo) >> 1);
+                int cmp = _startedTicks[mid].CompareTo(targetTicks);
+                if (cmp == 0)
+                {
+                    cmp = _candidates[mid].CompareTo(targetIndex);
+                }
+
+                if (cmp == 0)
+                {
+                    return mid;
+                }
+
+                if (cmp < 0)
+                {
+                    lo = mid + 1;
+                }
+                else
+                {
+                    hi = mid - 1;
+                }
+            }
+
+            return -1;
+        }
+
+        private int FindRightmostAtLeast(int left, int right, long minValue)
+        {
+            if (left > right)
+            {
+                return -1;
+            }
+
+            Span<int> leftNodes = stackalloc int[32];
+            Span<int> rightNodes = stackalloc int[32];
+            int leftCount = 0;
+            int rightCount = 0;
+
+            int a = left + _size;
+            int b = right + _size;
+            while (a <= b)
+            {
+                if ((a & 1) == 1)
+                {
+                    leftNodes[leftCount++] = a++;
+                }
+
+                if ((b & 1) == 0)
+                {
+                    rightNodes[rightCount++] = b--;
+                }
+
+                a >>= 1;
+                b >>= 1;
+            }
+
+            int matchNode = -1;
+            for (int i = 0; i < rightCount; i++)
+            {
+                if (_tree[rightNodes[i]] >= minValue)
+                {
+                    matchNode = rightNodes[i];
+                    break;
+                }
+            }
+
+            if (matchNode < 0)
+            {
+                for (int i = leftCount - 1; i >= 0; i--)
+                {
+                    if (_tree[leftNodes[i]] >= minValue)
+                    {
+                        matchNode = leftNodes[i];
+                        break;
+                    }
+                }
+            }
+
+            if (matchNode < 0)
+            {
+                return -1;
+            }
+
+            while (matchNode < _size)
+            {
+                int rightChild = (matchNode << 1) | 1;
+                matchNode = _tree[rightChild] >= minValue ? rightChild : (matchNode << 1);
+            }
+
+            return matchNode - _size;
+        }
+    }
+
+    private static List<T> ApplySnapshotJsonByteBudget<T>(
+        List<T> source,
+        ref int remainingJsonBytes,
+        Func<T, int> estimateJsonBytes)
+    {
+        if (source.Count == 0 || remainingJsonBytes <= 0)
+        {
+            return [];
+        }
+
+        var result = new List<T>(source.Count);
+        for (int i = 0; i < source.Count; i++)
+        {
+            int cost = estimateJsonBytes(source[i]);
+            if (cost > remainingJsonBytes)
+            {
+                break;
+            }
+
+            remainingJsonBytes -= cost;
+            result.Add(source[i]);
+        }
+
+        return result;
+    }
+
+    private static int EstimateJsonUtf8Bytes(string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return 0;
+        }
+
+        int bytes = 0;
+        for (int i = 0; i < value.Length; i++)
+        {
+            char c = value[i];
+            if (c is >= (char)0x20 and <= (char)0x7E)
+            {
+                bytes += c switch
+                {
+                    '"' or '\\' => 2,
+                    '<' or '>' or '&' or '\'' or '+' or '`' => 6,
+                    _ => 1,
+                };
+            }
+            else
+            {
+                // System.Text.Json JavaScriptEncoder.Default escapes control chars and non-ASCII as \uXXXX (6 bytes).
+                bytes += 6;
+            }
+        }
+
+        return bytes;
+    }
+
+    private static int EstimateProcessJsonBytes(TelemetryProcessRecord p) =>
+        256 + EstimateJsonUtf8Bytes(p.ImageName) + EstimateJsonUtf8Bytes(p.ImagePath)
+            + EstimateJsonUtf8Bytes(p.CommandLine) + EstimateJsonUtf8Bytes(p.CreationMethod);
+
+    private static int EstimateFileEventJsonBytes(TelemetryFileEvent e) =>
+        220 + EstimateJsonUtf8Bytes(e.Action) + EstimateJsonUtf8Bytes(e.Path)
+            + EstimateJsonUtf8Bytes(e.ProcessName) + EstimateJsonUtf8Bytes(e.Sha256);
+
+    private static int EstimateRegistryEventJsonBytes(TelemetryRegistryEvent e) =>
+        220 + EstimateJsonUtf8Bytes(e.Action) + EstimateJsonUtf8Bytes(e.KeyPath)
+            + EstimateJsonUtf8Bytes(e.ValueName) + EstimateJsonUtf8Bytes(e.ValueData) + EstimateJsonUtf8Bytes(e.ProcessName);
+
+    private static int EstimateNetworkEventJsonBytes(TelemetryNetworkEvent e) =>
+        220 + EstimateJsonUtf8Bytes(e.Protocol) + EstimateJsonUtf8Bytes(e.RemoteEndpoint)
+            + EstimateJsonUtf8Bytes(e.DomainName) + EstimateJsonUtf8Bytes(e.ProcessName);
+
+    private static int EstimateArtifactJsonBytes(TelemetryArtifactRecord a) =>
+        256 + EstimateJsonUtf8Bytes(a.ItemKey) + EstimateJsonUtf8Bytes(a.FileName)
+            + EstimateJsonUtf8Bytes(a.NormalizedPath) + EstimateJsonUtf8Bytes(a.InitialAction)
+            + EstimateJsonUtf8Bytes(a.Sha256) + EstimateJsonUtf8Bytes(a.ProcessName);
+
     private static int ResolveParentIndex(
         List<TelemetryProcessRecord> processes,
         Dictionary<ulong, List<int>> byStartKey,
+        Dictionary<ulong, CandidateTimelineIndex> byStartKeyIndex,
         Dictionary<int, List<int>> byPid,
+        Dictionary<int, CandidateTimelineIndex> byPidIndex,
         int childIndex,
         TelemetryProcessRecord child)
     {
@@ -1698,6 +2125,7 @@ internal sealed partial class SandboxTelemetryDatabase
         {
             int startKeyParent = FindNearestInstanceByStartKey(
                 byStartKey,
+                byStartKeyIndex,
                 processes,
                 child.ParentProcessStartKey,
                 childIndex,
@@ -1715,6 +2143,7 @@ internal sealed partial class SandboxTelemetryDatabase
                 || child.ParentProcessId <= 0
                 || FindNearestInstanceByPid(
                     byPid,
+                    byPidIndex,
                     processes,
                     child.ParentProcessId,
                     childIndex,
@@ -1725,6 +2154,7 @@ internal sealed partial class SandboxTelemetryDatabase
             {
                 int creatorParent = FindNearestInstanceByPid(
                     byPid,
+                    byPidIndex,
                     processes,
                     child.CreatorProcessId,
                     childIndex,
@@ -1742,6 +2172,7 @@ internal sealed partial class SandboxTelemetryDatabase
         {
             return FindNearestInstanceByPid(
                 byPid,
+                byPidIndex,
                 processes,
                 child.ParentProcessId,
                 childIndex,
@@ -1754,6 +2185,7 @@ internal sealed partial class SandboxTelemetryDatabase
 
     private static int FindNearestInstanceByStartKey(
         Dictionary<ulong, List<int>> byStartKey,
+        Dictionary<ulong, CandidateTimelineIndex> byStartKeyIndex,
         List<TelemetryProcessRecord> processes,
         ulong targetStartKey,
         int childIndex,
@@ -1767,6 +2199,11 @@ internal sealed partial class SandboxTelemetryDatabase
         if (candidates.Count == 1)
         {
             return candidates[0] != childIndex ? candidates[0] : -1;
+        }
+
+        if (byStartKeyIndex.TryGetValue(targetStartKey, out CandidateTimelineIndex? timelineIndex))
+        {
+            return timelineIndex.FindNearest(childIndex, childStartedAtUtc, allowLiveFallback: false);
         }
 
         int bestLiveAtSpawn = -1;
@@ -1800,6 +2237,7 @@ internal sealed partial class SandboxTelemetryDatabase
 
     private static int FindNearestInstanceByPid(
         Dictionary<int, List<int>> byPid,
+        Dictionary<int, CandidateTimelineIndex> byPidIndex,
         List<TelemetryProcessRecord> processes,
         int targetPid,
         int childIndex,
@@ -1809,6 +2247,11 @@ internal sealed partial class SandboxTelemetryDatabase
         if (targetPid <= 0 || !byPid.TryGetValue(targetPid, out List<int>? candidates))
         {
             return -1;
+        }
+
+        if (byPidIndex.TryGetValue(targetPid, out CandidateTimelineIndex? timelineIndex))
+        {
+            return timelineIndex.FindNearest(childIndex, childStartedAtUtc, allowLiveFallback);
         }
 
         int bestLiveAtSpawn = -1;

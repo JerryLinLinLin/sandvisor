@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
+using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Win32.SafeHandles;
 using Sandvisor.Core.Interop;
@@ -24,8 +25,11 @@ internal sealed class SandboxExecCoordinator
     private const int MaxPrepareDirectoryBatch = 500;
     private const long GuestFreeSpaceReserveBytes = 256L * 1024 * 1024;
     private const long HostFreeSpaceReserveBytes = 1024L * 1024 * 1024;
+    private const long DirectoryFreeSpaceCheckIntervalBytes = 16L * 1024 * 1024;
 
     private static readonly TimeSpan s_execHandshakeTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan s_prepareDirectoryTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan s_directoryDownloadOverallTimeout = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan s_jobControlDefaultTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan s_jobWaitMaxTimeout = TimeSpan.FromMinutes(15);
 
@@ -642,9 +646,25 @@ internal sealed class SandboxExecCoordinator
                 ErrorCode: sourcePolicy.ErrorCode ?? IpcErrorCodes.SensitivePathBlocked);
         }
 
+        string defaultGuestBaseDir = ResolveDefaultGuestBaseDirectory(session);
+        if (!TryResolveCanonicalGuestPath(
+                copyReq.DestinationPath,
+                defaultGuestBaseDir,
+                excludedPrefixes,
+                out string expectedGuestDest,
+                out string? guestDestErrorCode,
+                out string? guestDestError))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: guestDestError ?? SandvisorLocalizer.Format("ServiceErr.CopyGuestPathBlocked", copyReq.DestinationPath),
+                ErrorCode: guestDestErrorCode ?? IpcErrorCodes.InvalidArgument);
+        }
+
         GuestControlResponse inspectResp = await _guestControlClient.InspectGuestPathAsync(
             session.RuntimeVmId,
-            copyReq.DestinationPath,
+            expectedGuestDest,
             enumerateChildren: false,
             maxDepth: 1,
             maxEntries: 1,
@@ -660,17 +680,26 @@ internal sealed class SandboxExecCoordinator
         }
 
         GuestPathInspectResult guestDestInspect = inspectResp.PathInspect;
+        if (!MatchesExpectedGuestPath(guestDestInspect.ResolvedPath, expectedGuestDest))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: $"Sandbox returned an unexpected destination path for '{expectedGuestDest}'.",
+                ErrorCode: IpcErrorCodes.AccessDenied);
+        }
+
         if (guestDestInspect.Exists && guestDestInspect.IsReparsePoint)
         {
             return new IpcResponse(
                 requestId,
                 Success: false,
-                ErrorMessage: $"Sandbox destination '{guestDestInspect.ResolvedPath}' is a symbolic link or reparse point.",
+                ErrorMessage: $"Sandbox destination '{expectedGuestDest}' is a symbolic link or reparse point.",
                 ErrorCode: IpcErrorCodes.AccessDenied);
         }
 
         long? guestFreeBytes = await _guestControlClient
-            .TryGetGuestVolumeFreeBytesAsync(session.RuntimeVmId, guestDestInspect.ResolvedPath, cancellationToken)
+            .TryGetGuestVolumeFreeBytesAsync(session.RuntimeVmId, expectedGuestDest, cancellationToken)
             .ConfigureAwait(false);
 
         if (!hostIsDirectory)
@@ -708,8 +737,8 @@ internal sealed class SandboxExecCoordinator
             }
 
             string finalGuestDest = guestDestInspect.Exists && guestDestInspect.IsDirectory
-                ? Path.Combine(guestDestInspect.ResolvedPath, Path.GetFileName(pinnedFinalPath))
-                : guestDestInspect.ResolvedPath;
+                ? Path.Combine(expectedGuestDest, Path.GetFileName(pinnedFinalPath))
+                : expectedGuestDest;
 
             if (guestDestInspect.Exists && !guestDestInspect.IsDirectory && !copyReq.Overwrite)
             {
@@ -754,7 +783,7 @@ internal sealed class SandboxExecCoordinator
                 session.SandboxId,
                 session.Name,
                 session.OwnerSid,
-                [new CopiedInBaselineFile(writtenGuestPath, bytesWritten, lastWriteUtc)]);
+                [new CopiedInBaselineFile(writtenGuestPath, bytesWritten, lastWriteUtc, sha256)]);
             session.RecordDeliveredDropPath(writtenGuestPath);
 
             long elapsedMs = (long)Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
@@ -782,7 +811,7 @@ internal sealed class SandboxExecCoordinator
             return new IpcResponse(
                 requestId,
                 Success: false,
-                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.CopyTypeMismatch", guestDestInspect.ResolvedPath),
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.CopyTypeMismatch", expectedGuestDest),
                 ErrorCode: IpcErrorCodes.Conflict);
         }
 
@@ -839,7 +868,7 @@ internal sealed class SandboxExecCoordinator
             }
 
             bool createdGuestRoot = !guestDestInspect.Exists;
-            string guestRootPath = guestDestInspect.ResolvedPath;
+            string guestRootPath = expectedGuestDest;
             int filesCopied = 0;
             long bytesTransferred = 0;
             var baselineFiles = new List<CopiedInBaselineFile>(files.Count);
@@ -877,16 +906,28 @@ internal sealed class SandboxExecCoordinator
                         RejectReparsePoints: true,
                         ExcludedGuestPrefixes: excludedPrefixes);
 
-                    await IpcFraming.SendAsync(
-                        guestStream,
-                        prepReq,
-                        SandvisorIpcJsonContext.Default.GuestControlRequest,
-                        cancellationToken).ConfigureAwait(false);
+                    using var prepTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    prepTimeoutCts.CancelAfter(s_prepareDirectoryTimeout);
 
-                    GuestControlResponse? prepResp = await IpcFraming.ReceiveAsync(
-                        guestStream,
-                        SandvisorIpcJsonContext.Default.GuestControlResponse,
-                        cancellationToken).ConfigureAwait(false);
+                    GuestControlResponse? prepResp;
+                    try
+                    {
+                        await IpcFraming.SendAsync(
+                            guestStream,
+                            prepReq,
+                            SandvisorIpcJsonContext.Default.GuestControlRequest,
+                            prepTimeoutCts.Token).ConfigureAwait(false);
+
+                        prepResp = await GuestControlClient.ReceiveGuestResponseAsync(
+                            guestStream,
+                            prepTimeoutCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+                    {
+                        throw new TimeoutException(
+                            $"Timed out preparing sandbox directory '{guestRootPath}'.",
+                            ex);
+                    }
 
                     if (prepResp is null || !prepResp.Success)
                     {
@@ -895,9 +936,11 @@ internal sealed class SandboxExecCoordinator
                             prepResp?.ErrorMessage ?? $"Failed to prepare sandbox directory '{guestRootPath}'.");
                     }
 
-                    if (!string.IsNullOrWhiteSpace(prepResp.ResolvedGuestPath))
+                    if (!string.IsNullOrWhiteSpace(prepResp.ResolvedGuestPath)
+                        && !MatchesExpectedGuestPath(prepResp.ResolvedGuestPath, guestRootPath))
                     {
-                        guestRootPath = prepResp.ResolvedGuestPath;
+                        throw new UnauthorizedAccessException(
+                            $"Sandbox returned an unexpected directory path for '{guestRootPath}'.");
                     }
                 }
                 while (dirOffset < relativeDirs.Count);
@@ -940,7 +983,7 @@ internal sealed class SandboxExecCoordinator
 
                     string guestFilePath = Path.Combine(guestRootPath, relPath);
 
-                    (string writtenPath, long writtenBytes, _) = await _guestControlClient
+                    (string writtenPath, long writtenBytes, string fileSha256) = await _guestControlClient
                         .SendPinnedFileOverStreamWithGuardsAsync(
                             guestStream,
                             fStream,
@@ -954,7 +997,7 @@ internal sealed class SandboxExecCoordinator
 
                     filesCopied++;
                     bytesTransferred += writtenBytes;
-                    baselineFiles.Add(new CopiedInBaselineFile(writtenPath, writtenBytes, fLastWriteUtc));
+                    baselineFiles.Add(new CopiedInBaselineFile(writtenPath, writtenBytes, fLastWriteUtc, fileSha256));
                 }
             }
             catch
@@ -1028,10 +1071,25 @@ internal sealed class SandboxExecCoordinator
         long maxTotalBytes = (long)effectiveMaxMb * 1024L * 1024L;
 
         string normalizedHostDest = PipeSecurityHelper.ValidateCallerHostPathSyntax(copyReq.DestinationPath);
+        string defaultGuestBaseDir = ResolveDefaultGuestBaseDirectory(session);
+        if (!TryResolveCanonicalGuestPath(
+                copyReq.SourcePath,
+                defaultGuestBaseDir,
+                excludedPrefixes,
+                out string expectedGuestSource,
+                out string? guestSourceErrorCode,
+                out string? guestSourceError))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: guestSourceError ?? SandvisorLocalizer.Format("ServiceErr.CopyGuestPathBlocked", copyReq.SourcePath),
+                ErrorCode: guestSourceErrorCode ?? IpcErrorCodes.InvalidArgument);
+        }
 
         GuestControlResponse inspectResp = await _guestControlClient.InspectGuestPathAsync(
             session.RuntimeVmId,
-            copyReq.SourcePath,
+            expectedGuestSource,
             enumerateChildren: true,
             maxDepth: MaxCopyDepth,
             maxEntries: MaxCopyEntries,
@@ -1048,12 +1106,21 @@ internal sealed class SandboxExecCoordinator
         }
 
         GuestPathInspectResult guestSource = inspectResp.PathInspect;
+        if (!MatchesExpectedGuestPath(guestSource.ResolvedPath, expectedGuestSource))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: $"Sandbox returned an unexpected source path for '{expectedGuestSource}'.",
+                ErrorCode: IpcErrorCodes.AccessDenied);
+        }
+
         if (!guestSource.Exists)
         {
             return new IpcResponse(
                 requestId,
                 Success: false,
-                ErrorMessage: $"Sandbox path '{guestSource.ResolvedPath}' was not found.",
+                ErrorMessage: $"Sandbox path '{expectedGuestSource}' was not found.",
                 ErrorCode: IpcErrorCodes.NotFound);
         }
 
@@ -1062,7 +1129,7 @@ internal sealed class SandboxExecCoordinator
             return new IpcResponse(
                 requestId,
                 Success: false,
-                ErrorMessage: $"Sandbox path '{guestSource.ResolvedPath}' is a symbolic link or reparse point and cannot be copied.",
+                ErrorMessage: $"Sandbox path '{expectedGuestSource}' is a symbolic link or reparse point and cannot be copied.",
                 ErrorCode: IpcErrorCodes.AccessDenied);
         }
 
@@ -1108,21 +1175,41 @@ internal sealed class SandboxExecCoordinator
 
         if (!guestSource.IsDirectory)
         {
+            if (guestSource.FileSizeBytes < 0)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: $"Sandbox reported an invalid negative file size for '{expectedGuestSource}'.",
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
+            }
+
             if (guestSource.FileSizeBytes > maxTotalBytes)
             {
                 return new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.CopyLimitExceeded", guestSource.ResolvedPath, effectiveMaxMb),
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.CopyLimitExceeded", expectedGuestSource, effectiveMaxMb),
                     ErrorCode: IpcErrorCodes.PreconditionFailed);
             }
 
-            string targetHostFile = hostDestExists && hostDestIsDir
-                ? Path.Combine(canonicalHostDest ?? normalizedHostDest, Path.GetFileName(guestSource.ResolvedPath))
-                : normalizedHostDest;
+            string targetHostFile;
+            if (hostDestExists && hostDestIsDir)
+            {
+                string leafFileName = Path.GetFileName(expectedGuestSource);
+                ValidateSafeSinglePathSegment(leafFileName, expectedGuestSource);
+                targetHostFile = Path.Combine(canonicalHostDest ?? normalizedHostDest, leafFileName);
+            }
+            else
+            {
+                targetHostFile = normalizedHostDest;
+            }
 
             ValidateHostWritePolicy(targetHostFile);
-            EnsureHostFreeSpace(targetHostFile, guestSource.FileSizeBytes + HostFreeSpaceReserveBytes, guestSource.ResolvedPath);
+            long singleFileRequiredBytes = guestSource.FileSizeBytes > long.MaxValue - HostFreeSpaceReserveBytes
+                ? long.MaxValue
+                : guestSource.FileSizeBytes + HostFreeSpaceReserveBytes;
+            EnsureHostFreeSpace(targetHostFile, singleFileRequiredBytes, expectedGuestSource);
 
             await using SafeCallerWriteFileSession writeSession = PipeSecurityHelper.OpenFileForWriteNoReparseAsCaller(
                 caller,
@@ -1137,11 +1224,12 @@ internal sealed class SandboxExecCoordinator
 
             (long bytesRead, string sha256) = await _guestControlClient.ReadGuestFileOverStreamWithGuardsAsync(
                 guestStream,
-                guestSource.ResolvedPath,
+                expectedGuestSource,
                 writeSession.Stream,
                 maxTotalBytes,
                 excludedPrefixes,
-                cancellationToken).ConfigureAwait(false);
+                onPeriodicFreeSpaceCheck: () => EnsureHostFreeSpace(targetHostFile, HostFreeSpaceReserveBytes, expectedGuestSource),
+                cancellationToken: cancellationToken).ConfigureAwait(false);
 
             await writeSession.CommitAsync(lastWriteTimeUtc: null, cancellationToken).ConfigureAwait(false);
 
@@ -1153,7 +1241,7 @@ internal sealed class SandboxExecCoordinator
                     SandboxId: session.SandboxId,
                     SandboxName: session.Name,
                     Direction: CopyDirections.FromSandbox,
-                    SourcePath: guestSource.ResolvedPath,
+                    SourcePath: expectedGuestSource,
                     DestinationPath: writeSession.FinalDestinationPath,
                     IsDirectory: false,
                     FilesCopied: 1,
@@ -1177,24 +1265,57 @@ internal sealed class SandboxExecCoordinator
         ValidateHostWritePolicy(normalizedHostDest);
 
         IReadOnlyList<GuestPathInspectEntry> entries = guestSource.Entries ?? [];
+        if (entries.Count > MaxCopyEntries)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: $"Sandbox directory '{expectedGuestSource}' exceeds maximum copy item limit ({MaxCopyEntries} entries).",
+                ErrorCode: IpcErrorCodes.PreconditionFailed);
+        }
+
+        string[] validatedRelPaths = new string[entries.Count];
+        var seenNormalizedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         long estimatedTotalBytes = 0;
         for (int i = 0; i < entries.Count; i++)
         {
-            if (!entries[i].IsDirectory)
+            GuestPathInspectEntry entry = entries[i];
+            string safeRel = ValidateRelativeEntryPath(entry.RelativePath);
+            if (!seenNormalizedPaths.Add(safeRel))
             {
-                estimatedTotalBytes = checked(estimatedTotalBytes + Math.Max(0L, entries[i].SizeBytes));
-                if (estimatedTotalBytes > maxTotalBytes)
+                throw new UnauthorizedAccessException($"Guest directory listing contains duplicate entry '{entry.RelativePath}'.");
+            }
+
+            validatedRelPaths[i] = safeRel;
+
+            if (!entry.IsDirectory)
+            {
+                if (entry.SizeBytes < 0)
                 {
                     return new IpcResponse(
                         requestId,
                         Success: false,
-                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.CopyLimitExceeded", guestSource.ResolvedPath, effectiveMaxMb),
+                        ErrorMessage: $"Sandbox reported an invalid negative file size for '{entry.RelativePath}'.",
                         ErrorCode: IpcErrorCodes.PreconditionFailed);
                 }
+
+                if (entry.SizeBytes > maxTotalBytes - estimatedTotalBytes)
+                {
+                    return new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.CopyLimitExceeded", expectedGuestSource, effectiveMaxMb),
+                        ErrorCode: IpcErrorCodes.PreconditionFailed);
+                }
+
+                estimatedTotalBytes += entry.SizeBytes;
             }
         }
 
-        EnsureHostFreeSpace(normalizedHostDest, estimatedTotalBytes + HostFreeSpaceReserveBytes, guestSource.ResolvedPath);
+        long dirRequiredBytes = estimatedTotalBytes > long.MaxValue - HostFreeSpaceReserveBytes
+            ? long.MaxValue
+            : estimatedTotalBytes + HostFreeSpaceReserveBytes;
+        EnsureHostFreeSpace(normalizedHostDest, dirRequiredBytes, expectedGuestSource);
 
         string canonicalDestRoot = PipeSecurityHelper.EnsureDirectoryPathNoReparseAsCaller(
             caller,
@@ -1232,67 +1353,93 @@ internal sealed class SandboxExecCoordinator
 
         int filesCopied = 0;
         long bytesTransferred = 0;
+        long bytesSinceFreeSpaceCheck = 0;
 
-        await using Stream guestDirStream = await _guestControlClient
-            .OpenAuthenticatedControlStreamAsync(session.RuntimeVmId, cancellationToken)
-            .ConfigureAwait(false);
+        using var dirTransferCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        dirTransferCts.CancelAfter(s_directoryDownloadOverallTimeout);
+        CancellationToken transferToken = dirTransferCts.Token;
 
-        for (int i = 0; i < entries.Count; i++)
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            GuestPathInspectEntry entry = entries[i];
-            string safeRel = ValidateRelativeEntryPath(entry.RelativePath);
-            string hostEntryPath = Path.GetFullPath(Path.Combine(canonicalDestRoot, safeRel));
-            if (!HostPathMappingPolicy.IsSameOrDescendant(hostEntryPath, canonicalDestRoot))
-            {
-                throw new UnauthorizedAccessException($"Guest entry '{entry.RelativePath}' escapes host destination directory.");
-            }
+            await using Stream guestDirStream = await _guestControlClient
+                .OpenAuthenticatedControlStreamAsync(session.RuntimeVmId, transferToken)
+                .ConfigureAwait(false);
 
-            if (entry.IsDirectory)
+            for (int i = 0; i < entries.Count; i++)
             {
-                string createdDir = PipeSecurityHelper.EnsureDirectoryPathNoReparseAsCaller(
+                transferToken.ThrowIfCancellationRequested();
+                GuestPathInspectEntry entry = entries[i];
+                string safeRel = validatedRelPaths[i];
+                string hostEntryPath = Path.GetFullPath(Path.Combine(canonicalDestRoot, safeRel));
+                if (!HostPathMappingPolicy.IsSameOrDescendant(hostEntryPath, canonicalDestRoot))
+                {
+                    throw new UnauthorizedAccessException($"Guest entry '{entry.RelativePath}' escapes host destination directory.");
+                }
+
+                if (entry.IsDirectory)
+                {
+                    string createdDir = PipeSecurityHelper.EnsureDirectoryPathNoReparseAsCaller(
+                        caller,
+                        hostEntryPath,
+                        out int createdCount,
+                        callerPrimaryToken,
+                        ValidateContainedHostWriteTarget);
+                    ValidateContainedHostWriteTarget(createdDir);
+                    totalDirsCreated += createdCount;
+                    continue;
+                }
+
+                long remainingBudget = maxTotalBytes - bytesTransferred;
+                if (remainingBudget < 0)
+                {
+                    throw new GuestControlErrorException(
+                        IpcErrorCodes.PreconditionFailed,
+                        SandvisorLocalizer.Format("ServiceErr.CopyLimitExceeded", expectedGuestSource, effectiveMaxMb));
+                }
+
+                await using SafeCallerWriteFileSession fileSession = PipeSecurityHelper.OpenFileForWriteNoReparseAsCaller(
                     caller,
                     hostEntryPath,
-                    out int createdCount,
-                    callerPrimaryToken,
-                    ValidateContainedHostWriteTarget);
-                ValidateContainedHostWriteTarget(createdDir);
-                totalDirsCreated += createdCount;
-                continue;
+                    copyReq.Overwrite,
+                    ValidateContainedHostWriteTarget,
+                    callerPrimaryToken);
+                totalDirsCreated += fileSession.DirectoriesCreated;
+
+                string guestEntryPath = Path.Combine(expectedGuestSource, safeRel);
+                (long readBytes, _) = await _guestControlClient.ReadGuestFileOverStreamWithGuardsAsync(
+                    guestDirStream,
+                    guestEntryPath,
+                    fileSession.Stream,
+                    remainingBudget,
+                    excludedPrefixes,
+                    onPeriodicFreeSpaceCheck: () =>
+                    {
+                        EnsureHostFreeSpace(canonicalDestRoot, HostFreeSpaceReserveBytes, expectedGuestSource);
+                        bytesSinceFreeSpaceCheck = 0;
+                    },
+                    overallTimeout: s_directoryDownloadOverallTimeout,
+                    cancellationToken: transferToken).ConfigureAwait(false);
+
+                DateTime? lastWriteUtc = entry.LastWriteTimeUtcTicks > 0
+                    ? new DateTime(Math.Clamp(entry.LastWriteTimeUtcTicks, DateTime.MinValue.Ticks, DateTime.MaxValue.Ticks), DateTimeKind.Utc)
+                    : null;
+                await fileSession.CommitAsync(lastWriteUtc, transferToken).ConfigureAwait(false);
+
+                filesCopied++;
+                bytesTransferred += readBytes;
+                bytesSinceFreeSpaceCheck += readBytes;
+                if (bytesSinceFreeSpaceCheck >= DirectoryFreeSpaceCheckIntervalBytes)
+                {
+                    EnsureHostFreeSpace(canonicalDestRoot, HostFreeSpaceReserveBytes, expectedGuestSource);
+                    bytesSinceFreeSpaceCheck = 0;
+                }
             }
-
-            long remainingBudget = maxTotalBytes - bytesTransferred;
-            if (remainingBudget < 0)
-            {
-                throw new GuestControlErrorException(
-                    IpcErrorCodes.PreconditionFailed,
-                    SandvisorLocalizer.Format("ServiceErr.CopyLimitExceeded", guestSource.ResolvedPath, effectiveMaxMb));
-            }
-
-            await using SafeCallerWriteFileSession fileSession = PipeSecurityHelper.OpenFileForWriteNoReparseAsCaller(
-                caller,
-                hostEntryPath,
-                copyReq.Overwrite,
-                ValidateContainedHostWriteTarget,
-                callerPrimaryToken);
-            totalDirsCreated += fileSession.DirectoriesCreated;
-
-            string guestEntryPath = Path.Combine(guestSource.ResolvedPath, safeRel);
-            (long readBytes, _) = await _guestControlClient.ReadGuestFileOverStreamWithGuardsAsync(
-                guestDirStream,
-                guestEntryPath,
-                fileSession.Stream,
-                remainingBudget,
-                excludedPrefixes,
-                cancellationToken).ConfigureAwait(false);
-
-            DateTime? lastWriteUtc = entry.LastWriteTimeUtcTicks > 0
-                ? new DateTime(entry.LastWriteTimeUtcTicks, DateTimeKind.Utc)
-                : null;
-            await fileSession.CommitAsync(lastWriteUtc, cancellationToken).ConfigureAwait(false);
-
-            filesCopied++;
-            bytesTransferred += readBytes;
+        }
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"Timed out copying directory '{expectedGuestSource}' from sandbox.",
+                ex);
         }
 
         long dirElapsedMs = (long)Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
@@ -1303,7 +1450,7 @@ internal sealed class SandboxExecCoordinator
                 SandboxId: session.SandboxId,
                 SandboxName: session.Name,
                 Direction: CopyDirections.FromSandbox,
-                SourcePath: guestSource.ResolvedPath,
+                SourcePath: expectedGuestSource,
                 DestinationPath: canonicalDestRoot,
                 IsDirectory: true,
                 FilesCopied: filesCopied,
@@ -1526,32 +1673,242 @@ internal sealed class SandboxExecCoordinator
         });
     }
 
-    private static string ValidateRelativeEntryPath(string relativePath)
+    private static string ResolveDefaultGuestBaseDirectory(ActiveSandboxSession session)
+    {
+        if (!string.IsNullOrWhiteSpace(session.GuestUserProfilePath))
+        {
+            return session.GuestUserProfilePath;
+        }
+
+        string effectiveUser = string.IsNullOrWhiteSpace(session.GuestUsername)
+            ? SandvisorConstants.DefaultGuestUsername
+            : session.GuestUsername.Trim();
+        return $@"C:\Users\{effectiveUser}";
+    }
+
+    internal static bool TryResolveCanonicalGuestPath(
+        string? rawPath,
+        string? defaultBaseDirectory,
+        IReadOnlyList<string>? excludedPrefixes,
+        out string resolvedPath,
+        out string? errorCode,
+        out string? errorMessage)
+    {
+        resolvedPath = string.Empty;
+        errorCode = null;
+        errorMessage = null;
+
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            errorCode = IpcErrorCodes.InvalidArgument;
+            errorMessage = "Sandbox path cannot be empty.";
+            return false;
+        }
+
+        string trimmed = rawPath.Trim().Trim('"').Trim();
+        if (trimmed.Length == 0
+            || trimmed.Contains('\0', StringComparison.Ordinal)
+            || trimmed.StartsWith(@"\\", StringComparison.Ordinal)
+            || trimmed.StartsWith("//", StringComparison.Ordinal)
+            || trimmed.StartsWith(@"\??\", StringComparison.Ordinal))
+        {
+            errorCode = IpcErrorCodes.InvalidArgument;
+            errorMessage = $"Sandbox path '{rawPath}' must be a local drive path; UNC and Win32 device paths are not permitted.";
+            return false;
+        }
+
+        bool isDriveRooted = trimmed.Length >= 3
+            && char.IsAsciiLetter(trimmed[0])
+            && trimmed[1] == ':'
+            && (trimmed[2] == '\\' || trimmed[2] == '/');
+
+        if (trimmed.Length >= 2 && char.IsAsciiLetter(trimmed[0]) && trimmed[1] == ':' && !isDriveRooted)
+        {
+            errorCode = IpcErrorCodes.InvalidArgument;
+            errorMessage = $"Sandbox path '{rawPath}' must include a directory separator after the drive letter.";
+            return false;
+        }
+
+        if (isDriveRooted)
+        {
+            if (trimmed.AsSpan(2).Contains(':'))
+            {
+                errorCode = IpcErrorCodes.InvalidArgument;
+                errorMessage = $"Sandbox path '{rawPath}' contains an invalid colon or NTFS alternate data stream syntax.";
+                return false;
+            }
+        }
+        else
+        {
+            if (trimmed.Contains(':', StringComparison.Ordinal))
+            {
+                errorCode = IpcErrorCodes.InvalidArgument;
+                errorMessage = $"Sandbox path '{rawPath}' contains an invalid colon or NTFS alternate data stream syntax.";
+                return false;
+            }
+
+            if (trimmed.StartsWith('\\') || trimmed.StartsWith('/'))
+            {
+                errorCode = IpcErrorCodes.InvalidArgument;
+                errorMessage = $"Sandbox path '{rawPath}' must be either a drive-letter absolute path or a relative path.";
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(defaultBaseDirectory))
+            {
+                errorCode = IpcErrorCodes.InvalidArgument;
+                errorMessage = $"Cannot resolve relative sandbox path '{rawPath}' because the guest user profile directory is unavailable.";
+                return false;
+            }
+
+            trimmed = Path.Combine(defaultBaseDirectory, trimmed);
+        }
+
+        try
+        {
+            string fullPath = Path.GetFullPath(trimmed);
+            if (fullPath.Length < 3
+                || !char.IsAsciiLetter(fullPath[0])
+                || fullPath[1] != ':'
+                || fullPath[2] != '\\'
+                || fullPath.AsSpan(2).Contains(':'))
+            {
+                errorCode = IpcErrorCodes.InvalidArgument;
+                errorMessage = $"Sandbox path '{rawPath}' did not normalize to a valid local drive path.";
+                return false;
+            }
+
+            resolvedPath = TrimNonRootSeparator(fullPath);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            errorCode = IpcErrorCodes.InvalidArgument;
+            errorMessage = $"Sandbox path '{rawPath}' is invalid: {ex.Message}";
+            return false;
+        }
+
+        if (excludedPrefixes is { Count: > 0 })
+        {
+            for (int i = 0; i < excludedPrefixes.Count; i++)
+            {
+                string rawPrefix = excludedPrefixes[i];
+                if (string.IsNullOrWhiteSpace(rawPrefix))
+                {
+                    continue;
+                }
+
+                string normalizedPrefix = TrimNonRootSeparator(
+                    Path.GetFullPath(rawPrefix.Trim().Replace('/', '\\')));
+                if (HostPathMappingPolicy.IsSameOrDescendant(resolvedPath, normalizedPrefix))
+                {
+                    errorCode = IpcErrorCodes.AccessDenied;
+                    errorMessage = $"Sandbox path '{resolvedPath}' points to a protected sandbox component directory and is not permitted.";
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private static bool MatchesExpectedGuestPath(string? guestReportedPath, string expectedCanonicalPath)
+    {
+        if (string.IsNullOrWhiteSpace(guestReportedPath))
+        {
+            return false;
+        }
+
+        string normalizedGuest = TrimNonRootSeparator(guestReportedPath.Trim().Replace('/', '\\'));
+        string normalizedExpected = TrimNonRootSeparator(expectedCanonicalPath.Trim().Replace('/', '\\'));
+        return string.Equals(normalizedGuest, normalizedExpected, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string TrimNonRootSeparator(string fullPath)
+    {
+        return fullPath.Length > 3
+            ? Path.TrimEndingDirectorySeparator(fullPath)
+            : fullPath;
+    }
+
+    internal static string ValidateRelativeEntryPath(string relativePath)
     {
         if (string.IsNullOrWhiteSpace(relativePath))
         {
             throw new UnauthorizedAccessException("Guest directory entry path cannot be empty.");
         }
 
-        string trimmed = relativePath.Trim().Replace('/', '\\').TrimStart('\\');
-        if (trimmed.Length == 0
-            || Path.IsPathRooted(trimmed)
-            || trimmed.Contains(':', StringComparison.Ordinal)
-            || trimmed.Contains('\0', StringComparison.Ordinal))
+        string normalized = relativePath.Replace('/', '\\');
+        if (normalized.Length == 0
+            || normalized[0] == '\\'
+            || Path.IsPathRooted(normalized)
+            || normalized.Contains(':', StringComparison.Ordinal)
+            || normalized.Contains('\0', StringComparison.Ordinal))
         {
             throw new UnauthorizedAccessException($"Guest directory entry '{relativePath}' is invalid.");
         }
 
-        string[] parts = trimmed.Split('\\', StringSplitOptions.RemoveEmptyEntries);
+        string[] parts = normalized.Split('\\', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0 || parts.Length > MaxCopyDepth)
+        {
+            throw new UnauthorizedAccessException($"Guest directory entry '{relativePath}' exceeds allowed depth ({MaxCopyDepth}).");
+        }
+
         for (int i = 0; i < parts.Length; i++)
         {
-            if (parts[i] is "." or "..")
-            {
-                throw new UnauthorizedAccessException($"Guest directory entry '{relativePath}' contains path traversal.");
-            }
+            ValidateSafeSinglePathSegment(parts[i], relativePath);
         }
 
         return string.Join('\\', parts);
+    }
+
+    internal static void ValidateSafeSinglePathSegment(string segment, string originalPathForError)
+    {
+        if (string.IsNullOrWhiteSpace(segment) || segment is "." or "..")
+        {
+            throw new UnauthorizedAccessException($"Guest path '{originalPathForError}' contains an invalid or traversal path segment.");
+        }
+
+        if (segment[^1] is ' ' or '.')
+        {
+            throw new UnauthorizedAccessException($"Guest path '{originalPathForError}' contains a trailing space or dot.");
+        }
+
+        for (int i = 0; i < segment.Length; i++)
+        {
+            char c = segment[i];
+            if (c < 0x20 || c is '<' or '>' or '"' or '|' or '?' or '*' or ':' or '/' or '\\')
+            {
+                throw new UnauthorizedAccessException($"Guest path '{originalPathForError}' contains an invalid Win32 filename character.");
+            }
+        }
+
+        int dotIndex = segment.IndexOf('.');
+        ReadOnlySpan<char> stem = (dotIndex >= 0 ? segment.AsSpan(0, dotIndex) : segment.AsSpan()).TrimEnd(' ');
+        if (IsDosReservedDeviceName(stem))
+        {
+            throw new UnauthorizedAccessException($"Guest path '{originalPathForError}' uses a reserved Windows device name.");
+        }
+    }
+
+    private static bool IsDosReservedDeviceName(ReadOnlySpan<char> stem)
+    {
+        if (stem.Length == 3)
+        {
+            return stem.Equals("CON", StringComparison.OrdinalIgnoreCase)
+                || stem.Equals("PRN", StringComparison.OrdinalIgnoreCase)
+                || stem.Equals("AUX", StringComparison.OrdinalIgnoreCase)
+                || stem.Equals("NUL", StringComparison.OrdinalIgnoreCase);
+        }
+
+        if (stem.Length == 4
+            && stem[3] is >= '1' and <= '9'
+            && (stem[..3].Equals("COM", StringComparison.OrdinalIgnoreCase)
+                || stem[..3].Equals("LPT", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return false;
     }
 
     private static void EnsureHostFreeSpace(string hostDestinationPath, long requiredBytes, string itemName)
@@ -1633,7 +1990,7 @@ internal sealed class SandboxExecCoordinator
         catch (OperationCanceledException)
         {
         }
-        catch (Exception ex) when (ex is IOException or EndOfStreamException or ObjectDisposedException or InvalidDataException)
+        catch (Exception ex) when (ex is IOException or EndOfStreamException or ObjectDisposedException or InvalidDataException or JsonException)
         {
         }
     }
@@ -1674,7 +2031,7 @@ internal sealed class SandboxExecCoordinator
         catch (OperationCanceledException)
         {
         }
-        catch (Exception ex) when (ex is IOException or EndOfStreamException or ObjectDisposedException or InvalidDataException)
+        catch (Exception ex) when (ex is IOException or EndOfStreamException or ObjectDisposedException or InvalidDataException or JsonException)
         {
             await TrySendGuestCancelBestEffortAsync(guestStream, guestWriteLock).ConfigureAwait(false);
         }

@@ -183,6 +183,11 @@ internal sealed record SetupOptions(
             throw new ArgumentException("Options '--purge-data' and '--keep-data' cannot be combined.");
         }
 
+        if (update && payloadDirectory is not null)
+        {
+            throw new ArgumentException("Option '--payload' cannot be combined with '--update'.");
+        }
+
         return new SetupOptions(
             Silent: silent,
             Uninstall: uninstall,

@@ -148,6 +148,7 @@
   "Network.RemotePrefixPlaceholder": "IP / CIDR",
   "Network.RemotePortsPlaceholder": "ポート",
   "Network.AddRuleTooltip": "ルールを追加",
+  "Network.InvalidWhitelistRule": "有効な IPv4 アドレスまたは CIDR（0.0.0.0/0 以外）、プロトコル、ポート範囲を入力してください。",
   "Network.RemoveRuleTooltip": "ルールを削除",
   "Network.NoWhitelistRules": "許可アドレスのルールはありません",
   "Network.PortMappingsSectionTitle": "ポートフォワーディング",

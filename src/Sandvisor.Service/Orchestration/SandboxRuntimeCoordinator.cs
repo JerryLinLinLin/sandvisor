@@ -244,6 +244,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
     private readonly string? _serviceImagePath;
     private readonly string? _serviceSignerThumbprint;
+    private readonly bool _selfSignatureVerificationFailed;
 
     private readonly SandvisorConfigStore _configStore;
     private readonly HcsComputeManager _hcsComputeManager;
@@ -318,10 +319,21 @@ internal sealed partial class SandboxRuntimeCoordinator
         _vpnAdapterResolver = vpnAdapterResolver ?? HostVpnAdapterDiscovery.ResolveAdapterBinding;
         _isEffectiveAdmin = isEffectiveAdmin;
         _serviceImagePath = Environment.ProcessPath;
-        _serviceSignerThumbprint = !string.IsNullOrWhiteSpace(_serviceImagePath)
-            && AdminSessionLeaseManager.IsSandvisorServiceBinary(_serviceImagePath)
-            ? AuthenticodeVerifier.TryGetSignerThumbprint(_serviceImagePath)
-            : null;
+        if (!string.IsNullOrWhiteSpace(_serviceImagePath)
+            && AdminSessionLeaseManager.IsSandvisorServiceBinary(_serviceImagePath))
+        {
+            BinarySignatureState selfState = AuthenticodeVerifier.GetBinarySignatureState(
+                _serviceImagePath,
+                out string? selfThumbprint);
+            if (selfState == BinarySignatureState.VerifiedSigned)
+            {
+                _serviceSignerThumbprint = selfThumbprint;
+            }
+            else if (selfState == BinarySignatureState.VerificationError)
+            {
+                _selfSignatureVerificationFailed = true;
+            }
+        }
     }
 
     public string? CurrentLaunchPhase =>
@@ -1396,7 +1408,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                         return ElevationRequiredResponse(requestId);
                     }
 
-                    if (caller.ProcessId > 0)
+                    if (caller.ProcessId > 0
+                        && !AdminSessionLeaseManager.IsSandvisorServiceBinary(_serviceImagePath))
                     {
                         existingMaint.RdpTunnel.AllowProcessId(caller.ProcessId);
                     }
@@ -1405,7 +1418,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         existingMaint.SandboxId,
                         existingMaint.Name,
                         existingMaint.EffectiveNetwork,
-                        ownerSid: existingMaint.OwnerSid);
+                        ownerSid: null);
 
                     return new IpcResponse(
                         RequestId: requestId,
@@ -1507,8 +1520,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                     IReadOnlyList<string> maintenanceTargets = string.IsNullOrWhiteSpace(normalizedInstallerPath)
                         ? []
                         : [normalizedInstallerPath];
+                    SandvisorGlobalSettings maintCallerSettings = state.GetEffectiveSettingsForUser(caller.Sid);
                     string guestDropFolder = ResolveGuestDropFolder(
-                        state.Settings.DefaultDropLocation,
+                        maintCallerSettings.DefaultDropLocation,
                         BaseImageBuilder.ResolveGuestUsername(template, baseImage));
 
                     (ActiveSandboxSession session, GuestLaunchDescriptor launchDescriptor, _) = await BootNewSessionAsync(
@@ -1541,7 +1555,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         session.SandboxId,
                         session.Name,
                         session.EffectiveNetwork,
-                        ownerSid: session.OwnerSid);
+                        ownerSid: null);
 
                     return new IpcResponse(
                         RequestId: requestId,
@@ -1622,6 +1636,16 @@ internal sealed partial class SandboxRuntimeCoordinator
             && !ResourceIdValidator.IsValidId(launchRequest.TemplateId.Trim()))
         {
             return InvalidResourceIdResponse(requestId, launchRequest.TemplateId.Trim());
+        }
+
+        if (launchRequest.CustomNetworkProfile is not null
+            && !WfpIsolationManager.TryValidateNetworkProfile(launchRequest.CustomNetworkProfile, out string? launchNetworkError))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: launchNetworkError ?? "Invalid network profile configuration.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
         }
 
         List<(string Path, FileDeliveryMode RequestedMode)> requestedTargets;
@@ -2012,8 +2036,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                         templateLockHeld = false;
                     }
 
+                    SandvisorGlobalSettings restartCallerSettings = state.GetEffectiveSettingsForUser(caller.Sid);
                     string guestDropFolder = ResolveGuestDropFolder(
-                        state.Settings.DefaultDropLocation,
+                        restartCallerSettings.DefaultDropLocation,
                         BaseImageBuilder.ResolveGuestUsername(template, baseImage));
 
                     (ActiveSandboxSession restartedSession, GuestLaunchDescriptor launchDescriptor, string? restartGpuWarning) = await BootNewSessionAsync(
@@ -2681,7 +2706,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                             ErrorCode: IpcErrorCodes.PreconditionFailed);
                     }
 
-                    if (HasConflictingNetworkOverrideForRunningSession(existingSession, launchRequest, fastState.Settings, out string? conflictError))
+                    if (HasConflictingNetworkOverrideForRunningSession(existingSession, launchRequest, fastState.GetEffectiveSettingsForUser(caller.Sid), out string? conflictError))
                     {
                         return new IpcResponse(
                             requestId,
@@ -2777,7 +2802,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                             if (HasConflictingNetworkOverrideForRunningSession(
                                 existingSession,
                                 launchRequest,
-                                runningNetState.Settings,
+                                runningNetState.GetEffectiveSettingsForUser(caller.Sid),
                                 out string? lockedConflictError))
                             {
                                 return new IpcResponse(
@@ -2909,7 +2934,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                     SandboxProfile effectiveProfile = (launchRequest.CustomNetworkProfile is not null || launchRequest.NetworkOverride.HasValue)
                         ? persisted with
                         {
-                            Network = ResolveExistingSandboxNetworkOverride(persisted.Network, launchRequest, state.Settings),
+                            Network = ResolveExistingSandboxNetworkOverride(persisted.Network, launchRequest, state.GetEffectiveSettingsForUser(caller.Sid)),
                         }
                         : persisted;
 
@@ -2950,8 +2975,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                         templateLockHeld = false;
                     }
 
+                    SandvisorGlobalSettings existingCallerSettings = state.GetEffectiveSettingsForUser(caller.Sid);
                     string guestDropFolder = ResolveGuestDropFolder(
-                        state.Settings.DefaultDropLocation,
+                        existingCallerSettings.DefaultDropLocation,
                         BaseImageBuilder.ResolveGuestUsername(template, baseImage));
 
                     return await BootNewSessionWithActivityAsync(
@@ -3013,7 +3039,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             for (int attempt = 0; attempt < 4; attempt++)
             {
                 SandvisorStateDocument peekState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-                SoftwareTemplateRecord? peekTemplate = ResolveTemplate(peekState, launchRequest.TemplateId);
+                SoftwareTemplateRecord? peekTemplate = ResolveTemplate(peekState, launchRequest.TemplateId, caller.Sid);
                 if (peekTemplate is null)
                 {
                     bool hasExplicitTemplate = !string.IsNullOrWhiteSpace(launchRequest.TemplateId);
@@ -3077,16 +3103,17 @@ internal sealed partial class SandboxRuntimeCoordinator
                             ErrorCode: IpcErrorCodes.PreconditionFailed);
                     }
 
+                    SandvisorGlobalSettings callerSettings = state.GetEffectiveSettingsForUser(caller.Sid);
                     guestDropFolder = ResolveGuestDropFolder(
-                        state.Settings.DefaultDropLocation,
+                        callerSettings.DefaultDropLocation,
                         BaseImageBuilder.ResolveGuestUsername(template, baseImage));
                     bool effectiveBehaviorMonitoring = launchRequest.BehaviorMonitoringOverride
                         ?? state.Settings.EnableBehaviorMonitoring;
                     defaultBehaviorMonitoring = effectiveBehaviorMonitoring;
                     ClipboardMode effectiveClipboard = launchRequest.ClipboardOverride
-                        ?? state.Settings.DefaultClipboardMode;
+                        ?? callerSettings.DefaultClipboardMode;
                     GpuMode effectiveGpuMode = launchRequest.GpuModeOverride
-                        ?? state.Settings.DefaultGpuMode;
+                        ?? callerSettings.DefaultGpuMode;
                     string? effectiveGpuDevicePath = effectiveGpuMode == GpuMode.SpecificDevice
                         && !string.IsNullOrWhiteSpace(launchRequest.GpuDeviceInterfacePathOverride)
                         ? launchRequest.GpuDeviceInterfacePathOverride.Trim()
@@ -3121,7 +3148,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                             : launchRequest.NetworkOverride.HasValue
                                 ? persisted with
                                 {
-                                    Network = ApplyNetworkModeOverride(persisted.Network, launchRequest.NetworkOverride.Value, state.Settings),
+                                    Network = ApplyNetworkModeOverride(persisted.Network, launchRequest.NetworkOverride.Value, callerSettings),
                                 }
                                 : persisted;
 
@@ -3134,14 +3161,20 @@ internal sealed partial class SandboxRuntimeCoordinator
                     {
                         NetworkProfileConfig effectiveNetworkConfig = ResolveEffectiveLaunchNetworkConfig(
                             launchRequest,
-                            state.Settings);
+                            callerSettings);
                         NetworkIsolationMode effectiveNetworkMode = effectiveNetworkConfig.Mode;
-                        int desiredProcessorCount = Math.Clamp(state.Settings.DefaultProcessorCount, 1, Environment.ProcessorCount);
-                        int desiredMemoryLimitMb = Math.Clamp(state.Settings.DefaultMemoryLimitMb, 1024, 65536);
+                        int desiredProcessorCount = Math.Clamp(callerSettings.DefaultProcessorCount, 1, Environment.ProcessorCount);
+                        int desiredMemoryLimitMb = Math.Clamp(callerSettings.DefaultMemoryLimitMb, 1024, 65536);
+
+                        bool networkSupportsStandby = effectiveNetworkMode is NetworkIsolationMode.AirGapped
+                            or NetworkIsolationMode.InternetOnly
+                            or NetworkIsolationMode.VpnTunnel
+                            || (effectiveNetworkMode == NetworkIsolationMode.StandardNat
+                                && (effectiveNetworkConfig.WhitelistRules is null || effectiveNetworkConfig.WhitelistRules.Count == 0)
+                                && (effectiveNetworkConfig.PortMappings is null || effectiveNetworkConfig.PortMappings.Count == 0));
 
                         bool canUseStandby = allowStandbyAttempt
-                            && (launchRequest.CustomNetworkProfile is null
-                                || effectiveNetworkMode == NetworkIsolationMode.VpnTunnel)
+                            && networkSupportsStandby
                             && effectiveGpuMode != GpuMode.SpecificDevice
                             && string.IsNullOrWhiteSpace(effectiveGpuDevicePath);
 
@@ -3186,7 +3219,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                             Redirection: new DeviceRedirectionSettings(Clipboard: effectiveClipboard),
                             SharedFolders: [],
                             Snapshots: [],
-                            BorderAccentHex: state.Settings.DefaultBorderAccentHex,
+                            BorderAccentHex: callerSettings.DefaultBorderAccentHex,
                             PinnedOnHome: false,
                             CreatedAtUtc: now,
                             LastUsedAtUtc: now,
@@ -3818,9 +3851,12 @@ internal sealed partial class SandboxRuntimeCoordinator
             }
 
             // Start host loopback-to-HvSocket RDP RAIL tunnel restricted to caller SID plus
-            // explicit caller PID or verified Sandvisor.App.exe worker (--rail-worker), and
-            // mutually authenticated to GuestRdpBridge with K_vm.
-            int[]? allowedPids = caller.ProcessId > 0 ? [caller.ProcessId] : null;
+            // verified Sandvisor.App.exe worker (--rail-worker), and mutually authenticated to
+            // GuestRdpBridge with K_vm. Only allow raw caller.ProcessId in non-service test harnesses.
+            int[]? allowedPids = caller.ProcessId > 0
+                && !AdminSessionLeaseManager.IsSandvisorServiceBinary(_serviceImagePath)
+                ? [caller.ProcessId]
+                : null;
             Guid capturedVmGuid = vmGuid;
             rdpTunnel = LoopbackHvSocketTunnel.CreateForHvSocket(
                 vmGuid,
@@ -3890,6 +3926,9 @@ internal sealed partial class SandboxRuntimeCoordinator
             }
             else
             {
+                string? upgradeActivityOwnerSid = isTemplateMaintenance
+                    ? null
+                    : (!string.IsNullOrWhiteSpace(profile.OwnerSid) ? profile.OwnerSid : caller.Sid);
                 GuestAgentUpgradeResult upgradeResult = await _guestControlClient
                     .TryEnsureGuestAgentUpToDateAsync(
                         vmGuid,
@@ -3898,7 +3937,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                         _activityLog,
                         profile.Id,
                         _logger,
-                        cancellationToken)
+                        ownerSid: upgradeActivityOwnerSid,
+                        cancellationToken: cancellationToken)
                     .ConfigureAwait(false);
 
                 initialAgentInstanceId = upgradeResult.AgentInstanceId;
@@ -3936,7 +3976,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                             diagnosticTrace: string.Create(
                                 CultureInfo.InvariantCulture,
                                 $"sandboxId={profile.Id}\nruntimeVmId={vmGuid:D}\ntemplateId={template.Id}\nbaseImageId={baseImage.Id}\nexpectedVersion={GuestControlClient.ExpectedGuestAgentVersion}"),
-                            ownerSid: !string.IsNullOrWhiteSpace(profile.OwnerSid) ? profile.OwnerSid : caller.Sid);
+                            ownerSid: upgradeActivityOwnerSid);
                     }
                 }
             }
@@ -4243,10 +4283,14 @@ internal sealed partial class SandboxRuntimeCoordinator
             bool restrictGuestToHostClipboard = effectiveProfile.Redirection.Clipboard == ClipboardMode.HostToGuestOnly;
             if (restrictGuestToHostClipboard || !(fromStandby && standbyVm!.ClipboardPolicyCleared))
             {
-                _ = await _guestControlClient.ConfigureClipboardPolicyAsync(
+                bool clipboardConfigured = await _guestControlClient.ConfigureClipboardPolicyAsync(
                     vmGuid,
                     restrictGuestToHostClipboard: restrictGuestToHostClipboard,
                     cancellationToken).ConfigureAwait(false);
+                if (!clipboardConfigured && restrictGuestToHostClipboard)
+                {
+                    LogGuestClipboardPolicyWarning(_logger, profile.Id, vmGuid);
+                }
             }
 
             string? callerProfileForCopy = PipeSecurityHelper.TryResolveCallerUserProfileDirectory(caller);
@@ -4425,7 +4469,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                 baseImage: baseImage,
                 template: template,
                 gpuDriverDiffVhdxPath: gpuDriverDiffVhdxPath,
-                guestUserProfilePath: validatedGuestUserProfilePath);
+                guestUserProfilePath: validatedGuestUserProfilePath,
+                effectiveRedirection: effectiveProfile.Redirection);
 
             session.LastKnownAgentInstanceId = initialAgentInstanceId;
             session.TrackInteractiveShellChildren = trackInteractiveShellChildren;
@@ -4591,7 +4636,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                     SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", session.Name));
             }
 
-            if (caller.ProcessId > 0)
+            if (caller.ProcessId > 0
+                && !AdminSessionLeaseManager.IsSandvisorServiceBinary(_serviceImagePath))
             {
                 session.RdpTunnel.AllowProcessId(caller.ProcessId);
             }
@@ -4609,9 +4655,10 @@ internal sealed partial class SandboxRuntimeCoordinator
             GuestLaunchDescriptor launchDescriptor;
             if (resolvedTargets.Count > 0)
             {
-                SandvisorGlobalSettings settings = await _configStore
-                    .GetSettingsAsync(cancellationToken)
+                SandvisorStateDocument currentState = await _configStore
+                    .GetStateAsync(cancellationToken)
                     .ConfigureAwait(false);
+                SandvisorGlobalSettings settings = currentState.GetEffectiveSettingsForUser(caller.Sid);
                 string guestDropFolder = ResolveGuestDropFolder(
                     settings.DefaultDropLocation,
                     session.GuestUsername,
@@ -5083,143 +5130,171 @@ internal sealed partial class SandboxRuntimeCoordinator
                     return;
                 }
 
-                GuestControlResponse? status = await _probeActiveProcessesAsync(session.RuntimeVmId, watcherToken)
-                    .ConfigureAwait(false);
-
-                if (status is not { Success: true })
+                try
                 {
-                    int failures = session.IncrementConsecutiveProbeFailures();
-                    if (failures >= _agentUnresponsiveFailureThreshold
-                        && session.AgentHealth == GuestAgentHealth.Healthy)
-                    {
-                        session.AgentHealth = GuestAgentHealth.Unresponsive;
-                        LogGuestAgentUnresponsive(_logger, session.SandboxId, session.ComputeSystemId, failures);
-                        _activityLog?.Record(
-                            ActivityCategory.Sandbox,
-                            ActivitySeverity.Warning,
-                            SandvisorLocalizer.Format("Activity.GuestAgentUnresponsive", session.Name),
-                            SandvisorLocalizer.Get("Activity.GuestAgentUnresponsiveDetail"),
-                            session.SandboxId,
-                            titleKey: "Activity.GuestAgentUnresponsive",
-                            titleArgs: [session.Name],
-                            detailKey: "Activity.GuestAgentUnresponsiveDetail",
-                            diagnosticTrace: string.Create(
-                                CultureInfo.InvariantCulture,
-                                $"vmId={session.ComputeSystemId}\nruntimeVmId={session.RuntimeVmId:D}\nsandboxId={session.SandboxId}\nconsecutiveProbeFailures={failures}\nthreshold={_agentUnresponsiveFailureThreshold}"),
-                            ownerSid: session.IsTemplateMaintenance ? null : session.OwnerSid);
-                    }
-
-                    continue;
-                }
-
-                session.ConsecutiveProbeFailures = 0;
-
-                string? incomingInstanceId = string.IsNullOrWhiteSpace(status.AgentInstanceId)
-                    ? null
-                    : status.AgentInstanceId.Trim();
-                bool agentRestarted = false;
-                if (incomingInstanceId is not null)
-                {
-                    string? previousInstanceId = session.LastKnownAgentInstanceId;
-                    if (string.IsNullOrWhiteSpace(previousInstanceId))
-                    {
-                        session.LastKnownAgentInstanceId = incomingInstanceId;
-                    }
-                    else if (!string.Equals(previousInstanceId, incomingInstanceId, StringComparison.Ordinal))
-                    {
-                        agentRestarted = true;
-                        session.LastKnownAgentInstanceId = incomingInstanceId;
-                    }
-                }
-
-                if (agentRestarted)
-                {
-                    session.AgentHealth = GuestAgentHealth.Healthy;
-                    await ResyncRecoveredGuestAgentAsync(session, incomingInstanceId!, watcherToken)
+                    GuestControlResponse? status = await _probeActiveProcessesAsync(session.RuntimeVmId, watcherToken)
                         .ConfigureAwait(false);
-                }
-                else if (session.AgentHealth == GuestAgentHealth.Unresponsive)
-                {
-                    session.AgentHealth = GuestAgentHealth.Healthy;
-                    LogGuestAgentRecovered(
-                        _logger,
-                        session.SandboxId,
-                        session.ComputeSystemId,
-                        restarted: false,
-                        incomingInstanceId ?? string.Empty);
-                    RecordGuestAgentRecoveredActivity(session, restarted: false, incomingInstanceId);
-                }
 
-                if (_pollTelemetryAsync is not null
-                    && session.IsTelemetryEnabled
-                    && session.RuntimeVmId != Guid.Empty
-                    && !watcherToken.IsCancellationRequested)
-                {
-                    try
+                    bool validInstanceId = status is { Success: true }
+                        && GuestControlClient.TryNormalizeAgentInstanceId(status.AgentInstanceId, out _);
+
+                    if (status is not { Success: true } || !validInstanceId)
                     {
-                        await _pollTelemetryAsync(session, watcherToken).ConfigureAwait(false);
-                        lastTelemetryPollErrorKey = null;
-                    }
-                    catch (OperationCanceledException) when (watcherToken.IsCancellationRequested)
-                    {
-                        return;
-                    }
-                    catch (Exception ex) when (ex is not OutOfMemoryException)
-                    {
-                        // Telemetry polling is best-effort and never interrupts lifecycle monitoring.
-                        string errorKey = $"{ex.GetType().Name}:{ex.Message}";
-                        if (!string.Equals(lastTelemetryPollErrorKey, errorKey, StringComparison.Ordinal))
+                        int failures = session.IncrementConsecutiveProbeFailures();
+                        if (failures >= _agentUnresponsiveFailureThreshold
+                            && session.AgentHealth == GuestAgentHealth.Healthy)
                         {
-                            lastTelemetryPollErrorKey = errorKey;
-                            LogTelemetryPollWarning(_logger, session.SandboxId, ex);
+                            session.AgentHealth = GuestAgentHealth.Unresponsive;
+                            LogGuestAgentUnresponsive(_logger, session.SandboxId, session.ComputeSystemId, failures);
+                            _activityLog?.Record(
+                                ActivityCategory.Sandbox,
+                                ActivitySeverity.Warning,
+                                SandvisorLocalizer.Format("Activity.GuestAgentUnresponsive", session.Name),
+                                SandvisorLocalizer.Get("Activity.GuestAgentUnresponsiveDetail"),
+                                session.SandboxId,
+                                titleKey: "Activity.GuestAgentUnresponsive",
+                                titleArgs: [session.Name],
+                                detailKey: "Activity.GuestAgentUnresponsiveDetail",
+                                diagnosticTrace: string.Create(
+                                    CultureInfo.InvariantCulture,
+                                    $"vmId={session.ComputeSystemId}\nruntimeVmId={session.RuntimeVmId:D}\nsandboxId={session.SandboxId}\nconsecutiveProbeFailures={failures}\nthreshold={_agentUnresponsiveFailureThreshold}"),
+                                ownerSid: session.IsTemplateMaintenance ? null : session.OwnerSid);
+                        }
+
+                        continue;
+                    }
+
+                    session.ConsecutiveProbeFailures = 0;
+
+                    _ = GuestControlClient.TryNormalizeAgentInstanceId(status.AgentInstanceId, out string? incomingInstanceId);
+                    bool agentRestarted = false;
+                    bool restartThrottled = false;
+                    if (incomingInstanceId is not null)
+                    {
+                        string? previousInstanceId = session.LastKnownAgentInstanceId;
+                        if (string.IsNullOrWhiteSpace(previousInstanceId))
+                        {
+                            session.LastKnownAgentInstanceId = incomingInstanceId;
+                        }
+                        else if (!string.Equals(previousInstanceId, incomingInstanceId, StringComparison.Ordinal))
+                        {
+                            if (session.TryConsumeAgentRestartBudget(incomingInstanceId))
+                            {
+                                agentRestarted = true;
+                                session.LastKnownAgentInstanceId = incomingInstanceId;
+                            }
+                            else
+                            {
+                                restartThrottled = true;
+                            }
                         }
                     }
-                }
 
-                if (status.ActiveProcessCount.HasValue)
-                {
-                    session.ActiveProcessCount = status.ActiveProcessCount.Value;
-                    if (status.ActiveProcessCount.Value > 0)
+                    if (agentRestarted)
+                    {
+                        session.AgentHealth = GuestAgentHealth.Healthy;
+                        await ResyncRecoveredGuestAgentAsync(session, incomingInstanceId!, watcherToken)
+                            .ConfigureAwait(false);
+                    }
+                    else if (restartThrottled)
+                    {
+                        if (session.AgentHealth == GuestAgentHealth.Healthy)
+                        {
+                            session.AgentHealth = GuestAgentHealth.Unresponsive;
+                            LogGuestAgentRestartThrottled(_logger, session.SandboxId, session.ComputeSystemId, incomingInstanceId!);
+                        }
+                    }
+                    else if (session.AgentHealth == GuestAgentHealth.Unresponsive)
+                    {
+                        session.AgentHealth = GuestAgentHealth.Healthy;
+                        LogGuestAgentRecovered(
+                            _logger,
+                            session.SandboxId,
+                            session.ComputeSystemId,
+                            restarted: false,
+                            incomingInstanceId ?? string.Empty);
+                        RecordGuestAgentRecoveredActivity(session, restarted: false, incomingInstanceId);
+                    }
+
+                    if (_pollTelemetryAsync is not null
+                        && session.IsTelemetryEnabled
+                        && session.RuntimeVmId != Guid.Empty
+                        && !watcherToken.IsCancellationRequested)
+                    {
+                        try
+                        {
+                            await _pollTelemetryAsync(session, watcherToken).ConfigureAwait(false);
+                            lastTelemetryPollErrorKey = null;
+                        }
+                        catch (OperationCanceledException) when (watcherToken.IsCancellationRequested)
+                        {
+                            return;
+                        }
+                        catch (Exception ex) when (ex is not OutOfMemoryException)
+                        {
+                            // Telemetry polling is best-effort and never interrupts lifecycle monitoring.
+                            string errorKey = $"{ex.GetType().Name}:{ex.Message}";
+                            if (!string.Equals(lastTelemetryPollErrorKey, errorKey, StringComparison.Ordinal))
+                            {
+                                lastTelemetryPollErrorKey = errorKey;
+                                LogTelemetryPollWarning(_logger, session.SandboxId, ex);
+                            }
+                        }
+                    }
+
+                    if (status.ActiveProcessCount.HasValue)
+                    {
+                        session.ActiveProcessCount = status.ActiveProcessCount.Value;
+                        if (status.ActiveProcessCount.Value > 0)
+                        {
+                            session.HasLaunchedTargetProcess = true;
+                        }
+                    }
+
+                    if (status.ActiveExecCount.HasValue)
+                    {
+                        session.ActiveExecCount = status.ActiveExecCount.Value;
+                    }
+
+                    if (status.ProcessTreeExited == true)
                     {
                         session.HasLaunchedTargetProcess = true;
+                        LogProcessTreeExited(_logger, session.SandboxId, session.LifecycleMode);
+                        string detailKey = session.LifecycleMode == LifecycleMode.Ephemeral
+                            ? "Activity.SandboxAutoCleaning"
+                            : "Activity.SandboxGracefulSave";
+                        _activityLog?.Record(
+                            ActivityCategory.Sandbox,
+                            ActivitySeverity.Info,
+                            SandvisorLocalizer.Format("Activity.SandboxAppsClosed", session.Name),
+                            SandvisorLocalizer.Get(detailKey),
+                            session.SandboxId,
+                            titleKey: "Activity.SandboxAppsClosed",
+                            titleArgs: [session.Name],
+                            detailKey: detailKey,
+                            diagnosticTrace: string.Create(
+                                CultureInfo.InvariantCulture,
+                                $"vmId={session.ComputeSystemId}\nsandboxId={session.SandboxId}\ntemplateId={session.TemplateId}\nmode={session.LifecycleMode}"),
+                            ownerSid: session.IsTemplateMaintenance ? null : session.OwnerSid);
+
+                        // Unregister HCS exit callback #1 BEFORE StopSandboxBestEffortAsync initiates graceful shutdown
+                        // (which registers callback #2), preventing ClearComputeSystemCallback from clobbering callback #2.
+                        await ReleaseVmExitCallbackAsync().ConfigureAwait(false);
+
+                        await StopSandboxBestEffortAsync(
+                            session.SandboxId,
+                            calledFromWatcher: true,
+                            cancellationToken: watcherToken).ConfigureAwait(false);
+                        return;
                     }
                 }
-
-                if (status.ActiveExecCount.HasValue)
+                catch (OperationCanceledException) when (watcherToken.IsCancellationRequested)
                 {
-                    session.ActiveExecCount = status.ActiveExecCount.Value;
-                }
-
-                if (status.ProcessTreeExited == true)
-                {
-                    session.HasLaunchedTargetProcess = true;
-                    LogProcessTreeExited(_logger, session.SandboxId, session.LifecycleMode);
-                    string detailKey = session.LifecycleMode == LifecycleMode.Ephemeral
-                        ? "Activity.SandboxAutoCleaning"
-                        : "Activity.SandboxGracefulSave";
-                    _activityLog?.Record(
-                        ActivityCategory.Sandbox,
-                        ActivitySeverity.Info,
-                        SandvisorLocalizer.Format("Activity.SandboxAppsClosed", session.Name),
-                        SandvisorLocalizer.Get(detailKey),
-                        session.SandboxId,
-                        titleKey: "Activity.SandboxAppsClosed",
-                        titleArgs: [session.Name],
-                        detailKey: detailKey,
-                        diagnosticTrace: string.Create(
-                            CultureInfo.InvariantCulture,
-                            $"vmId={session.ComputeSystemId}\nsandboxId={session.SandboxId}\ntemplateId={session.TemplateId}\nmode={session.LifecycleMode}"),
-                        ownerSid: session.IsTemplateMaintenance ? null : session.OwnerSid);
-
-                    // Unregister HCS exit callback #1 BEFORE StopSandboxBestEffortAsync initiates graceful shutdown
-                    // (which registers callback #2), preventing ClearComputeSystemCallback from clobbering callback #2.
-                    await ReleaseVmExitCallbackAsync().ConfigureAwait(false);
-
-                    await StopSandboxBestEffortAsync(
-                        session.SandboxId,
-                        calledFromWatcher: true,
-                        cancellationToken: watcherToken).ConfigureAwait(false);
                     return;
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    LogWatcherIterationWarning(_logger, session.SandboxId, session.ComputeSystemId, ex);
                 }
             }
         }
@@ -5445,18 +5520,25 @@ internal sealed partial class SandboxRuntimeCoordinator
             return false;
         }
 
+        if (_selfSignatureVerificationFailed)
+        {
+            return false;
+        }
+
         if (!string.IsNullOrEmpty(_serviceSignerThumbprint))
         {
             (bool allowed, _) = AuthenticodeVerifier.EvaluateClientAccess(
                 peer.ProcessImagePath,
                 _serviceImagePath,
                 _serviceSignerThumbprint,
-                s_allowedLoopbackRailExecutables);
+                s_allowedLoopbackRailExecutables,
+                selfSignatureVerificationFailed: _selfSignatureVerificationFailed);
             return allowed;
         }
 
-        // Unsigned local development build: still require the peer executable to be Sandvisor.App.exe
-        // (and same directory when installed under Program Files) rather than any arbitrary same-user process.
+        // Unsigned local development build: require the peer executable to be Sandvisor.App.exe
+        // located either in the exact same directory as Sandvisor.Service.exe or in a sibling
+        // src\Sandvisor.App\bin\ output tree sharing the exact same repository root prefix.
         try
         {
             string fullPeer = Path.GetFullPath(peer.ProcessImagePath);
@@ -5474,19 +5556,36 @@ internal sealed partial class SandboxRuntimeCoordinator
                 return false;
             }
 
-            string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-            if (!string.IsNullOrEmpty(programFiles)
-                && ResourceIdValidator.IsPathWithinDirectory(serviceDir, programFiles))
+            if (string.Equals(peerDir, serviceDir, StringComparison.OrdinalIgnoreCase))
             {
-                return string.Equals(peerDir, serviceDir, StringComparison.OrdinalIgnoreCase);
+                return true;
             }
 
-            return true;
+            return TryExtractDevBuildRepoRoot(serviceDir, "Sandvisor.Service", out string serviceRepoRoot)
+                && TryExtractDevBuildRepoRoot(peerDir, "Sandvisor.App", out string peerRepoRoot)
+                && string.Equals(serviceRepoRoot, peerRepoRoot, StringComparison.OrdinalIgnoreCase);
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
         {
             return false;
         }
+    }
+
+    private static bool TryExtractDevBuildRepoRoot(
+        string binaryDirectory,
+        string projectName,
+        out string repoRoot)
+    {
+        repoRoot = string.Empty;
+        string marker = $@"\src\{projectName}\bin\";
+        int index = binaryDirectory.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+        if (index <= 0)
+        {
+            return false;
+        }
+
+        repoRoot = binaryDirectory[..index];
+        return true;
     }
 
     private async Task ShutdownOrTerminateVmAsync(
@@ -5704,6 +5803,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         string activeVhdxPath = Path.Combine(_configStore.SandboxesDirectory, sandboxId, "active.vhdx");
         _vhdxManager.CreateDifferencingVhdx(activeVhdxPath, template.VhdxPath);
 
+        SandvisorGlobalSettings ownerSettings = state.GetEffectiveSettingsForUser(ownerSid);
         DateTimeOffset now = DateTimeOffset.UtcNow;
         var profile = new SandboxProfile(
             Id: sandboxId,
@@ -5713,16 +5813,16 @@ internal sealed partial class SandboxRuntimeCoordinator
             ActiveVhdxPath: activeVhdxPath,
             SavedStateFilePath: null,
             Resources: new ResourceQuotaSettings(
-                ProcessorCount: Math.Clamp(state.Settings.DefaultProcessorCount, 1, Environment.ProcessorCount),
-                MemoryLimitMb: Math.Clamp(state.Settings.DefaultMemoryLimitMb, 1024, 65536),
+                ProcessorCount: Math.Clamp(ownerSettings.DefaultProcessorCount, 1, Environment.ProcessorCount),
+                MemoryLimitMb: Math.Clamp(ownerSettings.DefaultMemoryLimitMb, 1024, 65536),
                 AllowMemoryOvercommit: true,
                 EnableColdDiscardHint: true),
             Gpu: effectiveGpuSettings,
-            Network: customNetworkProfile ?? ResolveDefaultNetworkConfig(networkOverride, state.Settings),
+            Network: customNetworkProfile ?? ResolveDefaultNetworkConfig(networkOverride, ownerSettings),
             Redirection: new DeviceRedirectionSettings(Clipboard: effectiveClipboard),
             SharedFolders: [],
             Snapshots: [],
-            BorderAccentHex: state.Settings.DefaultBorderAccentHex,
+            BorderAccentHex: ownerSettings.DefaultBorderAccentHex,
             PinnedOnHome: false,
             CreatedAtUtc: now,
             LastUsedAtUtc: now,
@@ -7590,7 +7690,10 @@ internal sealed partial class SandboxRuntimeCoordinator
         return null;
     }
 
-    private static SoftwareTemplateRecord? ResolveTemplate(SandvisorStateDocument state, string? requestedTemplateId)
+    private static SoftwareTemplateRecord? ResolveTemplate(
+        SandvisorStateDocument state,
+        string? requestedTemplateId,
+        string? callerSid = null)
     {
         if (!string.IsNullOrWhiteSpace(requestedTemplateId))
         {
@@ -7604,13 +7707,14 @@ internal sealed partial class SandboxRuntimeCoordinator
             return null;
         }
 
-        if (!string.IsNullOrWhiteSpace(state.Settings.DefaultTemplateId))
+        SandvisorGlobalSettings effectiveSettings = state.GetEffectiveSettingsForUser(callerSid);
+        if (!string.IsNullOrWhiteSpace(effectiveSettings.DefaultTemplateId))
         {
             for (int i = 0; i < compatibleSealed.Count; i++)
             {
                 if (string.Equals(
                     compatibleSealed[i].Id,
-                    state.Settings.DefaultTemplateId,
+                    effectiveSettings.DefaultTemplateId,
                     StringComparison.OrdinalIgnoreCase))
                 {
                     return compatibleSealed[i];
@@ -8057,4 +8161,33 @@ internal sealed partial class SandboxRuntimeCoordinator
         string sandboxId,
         Guid runtimeVmId,
         string profilePath);
+
+    [LoggerMessage(
+        EventId = 2047,
+        Level = LogLevel.Warning,
+        Message = "Guest-side defense-in-depth clipboard policy (SCClipLevel) failed to apply for sandbox {SandboxId} (vm={RuntimeVmId}); relying on host ManualClipboardSyncEnabled enforcement.")]
+    private static partial void LogGuestClipboardPolicyWarning(
+        ILogger logger,
+        string sandboxId,
+        Guid runtimeVmId);
+
+    [LoggerMessage(
+        EventId = 2048,
+        Level = LogLevel.Warning,
+        Message = "GuestAgent restart resync throttled for sandbox {SandboxId} (vm={ComputeSystemId}, candidateInstanceId={CandidateInstanceId}); marking agent unresponsive until stabilized or rate window resets.")]
+    private static partial void LogGuestAgentRestartThrottled(
+        ILogger logger,
+        string sandboxId,
+        string computeSystemId,
+        string candidateInstanceId);
+
+    [LoggerMessage(
+        EventId = 2049,
+        Level = LogLevel.Warning,
+        Message = "Unhandled error during sandbox {SandboxId} (vm={ComputeSystemId}) lifecycle watcher iteration; continuing monitoring.")]
+    private static partial void LogWatcherIterationWarning(
+        ILogger logger,
+        string sandboxId,
+        string computeSystemId,
+        Exception exception);
 }

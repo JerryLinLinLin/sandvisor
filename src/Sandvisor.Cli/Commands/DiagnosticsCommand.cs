@@ -95,8 +95,8 @@ internal static class DiagnosticsCommand
             defaultDesktop,
             $"Sandvisor-Diagnostics-{timestamp}.zip");
 
-        ctx.Logger.Info(CliLogCategory, $"Exporting diagnostic bundle to '{resolvedFullPath}' (offlineOnly={offlineOnly}).");
-        ctx.Logger.Flush();
+        ctx.Logger?.Info(CliLogCategory, $"Exporting diagnostic bundle to '{resolvedFullPath}' (offlineOnly={offlineOnly}).");
+        ctx.Logger?.Flush();
 
         string? fallbackReason = null;
         if (offlineOnly)
@@ -121,15 +121,15 @@ internal static class DiagnosticsCommand
                     string savedPath = string.IsNullOrWhiteSpace(response.DiagnosticBundlePath)
                         ? resolvedFullPath
                         : response.DiagnosticBundlePath;
-                    ctx.Logger.Flush();
+                    ctx.Logger?.Flush();
                     await HostDiagnosticsSnapshot.AppendClientDiagnosticsToZipAsync(
                         savedPath,
                         redactionKeyBase64: response.DiagnosticRedactionKey,
-                        clientDebugLoggingEnabled: ctx.Logger.IsDebugEnabled,
+                        clientDebugLoggingEnabled: ctx.Logger?.IsDebugEnabled == true,
                         warningSink: ctx.Logger,
                         cancellationToken: cancellationToken).ConfigureAwait(false);
 
-                    ctx.Logger.Info(CliLogCategory, $"Diagnostic bundle exported to '{savedPath}'.");
+                    ctx.Logger?.Info(CliLogCategory, $"Diagnostic bundle exported to '{savedPath}'.");
                     var onlineDto = new CliDiagnosticsExportDto(savedPath, Mode: "online");
 
                     if (ctx.Output.IsJson)
@@ -212,16 +212,16 @@ internal static class DiagnosticsCommand
         // Refuse reparse points/junctions in the offline output target chain before creating the archive.
         CliPathHelper.EnsureNoReparsePointInPathChain(offlinePath, "diagnostics export");
 
-        ctx.Logger.Flush();
+        ctx.Logger?.Flush();
         string savedOfflinePath = await HostDiagnosticsSnapshot.CreateOfflineDiagnosticBundleAsync(
             offlinePath,
             reason: fallbackReason ?? "OfflineFallback",
             callerAssembly: typeof(Program).Assembly,
-            clientDebugLoggingEnabled: ctx.Logger.IsDebugEnabled,
+            clientDebugLoggingEnabled: ctx.Logger?.IsDebugEnabled == true,
             warningSink: ctx.Logger,
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
-        ctx.Logger.Info(CliLogCategory, $"Offline client diagnostic bundle exported to '{savedOfflinePath}'.");
+        ctx.Logger?.Info(CliLogCategory, $"Offline client diagnostic bundle exported to '{savedOfflinePath}'.");
         var offlineDto = new CliDiagnosticsExportDto(savedOfflinePath, Mode: "offline", FallbackReason: fallbackReason);
 
         if (ctx.Output.IsJson)

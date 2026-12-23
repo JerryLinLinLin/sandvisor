@@ -1049,7 +1049,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 MemoryLimitMb: Math.Clamp(settings.DefaultMemoryLimitMb, 1024, 65536)),
             Gpu: new GpuSettings(running.HasGpuPv ? GpuMode.Default : GpuMode.Disabled),
             Network: running.EffectiveNetwork ?? new NetworkProfileConfig(running.NetworkMode),
-            Redirection: new DeviceRedirectionSettings(Clipboard: settings.DefaultClipboardMode),
+            Redirection: running.EffectiveRedirection ?? new DeviceRedirectionSettings(Clipboard: settings.DefaultClipboardMode),
             SharedFolders: running.ActiveSharedFolders ?? [],
             Snapshots: [],
             BorderAccentHex: string.IsNullOrWhiteSpace(running.BorderAccentHex) ? "#0066CC" : running.BorderAccentHex,
@@ -1961,7 +1961,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
             bool attached = await _attachRailAsync(
                 response.LaunchedSandbox,
-                profile.Redirection ?? new DeviceRedirectionSettings(),
+                response.LaunchedSandbox.EffectiveRedirection ?? profile.Redirection ?? new DeviceRedirectionSettings(),
                 CancellationToken.None);
 
             if (attached)
@@ -2223,7 +2223,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             bool attached = true;
             if (response.LaunchedSandbox is not null)
             {
-                DeviceRedirectionSettings redirection = FindListItem(sandboxId)?.Profile.Redirection
+                DeviceRedirectionSettings redirection = response.LaunchedSandbox.EffectiveRedirection
+                    ?? FindListItem(sandboxId)?.Profile.Redirection
                     ?? new DeviceRedirectionSettings();
                 attached = await _attachRailAsync(response.LaunchedSandbox, redirection, CancellationToken.None);
             }

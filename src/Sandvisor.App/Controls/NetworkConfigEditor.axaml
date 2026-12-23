@@ -347,6 +347,15 @@
         </Button>
       </Grid>
 
+      <TextBlock x:Name="WhitelistValidationErrorText"
+                 Text="{Binding WhitelistValidationError}"
+                 IsVisible="{Binding HasWhitelistValidationError}"
+                 FontSize="12"
+                 LineHeight="16"
+                 Foreground="{DynamicResource DangerBrush}"
+                 TextWrapping="Wrap"
+                 Margin="2,0,2,6" />
+
       <!-- Port Forwarding (Supports Temporary-Sandbox Dim & Disabled State) -->
       <Border Background="Transparent"
               ToolTip.Tip="{Binding PortForwardingDisabledTooltip}"

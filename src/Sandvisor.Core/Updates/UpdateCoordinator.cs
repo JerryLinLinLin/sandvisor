@@ -3,11 +3,13 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Win32;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Versioning;
 
 namespace Sandvisor.Core.Updates;
@@ -141,8 +143,10 @@ public sealed class UpdateCoordinator : IDisposable
                 : expectedStagingRoot).TrimEnd('\\', '/');
         _stateFilePath = Path.Combine(_localCacheDirectory, "updater-state.json");
 
+        // Fail closed: treat VerificationError on our own executable as signed production so
+        // transient trust/handle failures can never downgrade to unsigned dev mode.
         _isSignedProductionBuild = !string.IsNullOrWhiteSpace(_currentExecutablePath)
-            && AuthenticodeVerifier.TryGetSignerThumbprint(_currentExecutablePath) is not null;
+            && AuthenticodeVerifier.GetBinarySignatureState(_currentExecutablePath) != BinarySignatureState.ConfirmedUnsigned;
 
         bool devUnsignedAllowed = !_isSignedProductionBuild
             && string.Equals(Environment.GetEnvironmentVariable(DevAllowUnsignedEnvVar), "1", StringComparison.Ordinal);
@@ -986,7 +990,7 @@ public sealed class UpdateCoordinator : IDisposable
             if (string.IsNullOrWhiteSpace(stagedPath)
                 || string.IsNullOrWhiteSpace(stagedVersion)
                 || string.IsNullOrWhiteSpace(stagedSha)
-                || !IsTrustedStagedInstallerPath(stagedPath))
+                || !IsTrustedStagedInstallerPath(stagedPath, stagedVersion))
             {
                 _persistedState = ClearStagedFields(_persistedState);
                 PersistStateBestEffort(_persistedState);
@@ -1078,26 +1082,117 @@ public sealed class UpdateCoordinator : IDisposable
             parts.Add(waitForPid.ToString(CultureInfo.InvariantCulture));
         }
 
-        if (!string.IsNullOrWhiteSpace(installDir))
+        if (TrySanitizeRootedInstallDir(installDir, out string cleanInstallDir))
         {
             parts.Add("--dir");
-            parts.Add($"\"{installDir.Trim().TrimEnd('\\')}\"");
+            parts.Add(EscapeWindowsArgument(cleanInstallDir));
         }
 
-        if (!string.IsNullOrWhiteSpace(language))
+        if (SandvisorConfigStore.TryNormalizeUiLanguage(language, out string cleanLanguage))
         {
             parts.Add("--lang");
-            parts.Add($"\"{language.Trim()}\"");
+            parts.Add(EscapeWindowsArgument(cleanLanguage));
         }
 
-        if (!string.IsNullOrWhiteSpace(theme))
+        if (SandvisorConfigStore.TryNormalizeUiTheme(theme, out string cleanTheme))
         {
             parts.Add("--theme");
-            parts.Add($"\"{theme.Trim()}\"");
+            parts.Add(EscapeWindowsArgument(cleanTheme));
         }
 
         parts.Add(relaunchUi ? "--relaunch-ui" : "--relaunch-tray");
         return string.Join(' ', parts);
+    }
+
+    private static bool TrySanitizeRootedInstallDir(string? rawInstallDir, out string cleanInstallDir)
+    {
+        cleanInstallDir = string.Empty;
+        if (string.IsNullOrWhiteSpace(rawInstallDir))
+        {
+            return false;
+        }
+
+        string trimmed = rawInstallDir.Trim();
+        for (int i = 0; i < trimmed.Length; i++)
+        {
+            if (trimmed[i] < 0x20 || trimmed[i] == '"')
+            {
+                return false;
+            }
+        }
+
+        if (trimmed.StartsWith(@"\\", StringComparison.Ordinal)
+            || trimmed.StartsWith("//", StringComparison.Ordinal)
+            || trimmed.StartsWith(@"\??\", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (trimmed.Length < 3
+            || !char.IsAsciiLetter(trimmed[0])
+            || trimmed[1] != ':'
+            || (trimmed[2] != '\\' && trimmed[2] != '/'))
+        {
+            return false;
+        }
+
+        try
+        {
+            string full = Path.GetFullPath(trimmed).TrimEnd('\\', '/');
+            if (full.Length == 2 && full[1] == ':')
+            {
+                full += '\\';
+            }
+
+            cleanInstallDir = full;
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+    }
+
+    internal static string EscapeWindowsArgument(string value)
+    {
+        // CommandLineToArgvW-compatible quoting: double backslashes preceding a quote or the
+        // closing quote so trailing backslashes and embedded quotes cannot inject extra argv tokens.
+        var sb = new StringBuilder(value.Length + 4);
+        sb.Append('"');
+        int backslashCount = 0;
+
+        for (int i = 0; i < value.Length; i++)
+        {
+            char c = value[i];
+            if (c == '\\')
+            {
+                backslashCount++;
+            }
+            else if (c == '"')
+            {
+                sb.Append('\\', (backslashCount * 2) + 1);
+                sb.Append('"');
+                backslashCount = 0;
+            }
+            else
+            {
+                if (backslashCount > 0)
+                {
+                    sb.Append('\\', backslashCount);
+                    backslashCount = 0;
+                }
+
+                sb.Append(c);
+            }
+        }
+
+        if (backslashCount > 0)
+        {
+            sb.Append('\\', backslashCount * 2);
+        }
+
+        sb.Append('"');
+        return sb.ToString();
     }
 
     public void Dispose()
@@ -1301,7 +1396,7 @@ public sealed class UpdateCoordinator : IDisposable
             && SemVer2.TryParseStrict(_persistedState.StagedVersion, out SemVer2 stagedVer)
             && stagedVer > _currentSemVer
             && (_persistedState.StagedChannel ?? channel) == channel
-            && IsTrustedStagedInstallerPath(_persistedState.StagedInstallerPath))
+            && IsTrustedStagedInstallerPath(_persistedState.StagedInstallerPath, stagedVer.NormalizedString))
         {
             return new UpdateStateSnapshot(
                 Phase: UpdatePhase.ReadyToRestart,
@@ -1429,21 +1524,76 @@ public sealed class UpdateCoordinator : IDisposable
             return false;
         }
 
-        return IsTrustedStagedInstallerPath(state.StagedInstallerPath);
+        return IsTrustedStagedInstallerPath(state.StagedInstallerPath, stagedVer.NormalizedString);
     }
 
-    private bool IsTrustedStagedInstallerPath(string? candidatePath)
+    private bool IsTrustedStagedInstallerPath(string? candidatePath, string? expectedVersion)
     {
-        if (string.IsNullOrWhiteSpace(candidatePath))
+        return IsTrustedStagedInstallerPath(
+            candidatePath,
+            _expectedStagingRoot,
+            expectedVersion,
+            requireAdminOwnedRoot: _isSignedProductionBuild);
+    }
+
+    public static bool IsTrustedStagedInstallerPath(
+        string? candidatePath,
+        string expectedStagingRoot,
+        string? expectedVersion,
+        bool requireAdminOwnedRoot)
+    {
+        if (string.IsNullOrWhiteSpace(candidatePath) || string.IsNullOrWhiteSpace(expectedStagingRoot))
         {
             return false;
         }
 
         try
         {
+            string stagingRoot = Path.GetFullPath(expectedStagingRoot).TrimEnd('\\', '/');
             string fullPath = Path.GetFullPath(candidatePath);
-            string expectedPrefix = _expectedStagingRoot + Path.DirectorySeparatorChar;
+            string expectedPrefix = stagingRoot + Path.DirectorySeparatorChar;
             if (!fullPath.StartsWith(expectedPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            // Strictly enforce 1-level layout: <stagingRoot>\<SemVer>\Sandvisor-Setup-<SemVer>-win-x64.exe.
+            string relative = fullPath[expectedPrefix.Length..];
+            string[] segments = relative.Split(['\\', '/'], StringSplitOptions.None);
+            if (segments.Length != 2
+                || string.IsNullOrWhiteSpace(segments[0])
+                || string.IsNullOrWhiteSpace(segments[1]))
+            {
+                return false;
+            }
+
+            string versionSegment = segments[0];
+            string fileName = segments[1];
+            if (string.Equals(versionSegment, ".tmp", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(versionSegment, "logs-view", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(versionSegment, ".", StringComparison.Ordinal)
+                || string.Equals(versionSegment, "..", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            if (!SemVer2.TryParseStrict(versionSegment, out SemVer2 dirVer)
+                || !string.Equals(versionSegment, dirVer.NormalizedString, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(expectedVersion))
+            {
+                if (!SemVer2.TryParseStrict(expectedVersion.Trim(), out SemVer2 expectedSemVer)
+                    || dirVer != expectedSemVer)
+                {
+                    return false;
+                }
+            }
+
+            string expectedFileName = UpdateFeedClient.BuildExpectedInstallerFileName(dirVer.NormalizedString);
+            if (!string.Equals(fileName, expectedFileName, StringComparison.OrdinalIgnoreCase))
             {
                 return false;
             }
@@ -1455,17 +1605,20 @@ public sealed class UpdateCoordinator : IDisposable
 
             string? versionDir = Path.GetDirectoryName(fullPath);
             if (string.IsNullOrWhiteSpace(versionDir)
-                || DirectoryAclHelper.IsDirectoryReparsePoint(_expectedStagingRoot)
+                || DirectoryAclHelper.IsDirectoryReparsePoint(stagingRoot)
                 || DirectoryAclHelper.IsDirectoryReparsePoint(versionDir))
             {
                 return false;
             }
 
-            // In signed production builds, strictly require Admin/SYSTEM ownership on both the
-            // staging root and version directory so a user-writable path in updater-state.json
-            // can never redirect UAC elevation into a DLL-sideloadable directory.
-            if (_isSignedProductionBuild
-                && (!DirectoryAclHelper.IsOwnedByAdminOrSystem(_expectedStagingRoot)
+            string defaultStagingRoot = Path.GetFullPath(SandvisorConstants.DefaultUpdatesStagingRoot).TrimEnd('\\', '/');
+            bool enforceOwnership = requireAdminOwnedRoot
+                || string.Equals(stagingRoot, defaultStagingRoot, StringComparison.OrdinalIgnoreCase);
+
+            // Require Admin/SYSTEM ownership on the staging root and version directory so a
+            // user-writable path in updater-state.json can never redirect UAC elevation.
+            if (enforceOwnership
+                && (!DirectoryAclHelper.IsOwnedByAdminOrSystem(stagingRoot)
                     || !DirectoryAclHelper.IsOwnedByAdminOrSystem(versionDir)))
             {
                 return false;

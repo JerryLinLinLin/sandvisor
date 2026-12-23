@@ -150,7 +150,7 @@ internal sealed class CliRuntimeEnvironment
 
         string? exePath = Environment.ProcessPath;
         return !string.IsNullOrWhiteSpace(exePath)
-            && AuthenticodeVerifier.TryGetSignerThumbprint(exePath) is not null;
+            && AuthenticodeVerifier.GetBinarySignatureState(exePath) != BinarySignatureState.ConfirmedUnsigned;
     }
 
     public string GetCliVersion() => HostDiagnosticsSnapshot.GetInformationalVersion(typeof(Program).Assembly);

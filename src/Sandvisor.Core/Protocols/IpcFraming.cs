@@ -20,32 +20,36 @@ public static class IpcFraming
         ArgumentNullException.ThrowIfNull(message);
         ArgumentNullException.ThrowIfNull(jsonTypeInfo);
 
-        using var frameBuffer = new PooledFrameBufferWriter(LengthPrefixSizeBytes);
-        using (var writer = new Utf8JsonWriter(frameBuffer))
+        using var frameStream = new PooledFrameStream(LengthPrefixSizeBytes);
+        using (var writer = new Utf8JsonWriter(frameStream))
         {
             JsonSerializer.Serialize(writer, message, jsonTypeInfo);
             writer.Flush();
         }
 
-        int payloadLength = frameBuffer.WrittenCount - LengthPrefixSizeBytes;
+        int payloadLength = frameStream.WrittenCount - LengthPrefixSizeBytes;
         if (payloadLength <= 0 || payloadLength > MaxFrameSizeBytes)
         {
             throw new InvalidDataException(
                 $"IPC frame payload length {payloadLength} is outside valid range 1..{MaxFrameSizeBytes}.");
         }
 
-        BinaryPrimitives.WriteInt32LittleEndian(frameBuffer.RawBuffer.AsSpan(0, LengthPrefixSizeBytes), payloadLength);
-        await stream.WriteAsync(frameBuffer.WrittenMemory, cancellationToken).ConfigureAwait(false);
+        BinaryPrimitives.WriteInt32LittleEndian(frameStream.RawBuffer.AsSpan(0, LengthPrefixSizeBytes), payloadLength);
+        await stream.WriteAsync(frameStream.WrittenMemory, cancellationToken).ConfigureAwait(false);
         await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private sealed class PooledFrameBufferWriter : IBufferWriter<byte>, IDisposable
+    private sealed class PooledFrameStream : Stream
     {
+        private const int MaxTotalBytes = LengthPrefixSizeBytes + MaxFrameSizeBytes;
+
+        private readonly int _reservedPrefixBytes;
         private byte[] _buffer;
         private int _index;
 
-        public PooledFrameBufferWriter(int reservedPrefixBytes, int initialCapacity = 4096)
+        public PooledFrameStream(int reservedPrefixBytes, int initialCapacity = 4096)
         {
+            _reservedPrefixBytes = reservedPrefixBytes;
             _buffer = ArrayPool<byte>.Shared.Rent(Math.Max(initialCapacity, reservedPrefixBytes + 256));
             _index = reservedPrefixBytes;
         }
@@ -56,51 +60,78 @@ public static class IpcFraming
 
         public ReadOnlyMemory<byte> WrittenMemory => _buffer.AsMemory(0, _index);
 
-        public void Advance(int count)
-        {
-            if (count < 0 || _index + count > _buffer.Length)
-            {
-                throw new ArgumentOutOfRangeException(nameof(count));
-            }
+        public override bool CanRead => false;
 
-            _index += count;
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => true;
+
+        public override long Length => _index - _reservedPrefixBytes;
+
+        public override long Position
+        {
+            get => _index - _reservedPrefixBytes;
+            set => throw new NotSupportedException();
         }
 
-        public Memory<byte> GetMemory(int sizeHint = 0)
+        public override void Flush()
         {
-            EnsureCapacity(sizeHint);
-            return _buffer.AsMemory(_index);
         }
 
-        public Span<byte> GetSpan(int sizeHint = 0)
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count)
         {
-            EnsureCapacity(sizeHint);
-            return _buffer.AsSpan(_index);
+            ValidateBufferArguments(buffer, offset, count);
+            Write(buffer.AsSpan(offset, count));
         }
 
-        public void Dispose()
+        public override void Write(ReadOnlySpan<byte> buffer)
         {
-            byte[] toReturn = _buffer;
-            _buffer = [];
-            if (toReturn.Length > 0)
-            {
-                ArrayPool<byte>.Shared.Return(toReturn);
-            }
-        }
-
-        private void EnsureCapacity(int sizeHint)
-        {
-            int required = Math.Max(sizeHint, 256);
-            if (_buffer.Length - _index >= required)
+            if (buffer.IsEmpty)
             {
                 return;
             }
 
-            int nextSize = Math.Max(_buffer.Length * 2, _index + required);
-            byte[] next = ArrayPool<byte>.Shared.Rent(nextSize);
-            _buffer.AsSpan(0, _index).CopyTo(next);
-            ArrayPool<byte>.Shared.Return(_buffer);
-            _buffer = next;
+            long nextPayloadLength = ((long)_index - _reservedPrefixBytes) + buffer.Length;
+            if (nextPayloadLength > MaxFrameSizeBytes)
+            {
+                throw new InvalidDataException(
+                    $"IPC frame payload length exceeds maximum allowed size of {MaxFrameSizeBytes} bytes.");
+            }
+
+            int requiredTotal = checked(_index + buffer.Length);
+            if (requiredTotal > _buffer.Length)
+            {
+                long doubled = (long)_buffer.Length * 2L;
+                int nextSize = (int)Math.Min(Math.Max(doubled, requiredTotal), MaxTotalBytes);
+                byte[] next = ArrayPool<byte>.Shared.Rent(nextSize);
+                _buffer.AsSpan(0, _index).CopyTo(next);
+                ArrayPool<byte>.Shared.Return(_buffer);
+                _buffer = next;
+            }
+
+            buffer.CopyTo(_buffer.AsSpan(_index));
+            _index += buffer.Length;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                byte[] toReturn = _buffer;
+                _buffer = [];
+                if (toReturn.Length > 0)
+                {
+                    ArrayPool<byte>.Shared.Return(toReturn);
+                }
+            }
+
+            base.Dispose(disposing);
         }
     }
 
@@ -109,10 +140,26 @@ public static class IpcFraming
         JsonTypeInfo<T> jsonTypeInfo,
         CancellationToken cancellationToken = default)
     {
+        return await ReceiveAsync(stream, jsonTypeInfo, MaxFrameSizeBytes, cancellationToken).ConfigureAwait(false);
+    }
+
+    public static async ValueTask<T?> ReceiveAsync<T>(
+        Stream stream,
+        JsonTypeInfo<T> jsonTypeInfo,
+        int maxFrameSizeBytes,
+        CancellationToken cancellationToken = default)
+    {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(jsonTypeInfo);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxFrameSizeBytes);
+        int effectiveMaxFrameSize = Math.Min(maxFrameSizeBytes, MaxFrameSizeBytes);
 
-        int frameLength = await ReadValidatedFrameLengthAsync(stream, cancellationToken).ConfigureAwait(false);
+        int frameLength = await ReadValidatedFrameLengthAsync(
+            stream,
+            effectiveMaxFrameSize,
+            firstByteTimeout: null,
+            frameBodyTimeout: null,
+            cancellationToken).ConfigureAwait(false);
         if (frameLength == 0)
         {
             return default;
@@ -122,6 +169,45 @@ public static class IpcFraming
         try
         {
             await stream.ReadExactlyAsync(buffer.AsMemory(0, frameLength), cancellationToken).ConfigureAwait(false);
+            return JsonSerializer.Deserialize(buffer.AsSpan(0, frameLength), jsonTypeInfo);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    public static async ValueTask<T?> ReceiveWithSplitTimeoutsAsync<T>(
+        Stream stream,
+        JsonTypeInfo<T> jsonTypeInfo,
+        TimeSpan firstByteTimeout,
+        TimeSpan frameBodyTimeout,
+        int maxFrameSizeBytes = MaxFrameSizeBytes,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        ArgumentNullException.ThrowIfNull(jsonTypeInfo);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxFrameSizeBytes);
+        int effectiveMaxFrameSize = Math.Min(maxFrameSizeBytes, MaxFrameSizeBytes);
+
+        int frameLength = await ReadValidatedFrameLengthAsync(
+            stream,
+            effectiveMaxFrameSize,
+            firstByteTimeout,
+            frameBodyTimeout,
+            cancellationToken).ConfigureAwait(false);
+        if (frameLength == 0)
+        {
+            return default;
+        }
+
+        using var bodyCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        bodyCts.CancelAfter(frameBodyTimeout);
+
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(frameLength);
+        try
+        {
+            await stream.ReadExactlyAsync(buffer.AsMemory(0, frameLength), bodyCts.Token).ConfigureAwait(false);
             return JsonSerializer.Deserialize(buffer.AsSpan(0, frameLength), jsonTypeInfo);
         }
         finally
@@ -165,7 +251,12 @@ public static class IpcFraming
     {
         ArgumentNullException.ThrowIfNull(stream);
 
-        int frameLength = await ReadValidatedFrameLengthAsync(stream, cancellationToken).ConfigureAwait(false);
+        int frameLength = await ReadValidatedFrameLengthAsync(
+            stream,
+            MaxFrameSizeBytes,
+            firstByteTimeout: null,
+            frameBodyTimeout: null,
+            cancellationToken).ConfigureAwait(false);
         if (frameLength == 0)
         {
             return null;
@@ -178,14 +269,29 @@ public static class IpcFraming
 
     private static async ValueTask<int> ReadValidatedFrameLengthAsync(
         Stream stream,
+        int maxFrameSizeBytes,
+        TimeSpan? firstByteTimeout,
+        TimeSpan? frameBodyTimeout,
         CancellationToken cancellationToken)
     {
         byte[] lengthBuffer = ArrayPool<byte>.Shared.Rent(LengthPrefixSizeBytes);
         try
         {
-            int firstRead = await stream.ReadAsync(
-                lengthBuffer.AsMemory(0, LengthPrefixSizeBytes),
-                cancellationToken).ConfigureAwait(false);
+            int firstRead;
+            if (firstByteTimeout.HasValue)
+            {
+                using var firstCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                firstCts.CancelAfter(firstByteTimeout.Value);
+                firstRead = await stream.ReadAsync(
+                    lengthBuffer.AsMemory(0, LengthPrefixSizeBytes),
+                    firstCts.Token).ConfigureAwait(false);
+            }
+            else
+            {
+                firstRead = await stream.ReadAsync(
+                    lengthBuffer.AsMemory(0, LengthPrefixSizeBytes),
+                    cancellationToken).ConfigureAwait(false);
+            }
 
             if (firstRead == 0)
             {
@@ -194,16 +300,27 @@ public static class IpcFraming
 
             if (firstRead < LengthPrefixSizeBytes)
             {
-                await stream.ReadExactlyAsync(
-                    lengthBuffer.AsMemory(firstRead, LengthPrefixSizeBytes - firstRead),
-                    cancellationToken).ConfigureAwait(false);
+                if (frameBodyTimeout.HasValue)
+                {
+                    using var headerRestCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    headerRestCts.CancelAfter(frameBodyTimeout.Value);
+                    await stream.ReadExactlyAsync(
+                        lengthBuffer.AsMemory(firstRead, LengthPrefixSizeBytes - firstRead),
+                        headerRestCts.Token).ConfigureAwait(false);
+                }
+                else
+                {
+                    await stream.ReadExactlyAsync(
+                        lengthBuffer.AsMemory(firstRead, LengthPrefixSizeBytes - firstRead),
+                        cancellationToken).ConfigureAwait(false);
+                }
             }
 
             int frameLength = BinaryPrimitives.ReadInt32LittleEndian(lengthBuffer.AsSpan(0, LengthPrefixSizeBytes));
-            if (frameLength <= 0 || frameLength > MaxFrameSizeBytes)
+            if (frameLength <= 0 || frameLength > maxFrameSizeBytes)
             {
                 throw new InvalidDataException(
-                    $"IPC frame length {frameLength} is outside valid range 1..{MaxFrameSizeBytes}.");
+                    $"IPC frame length {frameLength} is outside valid range 1..{maxFrameSizeBytes}.");
             }
 
             return frameLength;

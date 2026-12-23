@@ -148,6 +148,7 @@
   "Network.RemotePrefixPlaceholder": "IP / CIDR",
   "Network.RemotePortsPlaceholder": "Port",
   "Network.AddRuleTooltip": "Add rule",
+  "Network.InvalidWhitelistRule": "Enter a valid IPv4 address or CIDR (not 0.0.0.0/0), protocol, and port range.",
   "Network.RemoveRuleTooltip": "Remove rule",
   "Network.NoWhitelistRules": "No allowed address rules",
   "Network.PortMappingsSectionTitle": "Port forwarding",

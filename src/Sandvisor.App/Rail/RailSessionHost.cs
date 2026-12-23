@@ -104,6 +104,10 @@ public sealed partial class RailSessionManager : IDisposable
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(sandbox);
+        ArgumentNullException.ThrowIfNull(redirection);
+
+        DeviceRedirectionSettings effectiveRedirection = sandbox.EffectiveRedirection ?? redirection;
 
         if (_sessions.TryGetValue(sandbox.SandboxId, out RailSessionInstance? existing) && existing.IsConnected)
         {
@@ -134,7 +138,7 @@ public sealed partial class RailSessionManager : IDisposable
         {
             var created = new RailSessionInstance(
                 sandbox,
-                redirection,
+                effectiveRedirection,
                 password,
                 _borderManager,
                 _diagnosticLogger,
@@ -359,19 +363,21 @@ public sealed partial class RailSessionManager : IDisposable
         return Math.Clamp(millimeters, MinPhysicalDimensionMm, MaxPhysicalDimensionMm);
     }
 
-    internal static void ConfigureClientSettings(
+    internal static bool ConfigureClientSettings(
         IMsRdpClient10 client,
         RunningSandboxInfo sandbox,
         DeviceRedirectionSettings redirection,
         string password,
         VirtualDesktopSize desktopSize,
-        uint scalePercent)
+        uint scalePercent,
+        RollingDiagnosticLogger? diagnosticLogger = null)
     {
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(sandbox);
         ArgumentNullException.ThrowIfNull(redirection);
         ArgumentNullException.ThrowIfNull(password);
 
+        DeviceRedirectionSettings effectiveRedirection = sandbox.EffectiveRedirection ?? redirection;
         bool isFullDesktopMode = sandbox.UseFullDesktopRdp;
         uint normalizedDesktopScale = NormalizeDesktopScaleFactorPercent(scalePercent);
         uint deviceScalePercent = ResolveDeviceScaleFactorPercent(normalizedDesktopScale);
@@ -388,11 +394,11 @@ public sealed partial class RailSessionManager : IDisposable
         adv.EnableCredSspSupport = true;
         adv.AuthenticationLevel = 0; // Local loopback-to-HvSocket tunnel; skip untrusted CA dialog
         adv.SmartSizing = isFullDesktopMode;
-        adv.RedirectClipboard = redirection.Clipboard != ClipboardMode.Disabled;
-        adv.AudioRedirectionMode = redirection.RedirectAudioOutput ? 0u : 2u;
-        adv.AudioCaptureRedirectionMode = redirection.RedirectMicrophone;
-        adv.RedirectPrinters = redirection.RedirectPrinters;
-        adv.RedirectPorts = redirection.RedirectComPorts;
+        adv.RedirectClipboard = effectiveRedirection.Clipboard != ClipboardMode.Disabled;
+        adv.AudioRedirectionMode = effectiveRedirection.RedirectAudioOutput ? 0u : 2u;
+        adv.AudioCaptureRedirectionMode = effectiveRedirection.RedirectMicrophone;
+        adv.RedirectPrinters = effectiveRedirection.RedirectPrinters;
+        adv.RedirectPorts = effectiveRedirection.RedirectComPorts;
         adv.RedirectDrives = false;
         adv.RedirectSmartCards = false;
         adv.RedirectDevices = false;
@@ -434,6 +440,7 @@ public sealed partial class RailSessionManager : IDisposable
             nonScriptable.ClearTextPassword = new BinaryString(password);
         }
 
+        bool manualClipboardSyncActive = false;
         if (MSTSCLibExtensions.TryGetInterface(client, out IMsRdpExtendedSettings? extended) && extended is not null)
         {
             // Per MS-RDPBCGR 2.2.1.3.2 (TS_UD_CS_CORE), the server ignores DesktopScaleFactor
@@ -442,10 +449,86 @@ public sealed partial class RailSessionManager : IDisposable
             extended.SetProperty(new BinaryString("DeviceScaleFactor"), deviceScalePercent);
             extended.SetProperty(new BinaryString("EnableHardwareMode"), true);
             extended.SetProperty(new BinaryString("EnableLocationRedirection"), false);
+
+            if (effectiveRedirection.Clipboard == ClipboardMode.HostToGuestOnly)
+            {
+                manualClipboardSyncActive = TryEnableManualClipboardSyncFailClosed(
+                    client,
+                    adv,
+                    extended,
+                    diagnosticLogger);
+            }
+            else if (effectiveRedirection.Clipboard == ClipboardMode.Bidirectional)
+            {
+                try
+                {
+                    extended.SetProperty(new BinaryString("ManualClipboardSyncEnabled"), false);
+                }
+                catch (Exception ex) when (ex is COMException or InvalidCastException or NotSupportedException)
+                {
+                    diagnosticLogger?.Debug(
+                        "RailClipboard",
+                        $"ManualClipboardSyncEnabled=false reset skipped: {ex.Message}");
+                }
+            }
+        }
+        else if (effectiveRedirection.Clipboard == ClipboardMode.HostToGuestOnly)
+        {
+            // Fail closed: without IMsRdpExtendedSettings we cannot enforce host-side one-way
+            // clipboard sync via ManualClipboardSyncEnabled, so disable clipboard redirection.
+            adv.RedirectClipboard = false;
+            diagnosticLogger?.Warning(
+                "RailClipboard",
+                "IMsRdpExtendedSettings unavailable; disabling clipboard redirection to fail closed for HostToGuestOnly.");
         }
 
         ITSRemoteProgram3 remoteProgram = client.RemoteProgram3;
         remoteProgram.RemoteProgramMode = !isFullDesktopMode;
+        return manualClipboardSyncActive;
+    }
+
+    private static bool TryEnableManualClipboardSyncFailClosed(
+        IMsRdpClient10 client,
+        IMsRdpClientAdvancedSettings8 adv,
+        IMsRdpExtendedSettings extended,
+        RollingDiagnosticLogger? diagnosticLogger)
+    {
+        try
+        {
+            // Verify IMsRdpClientNonScriptable7 is exposed by mstscax (without dereferencing .Clipboard
+            // pre-Connect(), which can fail before the cliprdr channel initializes).
+            if (!MSTSCLibExtensions.TryGetInterface(client, out IMsRdpClientNonScriptable7? ns7) || ns7 is null)
+            {
+                adv.RedirectClipboard = false;
+                diagnosticLogger?.Warning(
+                    "RailClipboard",
+                    "IMsRdpClientNonScriptable7 unavailable on mstscax; disabling clipboard redirection to fail closed for HostToGuestOnly.");
+                return false;
+            }
+
+            extended.SetProperty(new BinaryString("ManualClipboardSyncEnabled"), true);
+            object? readback = extended.GetProperty(new BinaryString("ManualClipboardSyncEnabled"));
+            bool confirmed = readback is not null && Convert.ToBoolean(readback, CultureInfo.InvariantCulture);
+            if (!confirmed)
+            {
+                adv.RedirectClipboard = false;
+                diagnosticLogger?.Warning(
+                    "RailClipboard",
+                    "ManualClipboardSyncEnabled readback did not confirm true; disabling clipboard redirection to fail closed for HostToGuestOnly.");
+                return false;
+            }
+
+            return true;
+        }
+        catch (Exception ex) when (ex is COMException or InvalidCastException or FormatException or NotSupportedException)
+        {
+            adv.RedirectClipboard = false;
+            diagnosticLogger?.Warning(
+                "RailClipboard",
+                "Failed to enable ManualClipboardSyncEnabled on mstscax; disabling clipboard redirection to fail closed for HostToGuestOnly.",
+                ex);
+            return false;
+        }
     }
 
     private static bool TryQueryMonitorScaleFactorPercent(nint hMonitor, out uint scalePercent)
@@ -557,10 +640,12 @@ public sealed partial class RailSessionManager : IDisposable
         private RdpClientView? _rdpView;
         private NativeHiddenRailHost? _nativeHost;
         private IMsRdpClient10? _client;
+        private IMsRdpClipboard? _rdpClipboard;
         private RdpClientEventSubscription? _subscription;
-        private HostToGuestClipboardGuard? _clipboardGuard;
+        private HostToGuestClipboardSync? _clipboardSync;
         private DispatcherTimer? _desktopResizeDebounceTimer;
         private int _disconnectNotified;
+        private bool _manualClipboardSyncActive;
         private bool _isConnected;
         private bool _disposed;
 
@@ -592,11 +677,6 @@ public sealed partial class RailSessionManager : IDisposable
 
         public void StartHost()
         {
-            if (_redirection.Clipboard == ClipboardMode.HostToGuestOnly)
-            {
-                _clipboardGuard = new HostToGuestClipboardGuard();
-            }
-
             if (IsFullDesktopMode)
             {
                 StartFullDesktopHost();
@@ -690,8 +770,12 @@ public sealed partial class RailSessionManager : IDisposable
             }
 
             CleanupTrackedWindows();
-            _clipboardGuard?.Dispose();
-            _clipboardGuard = null;
+
+            // Cancel retry timers and release any cached IMsRdpClipboard RCW BEFORE disconnecting
+            // or tearing down _nativeHost / OleUninitialize.
+            _clipboardSync?.Dispose();
+            _clipboardSync = null;
+            _rdpClipboard = null;
 
             _subscription?.Dispose();
             _subscription = null;
@@ -794,7 +878,14 @@ public sealed partial class RailSessionManager : IDisposable
                 VirtualDesktopSize desktopSize = QueryVirtualDesktopSize();
                 uint scalePercent = QueryDesktopScaleFactorPercent();
                 uint deviceScalePercent = ResolveDeviceScaleFactorPercent(scalePercent);
-                ConfigureClientSettings(_client, _sandbox, _redirection, _password, desktopSize, scalePercent);
+                _manualClipboardSyncActive = ConfigureClientSettings(
+                    _client,
+                    _sandbox,
+                    _redirection,
+                    _password,
+                    desktopSize,
+                    scalePercent,
+                    _diagnosticLogger);
                 SubscribeToClientEvents(_client, subscribeLoginCompleted: true);
 
                 _diagnosticLogger?.Info(
@@ -830,7 +921,14 @@ public sealed partial class RailSessionManager : IDisposable
                 uint deviceScalePercent = ResolveDeviceScaleFactorPercent(scalePercent);
 
                 _client = _rdpView.GetClient<IMsRdpClient10>();
-                ConfigureClientSettings(_client, _sandbox, _redirection, _password, desktopSize, scalePercent);
+                _manualClipboardSyncActive = ConfigureClientSettings(
+                    _client,
+                    _sandbox,
+                    _redirection,
+                    _password,
+                    desktopSize,
+                    scalePercent,
+                    _diagnosticLogger);
                 SubscribeToClientEvents(_client, subscribeLoginCompleted: false);
 
                 _diagnosticLogger?.Info(
@@ -979,6 +1077,13 @@ public sealed partial class RailSessionManager : IDisposable
                 }
             }
 
+            if (_manualClipboardSyncActive && !_disposed && _client is not null)
+            {
+                _clipboardSync?.Dispose();
+                _clipboardSync = new HostToGuestClipboardSync(GetOrResolveRdpClipboard, _diagnosticLogger);
+                _clipboardSync.StartInitialSyncWithRetries();
+            }
+
             if (IsFullDesktopMode)
             {
                 _onWindowCountChanged(1);
@@ -989,6 +1094,34 @@ public sealed partial class RailSessionManager : IDisposable
             }
 
             _loginCompletedTcs.TrySetResult();
+        }
+
+        private IMsRdpClipboard? GetOrResolveRdpClipboard()
+        {
+            if (_disposed || !_isConnected || _client is null)
+            {
+                return null;
+            }
+
+            if (_rdpClipboard is not null)
+            {
+                return _rdpClipboard;
+            }
+
+            try
+            {
+                if (MSTSCLibExtensions.TryGetInterface(_client, out IMsRdpClientNonScriptable7? ns7) && ns7 is not null)
+                {
+                    _rdpClipboard = ns7.Clipboard;
+                    return _rdpClipboard;
+                }
+            }
+            catch (Exception ex) when (ex is COMException or InvalidOperationException)
+            {
+                _diagnosticLogger?.Debug("RailClipboard", $"IMsRdpClientNonScriptable7.Clipboard not yet available: {ex.Message}");
+            }
+
+            return null;
         }
 
         private VirtualDesktopSize QueryDesktopWindowSize()
@@ -1198,8 +1331,15 @@ public sealed partial class RailSessionManager : IDisposable
 
             if (displayed)
             {
-                if (attribute == RemoteWindowDisplayedAttribute.remoteAppShellIconDisplayed
-                    || SandboxBorderManager.IsIgnoredHelperWindow(hwnd))
+                if (attribute == RemoteWindowDisplayedAttribute.remoteAppShellIconDisplayed)
+                {
+                    _borderManager.MarkShellIconWindow(hwnd);
+                    _trackedWindows.Remove(hwnd);
+                    return;
+                }
+
+                _borderManager.UnmarkShellIconWindow(hwnd);
+                if (SandboxBorderManager.IsIgnoredHelperWindow(hwnd))
                 {
                     return;
                 }
@@ -1214,9 +1354,13 @@ public sealed partial class RailSessionManager : IDisposable
                     _borderManager.RefreshWindow(hwnd);
                 }
             }
-            else if (_trackedWindows.Remove(hwnd))
+            else
             {
-                _borderManager.DetachBorder(hwnd);
+                _borderManager.UnmarkShellIconWindow(hwnd);
+                if (_trackedWindows.Remove(hwnd))
+                {
+                    _borderManager.DetachBorder(hwnd);
+                }
             }
         }
 
@@ -1272,27 +1416,41 @@ public sealed partial class RailSessionManager : IDisposable
     }
 
     /// <summary>
-    /// Message-only Win32 clipboard format listener that enforces <see cref="ClipboardMode.HostToGuestOnly"/>:
-    /// whenever the in-process <c>mstscax</c> RDP client attempts to claim host clipboard ownership
-    /// on behalf of a sandboxed guest app, the guard immediately clears the clipboard so guest data
-    /// never leaks onto the host, while host-to-guest copy/paste remains fully functional.
+    /// Host-enforced one-way clipboard synchronizer for <see cref="ClipboardMode.HostToGuestOnly"/>.
+    /// Pairs with <c>ManualClipboardSyncEnabled = true</c> on <c>mstscax</c> so automatic bidirectional
+    /// synchronization is disabled at the RDP client layer: guest-to-host clipboard data is never pulled,
+    /// while host clipboard updates are pushed one-way to the guest via
+    /// <see cref="IMsRdpClipboard.SyncLocalClipboardToRemoteSession"/> on the STA UI thread.
     /// </summary>
-    private sealed partial class HostToGuestClipboardGuard : IDisposable
+    private sealed partial class HostToGuestClipboardSync : IDisposable
     {
         private const uint WmClipboardUpdate = 0x031D;
         private static readonly nint s_hwndMessage = new(-3);
-        private static readonly string s_guardClassName = "SandvisorClipboardGuardClass";
+        private static readonly string s_syncClassName = "SandvisorClipboardSyncClass";
+        private static readonly ConcurrentDictionary<nint, HostToGuestClipboardSync> s_instancesByHwnd = new();
+        private static readonly int[] s_initialSyncRetryDelaysMs = [250, 750, 1500, 3000];
         private static int s_classRegistered;
 
-        private nint _guardHwnd;
-        private bool _disposed;
+        private readonly Func<IMsRdpClipboard?> _clipboardProvider;
+        private readonly RollingDiagnosticLogger? _diagnosticLogger;
+        private readonly CancellationTokenSource _disposeCts = new();
 
-        public HostToGuestClipboardGuard()
+        private nint _listenerHwnd;
+        private int _syncPending;
+        private bool _syncInProgress;
+        private volatile bool _disposed;
+
+        public HostToGuestClipboardSync(
+            Func<IMsRdpClipboard?> clipboardProvider,
+            RollingDiagnosticLogger? diagnosticLogger)
         {
+            _clipboardProvider = clipboardProvider;
+            _diagnosticLogger = diagnosticLogger;
+
             EnsureClassRegistered();
-            _guardHwnd = CreateWindowExW(
+            _listenerHwnd = CreateWindowExW(
                 0,
-                s_guardClassName,
+                s_syncClassName,
                 string.Empty,
                 0,
                 0,
@@ -1304,10 +1462,52 @@ public sealed partial class RailSessionManager : IDisposable
                 GetModuleHandleW(null),
                 nint.Zero);
 
-            if (_guardHwnd != nint.Zero)
+            if (_listenerHwnd != nint.Zero)
             {
-                _ = AddClipboardFormatListener(_guardHwnd);
+                s_instancesByHwnd[_listenerHwnd] = this;
+                _ = AddClipboardFormatListener(_listenerHwnd);
             }
+        }
+
+        public void StartInitialSyncWithRetries()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (TrySyncLocalToRemoteOnUiThread())
+            {
+                return;
+            }
+
+            CancellationToken ct = _disposeCts.Token;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    for (int i = 0; i < s_initialSyncRetryDelaysMs.Length; i++)
+                    {
+                        await Task.Delay(s_initialSyncRetryDelaysMs[i], ct).ConfigureAwait(false);
+                        if (_disposed || ct.IsCancellationRequested)
+                        {
+                            return;
+                        }
+
+                        bool synced = await Dispatcher.UIThread.InvokeAsync(TrySyncLocalToRemoteOnUiThread);
+                        if (synced)
+                        {
+                            return;
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }, CancellationToken.None);
         }
 
         public void Dispose()
@@ -1318,11 +1518,83 @@ public sealed partial class RailSessionManager : IDisposable
             }
 
             _disposed = true;
-            if (_guardHwnd != nint.Zero)
+            try
             {
-                _ = RemoveClipboardFormatListener(_guardHwnd);
-                _ = DestroyWindow(_guardHwnd);
-                _guardHwnd = nint.Zero;
+                _disposeCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            if (_listenerHwnd != nint.Zero)
+            {
+                s_instancesByHwnd.TryRemove(_listenerHwnd, out _);
+                _ = RemoveClipboardFormatListener(_listenerHwnd);
+                _ = DestroyWindow(_listenerHwnd);
+                _listenerHwnd = nint.Zero;
+            }
+
+            _disposeCts.Dispose();
+        }
+
+        private void NotifyHostClipboardChanged()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            // Coalesce burst updates and marshal COM access safely onto the Avalonia STA UI thread
+            // (never invoke COM methods re-entrantly inside WndProc).
+            if (Interlocked.Exchange(ref _syncPending, 1) == 0)
+            {
+                Dispatcher.UIThread.Post(DrainPendingSyncOnUiThread);
+            }
+        }
+
+        private void DrainPendingSyncOnUiThread()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            // Reset BEFORE invoking SyncLocalClipboardToRemoteSession so a host clipboard update
+            // arriving mid-sync can re-arm _syncPending and schedule a follow-up push.
+            Interlocked.Exchange(ref _syncPending, 0);
+            _ = TrySyncLocalToRemoteOnUiThread();
+        }
+
+        private bool TrySyncLocalToRemoteOnUiThread()
+        {
+            if (_disposed || _syncInProgress)
+            {
+                return false;
+            }
+
+            _syncInProgress = true;
+            try
+            {
+                IMsRdpClipboard? clipboard = _clipboardProvider();
+                if (clipboard is null || !clipboard.CanSyncLocalClipboardToRemoteSession())
+                {
+                    return false;
+                }
+
+                // Strictly one-way host -> guest push; never call SyncRemoteClipboardToLocalSession().
+                clipboard.SyncLocalClipboardToRemoteSession();
+                return true;
+            }
+            catch (Exception ex) when (ex is COMException or InvalidOperationException)
+            {
+                _diagnosticLogger?.Debug(
+                    "RailClipboard",
+                    $"SyncLocalClipboardToRemoteSession skipped while cliprdr channel settles: {ex.Message}");
+                return false;
+            }
+            finally
+            {
+                _syncInProgress = false;
             }
         }
 
@@ -1335,7 +1607,7 @@ public sealed partial class RailSessionManager : IDisposable
 
             unsafe
             {
-                fixed (char* classNamePtr = s_guardClassName)
+                fixed (char* classNamePtr = s_syncClassName)
                 {
                     var wc = new WndClassExW
                     {
@@ -1352,65 +1624,24 @@ public sealed partial class RailSessionManager : IDisposable
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
         private static nint GuardWndProc(nint hwnd, uint msg, nuint wParam, nint lParam)
         {
-            if (msg == WmClipboardUpdate)
+            try
             {
-                SuppressGuestClipboardTakeover(hwnd);
-                return nint.Zero;
+                if (msg == WmClipboardUpdate)
+                {
+                    if (s_instancesByHwnd.TryGetValue(hwnd, out HostToGuestClipboardSync? instance))
+                    {
+                        instance.NotifyHostClipboardChanged();
+                    }
+
+                    return nint.Zero;
+                }
+            }
+            catch
+            {
+                // Never allow managed exceptions to cross an [UnmanagedCallersOnly] Win32 callback boundary.
             }
 
             return DefWindowProcW(hwnd, msg, wParam, lParam);
-        }
-
-        private static unsafe void SuppressGuestClipboardTakeover(nint guardHwnd)
-        {
-            nint owner = GetClipboardOwner();
-            if (owner == nint.Zero || owner == guardHwnd)
-            {
-                return;
-            }
-
-            _ = GetWindowThreadProcessId(owner, out uint ownerPid);
-            if (ownerPid != (uint)Environment.ProcessId)
-            {
-                return;
-            }
-
-            // Allow Avalonia's own UI TextBoxes in Sandvisor.App to copy normally; suppress mstscax RDP clipboard takeover.
-            char* classBuf = stackalloc char[64];
-            int len = GetClassNameW(owner, classBuf, 64);
-            if (len > 0)
-            {
-                ReadOnlySpan<char> className = new(classBuf, len);
-                if (className.StartsWith("Avalonia-", StringComparison.OrdinalIgnoreCase))
-                {
-                    return;
-                }
-            }
-
-            // Retry briefly if another host application transiently holds the clipboard open so
-            // guest clipboard data is still evicted instead of remaining on the host clipboard.
-            const int MaxOpenAttempts = 5;
-            for (int attempt = 0; attempt < MaxOpenAttempts; attempt++)
-            {
-                if (OpenClipboard(guardHwnd))
-                {
-                    try
-                    {
-                        _ = EmptyClipboard();
-                    }
-                    finally
-                    {
-                        _ = CloseClipboard();
-                    }
-
-                    break;
-                }
-
-                if (attempt + 1 < MaxOpenAttempts)
-                {
-                    Thread.Sleep(10);
-                }
-            }
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -1439,33 +1670,6 @@ public sealed partial class RailSessionManager : IDisposable
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static partial bool RemoveClipboardFormatListener(nint hwnd);
-
-        [LibraryImport("user32.dll")]
-        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        private static partial nint GetClipboardOwner();
-
-        [LibraryImport("user32.dll")]
-        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        private static partial uint GetWindowThreadProcessId(nint hWnd, out uint lpdwProcessId);
-
-        [LibraryImport("user32.dll")]
-        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        private static unsafe partial int GetClassNameW(nint hWnd, char* lpClassName, int nMaxCount);
-
-        [LibraryImport("user32.dll")]
-        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static partial bool OpenClipboard(nint hWndNewOwner);
-
-        [LibraryImport("user32.dll")]
-        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static partial bool EmptyClipboard();
-
-        [LibraryImport("user32.dll")]
-        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static partial bool CloseClipboard();
 
         [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

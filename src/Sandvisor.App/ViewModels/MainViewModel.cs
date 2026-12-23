@@ -3051,9 +3051,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
             launchProgressToast.AdvanceToLaunching();
 
-            DeviceRedirectionSettings redirection = !hasTargetSandbox && clipboardOverride.HasValue
-                ? new DeviceRedirectionSettings(Clipboard: clipboardOverride.Value)
-                : ResolveRedirectionSettings(response.LaunchedSandbox);
+            DeviceRedirectionSettings redirection = response.LaunchedSandbox.EffectiveRedirection
+                ?? (!hasTargetSandbox && clipboardOverride.HasValue
+                    ? new DeviceRedirectionSettings(Clipboard: clipboardOverride.Value)
+                    : ResolveRedirectionSettings(response.LaunchedSandbox));
 
             bool wasMainWindowFocusedBeforeAttach = _nativeNotifications is { IsMainWindowFocused: true };
             RailLaunchReadinessResult attachResult = await AttachRailForLaunchedSandboxCoreAsync(
@@ -4245,6 +4246,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private DeviceRedirectionSettings ResolveRedirectionSettings(RunningSandboxInfo launched)
     {
+        if (launched.EffectiveRedirection is not null)
+        {
+            return launched.EffectiveRedirection;
+        }
+
         if (IsTemplateMaintenanceSession(launched))
         {
             ClipboardMode templateClipboard = _lastState?.Settings.TemplateClipboardMode

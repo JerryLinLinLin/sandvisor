@@ -1210,7 +1210,7 @@ internal static class SandboxCommand
         Resources: new ResourceQuotaSettings(),
         Gpu: new GpuSettings(running.HasGpuPv ? GpuMode.Default : GpuMode.Disabled),
         Network: running.EffectiveNetwork ?? new NetworkProfileConfig(running.NetworkMode),
-        Redirection: new DeviceRedirectionSettings(),
+        Redirection: running.EffectiveRedirection ?? new DeviceRedirectionSettings(),
         SharedFolders: running.ActiveSharedFolders ?? [],
         Snapshots: [],
         BorderAccentHex: running.BorderAccentHex,

@@ -148,6 +148,7 @@
   "Network.RemotePrefixPlaceholder": "IP / CIDR",
   "Network.RemotePortsPlaceholder": "連接埠",
   "Network.AddRuleTooltip": "新增規則",
+  "Network.InvalidWhitelistRule": "請輸入有效的 IPv4 位址或網段（不可為 0.0.0.0/0）、通訊協定和連接埠範圍。",
   "Network.RemoveRuleTooltip": "移除規則",
   "Network.NoWhitelistRules": "尚無允許存取規則",
   "Network.PortMappingsSectionTitle": "連接埠轉發",

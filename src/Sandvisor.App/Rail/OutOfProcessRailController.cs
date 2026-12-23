@@ -96,6 +96,7 @@ public sealed class OutOfProcessRailController : IRailSessionController
         ArgumentNullException.ThrowIfNull(sandbox);
         ArgumentNullException.ThrowIfNull(redirection);
 
+        DeviceRedirectionSettings effectiveRedirection = sandbox.EffectiveRedirection ?? redirection;
         int effectiveGraceSeconds = Math.Max(0, gracePeriodSeconds);
         GuestLaunchDescriptor? launch = CreateLaunchDescriptor(
             guestExecutablePath,
@@ -128,7 +129,7 @@ public sealed class OutOfProcessRailController : IRailSessionController
                             CommandId: Guid.NewGuid().ToString("N"),
                             Kind: RailWorkerCommandKinds.Launch,
                             Sandbox: sandbox,
-                            Redirection: redirection,
+                            Redirection: effectiveRedirection,
                             Launch: launch,
                             GracePeriodSeconds: effectiveGraceSeconds,
                             UiLanguage: SandvisorLocalizer.EffectiveLanguage,
@@ -166,7 +167,7 @@ public sealed class OutOfProcessRailController : IRailSessionController
 
             WorkerSession created = await SpawnAndInitializeWorkerAsync(
                 sandbox,
-                redirection,
+                effectiveRedirection,
                 launch,
                 effectiveGraceSeconds,
                 cancellationToken).ConfigureAwait(false);

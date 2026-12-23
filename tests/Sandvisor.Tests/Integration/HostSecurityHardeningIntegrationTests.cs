@@ -7,6 +7,7 @@ using System.Net.Sockets;
 using System.Security.Principal;
 using System.Text;
 using Microsoft.Extensions.Logging.Abstractions;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
@@ -14,6 +15,7 @@ using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
 using Sandvisor.Core.Storage;
+using Sandvisor.Core.Updates;
 using Sandvisor.Core.Virtualization;
 using Sandvisor.Service.Ipc;
 using Sandvisor.Service.Orchestration;
@@ -1938,5 +1940,420 @@ public sealed class HostSecurityHardeningIntegrationTests : IAsyncDisposable
         {
             return Orchestrator.DisposeAsync();
         }
+    }
+
+    [Fact]
+    public async Task SecurityAuditControlPlaneNetworkAndMultiUserIsolationIntegration()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // 1. F-01 / F-13 / F-14: Network profile validation and load sanitization.
+        var validNat = new NetworkProfileConfig(
+            NetworkIsolationMode.StandardNat,
+            WhitelistRules:
+            [
+                new NetworkWhitelistRule("r1", "Corp API", "10.10.0.0/16", "TCP", "443"),
+                new NetworkWhitelistRule("r2", "DNS", "10.10.0.53", "UDP", "53,853"),
+            ],
+            PortMappings: [new PortMappingRule("TCP", 8080, 18080)]);
+        Assert.True(WfpIsolationManager.TryValidateNetworkProfile(validNat, out string? validErr), validErr);
+
+        foreach (string badPrefix in new[] { "0.0.0.0/0", "10.0.0.0/0", "::/0", "fe80::1/128", "not-an-ip", "10.0.0.0/99", "" })
+        {
+            var invalid = new NetworkProfileConfig(
+                NetworkIsolationMode.StandardNat,
+                WhitelistRules: [new NetworkWhitelistRule("bad", "Bad", badPrefix, "TCP", "443")]);
+            Assert.False(WfpIsolationManager.TryValidateNetworkProfile(invalid, out _), $"Expected '{badPrefix}' to be rejected.");
+        }
+
+        // ICMP with explicit ports, comma-only port specs, and unknown/numeric protocols must be rejected;
+        // ICMP with '*' stays valid for CLI compatibility.
+        Assert.False(WfpIsolationManager.TryValidateWhitelistRule("10.10.0.5", "ICMP", "80", out _));
+        Assert.True(WfpIsolationManager.TryValidateWhitelistRule("10.10.0.5", "ICMP", "*", out _));
+        Assert.False(WfpIsolationManager.TryValidateWhitelistRule("10.10.0.5", "TCP", ",", out _));
+        Assert.False(WfpIsolationManager.TryValidateWhitelistRule("10.10.0.5", "TCP", " , , ", out _));
+        Assert.False(WfpIsolationManager.TryValidateWhitelistRule("10.10.0.5", "47", "*", out _));
+        Assert.False(WfpIsolationManager.TryValidateWhitelistRule("10.10.0.5", "GRE", "*", out _));
+
+        // Verify FWPM_CONDITION_VSWITCH_ID encodes exact 72-byte uppercase UTF-16LE GUID (no trailing NUL).
+        Guid testSwitchGuid = new("790e58b4-7939-4434-9358-89ae7ddbe87e");
+        Span<byte> vSwitchBlob = stackalloc byte[72];
+        int encodedSwitchBytes = WfpIsolationManager.EncodeVSwitchIdUtf16Bytes(testSwitchGuid, vSwitchBlob);
+        Assert.Equal(72, encodedSwitchBytes);
+        Assert.Equal("790E58B4-7939-4434-9358-89AE7DDBE87E", Encoding.Unicode.GetString(vSwitchBlob));
+
+        // Verify HcnNetworkManager.TryExtractVSwitchId extracts SwitchGuid from nested Health.Extra (object & JSON string).
+        using (var healthObjDoc = System.Text.Json.JsonDocument.Parse(
+            """{"Extra":{"Resources":{"Allocators":[{"SwitchGuid":"790e58b4-7939-4434-9358-89ae7ddbe87e"}]}}}"""))
+        {
+            Assert.Equal(testSwitchGuid, HcnNetworkManager.TryExtractVSwitchId(healthObjDoc.RootElement));
+        }
+
+        using (var healthStrDoc = System.Text.Json.JsonDocument.Parse(
+            """{"Extra":"{\"SwitchGuid\":\"790E58B4-7939-4434-9358-89AE7DDBE87E\"}"}"""))
+        {
+            Assert.Equal(testSwitchGuid, HcnNetworkManager.TryExtractVSwitchId(healthStrDoc.RootElement));
+        }
+
+        // Verify HCN ACL policy normalizes spaced multi-protocol & multi-port specifications consistently.
+        IReadOnlyList<HcnAclPolicyDocument> aclPolicies = HcnNetworkManager.BuildAclPolicies(
+            new NetworkProfileConfig(
+                NetworkIsolationMode.StandardNat,
+                WhitelistRules: [new NetworkWhitelistRule("mp", "MultiProto", "10.10.0.5", "TCP, UDP", "80, 443, 8000 - 8080")]),
+            hostIpv4AddressesOverride: ["192.168.1.10"],
+            gatewayAddressOverride: "172.28.0.1");
+        HcnAclPolicyDocument wlPolicy = Assert.Single(aclPolicies, p => p.Settings.Id == "sandvisor-whitelist-mp");
+        Assert.Equal("6,17", wlPolicy.Settings.Protocols);
+        Assert.Equal("80,443,8000-8080", wlPolicy.Settings.RemotePorts);
+
+        Assert.False(WfpIsolationManager.TryValidateNetworkProfile(
+            new NetworkProfileConfig(NetworkIsolationMode.StandardNat, PortMappings: [new PortMappingRule("TCP", 0, 8080)]),
+            out _));
+        Assert.False(WfpIsolationManager.TryValidateNetworkProfile(
+            new NetworkProfileConfig(NetworkIsolationMode.StandardNat, PortMappings: [new PortMappingRule("ICMP", 80, 8080)]),
+            out _));
+
+        NetworkProfileConfig sanitizedNat = WfpIsolationManager.SanitizeNetworkProfileForLoad(
+            new NetworkProfileConfig(
+                NetworkIsolationMode.StandardNat,
+                WhitelistRules:
+                [
+                    new NetworkWhitelistRule("ok", "Good", "10.20.0.5/32", "TCP", "443"),
+                    new NetworkWhitelistRule("bad", "Wildcard", "0.0.0.0/0", "TCP", "443"),
+                ],
+                PortMappings:
+                [
+                    new PortMappingRule("TCP", 8080, 18080),
+                    new PortMappingRule("TCP", 0, 18081),
+                ]));
+        Assert.Single(sanitizedNat.WhitelistRules!);
+        Assert.Single(sanitizedNat.PortMappings!);
+
+        // 2. F-07: AuthenticodeVerifier fails closed when self-signature verification encounters an error,
+        //    and GetBinarySignatureState distinguishes VerificationError from ConfirmedUnsigned.
+        Assert.Equal(
+            BinarySignatureState.VerificationError,
+            AuthenticodeVerifier.GetBinarySignatureState(Path.Combine(_tempRoot, "missing-binary.exe"), out string? _));
+
+        string nonPeFile = Path.Combine(_tempRoot, "corrupt-stub.exe");
+        await File.WriteAllBytesAsync(nonPeFile, "NOT_A_VALID_PE_BINARY"u8.ToArray(), ct);
+        Assert.Equal(
+            BinarySignatureState.VerificationError,
+            AuthenticodeVerifier.GetBinarySignatureState(nonPeFile, out string? _));
+
+        (bool Allowed, string Reason) failClosedDecision = AuthenticodeVerifier.EvaluateClientAccess(
+            clientImagePath: nonPeFile,
+            serviceImagePath: Path.Combine(_tempRoot, "Sandvisor.Service.exe"),
+            serviceSignerThumbprint: null,
+            allowedClientFileNames: new HashSet<string>(["corrupt-stub.exe"], StringComparer.OrdinalIgnoreCase),
+            signerThumbprintResolver: null,
+            selfSignatureVerificationFailed: true);
+        Assert.False(failClosedDecision.Allowed);
+        Assert.Equal("ServiceSignatureVerificationFailed", failClosedDecision.Reason);
+
+        // 3. F-08: Exclusive PreBindInitialPipe (FILE_FLAG_FIRST_PIPE_INSTANCE) + VerifyServerPipeIdentity + PayloadTooLarge.
+        string pipeName = $"Sandvisor.SecAudit.Pipe.{Guid.NewGuid():N}";
+        var currentUserSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        using (NamedPipeServerStream occupiedPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
+            pipeName,
+            allowedUserSid: currentUserSid,
+            maxNumberOfServerInstances: 1,
+            firstPipeInstance: true))
+        {
+            Assert.ThrowsAny<Exception>(() => PipeSecurityHelper.CreateAuthenticatedServerPipe(
+                pipeName,
+                allowedUserSid: currentUserSid,
+                maxNumberOfServerInstances: 1,
+                firstPipeInstance: true));
+
+            // Real client verifies server pipe identity: custom unsigned dev pipe owned by current user succeeds,
+            // while spoofing the production pipe name as a non-admin owner fails closed.
+            Task acceptTask = occupiedPipe.WaitForConnectionAsync(ct);
+            await using var clientPipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+            await clientPipe.ConnectAsync(5000, ct);
+            await acceptTask;
+
+            PipeSecurityHelper.VerifyServerPipeIdentity(clientPipe, pipeName);
+            if (!PipeSecurityHelper.IsCurrentProcessElevatedAdmin())
+            {
+                Assert.Throws<UnauthorizedAccessException>(() =>
+                    PipeSecurityHelper.VerifyServerPipeIdentity(clientPipe, SandvisorConstants.PipeName));
+            }
+        }
+
+        // Exact MaxFrameSizeBytes cap: oversized request fails closed (disconnect), oversized response returns PayloadTooLarge.
+        string largePipeName = $"Sandvisor.SecAudit.Oversize.{Guid.NewGuid():N}";
+        await using (var oversizeServer = new NamedPipeIpcServer(
+            (req, _, _) => Task.FromResult(new IpcResponse(
+                req.RequestId,
+                Success: true,
+                ErrorMessage: string.Equals(req.Command, "BigResponse", StringComparison.Ordinal)
+                    ? new string('R', IpcFraming.MaxFrameSizeBytes + 1024)
+                    : null)),
+            pipeName: largePipeName,
+            allowedUserSid: currentUserSid,
+            logger: NullLogger<NamedPipeIpcServer>.Instance))
+        {
+            oversizeServer.PreBindInitialPipe();
+            oversizeServer.Start();
+            try
+            {
+                // (a) Oversized request header -> server drops connection cleanly without allocating.
+                await using (var badReqClient = new NamedPipeClientStream(".", largePipeName, PipeDirection.InOut, PipeOptions.Asynchronous))
+                {
+                    await badReqClient.ConnectAsync(5000, ct);
+                    byte[] oversizedHeader = new byte[4];
+                    BinaryPrimitives.WriteInt32LittleEndian(oversizedHeader, IpcFraming.MaxFrameSizeBytes + 1);
+                    await badReqClient.WriteAsync(oversizedHeader, ct);
+                    await badReqClient.FlushAsync(ct);
+
+                    IpcResponse? droppedResp = await IpcFraming.ReceiveAsync(
+                        badReqClient,
+                        SandvisorIpcJsonContext.Default.IpcResponse,
+                        ct);
+                    Assert.Null(droppedResp);
+                }
+
+                // (b) Oversized response body -> PooledFrameBufferWriter enforces cap and server returns PayloadTooLarge.
+                await using (var bigRespClient = new NamedPipeClientStream(".", largePipeName, PipeDirection.InOut, PipeOptions.Asynchronous))
+                {
+                    await bigRespClient.ConnectAsync(5000, ct);
+                    await IpcFraming.SendAsync(
+                        bigRespClient,
+                        new IpcRequest("req-big-resp", "BigResponse"),
+                        SandvisorIpcJsonContext.Default.IpcRequest,
+                        ct);
+
+                    IpcResponse? oversizeResp = await IpcFraming.ReceiveAsync(
+                        bigRespClient,
+                        SandvisorIpcJsonContext.Default.IpcResponse,
+                        ct);
+                    Assert.NotNull(oversizeResp);
+                    Assert.False(oversizeResp.Success);
+                    Assert.Equal("req-big-resp", oversizeResp.RequestId);
+                    Assert.Equal(IpcErrorCodes.PayloadTooLarge, oversizeResp.ErrorCode);
+                }
+            }
+            finally
+            {
+                await oversizeServer.StopAsync(ct);
+            }
+        }
+
+        // 4. F-16 / F-18 / F-19: Setup update argument builder, ancestor junction guard, and logger reparse + message truncation.
+        string relArgs = UpdateCoordinator.BuildSetupUpdateArguments(1234, @"relative\install", "en-US", "dark", relaunchUi: true);
+        Assert.DoesNotContain("--dir", relArgs, StringComparison.Ordinal);
+        string uncArgs = UpdateCoordinator.BuildSetupUpdateArguments(1234, @"\\unc\share\install", "en-US", "dark", relaunchUi: true);
+        Assert.DoesNotContain("--dir", uncArgs, StringComparison.Ordinal);
+        string injectedArgs = UpdateCoordinator.BuildSetupUpdateArguments(1234, "C:\\Program Files\\Sandvisor\r\n--evil", "bad\r\nlang", "bad\"theme", relaunchUi: false);
+        Assert.DoesNotContain("--dir", injectedArgs, StringComparison.Ordinal);
+        Assert.DoesNotContain("--evil", injectedArgs, StringComparison.Ordinal);
+        Assert.DoesNotContain("--lang", injectedArgs, StringComparison.Ordinal);
+        Assert.DoesNotContain("--theme", injectedArgs, StringComparison.Ordinal);
+        string safeUpdateArgs = UpdateCoordinator.BuildSetupUpdateArguments(4321, @"C:\Program Files\Sandvisor\", "zh-CN", "light", relaunchUi: true);
+        Assert.Contains("--update", safeUpdateArgs, StringComparison.Ordinal);
+        Assert.Contains("--wait-pid 4321", safeUpdateArgs, StringComparison.Ordinal);
+        Assert.Contains("--dir \"C:\\Program Files\\Sandvisor\"", safeUpdateArgs, StringComparison.Ordinal);
+        Assert.Contains("--lang \"zh-CN\"", safeUpdateArgs, StringComparison.Ordinal);
+        Assert.Contains("--theme \"light\"", safeUpdateArgs, StringComparison.Ordinal);
+
+        string realAncestor = Path.Combine(_tempRoot, "real-ancestor");
+        string junctionAncestor = Path.Combine(_tempRoot, "junc-ancestor");
+        Directory.CreateDirectory(realAncestor);
+        CreateNtfsJunction(junctionAncestor, realAncestor);
+        _junctionsToCleanup.Add(junctionAncestor);
+        Assert.Throws<UnauthorizedAccessException>(() =>
+            DirectoryAclHelper.VerifyAdminOnlyDirectoryRoot(Path.Combine(junctionAncestor, "sub", "leaf")));
+        Assert.Throws<UnauthorizedAccessException>(() =>
+            DirectoryAclHelper.EnsureAdminOnlyDirectoryAtomically(
+                Path.Combine(junctionAncestor, "sub", "leaf"),
+                quarantineUntrustedExisting: false,
+                enforceWhenNonElevated: true));
+
+        string logDir = Path.Combine(_tempRoot, "logger-hardening");
+        using (var rollingLogger = new RollingDiagnosticLogger(logDir, "sec-audit", debugEnabled: true))
+        {
+            rollingLogger.Write(
+                DiagnosticLogSeverity.Warning,
+                "AuditCat",
+                new string('M', 25_000),
+                new InvalidOperationException(new string('E', 25_000)));
+            rollingLogger.Flush();
+        }
+
+        string logFile = Path.Combine(logDir, "sec-audit.log");
+        Assert.True(File.Exists(logFile));
+        string logContent = await File.ReadAllTextAsync(logFile, ct);
+        Assert.Contains("[truncated]", logContent, StringComparison.Ordinal);
+        Assert.True(logContent.Length < 40_000, $"Expected truncated log entry (<40KB), got {logContent.Length} chars.");
+
+        // 5. F-17 & F-20: Multi-user settings isolation, ClearDefaultTemplateId, invalid settings rejection,
+        //    fail-closed ActivityLogStore visibility, ServiceReady detail stripping, and ingress identifier truncation.
+        string multiUserRoot = Path.Combine(_tempRoot, "multi-user-settings");
+        Directory.CreateDirectory(multiUserRoot);
+        await using TestOrchestratorHarness harness = await CreateOrchestratorHarnessAsync(multiUserRoot, leaseManager: null, ct);
+
+        var adminCaller = new CallerIdentityInfo(ProcessId: 60001, Sid: AdminBSid, IsElevatedAdmin: true);
+        var userACaller = new CallerIdentityInfo(ProcessId: 60002, Sid: UserASid, IsElevatedAdmin: false);
+        var userBCaller = new CallerIdentityInfo(ProcessId: 60003, Sid: UserBSid, IsElevatedAdmin: false);
+
+        BaseImageRecord baseImg = await harness.SeedBaseImageAsync("base-mu-01", "MU Base", "", ct);
+        SoftwareTemplateRecord tpl = await harness.CreateTemplateAsAdminAsync("MU Template", baseImg.Id, adminCaller, ct);
+
+        // Admin sets machine-wide DefaultTemplateId and UiTheme="light".
+        SandvisorStateDocument adminStateBefore = await harness.ConfigStore.GetStateAsync(ct);
+        IpcResponse adminSetResp = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: adminStateBefore.Settings with
+                {
+                    DefaultTemplateId = tpl.Id,
+                    UiTheme = "light",
+                    UiLanguage = "en-US",
+                }),
+            adminCaller,
+            ct);
+        Assert.True(adminSetResp.Success, adminSetResp.ErrorMessage);
+        Assert.Null(adminSetResp.State!.UserSettings);
+
+        // Invalid settings are rejected with InvalidArgument.
+        IpcResponse badThemeResp = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: adminSetResp.State.Settings with { UiTheme = "neon-invalid" }),
+            userACaller,
+            ct);
+        Assert.False(badThemeResp.Success);
+        Assert.Equal(IpcErrorCodes.InvalidArgument, badThemeResp.ErrorCode);
+
+        // User A updates user-scoped preferences including clearing DefaultTemplateId to null & opting out of context menu.
+        IpcResponse userASetResp = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: adminSetResp.State.Settings with
+                {
+                    UiTheme = "dark",
+                    UiLanguage = "zh-CN",
+                    DefaultTemplateId = null,
+                    ModernContextMenuInstalled = false,
+                }),
+            userACaller,
+            ct);
+        Assert.True(userASetResp.Success, userASetResp.ErrorMessage);
+        Assert.Null(userASetResp.State!.UserSettings);
+        Assert.Equal("dark", userASetResp.State.Settings.UiTheme);
+        Assert.Equal("zh-CN", userASetResp.State.Settings.UiLanguage);
+        Assert.Null(userASetResp.State.Settings.DefaultTemplateId);
+        Assert.False(userASetResp.State.Settings.ModernContextMenuInstalled);
+
+        // User B still sees machine-wide defaults (and UserSettings is stripped from IPC!).
+        IpcResponse userBStatus = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetStatus),
+            userBCaller,
+            ct);
+        Assert.True(userBStatus.Success, userBStatus.ErrorMessage);
+        Assert.Null(userBStatus.State!.UserSettings);
+        Assert.Equal("light", userBStatus.State.Settings.UiTheme);
+        Assert.Equal("en-US", userBStatus.State.Settings.UiLanguage);
+        Assert.Equal(tpl.Id, userBStatus.State.Settings.DefaultTemplateId);
+        Assert.True(userBStatus.State.Settings.ModernContextMenuInstalled);
+
+        // Persisted state.json keeps machine defaults untouched and stores User A overrides under SchemaVersion 5.
+        SandvisorStateDocument persistedMulti = await harness.ConfigStore.ReloadAsync(ct);
+        Assert.Equal(5, persistedMulti.SchemaVersion);
+        Assert.Equal("light", persistedMulti.Settings.UiTheme);
+        Assert.NotNull(persistedMulti.UserSettings);
+        Assert.True(persistedMulti.UserSettings!.ContainsKey(UserASid));
+        Assert.True(persistedMulti.UserSettings[UserASid].ClearDefaultTemplateId);
+
+        // F-20: Fail-closed ActivityLogStore visibility & ServiceReady detail stripping.
+        var isolatedLog = new ActivityLogStore();
+        isolatedLog.Record(ActivityCategory.System, ActivitySeverity.Success, "Ready", "3 templates, 7 sandboxes", titleKey: "Activity.ServiceReady", detailKey: "Activity.ServiceReadyDetail", detailArgs: ["3", "7"], diagnosticTrace: "dataRoot=C:\\secret", isPublicSystemEvent: true);
+        isolatedLog.Record(ActivityCategory.Template, ActivitySeverity.Info, "Admin template build", "Sensitive admin detail", diagnosticTrace: "admin-trace", ownerSid: null);
+        isolatedLog.Record(ActivityCategory.Sandbox, ActivitySeverity.Info, "User A box", "User A detail", diagnosticTrace: "user-a-trace", ownerSid: UserASid);
+        isolatedLog.Record(ActivityCategory.Sandbox, ActivitySeverity.Info, "User B box", "User B detail", diagnosticTrace: "user-b-trace", ownerSid: UserBSid);
+
+        IReadOnlyList<ActivityLogEntry> userAEntries = isolatedLog.GetSnapshot(filterCallerSid: UserASid);
+        Assert.Equal(2, userAEntries.Count);
+        ActivityLogEntry readyForUserA = Assert.Single(userAEntries, e => e.TitleKey == "Activity.ServiceReady");
+        Assert.Null(readyForUserA.Detail);
+        Assert.Null(readyForUserA.DetailKey);
+        Assert.Null(readyForUserA.DetailArgs);
+        Assert.Null(readyForUserA.DiagnosticTrace);
+        ActivityLogEntry ownForUserA = Assert.Single(userAEntries, e => e.Title == "User A box");
+        Assert.Null(ownForUserA.DiagnosticTrace);
+        Assert.DoesNotContain(userAEntries, e => e.Title == "Admin template build" || e.Title == "User B box");
+
+        IReadOnlyList<ActivityLogEntry> adminEntries = isolatedLog.GetSnapshot(filterCallerSid: null);
+        Assert.Equal(4, adminEntries.Count);
+        Assert.Equal("3 templates, 7 sandboxes", Assert.Single(adminEntries, e => e.TitleKey == "Activity.ServiceReady").Detail);
+        Assert.Equal("admin-trace", Assert.Single(adminEntries, e => e.Title == "Admin template build").DiagnosticTrace);
+
+        // Empty/whitespace non-admin filterCallerSid MUST fail closed (never escalate to admin view).
+        IReadOnlyList<ActivityLogEntry> emptySidEntries = isolatedLog.GetSnapshot(filterCallerSid: "   ");
+        ActivityLogEntry emptySidReady = Assert.Single(emptySidEntries);
+        Assert.Equal("Activity.ServiceReady", emptySidReady.TitleKey);
+        Assert.Null(emptySidReady.Detail);
+        Assert.Null(emptySidReady.DiagnosticTrace);
+
+        // Verify v4 -> v5 state.json migration relocates legacy Settings.HomeSelectedSandboxId into UserSettings[ownerSid].
+        string migrationRoot = Path.Combine(_tempRoot, "v4-to-v5-migration");
+        Directory.CreateDirectory(migrationRoot);
+        var legacyV4State = new SandvisorStateDocument(
+            SchemaVersion: 4,
+            Settings: new SandvisorGlobalSettings(
+                DataRootPath: migrationRoot,
+                HomeSelectedSandboxId: "sbx-legacy-home"),
+            BaseImages: [],
+            Templates: [],
+            Sandboxes:
+            [
+                new SandboxProfile(
+                    Id: "sbx-legacy-home",
+                    Name: "Legacy Home Box",
+                    TemplateId: "tpl-missing",
+                    LifecycleMode: LifecycleMode.Persistent,
+                    ActiveVhdxPath: Path.Combine(migrationRoot, "legacy.vhdx"),
+                    SavedStateFilePath: null,
+                    Resources: new ResourceQuotaSettings(),
+                    Gpu: new GpuSettings(GpuMode.Disabled),
+                    Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+                    Redirection: new DeviceRedirectionSettings(),
+                    SharedFolders: [],
+                    Snapshots: [],
+                    BorderAccentHex: "#0066CC",
+                    PinnedOnHome: false,
+                    CreatedAtUtc: DateTimeOffset.UtcNow,
+                    LastUsedAtUtc: DateTimeOffset.UtcNow,
+                    OwnerSid: UserASid),
+            ]);
+        await File.WriteAllTextAsync(
+            Path.Combine(migrationRoot, SandvisorConfigStore.StateFileName),
+            System.Text.Json.JsonSerializer.Serialize(legacyV4State, SandvisorStateJsonContext.Default.SandvisorStateDocument),
+            ct);
+        var migratedStore = new SandvisorConfigStore(migrationRoot);
+        SandvisorStateDocument migratedState = await migratedStore.GetStateAsync(ct);
+        Assert.Equal(SandvisorConfigStore.CurrentSchemaVersion, migratedState.SchemaVersion);
+        Assert.Null(migratedState.Settings.HomeSelectedSandboxId);
+        Assert.Equal("sbx-legacy-home", migratedState.GetEffectiveSettingsForUser(UserASid).HomeSelectedSandboxId);
+        Assert.Null(migratedState.GetEffectiveSettingsForUser(UserBSid).HomeSelectedSandboxId);
+        await migratedStore.UpdateUserSettingsAsync(
+            UserASid,
+            migratedState.GetEffectiveSettingsForUser(UserASid) with { HomeSelectedSandboxId = null },
+            ct);
+        SandvisorStateDocument clearedState = await migratedStore.GetStateAsync(ct);
+        Assert.Null(clearedState.GetEffectiveSettingsForUser(UserASid).HomeSelectedSandboxId);
+
+        // F-20: Ingress truncation of oversized RequestId and Command in SandboxOrchestrator.
+        IpcResponse hugeCmdResp = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(new string('R', 500), new string('C', 500)),
+            userACaller,
+            ct);
+        Assert.False(hugeCmdResp.Success);
+        Assert.Equal(64, hugeCmdResp.RequestId.Length);
+        Assert.True(hugeCmdResp.ErrorMessage!.Length < 200);
     }
 }

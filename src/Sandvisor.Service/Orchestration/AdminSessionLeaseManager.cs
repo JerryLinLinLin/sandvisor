@@ -64,6 +64,7 @@ internal sealed class AdminSessionLeaseManager
     private readonly Func<DateTimeOffset> _utcNowProvider;
     private readonly string? _serviceImagePath;
     private readonly string? _serviceSignerThumbprint;
+    private readonly bool _selfSignatureVerificationFailed;
     private readonly Func<string, string?>? _signerThumbprintResolver;
     private long _lastPruneTimestamp;
 
@@ -86,13 +87,27 @@ internal sealed class AdminSessionLeaseManager
         {
             _serviceSignerThumbprint = serviceSignerThumbprint;
         }
-        else
+        else if (!string.IsNullOrWhiteSpace(_serviceImagePath)
+            && IsSandvisorServiceBinary(_serviceImagePath))
         {
-            Func<string, string?> resolver = signerThumbprintResolver ?? AuthenticodeVerifier.TryGetSignerThumbprint;
-            _serviceSignerThumbprint = !string.IsNullOrWhiteSpace(_serviceImagePath)
-                && IsSandvisorServiceBinary(_serviceImagePath)
-                ? resolver(_serviceImagePath)
-                : null;
+            if (signerThumbprintResolver is not null)
+            {
+                _serviceSignerThumbprint = signerThumbprintResolver(_serviceImagePath);
+            }
+            else
+            {
+                BinarySignatureState selfState = AuthenticodeVerifier.GetBinarySignatureState(
+                    _serviceImagePath,
+                    out string? selfThumbprint);
+                if (selfState == BinarySignatureState.VerifiedSigned)
+                {
+                    _serviceSignerThumbprint = selfThumbprint;
+                }
+                else if (selfState == BinarySignatureState.VerificationError)
+                {
+                    _selfSignatureVerificationFailed = true;
+                }
+            }
         }
     }
 
@@ -147,7 +162,8 @@ internal sealed class AdminSessionLeaseManager
             _serviceImagePath,
             _serviceSignerThumbprint,
             s_signedLeaseTargetExecutables,
-            _signerThumbprintResolver);
+            _signerThumbprintResolver,
+            _selfSignatureVerificationFailed);
 
         if (!gateAllowed)
         {

@@ -8,4 +8,4 @@ internal sealed record CliContext(
     CliGlobalOptions Globals,
     CliOutputWriter Output,
     CliIpcClient Ipc,
-    RollingDiagnosticLogger Logger);
+    RollingDiagnosticLogger? Logger);

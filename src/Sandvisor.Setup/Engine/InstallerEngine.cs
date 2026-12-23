@@ -62,7 +62,8 @@ internal sealed record InstallRequest(
     bool CreateShortcuts,
     string? PayloadDirectory,
     bool CreateDesktopShortcut = true,
-    bool EnableAutoStart = true);
+    bool EnableAutoStart = true,
+    bool IsUpdate = false);
 
 internal sealed record UninstallRequest(
     string InstallDirectory,
@@ -882,9 +883,10 @@ internal sealed class InstallerEngine
             $"Starting install/upgrade (installerVersion={CurrentVersion}, existingInstalled={existingInstall.IsInstalled}, existingVersion={existingInstall.InstalledVersion ?? "none"}, targetDir='{installDir}', previousDir='{previousInstallDir ?? "none"}', installService={request.InstallService}, shortcuts={request.CreateShortcuts}, contextMenu={request.InstallContextMenu})."));
         Report(progress, 5, SetupStep.ValidatingPayload);
 
-        // Stage and verify payload BEFORE touching any running service or existing install
-        Directory.CreateDirectory(installDir);
-        DirectoryAclHelper.HardenInstallDirectoryAcl(installDir);
+        // Stage and verify payload BEFORE touching any running service or existing install.
+        // Atomically claim/harden the install root and scan any existing subtree for reparse points
+        // before backing up or deploying binaries.
+        DirectoryAclHelper.EnsureInstallReadableDirectoryRootAtomically(installDir, recurseSubtree: true);
         string stagingDir = Path.Combine(installDir, $".staging-{Guid.NewGuid():N}");
         string rollbackDir = Path.Combine(installDir, $".rollback-{Guid.NewGuid():N}");
 
@@ -902,6 +904,7 @@ internal sealed class InstallerEngine
             IReadOnlyList<string> stagedRelativePaths = await StagePayloadAsync(
                 request.PayloadDirectory,
                 stagingDir,
+                request.IsUpdate,
                 cancellationToken).ConfigureAwait(false);
 
             Report(progress, 32, SetupStep.VerifyingIntegrity);
@@ -940,6 +943,7 @@ internal sealed class InstallerEngine
             }
 
             DirectoryAclHelper.HardenInstallDirectoryAcl(installDir);
+            PreCreateUpdatesStagingRootBestEffort();
             WriteInstallOwnerSidToDataRoots(effectiveDataRoots);
             if (!request.InstallContextMenu && ModernContextMenuRegistrar.IsSupportedOnCurrentOs)
             {
@@ -1209,10 +1213,13 @@ internal sealed class InstallerEngine
                     return true;
                 }
 
+                bool anyUserOnboardingCompleted = state.UserSettings is not null
+                    && state.UserSettings.Values.Any(static ov => ov.OnboardingCompleted == true);
                 if (state.BaseImages.Count > 0
                     || state.Templates.Count > 0
                     || state.Sandboxes.Count > 0
-                    || state.Settings.OnboardingCompleted)
+                    || state.Settings.OnboardingCompleted
+                    || anyUserOnboardingCompleted)
                 {
                     return true;
                 }
@@ -1995,9 +2002,13 @@ internal sealed class InstallerEngine
         }
     }
 
-    public static bool ReadPersistedContextMenuPreference()
+    public static bool ReadPersistedContextMenuPreference() =>
+        ReadPersistedContextMenuPreference(ResolveEffectiveDataRoots(), ResolveTargetUserSidForState());
+
+    internal static bool ReadPersistedContextMenuPreference(
+        IReadOnlyList<string> dataRoots,
+        string? targetUserSid)
     {
-        IReadOnlyList<string> dataRoots = ResolveEffectiveDataRoots();
         for (int i = 0; i < dataRoots.Count; i++)
         {
             string dataRoot = dataRoots[i];
@@ -2020,8 +2031,22 @@ internal sealed class InstallerEngine
                     FileAccess.Read,
                     FileShare.ReadWrite | FileShare.Delete);
                 using JsonDocument doc = JsonDocument.Parse(stream);
-                if (doc.RootElement.ValueKind == JsonValueKind.Object
-                    && TryGetPropertyIgnoreCase(doc.RootElement, "settings", out JsonElement settingsEl)
+                if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
+
+                if (TryGetUserOverridePropertyIgnoreCase(
+                        doc.RootElement,
+                        targetUserSid,
+                        "modernContextMenuInstalled",
+                        out JsonElement userMenuEl)
+                    && userMenuEl.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                {
+                    return userMenuEl.GetBoolean();
+                }
+
+                if (TryGetPropertyIgnoreCase(doc.RootElement, "settings", out JsonElement settingsEl)
                     && settingsEl.ValueKind == JsonValueKind.Object
                     && TryGetPropertyIgnoreCase(settingsEl, "modernContextMenuInstalled", out JsonElement menuEl)
                     && menuEl.ValueKind is JsonValueKind.True or JsonValueKind.False)
@@ -2364,13 +2389,40 @@ internal sealed class InstallerEngine
         return true;
     }
 
+    private static void PreCreateUpdatesStagingRootBestEffort()
+    {
+        try
+        {
+            DirectoryAclHelper.EnsureInstallReadableDirectoryRootAtomically(
+                SandvisorConstants.DefaultUpdatesStagingRoot,
+                recurseSubtree: false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            SetupDiagnosticLog.Warning(
+                $"Pre-creating hardened updates staging root '{SandvisorConstants.DefaultUpdatesStagingRoot}' failed; Sandvisor.Service will retry on update staging: {ex.Message}");
+        }
+    }
+
     private static async Task<IReadOnlyList<string>> StagePayloadAsync(
         string? payloadDirectory,
         string stagingDir,
+        bool isUpdate,
         CancellationToken cancellationToken)
     {
         if (!string.IsNullOrWhiteSpace(payloadDirectory))
         {
+            string setupExePath = Environment.ProcessPath ?? string.Empty;
+            bool allowExternalPayload = !isUpdate
+                && !HasEmbeddedPayload()
+                && !string.IsNullOrWhiteSpace(setupExePath)
+                && AuthenticodeVerifier.GetBinarySignatureState(setupExePath) == BinarySignatureState.ConfirmedUnsigned;
+            if (!allowExternalPayload)
+            {
+                throw new UnauthorizedAccessException(
+                    "External '--payload' directories are not permitted for signed, update, or payload-embedded installers.");
+            }
+
             if (!Directory.Exists(payloadDirectory))
             {
                 throw new DirectoryNotFoundException($"Payload directory '{payloadDirectory}' was not found.");
@@ -2524,13 +2576,10 @@ internal sealed class InstallerEngine
                         $"SHA-256 verification failed for '{pair.Key}' (expected {pair.Value}, got {actualHash}).");
                 }
             }
-
-            return;
         }
-
-        // For dev --payload <dir> without manifest.sha256, verify staged files match source hashes byte-for-byte
-        if (!string.IsNullOrWhiteSpace(sourcePayloadDirectory))
+        else if (!string.IsNullOrWhiteSpace(sourcePayloadDirectory))
         {
+            // For dev --payload <dir> without manifest.sha256, verify staged files match source hashes byte-for-byte.
             for (int i = 0; i < stagedRelativePaths.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -2544,6 +2593,45 @@ internal sealed class InstallerEngine
                     throw new InvalidDataException($"SHA-256 verification failed while staging '{relativePath}'.");
                 }
             }
+        }
+
+        VerifyStagedServicePublisherIfSetupSigned(stagingDir);
+    }
+
+    private static void VerifyStagedServicePublisherIfSetupSigned(string stagingDir)
+    {
+        string setupExePath = Environment.ProcessPath ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(setupExePath))
+        {
+            return;
+        }
+
+        BinarySignatureState setupState = AuthenticodeVerifier.GetBinarySignatureState(
+            setupExePath,
+            out string? setupThumbprint);
+        if (setupState == BinarySignatureState.ConfirmedUnsigned)
+        {
+            return;
+        }
+
+        if (setupState == BinarySignatureState.VerificationError || string.IsNullOrEmpty(setupThumbprint))
+        {
+            throw new UnauthorizedAccessException(
+                "Unable to verify the Authenticode signature of the running Sandvisor installer.");
+        }
+
+        string stagedServicePath = Path.Combine(stagingDir, "Sandvisor.Service.exe");
+        if (!File.Exists(stagedServicePath))
+        {
+            return;
+        }
+
+        string? stagedServiceThumbprint = AuthenticodeVerifier.TryGetSignerThumbprint(stagedServicePath);
+        if (string.IsNullOrEmpty(stagedServiceThumbprint)
+            || !string.Equals(stagedServiceThumbprint, setupThumbprint, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new UnauthorizedAccessException(
+                "Staged Sandvisor.Service.exe Authenticode signature does not match the running Sandvisor installer.");
         }
     }
 
@@ -3047,14 +3135,18 @@ internal sealed class InstallerEngine
     internal static bool SyncShellLanguagePreferenceFromState(
         RegistryKey? userRootHive,
         string stateDataRoot,
-        string registryKeyPath = ShellLanguageRegistryHelper.RegistryPath)
+        string registryKeyPath = ShellLanguageRegistryHelper.RegistryPath,
+        string? targetUserSid = null)
     {
         if (userRootHive is null || string.IsNullOrWhiteSpace(stateDataRoot))
         {
             return false;
         }
 
-        string? uiLanguage = TryReadUiLanguageFromStateFile(stateDataRoot);
+        string? effectiveSid = string.IsNullOrWhiteSpace(targetUserSid)
+            ? ResolveTargetUserSidForState()
+            : targetUserSid.Trim();
+        string? uiLanguage = TryReadUiLanguageFromStateFile(stateDataRoot, effectiveSid);
         if (string.IsNullOrWhiteSpace(uiLanguage))
         {
             return false;
@@ -3753,7 +3845,7 @@ internal sealed class InstallerEngine
                 continue;
             }
 
-            await PersistModernContextMenuDisabledAsync(dataRoot, cancellationToken).ConfigureAwait(false);
+            await PersistModernContextMenuDisabledAsync(dataRoot, targetUserSid: null, cancellationToken).ConfigureAwait(false);
             updatedAnyExistingState = true;
         }
 
@@ -3762,25 +3854,57 @@ internal sealed class InstallerEngine
             string primaryRoot = dataRoots[0];
             if (!string.IsNullOrWhiteSpace(primaryRoot) && !DirectoryAclHelper.IsDirectoryReparsePoint(primaryRoot))
             {
-                await PersistModernContextMenuDisabledAsync(primaryRoot, cancellationToken).ConfigureAwait(false);
+                await PersistModernContextMenuDisabledAsync(primaryRoot, targetUserSid: null, cancellationToken).ConfigureAwait(false);
             }
         }
     }
 
     private static async Task PersistModernContextMenuDisabledAsync(
         string dataRoot,
-        CancellationToken cancellationToken)
+        string? targetUserSid = null,
+        CancellationToken cancellationToken = default)
     {
         try
         {
             using var configStore = new SandvisorConfigStore(dataRoot);
             SandvisorStateDocument state = await configStore.GetStateAsync(cancellationToken)
                 .ConfigureAwait(false);
-            if (state.Settings.ModernContextMenuInstalled || !File.Exists(configStore.StateFilePath))
+            string? effectiveSid = string.IsNullOrWhiteSpace(targetUserSid)
+                ? ResolveTargetUserSidForState()
+                : targetUserSid.Trim();
+            bool userHasOverride = !string.IsNullOrWhiteSpace(effectiveSid)
+                && state.TryGetUserSettingsOverride(effectiveSid, out UserSettingsOverride? userOv)
+                && userOv?.ModernContextMenuInstalled is not null;
+
+            if (state.Settings.ModernContextMenuInstalled || userHasOverride || !File.Exists(configStore.StateFilePath))
             {
+                Dictionary<string, UserSettingsOverride>? updatedUserSettings = state.UserSettings;
+                if (userHasOverride && updatedUserSettings is not null && !string.IsNullOrWhiteSpace(effectiveSid))
+                {
+                    updatedUserSettings = new Dictionary<string, UserSettingsOverride>(updatedUserSettings, StringComparer.OrdinalIgnoreCase);
+                    if (updatedUserSettings.TryGetValue(effectiveSid, out UserSettingsOverride? existingOv))
+                    {
+                        UserSettingsOverride cleared = existingOv with { ModernContextMenuInstalled = null };
+                        if (cleared.IsEmpty())
+                        {
+                            updatedUserSettings.Remove(effectiveSid);
+                        }
+                        else
+                        {
+                            updatedUserSettings[effectiveSid] = cleared;
+                        }
+                    }
+
+                    if (updatedUserSettings.Count == 0)
+                    {
+                        updatedUserSettings = null;
+                    }
+                }
+
                 SandvisorStateDocument updated = state with
                 {
                     Settings = state.Settings with { ModernContextMenuInstalled = false },
+                    UserSettings = updatedUserSettings,
                 };
                 await configStore.SaveStateAsync(updated, cancellationToken).ConfigureAwait(false);
             }
@@ -3918,13 +4042,19 @@ internal sealed class InstallerEngine
         return tokens;
     }
 
+    private static string? ResolveTargetUserSidForState() =>
+        TryGetInteractiveDesktopUserSid() ?? PipeSecurityHelper.GetCurrentUserSid();
+
     private static string? TryReadDataRootPathFromStateFile(string dataRoot) =>
-        TryReadSettingsStringFromStateFile(dataRoot, "dataRootPath");
+        TryReadSettingsStringFromStateFile(dataRoot, "dataRootPath", targetUserSid: null);
 
-    internal static string? TryReadUiLanguageFromStateFile(string dataRoot) =>
-        TryReadSettingsStringFromStateFile(dataRoot, "uiLanguage");
+    internal static string? TryReadUiLanguageFromStateFile(string dataRoot, string? targetUserSid = null) =>
+        TryReadSettingsStringFromStateFile(dataRoot, "uiLanguage", targetUserSid ?? ResolveTargetUserSidForState());
 
-    private static string? TryReadSettingsStringFromStateFile(string dataRoot, string propertyName)
+    private static string? TryReadSettingsStringFromStateFile(
+        string dataRoot,
+        string propertyName,
+        string? targetUserSid)
     {
         if (string.IsNullOrWhiteSpace(dataRoot)
             || !Directory.Exists(dataRoot)
@@ -3959,6 +4089,17 @@ internal sealed class InstallerEngine
                 return null;
             }
 
+            if (!string.IsNullOrWhiteSpace(targetUserSid)
+                && TryGetUserOverridePropertyIgnoreCase(document.RootElement, targetUserSid, propertyName, out JsonElement userVal)
+                && userVal.ValueKind == JsonValueKind.String)
+            {
+                string? userValue = userVal.GetString();
+                if (!string.IsNullOrWhiteSpace(userValue))
+                {
+                    return userValue;
+                }
+            }
+
             if (!TryGetPropertyIgnoreCase(document.RootElement, "settings", out JsonElement settingsElement)
                 || settingsElement.ValueKind != JsonValueKind.Object)
             {
@@ -3980,6 +4121,25 @@ internal sealed class InstallerEngine
                 ex);
             return null;
         }
+    }
+
+    private static bool TryGetUserOverridePropertyIgnoreCase(
+        JsonElement rootElement,
+        string? targetUserSid,
+        string propertyName,
+        out JsonElement value)
+    {
+        value = default;
+        if (string.IsNullOrWhiteSpace(targetUserSid)
+            || !TryGetPropertyIgnoreCase(rootElement, "userSettings", out JsonElement userSettingsEl)
+            || userSettingsEl.ValueKind != JsonValueKind.Object
+            || !TryGetPropertyIgnoreCase(userSettingsEl, targetUserSid.Trim(), out JsonElement userOverrideEl)
+            || userOverrideEl.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        return TryGetPropertyIgnoreCase(userOverrideEl, propertyName, out value);
     }
 
     private static bool TryGetPropertyIgnoreCase(

@@ -21,7 +21,7 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
 
     private readonly Func<CancellationToken, Task<Stream>> _upstreamStreamFactory;
     private readonly Lock _policyLock = new();
-    private readonly HashSet<int> _allowedProcessIds = [];
+    private readonly Dictionary<int, long> _allowedProcessIds = [];
     private readonly string? _authorizedUserSid;
     private readonly bool _allowSameUserSid;
     private readonly Func<int, bool>? _peerProcessValidator;
@@ -51,7 +51,9 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
             foreach (int pid in allowedProcessIds)
             {
                 ArgumentOutOfRangeException.ThrowIfNegativeOrZero(pid, nameof(allowedProcessIds));
-                _allowedProcessIds.Add(pid);
+                _allowedProcessIds[pid] = TryGetProcessCreationTimeUtcTicks(pid, out long creationTicks)
+                    ? creationTicks
+                    : 0L;
             }
         }
 
@@ -207,7 +209,10 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
                     {
                         LoopbackTunnelNative.MibTcpRowOwnerPid row = rows[i];
 
-                        if (row.State == LoopbackTunnelNative.MibTcpStateListen)
+                        if (row.State is LoopbackTunnelNative.MibTcpStateClosed
+                            or LoopbackTunnelNative.MibTcpStateListen
+                            or LoopbackTunnelNative.MibTcpStateTimeWait
+                            or LoopbackTunnelNative.MibTcpStateDeleteTcb)
                         {
                             continue;
                         }
@@ -318,9 +323,10 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
     public void AllowProcessId(int processId)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(processId);
+        long creationTicks = TryGetProcessCreationTimeUtcTicks(processId, out long ticks) ? ticks : 0L;
         lock (_policyLock)
         {
-            _allowedProcessIds.Add(processId);
+            _allowedProcessIds[processId] = creationTicks;
         }
     }
 
@@ -330,6 +336,74 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
         {
             return _allowedProcessIds.Remove(processId);
         }
+    }
+
+    private static bool TryGetProcessCreationTimeUtcTicks(int processId, out long creationTimeUtcTicks)
+    {
+        creationTimeUtcTicks = 0L;
+        if (processId <= 0)
+        {
+            return false;
+        }
+
+        using SafeKernelHandle processHandle = PipeSecurityNative.OpenProcess(
+            PipeSecurityNative.ProcessQueryLimitedInformation,
+            bInheritHandle: false,
+            (uint)processId);
+        if (processHandle.IsInvalid)
+        {
+            return false;
+        }
+
+        if (!PipeSecurityNative.GetProcessTimes(
+                processHandle,
+                out FILETIME creationTime,
+                out _,
+                out _,
+                out _))
+        {
+            return false;
+        }
+
+        long raw = ((long)creationTime.dwHighDateTime << 32) | creationTime.dwLowDateTime;
+        if (raw <= 0)
+        {
+            return false;
+        }
+
+        creationTimeUtcTicks = raw;
+        return true;
+    }
+
+    private bool IsAllowedProcessId(int callerPid)
+    {
+        long recordedTicks;
+        lock (_policyLock)
+        {
+            if (!_allowedProcessIds.TryGetValue(callerPid, out recordedTicks))
+            {
+                return false;
+            }
+        }
+
+        if (recordedTicks > 0
+            && TryGetProcessCreationTimeUtcTicks(callerPid, out long currentTicks)
+            && currentTicks == recordedTicks)
+        {
+            return true;
+        }
+
+        // Prune stale/recycled PID entries (or sentinel 0L entries) and fall through to _peerProcessValidator.
+        lock (_policyLock)
+        {
+            if (_allowedProcessIds.TryGetValue(callerPid, out long existingTicks)
+                && existingTicks == recordedTicks)
+            {
+                _allowedProcessIds.Remove(callerPid);
+            }
+        }
+
+        return false;
     }
 
     public int Start()
@@ -484,12 +558,9 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
                 return true;
             }
 
-            lock (_policyLock)
+            if (IsAllowedProcessId(callerPid))
             {
-                if (_allowedProcessIds.Contains(callerPid))
-                {
-                    return true;
-                }
+                return true;
             }
 
             if (_peerProcessValidator is not null && _peerProcessValidator(callerPid))
@@ -501,12 +572,9 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
             return false;
         }
 
-        lock (_policyLock)
+        if (IsAllowedProcessId(callerPid))
         {
-            if (_allowedProcessIds.Contains(callerPid))
-            {
-                return true;
-            }
+            return true;
         }
 
         if (_peerProcessValidator is not null && _peerProcessValidator(callerPid))
@@ -715,7 +783,10 @@ internal static unsafe partial class LoopbackTunnelNative
 
     internal const uint AfInet = 2;
     internal const int TcpTableOwnerPidAll = 5;
+    internal const uint MibTcpStateClosed = 1;
     internal const uint MibTcpStateListen = 2;
+    internal const uint MibTcpStateTimeWait = 11;
+    internal const uint MibTcpStateDeleteTcb = 12;
     internal const uint ErrorSuccess = 0;
     internal const uint ErrorInsufficientBuffer = 122;
     internal const uint ProcessQueryLimitedInformation = 0x1000;

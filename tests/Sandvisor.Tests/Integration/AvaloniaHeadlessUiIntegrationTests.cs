@@ -34,6 +34,7 @@ using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
+using Sandvisor.Core.Storage;
 using Sandvisor.GuestAgent.Services;
 using Sandvisor.Tests.Helpers;
 using Sandvisor.UI.Controls;
@@ -2816,11 +2817,12 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
     public void RailWindowFilteringAndVirtualDesktopSizingExcludeHelperWindowsAndClampToEvenBounds()
     {
         const uint WsExToolWindow = 0x00000080;
+        const uint WsExNoActivate = 0x08000000;
 
         Assert.False(SandboxBorderManager.IsTrackableAppWindow(nint.Zero));
 
-        // Known RDP RAIL shell helpers are always rejected regardless of geometry.
-        string[] helperTitles =
+        // Guest-controlled window titles can NEVER suppress borders (F-02 anti-spoofing invariant).
+        string[] spoofedTitles =
         [
             "Rdptray",
             "Rdptray (Remote)",
@@ -2829,12 +2831,15 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             "RAIL_TRAYICON",
             "Default IME",
             "MSCTFIME UI",
+            "tzsync.exe",
+            @"C:\Windows\System32\OOBEFodSetup.exe (Remote)",
+            "rgnupdt.exe",
         ];
 
-        for (int i = 0; i < helperTitles.Length; i++)
+        for (int i = 0; i < spoofedTitles.Length; i++)
         {
-            Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow(
-                helperTitles[i],
+            Assert.True(SandboxBorderManager.EvaluateTrackableAppWindow(
+                spoofedTitles[i],
                 exStyle: 0,
                 left: 100,
                 top: 100,
@@ -2842,18 +2847,86 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 bottom: 700));
         }
 
-        // Zero-size, tiny, offscreen (-32000), empty (Remote) helper, and small/untitled tool windows are rejected.
+        // Zero-size, micro-slivers (< 24x24 DIP), fully offscreen, and tiny WS_EX_NOACTIVATE tooltips (<= 48x48 DIP) are rejected.
         Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow("App (Remote)", 0, 0, 0, 0, 0));
         Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow("App (Remote)", 0, 0, 0, 1, 1));
-        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow("App (Remote)", 0, 0, 0, 80, 40));
+        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow("App (Remote)", 0, 0, 0, 20, 20));
         Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow("App (Remote)", 0, -32000, -32000, -31000, -31000));
-        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow("(Remote)", 0, 0, 0, 140, 80));
-        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow("Tooltip", WsExToolWindow, 100, 100, 260, 180));
-        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow(string.Empty, WsExToolWindow, 100, 100, 340, 250));
-        // Large untitled WS_EX_TOOLWINDOW (>= 300x180) must still be bordered so malware cannot suppress borders on fake dialogs.
-        Assert.True(SandboxBorderManager.EvaluateTrackableAppWindow(string.Empty, WsExToolWindow, 100, 100, 500, 400));
+        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow("Tooltip", WsExToolWindow | WsExNoActivate, 100, 100, 148, 148));
 
-        // Large titled tool windows and normal application windows are accepted.
+        // Oversized offscreen-origin window overlapping visible desktop MUST be bordered and clamped (F-02).
+        Assert.True(SandboxBorderManager.EvaluateBorderPolicy(
+            exStyle: 0,
+            left: -31000,
+            top: 100,
+            right: 800,
+            bottom: 600,
+            virtualLeft: 0,
+            virtualTop: 0,
+            virtualRight: 1920,
+            virtualBottom: 1080,
+            dpi: 96,
+            out SandboxBorderManager.Rect clamped,
+            out bool showBadgeOversized,
+            out _));
+        Assert.Equal(0, clamped.Left);
+        Assert.Equal(100, clamped.Top);
+        Assert.Equal(800, clamped.Right);
+        Assert.Equal(600, clamped.Bottom);
+        Assert.True(showBadgeOversized);
+
+        // Wide thin spoofed phishing bar (1920x40) gets BOTH border AND badge (closes || loophole).
+        Assert.True(SandboxBorderManager.EvaluateBorderPolicy(
+            exStyle: WsExToolWindow,
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 40,
+            virtualLeft: 0,
+            virtualTop: 0,
+            virtualRight: 1920,
+            virtualBottom: 1080,
+            dpi: 96,
+            out _,
+            out bool showBadgeStrip,
+            out _));
+        Assert.True(showBadgeStrip);
+
+        // Narrow WS_EX_NOACTIVATE context menu (180x100) gets perimeter border WITHOUT covering menu text or tripping app-window count.
+        Assert.True(SandboxBorderManager.EvaluateBorderPolicy(
+            exStyle: WsExToolWindow | WsExNoActivate,
+            left: 100,
+            top: 100,
+            right: 280,
+            bottom: 200,
+            virtualLeft: 0,
+            virtualTop: 0,
+            virtualRight: 1920,
+            virtualBottom: 1080,
+            dpi: 96,
+            out _,
+            out bool showBadgeMenu,
+            out _));
+        Assert.False(showBadgeMenu);
+
+        // Untitled credential-prompt-sized tool window (240x150) gets BOTH border AND badge.
+        Assert.True(SandboxBorderManager.EvaluateBorderPolicy(
+            exStyle: WsExToolWindow,
+            left: 100,
+            top: 100,
+            right: 340,
+            bottom: 250,
+            virtualLeft: 0,
+            virtualTop: 0,
+            virtualRight: 1920,
+            virtualBottom: 1080,
+            dpi: 96,
+            out _,
+            out bool showBadgeDialog,
+            out _));
+        Assert.True(showBadgeDialog);
+
+        // Normal application windows are accepted.
         Assert.True(SandboxBorderManager.EvaluateTrackableAppWindow(
             "Find and Replace (Remote)",
             WsExToolWindow,
@@ -5332,64 +5405,26 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
     [AvaloniaFact]
     public void SandboxBorderManagerIgnoresFirstLogonHelperConsolesWithoutBlockingUserApps()
     {
-        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle("tzsync.exe"));
-        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle(@"C:\Windows\System32\tzsync.exe"));
-        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle("tzsync.exe (Remote)"));
-        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle("OOBEFodSetup.exe"));
-        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle(@"C:\Windows\System32\OOBEFodSetup.exe (Remote)"));
-        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle("rgnupdt.exe"));
-        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle(@"C:\Windows\System32\rgnupdt.exe"));
-        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle("Rdptray (Remote)"));
-        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle("Program Manager"));
-        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle("RAIL_TRAYICON"));
-        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle("Default IME"));
-        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle("MSCTFIME UI"));
-
-        Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle("rufus-4.15.exe"));
-        Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle("Notepad"));
-        Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle("Untitled - Notepad (Remote)"));
-        Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle("Fake Bank - tzsync.exe"));
-        Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle("Sign In - OOBEFodSetup.exe (Remote)"));
-        Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle("Program Manager - Microsoft Login"));
-        Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle("Rdptray - Evil"));
-        Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle("Rdptray... (Remote)"));
-        Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle("tzsync.exe... (Remote)"));
-        Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle(string.Empty));
-        Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle(null));
-
-        // Verify host-localized mstscax.dll ID 13550 ("%s (Remote)") patterns for zh-CN, zh-TW, and ja-JP hosts.
-        Assert.True(SandboxBorderManager.TryParseRemoteTitleTemplate("%s (远程)", out SandboxBorderManager.RemoteTitlePattern zhCnPattern));
-        Assert.True(SandboxBorderManager.TryParseRemoteTitleTemplate("%s (遠端)", out SandboxBorderManager.RemoteTitlePattern zhTwPattern));
-        Assert.True(SandboxBorderManager.TryParseRemoteTitleTemplate("%s (リモート)", out SandboxBorderManager.RemoteTitlePattern jaJpPattern));
-        SandboxBorderManager.RemoteTitlePattern[] localizedPatterns = [zhCnPattern, zhTwPattern, jaJpPattern];
-
-        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle("Rdptray (远程)", localizedPatterns));
-        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle("Program Manager (遠端)", localizedPatterns));
-        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle("Default IME (リモート)", localizedPatterns));
-        Assert.True(SandboxBorderManager.IsIgnoredHelperWindowTitle(@"C:\Windows\System32\OOBEFodSetup.exe (远程)", localizedPatterns));
-        Assert.False(SandboxBorderManager.IsIgnoredHelperWindowTitle("记事本 (远程)", localizedPatterns));
-        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow(
-            "(远程)",
-            exStyle: 0,
-            left: 0,
-            top: 0,
-            right: 140,
-            bottom: 80,
-            remoteTitlePatterns: localizedPatterns));
+        // Guest-controlled titles can NEVER bypass isolation borders (F-02): logon helper consoles
+        // are suppressed inside the guest baseline (GuestBackgroundOptimizationPolicy rev 3) rather
+        // than via host title exemptions.
+        Assert.True(GuestBackgroundOptimizationPolicy.CurrentBaselineRevision >= 3);
+        Assert.True(GuestBackgroundOptimizationPolicy.IsBlockedRunEntry("rgnupdt", @"C:\Windows\System32\rgnupdt.exe"));
+        Assert.True(GuestBackgroundOptimizationPolicy.IsBlockedRunEntry("tzsync", @"C:\Windows\System32\tzsync.exe"));
 
         Assert.Equal("Microsoft YaHei UI", SandboxBorderManager.ResolveFontFaceForLocale("zh-CN"));
         Assert.Equal("Microsoft JhengHei UI", SandboxBorderManager.ResolveFontFaceForLocale("zh-TW"));
         Assert.Equal("Yu Gothic UI", SandboxBorderManager.ResolveFontFaceForLocale("ja-JP"));
         Assert.Equal("Segoe UI", SandboxBorderManager.ResolveFontFaceForLocale("en-US"));
 
-        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow(
+        Assert.True(SandboxBorderManager.EvaluateTrackableAppWindow(
             @"C:\Windows\System32\tzsync.exe",
             exStyle: 0,
             left: 100,
             top: 100,
             right: 900,
             bottom: 600));
-        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow(
+        Assert.True(SandboxBorderManager.EvaluateTrackableAppWindow(
             "OOBEFodSetup.exe (Remote)",
             exStyle: 0,
             left: 100,
@@ -5411,9 +5446,9 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             right: 760,
             bottom: 580));
 
-        // E2: Untitled normal windows at credential-prompt size (180x100) and large untitled tool windows (360x220)
-        // receive borders, while small untitled tool popups (220x140) remain unbordered.
+        // Credential-prompt and tool windows are ALWAYS bordered regardless of title or size >= 24x24 DIP.
         const uint WsExToolWindow = 0x00000080u;
+        const uint WsExNoActivate = 0x08000000u;
         Assert.True(SandboxBorderManager.EvaluateTrackableAppWindow(
             string.Empty,
             exStyle: 0,
@@ -5428,13 +5463,20 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             top: 100,
             right: 460,
             bottom: 320));
-        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow(
+        Assert.True(SandboxBorderManager.EvaluateTrackableAppWindow(
             string.Empty,
             exStyle: WsExToolWindow,
             left: 100,
             top: 100,
             right: 320,
             bottom: 240));
+        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow(
+            string.Empty,
+            exStyle: WsExToolWindow | WsExNoActivate,
+            left: 100,
+            top: 100,
+            right: 140,
+            bottom: 140));
 
         // D4: ProcessIconCache rejects forged pixel-bomb PNG headers before decoding while keeping valid icons.
         const string valid1x1PngBase64 =
@@ -8919,6 +8961,31 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Equal(2, dialogEditorVm.PortMappings.Count);
             Assert.Contains(dialogEditorVm.PortMappings, m => m.Rule is { Protocol: "TCP", InternalPort: 8080, ExternalPort: 18080 });
             Assert.Contains(dialogEditorVm.PortMappings, m => m.Rule is { Protocol: "UDP", InternalPort: 5353, ExternalPort: 15353 });
+            // Verify inline invalid-rule validation rejects wildcards (0.0.0.0/0) with localized error text,
+            // and capture Light & Dark UI states when SANDVISOR_CAPTURE_SCREENSHOTS is set.
+            dialogEditorVm.NewRuleDescription = "Wildcard Reject";
+            dialogEditorVm.NewRuleRemotePrefix = "0.0.0.0/0";
+            dialogEditorVm.SelectedNewRuleProtocol = dialogEditorVm.ProtocolOptions.Single(p => p.Value == "TCP");
+            dialogEditorVm.NewRuleRemotePorts = "443";
+            dialogEditorVm.AddWhitelistRuleCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(dialogEditorVm.HasWhitelistValidationError);
+            Assert.Equal(Loc.Instance.NetworkInvalidWhitelistRule, dialogEditorVm.WhitelistValidationError);
+            Assert.Equal(2, dialogEditorVm.WhitelistRules.Count);
+
+            string? netValidationCaptureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+            CaptureIfRequested(window, netValidationCaptureDir, "network-config-editor-validation-light.png");
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            PumpUi(window);
+            CaptureIfRequested(window, netValidationCaptureDir, "network-config-editor-validation-dark.png");
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            PumpUi(window);
+
+            // Editing input clears the inline validation error cleanly.
+            dialogEditorVm.NewRuleRemotePrefix = "10.30.0.0/24";
+            PumpUi(window);
+            Assert.False(dialogEditorVm.HasWhitelistValidationError);
+
             viewModel.CustomNetworkDialog.CancelCommand.Execute(null);
             PumpUi(window);
 

@@ -477,27 +477,7 @@ public static partial class HostVpnAdapterDiscovery
         var blockedIpv6 = new HashSet<IPAddress>();
         var blockedIpv6Prefixes = new List<Ipv6PrefixRule>();
         var allowedDns = new HashSet<IPAddress>();
-
-        if (targetVpnAdapter is not null)
-        {
-            for (int i = 0; i < targetVpnAdapter.DnsServersV4.Count; i++)
-            {
-                IPAddress dns = targetVpnAdapter.DnsServersV4[i];
-                if (!IPAddress.IsLoopback(dns))
-                {
-                    allowedDns.Add(dns);
-                }
-            }
-
-            for (int i = 0; i < targetVpnAdapter.DnsServersV6.Count; i++)
-            {
-                IPAddress dns = targetVpnAdapter.DnsServersV6[i];
-                if (!IPAddress.IsLoopback(dns) && !dns.IsIPv6LinkLocal)
-                {
-                    allowedDns.Add(dns);
-                }
-            }
-        }
+        var hostUnicastAddresses = new HashSet<IPAddress>();
 
         // Always block peer Sandvisor/Hyper-V ICS subnet space.
         blockedIpv4.Add(Ipv4SubnetRule.FromPrefix(0xAC10_0000u, 12)); // 172.16.0.0/12 (covers 172.28.0.0/20 & Hyper-V ICS)
@@ -533,6 +513,8 @@ public static partial class HostVpnAdapterDiscovery
                     {
                         continue;
                     }
+
+                    hostUnicastAddresses.Add(addr);
 
                     if (addr.AddressFamily == AddressFamily.InterNetwork)
                     {
@@ -570,7 +552,69 @@ public static partial class HostVpnAdapterDiscovery
             // Keep collected rules.
         }
 
+        if (targetVpnAdapter is not null)
+        {
+            for (int i = 0; i < targetVpnAdapter.DnsServersV4.Count; i++)
+            {
+                IPAddress dns = targetVpnAdapter.DnsServersV4[i];
+                if (IsSafeVpnDnsAddress(dns, hostUnicastAddresses))
+                {
+                    allowedDns.Add(dns);
+                }
+            }
+
+            for (int i = 0; i < targetVpnAdapter.DnsServersV6.Count; i++)
+            {
+                IPAddress dns = targetVpnAdapter.DnsServersV6[i];
+                if (IsSafeVpnDnsAddress(dns, hostUnicastAddresses))
+                {
+                    allowedDns.Add(dns);
+                }
+            }
+        }
+
         return new VpnEgressAccessPolicy(blockedIpv4, blockedIpv6, allowedDns, blockedIpv6Prefixes);
+    }
+
+    private static bool IsSafeVpnDnsAddress(IPAddress dns, HashSet<IPAddress> hostUnicastAddresses)
+    {
+        if (dns.IsIPv4MappedToIPv6)
+        {
+            dns = dns.MapToIPv4();
+        }
+
+        if (IPAddress.IsLoopback(dns) || hostUnicastAddresses.Contains(dns))
+        {
+            return false;
+        }
+
+        if (dns.AddressFamily == AddressFamily.InterNetwork)
+        {
+            uint addr = Ipv4SubnetRule.ReadIpv4HostOrder(dns);
+            uint firstOctet = addr >> 24;
+            if (firstOctet == 0 || firstOctet == 127 || firstOctet >= 224)
+            {
+                return false;
+            }
+
+            if ((addr & 0xFFFF_0000u) == 0xA9FE_0000u)
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        if (dns.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            return !dns.Equals(IPAddress.IPv6Any)
+                && !dns.Equals(IPAddress.IPv6None)
+                && !dns.IsIPv6LinkLocal
+                && !dns.IsIPv6Multicast
+                && !dns.IsIPv6SiteLocal;
+        }
+
+        return false;
     }
 
     internal static bool IsLikelyVpnAdapter(

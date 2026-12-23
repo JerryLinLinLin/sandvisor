@@ -3882,16 +3882,19 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             Assert.Single(Directory.GetFiles(corruptDir, $"{SandvisorConfigStore.StateFileName}.bak-*"));
         }
 
-        // (d) HomeTargetMode and HomeSelectedSandboxId persist and normalize cleanly across reloads.
+        // (d) HomeTargetMode and HomeSelectedSandboxId persist and normalize cleanly across reloads,
+        //     with HomeSelectedSandboxId isolated strictly inside per-user UserSettings (null on machine Settings).
         string homeTargetDir = Path.Combine(_tempRoot, "state-home-target");
         Directory.CreateDirectory(homeTargetDir);
+        const string TestHomeUserSid = "S-1-5-21-1000000001-2000000002-3000000003-1055";
         using (var homeStore = new SandvisorConfigStore(homeTargetDir))
         {
             SandvisorGlobalSettings initial = await homeStore.GetSettingsAsync(ct);
             Assert.Equal("new", initial.HomeTargetMode);
             Assert.Null(initial.HomeSelectedSandboxId);
 
-            _ = await homeStore.UpdateSettingsAsync(
+            _ = await homeStore.UpdateAdminSettingsAsync(
+                TestHomeUserSid,
                 initial with
                 {
                     HomeTargetMode = "EXISTING",
@@ -3901,9 +3904,11 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
 
             SandvisorStateDocument reloadedExisting = await homeStore.ReloadAsync(ct);
             Assert.Equal("existing", reloadedExisting.Settings.HomeTargetMode);
-            Assert.Equal("sbx-home-selected", reloadedExisting.Settings.HomeSelectedSandboxId);
+            Assert.Null(reloadedExisting.Settings.HomeSelectedSandboxId);
+            Assert.Equal("sbx-home-selected", reloadedExisting.GetEffectiveSettingsForUser(TestHomeUserSid).HomeSelectedSandboxId);
 
-            _ = await homeStore.UpdateSettingsAsync(
+            _ = await homeStore.UpdateAdminSettingsAsync(
+                TestHomeUserSid,
                 reloadedExisting.Settings with
                 {
                     HomeTargetMode = "invalid-mode",
@@ -3914,6 +3919,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             SandvisorStateDocument reloadedNormalized = await homeStore.ReloadAsync(ct);
             Assert.Equal("new", reloadedNormalized.Settings.HomeTargetMode);
             Assert.Null(reloadedNormalized.Settings.HomeSelectedSandboxId);
+            Assert.Null(reloadedNormalized.GetEffectiveSettingsForUser(TestHomeUserSid).HomeSelectedSandboxId);
             Assert.True(reloadedNormalized.Settings.ModernContextMenuInstalled);
         }
 
@@ -4078,7 +4084,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         using (var v3Store = new SandvisorConfigStore(v3Dir))
         {
             SandvisorStateDocument migrated = await v3Store.GetStateAsync(ct);
-            Assert.Equal(4, migrated.SchemaVersion);
+            Assert.Equal(5, migrated.SchemaVersion);
             Assert.True(File.Exists(Path.Combine(v3Dir, "state.json.bak-v3")));
             Assert.Equal(GpuMode.Disabled, migrated.Settings.DefaultGpuMode);
 

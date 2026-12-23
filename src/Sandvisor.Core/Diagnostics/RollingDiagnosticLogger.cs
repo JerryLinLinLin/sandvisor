@@ -1,6 +1,10 @@
+using System.ComponentModel;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
+using Sandvisor.Core.Interop;
 
 namespace Sandvisor.Core.Diagnostics;
 
@@ -33,6 +37,11 @@ public sealed class RollingDiagnosticLogger : IDiagnosticSink, IDisposable
     public static readonly TimeSpan DefaultDeduplicationWindow = TimeSpan.FromSeconds(5);
 
     private const int MaxSuppressedBeforeCheckpoint = 1000;
+    private const int MaxMessageChars = 16_384;
+    private const int MaxExceptionChars = 16_384;
+    private const uint FileWriteData = 0x00000002u;
+    private const uint FileAppendData = 0x00000004u;
+    private const uint OpenAlways = 4u;
 
     private static readonly UTF8Encoding s_utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
@@ -149,7 +158,9 @@ public sealed class RollingDiagnosticLogger : IDiagnosticSink, IDisposable
         }
 
         string cleanCategory = string.IsNullOrWhiteSpace(category) ? "General" : category.Trim();
-        string normalizedMessage = string.IsNullOrWhiteSpace(message) ? string.Empty : message;
+        string normalizedMessage = string.IsNullOrWhiteSpace(message)
+            ? string.Empty
+            : TruncateBounded(message, MaxMessageChars);
         DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
 
         var dedupKey = new DeduplicationKey(
@@ -223,7 +234,8 @@ public sealed class RollingDiagnosticLogger : IDiagnosticSink, IDisposable
         if (string.IsNullOrWhiteSpace(logDirectory)
             || string.IsNullOrWhiteSpace(filePrefix)
             || maxFilesToKeep <= 0
-            || !Directory.Exists(logDirectory))
+            || !Directory.Exists(logDirectory)
+            || !IsLogTailSafe(logDirectory, filePath: null))
         {
             return;
         }
@@ -242,6 +254,11 @@ public sealed class RollingDiagnosticLogger : IDiagnosticSink, IDisposable
             {
                 try
                 {
+                    if ((File.GetAttributes(files[i]) & FileAttributes.ReparsePoint) != 0)
+                    {
+                        continue;
+                    }
+
                     candidates.Add((files[i], File.GetLastWriteTimeUtc(files[i])));
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -254,6 +271,11 @@ public sealed class RollingDiagnosticLogger : IDiagnosticSink, IDisposable
             {
                 try
                 {
+                    if (!IsLogTailSafe(logDirectory, candidates[i].Path))
+                    {
+                        continue;
+                    }
+
                     File.Delete(candidates[i].Path);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -329,7 +351,7 @@ public sealed class RollingDiagnosticLogger : IDiagnosticSink, IDisposable
             _writer.Flush();
             _currentFileBytes += byteCount;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException or Win32Exception)
         {
             CloseWriterLocked();
         }
@@ -359,23 +381,52 @@ public sealed class RollingDiagnosticLogger : IDiagnosticSink, IDisposable
             return;
         }
 
+        if (!IsLogTailSafe(_logDirectory, ActiveLogPath))
+        {
+            return;
+        }
+
         Directory.CreateDirectory(_logDirectory);
-        var stream = new FileStream(
+        if (!IsLogTailSafe(_logDirectory, ActiveLogPath))
+        {
+            return;
+        }
+
+        string? resolvedLogDir = TryResolveVerifiedLogDirectory(_logDirectory);
+        if (string.IsNullOrEmpty(resolvedLogDir))
+        {
+            return;
+        }
+
+        SafeFileHandle? fileHandle = OpenVerifiedLogFileHandle(
             ActiveLogPath,
-            FileMode.Append,
-            FileAccess.Write,
-            FileShare.ReadWrite | FileShare.Delete,
-            bufferSize: 4096,
-            FileOptions.None);
-        _currentFileBytes = stream.Length;
-        _writer = new StreamWriter(stream, s_utf8NoBom, bufferSize: 4096, leaveOpen: false);
+            resolvedLogDir,
+            desiredAccess: FileAppendData | PipeSecurityNative.FileReadAttributes | PipeSecurityNative.Synchronize,
+            creationDisposition: OpenAlways,
+            out long fileLength);
+        if (fileHandle is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var stream = new FileStream(fileHandle, FileAccess.Write, bufferSize: 4096, isAsync: false);
+            _currentFileBytes = fileLength;
+            _writer = new StreamWriter(stream, s_utf8NoBom, bufferSize: 4096, leaveOpen: false);
+        }
+        catch
+        {
+            fileHandle.Dispose();
+            throw;
+        }
     }
 
     private void RotateActiveFileLocked()
     {
         CloseWriterLocked();
 
-        if (!File.Exists(ActiveLogPath))
+        if (!IsLogTailSafe(_logDirectory, ActiveLogPath) || !File.Exists(ActiveLogPath))
         {
             _currentFileBytes = 0;
             return;
@@ -383,28 +434,201 @@ public sealed class RollingDiagnosticLogger : IDiagnosticSink, IDisposable
 
         string stamp = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture);
         string archivePath = Path.Combine(_logDirectory, $"{_filePrefix}-{stamp}.log");
-        try
+        bool moved = false;
+
+        if (IsLogTailSafe(_logDirectory, archivePath))
         {
-            File.Move(ActiveLogPath, archivePath, overwrite: true);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // If another handle prevents rename, truncate in place on next open if possible.
             try
             {
-                using var truncate = new FileStream(
-                    ActiveLogPath,
-                    FileMode.Truncate,
-                    FileAccess.Write,
-                    FileShare.ReadWrite | FileShare.Delete);
+                File.Move(ActiveLogPath, archivePath, overwrite: true);
+                moved = true;
             }
-            catch (Exception truncateEx) when (truncateEx is IOException or UnauthorizedAccessException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+
+        if (!moved)
+        {
+            // If another handle prevents rename, truncate in place ONLY after verifying the opened
+            // non-reparse handle resolves inside our verified log directory.
+            try
+            {
+                string? resolvedLogDir = TryResolveVerifiedLogDirectory(_logDirectory);
+                if (!string.IsNullOrEmpty(resolvedLogDir))
+                {
+                    SafeFileHandle? truncateHandle = OpenVerifiedLogFileHandle(
+                        ActiveLogPath,
+                        resolvedLogDir,
+                        desiredAccess: FileWriteData | PipeSecurityNative.FileReadAttributes | PipeSecurityNative.Synchronize,
+                        creationDisposition: PipeSecurityNative.OpenExisting,
+                        out _);
+                    if (truncateHandle is not null)
+                    {
+                        using (truncateHandle)
+                        using (var truncate = new FileStream(truncateHandle, FileAccess.Write, bufferSize: 4096, isAsync: false))
+                        {
+                            truncate.SetLength(0);
+                        }
+                    }
+                }
+            }
+            catch (Exception truncateEx) when (truncateEx is IOException or UnauthorizedAccessException or Win32Exception)
             {
             }
         }
 
         _currentFileBytes = 0;
         PrunePrefixFiles(_logDirectory, _filePrefix, _maxRetainedFiles);
+    }
+
+    private static bool IsLogTailSafe(string logDirectory, string? filePath)
+    {
+        try
+        {
+            string fullDir = Path.GetFullPath(logDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (Directory.Exists(fullDir) && (File.GetAttributes(fullDir) & FileAttributes.ReparsePoint) != 0)
+            {
+                return false;
+            }
+
+            // Check Sandvisor's own immediate parent segment (e.g. ...\Sandvisor\logs) without
+            // flagging user-customized symlinked %LOCALAPPDATA% or %TEMP% roots.
+            string? parentDir = Path.GetDirectoryName(fullDir);
+            if (!string.IsNullOrEmpty(parentDir)
+                && string.Equals(Path.GetFileName(parentDir), "Sandvisor", StringComparison.OrdinalIgnoreCase)
+                && Directory.Exists(parentDir)
+                && (File.GetAttributes(parentDir) & FileAttributes.ReparsePoint) != 0)
+            {
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(filePath) && Path.Exists(filePath))
+            {
+                FileAttributes fileAttrs = File.GetAttributes(filePath);
+                if ((fileAttrs & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+    }
+
+    private static string? TryResolveVerifiedLogDirectory(string logDirectory)
+    {
+        using SafeFileHandle dirHandle = PipeSecurityNative.CreateFileW(
+            logDirectory,
+            PipeSecurityNative.FileReadAttributes,
+            PipeSecurityNative.FileShareRead | PipeSecurityNative.FileShareWrite | PipeSecurityNative.FileShareDelete,
+            nint.Zero,
+            PipeSecurityNative.OpenExisting,
+            PipeSecurityNative.FileFlagBackupSemantics | PipeSecurityNative.FileFlagOpenReparsePoint,
+            nint.Zero);
+
+        if (dirHandle.IsInvalid)
+        {
+            return null;
+        }
+
+        if (!PipeSecurityNative.GetFileInformationByHandle(dirHandle, out BY_HANDLE_FILE_INFORMATION dirInfo))
+        {
+            return null;
+        }
+
+        if ((dirInfo.dwFileAttributes & PipeSecurityNative.FileAttributeReparsePoint) != 0
+            || (dirInfo.dwFileAttributes & PipeSecurityNative.FileAttributeDirectory) == 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            return PipeSecurityHelper.ResolveFinalPathByHandle(dirHandle)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception)
+        {
+            return null;
+        }
+    }
+
+    private static SafeFileHandle? OpenVerifiedLogFileHandle(
+        string filePath,
+        string resolvedLogDir,
+        uint desiredAccess,
+        uint creationDisposition,
+        out long fileLength)
+    {
+        fileLength = 0;
+        SafeFileHandle handle = PipeSecurityNative.CreateFileW(
+            filePath,
+            desiredAccess,
+            PipeSecurityNative.FileShareRead | PipeSecurityNative.FileShareWrite | PipeSecurityNative.FileShareDelete,
+            nint.Zero,
+            creationDisposition,
+            PipeSecurityNative.FileAttributeNormal | PipeSecurityNative.FileFlagOpenReparsePoint,
+            nint.Zero);
+
+        if (handle.IsInvalid)
+        {
+            handle.Dispose();
+            return null;
+        }
+
+        try
+        {
+            if (PipeSecurityNative.GetFileType(handle) != PipeSecurityNative.FileTypeDisk)
+            {
+                handle.Dispose();
+                return null;
+            }
+
+            if (!PipeSecurityNative.GetFileInformationByHandle(handle, out BY_HANDLE_FILE_INFORMATION fileInfo))
+            {
+                handle.Dispose();
+                return null;
+            }
+
+            if ((fileInfo.dwFileAttributes & (PipeSecurityNative.FileAttributeReparsePoint | PipeSecurityNative.FileAttributeDirectory)) != 0)
+            {
+                handle.Dispose();
+                return null;
+            }
+
+            string resolvedFile = PipeSecurityHelper.ResolveFinalPathByHandle(handle);
+            string? resolvedParent = Path.GetDirectoryName(resolvedFile)
+                ?.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (string.IsNullOrEmpty(resolvedParent)
+                || !string.Equals(resolvedParent, resolvedLogDir, StringComparison.OrdinalIgnoreCase))
+            {
+                handle.Dispose();
+                return null;
+            }
+
+            fileLength = ((long)fileInfo.nFileSizeHigh << 32) | fileInfo.nFileSizeLow;
+            return handle;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception)
+        {
+            handle.Dispose();
+            return null;
+        }
+    }
+
+    private static string TruncateBounded(string text, int maxChars)
+    {
+        if (text.Length <= maxChars)
+        {
+            return text;
+        }
+
+        return string.Concat(text.AsSpan(0, maxChars), "...[truncated]");
     }
 
     private void CloseWriterLocked()
@@ -465,7 +689,13 @@ public sealed class RollingDiagnosticLogger : IDiagnosticSink, IDisposable
 
         if (exception is not null)
         {
+            int startLength = sb.Length;
             DiagnosticExceptionFormatter.AppendException(sb, exception, includeLeadingSeparator: hasMessage);
+            if (sb.Length - startLength > MaxExceptionChars)
+            {
+                sb.Length = startLength + MaxExceptionChars;
+                sb.Append("...[truncated]");
+            }
         }
 
         return sb.ToString();

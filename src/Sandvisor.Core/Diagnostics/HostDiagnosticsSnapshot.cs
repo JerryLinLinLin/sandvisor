@@ -141,6 +141,51 @@ public static partial class HostDiagnosticsSnapshot
         }
     }
 
+    public static unsafe bool TryQueryWindowsServiceProcessId(
+        string serviceName,
+        out uint currentState,
+        out int processId)
+    {
+        currentState = 0;
+        processId = 0;
+        if (string.IsNullOrWhiteSpace(serviceName))
+        {
+            return false;
+        }
+
+        nint rawScm = NativeMethods.OpenSCManagerW(null, null, ScManagerConnect);
+        if (rawScm == nint.Zero)
+        {
+            return false;
+        }
+
+        using var scm = new SafeScmHandle(rawScm);
+        nint rawService = NativeMethods.OpenServiceW(scm.DangerousGetHandle(), serviceName, ServiceQueryStatus);
+        if (rawService == nint.Zero)
+        {
+            return false;
+        }
+
+        using var service = new SafeScmHandle(rawService);
+        ServiceStatusProcess status = default;
+        uint needed = 0;
+        int ok = NativeMethods.QueryServiceStatusEx(
+            service.DangerousGetHandle(),
+            ScStatusProcessInfo,
+            (byte*)&status,
+            (uint)sizeof(ServiceStatusProcess),
+            out needed);
+
+        if (ok == 0)
+        {
+            return false;
+        }
+
+        currentState = status.CurrentState;
+        processId = checked((int)status.ProcessId);
+        return true;
+    }
+
     public static unsafe string QueryWindowsServiceState(string serviceName)
     {
         if (string.IsNullOrWhiteSpace(serviceName))

@@ -57,7 +57,7 @@ internal static class UpdateCommand
             ? IsRunningFromRegisteredInstallDirectory(Environment.ProcessPath ?? string.Empty)
             : devUnsignedAllowed;
 
-        bool stagedReady = IsStagedPackageReady(state, currentSemVer);
+        bool stagedReady = IsStagedPackageReady(state, currentSemVer, requireAdminOwnedRoot: isSigned);
         string? stagedVersion = stagedReady ? state.StagedVersion : null;
         string? stagedPath = stagedReady ? state.StagedInstallerPath : null;
 
@@ -272,45 +272,24 @@ internal static class UpdateCommand
         }
     }
 
-    private static bool IsStagedPackageReady(UpdaterLocalState state, SemVer2 currentSemVer)
+    private static bool IsStagedPackageReady(
+        UpdaterLocalState state,
+        SemVer2 currentSemVer,
+        bool requireAdminOwnedRoot)
     {
         if (string.IsNullOrWhiteSpace(state.StagedVersion)
             || string.IsNullOrWhiteSpace(state.StagedInstallerPath)
-            || !SemVer2.TryParseLenient(state.StagedVersion, out SemVer2 stagedVer)
+            || !SemVer2.TryParseStrict(state.StagedVersion, out SemVer2 stagedVer)
             || stagedVer <= currentSemVer)
         {
             return false;
         }
 
-        string stagingRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(SandvisorConstants.DefaultUpdatesStagingRoot));
-        string candidate;
-        try
-        {
-            candidate = Path.GetFullPath(state.StagedInstallerPath.Trim());
-        }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
-        {
-            return false;
-        }
-
-        if (!HostPathMappingPolicy.IsSameOrDescendant(candidate, stagingRoot))
-        {
-            return false;
-        }
-
-        return PipeSecurityHelper.TryInspectLocalPathNoReparse(
-            candidate,
-            out bool exists,
-            out bool isDirectory,
-            out bool isReparsePoint,
-            out string? canonicalFinalPath,
-            out _)
-            && exists
-            && !isDirectory
-            && !isReparsePoint
-            && (string.IsNullOrWhiteSpace(canonicalFinalPath)
-                || (string.Equals(canonicalFinalPath, candidate, StringComparison.OrdinalIgnoreCase)
-                    && HostPathMappingPolicy.IsSameOrDescendant(canonicalFinalPath, stagingRoot)));
+        return UpdateCoordinator.IsTrustedStagedInstallerPath(
+            state.StagedInstallerPath.Trim(),
+            SandvisorConstants.DefaultUpdatesStagingRoot,
+            stagedVer.NormalizedString,
+            requireAdminOwnedRoot);
     }
 
     private static string ResolveUpdaterCacheDirectory(CliRuntimeEnvironment env)

@@ -9,6 +9,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using Microsoft.Win32.SafeHandles;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
@@ -59,9 +60,12 @@ public sealed partial class GpuDriverCacheManager
     private const uint FileShareWrite = 0x00000002u;
     private const uint GenericRead = 0x80000000u;
     private const uint GenericWrite = 0x40000000u;
+    private const uint FileWriteAttributes = 0x00000100u;
     private const uint OpenExisting = 3u;
     private const uint FsctlLockVolume = 0x00090018u;
     private const uint FsctlDismountVolume = 0x00090020u;
+    private const int VolumeLockMaxAttempts = 20;
+    private const int VolumeLockRetryDelayMs = 250;
     private const ulong OneGiB = 1024UL * 1024UL * 1024UL;
     private const ulong MinimumCacheVhdxBytes = 4UL * OneGiB;
     private const ulong HeadroomBytes = 512UL * 1024UL * 1024UL;
@@ -564,7 +568,7 @@ public sealed partial class GpuDriverCacheManager
                     cancellationToken).ConfigureAwait(false);
 
                 // Flush NTFS metadata and lock/dismount cleanly before marking GPT partition read-only.
-                FlushAndDismountVolume(dataVolume.VolumeGuidPath);
+                FlushAndDismountVolume(dataVolume.VolumeGuidPath, cancellationToken);
 
                 // Phase 2: Mark GPT partition NO_DRIVE_LETTER | READ_ONLY (0x9000000000000000) and offline cleanly.
                 string phase2Script = string.Join(
@@ -657,8 +661,12 @@ public sealed partial class GpuDriverCacheManager
         IReadOnlyList<GpuCopyToVmEntry> copyToVmEntries,
         CancellationToken cancellationToken)
     {
+        // Immediately lock down the freshly formatted volume root (preserving trailing '\' on \\?\Volume{GUID}\)
+        // to SYSTEM + Administrators before creating any directories or staging any files.
+        HardenAndVerifyFreshCacheVolumeRoot(mountRoot);
+
         string fileRepoRoot = Path.Combine(mountRoot, "FileRepository");
-        Directory.CreateDirectory(fileRepoRoot);
+        CreateFreshDirectoryNoReparse(fileRepoRoot);
 
         List<string> packageNames = new(packageFolders.Count);
         for (int p = 0; p < packageFolders.Count; p++)
@@ -674,6 +682,8 @@ public sealed partial class GpuDriverCacheManager
 
         string sys32Dir = Path.Combine(mountRoot, "System32");
         string sysWow64Dir = Path.Combine(mountRoot, "SysWOW64");
+        bool sys32Created = false;
+        bool sysWow64Created = false;
         List<GpuDriverManifestCopyEntry> manifestCopyEntries = new(copyToVmEntries.Count);
 
         for (int c = 0; c < copyToVmEntries.Count; c++)
@@ -685,12 +695,30 @@ public sealed partial class GpuDriverCacheManager
                 continue;
             }
 
-            string targetDir = entry.IsWow64 ? sysWow64Dir : sys32Dir;
-            Directory.CreateDirectory(targetDir);
+            string targetDir;
+            if (entry.IsWow64)
+            {
+                if (!sysWow64Created)
+                {
+                    CreateFreshDirectoryNoReparse(sysWow64Dir);
+                    sysWow64Created = true;
+                }
+
+                targetDir = sysWow64Dir;
+            }
+            else
+            {
+                if (!sys32Created)
+                {
+                    CreateFreshDirectoryNoReparse(sys32Dir);
+                    sys32Created = true;
+                }
+
+                targetDir = sys32Dir;
+            }
+
             string targetFile = Path.Combine(targetDir, entry.DestinationFileName);
-            File.Copy(entry.SourceHostPath, targetFile, overwrite: true);
-            File.SetAttributes(targetFile, FileAttributes.Normal);
-            File.SetLastWriteTimeUtc(targetFile, File.GetLastWriteTimeUtc(entry.SourceHostPath));
+            CopyFileCreateNewNoReparse(entry.SourceHostPath, targetFile, cancellationToken);
 
             manifestCopyEntries.Add(new GpuDriverManifestCopyEntry(
                 entry.DestinationFileName,
@@ -704,12 +732,178 @@ public sealed partial class GpuDriverCacheManager
             PackageFolders: packageNames,
             CopyToVmEntries: manifestCopyEntries);
 
-        string manifestJson = JsonSerializer.Serialize(
+        byte[] manifestBytes = JsonSerializer.SerializeToUtf8Bytes(
             manifest,
             GpuDriverManifestJsonContext.Default.GpuDriverManifest);
-        File.WriteAllText(Path.Combine(mountRoot, ManifestFileName), manifestJson, s_utf8NoBom);
+        WriteAllBytesCreateNewNoReparse(Path.Combine(mountRoot, ManifestFileName), manifestBytes);
 
-        ApplyGuestDriverStoreAcl(mountRoot);
+        ApplyGuestDriverStoreAcl(mountRoot, cancellationToken);
+    }
+
+    private static void HardenAndVerifyFreshCacheVolumeRoot(string mountRoot)
+    {
+        byte[] adminOnlyDacl = DirectoryAclHelper.ExtractDaclBinaryForm(
+            DirectoryAclHelper.CreateAdminSystemOnlyDirectorySecurity());
+
+        using (DirectoryAclHelper.AcquireOwnershipPrivilegeScope(isElevated: true))
+        {
+            DirectoryAclHelper.ApplySecurityByHandle(
+                mountRoot,
+                expectedIsDirectory: true,
+                adminOnlyDacl,
+                protectDacl: true);
+        }
+
+        foreach (string entry in Directory.EnumerateFileSystemEntries(mountRoot))
+        {
+            FileAttributes attrs = File.GetAttributes(entry);
+            if ((attrs & FileAttributes.ReparsePoint) != 0)
+            {
+                throw new UnauthorizedAccessException(
+                    $"Fresh GPU driver cache volume '{mountRoot}' unexpectedly contained reparse point '{entry}'.");
+            }
+
+            string name = Path.GetFileName(entry.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            if (!string.Equals(name, "System Volume Information", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Fresh GPU driver cache volume '{mountRoot}' unexpectedly contained pre-existing entry '{name}'.");
+            }
+        }
+    }
+
+    private static void CreateFreshDirectoryNoReparse(string directoryPath)
+    {
+        if (!PipeSecurityNative.CreateDirectoryW(directoryPath, nint.Zero))
+        {
+            int error = Marshal.GetLastPInvokeError();
+            if (error == PipeSecurityNative.ErrorAlreadyExists)
+            {
+                throw new UnauthorizedAccessException(
+                    $"Refusing to stage GPU driver cache into pre-existing directory '{directoryPath}'.");
+            }
+
+            throw new Win32Exception(
+                error,
+                $"CreateDirectoryW failed for GPU driver cache directory '{directoryPath}' (Win32 error {error}).");
+        }
+
+        if ((File.GetAttributes(directoryPath) & FileAttributes.ReparsePoint) != 0)
+        {
+            throw new UnauthorizedAccessException(
+                $"Created GPU driver cache directory '{directoryPath}' is unexpectedly a reparse point.");
+        }
+    }
+
+    private static void CopyFileCreateNewNoReparse(
+        string sourceFilePath,
+        string destinationFilePath,
+        CancellationToken cancellationToken)
+    {
+        using SafeFileHandle srcHandle = PipeSecurityNative.CreateFileW(
+            sourceFilePath,
+            PipeSecurityNative.GenericRead,
+            PipeSecurityNative.FileShareRead | PipeSecurityNative.FileShareWrite | PipeSecurityNative.FileShareDelete,
+            nint.Zero,
+            PipeSecurityNative.OpenExisting,
+            PipeSecurityNative.FileFlagOpenReparsePoint,
+            nint.Zero);
+
+        if (srcHandle.IsInvalid)
+        {
+            int error = Marshal.GetLastPInvokeError();
+            throw new IOException($"Failed to open host GPU driver source file '{sourceFilePath}' (Win32 error {error}).");
+        }
+
+        if (PipeSecurityNative.GetFileType(srcHandle) != PipeSecurityNative.FileTypeDisk
+            || !PipeSecurityNative.GetFileInformationByHandle(srcHandle, out BY_HANDLE_FILE_INFORMATION srcInfo)
+            || (srcInfo.dwFileAttributes & (PipeSecurityNative.FileAttributeReparsePoint | PipeSecurityNative.FileAttributeDirectory)) != 0)
+        {
+            throw new UnauthorizedAccessException(
+                $"Host GPU driver source file '{sourceFilePath}' is not a regular non-reparse file.");
+        }
+
+        using SafeFileHandle dstHandle = PipeSecurityNative.CreateFileW(
+            destinationFilePath,
+            GenericWrite | FileWriteAttributes,
+            dwShareMode: 0u,
+            nint.Zero,
+            PipeSecurityNative.CreateNew,
+            PipeSecurityNative.FileAttributeNormal | PipeSecurityNative.FileFlagOpenReparsePoint,
+            nint.Zero);
+
+        if (dstHandle.IsInvalid)
+        {
+            int error = Marshal.GetLastPInvokeError();
+            if (error is PipeSecurityNative.ErrorFileExists or PipeSecurityNative.ErrorAlreadyExists)
+            {
+                throw new UnauthorizedAccessException(
+                    $"Refusing to overwrite pre-existing file '{destinationFilePath}' in GPU driver cache volume.");
+            }
+
+            throw new Win32Exception(
+                error,
+                $"CreateFileW(CREATE_NEW) failed for '{destinationFilePath}' (Win32 error {error}).");
+        }
+
+        if (PipeSecurityNative.GetFileType(dstHandle) != PipeSecurityNative.FileTypeDisk
+            || !PipeSecurityNative.GetFileInformationByHandle(dstHandle, out BY_HANDLE_FILE_INFORMATION dstInfo)
+            || (dstInfo.dwFileAttributes & (PipeSecurityNative.FileAttributeReparsePoint | PipeSecurityNative.FileAttributeDirectory)) != 0)
+        {
+            throw new UnauthorizedAccessException(
+                $"GPU driver cache destination '{destinationFilePath}' is not a regular non-reparse file.");
+        }
+
+        using (var srcStream = new FileStream(srcHandle, FileAccess.Read, bufferSize: 65536, isAsync: false))
+        using (var dstStream = new FileStream(dstHandle, FileAccess.Write, bufferSize: 65536, isAsync: false))
+        {
+            byte[] buffer = new byte[65536];
+            int bytesRead;
+            while ((bytesRead = srcStream.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                dstStream.Write(buffer, 0, bytesRead);
+            }
+
+            dstStream.Flush();
+            long rawWriteTime = ((long)srcInfo.ftLastWriteTime.dwHighDateTime << 32) | srcInfo.ftLastWriteTime.dwLowDateTime;
+            if (rawWriteTime > 0)
+            {
+                File.SetLastWriteTimeUtc(dstHandle, DateTime.FromFileTimeUtc(rawWriteTime));
+            }
+        }
+    }
+
+    private static void WriteAllBytesCreateNewNoReparse(string destinationFilePath, byte[] bytes)
+    {
+        using SafeFileHandle dstHandle = PipeSecurityNative.CreateFileW(
+            destinationFilePath,
+            GenericWrite,
+            dwShareMode: 0u,
+            nint.Zero,
+            PipeSecurityNative.CreateNew,
+            PipeSecurityNative.FileAttributeNormal | PipeSecurityNative.FileFlagOpenReparsePoint,
+            nint.Zero);
+
+        if (dstHandle.IsInvalid)
+        {
+            int error = Marshal.GetLastPInvokeError();
+            throw new Win32Exception(
+                error,
+                $"CreateFileW(CREATE_NEW) failed for '{destinationFilePath}' (Win32 error {error}).");
+        }
+
+        if (PipeSecurityNative.GetFileType(dstHandle) != PipeSecurityNative.FileTypeDisk
+            || !PipeSecurityNative.GetFileInformationByHandle(dstHandle, out BY_HANDLE_FILE_INFORMATION dstInfo)
+            || (dstInfo.dwFileAttributes & (PipeSecurityNative.FileAttributeReparsePoint | PipeSecurityNative.FileAttributeDirectory)) != 0)
+        {
+            throw new UnauthorizedAccessException(
+                $"GPU driver cache destination '{destinationFilePath}' is not a regular non-reparse file.");
+        }
+
+        using var dstStream = new FileStream(dstHandle, FileAccess.Write, bufferSize: 4096, isAsync: false);
+        dstStream.Write(bytes, 0, bytes.Length);
+        dstStream.Flush();
     }
 
     private static void CopySafeDriverStoreDirectory(
@@ -722,7 +916,7 @@ public sealed partial class GpuDriverCacheManager
             return;
         }
 
-        Directory.CreateDirectory(destinationDir);
+        CreateFreshDirectoryNoReparse(destinationDir);
 
         foreach (string filePath in Directory.EnumerateFiles(sourceDir))
         {
@@ -755,9 +949,7 @@ public sealed partial class GpuDriverCacheManager
             string targetFile = Path.Combine(destinationDir, fileName);
             try
             {
-                File.Copy(filePath, targetFile, overwrite: true);
-                File.SetAttributes(targetFile, FileAttributes.Normal);
-                File.SetLastWriteTimeUtc(targetFile, File.GetLastWriteTimeUtc(filePath));
+                CopyFileCreateNewNoReparse(filePath, targetFile, cancellationToken);
             }
             catch (IOException) when (IsTransientDriverLog(fileName))
             {
@@ -833,7 +1025,80 @@ public sealed partial class GpuDriverCacheManager
         }
     }
 
-    private static void ApplyGuestDriverStoreAcl(string mountRoot)
+    private static void ApplyGuestDriverStoreAcl(string mountRoot, CancellationToken cancellationToken)
+    {
+        byte[] dirDaclBytes = DirectoryAclHelper.ExtractDaclBinaryForm(CreateGuestDriverStoreDirectorySecurity());
+        byte[] fileDaclBytes = DirectoryAclHelper.ExtractDaclBinaryForm(CreateGuestDriverStoreFileSecurity());
+
+        using (DirectoryAclHelper.AcquireOwnershipPrivilegeScope(isElevated: true))
+        {
+            DirectoryAclHelper.ApplySecurityByHandle(
+                mountRoot,
+                expectedIsDirectory: true,
+                dirDaclBytes,
+                protectDacl: true);
+
+            // Apply the protected binary DACL strictly via non-reparse handles to our staged
+            // directories and manifest file so Windows-managed "System Volume Information" is untouched.
+            string[] stagedDirectoryNames = ["FileRepository", "System32", "SysWOW64"];
+            var pendingDirs = new Queue<string>();
+            for (int i = 0; i < stagedDirectoryNames.Length; i++)
+            {
+                string stagedDir = Path.Combine(mountRoot, stagedDirectoryNames[i]);
+                if (Directory.Exists(stagedDir))
+                {
+                    pendingDirs.Enqueue(stagedDir);
+                }
+            }
+
+            while (pendingDirs.Count > 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string currentDir = pendingDirs.Dequeue();
+                DirectoryAclHelper.ApplySecurityByHandle(
+                    currentDir,
+                    expectedIsDirectory: true,
+                    dirDaclBytes,
+                    protectDacl: true);
+
+                foreach (string entry in Directory.EnumerateFileSystemEntries(currentDir))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    FileAttributes attrs = File.GetAttributes(entry);
+                    if ((attrs & FileAttributes.ReparsePoint) != 0)
+                    {
+                        throw new UnauthorizedAccessException(
+                            $"Refusing to apply GPU driver cache ACL to reparse point '{entry}'.");
+                    }
+
+                    if ((attrs & FileAttributes.Directory) != 0)
+                    {
+                        pendingDirs.Enqueue(entry);
+                    }
+                    else
+                    {
+                        DirectoryAclHelper.ApplySecurityByHandle(
+                            entry,
+                            expectedIsDirectory: false,
+                            fileDaclBytes,
+                            protectDacl: true);
+                    }
+                }
+            }
+
+            string manifestPath = Path.Combine(mountRoot, ManifestFileName);
+            if (File.Exists(manifestPath))
+            {
+                DirectoryAclHelper.ApplySecurityByHandle(
+                    manifestPath,
+                    expectedIsDirectory: false,
+                    fileDaclBytes,
+                    protectDacl: true);
+            }
+        }
+    }
+
+    private static DirectorySecurity CreateGuestDriverStoreDirectorySecurity()
     {
         const InheritanceFlags InheritSubtree = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
         var security = new DirectorySecurity();
@@ -875,38 +1140,7 @@ public sealed partial class GpuDriverCacheManager
             PropagationFlags.None,
             AccessControlType.Allow));
 
-        var rootInfo = new DirectoryInfo(mountRoot);
-        rootInfo.SetAccessControl(security);
-
-        // Apply the protected ACL strictly to our staged directories and manifest file so we never touch
-        // Windows-managed volume metadata such as "System Volume Information".
-        FileSecurity fileSecurity = CreateGuestDriverStoreFileSecurity();
-        string[] stagedDirectoryNames = ["FileRepository", "System32", "SysWOW64"];
-        for (int i = 0; i < stagedDirectoryNames.Length; i++)
-        {
-            string stagedDir = Path.Combine(mountRoot, stagedDirectoryNames[i]);
-            if (!Directory.Exists(stagedDir))
-            {
-                continue;
-            }
-
-            new DirectoryInfo(stagedDir).SetAccessControl(security);
-            foreach (string dir in Directory.EnumerateDirectories(stagedDir, "*", SearchOption.AllDirectories))
-            {
-                new DirectoryInfo(dir).SetAccessControl(security);
-            }
-
-            foreach (string file in Directory.EnumerateFiles(stagedDir, "*", SearchOption.AllDirectories))
-            {
-                new FileInfo(file).SetAccessControl(fileSecurity);
-            }
-        }
-
-        string manifestPath = Path.Combine(mountRoot, ManifestFileName);
-        if (File.Exists(manifestPath))
-        {
-            new FileInfo(manifestPath).SetAccessControl(fileSecurity);
-        }
+        return security;
     }
 
     private static FileSecurity CreateGuestDriverStoreFileSecurity()
@@ -942,7 +1176,7 @@ public sealed partial class GpuDriverCacheManager
         return security;
     }
 
-    private static unsafe void FlushAndDismountVolume(string volumeGuidPath)
+    private unsafe void FlushAndDismountVolume(string volumeGuidPath, CancellationToken cancellationToken)
     {
         string devicePath = volumeGuidPath.TrimEnd('\\');
         using SafeKernelHandle volumeHandle = CreateFileW(
@@ -960,9 +1194,46 @@ public sealed partial class GpuDriverCacheManager
             throw new Win32Exception(err, $"Unable to open GPU driver cache volume '{devicePath}' for clean dismount (Win32 error {err}).");
         }
 
-        _ = FlushFileBuffers(volumeHandle);
-        _ = DeviceIoControl(volumeHandle, FsctlLockVolume, null, 0, null, 0, out _, nint.Zero);
-        _ = DeviceIoControl(volumeHandle, FsctlDismountVolume, null, 0, null, 0, out _, nint.Zero);
+        if (!FlushFileBuffers(volumeHandle))
+        {
+            int flushErr = Marshal.GetLastPInvokeError();
+            throw new Win32Exception(flushErr, $"FlushFileBuffers failed on GPU driver cache volume '{devicePath}' (Win32 error {flushErr}).");
+        }
+
+        bool locked = false;
+        int lastLockErr = 0;
+        for (int attempt = 0; attempt < VolumeLockMaxAttempts; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (DeviceIoControl(volumeHandle, FsctlLockVolume, null, 0, null, 0, out _, nint.Zero))
+            {
+                locked = true;
+                break;
+            }
+
+            lastLockErr = Marshal.GetLastPInvokeError();
+            if (attempt + 1 < VolumeLockMaxAttempts)
+            {
+                cancellationToken.WaitHandle.WaitOne(VolumeLockRetryDelayMs);
+            }
+        }
+
+        if (!locked)
+        {
+            _diagnosticSink?.LogWarning(
+                "GpuDriverCache",
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"FSCTL_LOCK_VOLUME did not acquire an exclusive lock on '{devicePath}' after {VolumeLockMaxAttempts} attempts (last Win32 error {lastLockErr}); proceeding with forced FSCTL_DISMOUNT_VOLUME."));
+        }
+
+        if (!DeviceIoControl(volumeHandle, FsctlDismountVolume, null, 0, null, 0, out _, nint.Zero))
+        {
+            int dismountErr = Marshal.GetLastPInvokeError();
+            throw new Win32Exception(
+                dismountErr,
+                $"FSCTL_DISMOUNT_VOLUME failed on GPU driver cache volume '{devicePath}' (Win32 error {dismountErr}).");
+        }
     }
 
     private static async Task<string> RunDiskpartAsync(string scriptPath, CancellationToken cancellationToken)

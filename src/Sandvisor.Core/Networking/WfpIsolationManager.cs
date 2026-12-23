@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
 using Microsoft.Win32.SafeHandles;
 using Sandvisor.Core.Models;
 
@@ -78,6 +79,10 @@ public sealed partial class WfpIsolationManager : IDisposable
     public const byte WeightAllowWhitelist = 12;
     public const byte WeightBlockIsolation = 10;
 
+    public const int MaxWhitelistRulesPerProfile = 50;
+    public const int MaxExpandedWfpWhitelistFilters = 256;
+    public const int MaxPortMappingsPerProfile = 50;
+
     private const uint ErrorSuccess = 0;
     private const uint RpcCAuthnDefault = 0xFFFF_FFFF;
     private const uint FwpmSessionFlagNone = 0x0000_0000;
@@ -94,9 +99,12 @@ public sealed partial class WfpIsolationManager : IDisposable
     private const byte ProtocolIcmpV4 = 1;
     private const byte ProtocolTcp = 6;
     private const byte ProtocolUdp = 17;
+    private const byte NdisSwitchNicTypeSynthetic = 1;
+    private const ushort EtherTypeIpv6 = 0x86DD;
 
     private const uint FwpDataTypeUint8 = 1;
     private const uint FwpDataTypeUint16 = 2;
+    private const uint FwpDataTypeByteBlob = 12;
     private const uint FwpDataTypeV4AddrMask = 0x100;
     private const uint FwpDataTypeRange = 0x102;
 
@@ -111,11 +119,14 @@ public sealed partial class WfpIsolationManager : IDisposable
     private const string SubLayerDisplayName = "Sandvisor Sandbox Isolation";
     private const string SubLayerDisplayDescription = "Kernel-mode network isolation sublayer for Sandvisor sandboxes.";
 
-    // Verified against Windows SDK 10.0.26100.0 um/fwpmu.h.
+    // Verified against Windows SDK 10.0.28000.0 um/fwpmu.h and shared/ntddndis.h.
     private static readonly Guid s_layerInboundIpPacketV4 = new("c86fd1bf-21cd-497e-a0bb-17425c885c58");
     private static readonly Guid s_layerAleAuthRecvAcceptV4 = new("e1cd9fe7-f4b5-4273-96c0-592e487b8650");
     private static readonly Guid s_layerInboundTransportV4 = new("5926dfc8-e3cf-4426-a283-dc393f5d0f9d");
     private static readonly Guid s_layerIpForwardV4 = new("a82acc24-4ee1-4ee1-b465-fd1d25cb10a4");
+    private static readonly Guid s_layerIngressVSwitchEthernet = new("7d98577a-9a87-41ec-9718-7cf589c9f32d");
+    private static readonly Guid s_layerIngressVSwitchTransportV4 = new("b2696ff6-774f-4554-9f7d-3da3945f8e85");
+    private static readonly Guid s_layerIngressVSwitchTransportV6 = new("5ee314fc-7d8a-47f4-b7e3-291a36da4e12");
     private static readonly Guid[] s_hostInboundLayers = [s_layerAleAuthRecvAcceptV4, s_layerInboundTransportV4];
 
     private static readonly Guid s_conditionIpLocalAddress = new("d9ee00de-c1ef-4617-bfe3-ffd8f5a08957");
@@ -124,14 +135,25 @@ public sealed partial class WfpIsolationManager : IDisposable
     private static readonly Guid s_conditionIpDestinationAddress = new("2d79133b-b390-45c6-8699-acaceaafed33");
     private static readonly Guid s_conditionIpProtocol = new("3971ef2b-623e-4f9a-8cb1-6e79b806b9a7");
     private static readonly Guid s_conditionIpLocalPort = new("0c1ba1af-5765-453f-af22-a8f791ac775b");
+    private static readonly Guid s_conditionIpDestinationPort = new("ce6def45-60fb-4a7b-a304-af30a117000e");
+    private static readonly Guid s_conditionEtherType = new("fd08948d-a219-4d52-bb98-1a5540ee7b4e");
+    private static readonly Guid s_conditionIpSourcePort = new("a6afef91-3df4-4730-a214-f5426aebf821");
+    private static readonly Guid s_conditionVSwitchId = new("c4a414ba-437b-4de6-9946-d99c1b95b312");
+    private static readonly Guid s_conditionVSwitchSourceInterfaceType = new("e6b040a2-edaf-4c36-908b-f2f58ae43807");
+
+    private static readonly Ipv4Cidr s_broadcastHost = new(0xFFFF_FFFFu, 0xFFFF_FFFFu, 32);
 
     private static readonly Ipv4Cidr[] s_privateAndLinkLocalCidrs =
     [
+        new(0x0000_0000u, 0xFF00_0000u, 8),  // 0.0.0.0/8 ("this network")
         new(0x0A00_0000u, 0xFF00_0000u, 8),  // 10.0.0.0/8
         new(0x6440_0000u, 0xFFC0_0000u, 10), // 100.64.0.0/10 (CGNAT / Tailscale)
+        new(0x7F00_0000u, 0xFF00_0000u, 8),  // 127.0.0.0/8 (loopback)
+        new(0xA9FE_0000u, 0xFFFF_0000u, 16), // 169.254.0.0/16 (link-local)
         new(0xAC10_0000u, 0xFFF0_0000u, 12), // 172.16.0.0/12 (also covers all peer ICS subnets)
         new(0xC0A8_0000u, 0xFFFF_0000u, 16), // 192.168.0.0/16
-        new(0xA9FE_0000u, 0xFFFF_0000u, 16), // 169.254.0.0/16
+        new(0xE000_0000u, 0xF000_0000u, 4),  // 224.0.0.0/4 (multicast)
+        new(0xF000_0000u, 0xF000_0000u, 4),  // 240.0.0.0/4 (reserved / broadcast)
     ];
 
     private readonly Lock _sync = new();
@@ -174,7 +196,8 @@ public sealed partial class WfpIsolationManager : IDisposable
         string sandboxSubnetCidr,
         string gatewayIpv4,
         NetworkProfileConfig config,
-        IReadOnlyCollection<string>? hostIpv4Override = null)
+        IReadOnlyCollection<string>? hostIpv4Override = null,
+        Guid? vSwitchId = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
@@ -195,6 +218,11 @@ public sealed partial class WfpIsolationManager : IDisposable
             return;
         }
 
+        if (!TryValidateNetworkProfile(config, out string? profileValidationError))
+        {
+            throw new ArgumentException(profileValidationError ?? "Invalid network profile configuration.", nameof(config));
+        }
+
         if (!TryParseIpv4Cidr(sandboxSubnetCidr, out Ipv4Cidr sandboxSubnet) || sandboxSubnet.PrefixLength == 0)
         {
             throw new ArgumentException(
@@ -213,7 +241,8 @@ public sealed partial class WfpIsolationManager : IDisposable
             ? ParseWhitelistRules(config.WhitelistRules)
             : [];
 
-        List<Ipv4Cidr> blockedForwardCidrs = BuildBlockedForwardCidrs(hostIpv4Override);
+        IReadOnlyCollection<string> hostIpsSnapshot = hostIpv4Override ?? HcnNetworkManager.DetectHostIpv4Addresses();
+        List<Ipv4Cidr> blockedForwardCidrs = BuildBlockedForwardCidrs(hostIpsSnapshot);
         string endpointTag = endpointId.ToString("D");
 
         lock (_sync)
@@ -240,12 +269,180 @@ public sealed partial class WfpIsolationManager : IDisposable
                     }
                 }
 
-                var newFilterIds = new List<ulong>(16);
+                var newFilterIds = new List<ulong>(32);
 
-                // Layer A: FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4 + FWPM_LAYER_INBOUND_TRANSPORT_V4 (sandbox -> host).
+                // Primary Layer (Hyper-V vSwitch Ingress): enforces pre-NAT 5-tuple IPv4 isolation and
+                // Layer-2 IPv6 hard-drop directly at the per-sandbox vSwitch before WinNAT/SharedAccess SNAT.
+                if (vSwitchId.HasValue && vSwitchId.Value != Guid.Empty)
+                {
+                    Guid switchGuid = vSwitchId.Value;
+
+                    // IPv6 hard-drop at Ethernet (EtherType 0x86DD) + Transport V6 for synthetic guest frames.
+                    newFilterIds.Add(
+                        AddVSwitchEthernetIpv6BlockFilter(
+                            rawHandle,
+                            switchGuid,
+                            name: "Sandvisor Block vSwitch Guest IPv6 (Ethernet)",
+                            description: $"Block all IPv6 frames from synthetic guest NIC on vSwitch {switchGuid:D} (endpoint {endpointTag}).",
+                            weight: WeightBlockIsolation));
+
+                    newFilterIds.Add(
+                        AddVSwitchTransportV6BlockFilter(
+                            rawHandle,
+                            switchGuid,
+                            name: "Sandvisor Block vSwitch Guest IPv6 (Transport)",
+                            description: $"Block all IPv6 transport traffic from synthetic guest NIC on vSwitch {switchGuid:D} (endpoint {endpointTag}).",
+                            weight: WeightBlockIsolation));
+
+                    // Weight 15: Permit gateway DNS (UDP/TCP 53) and DHCP (UDP 67 to gateway and 255.255.255.255).
+                    newFilterIds.Add(
+                        AddVSwitchTransportV4Filter(
+                            rawHandle,
+                            switchGuid,
+                            name: "Sandvisor Allow vSwitch Gateway DNS (UDP)",
+                            description: $"Allow UDP/53 DNS to gateway {gatewayIpv4} on vSwitch {switchGuid:D} (endpoint {endpointTag}).",
+                            actionType: FwpActionPermit,
+                            weight: WeightAllowEssentialServices,
+                            destinationTarget: gatewayHost,
+                            protocol: ProtocolUdp,
+                            destinationPortRange: new PortRange(DnsPort, DnsPort)));
+
+                    newFilterIds.Add(
+                        AddVSwitchTransportV4Filter(
+                            rawHandle,
+                            switchGuid,
+                            name: "Sandvisor Allow vSwitch Gateway DNS (TCP)",
+                            description: $"Allow TCP/53 DNS to gateway {gatewayIpv4} on vSwitch {switchGuid:D} (endpoint {endpointTag}).",
+                            actionType: FwpActionPermit,
+                            weight: WeightAllowEssentialServices,
+                            destinationTarget: gatewayHost,
+                            protocol: ProtocolTcp,
+                            destinationPortRange: new PortRange(DnsPort, DnsPort)));
+
+                    newFilterIds.Add(
+                        AddVSwitchTransportV4Filter(
+                            rawHandle,
+                            switchGuid,
+                            name: "Sandvisor Allow vSwitch Gateway DHCP",
+                            description: $"Allow UDP/67 DHCP to gateway {gatewayIpv4} on vSwitch {switchGuid:D} (endpoint {endpointTag}).",
+                            actionType: FwpActionPermit,
+                            weight: WeightAllowEssentialServices,
+                            destinationTarget: gatewayHost,
+                            protocol: ProtocolUdp,
+                            destinationPortRange: new PortRange(DhcpServerPort, DhcpServerPort)));
+
+                    newFilterIds.Add(
+                        AddVSwitchTransportV4Filter(
+                            rawHandle,
+                            switchGuid,
+                            name: "Sandvisor Allow vSwitch Broadcast DHCP",
+                            description: $"Allow UDP/67 broadcast DHCP discovery on vSwitch {switchGuid:D} (endpoint {endpointTag}).",
+                            actionType: FwpActionPermit,
+                            weight: WeightAllowEssentialServices,
+                            destinationTarget: s_broadcastHost,
+                            protocol: ProtocolUdp,
+                            destinationPortRange: new PortRange(DhcpServerPort, DhcpServerPort)));
+
+                    // Weight 12: Permit StandardNat whitelist rules with exact destination CIDR, L4 protocol, and port range.
+                    foreach (ParsedWhitelistEntry entry in whitelistEntries)
+                    {
+                        foreach (Ipv4Cidr target in entry.Targets)
+                        {
+                            foreach (byte? protocol in entry.Protocols)
+                            {
+                                bool allowPortMatch = protocol is null or ProtocolTcp or ProtocolUdp;
+                                if (!allowPortMatch || entry.PortRanges.Count == 0)
+                                {
+                                    newFilterIds.Add(
+                                        AddVSwitchTransportV4Filter(
+                                            rawHandle,
+                                            switchGuid,
+                                            name: $"Sandvisor Allow vSwitch Whitelist ({entry.RuleLabel})",
+                                            description: $"Permit whitelisted pre-NAT traffic to {FormatIpv4Cidr(target)} on vSwitch {switchGuid:D} (endpoint {endpointTag}).",
+                                            actionType: FwpActionPermit,
+                                            weight: WeightAllowWhitelist,
+                                            destinationTarget: target,
+                                            protocol: protocol,
+                                            destinationPortRange: null));
+                                }
+                                else
+                                {
+                                    foreach (PortRange portRange in entry.PortRanges)
+                                    {
+                                        newFilterIds.Add(
+                                            AddVSwitchTransportV4Filter(
+                                                rawHandle,
+                                                switchGuid,
+                                                name: $"Sandvisor Allow vSwitch Whitelist ({entry.RuleLabel})",
+                                                description: $"Permit whitelisted pre-NAT port traffic to {FormatIpv4Cidr(target)} on vSwitch {switchGuid:D} (endpoint {endpointTag}).",
+                                                actionType: FwpActionPermit,
+                                                weight: WeightAllowWhitelist,
+                                                destinationTarget: target,
+                                                protocol: protocol,
+                                                destinationPortRange: portRange));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Weight 12: Permit StandardNat PortMapping return replies narrowly to the sandbox's own
+                    // vSwitch gateway IP only (never RFC1918 LAN or host LAN IPs). Outbound guest spoofing to host
+                    // services on gatewayIpv4 remains blocked by Layer A (ALE_AUTH_RECV_ACCEPT_V4 / INBOUND_TRANSPORT_V4).
+                    if (config.Mode == NetworkIsolationMode.StandardNat
+                        && config.PortMappings is { Count: > 0 } portMappings)
+                    {
+                        var seenPortMappings = new HashSet<(byte Protocol, ushort InternalPort)>();
+                        for (int i = 0; i < portMappings.Count; i++)
+                        {
+                            PortMappingRule mapping = portMappings[i];
+                            if (!TryValidatePortMappingRule(mapping, out _))
+                            {
+                                continue;
+                            }
+
+                            byte mappingProto = string.Equals(mapping.Protocol.Trim(), "UDP", StringComparison.OrdinalIgnoreCase)
+                                ? ProtocolUdp
+                                : ProtocolTcp;
+                            if (!seenPortMappings.Add((mappingProto, mapping.InternalPort)))
+                            {
+                                continue;
+                            }
+
+                            newFilterIds.Add(
+                                AddVSwitchTransportV4PortMappingReturnFilter(
+                                    rawHandle,
+                                    switchGuid,
+                                    name: $"Sandvisor Allow vSwitch PortMapping Reply ({mapping.Protocol.Trim().ToUpperInvariant()}:{mapping.InternalPort})",
+                                    description: $"Permit PortMapping return traffic from internal port {mapping.InternalPort} to gateway {gatewayIpv4} on vSwitch {switchGuid:D} (endpoint {endpointTag}).",
+                                    weight: WeightAllowWhitelist,
+                                    gatewayTarget: gatewayHost,
+                                    protocol: mappingProto,
+                                    sourcePort: mapping.InternalPort));
+                        }
+                    }
+
+                    // Weight 10: Hard-block all guest-originated IPv4 traffic to private/reserved/link-local ranges and host IPs.
+                    foreach (Ipv4Cidr blockedDestination in blockedForwardCidrs)
+                    {
+                        newFilterIds.Add(
+                            AddVSwitchTransportV4Filter(
+                                rawHandle,
+                                switchGuid,
+                                name: "Sandvisor Block vSwitch Private And Host",
+                                description: $"Block pre-NAT traffic to {FormatIpv4Cidr(blockedDestination)} on vSwitch {switchGuid:D} (endpoint {endpointTag}).",
+                                actionType: FwpActionBlock,
+                                weight: WeightBlockIsolation,
+                                destinationTarget: blockedDestination,
+                                protocol: null,
+                                destinationPortRange: null));
+                    }
+                }
+
+                // Layer A (Defense-in-Depth): FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4 + FWPM_LAYER_INBOUND_TRANSPORT_V4 (sandbox -> host).
                 foreach (Guid inboundLayer in s_hostInboundLayers)
                 {
-                    // Weight 15: Permit gateway DNS (UDP 53 and TCP 53) and DHCP renewals (UDP 67).
+                    // Weight 15: Permit gateway DNS (UDP 53 and TCP 53) and DHCP (UDP 67 to gateway or broadcast only).
                     newFilterIds.Add(
                         AddHostInboundFilter(
                             rawHandle,
@@ -276,12 +473,25 @@ public sealed partial class WfpIsolationManager : IDisposable
                         AddHostInboundFilter(
                             rawHandle,
                             inboundLayer,
-                            name: "Sandvisor Allow DHCP Server",
-                            description: $"Allow UDP/67 DHCP renewals from {sandboxSubnetCidr} (endpoint {endpointTag}).",
+                            name: "Sandvisor Allow DHCP Server (Gateway)",
+                            description: $"Allow UDP/67 DHCP renewals from {sandboxSubnetCidr} to gateway {gatewayIpv4} (endpoint {endpointTag}).",
                             actionType: FwpActionPermit,
                             weight: WeightAllowEssentialServices,
                             remoteSubnet: sandboxSubnet,
-                            localTarget: null,
+                            localTarget: gatewayHost,
+                            protocol: ProtocolUdp,
+                            localPortRange: new PortRange(DhcpServerPort, DhcpServerPort)));
+
+                    newFilterIds.Add(
+                        AddHostInboundFilter(
+                            rawHandle,
+                            inboundLayer,
+                            name: "Sandvisor Allow DHCP Server (Broadcast)",
+                            description: $"Allow UDP/67 broadcast DHCP requests from {sandboxSubnetCidr} (endpoint {endpointTag}).",
+                            actionType: FwpActionPermit,
+                            weight: WeightAllowEssentialServices,
+                            remoteSubnet: sandboxSubnet,
+                            localTarget: s_broadcastHost,
                             protocol: ProtocolUdp,
                             localPortRange: new PortRange(DhcpServerPort, DhcpServerPort)));
 
@@ -346,7 +556,7 @@ public sealed partial class WfpIsolationManager : IDisposable
                             localPortRange: null));
                 }
 
-                // Layer B: FWPM_LAYER_IPFORWARD_V4 (sandbox -> private LAN & peer sandbox subnets).
+                // Layer B (Defense-in-Depth): FWPM_LAYER_IPFORWARD_V4 (sandbox -> private LAN & peer sandbox subnets).
                 // Weight 12: Permit StandardNat whitelist IP destinations on the forwarding path.
                 var permittedForwardTargets = new HashSet<Ipv4Cidr>();
                 foreach (ParsedWhitelistEntry entry in whitelistEntries)
@@ -385,8 +595,7 @@ public sealed partial class WfpIsolationManager : IDisposable
                             destinationTarget: blockedDestination));
                 }
 
-                // Layer C: FWPM_LAYER_INBOUND_IPPACKET_V4 (pre-NAT L3 drop for guest -> host LAN IPs,
-                // because Windows ICS ipnat.sys SNATs traffic to host LAN IPs before transport/ALE layers).
+                // Layer C (Defense-in-Depth): FWPM_LAYER_INBOUND_IPPACKET_V4 (pre-NAT L3 drop for guest -> host LAN IPs).
                 // Gateway DNS/DHCP (gatewayHost) is deliberately excluded so guest DHCP/DNS is never interrupted.
                 foreach (Ipv4Cidr permittedTarget in permittedForwardTargets)
                 {
@@ -407,9 +616,8 @@ public sealed partial class WfpIsolationManager : IDisposable
                     }
                 }
 
-                IReadOnlyCollection<string> hostIpsForPreNat = hostIpv4Override ?? HcnNetworkManager.DetectHostIpv4Addresses();
                 var preNatBlockedHosts = new HashSet<Ipv4Cidr>();
-                foreach (string rawHostIp in hostIpsForPreNat)
+                foreach (string rawHostIp in hostIpsSnapshot)
                 {
                     if (TryParseIpv4Cidr(rawHostIp, out Ipv4Cidr hostCidr)
                         && hostCidr != gatewayHost
@@ -899,6 +1107,269 @@ public sealed partial class WfpIsolationManager : IDisposable
             (uint)conditionCount);
     }
 
+    private const int VSwitchIdUtf16ByteLength = 72; // 36 UTF-16LE chars for uppercase "D" GUID, no trailing NUL
+
+    internal static int EncodeVSwitchIdUtf16Bytes(Guid vSwitchId, Span<byte> destination)
+    {
+        // wfplwfs.sys matches FWPM_CONDITION_VSWITCH_ID against NDIS_SWITCH_PARAMETERS.SwitchName,
+        // which is an NDIS_IF_COUNTED_STRING containing the uppercase "D" GUID in UTF-16LE without trailing NUL.
+        string switchName = vSwitchId.ToString("D").ToUpperInvariant();
+        return Encoding.Unicode.GetBytes(switchName, destination);
+    }
+
+    private unsafe ulong AddVSwitchEthernetIpv6BlockFilter(
+        nint engineHandle,
+        Guid vSwitchId,
+        string name,
+        string description,
+        byte weight)
+    {
+        byte* switchIdBytes = stackalloc byte[VSwitchIdUtf16ByteLength];
+        int switchIdByteCount = EncodeVSwitchIdUtf16Bytes(vSwitchId, new Span<byte>(switchIdBytes, VSwitchIdUtf16ByteLength));
+        FwpByteBlob switchIdBlob = new()
+        {
+            Size = (uint)switchIdByteCount,
+            Data = (nint)switchIdBytes,
+        };
+
+        FwpmFilterCondition0* conditions = stackalloc FwpmFilterCondition0[3];
+        conditions[0] = new FwpmFilterCondition0
+        {
+            FieldKey = s_conditionVSwitchId,
+            MatchType = FwpMatchEqual,
+            ConditionValue = CreatePointerValue(FwpDataTypeByteBlob, (nint)(&switchIdBlob)),
+        };
+        conditions[1] = new FwpmFilterCondition0
+        {
+            FieldKey = s_conditionVSwitchSourceInterfaceType,
+            MatchType = FwpMatchEqual,
+            ConditionValue = CreateUint8Value(NdisSwitchNicTypeSynthetic),
+        };
+        conditions[2] = new FwpmFilterCondition0
+        {
+            FieldKey = s_conditionEtherType,
+            MatchType = FwpMatchEqual,
+            ConditionValue = CreateUint16Value(EtherTypeIpv6),
+        };
+
+        return AddFilterCore(
+            engineHandle,
+            s_layerIngressVSwitchEthernet,
+            name,
+            description,
+            FwpActionBlock,
+            weight,
+            conditions,
+            3);
+    }
+
+    private unsafe ulong AddVSwitchTransportV6BlockFilter(
+        nint engineHandle,
+        Guid vSwitchId,
+        string name,
+        string description,
+        byte weight)
+    {
+        byte* switchIdBytes = stackalloc byte[VSwitchIdUtf16ByteLength];
+        int switchIdByteCount = EncodeVSwitchIdUtf16Bytes(vSwitchId, new Span<byte>(switchIdBytes, VSwitchIdUtf16ByteLength));
+        FwpByteBlob switchIdBlob = new()
+        {
+            Size = (uint)switchIdByteCount,
+            Data = (nint)switchIdBytes,
+        };
+
+        FwpmFilterCondition0* conditions = stackalloc FwpmFilterCondition0[2];
+        conditions[0] = new FwpmFilterCondition0
+        {
+            FieldKey = s_conditionVSwitchId,
+            MatchType = FwpMatchEqual,
+            ConditionValue = CreatePointerValue(FwpDataTypeByteBlob, (nint)(&switchIdBlob)),
+        };
+        conditions[1] = new FwpmFilterCondition0
+        {
+            FieldKey = s_conditionVSwitchSourceInterfaceType,
+            MatchType = FwpMatchEqual,
+            ConditionValue = CreateUint8Value(NdisSwitchNicTypeSynthetic),
+        };
+
+        return AddFilterCore(
+            engineHandle,
+            s_layerIngressVSwitchTransportV6,
+            name,
+            description,
+            FwpActionBlock,
+            weight,
+            conditions,
+            2);
+    }
+
+    private unsafe ulong AddVSwitchTransportV4PortMappingReturnFilter(
+        nint engineHandle,
+        Guid vSwitchId,
+        string name,
+        string description,
+        byte weight,
+        Ipv4Cidr gatewayTarget,
+        byte protocol,
+        ushort sourcePort)
+    {
+        byte* switchIdBytes = stackalloc byte[VSwitchIdUtf16ByteLength];
+        int switchIdByteCount = EncodeVSwitchIdUtf16Bytes(vSwitchId, new Span<byte>(switchIdBytes, VSwitchIdUtf16ByteLength));
+        FwpByteBlob switchIdBlob = new()
+        {
+            Size = (uint)switchIdByteCount,
+            Data = (nint)switchIdBytes,
+        };
+
+        FwpV4AddrAndMask destinationAddrMask = new()
+        {
+            Addr = gatewayTarget.Address,
+            Mask = gatewayTarget.Mask,
+        };
+
+        FwpmFilterCondition0* conditions = stackalloc FwpmFilterCondition0[5];
+        conditions[0] = new FwpmFilterCondition0
+        {
+            FieldKey = s_conditionVSwitchId,
+            MatchType = FwpMatchEqual,
+            ConditionValue = CreatePointerValue(FwpDataTypeByteBlob, (nint)(&switchIdBlob)),
+        };
+        conditions[1] = new FwpmFilterCondition0
+        {
+            FieldKey = s_conditionVSwitchSourceInterfaceType,
+            MatchType = FwpMatchEqual,
+            ConditionValue = CreateUint8Value(NdisSwitchNicTypeSynthetic),
+        };
+        conditions[2] = new FwpmFilterCondition0
+        {
+            FieldKey = s_conditionIpDestinationAddress,
+            MatchType = FwpMatchEqual,
+            ConditionValue = CreatePointerValue(FwpDataTypeV4AddrMask, (nint)(&destinationAddrMask)),
+        };
+        conditions[3] = new FwpmFilterCondition0
+        {
+            FieldKey = s_conditionIpProtocol,
+            MatchType = FwpMatchEqual,
+            ConditionValue = CreateUint8Value(protocol),
+        };
+        conditions[4] = new FwpmFilterCondition0
+        {
+            FieldKey = s_conditionIpSourcePort,
+            MatchType = FwpMatchEqual,
+            ConditionValue = CreateUint16Value(sourcePort),
+        };
+
+        return AddFilterCore(
+            engineHandle,
+            s_layerIngressVSwitchTransportV4,
+            name,
+            description,
+            FwpActionPermit,
+            weight,
+            conditions,
+            5);
+    }
+
+    private unsafe ulong AddVSwitchTransportV4Filter(
+        nint engineHandle,
+        Guid vSwitchId,
+        string name,
+        string description,
+        uint actionType,
+        byte weight,
+        Ipv4Cidr destinationTarget,
+        byte? protocol,
+        PortRange? destinationPortRange)
+    {
+        byte* switchIdBytes = stackalloc byte[VSwitchIdUtf16ByteLength];
+        int switchIdByteCount = EncodeVSwitchIdUtf16Bytes(vSwitchId, new Span<byte>(switchIdBytes, VSwitchIdUtf16ByteLength));
+        FwpByteBlob switchIdBlob = new()
+        {
+            Size = (uint)switchIdByteCount,
+            Data = (nint)switchIdBytes,
+        };
+
+        FwpV4AddrAndMask destinationAddrMask = new()
+        {
+            Addr = destinationTarget.Address,
+            Mask = destinationTarget.Mask,
+        };
+
+        FwpRange0 portRangeStruct = default;
+        if (destinationPortRange.HasValue && destinationPortRange.Value.Low != destinationPortRange.Value.High)
+        {
+            portRangeStruct = new FwpRange0
+            {
+                ValueLow = CreateUint16Value(destinationPortRange.Value.Low),
+                ValueHigh = CreateUint16Value(destinationPortRange.Value.High),
+            };
+        }
+
+        FwpmFilterCondition0* conditions = stackalloc FwpmFilterCondition0[5];
+        int conditionCount = 0;
+
+        conditions[conditionCount++] = new FwpmFilterCondition0
+        {
+            FieldKey = s_conditionVSwitchId,
+            MatchType = FwpMatchEqual,
+            ConditionValue = CreatePointerValue(FwpDataTypeByteBlob, (nint)(&switchIdBlob)),
+        };
+        conditions[conditionCount++] = new FwpmFilterCondition0
+        {
+            FieldKey = s_conditionVSwitchSourceInterfaceType,
+            MatchType = FwpMatchEqual,
+            ConditionValue = CreateUint8Value(NdisSwitchNicTypeSynthetic),
+        };
+        conditions[conditionCount++] = new FwpmFilterCondition0
+        {
+            FieldKey = s_conditionIpDestinationAddress,
+            MatchType = FwpMatchEqual,
+            ConditionValue = CreatePointerValue(FwpDataTypeV4AddrMask, (nint)(&destinationAddrMask)),
+        };
+
+        if (protocol.HasValue)
+        {
+            conditions[conditionCount++] = new FwpmFilterCondition0
+            {
+                FieldKey = s_conditionIpProtocol,
+                MatchType = FwpMatchEqual,
+                ConditionValue = CreateUint8Value(protocol.Value),
+            };
+        }
+
+        if (destinationPortRange.HasValue)
+        {
+            if (destinationPortRange.Value.Low == destinationPortRange.Value.High)
+            {
+                conditions[conditionCount++] = new FwpmFilterCondition0
+                {
+                    FieldKey = s_conditionIpDestinationPort,
+                    MatchType = FwpMatchEqual,
+                    ConditionValue = CreateUint16Value(destinationPortRange.Value.Low),
+                };
+            }
+            else
+            {
+                conditions[conditionCount++] = new FwpmFilterCondition0
+                {
+                    FieldKey = s_conditionIpDestinationPort,
+                    MatchType = FwpMatchRange,
+                    ConditionValue = CreatePointerValue(FwpDataTypeRange, (nint)(&portRangeStruct)),
+                };
+            }
+        }
+
+        return AddFilterCore(
+            engineHandle,
+            s_layerIngressVSwitchTransportV4,
+            name,
+            description,
+            actionType,
+            weight,
+            conditions,
+            (uint)conditionCount);
+    }
+
     private unsafe ulong AddIpForwardFilter(
         nint engineHandle,
         string name,
@@ -1120,9 +1591,7 @@ public sealed partial class WfpIsolationManager : IDisposable
                 "TCP" => ProtocolTcp,
                 "UDP" => ProtocolUdp,
                 "ICMP" or "ICMPV4" => ProtocolIcmpV4,
-                _ => byte.TryParse(token, NumberStyles.None, CultureInfo.InvariantCulture, out byte numericProtocol)
-                    ? numericProtocol
-                    : null,
+                _ => null,
             };
 
             if (parsed.HasValue && !protocols.Contains(parsed))
@@ -1133,7 +1602,7 @@ public sealed partial class WfpIsolationManager : IDisposable
 
         if (protocols.Count == 0)
         {
-            return hasPortConstraint ? [ProtocolTcp, ProtocolUdp] : [null];
+            return [];
         }
 
         return protocols;
@@ -1154,6 +1623,11 @@ public sealed partial class WfpIsolationManager : IDisposable
         }
 
         string[] tokens = trimmed.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (tokens.Length == 0)
+        {
+            throw new ArgumentException($"Invalid empty port specification '{rawPorts}'.", nameof(rawPorts));
+        }
+
         foreach (string token in tokens)
         {
             int dashIndex = token.IndexOf('-', StringComparison.Ordinal);
@@ -1207,13 +1681,20 @@ public sealed partial class WfpIsolationManager : IDisposable
 
         for (int i = 0; i < addressTokens.Length; i++)
         {
-            if (!TryParseIpv4Cidr(addressTokens[i], out _))
+            if (!TryParseIpv4Cidr(addressTokens[i], out Ipv4Cidr parsedCidr))
             {
                 errorMessage = $"Invalid IPv4 address or CIDR '{addressTokens[i]}'. Only IPv4 addresses/CIDRs are supported in NAT allowlist rules.";
                 return false;
             }
+
+            if (parsedCidr.PrefixLength == 0)
+            {
+                errorMessage = $"Wildcard prefix '{addressTokens[i]}' (0.0.0.0/0) is not permitted in NAT allowlist rules.";
+                return false;
+            }
         }
 
+        bool hasIcmp = false;
         if (!string.IsNullOrWhiteSpace(protocol))
         {
             string normalizedProto = protocol.Trim().ToUpperInvariant();
@@ -1229,7 +1710,13 @@ public sealed partial class WfpIsolationManager : IDisposable
                 for (int i = 0; i < protoTokens.Length; i++)
                 {
                     string token = protoTokens[i];
-                    if (token is not ("TCP" or "UDP" or "ICMP" or "ICMPV4"))
+                    if (token is "ICMP" or "ICMPV4")
+                    {
+                        hasIcmp = true;
+                        continue;
+                    }
+
+                    if (token is not ("TCP" or "UDP"))
                     {
                         errorMessage = $"Invalid protocol '{token}'. Valid values: tcp, udp, both, icmp, any.";
                         return false;
@@ -1238,11 +1725,12 @@ public sealed partial class WfpIsolationManager : IDisposable
             }
         }
 
+        List<PortRange> parsedPorts = [];
         if (!string.IsNullOrWhiteSpace(remotePorts))
         {
             try
             {
-                _ = ParsePortRanges(remotePorts);
+                parsedPorts = ParsePortRanges(remotePorts);
             }
             catch (ArgumentException ex)
             {
@@ -1251,7 +1739,228 @@ public sealed partial class WfpIsolationManager : IDisposable
             }
         }
 
+        if (hasIcmp && parsedPorts.Count > 0)
+        {
+            errorMessage = "ICMP allowlist rules cannot specify port numbers. Use '*' or leave ports empty.";
+            return false;
+        }
+
         return true;
+    }
+
+    public static bool TryValidatePortMappingRule(PortMappingRule? rule, out string? errorMessage)
+    {
+        errorMessage = null;
+        if (rule is null)
+        {
+            errorMessage = "Port mapping rule cannot be null.";
+            return false;
+        }
+
+        string normalizedProto = rule.Protocol?.Trim().ToUpperInvariant() ?? string.Empty;
+        if (normalizedProto is not ("TCP" or "UDP"))
+        {
+            errorMessage = $"Invalid port mapping protocol '{rule.Protocol}'. Valid values: TCP, UDP.";
+            return false;
+        }
+
+        if (rule.InternalPort == 0 || rule.ExternalPort == 0)
+        {
+            errorMessage = "Port mapping ports must be between 1 and 65535.";
+            return false;
+        }
+
+        return true;
+    }
+
+    public static bool TryValidateNetworkProfile(NetworkProfileConfig? config, out string? errorMessage)
+    {
+        errorMessage = null;
+        if (config is null)
+        {
+            errorMessage = "Network profile configuration is required.";
+            return false;
+        }
+
+        if (!Enum.IsDefined(config.Mode))
+        {
+            errorMessage = $"Unsupported network isolation mode '{config.Mode}'.";
+            return false;
+        }
+
+        if (config.WhitelistRules is { Count: > 0 } whitelistRules)
+        {
+            if (whitelistRules.Count > MaxWhitelistRulesPerProfile)
+            {
+                errorMessage = $"NAT allowlist cannot exceed {MaxWhitelistRulesPerProfile} rules.";
+                return false;
+            }
+
+            int expandedFilterCount = 0;
+            for (int i = 0; i < whitelistRules.Count; i++)
+            {
+                NetworkWhitelistRule? rule = whitelistRules[i];
+                if (rule is null)
+                {
+                    errorMessage = "NAT allowlist cannot contain null rules.";
+                    return false;
+                }
+
+                if (!TryValidateWhitelistRule(rule.RemoteAddressPrefix, rule.Protocol, rule.RemotePorts, out errorMessage))
+                {
+                    return false;
+                }
+
+                int ruleExpanded = CountExpandedFiltersForValidRule(rule);
+                expandedFilterCount += ruleExpanded;
+                if (expandedFilterCount > MaxExpandedWfpWhitelistFilters)
+                {
+                    errorMessage = $"NAT allowlist expands to more than {MaxExpandedWfpWhitelistFilters} kernel firewall filters.";
+                    return false;
+                }
+            }
+        }
+
+        if (config.PortMappings is { Count: > 0 } portMappings)
+        {
+            if (portMappings.Count > MaxPortMappingsPerProfile)
+            {
+                errorMessage = $"NAT port mappings cannot exceed {MaxPortMappingsPerProfile} rules.";
+                return false;
+            }
+
+            for (int i = 0; i < portMappings.Count; i++)
+            {
+                if (!TryValidatePortMappingRule(portMappings[i], out errorMessage))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    public static NetworkProfileConfig SanitizeNetworkProfileForLoad(NetworkProfileConfig? config)
+    {
+        if (config is null)
+        {
+            return new NetworkProfileConfig(NetworkIsolationMode.AirGapped);
+        }
+
+        NetworkIsolationMode safeMode = Enum.IsDefined(config.Mode)
+            ? config.Mode
+            : NetworkIsolationMode.AirGapped;
+
+        IReadOnlyList<NetworkWhitelistRule>? safeWhitelist = config.WhitelistRules;
+        bool whitelistChanged = false;
+        if (config.WhitelistRules is { Count: > 0 } rawWhitelist)
+        {
+            List<NetworkWhitelistRule>? cleaned = null;
+            int expandedCount = 0;
+            for (int i = 0; i < rawWhitelist.Count; i++)
+            {
+                NetworkWhitelistRule? rule = rawWhitelist[i];
+                bool keep = rule is not null
+                    && (cleaned?.Count ?? i) < MaxWhitelistRulesPerProfile
+                    && TryValidateWhitelistRule(rule.RemoteAddressPrefix, rule.Protocol, rule.RemotePorts, out _);
+
+                int ruleExpanded = 0;
+                if (keep)
+                {
+                    ruleExpanded = CountExpandedFiltersForValidRule(rule!);
+                    if (expandedCount + ruleExpanded > MaxExpandedWfpWhitelistFilters)
+                    {
+                        keep = false;
+                    }
+                }
+
+                if (!keep)
+                {
+                    if (cleaned is null)
+                    {
+                        cleaned = new List<NetworkWhitelistRule>(rawWhitelist.Count);
+                        for (int j = 0; j < i; j++)
+                        {
+                            cleaned.Add(rawWhitelist[j]);
+                        }
+                    }
+
+                    whitelistChanged = true;
+                    continue;
+                }
+
+                expandedCount += ruleExpanded;
+                cleaned?.Add(rule!);
+            }
+
+            if (cleaned is not null)
+            {
+                safeWhitelist = cleaned;
+            }
+        }
+
+        IReadOnlyList<PortMappingRule>? safePortMappings = config.PortMappings;
+        bool mappingsChanged = false;
+        if (config.PortMappings is { Count: > 0 } rawMappings)
+        {
+            List<PortMappingRule>? cleaned = null;
+            for (int i = 0; i < rawMappings.Count; i++)
+            {
+                PortMappingRule? mapping = rawMappings[i];
+                bool keep = (cleaned?.Count ?? i) < MaxPortMappingsPerProfile
+                    && TryValidatePortMappingRule(mapping, out _);
+
+                if (!keep)
+                {
+                    if (cleaned is null)
+                    {
+                        cleaned = new List<PortMappingRule>(rawMappings.Count);
+                        for (int j = 0; j < i; j++)
+                        {
+                            cleaned.Add(rawMappings[j]);
+                        }
+                    }
+
+                    mappingsChanged = true;
+                    continue;
+                }
+
+                cleaned?.Add(mapping!);
+            }
+
+            if (cleaned is not null)
+            {
+                safePortMappings = cleaned;
+            }
+        }
+
+        if (safeMode == config.Mode && !whitelistChanged && !mappingsChanged)
+        {
+            return config;
+        }
+
+        return config with
+        {
+            Mode = safeMode,
+            WhitelistRules = safeWhitelist,
+            PortMappings = safePortMappings,
+        };
+    }
+
+    private static int CountExpandedFiltersForValidRule(NetworkWhitelistRule rule)
+    {
+        List<Ipv4Cidr> targets = ParseIpv4CidrList(rule.RemoteAddressPrefix);
+        List<PortRange> portRanges = ParsePortRanges(rule.RemotePorts);
+        List<byte?> protocols = ParseProtocols(rule.Protocol, hasPortConstraint: portRanges.Count > 0);
+        int perTarget = 0;
+        for (int i = 0; i < protocols.Count; i++)
+        {
+            bool supportsPorts = protocols[i] is null or ProtocolTcp or ProtocolUdp;
+            perTarget += supportsPorts && portRanges.Count > 0 ? portRanges.Count : 1;
+        }
+
+        return targets.Count * Math.Max(1, perTarget);
     }
 
     internal static bool TryParseIpv4Cidr(string rawValue, out Ipv4Cidr cidr)
