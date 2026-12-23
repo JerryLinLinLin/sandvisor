@@ -1,0 +1,467 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Class="Sandvisor.App.Views.AgentSkillModalView"
+             x:DataType="vm:AgentSkillModalViewModel"
+             HorizontalAlignment="Stretch"
+             VerticalAlignment="Center">
+
+  <UserControl.Styles>
+    <!-- Strictly view-scoped styles (never mutates shared Sandvisor.UI themes) -->
+    <Style Selector="Border.AgentSkillHarnessRow">
+      <Setter Property="Padding" Value="9,7" />
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="BorderBrush" Value="Transparent" />
+      <Setter Property="Cursor" Value="Hand" />
+    </Style>
+    <Style Selector="Border.AgentSkillHarnessRow:focus-visible">
+      <Setter Property="BorderBrush" Value="{DynamicResource AccentTextBrush}" />
+    </Style>
+    <Style Selector="Border.AgentSkillHarnessRow:pointerover">
+      <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+    </Style>
+    <Style Selector="Border.AgentSkillHarnessRow.SharedHighlight">
+      <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+    </Style>
+    <Style Selector="Border.AgentSkillHarnessRow.DisabledRow">
+      <Setter Property="Opacity" Value="0.55" />
+      <Setter Property="Cursor" Value="Arrow" />
+    </Style>
+    <Style Selector="Button.AgentSkillDiscloseBtn">
+      <Setter Property="Height" Value="30" />
+      <Setter Property="Padding" Value="10,0" />
+      <Setter Property="CornerRadius" Value="6" />
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="FontWeight" Value="Medium" />
+    </Style>
+    <Style Selector="Button.AgentSkillDiscloseBtn:pointerover">
+      <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+    </Style>
+    <Style Selector="Button.AgentSkillDiscloseBtn TextBlock">
+      <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+    </Style>
+    <Style Selector="TextBlock.AgentSkillStatusText">
+      <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}" />
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="Foreground" Value="{DynamicResource InkMutedBrush}" />
+    </Style>
+    <Style Selector="TextBlock.AgentSkillStatusText.Installed">
+      <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+    </Style>
+    <Style Selector="TextBlock.AgentSkillStatusText.Warn">
+      <Setter Property="Foreground" Value="{DynamicResource DotWarnBrush}" />
+    </Style>
+  </UserControl.Styles>
+
+  <Border x:Name="AgentSkillModalCard"
+          Classes="ModalCard"
+          Focusable="True"
+          HorizontalAlignment="Stretch"
+          MaxWidth="544"
+          MaxHeight="590"
+          CornerRadius="12"
+          Background="{DynamicResource MainBgBrush}"
+          BorderBrush="{DynamicResource PopBorderBrush}"
+          BorderThickness="1"
+          BoxShadow="0 16 40 -8 #380F172A"
+          ClipToBounds="True">
+    <Grid RowDefinitions="54,Auto,*,54">
+      <!-- HEADER (54px) -->
+      <Border Grid.Row="0"
+              Height="54"
+              Padding="20,0,14,0"
+              CornerRadius="11,11,0,0"
+              Background="{DynamicResource MainBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,0,0,1">
+        <Grid ColumnDefinitions="Auto,*,Auto" VerticalAlignment="Center">
+          <controls:SvgIcon Grid.Column="0"
+                            Kind="Cable"
+                            IconSize="17"
+                            Foreground="{DynamicResource AccentTextBrush}"
+                            Margin="0,0,9,0"
+                            VerticalAlignment="Center" />
+          <TextBlock Grid.Column="1"
+                     Text="{Binding AgentSkillModalTitle, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="14.5"
+                     FontWeight="SemiBold"
+                     TextTrimming="CharacterEllipsis"
+                     VerticalAlignment="Center" />
+          <Button x:Name="AgentSkillModalCloseButton"
+                  Grid.Column="2"
+                  Classes="IconBtn"
+                  IsEnabled="{Binding CanInteract}"
+                  Command="{Binding CancelCommand}"
+                  ToolTip.Tip="{Binding CommonClose, Source={x:Static loc:Loc.Instance}}">
+            <controls:SvgIcon Kind="Close" IconSize="15" />
+          </Button>
+        </Grid>
+      </Border>
+
+      <!-- SCOPE + SEARCH TOOLBAR -->
+      <Border Grid.Row="1"
+              Padding="20,12"
+              Background="{DynamicResource SubtleBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,0,0,1">
+        <StackPanel Spacing="10">
+          <!-- Scope Segmented Switch + Hover InfoTip (Project Mode) + Select Detected -->
+          <Grid ColumnDefinitions="Auto,*,Auto">
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+              <Border Classes="SegTrack" IsEnabled="{Binding CanInteract}">
+                <StackPanel Orientation="Horizontal" Spacing="2">
+                  <Button x:Name="AgentSkillScopeGlobalButton"
+                          Classes="SegBtn"
+                          Classes.Active="{Binding IsGlobalScope}"
+                          Command="{Binding SetGlobalScopeCommand}"
+                          Content="{Binding AgentSkillScopeGlobal, Source={x:Static loc:Loc.Instance}}" />
+                  <Button x:Name="AgentSkillScopeProjectButton"
+                          Classes="SegBtn"
+                          Classes.Active="{Binding IsProjectScope}"
+                          Command="{Binding SetProjectScopeCommand}"
+                          Content="{Binding AgentSkillScopeProject, Source={x:Static loc:Loc.Instance}}" />
+                </StackPanel>
+              </Border>
+              <controls:InfoTip x:Name="AgentSkillProjectScopeInfoTip"
+                                IsVisible="{Binding IsProjectScope}"
+                                Tip="{Binding AgentSkillSharedPathTip, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+
+            <Button x:Name="AgentSkillSelectDetectedButton"
+                    Grid.Column="2"
+                    Classes="BtnQuietLink"
+                    Height="26"
+                    Padding="6,0"
+                    IsVisible="{Binding HasDetectedForQuickSelect}"
+                    IsEnabled="{Binding CanInteract}"
+                    Command="{Binding SelectDetectedCommand}"
+                    Content="{Binding SelectDetectedText}" />
+          </Grid>
+
+          <!-- Project Folder Picker Row (Project Scope Only — Zero Inline Helper Paragraph) -->
+          <Grid ColumnDefinitions="*,8,Auto"
+                IsVisible="{Binding IsProjectScope}">
+            <Border Grid.Column="0"
+                    Height="30"
+                    Padding="9,0"
+                    CornerRadius="7"
+                    Background="{DynamicResource MainBgBrush}"
+                    BorderBrush="{DynamicResource LineBrush}"
+                    BorderThickness="1">
+              <Grid ColumnDefinitions="Auto,*" ColumnSpacing="7" VerticalAlignment="Center">
+                <controls:SvgIcon Grid.Column="0"
+                                  Kind="Folder"
+                                  IconSize="14"
+                                  Foreground="{DynamicResource InkMutedBrush}"
+                                  VerticalAlignment="Center" />
+                <TextBlock x:Name="AgentSkillProjectDirText"
+                           Grid.Column="1"
+                           Text="{Binding ProjectDirectoryDisplay}"
+                           FontFamily="{StaticResource MonoFontFamily}"
+                           FontSize="12"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+              </Grid>
+            </Border>
+            <Button x:Name="AgentSkillBrowseProjectButton"
+                    Grid.Column="2"
+                    Classes="BtnSecondary Compact"
+                    Height="30"
+                    IsEnabled="{Binding CanInteract}"
+                    Click="OnBrowseProjectFolderClick"
+                    Content="{Binding AgentSkillBrowseFolderButton, Source={x:Static loc:Loc.Instance}}" />
+          </Grid>
+
+          <!-- Filter Search Box -->
+          <Border Classes="SearchBoxShell"
+                  Background="{DynamicResource MainBgBrush}">
+            <Grid ColumnDefinitions="Auto,*,Auto">
+              <controls:SvgIcon Grid.Column="0"
+                                Kind="Search"
+                                IconSize="13.5"
+                                Margin="9,0,6,0"
+                                Foreground="{DynamicResource InkMutedBrush}"
+                                VerticalAlignment="Center" />
+              <TextBox x:Name="AgentSkillSearchTextBox"
+                       Grid.Column="1"
+                       Classes="SearchInnerInput"
+                       Text="{Binding SearchQuery}"
+                       PlaceholderText="{Binding AgentSkillSearchPlaceholder, Source={x:Static loc:Loc.Instance}}" />
+              <Button x:Name="AgentSkillSearchClearButton"
+                      Grid.Column="2"
+                      Classes="SearchClearBtn"
+                      Margin="4,0,6,0"
+                      IsVisible="{Binding HasSearchQuery}"
+                      Command="{Binding ClearSearchCommand}"
+                      ToolTip.Tip="{Binding SettingsSearchClearTooltip, Source={x:Static loc:Loc.Instance}}">
+                <controls:SvgIcon Kind="Close" IconSize="11.5" />
+              </Button>
+            </Grid>
+          </Border>
+        </StackPanel>
+      </Border>
+
+      <!-- HARNESS CHECKLIST BODY -->
+      <ScrollViewer x:Name="AgentSkillListScrollViewer"
+                    Grid.Row="2"
+                    HorizontalScrollBarVisibility="Disabled"
+                    VerticalScrollBarVisibility="Auto">
+        <Border Padding="14,10,14,12">
+          <StackPanel Spacing="8">
+            <!-- Group 1: Detected / Installed -->
+            <StackPanel IsVisible="{Binding HasDetectedItems}" Spacing="2">
+              <TextBlock Text="{Binding DetectedHeaderText}"
+                         FontSize="11.5"
+                         FontWeight="SemiBold"
+                         Foreground="{DynamicResource InkMutedBrush}"
+                         Margin="10,2,0,4" />
+              <ItemsControl x:Name="AgentSkillDetectedList"
+                            ItemsSource="{Binding DetectedItems}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="vm:AgentSkillHarnessItemViewModel">
+                    <Border Classes="AgentSkillHarnessRow"
+                            Classes.SharedHighlight="{Binding IsSharedHighlighted}"
+                            Classes.DisabledRow="{Binding !CanToggle}"
+                            Focusable="{Binding CanToggle}"
+                            PointerPressed="OnHarnessRowPointerPressed"
+                            KeyDown="OnHarnessRowKeyDown">
+                      <Grid ColumnDefinitions="Auto,Auto,*,Auto" ColumnSpacing="10">
+                        <CheckBox Grid.Column="0"
+                                  IsChecked="{Binding IsSelected, Mode=OneWay}"
+                                  IsEnabled="{Binding CanToggle}"
+                                  IsHitTestVisible="False"
+                                  Focusable="False"
+                                  VerticalAlignment="Center" />
+                        <controls:AgentHarnessIcon Grid.Column="1"
+                                                   HarnessId="{Binding HarnessId}"
+                                                   BoxSize="28"
+                                                   IconSize="17"
+                                                   BoxCornerRadius="7"
+                                                   VerticalAlignment="Center" />
+                        <StackPanel Grid.Column="2" Spacing="1" VerticalAlignment="Center">
+                          <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                            <TextBlock Text="{Binding DisplayName}"
+                                       FontSize="13"
+                                       FontWeight="Medium"
+                                       TextTrimming="CharacterEllipsis"
+                                       VerticalAlignment="Center" />
+                            <controls:InfoTip IsVisible="{Binding HasInfoTip}"
+                                              Tip="{Binding InfoTipText}"
+                                              PointerPressed="OnInfoTipPointerPressed" />
+                          </StackPanel>
+                          <TextBlock Text="{Binding DisplayPath}"
+                                     FontFamily="{StaticResource MonoFontFamily}"
+                                     FontSize="11.5"
+                                     Foreground="{DynamicResource InkMutedBrush}"
+                                     TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="3"
+                                    Orientation="Horizontal"
+                                    Spacing="6"
+                                    VerticalAlignment="Center">
+                          <Ellipse Classes="StatusDot"
+                                   Classes.On="{Binding IsDotOn}"
+                                   Classes.Warn="{Binding IsDotWarn}"
+                                   Classes.Danger="{Binding IsDotDanger}"
+                                   IsVisible="{Binding HasStatusDot}"
+                                   VerticalAlignment="Center" />
+                          <TextBlock Classes="AgentSkillStatusText"
+                                     Classes.Installed="{Binding IsInstalled}"
+                                     Classes.Warn="{Binding IsWarningStatusText}"
+                                     Text="{Binding StatusText}"
+                                     VerticalAlignment="Center" />
+                        </StackPanel>
+                      </Grid>
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+
+            <!-- Group 2: Other / Undetected -->
+            <StackPanel IsVisible="{Binding HasOtherItems}" Spacing="2">
+              <Button x:Name="AgentSkillToggleUndetectedButton"
+                      Classes="AgentSkillDiscloseBtn"
+                      IsVisible="{Binding ShowOtherToggle}"
+                      Command="{Binding ToggleShowUndetectedCommand}">
+                <Grid ColumnDefinitions="*,Auto" VerticalAlignment="Center">
+                  <TextBlock Grid.Column="0"
+                             Text="{Binding OtherToggleText}"
+                             VerticalAlignment="Center" />
+                  <Panel Grid.Column="1" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="ChevronDown"
+                                      IconSize="14"
+                                      Foreground="{DynamicResource AccentTextBrush}"
+                                      IsVisible="{Binding IsOtherListVisible}" />
+                    <controls:SvgIcon Kind="ChevronRight"
+                                      IconSize="14"
+                                      Foreground="{DynamicResource AccentTextBrush}"
+                                      IsVisible="{Binding !IsOtherListVisible}" />
+                  </Panel>
+                </Grid>
+              </Button>
+
+              <StackPanel Orientation="Horizontal"
+                          Spacing="5"
+                          Margin="10,2,0,4"
+                          IsVisible="{Binding ShowOtherSectionHeader}">
+                <TextBlock Text="{Binding OtherHeaderText}"
+                           FontSize="11.5"
+                           FontWeight="SemiBold"
+                           Foreground="{DynamicResource InkMutedBrush}"
+                           VerticalAlignment="Center" />
+                <controls:InfoTip IsVisible="{Binding ShowZeroDetectedInfoTip}"
+                                  Tip="{Binding AgentSkillNoneDetectedTip, Source={x:Static loc:Loc.Instance}}" />
+              </StackPanel>
+
+              <ItemsControl x:Name="AgentSkillOtherList"
+                            IsVisible="{Binding IsOtherListVisible}"
+                            ItemsSource="{Binding OtherItems}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="vm:AgentSkillHarnessItemViewModel">
+                    <Border Classes="AgentSkillHarnessRow"
+                            Classes.SharedHighlight="{Binding IsSharedHighlighted}"
+                            Classes.DisabledRow="{Binding !CanToggle}"
+                            Focusable="{Binding CanToggle}"
+                            PointerPressed="OnHarnessRowPointerPressed"
+                            KeyDown="OnHarnessRowKeyDown">
+                      <Grid ColumnDefinitions="Auto,Auto,*,Auto" ColumnSpacing="10">
+                        <CheckBox Grid.Column="0"
+                                  IsChecked="{Binding IsSelected, Mode=OneWay}"
+                                  IsEnabled="{Binding CanToggle}"
+                                  IsHitTestVisible="False"
+                                  Focusable="False"
+                                  VerticalAlignment="Center" />
+                        <controls:AgentHarnessIcon Grid.Column="1"
+                                                   HarnessId="{Binding HarnessId}"
+                                                   BoxSize="28"
+                                                   IconSize="17"
+                                                   BoxCornerRadius="7"
+                                                   VerticalAlignment="Center" />
+                        <StackPanel Grid.Column="2" Spacing="1" VerticalAlignment="Center">
+                          <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                            <TextBlock Text="{Binding DisplayName}"
+                                       FontSize="13"
+                                       FontWeight="Medium"
+                                       TextTrimming="CharacterEllipsis"
+                                       VerticalAlignment="Center" />
+                            <controls:InfoTip IsVisible="{Binding HasInfoTip}"
+                                              Tip="{Binding InfoTipText}"
+                                              PointerPressed="OnInfoTipPointerPressed" />
+                          </StackPanel>
+                          <TextBlock Text="{Binding DisplayPath}"
+                                     FontFamily="{StaticResource MonoFontFamily}"
+                                     FontSize="11.5"
+                                     Foreground="{DynamicResource InkMutedBrush}"
+                                     TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="3"
+                                    Orientation="Horizontal"
+                                    Spacing="6"
+                                    VerticalAlignment="Center">
+                          <Ellipse Classes="StatusDot"
+                                   Classes.On="{Binding IsDotOn}"
+                                   Classes.Warn="{Binding IsDotWarn}"
+                                   Classes.Danger="{Binding IsDotDanger}"
+                                   IsVisible="{Binding HasStatusDot}"
+                                   VerticalAlignment="Center" />
+                          <TextBlock Classes="AgentSkillStatusText"
+                                     Classes.Installed="{Binding IsInstalled}"
+                                     Classes.Warn="{Binding IsWarningStatusText}"
+                                     Text="{Binding StatusText}"
+                                     VerticalAlignment="Center" />
+                        </StackPanel>
+                      </Grid>
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+
+            <!-- Empty Search State -->
+            <TextBlock IsVisible="{Binding HasNoSearchMatches}"
+                       Text="{Binding AgentSkillNoMatches, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12.5"
+                       Foreground="{DynamicResource InkMutedBrush}"
+                       HorizontalAlignment="Center"
+                       Margin="0,28,0,28" />
+
+            <!-- Calm Inline Amber Overwrite Guard (Visible Only When Modified/Unmanaged Selected) -->
+            <Border x:Name="AgentSkillOverwriteGuard"
+                    IsVisible="{Binding ShowForceOverwriteOption}"
+                    Background="{DynamicResource WarnSoftBrush}"
+                    BorderBrush="{DynamicResource ToastWarningBorderBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="10,8"
+                    Margin="6,4,6,0">
+              <CheckBox x:Name="AgentSkillForceOverwriteCheckBox"
+                        IsChecked="{Binding ForceOverwriteModified}"
+                        IsEnabled="{Binding CanInteract}"
+                        Content="{Binding AgentSkillOverwriteCheckbox, Source={x:Static loc:Loc.Instance}}"
+                        Foreground="{DynamicResource DotWarnBrush}"
+                        FontSize="12" />
+            </Border>
+          </StackPanel>
+        </Border>
+      </ScrollViewer>
+
+      <!-- FOOTER (54px) -->
+      <Border Grid.Row="3"
+              Height="54"
+              Padding="20,0"
+              CornerRadius="0,0,11,11"
+              Background="{DynamicResource MainBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,1,0,0">
+        <Grid ColumnDefinitions="*,Auto" VerticalAlignment="Center">
+          <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+            <Panel Width="13" Height="13" IsVisible="{Binding IsApplying}" VerticalAlignment="Center">
+              <Ellipse Width="13"
+                       Height="13"
+                       Stroke="{DynamicResource LineStrongBrush}"
+                       StrokeThickness="1.7" />
+              <Arc Classes="OnboardingSpinner"
+                   Width="13"
+                   Height="13"
+                   StartAngle="0"
+                   SweepAngle="105"
+                   Stroke="{DynamicResource AccentTextBrush}"
+                   StrokeThickness="1.7"
+                   StrokeLineCap="Round" />
+            </Panel>
+            <TextBlock x:Name="AgentSkillDeltaSummaryText"
+                       Text="{Binding DeltaSummaryText}"
+                       FontSize="12"
+                       Foreground="{DynamicResource InkMutedBrush}"
+                       TextTrimming="CharacterEllipsis"
+                       VerticalAlignment="Center" />
+          </StackPanel>
+
+          <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+            <Button x:Name="AgentSkillCancelButton"
+                    Classes="BtnQuiet"
+                    IsEnabled="{Binding CanInteract}"
+                    Command="{Binding CancelCommand}"
+                    Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
+            <Button x:Name="AgentSkillApplyButton"
+                    Classes="BtnPrimary"
+                    IsEnabled="{Binding CanApply}"
+                    Command="{Binding ApplyCommand}"
+                    Content="{Binding PrimaryActionText}" />
+          </StackPanel>
+        </Grid>
+      </Border>
+    </Grid>
+  </Border>
+</UserControl>

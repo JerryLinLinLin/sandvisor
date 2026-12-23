@@ -60,6 +60,11 @@ Lucide Icons (interface and documentation SVG icon designs)
 - Copyright: Copyright (c) Lucide Contributors
 - Source: https://github.com/lucide-icons/lucide
 
+LobeHub Icons (AI agent harness vector logo geometry)
+- License: MIT License
+- Copyright: Copyright (c) LobeHub
+- Source: https://github.com/lobehub/lobe-icons
+
 ================================================================================
 2. Bundled Guest & Tunnel Components
 ================================================================================

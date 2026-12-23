@@ -1042,28 +1042,47 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         Assert.Contains("references/telemetry-and-forensics.md", bundleOut, StringComparison.Ordinal);
         Assert.Contains("references/security-and-isolation.md", bundleOut, StringComparison.Ordinal);
 
-        // 2. Global install into Antigravity & Claude Code.
+        // 2. Global install into Antigravity, Claude Code, and Devin (%APPDATA%\devin\skills).
         (int instExit, string instOut, string instErr) = await InvokeCliAsync(
-            ["skill", "install", "--agent", "antigravity", "--agent", "claude", "--scope", "global", "--json"],
+            ["skill", "install", "--agent", "antigravity", "--agent", "claude", "--agent", "devin", "--scope", "global", "--json"],
             (o, e) => MakeEnv(o, e));
         Assert.Equal(0, instExit);
         Assert.True(string.IsNullOrWhiteSpace(instErr), instErr);
 
         string agySkillDir = Path.Combine(userProfile, ".gemini", "config", "skills", "sandvisor");
         string claudeSkillDir = Path.Combine(userProfile, ".claude", "skills", "sandvisor");
+        string devinSkillDir = Path.Combine(userProfile, "AppData", "Roaming", "devin", "skills", "sandvisor");
         Assert.True(File.Exists(Path.Combine(agySkillDir, "SKILL.md")));
         Assert.True(File.Exists(Path.Combine(agySkillDir, ".sandvisor-skill.json")));
         Assert.True(File.Exists(Path.Combine(claudeSkillDir, "SKILL.md")));
+        Assert.True(File.Exists(Path.Combine(devinSkillDir, "SKILL.md")));
 
-        // 3. Canonical deduplication in project scope: universal + antigravity + codex -> ONE single write!
+        // Retired harness ID ('windsurf') is rejected cleanly while 2026 harnesses ('openclaw', 'cline', 'kilocode', 'kiro', 'trae') work.
+        Assert.Equal(CliExitCodes.UsageError, (await InvokeCliAsync(
+            ["skill", "install", "--agent", "windsurf", "--scope", "global", "--json"],
+            (o, e) => MakeEnv(o, e))).ExitCode);
+
+        (int newRosterExit, _, string newRosterErr) = await InvokeCliAsync(
+            ["skill", "install", "--agent", "openclaw", "--agent", "cline", "--agent", "kilocode", "--agent", "kiro", "--agent", "trae", "--scope", "global", "--json"],
+            (o, e) => MakeEnv(o, e));
+        Assert.Equal(0, newRosterExit);
+        Assert.True(string.IsNullOrWhiteSpace(newRosterErr), newRosterErr);
+        Assert.True(File.Exists(Path.Combine(userProfile, ".openclaw", "skills", "sandvisor", "SKILL.md")));
+        Assert.True(File.Exists(Path.Combine(userProfile, ".cline", "skills", "sandvisor", "SKILL.md")));
+        Assert.True(File.Exists(Path.Combine(userProfile, ".kilocode", "skills", "sandvisor", "SKILL.md")));
+        Assert.True(File.Exists(Path.Combine(userProfile, ".kiro", "skills", "sandvisor", "SKILL.md")));
+        Assert.True(File.Exists(Path.Combine(userProfile, ".trae", "skills", "sandvisor", "SKILL.md")));
+
+        // 3. Canonical deduplication in project scope: universal + antigravity + codex + openclaw -> ONE single write!
         (int projExit, string projOut, _) = await InvokeCliAsync(
-            ["skill", "install", "--agent", "universal", "--agent", "antigravity", "--agent", "codex", "--scope", "project", "--json"],
+            ["skill", "install", "--agent", "universal", "--agent", "antigravity", "--agent", "codex", "--agent", "openclaw", "--scope", "project", "--json"],
             (o, e) => MakeEnv(o, e));
         Assert.Equal(0, projExit);
         using (JsonDocument projDoc = JsonDocument.Parse(projOut))
         {
             Assert.Equal(1, projDoc.RootElement.GetProperty("data").GetProperty("count").GetInt32());
         }
+        Assert.True(File.Exists(Path.Combine(projectDir, ".agents", "skills", "sandvisor", "SKILL.md")));
 
         // 4. --dir does not double-nest when ending in 'sandvisor', and skill export omits .sandvisor-skill.json.
         string explicitSkillDir = Path.Combine(customExportDir, "sandvisor");

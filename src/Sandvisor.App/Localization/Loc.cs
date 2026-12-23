@@ -1054,6 +1054,36 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string CommonRenameConfirmTooltip => GetApp("Common.RenameConfirmTooltip");
     public string CommonRenameEmptyError => GetApp("Common.RenameEmptyError");
 
+    public string SettingsSectionIntegrations => GetApp("Settings.SectionIntegrations");
+    public string SettingsAgentSkillLabel => GetApp("Settings.AgentSkillLabel");
+    public string SettingsAgentSkillInstallTo => GetApp("Settings.AgentSkillInstallTo");
+    public string SettingsAgentSkillSummaryNone => GetApp("Settings.AgentSkillSummaryNone");
+    public string SettingsAgentSkillSummaryInstalledOne => GetApp("Settings.AgentSkillSummaryInstalledOne");
+    public string SettingsAgentSkillSummaryUpdateOne => GetApp("Settings.AgentSkillSummaryUpdateOne");
+    public string SettingsAgentSkillSummarySeparator => GetApp("Settings.AgentSkillSummarySeparator");
+    public string AgentSkillModalTitle => GetApp("AgentSkill.ModalTitle");
+    public string AgentSkillScopeGlobal => GetApp("AgentSkill.ScopeGlobal");
+    public string AgentSkillScopeProject => GetApp("AgentSkill.ScopeProject");
+    public string AgentSkillProjectFolderPlaceholder => GetApp("AgentSkill.ProjectFolderPlaceholder");
+    public string AgentSkillBrowseFolderButton => GetApp("AgentSkill.BrowseFolderButton");
+    public string AgentSkillBrowseFolderTitle => GetApp("AgentSkill.BrowseFolderTitle");
+    public string AgentSkillSearchPlaceholder => GetApp("AgentSkill.SearchPlaceholder");
+    public string AgentSkillHideUndetected => GetApp("AgentSkill.HideUndetected");
+    public string AgentSkillNoMatches => GetApp("AgentSkill.NoMatches");
+    public string AgentSkillSharedPathTip => GetApp("AgentSkill.SharedPathTip");
+    public string AgentSkillNoneDetectedTip => GetApp("AgentSkill.NoneDetectedTip");
+    public string AgentSkillDevinTip => GetApp("AgentSkill.DevinTip");
+    public string AgentSkillUniversalTip => GetApp("AgentSkill.UniversalTip");
+    public string AgentSkillStatusNotInstalled => GetApp("AgentSkill.StatusNotInstalled");
+    public string AgentSkillStatusModified => GetApp("AgentSkill.StatusModified");
+    public string AgentSkillStatusUnmanaged => GetApp("AgentSkill.StatusUnmanaged");
+    public string AgentSkillStatusInaccessible => GetApp("AgentSkill.StatusInaccessible");
+    public string AgentSkillOverwriteCheckbox => GetApp("AgentSkill.OverwriteCheckbox");
+    public string AgentSkillDeltaNone => GetApp("AgentSkill.DeltaNone");
+    public string AgentSkillApplyButton => GetApp("AgentSkill.ApplyButton");
+    public string AgentSkillToastTitle => GetApp("AgentSkill.ToastTitle");
+    public string AgentSkillInvalidProjectDirTitle => GetApp("AgentSkill.InvalidProjectDirTitle");
+
     public static bool HasAppKey(string? key) => AppStrings.HasKey(key);
 
     public static string GetApp(string key) => AppStrings.Get(key);

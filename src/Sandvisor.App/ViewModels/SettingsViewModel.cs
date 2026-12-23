@@ -14,6 +14,7 @@ using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Shell;
+using Sandvisor.Core.Skills;
 
 namespace Sandvisor.App.ViewModels;
 
@@ -70,7 +71,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         Action<string> showErrorDialog,
         IModernContextMenuService? contextMenuService = null,
         IAutoStartService? autoStartService = null,
-        IShellLanguagePreferenceService? shellLanguageService = null)
+        IShellLanguagePreferenceService? shellLanguageService = null,
+        Func<AgentSkillEnvironment>? agentSkillEnvironmentFactory = null)
     {
         _backend = backend;
         _refreshStateAsync = refreshStateAsync;
@@ -80,6 +82,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         _autoStartService = autoStartService ?? new AutoStartService();
         _shellLanguageService = shellLanguageService ?? ShellLanguagePreferenceService.NoOp;
         _installDirectory = AppContext.BaseDirectory;
+        SetAgentSkillEnvironmentFactory(agentSkillEnvironmentFactory);
 
         var languageOptions = new List<LanguageOptionItem>(SandvisorLocalizer.SupportedLanguages.Count + 1)
         {
@@ -765,6 +768,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(TemplateCustomNetworkButtonLabel));
         OnPropertyChanged(nameof(TemplateCustomNetworkButtonTooltip));
         RefreshUpdateLocalizedText();
+        RefreshAgentSkillLocalizedText();
         ApplySearchFilter();
     }
 
@@ -1594,7 +1598,13 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     private void ApplySearchFilter()
     {
-        Search.Apply(SearchQuery, ContextMenuSubtitle, DataRootPath, AppVersionDisplay, SettingsUpdatePrimaryTitle);
+        Search.Apply(
+            SearchQuery,
+            ContextMenuSubtitle,
+            DataRootPath,
+            AppVersionDisplay,
+            SettingsUpdatePrimaryTitle,
+            AgentSkillSummaryText);
     }
 
     internal static AppThemeMode ParseThemeMode(string? value)

@@ -59,7 +59,6 @@ namespace Sandvisor.Cli.Infrastructure;
 [JsonSerializable(typeof(CliSkillShowDto))]
 [JsonSerializable(typeof(CliSkillStatusDto))]
 [JsonSerializable(typeof(CliSkillOperationDto))]
-[JsonSerializable(typeof(SkillInstallManifest))]
 [JsonSerializable(typeof(CliExecResultDto))]
 [JsonSerializable(typeof(CliExecJobSummaryDto))]
 [JsonSerializable(typeof(IReadOnlyList<CliExecJobSummaryDto>))]

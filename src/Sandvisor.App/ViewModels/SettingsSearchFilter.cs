@@ -10,7 +10,7 @@ namespace Sandvisor.App.ViewModels;
 /// </summary>
 public sealed partial class SettingsSearchFilter : ObservableObject
 {
-    private const int TotalSettingsRowCount = 31;
+    private const int TotalSettingsRowCount = 32;
 
     // Section 1: General & Appearance
     [ObservableProperty] public partial bool ShowLanguage { get; set; } = true;
@@ -19,8 +19,12 @@ public sealed partial class SettingsSearchFilter : ObservableObject
     [ObservableProperty] public partial bool ShowToastPosition { get; set; } = true;
     [ObservableProperty] public partial bool ShowAnimations { get; set; } = true;
     [ObservableProperty] public partial bool ShowAutoStart { get; set; } = true;
-    [ObservableProperty] public partial bool ShowExplorerMenu { get; set; } = true;
     [ObservableProperty] public partial bool ShowSectionGeneral { get; set; } = true;
+
+    // Section 1B: Integrations
+    [ObservableProperty] public partial bool ShowAgentSkills { get; set; } = true;
+    [ObservableProperty] public partial bool ShowExplorerMenu { get; set; } = true;
+    [ObservableProperty] public partial bool ShowSectionIntegrations { get; set; } = true;
 
     // Section 2: Sandbox Defaults
     [ObservableProperty] public partial bool ShowDefaultLifecycle { get; set; } = true;
@@ -68,6 +72,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
 
     // First-visible section flags (keeps top spacing crisp when earlier sections are filtered out)
     [ObservableProperty] public partial bool IsGeneralFirstVisible { get; set; } = true;
+    [ObservableProperty] public partial bool IsIntegrationsFirstVisible { get; set; }
     [ObservableProperty] public partial bool IsSandboxDefaultsFirstVisible { get; set; }
     [ObservableProperty] public partial bool IsTemplateDefaultsFirstVisible { get; set; }
     [ObservableProperty] public partial bool IsBehaviorAnalysisFirstVisible { get; set; }
@@ -85,7 +90,8 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         string contextMenuSubtitle,
         string dataRootPath,
         string versionDisplay,
-        string? updateStatusTitle = null)
+        string? updateStatusTitle = null,
+        string? agentSkillSummary = null)
     {
         string trimmed = query?.Trim() ?? string.Empty;
         if (trimmed.Length == 0)
@@ -105,8 +111,17 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         ShowToastPosition = Matches(terms, secGeneral, loc.SettingsToastPositionLabel, $"{loc.SettingsToastPosBottomRight} {loc.SettingsToastPosTopRight} {loc.SettingsToastPosBottomLeft} {loc.SettingsToastPosTopLeft} toast notification position corner 通知 弹窗 位置");
         ShowAnimations = Matches(terms, secGeneral, loc.SettingsAnimationsLabel, $"{loc.SettingsAnimationsSub} animation transition motion 界面动画 过渡");
         ShowAutoStart = Matches(terms, secGeneral, loc.SettingsAutoStartLabel, $"{loc.SettingsAutoStartSub} startup autostart auto-start auto start sign in login tray boot 开机 自启 启动 托盘 登录 スタートアップ 自動起動 サインイン");
-        ShowExplorerMenu = Matches(terms, secGeneral, loc.SettingsExplorerMenuLabel, $"{contextMenuSubtitle} explorer context menu right click shell 资源管理器 右键菜单");
-        ShowSectionGeneral = ShowLanguage || ShowAppearance || ShowSidebarMica || ShowToastPosition || ShowAnimations || ShowAutoStart || ShowExplorerMenu;
+        ShowSectionGeneral = ShowLanguage || ShowAppearance || ShowSidebarMica || ShowToastPosition || ShowAnimations || ShowAutoStart;
+
+        // Section 1B: Integrations
+        string secIntegrations = $"{loc.SettingsSectionIntegrations} integrations integration 集成 整合 連携";
+        ShowAgentSkills = Matches(
+            terms,
+            secIntegrations,
+            $"{loc.SettingsAgentSkillLabel} {loc.SettingsAgentSkillInstallTo}",
+            $"{agentSkillSummary} ai agent skill skills harness claude cursor codex copilot antigravity gemini opencode devin windsurf openclaw cline kilocode kiro trae agents 技能 代理 エージェント スキル");
+        ShowExplorerMenu = Matches(terms, secIntegrations, loc.SettingsExplorerMenuLabel, $"{contextMenuSubtitle} explorer context menu right click shell 资源管理器 右键菜单 檔案總管 右鍵選單 エクスプローラー");
+        ShowSectionIntegrations = ShowAgentSkills || ShowExplorerMenu;
 
         // Section 2: Sandbox Defaults
         string secSandbox = $"{loc.SettingsSectionSandboxDefaults} sandbox defaults 新沙盒 默认配置";
@@ -186,6 +201,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         if (ShowToastPosition) { matches++; }
         if (ShowAnimations) { matches++; }
         if (ShowAutoStart) { matches++; }
+        if (ShowAgentSkills) { matches++; }
         if (ShowExplorerMenu) { matches++; }
         if (ShowDefaultLifecycle) { matches++; }
         if (ShowDefaultNetwork) { matches++; }
@@ -229,8 +245,11 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         ShowToastPosition = true;
         ShowAnimations = true;
         ShowAutoStart = true;
-        ShowExplorerMenu = true;
         ShowSectionGeneral = true;
+
+        ShowAgentSkills = true;
+        ShowExplorerMenu = true;
+        ShowSectionIntegrations = true;
 
         ShowDefaultLifecycle = true;
         ShowDefaultNetwork = true;
@@ -281,6 +300,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         bool seenFirst = false;
 
         IsGeneralFirstVisible = ClaimFirst(ShowSectionGeneral, ref seenFirst);
+        IsIntegrationsFirstVisible = ClaimFirst(ShowSectionIntegrations, ref seenFirst);
         IsSandboxDefaultsFirstVisible = ClaimFirst(ShowSectionSandboxDefaults, ref seenFirst);
         IsTemplateDefaultsFirstVisible = ClaimFirst(ShowSectionTemplateDefaults, ref seenFirst);
         IsBehaviorAnalysisFirstVisible = ClaimFirst(ShowSectionBehaviorAnalysis, ref seenFirst);

@@ -38,6 +38,7 @@ using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Software;
 using Sandvisor.Core.Shell;
+using Sandvisor.Core.Skills;
 using Sandvisor.Core.Storage;
 using Sandvisor.GuestAgent.Services;
 using Sandvisor.Tests.Helpers;
@@ -13707,7 +13708,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.True(searchHeader.IsEffectivelyVisible);
             Assert.False(emptyState.IsEffectivelyVisible);
             Assert.False(viewModel.Settings.HasSearchQuery);
-            Assert.Equal(31, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(32, viewModel.Settings.Search.MatchCount);
 
             if (!string.IsNullOrWhiteSpace(captureDir))
             {
@@ -13813,7 +13814,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             PumpUi(window);
             Assert.False(viewModel.Settings.HasSearchQuery);
             Assert.False(emptyState.IsEffectivelyVisible);
-            Assert.Equal(31, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(32, viewModel.Settings.Search.MatchCount);
             Assert.True(viewModel.Settings.Search.IsGeneralFirstVisible);
 
             // Ctrl+F focuses the search input cleanly.
@@ -16291,7 +16292,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(31, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(32, viewModel.Settings.Search.MatchCount);
 
             // 3. Privacy Policy button opens exact Policy 10.5.1 repository PRIVACY.md URL.
             string? openedUrl = null;
@@ -18172,6 +18173,377 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 if (Directory.Exists(tempDir))
                 {
                     Directory.Delete(tempDir, recursive: true);
+                }
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task SettingsIntegrationsAgentSkillModalEndToEnd()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"sandvisor-ui-skills-{Guid.NewGuid():N}");
+        string userProfile = Path.Combine(tempRoot, "profile");
+        string appData = Path.Combine(userProfile, "AppData", "Roaming");
+        string projectDir = Path.Combine(tempRoot, "demo-project");
+        Directory.CreateDirectory(userProfile);
+        Directory.CreateDirectory(appData);
+        Directory.CreateDirectory(projectDir);
+
+        // Seed detected directories & skill states strictly inside isolated temp directories (never touches host profile).
+        const string currentVersion = "1.5.0";
+        var skillEnv = new AgentSkillEnvironment(
+            userProfileDirectory: userProfile,
+            appDataDirectory: appData,
+            getEnvironmentVariable: static _ => null,
+            skillVersion: currentVersion);
+        EmbeddedSkillPackage currentSkill = SkillCatalog.GetSkill(null, currentVersion);
+        EmbeddedSkillPackage oldSkill = SkillCatalog.GetSkill(null, "1.4.0");
+
+        static void SeedGlobalSkill(AgentSkillEnvironment env, string harnessId, EmbeddedSkillPackage skill)
+        {
+            HarnessDefinition def = HarnessRegistry.All.Single(h => h.Id == harnessId);
+            IReadOnlyList<SkillInstallTarget> targets = SkillInstaller.DeduplicateTargets(
+                [def],
+                SkillInstallScope.Global,
+                env,
+                projectRoot: null,
+                skill.Name);
+            SkillInstaller.InstallToTarget(targets[0], skill, force: true, dryRun: false, writeManifest: true);
+        }
+
+        // Installed up-to-date: claude, cursor; outdated: antigravity; modified: openclaw; detected not installed: codex, devin.
+        SeedGlobalSkill(skillEnv, "claude", currentSkill);
+        SeedGlobalSkill(skillEnv, "cursor", currentSkill);
+        SeedGlobalSkill(skillEnv, "antigravity", oldSkill);
+        SeedGlobalSkill(skillEnv, "openclaw", currentSkill);
+        string openClawSkillMd = Path.Combine(userProfile, ".openclaw", "skills", "sandvisor", "SKILL.md");
+        await File.AppendAllTextAsync(openClawSkillMd, "\n# local user tweak\n");
+        Directory.CreateDirectory(Path.Combine(userProfile, ".codex"));
+        Directory.CreateDirectory(Path.Combine(appData, "devin"));
+
+        string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+
+        var backend = new RecordingBackendClient(CreateSeedState(SandvisorLocalizer.SimplifiedChineseLanguageCode));
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(
+            backend,
+            rail,
+            agentSkillEnvironmentFactory: () => skillEnv);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+
+            // 1. Navigate to Settings and verify Integrations section + mini LobeHub badges + Update all button.
+            viewModel.NavigateSettingsCommand.Execute(null);
+            await viewModel.Settings.RefreshAgentSkillSummaryAsync();
+            PumpUi(window);
+
+            SettingsView settingsView = FindSingleDescendant<SettingsView>(window);
+            Border agentSkillRow = Assert.IsType<Border>(settingsView.FindControl<Border>("AgentSkillSettingsRow"));
+            ToggleButton explorerToggle = Assert.IsType<ToggleButton>(settingsView.FindControl<ToggleButton>("ExplorerContextMenuToggle"));
+            Assert.True(agentSkillRow.IsEffectivelyVisible);
+            Assert.True(explorerToggle.IsEffectivelyVisible);
+
+            Assert.Equal(4, viewModel.Settings.InstalledAgentBadges.Count);
+            Assert.True(viewModel.Settings.HasInstalledAgentBadges);
+            Assert.False(viewModel.Settings.HasExtraInstalledAgentBadges);
+            Assert.True(viewModel.Settings.HasOutdatedAgentSkills);
+            Assert.True(viewModel.Settings.IsAgentSkillDotWarn);
+            Assert.False(viewModel.Settings.IsAgentSkillDotOn);
+            Assert.Contains("4", viewModel.Settings.AgentSkillSummaryText, StringComparison.Ordinal);
+
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                CaptureIfRequested(window, captureDir, "agent-skill-01-settings-row-zh-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "agent-skill-01-settings-row-zh-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "agent-skill-01-settings-row-en-light.png");
+
+                window.Width = 820;
+                window.Height = 560;
+                ScrollViewer settingsScroll = Assert.IsType<ScrollViewer>(settingsView.FindControl<ScrollViewer>("SettingsScrollViewer"));
+                settingsScroll.Offset = new Vector(0, 220);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "agent-skill-01-settings-row-compact-en-light.png", minWidth: 800, minHeight: 540);
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "agent-skill-01-settings-row-compact-en-dark.png", minWidth: 800, minHeight: 540);
+
+                settingsScroll.Offset = new Vector(0, 0);
+                window.Width = 1160;
+                window.Height = 700;
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+                PumpUi(window);
+            }
+
+            // 2. Settings search indexes Integrations, harness names, and Windsurf -> Devin successor keyword.
+            viewModel.Settings.SearchQuery = "windsurf";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowSectionIntegrations);
+            Assert.True(viewModel.Settings.Search.ShowAgentSkills);
+            Assert.True(viewModel.Settings.Search.IsIntegrationsFirstVisible);
+
+            viewModel.Settings.SearchQuery = "claude";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowAgentSkills);
+
+            viewModel.Settings.ClearSearchCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(32, viewModel.Settings.Search.MatchCount);
+
+            // 3. Direct "Update all (1)" updates outdated Antigravity in place and shows a properly formatted Status Toast.
+            await viewModel.Settings.UpdateAllAgentSkillsCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.False(viewModel.Settings.HasOutdatedAgentSkills);
+            Assert.Single(viewModel.Notifications);
+            Assert.Contains("Google Antigravity", viewModel.Notifications[0].Body, StringComparison.Ordinal);
+            Assert.Contains("v1.5.0", viewModel.Notifications[0].Body, StringComparison.Ordinal);
+            viewModel.Notifications.Clear();
+            PumpUi(window);
+
+            // 4. Open "Install to…" modal and verify detected/undetected groups, search, overwrite guard, and apply.
+            viewModel.Settings.OpenAgentSkillModalCommand.Execute(null);
+            await viewModel.AgentSkillModal.OpenAsync();
+            PumpUi(window);
+
+            Assert.True(viewModel.IsAgentSkillModalOpen);
+            AgentSkillModalView modalView = FindSingleDescendant<AgentSkillModalView>(window);
+            // 7 detected (claude, cursor, antigravity, gemini via shared ~/.gemini, openclaw, codex, devin) + 7 undetected.
+            Assert.Equal(7, viewModel.AgentSkillModal.DetectedItems.Count);
+            Assert.Equal(7, viewModel.AgentSkillModal.OtherItems.Count);
+            Assert.False(viewModel.AgentSkillModal.IsOtherListVisible);
+            Assert.True(viewModel.AgentSkillModal.ShowForceOverwriteOption);
+            Assert.False(viewModel.AgentSkillModal.ForceOverwriteModified);
+
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                CaptureIfRequested(window, captureDir, "agent-skill-02-modal-global-zh-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "agent-skill-02-modal-global-zh-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "agent-skill-02-modal-global-en-light.png");
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+                PumpUi(window);
+            }
+
+            // Expand all undetected tools so all 14 LobeHub Color + Lucide icons render and are verified.
+            viewModel.AgentSkillModal.ToggleShowUndetectedCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.AgentSkillModal.IsOtherListVisible);
+            var renderedHarnessIcons = modalView.GetVisualDescendants().OfType<AgentHarnessIcon>().ToList();
+            Assert.Equal(14, renderedHarnessIcons.Count);
+
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                ScrollViewer modalScroll = Assert.IsType<ScrollViewer>(modalView.FindControl<ScrollViewer>("AgentSkillListScrollViewer"));
+                modalScroll.Offset = new Vector(0, 460);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "agent-skill-03-modal-all-icons-zh-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "agent-skill-03-modal-all-icons-zh-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                modalScroll.Offset = new Vector(0, 0);
+                PumpUi(window);
+            }
+
+            // Search "windsurf" finds Devin via search keywords.
+            viewModel.AgentSkillModal.SearchQuery = "windsurf";
+            PumpUi(window);
+            Assert.Single(viewModel.AgentSkillModal.DetectedItems);
+            Assert.Equal("devin", viewModel.AgentSkillModal.DetectedItems[0].HarnessId);
+            Assert.Empty(viewModel.AgentSkillModal.OtherItems);
+
+            viewModel.AgentSkillModal.ClearSearchCommand.Execute(null);
+            PumpUi(window);
+
+            // Verify harness CheckBoxes are non-focusable (prevents Tab+Space desync) and row Border toggles cleanly via Space.
+            Border codexRowBorder = modalView.GetVisualDescendants()
+                .OfType<Border>()
+                .First(b => b.Classes.Contains("AgentSkillHarnessRow")
+                    && b.DataContext is AgentSkillHarnessItemViewModel h
+                    && h.HarnessId == "codex");
+            CheckBox codexCheckBox = codexRowBorder.GetVisualDescendants().OfType<CheckBox>().Single();
+            Assert.False(codexCheckBox.Focusable);
+            Assert.True(codexRowBorder.Focusable);
+
+            // Check Codex via Space key on row border, check Devin via command, opt into overwriting modified OpenClaw, and Apply.
+            AgentSkillHarnessItemViewModel codexItem = viewModel.AgentSkillModal.DetectedItems.Single(i => i.HarnessId == "codex");
+            AgentSkillHarnessItemViewModel devinItem = viewModel.AgentSkillModal.DetectedItems.Single(i => i.HarnessId == "devin");
+            AgentSkillHarnessItemViewModel openClawItem = viewModel.AgentSkillModal.DetectedItems.Single(i => i.HarnessId == "openclaw");
+            codexRowBorder.RaiseEvent(new KeyEventArgs
+            {
+                RoutedEvent = InputElement.KeyDownEvent,
+                Key = Key.Space,
+            });
+            Assert.True(codexItem.IsSelected);
+
+            // Re-invoking OpenAgentSkillModal while already open must NOT wipe unsaved selections.
+            viewModel.Settings.OpenAgentSkillModalCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(codexItem.IsSelected);
+
+            // Unchecking the only modified harness hides the overwrite guard and automatically disarms ForceOverwriteModified.
+            viewModel.AgentSkillModal.ForceOverwriteModified = true;
+            viewModel.AgentSkillModal.ToggleHarnessCommand.Execute(openClawItem);
+            PumpUi(window);
+            Assert.False(viewModel.AgentSkillModal.ShowForceOverwriteOption);
+            Assert.False(viewModel.AgentSkillModal.ForceOverwriteModified);
+            viewModel.AgentSkillModal.ToggleHarnessCommand.Execute(openClawItem);
+            PumpUi(window);
+            Assert.True(viewModel.AgentSkillModal.ShowForceOverwriteOption);
+            Assert.False(viewModel.AgentSkillModal.ForceOverwriteModified);
+
+            viewModel.AgentSkillModal.ToggleHarnessCommand.Execute(devinItem);
+            viewModel.AgentSkillModal.ForceOverwriteModified = true;
+            PumpUi(window);
+            Assert.True(viewModel.AgentSkillModal.CanApply);
+
+            await viewModel.AgentSkillModal.ApplyCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Assert.False(viewModel.IsAgentSkillModalOpen);
+            Assert.True(File.Exists(Path.Combine(userProfile, ".codex", "skills", "sandvisor", "SKILL.md")));
+            Assert.True(File.Exists(Path.Combine(appData, "devin", "skills", "sandvisor", "SKILL.md")));
+            Assert.DoesNotContain("local user tweak", await File.ReadAllTextAsync(openClawSkillMd), StringComparison.Ordinal);
+
+            // Settings row now reflects 6 installed tools: 4 mini badges + "+2" overflow + green On status dot + Status Toast.
+            Assert.Equal(4, viewModel.Settings.InstalledAgentBadges.Count);
+            Assert.True(viewModel.Settings.HasExtraInstalledAgentBadges);
+            Assert.Equal("+2", viewModel.Settings.ExtraInstalledAgentBadgesText);
+            Assert.True(viewModel.Settings.IsAgentSkillDotOn);
+            Assert.False(viewModel.Settings.IsAgentSkillDotWarn);
+            Assert.Single(viewModel.Notifications);
+            Assert.Contains("OpenAI Codex", viewModel.Notifications[0].Body, StringComparison.Ordinal);
+            Assert.Contains("Devin", viewModel.Notifications[0].Body, StringComparison.Ordinal);
+            Assert.Contains("OpenClaw", viewModel.Notifications[0].Body, StringComparison.Ordinal);
+
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                CaptureIfRequested(window, captureDir, "agent-skill-04-settings-applied-toast-zh-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "agent-skill-04-settings-applied-toast-zh-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+            }
+
+            // 5. Re-open modal in Project scope: verify non-sticky ShowUndetected on scope switch, hover InfoTip, invalid path rejection, shared-path sync & deduped write.
+            viewModel.Notifications.Clear();
+            viewModel.Settings.OpenAgentSkillModalCommand.Execute(null);
+            await viewModel.AgentSkillModal.OpenAsync();
+            await viewModel.AgentSkillModal.SetProjectScopeCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.True(viewModel.AgentSkillModal.IsOtherListVisible);
+            Assert.False(viewModel.AgentSkillModal.ShowUndetected);
+
+            // Returning to Global scope keeps undetected tools collapsed (non-sticky).
+            await viewModel.AgentSkillModal.SetGlobalScopeCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.False(viewModel.AgentSkillModal.ShowUndetected);
+            Assert.False(viewModel.AgentSkillModal.IsOtherListVisible);
+
+            await viewModel.AgentSkillModal.SetProjectScopeCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            modalView = FindSingleDescendant<AgentSkillModalView>(window);
+            InfoTip sharedPathTip = Assert.IsType<InfoTip>(modalView.FindControl<InfoTip>("AgentSkillProjectScopeInfoTip"));
+            Assert.True(sharedPathTip.IsEffectivelyVisible);
+            Assert.False(viewModel.AgentSkillModal.CanApply);
+
+            // Reject unsafe system folder cleanly without mutating ProjectDirectory.
+            await viewModel.AgentSkillModal.SetProjectDirectoryAsync(@"C:\Windows");
+            PumpUi(window);
+            Assert.False(viewModel.AgentSkillModal.HasProjectDirectory);
+            Assert.NotEmpty(viewModel.Notifications);
+            viewModel.Notifications.Clear();
+
+            // Select safe isolated project folder and toggle Antigravity -> Codex, OpenClaw, Universal all sync & highlight.
+            await viewModel.AgentSkillModal.SetProjectDirectoryAsync(projectDir);
+            PumpUi(window);
+            Assert.True(viewModel.AgentSkillModal.HasProjectDirectory);
+            Assert.Equal(14, viewModel.AgentSkillModal.OtherItems.Count);
+            Assert.True(viewModel.AgentSkillModal.IsOtherListVisible);
+
+            AgentSkillHarnessItemViewModel projAgy = viewModel.AgentSkillModal.OtherItems.Single(i => i.HarnessId == "antigravity");
+            AgentSkillHarnessItemViewModel projCodex = viewModel.AgentSkillModal.OtherItems.Single(i => i.HarnessId == "codex");
+            AgentSkillHarnessItemViewModel projOpenClaw = viewModel.AgentSkillModal.OtherItems.Single(i => i.HarnessId == "openclaw");
+            AgentSkillHarnessItemViewModel projUniversal = viewModel.AgentSkillModal.OtherItems.Single(i => i.HarnessId == "universal");
+
+            viewModel.AgentSkillModal.ToggleHarnessCommand.Execute(projAgy);
+            PumpUi(window);
+
+            Assert.True(projAgy.IsSelected);
+            Assert.True(projCodex.IsSelected);
+            Assert.True(projOpenClaw.IsSelected);
+            Assert.True(projUniversal.IsSelected);
+            Assert.True(projAgy.IsSharedHighlighted);
+            Assert.True(projCodex.IsSharedHighlighted);
+            Assert.True(projOpenClaw.IsSharedHighlighted);
+            Assert.True(projUniversal.IsSharedHighlighted);
+            Assert.Contains("1", viewModel.AgentSkillModal.DeltaSummaryText, StringComparison.Ordinal);
+
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                CaptureIfRequested(window, captureDir, "agent-skill-05-modal-project-scope-zh-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "agent-skill-05-modal-project-scope-zh-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+            }
+
+            await viewModel.AgentSkillModal.ApplyCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.False(viewModel.IsAgentSkillModalOpen);
+            Assert.True(File.Exists(Path.Combine(projectDir, ".agents", "skills", "sandvisor", "SKILL.md")));
+
+            // 6. Escape closes modal cleanly.
+            viewModel.Settings.OpenAgentSkillModalCommand.Execute(null);
+            await viewModel.AgentSkillModal.OpenAsync();
+            PumpUi(window);
+            Assert.True(viewModel.IsAgentSkillModalOpen);
+
+            window.RaiseEvent(new KeyEventArgs
+            {
+                RoutedEvent = InputElement.KeyDownEvent,
+                Key = Key.Escape,
+            });
+            PumpUi(window);
+            Assert.False(viewModel.IsAgentSkillModalOpen);
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
+            try
+            {
+                if (Directory.Exists(tempRoot))
+                {
+                    Directory.Delete(tempRoot, recursive: true);
                 }
             }
             catch (IOException)

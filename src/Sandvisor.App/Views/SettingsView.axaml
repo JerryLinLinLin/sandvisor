@@ -221,6 +221,97 @@
                                   IsChecked="{Binding EnableAutoStart}" />
                   </Grid>
                 </Border>
+              </StackPanel>
+            </Border>
+
+            <!-- SECTION 1B: INTEGRATIONS -->
+            <TextBlock Classes="SettingsSectionHeader"
+                       Classes.First="{Binding Search.IsIntegrationsFirstVisible}"
+                       IsVisible="{Binding Search.ShowSectionIntegrations}"
+                       Text="{Binding SettingsSectionIntegrations, Source={x:Static loc:Loc.Instance}}" />
+
+            <Border Classes="FlatListHeader"
+                    IsVisible="{Binding Search.ShowSectionIntegrations}">
+              <StackPanel Spacing="0">
+                <!-- AI Agent Skill Integration (Compact Row + Mini Installed Badges + Install to… Modal) -->
+                <Border x:Name="AgentSkillSettingsRow"
+                        Classes="PropRow"
+                        IsVisible="{Binding Search.ShowAgentSkills}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center" Margin="0,0,12,0">
+                      <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                        <TextBlock Classes="PropKey"
+                                   Text="{Binding SettingsAgentSkillLabel, Source={x:Static loc:Loc.Instance}}"
+                                   VerticalAlignment="Center" />
+                        <Ellipse Classes="StatusDot"
+                                 Classes.On="{Binding IsAgentSkillDotOn}"
+                                 Classes.Warn="{Binding IsAgentSkillDotWarn}"
+                                 Classes.Off="{Binding IsAgentSkillDotOff}"
+                                 VerticalAlignment="Center" />
+                      </StackPanel>
+                      <TextBlock x:Name="AgentSkillSummaryTextBlock"
+                                 Classes="PropSub"
+                                 Text="{Binding AgentSkillSummaryText}"
+                                 TextWrapping="Wrap" />
+                    </StackPanel>
+
+                    <StackPanel Grid.Column="1"
+                                Orientation="Horizontal"
+                                Spacing="8"
+                                VerticalAlignment="Center">
+                      <!-- Mini LobeHub Color Badges for Installed Harnesses (up to 4 + "+N") -->
+                      <StackPanel Orientation="Horizontal"
+                                  Spacing="4"
+                                  IsVisible="{Binding HasInstalledAgentBadges}"
+                                  VerticalAlignment="Center">
+                        <ItemsControl x:Name="AgentSkillMiniBadgesControl"
+                                      ItemsSource="{Binding InstalledAgentBadges}">
+                          <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                              <StackPanel Orientation="Horizontal" Spacing="4" />
+                            </ItemsPanelTemplate>
+                          </ItemsControl.ItemsPanel>
+                          <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="vm:InstalledHarnessBadgeItem">
+                              <Border Background="Transparent"
+                                      ToolTip.Tip="{Binding DisplayName}">
+                                <controls:AgentHarnessIcon HarnessId="{Binding HarnessId}"
+                                                           BoxSize="20"
+                                                           IconSize="13"
+                                                           BoxCornerRadius="5" />
+                              </Border>
+                            </DataTemplate>
+                          </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                        <TextBlock x:Name="AgentSkillExtraBadgesText"
+                                   IsVisible="{Binding HasExtraInstalledAgentBadges}"
+                                   Text="{Binding ExtraInstalledAgentBadgesText}"
+                                   FontFamily="{StaticResource MonoFontFamily}"
+                                   FontSize="11"
+                                   Foreground="{DynamicResource InkMutedBrush}"
+                                   VerticalAlignment="Center" />
+                      </StackPanel>
+
+                      <Button x:Name="UpdateAllAgentSkillsButton"
+                              Classes="BtnQuietLink"
+                              IsVisible="{Binding HasOutdatedAgentSkills}"
+                              IsEnabled="{Binding CanOperateAgentSkills}"
+                              Command="{Binding UpdateAllAgentSkillsCommand}"
+                              Content="{Binding AgentSkillUpdateAllText}" />
+
+                      <Button x:Name="InstallAgentSkillButton"
+                              Classes="BtnSecondary"
+                              IsEnabled="{Binding CanOperateAgentSkills}"
+                              Command="{Binding OpenAgentSkillModalCommand}">
+                        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                          <controls:SvgIcon Kind="Download" IconSize="14" VerticalAlignment="Center" />
+                          <TextBlock Text="{Binding SettingsAgentSkillInstallTo, Source={x:Static loc:Loc.Instance}}"
+                                     VerticalAlignment="Center" />
+                        </StackPanel>
+                      </Button>
+                    </StackPanel>
+                  </Grid>
+                </Border>
 
                 <!-- Explorer Context Menu (Single Clean Enable/Disable Switch) -->
                 <Border Classes="PropRow" IsVisible="{Binding Search.ShowExplorerMenu}">
