@@ -9,12 +9,12 @@ A hardware-isolated Windows 11 desktop sandbox that launches in seconds, runs ap
 ## Description
 Sandvisor lets you run untrusted files, installers, scripts, and desktop applications inside hardware-isolated Windows 11 sandboxes without risking your PC.
 
-Built on Windows built-in Hyper-V virtualization and seamless desktop window streaming, sandboxed programs run right alongside your regular Windows apps as native top-level windows with crisp high-DPI scaling, multi-monitor support, and customizable color-coded isolation borders. Sandvisor also works on Windows 11 Home PCs and guides you through enabling Windows Virtual Machine Platform automatically after installation.
+Built on Windows built-in Hyper-V virtualization and seamless desktop window streaming, sandboxed programs run right alongside your regular Windows apps as native windows with crisp high-DPI scaling, multi-monitor support, and customizable color-coded isolation borders. Sandvisor also works on Windows 11 Home PCs and guides you through enabling Windows Virtual Machine Platform automatically after installation.
 
 Key capabilities:
 
 - Right-Click Multi-Select & Launch Options: Right-click single or multiple files and folders in Windows 11 File Explorer to run them in Sandvisor, or pick isolated copy, read-only sharing, or confirmation-gated read-write access per item.
-- Native Desktop Windows: Run sandboxed programs side by side with regular host apps with Alt+Tab switching, projected UAC prompts, and color-coded security borders—even when completely offline.
+- Native Desktop Windows & Multi-Instance Apps: Run sandboxed programs side by side with regular host apps, or launch the same app across separate sandboxes for multi-instance and multi-account use with isolated data. Supports Alt+Tab switching, UAC prompts, and color-coded borders with title badges.
 - Full Windows 11 OS & Hardware Isolation: Test user-mode applications and kernel-mode drivers inside a complete virtualized Windows 11 environment with background standby for launches in seconds, plus optional isolated GPU acceleration. Zero custom host kernel drivers are installed.
 - Real-Time Behavior Inspector & Artifact Extraction: Inspect live process trees, file edits, registry changes, and network connections in searchable tables or an interactive relationship graph. After shutdown, verify disk changes and safely extract generated artifacts back to your PC.
 - Flexible Network & VPN Isolation: Choose Offline, Internet Only (blocking your PC and local network), VPN Tunnel (routing all traffic through any host VPN adapter with automatic kill-switch protection), Local Network Bridge, or Custom NAT per sandbox.
@@ -24,7 +24,7 @@ Key capabilities:
 
 ## Product Features
 - Hardware-isolated Windows 11 sandboxes powered by built-in Hyper-V, including Windows 11 Home
-- Native desktop windows with high-DPI scaling, multi-monitor support, and color-coded isolation borders
+- Native desktop windows supporting multi-instance apps, multi-monitor high-DPI scaling, and color-coded isolation borders
 - Windows 11 File Explorer right-click multi-select launch with per-item copy or share options
 - Auto-clean disposable sessions and persistent workspaces with snapshots, rollback, and hibernation
 - Offline, Internet Only, VPN Tunnel with kill switch, Local Network Bridge, and Custom NAT modes

@@ -43,8 +43,8 @@
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-native-windows-dark.png">
         <img src="docs/images/feature-native-windows-light.png" alt="沙盒应用以带彩色隔离边框的原生窗口直接运行在 Windows 11 主机桌面，与本机应用并排共存">
       </picture>
-      <p><strong>主机桌面原生窗口运行</strong></p>
-      <p>沙盒内的应用以独立的 Windows 原生顶层窗口直接运行在主机桌面上，与本机软件并排使用。支持跨多显示器拖拽、高 DPI 清晰缩放、Alt+Tab 切换与 UAC 提权弹窗投影；醒目的彩色隔离边框与顶部沙盒标识让你一眼区分不同沙盒与本机窗口，完全断网时也能流畅显示。</p>
+      <p><strong>原生桌面窗口与应用多开</strong></p>
+      <p>沙盒内的应用直接以原生窗口运行在主机桌面上，与本机软件并排使用。在多个独立沙盒中同时运行同一款软件，即可实现应用多开与多账号并行，数据互不干扰。支持跨多显示器拖拽、高 DPI 清晰缩放、Alt+Tab 切换与 UAC 权限弹窗；彩色隔离边框与顶部标识让你一眼区分本机窗口与各个沙盒。</p>
     </td>
   </tr>
   <tr>
