@@ -1,0 +1,284 @@
+using System.Text.Json.Serialization;
+
+namespace Sandvisor.Core.Models;
+
+[JsonConverter(typeof(ResilientJsonStringEnumConverter<TemplateSoftwareSource>))]
+public enum TemplateSoftwareSource
+{
+    Store = 0,
+    Manual = 1,
+}
+
+[JsonConverter(typeof(ResilientJsonStringEnumConverter<TemplateSoftwareOperationKind>))]
+public enum TemplateSoftwareOperationKind
+{
+    Install = 0,
+    Upgrade = 1,
+    Uninstall = 2,
+}
+
+[JsonConverter(typeof(ResilientJsonStringEnumConverter<TemplateSoftwareJobItemStatus>))]
+public enum TemplateSoftwareJobItemStatus
+{
+    Queued = 0,
+    Downloading = 1,
+    Installing = 2,
+    Succeeded = 3,
+    AlreadyUpToDate = 4,
+    Failed = 5,
+    Canceled = 6,
+}
+
+[JsonConverter(typeof(ResilientJsonStringEnumConverter<TemplateSoftwareJobPhase>))]
+public enum TemplateSoftwareJobPhase
+{
+    Idle = 0,
+    PreparingVm = 1,
+    PreparingWinGet = 2,
+    RunningQueue = 3,
+    RebootingGuest = 4,
+    ScanningInventory = 5,
+    FinalizingTemplate = 6,
+    Completed = 7,
+    CompletedWithErrors = 8,
+    Canceled = 9,
+    Failed = 10,
+}
+
+public static class TemplateSoftwareJobActions
+{
+    public const string Append = "append";
+    public const string RemoveQueued = "remove-queued";
+    public const string RetryFailed = "retry-failed";
+    public const string CancelCurrent = "cancel-current";
+    public const string CancelAll = "cancel-all";
+}
+
+public sealed record TemplateSoftwareEntry(
+    string DisplayName,
+    string? WingetId = null,
+    string? Version = null,
+    string? Publisher = null,
+    string? Category = null,
+    TemplateSoftwareSource Source = TemplateSoftwareSource.Store,
+    string? IconKey = null,
+    bool NeedsLightBackdrop = false,
+    long? EstimatedSizeBytes = null,
+    DateTimeOffset? InstalledAtUtc = null);
+
+public sealed record TemplateSoftwareOperationRequest(
+    string WingetId,
+    string DisplayName,
+    TemplateSoftwareOperationKind Kind = TemplateSoftwareOperationKind.Install,
+    string? IconKey = null,
+    string? Category = null);
+
+public sealed record StartTemplateSoftwareJobRequest(
+    string TemplateId,
+    IReadOnlyList<TemplateSoftwareOperationRequest> Operations,
+    bool AutoSeal = true,
+    bool OpenRdpAfter = false,
+    bool TemporaryAllowInternet = false,
+    bool RestartMaintenanceForNetwork = false,
+    IReadOnlyList<string>? StagedBootstrapPackagePaths = null);
+
+public sealed record ModifyTemplateSoftwareJobRequest(
+    string TemplateId,
+    string Action,
+    IReadOnlyList<TemplateSoftwareOperationRequest>? Operations = null,
+    string? TargetWingetId = null);
+
+public sealed record TemplateSoftwareJobItemState(
+    string WingetId,
+    string DisplayName,
+    TemplateSoftwareOperationKind Kind,
+    TemplateSoftwareJobItemStatus Status,
+    int PercentComplete = 0,
+    string? Detail = null,
+    string? DetailKey = null,
+    IReadOnlyList<string>? DetailArgs = null,
+    string? ErrorCode = null,
+    string? InstalledVersion = null,
+    long DurationMs = 0,
+    bool RequiresReboot = false,
+    string? IconKey = null);
+
+public sealed record TemplateSoftwareJobState(
+    string OperationId,
+    string TemplateId,
+    string TemplateName,
+    TemplateSoftwareJobPhase Phase,
+    bool IsRunning,
+    bool IsCompleted,
+    bool AutoSeal,
+    bool OpenRdpAfter,
+    bool PendingReboot,
+    bool WinGetReady,
+    IReadOnlyList<TemplateSoftwareJobItemState> Items,
+    string? LogTail = null,
+    DateTimeOffset? StartedAtUtc = null,
+    DateTimeOffset? CompletedAtUtc = null,
+    string? ErrorMessage = null,
+    string? InitiatorSid = null,
+    bool CanViewDetails = true,
+    bool AutoSealed = false,
+    bool ReadyToOpenRdp = false);
+
+public sealed record TemplateSoftwareIconEntry(
+    string IconKey,
+    string PngBase64,
+    bool NeedsLightBackdrop = false);
+
+public sealed record TemplateSoftwareIconsResponse(
+    string TemplateId,
+    IReadOnlyList<TemplateSoftwareIconEntry> Icons);
+
+// ---------- GuestAgent HvSocket Software Payloads ----------
+
+public sealed record GuestWinGetBootstrapRequest(
+    string GuestUsername,
+    string GuestPassword,
+    IReadOnlyList<string>? StagedPackageGuestPaths = null,
+    int TimeoutSeconds = 180);
+
+public sealed record GuestWinGetReadyResult(
+    bool IsReady,
+    string? WingetExecutablePath = null,
+    string? WingetVersion = null,
+    bool BootstrappedNow = false,
+    string? DiagnosticMessage = null);
+
+public sealed record GuestSoftwareOpRequest(
+    string WingetId,
+    TemplateSoftwareOperationKind Kind,
+    string GuestUsername,
+    string GuestPassword,
+    string? WingetExecutablePath = null,
+    int TimeoutSeconds = 900);
+
+public sealed record GuestSoftwareOpResult(
+    string WingetId,
+    TemplateSoftwareOperationKind Kind,
+    bool Succeeded,
+    int ExitCode,
+    bool AlreadyUpToDate = false,
+    bool RequiresReboot = false,
+    string? InstalledVersion = null,
+    string? ErrorCode = null,
+    string? DiagnosticTail = null,
+    long DurationMs = 0);
+
+public sealed record GuestSoftwareScanRequest(
+    string GuestUsername,
+    string? GuestPassword = null,
+    string? WingetExecutablePath = null,
+    IReadOnlyList<string>? ExcludedGuestPrefixes = null,
+    IReadOnlyList<string>? SkipIconWingetIds = null,
+    int MaxIcons = 64);
+
+public sealed record GuestInstalledSoftwareScanResult(
+    IReadOnlyList<TemplateSoftwareEntry> Entries,
+    IReadOnlyList<TemplateSoftwareIconEntry> ExtractedIcons,
+    IReadOnlyList<string>? BuiltInApps = null);
+
+// ---------- Curated Store Catalog (gh-pages catalog/v1/manifest.json) ----------
+
+public sealed record SoftwareCatalogLocalizedText(
+    string EnUs,
+    string? ZhCn = null,
+    string? ZhTw = null,
+    string? JaJp = null)
+{
+    public string Resolve(string languageCode)
+    {
+        if (string.IsNullOrWhiteSpace(languageCode))
+        {
+            return EnUs;
+        }
+
+        string normalized = languageCode.Trim();
+        if (normalized.Equals("zh-CN", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(ZhCn))
+        {
+            return ZhCn;
+        }
+
+        if (normalized.Equals("zh-TW", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(ZhTw))
+        {
+            return ZhTw;
+        }
+
+        if (normalized.Equals("ja-JP", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(JaJp))
+        {
+            return JaJp;
+        }
+
+        return EnUs;
+    }
+}
+
+public sealed record SoftwareCatalogBootstrapAsset(
+    string FileName,
+    string Url,
+    string Sha256,
+    long SizeBytes,
+    bool IsDependency = false);
+
+public sealed record SoftwareCatalogEntry(
+    string WingetId,
+    string DisplayName,
+    string Category,
+    SoftwareCatalogLocalizedText Summary,
+    string IconKey,
+    string? IconRelativePath = null,
+    string? IconSha256 = null,
+    bool NeedsLightBackdrop = false,
+    string? LatestVersion = null,
+    int EstimatedSizeMb = 0,
+    SoftwareCatalogLocalizedText? NoteTip = null,
+    IReadOnlyList<string>? SearchKeywords = null);
+
+public sealed record SoftwareCatalogCombo(
+    string Id,
+    SoftwareCatalogLocalizedText Name,
+    IReadOnlyList<string> WingetIds);
+
+public sealed record SoftwareCatalogManifest(
+    int SchemaVersion,
+    DateTimeOffset UpdatedAtUtc,
+    IReadOnlyList<SoftwareCatalogEntry> Entries,
+    IReadOnlyList<SoftwareCatalogCombo> Combos,
+    IReadOnlyList<SoftwareCatalogBootstrapAsset>? WinGetBootstrapAssets = null);
+
+public sealed record WingetCommunityPackage(
+    string WingetId,
+    string Name,
+    string? LatestVersion = null,
+    string? Moniker = null,
+    string? Publisher = null);
+
+public sealed record LearnedCommunityIconRecord(
+    string WingetId,
+    string FileName,
+    string? Version,
+    bool NeedsLightBackdrop,
+    DateTimeOffset UpdatedAtUtc);
+
+[JsonSourceGenerationOptions(
+    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+    WriteIndented = true,
+    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    UseStringEnumConverter = true)]
+[JsonSerializable(typeof(SoftwareCatalogManifest))]
+[JsonSerializable(typeof(SoftwareCatalogEntry))]
+[JsonSerializable(typeof(IReadOnlyList<SoftwareCatalogEntry>))]
+[JsonSerializable(typeof(SoftwareCatalogCombo))]
+[JsonSerializable(typeof(IReadOnlyList<SoftwareCatalogCombo>))]
+[JsonSerializable(typeof(SoftwareCatalogLocalizedText))]
+[JsonSerializable(typeof(SoftwareCatalogBootstrapAsset))]
+[JsonSerializable(typeof(IReadOnlyList<SoftwareCatalogBootstrapAsset>))]
+[JsonSerializable(typeof(TemplateSoftwareIconEntry))]
+[JsonSerializable(typeof(IReadOnlyList<TemplateSoftwareIconEntry>))]
+[JsonSerializable(typeof(TemplateSoftwareIconsResponse))]
+[JsonSerializable(typeof(LearnedCommunityIconRecord))]
+[JsonSerializable(typeof(IReadOnlyList<LearnedCommunityIconRecord>))]
+public sealed partial class SandvisorCatalogJsonContext : JsonSerializerContext;

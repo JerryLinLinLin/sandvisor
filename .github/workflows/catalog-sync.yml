@@ -1,0 +1,104 @@
+name: Sync Software Store Catalog
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gh-pages-catalog-sync
+  cancel-in-progress: false
+
+jobs:
+  sync-catalog:
+    if: github.repository == 'JerryLinLinLin/sandvisor'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Checkout existing gh-pages branch
+        uses: actions/checkout@v7
+        with:
+          ref: gh-pages
+          path: gh-pages-work
+          fetch-depth: 1
+
+      - name: Generate catalog manifest and verify package versions
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path -LiteralPath "gh-pages-work/.git")) {
+            throw "gh-pages checkout missing .git directory; refusing to run."
+          }
+          $outDir = Join-Path $PWD "gh-pages-work/catalog/v1"
+          $prevManifest = Join-Path $outDir "manifest.json"
+          $existingIcons = Join-Path $outDir "icons"
+          & ./scripts/Sync-SoftwareCatalog.ps1 `
+            -OutputDir $outDir `
+            -IconsDir $existingIcons `
+            -PreviousManifestPath $prevManifest
+
+      - name: Publish updated catalog to gh-pages
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path -LiteralPath "gh-pages-work/.git")) {
+            throw "gh-pages worktree is not initialized; refusing to push."
+          }
+          Push-Location gh-pages-work
+          try {
+            git config user.name "github-actions[bot]"
+            if ($LASTEXITCODE -ne 0) { throw "git config user.name failed." }
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            if ($LASTEXITCODE -ne 0) { throw "git config user.email failed." }
+            git add -- catalog/v1
+            if ($LASTEXITCODE -ne 0) { throw "git add failed for catalog/v1." }
+            $stagedFiles = @(git diff --cached --name-only)
+            if ($LASTEXITCODE -ne 0) { throw "git diff --cached --name-only failed." }
+            if ($stagedFiles.Count -eq 0) {
+              Write-Host "Software Store catalog is already up to date."
+              exit 0
+            }
+            foreach ($stagedPath in $stagedFiles) {
+              if ($stagedPath -notmatch '^catalog/v1/') {
+                throw "Refusing to commit staged path outside catalog/v1/: $stagedPath"
+              }
+            }
+            git commit -m "chore(catalog): sync software store manifest"
+            if ($LASTEXITCODE -ne 0) { throw "git commit failed." }
+            $pushed = $false
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              git push origin HEAD:gh-pages
+              if ($LASTEXITCODE -eq 0) {
+                $pushed = $true
+                break
+              }
+              Write-Warning "git push attempt $attempt failed; rebasing onto latest origin/gh-pages..."
+              git pull --rebase origin gh-pages
+              if ($LASTEXITCODE -ne 0) {
+                throw "Failed to rebase onto origin/gh-pages."
+              }
+            }
+            if (-not $pushed) {
+              throw "Failed to push catalog manifest to gh-pages after 3 attempts."
+            }
+          }
+          finally {
+            Pop-Location
+          }

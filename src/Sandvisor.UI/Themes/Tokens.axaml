@@ -76,6 +76,9 @@
           <SolidColorBrush x:Key="StepDoneFgBrush" Color="#FFFFFF" />
           <SolidColorBrush x:Key="StepPendingBgBrush" Color="#E5E8EE" />
           <SolidColorBrush x:Key="StepPendingFgBrush" Color="#8590A2" />
+          <SolidColorBrush x:Key="AppIconPlateBgBrush" Color="#F3F5F8" />
+          <SolidColorBrush x:Key="AppIconPlateBorderBrush" Color="#E2E6EE" />
+          <SolidColorBrush x:Key="AppIconLightPlateBgBrush" Color="#F3F5F8" />
         </ResourceDictionary>
 
         <ResourceDictionary x:Key="Light">
@@ -146,6 +149,9 @@
           <SolidColorBrush x:Key="StepDoneFgBrush" Color="#FFFFFF" />
           <SolidColorBrush x:Key="StepPendingBgBrush" Color="#E5E8EE" />
           <SolidColorBrush x:Key="StepPendingFgBrush" Color="#8590A2" />
+          <SolidColorBrush x:Key="AppIconPlateBgBrush" Color="#F3F5F8" />
+          <SolidColorBrush x:Key="AppIconPlateBorderBrush" Color="#E2E6EE" />
+          <SolidColorBrush x:Key="AppIconLightPlateBgBrush" Color="#F3F5F8" />
         </ResourceDictionary>
 
         <!-- Apple Pro Blue + Pure Neutral Graphite (Dark) + Mica Sidebar Translucent States -->
@@ -217,6 +223,9 @@
           <SolidColorBrush x:Key="StepDoneFgBrush" Color="#0F1115" />
           <SolidColorBrush x:Key="StepPendingBgBrush" Color="#2A2C32" />
           <SolidColorBrush x:Key="StepPendingFgBrush" Color="#6F7684" />
+          <SolidColorBrush x:Key="AppIconPlateBgBrush" Color="#25272D" />
+          <SolidColorBrush x:Key="AppIconPlateBorderBrush" Color="#353841" />
+          <SolidColorBrush x:Key="AppIconLightPlateBgBrush" Color="#EEF0F4" />
         </ResourceDictionary>
       </ResourceDictionary.ThemeDictionaries>
     </ResourceDictionary>

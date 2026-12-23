@@ -71,6 +71,8 @@ public static partial class ProcessIconExtractor
     private const int MaxCacheEntries = 512;
     private const int TargetIconSize = 24;
     private const int MaxSupportedIconDimension = 256;
+    private const int MaxSoftwareIconPngBytes = 16 * 1024;
+    private const double DarkBackdropLuminanceThreshold = 0.24;
     private const uint ShgfiIcon = 0x00000100u;
     private const uint ShgfiSmallIcon = 0x00000001u;
     private const uint BiRgb = 0u;
@@ -82,6 +84,33 @@ public static partial class ProcessIconExtractor
     static ProcessIconExtractor()
     {
         VerifyNativeStructSizes();
+    }
+
+    private static bool ComputeNeedsLightBackdrop(ReadOnlySpan<byte> bgraPixels)
+    {
+        double luminanceSum = 0;
+        int opaqueCount = 0;
+        for (int i = 0; i + 3 < bgraPixels.Length; i += 4)
+        {
+            byte alpha = bgraPixels[i + 3];
+            if (alpha < 64)
+            {
+                continue;
+            }
+
+            double r = bgraPixels[i + 2] / 255.0;
+            double g = bgraPixels[i + 1] / 255.0;
+            double b = bgraPixels[i] / 255.0;
+            luminanceSum += (0.2126 * r) + (0.7152 * g) + (0.0722 * b);
+            opaqueCount++;
+        }
+
+        if (opaqueCount == 0)
+        {
+            return false;
+        }
+
+        return (luminanceSum / opaqueCount) < DarkBackdropLuminanceThreshold;
     }
 
     private static ReadOnlySpan<byte> PngSignature => [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
@@ -99,7 +128,13 @@ public static partial class ProcessIconExtractor
             return cached;
         }
 
-        string? extracted = ExtractIconPngBase64Core(trimmedPath);
+        string? extracted = ExtractIconPngBase64Core(
+            trimmedPath,
+            iconIndex: 0,
+            targetSize: TargetIconSize,
+            allowShellFallback: true,
+            maxPngBytes: 0,
+            out _);
         if (s_iconCache.Count < MaxCacheEntries)
         {
             _ = s_iconCache.TryAdd(trimmedPath, extracted);
@@ -108,8 +143,43 @@ public static partial class ProcessIconExtractor
         return extracted;
     }
 
-    private static string? ExtractIconPngBase64Core(string path)
+    /// <summary>
+    /// Extracts an embedded icon at the specified Win32 <paramref name="iconIndex"/> (supporting both
+    /// zero-based indices and negative resource IDs such as <c>-101</c>) directly via <c>PrivateExtractIconsW</c>
+    /// without invoking Shell <c>IExtractIcon</c> COM extensions, and computes whether the icon requires a light
+    /// optical backdrop on Dark themes.
+    /// </summary>
+    public static string? TryExtractSoftwareIconPngBase64(
+        string? filePath,
+        int iconIndex,
+        int targetSize,
+        out bool needsLightBackdrop)
     {
+        needsLightBackdrop = false;
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return null;
+        }
+
+        int clampedSize = Math.Clamp(targetSize, 16, 64);
+        return ExtractIconPngBase64Core(
+            filePath.Trim(),
+            iconIndex,
+            clampedSize,
+            allowShellFallback: false,
+            maxPngBytes: MaxSoftwareIconPngBytes,
+            out needsLightBackdrop);
+    }
+
+    private static string? ExtractIconPngBase64Core(
+        string path,
+        int iconIndex,
+        int targetSize,
+        bool allowShellFallback,
+        int maxPngBytes,
+        out bool needsLightBackdrop)
+    {
+        needsLightBackdrop = false;
         try
         {
             if (!File.Exists(path))
@@ -117,7 +187,7 @@ public static partial class ProcessIconExtractor
                 return null;
             }
 
-            nint hIcon = TryAcquireIconHandle(path);
+            nint hIcon = TryAcquireIconHandle(path, iconIndex, targetSize, allowShellFallback);
             if (hIcon == nint.Zero)
             {
                 return null;
@@ -125,7 +195,7 @@ public static partial class ProcessIconExtractor
 
             try
             {
-                return ExtractIconPixelsToPngBase64(hIcon);
+                return ExtractIconPixelsToPngBase64(hIcon, maxPngBytes, out needsLightBackdrop);
             }
             finally
             {
@@ -162,15 +232,19 @@ public static partial class ProcessIconExtractor
         }
     }
 
-    private static unsafe nint TryAcquireIconHandle(string path)
+    private static unsafe nint TryAcquireIconHandle(
+        string path,
+        int iconIndex,
+        int targetSize,
+        bool allowShellFallback)
     {
         nint hIcon = nint.Zero;
         uint iconId = 0u;
         uint extracted = PrivateExtractIconsW(
             path,
-            iconIndex: 0,
-            cxIcon: TargetIconSize,
-            cyIcon: TargetIconSize,
+            iconIndex: iconIndex,
+            cxIcon: targetSize,
+            cyIcon: targetSize,
             icons: &hIcon,
             iconIds: &iconId,
             iconCount: 1u,
@@ -184,6 +258,35 @@ public static partial class ProcessIconExtractor
         if (hIcon != nint.Zero)
         {
             _ = DestroyIcon(hIcon);
+            hIcon = nint.Zero;
+        }
+
+        // If a non-zero resource ID/index failed, retry index 0 via PrivateExtractIconsW before giving up.
+        if (iconIndex != 0)
+        {
+            extracted = PrivateExtractIconsW(
+                path,
+                iconIndex: 0,
+                cxIcon: targetSize,
+                cyIcon: targetSize,
+                icons: &hIcon,
+                iconIds: &iconId,
+                iconCount: 1u,
+                flags: 0u);
+            if (extracted > 0u && extracted != uint.MaxValue && hIcon != nint.Zero)
+            {
+                return hIcon;
+            }
+
+            if (hIcon != nint.Zero)
+            {
+                _ = DestroyIcon(hIcon);
+            }
+        }
+
+        if (!allowShellFallback)
+        {
+            return nint.Zero;
         }
 
         ShFileInfoW shfi = default;
@@ -207,8 +310,12 @@ public static partial class ProcessIconExtractor
         return nint.Zero;
     }
 
-    private static unsafe string? ExtractIconPixelsToPngBase64(nint hIcon)
+    private static unsafe string? ExtractIconPixelsToPngBase64(
+        nint hIcon,
+        int maxPngBytes,
+        out bool needsLightBackdrop)
     {
+        needsLightBackdrop = false;
         if (!GetIconInfo(hIcon, out IconInfo iconInfo))
         {
             return null;
@@ -292,7 +399,13 @@ public static partial class ProcessIconExtractor
                     }
                 }
 
+                needsLightBackdrop = ComputeNeedsLightBackdrop(bgraPixels);
                 byte[] pngBytes = EncodeBgraToPng(bgraPixels, width, height);
+                if (maxPngBytes > 0 && pngBytes.Length > maxPngBytes)
+                {
+                    return null;
+                }
+
                 return Convert.ToBase64String(pngBytes);
             }
             finally

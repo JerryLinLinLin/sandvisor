@@ -1018,6 +1018,12 @@
                        PlaceholderText="{Binding LibraryTemplateDescPlaceholder, Source={x:Static loc:Loc.Instance}}"
                        Text="{Binding NewTemplateDescription}" />
             </StackPanel>
+
+            <CheckBox x:Name="OpenStoreAfterCreateCheckBox"
+                      IsChecked="{Binding OpenStoreAfterCreateTemplate}"
+                      Content="{Binding LibraryOpenStoreAfterCreateOption, Source={x:Static loc:Loc.Instance}}"
+                      FontSize="12.5"
+                      Margin="0,2,0,0" />
           </StackPanel>
 
           <StackPanel Orientation="Horizontal"
@@ -1034,6 +1040,21 @@
           </StackPanel>
         </StackPanel>
       </Border>
+    </Border>
+
+    <!-- OVERLAY 2C-B: TEMPLATE SOFTWARE STORE & INVENTORY LAUNCHPAD MODAL (FIXED-HEIGHT FRAME) -->
+    <Border x:Name="TemplateSoftwareModalBackdrop"
+            Classes="ModalBackdrop"
+            Background="{DynamicResource MaskBgBrush}"
+            IsVisible="{Binding IsTemplateSoftwareModalOpen}"
+            ZIndex="84"
+            Padding="20"
+            PointerPressed="OnTemplateSoftwareModalBackdropPointerPressed">
+      <ContentControl x:Name="TemplateSoftwareModalHost"
+                      HorizontalAlignment="Stretch"
+                      VerticalAlignment="Stretch"
+                      MaxWidth="920"
+                      MaxHeight="660" />
     </Border>
 
     <!-- OVERLAY 2D: IMPORT ISO BASE IMAGE MODAL -->

@@ -1,7 +1,9 @@
 using System.Collections.Frozen;
 using System.Globalization;
+using System.IO.Compression;
 using System.IO.Pipes;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -18,6 +20,7 @@ using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using Microsoft.Data.Sqlite;
 using Microsoft.Win32;
 using Sandvisor.App;
 using Sandvisor.App.Controls;
@@ -33,6 +36,7 @@ using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Core.Software;
 using Sandvisor.Core.Shell;
 using Sandvisor.Core.Storage;
 using Sandvisor.GuestAgent.Services;
@@ -4007,11 +4011,12 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Equal(2, cleanRow.DependentSandboxCount);
             Assert.Equal(1, cleanRow.RunningSandboxCount);
             Assert.False(cleanRow.CanEdit);
+            Assert.True(cleanRow.CanOpenSoftwareModal);
             Assert.False(cleanRow.CanDelete);
             Assert.True(cleanRow.CanClone);
             Assert.False(cleanRow.CanSeal);
             Assert.Equal(cleanRow.BaseImageName, cleanRow.SubtitleText);
-            Assert.Equal(Loc.Instance.LibraryTemplateEditBlockedTooltip, cleanRow.EditTooltip);
+            Assert.Equal(Loc.Instance.SoftwareStoreViewInventoryOrCloneTooltip, cleanRow.EditTooltip);
             Assert.Equal(Loc.Instance.LibraryTemplateDeleteBlockedTooltip, cleanRow.DeleteTooltip);
 
             TemplateItemViewModel draftRow = Assert.Single(viewModel.Library.Templates, t => t.Id == draftTemplate.Id);
@@ -17061,12 +17066,624 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             UiLanguage: uiLanguage,
             UiTheme: "light");
 
+        // Seed a realistic 3rd editable template with installed apps & real extracted icon PNGs for Software Store UI verification.
         return new SandvisorStateDocument(
             SchemaVersion: 1,
             Settings: settings,
             BaseImages: [baseImage],
             Templates: [cleanTemplate, devTemplate],
             Sandboxes: [reviewSandbox, triageSandbox, devSandbox]);
+    }
+
+    [AvaloniaFact]
+    public async Task TemplateSoftwareStoreModalEnforcesFixedHeightHeaderAndRendersAllStatesInLightAndDark()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+        string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        byte[] samplePng = Convert.FromBase64String(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==");
+        string samplePngBase64 = Convert.ToBase64String(samplePng);
+
+        SandvisorStateDocument baseSeed = CreateSeedState("zh-CN");
+        var editableTemplate = new SoftwareTemplateRecord(
+            Id: "tpl-store-edit",
+            Name: "通用开发模板",
+            Description: "Editable template with pre-installed software",
+            BaseImageId: baseSeed.BaseImages[0].Id,
+            VhdxPath: @"C:\ProgramData\Sandvisor\templates\tpl-store-edit.vhdx",
+            InstalledSoftware: ["Google Chrome", "VS Code", "Git", "7-Zip", "内部测试客户端"],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion,
+            SoftwareInventory:
+            [
+                new TemplateSoftwareEntry("Google Chrome", "Google.Chrome", "134.0.1", "Google LLC", "browser", TemplateSoftwareSource.Store, IconKey: "google-chrome"),
+                new TemplateSoftwareEntry("VS Code", "Microsoft.VisualStudioCode", "1.98.0", "Microsoft", "dev", TemplateSoftwareSource.Store, IconKey: "vscode"),
+                new TemplateSoftwareEntry("Git", "Git.Git", "2.48.0", "Git", "dev", TemplateSoftwareSource.Store, IconKey: "git"),
+                new TemplateSoftwareEntry("7-Zip", "7zip.7zip", "24.09", "Igor Pavlov", "util", TemplateSoftwareSource.Store, IconKey: "7zip"),
+                new TemplateSoftwareEntry("内部测试客户端", null, "2.3.1", "Internal Corp", null, TemplateSoftwareSource.Manual, IconKey: "guest-internal1", NeedsLightBackdrop: true),
+                new TemplateSoftwareEntry("Microsoft Edge", "Microsoft.Edge", "135.0.0", "Microsoft", "builtin", TemplateSoftwareSource.Manual),
+            ],
+            SoftwareInventoryScannedAtUtc: now);
+
+        // Give devTemplate (which has dependent sandbox devSandbox -> read-only!) an inventory too.
+        SoftwareTemplateRecord readOnlyDevTemplate = baseSeed.Templates[1] with
+        {
+            SoftwareInventory =
+            [
+                new TemplateSoftwareEntry("VS Code", "Microsoft.VisualStudioCode", "1.98.0", "Microsoft", "dev", TemplateSoftwareSource.Store, IconKey: "vscode"),
+                new TemplateSoftwareEntry("Python 3.12", "Python.Python.3.12", "3.12.7", "Python", "dev", TemplateSoftwareSource.Store, IconKey: "python"),
+            ],
+            SoftwareInventoryScannedAtUtc = now,
+        };
+
+        SandvisorStateDocument state = baseSeed with
+        {
+            Templates = [baseSeed.Templates[0], readOnlyDevTemplate, editableTemplate],
+        };
+
+        var backend = new RecordingBackendClient(state, CreateSeedRunning())
+        {
+            CustomHandler = (req, _) =>
+            {
+                if (string.Equals(req.Command, IpcCommands.GetTemplateSoftwareIcons, StringComparison.OrdinalIgnoreCase))
+                {
+                    return Task.FromResult<IpcResponse?>(new IpcResponse(
+                        req.RequestId,
+                        Success: true,
+                        TemplateSoftwareIcons: new TemplateSoftwareIconsResponse(
+                            req.TemplateId ?? string.Empty,
+                            [
+                                new TemplateSoftwareIconEntry("guest-internal1", samplePngBase64, NeedsLightBackdrop: true),
+                                new TemplateSoftwareIconEntry("google-chrome", samplePngBase64, NeedsLightBackdrop: false),
+                            ])));
+                }
+
+                return Task.FromResult<IpcResponse?>(null);
+            },
+        };
+
+        string isolatedCacheDir = Path.Combine(Path.GetTempPath(), $"SandvisorUiCatalogTest_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(isolatedCacheDir);
+        using var isolatedIndex = new WingetIndexReader(
+            cacheDirectory: Path.Combine(isolatedCacheDir, "winget-index"),
+            requireMicrosoftSignature: false);
+        var isolatedFeed = new CatalogFeedClient(cacheDirectory: Path.Combine(isolatedCacheDir, "store-catalog"));
+        using var isolatedCatalog = new SoftwareCatalogService(
+            backend,
+            isolatedFeed,
+            isolatedIndex,
+            disableNetworkForTesting: true);
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail, softwareCatalog: isolatedCatalog);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false)
+        {
+            Width = 1160,
+            Height = 700,
+        };
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            viewModel.CurrentSection = NavigationSection.Templates;
+            PumpUi(window);
+
+            // 1. Verify TemplatesView micro-icon strip & CreateTemplate checkbox default UNCHECKED!
+            TemplateItemViewModel editRow = Assert.Single(viewModel.Library.Templates, t => t.Id == editableTemplate.Id);
+            Assert.True(editRow.HasSoftwarePreviewIcons);
+            Assert.Equal(4, editRow.SoftwarePreviewIcons.Count);
+            Assert.True(editRow.HasSoftwareOverflow);
+            Assert.Equal("+1", editRow.SoftwareOverflowText);
+            Assert.True(editRow.CanOpenSoftwareModal);
+
+            CaptureIfRequested(window, captureDir, "templates-with-micro-icons-light.png");
+
+            viewModel.Library.ToggleCreateTemplatePanelCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(viewModel.Library.OpenStoreAfterCreateTemplate);
+            CaptureIfRequested(window, captureDir, "create-template-modal-unchecked-light.png");
+            viewModel.Library.CloseCreateTemplatePanelCommand.Execute(null);
+            PumpUi(window);
+
+            // 2. Open Software Store modal on editable template & assert STRICT FIXED HEIGHT & HEADER across ALL modes!
+            viewModel.OpenTemplateSoftwareModal(editableTemplate.Id, preferInventoryTab: false);
+            PumpUi(window);
+
+            Assert.True(viewModel.IsTemplateSoftwareModalOpen);
+            Assert.Equal(TemplateSoftwareModalMode.Store, viewModel.TemplateSoftwareModal.Mode);
+
+            Border modalCard = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalCard");
+            Border modalHeader = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalHeader");
+            Border modalFooter = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalFooter");
+
+            double storeCardHeight = modalCard.Bounds.Height;
+            double storeHeaderHeight = modalHeader.Bounds.Height;
+            double storeFooterHeight = modalFooter.Bounds.Height;
+
+            Assert.InRange(storeHeaderHeight, 55.5, 56.5);
+            Assert.InRange(storeFooterHeight, 55.5, 56.5);
+            Assert.InRange(storeCardHeight, 659.0, 661.0); // MaxHeight=660 strictly filled at 1160x700!
+
+            // Verify Tier 3 -> Tier 1 fallback on Store tab: Google Chrome is installed in this template and has
+            // a guest-extracted icon even with remote catalog network disabled.
+            StoreAppCardViewModel chromeCard = Assert.Single(viewModel.TemplateSoftwareModal.FilteredCuratedApps, c => c.WingetId == "Google.Chrome");
+            Assert.True(chromeCard.IsInstalled);
+            Assert.NotNull(chromeCard.IconBitmap);
+
+            // Select two curated apps so footer shows selection state in screenshot.
+            viewModel.TemplateSoftwareModal.FilteredCuratedApps[1].IsSelected = true;
+            viewModel.TemplateSoftwareModal.FilteredCuratedApps[2].IsSelected = true;
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "software-store-modal-store-light.png");
+
+            // Community search row rendering: verify both Tier-2/Tier-1 real icon and Lucide Package placeholder states.
+            viewModel.TemplateSoftwareModal.SearchQuery = "WinMerge";
+            await Task.Delay(350);
+            PumpUi(window);
+            viewModel.TemplateSoftwareModal.CommunityResults.Add(new CommunityPackageItemViewModel(
+                new WingetCommunityPackage("WinMerge.WinMerge", "WinMerge", "2.16.44", "winmerge", "Thingamahoochie"))
+            {
+                IconBitmap = chromeCard.IconBitmap,
+                NeedsLightBackdrop = false,
+            });
+            viewModel.TemplateSoftwareModal.CommunityResults.Add(new CommunityPackageItemViewModel(
+                new WingetCommunityPackage("Acme.UncachedCli", "Acme CLI Tool", "1.4.2", "acme", "Acme Corp")));
+            PumpUi(window);
+            Assert.True(viewModel.TemplateSoftwareModal.ShowCommunitySection);
+            Assert.False(viewModel.TemplateSoftwareModal.ShowStoreEmptyState);
+            Assert.True(viewModel.TemplateSoftwareModal.CommunityResults[0].HasIconBitmap);
+            Assert.False(viewModel.TemplateSoftwareModal.CommunityResults[0].ShowPackagePlaceholder);
+            Assert.False(viewModel.TemplateSoftwareModal.CommunityResults[1].HasIconBitmap);
+            Assert.True(viewModel.TemplateSoftwareModal.CommunityResults[1].ShowPackagePlaceholder);
+            CaptureIfRequested(window, captureDir, "software-store-modal-community-search-light.png");
+            viewModel.TemplateSoftwareModal.CommunityResults.Clear();
+            viewModel.TemplateSoftwareModal.SearchQuery = string.Empty;
+            PumpUi(window);
+
+            // Empty search state must keep IDENTICAL modal outer height and header height!
+            viewModel.TemplateSoftwareModal.SearchQuery = "zzzz-nonexistent-package-xyz";
+            PumpUi(window);
+            Assert.True(Math.Abs(modalCard.Bounds.Height - storeCardHeight) < 0.5, $"Empty search changed modal height: {modalCard.Bounds.Height} vs {storeCardHeight}");
+            Assert.True(Math.Abs(modalHeader.Bounds.Height - 56.0) < 0.5);
+            viewModel.TemplateSoftwareModal.SearchQuery = string.Empty;
+            PumpUi(window);
+
+            // Switch to Inventory tab -> inject an update badge -> assert IDENTICAL modal height & header height!
+            viewModel.TemplateSoftwareModal.SelectInventoryTabCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(Math.Abs(modalCard.Bounds.Height - storeCardHeight) < 0.5, $"Inventory tab changed modal height: {modalCard.Bounds.Height} vs {storeCardHeight}");
+            Assert.True(Math.Abs(modalHeader.Bounds.Height - 56.0) < 0.5);
+            viewModel.TemplateSoftwareModal.FilteredInventoryApps[1].AvailableUpdateVersion = "1.99.2";
+            viewModel.TemplateSoftwareModal.NotifyInventoryPropertiesForTesting();
+            PumpUi(window);
+            Assert.True(viewModel.TemplateSoftwareModal.HasUpdatableApps);
+            CaptureIfRequested(window, captureDir, "software-store-modal-inventory-light.png");
+
+            // Switch to Queue mode -> assert IDENTICAL modal height & header height!
+            var runningJob = new TemplateSoftwareJobState(
+                OperationId: "swjob-ui-test",
+                TemplateId: editableTemplate.Id,
+                TemplateName: editableTemplate.Name,
+                Phase: TemplateSoftwareJobPhase.RunningQueue,
+                IsRunning: true,
+                IsCompleted: false,
+                AutoSeal: true,
+                OpenRdpAfter: false,
+                PendingReboot: false,
+                WinGetReady: true,
+                Items:
+                [
+                    new TemplateSoftwareJobItemState("Mozilla.Firefox", "Firefox", TemplateSoftwareOperationKind.Install, TemplateSoftwareJobItemStatus.Succeeded, 100, Detail: "已完成", IconKey: "firefox"),
+                    new TemplateSoftwareJobItemState("Microsoft.VisualStudioCode", "VS Code", TemplateSoftwareOperationKind.Upgrade, TemplateSoftwareJobItemStatus.Installing, 45, Detail: "正在下载并安装", IconKey: "vscode"),
+                    new TemplateSoftwareJobItemState("Python.Python.3.12", "Python 3.12", TemplateSoftwareOperationKind.Install, TemplateSoftwareJobItemStatus.Queued, 0, Detail: "等待安装", IconKey: "python"),
+                ],
+                LogTail: "[WinGet] Ready (v1.10.340)\n[Firefox] Installed successfully.");
+            viewModel.TemplateSoftwareModal.ApplyJobStateForTesting(runningJob, switchToQueueIfRunning: true);
+            PumpUi(window);
+            Assert.Equal(TemplateSoftwareModalMode.Queue, viewModel.TemplateSoftwareModal.Mode);
+            Assert.True(Math.Abs(modalCard.Bounds.Height - storeCardHeight) < 0.5, $"Queue mode changed modal height: {modalCard.Bounds.Height} vs {storeCardHeight}");
+            Assert.True(Math.Abs(modalHeader.Bounds.Height - 56.0) < 0.5);
+            CaptureIfRequested(window, captureDir, "software-store-modal-queue-light.png");
+
+            // Switch to Finished mode -> assert IDENTICAL modal height & header height!
+            var finishedJob = runningJob with
+            {
+                Phase = TemplateSoftwareJobPhase.Completed,
+                IsRunning = false,
+                IsCompleted = true,
+                AutoSealed = true,
+                Items =
+                [
+                    runningJob.Items[0],
+                    runningJob.Items[1] with { Status = TemplateSoftwareJobItemStatus.Succeeded, PercentComplete = 100, Detail = "已完成" },
+                    runningJob.Items[2] with { Status = TemplateSoftwareJobItemStatus.Succeeded, PercentComplete = 100, Detail = "已完成" },
+                ],
+            };
+            viewModel.TemplateSoftwareModal.ApplyJobStateForTesting(finishedJob, switchToQueueIfRunning: true);
+            PumpUi(window);
+            Assert.Equal(TemplateSoftwareModalMode.Finished, viewModel.TemplateSoftwareModal.Mode);
+            Assert.True(Math.Abs(modalCard.Bounds.Height - storeCardHeight) < 0.5, $"Finished mode changed modal height: {modalCard.Bounds.Height} vs {storeCardHeight}");
+            Assert.True(Math.Abs(modalHeader.Bounds.Height - 56.0) < 0.5);
+
+            // Switch to Dark Theme & capture Dark Store, Dark Inventory, Dark Queue, Dark Finished, Dark Read-Only, and Dark Templates!
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "software-store-modal-finished-dark.png");
+
+            viewModel.TemplateSoftwareModal.SelectStoreTabCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.TemplateSoftwareModal.CanOpenEditorDesktop);
+            CaptureIfRequested(window, captureDir, "software-store-modal-store-dark.png");
+
+            viewModel.TemplateSoftwareModal.SelectInventoryTabCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.TemplateSoftwareModal.CanOpenEditorDesktop);
+            CaptureIfRequested(window, captureDir, "software-store-modal-inventory-dark.png");
+
+            // Open Read-Only template (used by Dev Workspace) -> assert banner + identical fixed height!
+            viewModel.OpenTemplateSoftwareModal(readOnlyDevTemplate.Id, preferInventoryTab: true);
+            PumpUi(window);
+            Assert.True(viewModel.TemplateSoftwareModal.IsReadOnlyTemplate);
+            Assert.Equal(TemplateSoftwareModalMode.Inventory, viewModel.TemplateSoftwareModal.Mode);
+            Assert.True(Math.Abs(modalCard.Bounds.Height - storeCardHeight) < 0.5, $"Read-only mode changed modal height: {modalCard.Bounds.Height} vs {storeCardHeight}");
+            Assert.True(Math.Abs(modalHeader.Bounds.Height - 56.0) < 0.5);
+            CaptureIfRequested(window, captureDir, "software-store-modal-readonly-dark.png");
+
+            viewModel.CloseTemplateSoftwareModal();
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "templates-with-micro-icons-dark.png");
+
+            // Compact 820x560 viewport check -> must stay strictly consistent at 520px across Store & Inventory!
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.Width = 820;
+            window.Height = 560;
+            viewModel.OpenTemplateSoftwareModal(editableTemplate.Id, preferInventoryTab: false);
+            PumpUi(window);
+            modalCard = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalCard");
+            modalHeader = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalHeader");
+            double compactStoreHeight = modalCard.Bounds.Height;
+            Assert.InRange(compactStoreHeight, 519.0, 521.0);
+            Assert.InRange(modalHeader.Bounds.Height, 55.5, 56.5);
+            CaptureIfRequested(window, captureDir, "software-store-modal-compact-820x560-light.png", minWidth: 800, minHeight: 540);
+
+            viewModel.TemplateSoftwareModal.SelectInventoryTabCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(Math.Abs(modalCard.Bounds.Height - compactStoreHeight) < 0.5);
+
+            // Verify --open-software-job toast activation opens directly to Finished summary when job is completed!
+            viewModel.CloseTemplateSoftwareModal();
+            PumpUi(window);
+            var failedCompletedJob = new TemplateSoftwareJobState(
+                OperationId: "swjob-ui-toast-fail",
+                TemplateId: editableTemplate.Id,
+                TemplateName: editableTemplate.Name,
+                Phase: TemplateSoftwareJobPhase.CompletedWithErrors,
+                IsRunning: false,
+                IsCompleted: true,
+                AutoSeal: true,
+                OpenRdpAfter: false,
+                PendingReboot: false,
+                WinGetReady: true,
+                Items:
+                [
+                    new TemplateSoftwareJobItemState("Broken.Pkg", "Broken Pkg", TemplateSoftwareOperationKind.Install, TemplateSoftwareJobItemStatus.Failed, 0, ErrorCode: "DownloadFailed", Detail: "Download failed"),
+                ],
+                LogTail: "[Broken Pkg] HTTP 503");
+            viewModel.TemplateSoftwareModal.OpenForTemplate(
+                editableTemplate,
+                state.Settings,
+                dependentSandboxCount: 0,
+                isMaintenanceOpen: false,
+                activeOrLatestJob: failedCompletedJob,
+                preferInventoryTab: false,
+                showCompletedJobSummary: true);
+            PumpUi(window);
+            Assert.Equal(TemplateSoftwareModalMode.Finished, viewModel.TemplateSoftwareModal.Mode);
+            Assert.Single(viewModel.TemplateSoftwareModal.FailedSummaryItems);
+
+            // Verify legacy upgraded template (SoftwareInventory == null, InstalledSoftware non-empty) populates Inventory rows matching tab badge count!
+            SoftwareTemplateRecord legacyTemplate = editableTemplate with
+            {
+                Id = "tpl-legacy-names",
+                Name = "Legacy Template",
+                SoftwareInventory = null,
+                InstalledSoftware = ["Custom Legacy App 1", "Custom Legacy App 2"],
+            };
+            viewModel.TemplateSoftwareModal.OpenForTemplate(
+                legacyTemplate,
+                state.Settings,
+                dependentSandboxCount: 0,
+                isMaintenanceOpen: false,
+                activeOrLatestJob: null,
+                preferInventoryTab: true);
+            PumpUi(window);
+            Assert.Equal(2, viewModel.TemplateSoftwareModal.InstalledUserAppCount);
+            Assert.Equal(2, viewModel.TemplateSoftwareModal.FilteredInventoryApps.Count);
+
+            // Reopen editable template at maximized-like 1920x1080 viewport -> stays strictly fixed at 660px!
+            window.Width = 1920;
+            window.Height = 1080;
+            viewModel.OpenTemplateSoftwareModal(editableTemplate.Id, preferInventoryTab: false);
+            PumpUi(window);
+            modalCard = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalCard");
+            modalHeader = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalHeader");
+            Assert.InRange(modalCard.Bounds.Height, 659.0, 661.0);
+            Assert.InRange(modalHeader.Bounds.Height, 55.5, 56.5);
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+            try
+            {
+                if (Directory.Exists(isolatedCacheDir))
+                {
+                    Directory.Delete(isolatedCacheDir, recursive: true);
+                }
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task SoftwareCatalogServiceEnforcesThreeTierIconPrecedenceHashRotationAndLearnedPersistence()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        SQLitePCL.Batteries_V2.Init();
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"SandvisorThreeTierIconTest_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+
+        // Two distinct valid 1x1 RGBA PNGs (different pixel colors -> different SHA-256 hashes).
+        byte[] pngA = Convert.FromBase64String(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==");
+        byte[] pngB = Convert.FromBase64String(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==");
+        string shaA = Convert.ToHexStringLower(SHA256.HashData(pngA));
+        string shaB = Convert.ToHexStringLower(SHA256.HashData(pngB));
+        Assert.NotEqual(shaA, shaB);
+
+        static byte[] BuildManifestBytes(string chromeSha)
+        {
+            var manifest = new SoftwareCatalogManifest(
+                SchemaVersion: 1,
+                UpdatedAtUtc: DateTimeOffset.UtcNow,
+                Entries:
+                [
+                    new SoftwareCatalogEntry(
+                        WingetId: "Google.Chrome",
+                        DisplayName: "Google Chrome",
+                        Category: CuratedSoftwareCatalogDefaults.CategoryIds.Browser,
+                        Summary: new SoftwareCatalogLocalizedText("Web browser"),
+                        IconKey: "google-chrome",
+                        IconRelativePath: "icons/google-chrome.png",
+                        IconSha256: chromeSha,
+                        NeedsLightBackdrop: false,
+                        LatestVersion: "135.0.1"),
+                ],
+                Combos: []);
+            return JsonSerializer.SerializeToUtf8Bytes(manifest, SandvisorCatalogJsonContext.Default.SoftwareCatalogManifest);
+        }
+
+        // Build tiny synthetic source2.msix for real debounced community search verification.
+        string idxDbPath = Path.Combine(tempDir, "index.db");
+        using (var conn = new SqliteConnection($"Data Source={idxDbPath};Pooling=false"))
+        {
+            conn.Open();
+            using SqliteCommand cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                CREATE TABLE packages (id TEXT NOT NULL, name TEXT NOT NULL, latest_version TEXT, moniker TEXT, publisher TEXT);
+                INSERT INTO packages VALUES ('WinMerge.WinMerge', 'WinMerge', '2.16.44', 'winmerge', 'Thingamahoochie');
+                INSERT INTO packages VALUES ('Acme.UncachedTool', 'WinMerge Companion Uncached', '1.0.0', 'acmetool', 'Acme');
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        string msixPath = Path.Combine(tempDir, "source2.msix");
+        using (var zip = ZipFile.Open(msixPath, ZipArchiveMode.Create))
+        {
+            zip.CreateEntryFromFile(idxDbPath, "Public/index.db");
+        }
+
+        byte[] msixBytes = await File.ReadAllBytesAsync(msixPath, ct);
+
+        await using var server = new TemplateSoftwareStoreIntegrationTests.LoopbackHttpFileServer(
+            new Dictionary<string, (byte[] Body, string ContentType, string? ETag)>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["/catalog/v1/manifest.json"] = (BuildManifestBytes(shaA), "application/json", "\"v1\""),
+                ["/catalog/v1/icons/google-chrome.png"] = (pngA, "image/png", null),
+                ["/cache/source2.msix"] = (msixBytes, "application/octet-stream", "\"idx1\""),
+            });
+        server.Start();
+
+        try
+        {
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            var templateA = new SoftwareTemplateRecord(
+                Id: "tpl-a",
+                Name: "Template A",
+                Description: string.Empty,
+                BaseImageId: "base-1",
+                VhdxPath: @"C:\ProgramData\Sandvisor\templates\tpl-a.vhdx",
+                InstalledSoftware: ["Google Chrome", "WinMerge"],
+                IsSealedReadOnly: true,
+                CreatedAtUtc: now,
+                UpdatedAtUtc: now,
+                TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion,
+                SoftwareInventory:
+                [
+                    new TemplateSoftwareEntry("Google Chrome", "Google.Chrome", "135.0.1", "Google", "browser", TemplateSoftwareSource.Store, IconKey: "google-chrome"),
+                    new TemplateSoftwareEntry("WinMerge", "WinMerge.WinMerge", "2.16.44", "Thingamahoochie", null, TemplateSoftwareSource.Store, IconKey: "winmerge-winmerge"),
+                ],
+                SoftwareInventoryScannedAtUtc: now);
+
+            SandvisorStateDocument seed = CreateSeedState("en-US") with { Templates = [templateA] };
+            int ipcIconFetches = 0;
+            var backend = new RecordingBackendClient(seed, [])
+            {
+                CustomHandler = (req, _) =>
+                {
+                    if (string.Equals(req.Command, IpcCommands.GetTemplateSoftwareIcons, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Interlocked.Increment(ref ipcIconFetches);
+                        return Task.FromResult<IpcResponse?>(new IpcResponse(
+                            req.RequestId,
+                            Success: true,
+                            TemplateSoftwareIcons: new TemplateSoftwareIconsResponse(
+                                req.TemplateId ?? string.Empty,
+                                [
+                                    new TemplateSoftwareIconEntry("google-chrome", Convert.ToBase64String(pngB), NeedsLightBackdrop: true),
+                                    new TemplateSoftwareIconEntry("winmerge-winmerge", Convert.ToBase64String(pngB), NeedsLightBackdrop: true),
+                                ])));
+                    }
+
+                    return Task.FromResult<IpcResponse?>(null);
+                },
+            };
+
+            string catalogCacheDir = Path.Combine(tempDir, "catalog-cache");
+            string indexCacheDir = Path.Combine(tempDir, "index-cache");
+            var feedClient = new CatalogFeedClient(
+                catalogBaseUrl: $"{server.BaseUrl}catalog/v1/",
+                cacheDirectory: catalogCacheDir,
+                allowInsecureLoopbackForTesting: true);
+            using var indexReader = new WingetIndexReader(
+                sourceMsixUrl: $"{server.BaseUrl}cache/source2.msix",
+                cacheDirectory: indexCacheDir,
+                requireMicrosoftSignature: false,
+                allowInsecureLoopbackForTesting: true);
+
+            using (var catalog = new SoftwareCatalogService(backend, feedClient, indexReader, disableNetworkForTesting: false))
+            {
+                // 1. Fetch manifest v1 + Tier 3 store icon A.
+                var iconUpdatedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                catalog.IconsUpdated += () => iconUpdatedTcs.TrySetResult();
+
+                await catalog.RefreshCatalogAsync(forceRefresh: true, ct);
+                await iconUpdatedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+                Bitmap? storeBmpA = catalog.TryGetStoreIcon("google-chrome");
+                Assert.NotNull(storeBmpA);
+
+                // 2. Rotate manifest icon SHA-256 to pngB -> store bitmap must atomically swap without prematurely disposing bmpA!
+                server.SetRoute("/catalog/v1/manifest.json", (BuildManifestBytes(shaB), "application/json", "\"v2\""));
+                server.SetRoute("/catalog/v1/icons/google-chrome.png", (pngB, "image/png", null));
+
+                var rotatedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                catalog.IconsUpdated += () => rotatedTcs.TrySetResult();
+                await catalog.RefreshCatalogAsync(forceRefresh: true, ct);
+                await rotatedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+                Bitmap? storeBmpB = catalog.TryGetStoreIcon("google-chrome");
+                Assert.NotNull(storeBmpB);
+                Assert.False(ReferenceEquals(storeBmpA, storeBmpB));
+                Assert.Equal(1, storeBmpA.PixelSize.Width); // Deferred disposal: still valid until service Dispose().
+
+                // 3. Load Template A icons -> learns non-curated WinMerge.WinMerge into Tier 2, MUST NOT learn curated Google.Chrome!
+                var learnedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                catalog.IconsUpdated += () => learnedTcs.TrySetResult();
+                catalog.EnsureTemplateIconsLoaded(templateA);
+                await learnedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+                Assert.Null(catalog.TryGetLearnedCommunityIcon("Google.Chrome", out _));
+                Bitmap? learnedWinMerge = catalog.TryGetLearnedCommunityIcon("WinMerge.WinMerge", out bool learnedLight);
+                Assert.NotNull(learnedWinMerge);
+                Assert.True(learnedLight);
+
+                // Strict Tier 3 > Tier 1 precedence for curated app: even though Template A had guest pngB with lightPlate=true,
+                // Tier 3 store entry has NeedsLightBackdrop=false and wins!
+                Bitmap? resolvedChrome = catalog.TryGetTemplateEntryIcon(templateA.Id, templateA.SoftwareInventory![0], out bool chromeLight);
+                Assert.Same(storeBmpB, resolvedChrome);
+                Assert.False(chromeLight);
+
+                // 4. Cross-template fallback: Template B (no IPC fetch) resolves WinMerge via Tier 2 learned cache!
+                Bitmap? crossTemplateWinMerge = catalog.TryGetTemplateEntryIcon(
+                    "tpl-b-other",
+                    templateA.SoftwareInventory[1],
+                    out bool crossLight);
+                Assert.Same(learnedWinMerge, crossTemplateWinMerge);
+                Assert.True(crossLight);
+
+                // 5. Real debounced community search binds learned Tier 2 icon to WinMerge and Package placeholder to Acme.UncachedTool!
+                using var modalVm = new TemplateSoftwareModalViewModel(
+                    backend,
+                    catalog,
+                    refreshStateAsync: static () => Task.CompletedTask,
+                    openEditorDesktopAsync: static _ => Task.CompletedTask,
+                    cloneTemplateForEditAsync: static _ => Task.FromResult<SoftwareTemplateRecord?>(null),
+                    sealTemplateAsync: static (_, _) => Task.CompletedTask,
+                    showToast: static (_, _, _) => { },
+                    showErrorDialog: static _ => { },
+                    closeModal: static () => { });
+                modalVm.OpenForTemplate(
+                    templateA with { Id = "tpl-b-other", SoftwareInventory = [] },
+                    seed.Settings,
+                    dependentSandboxCount: 0,
+                    isMaintenanceOpen: false,
+                    activeOrLatestJob: null);
+                modalVm.SearchQuery = "WinMerge";
+                DateTimeOffset searchDeadline = DateTimeOffset.UtcNow.AddSeconds(5);
+                while (modalVm.CommunityResults.Count < 2 && DateTimeOffset.UtcNow < searchDeadline)
+                {
+                    Dispatcher.UIThread.RunJobs();
+                    await Task.Delay(40, ct);
+                }
+
+                CommunityPackageItemViewModel winMergeRow = Assert.Single(modalVm.CommunityResults, r => r.WingetId == "WinMerge.WinMerge");
+                CommunityPackageItemViewModel uncachedRow = Assert.Single(modalVm.CommunityResults, r => r.WingetId == "Acme.UncachedTool");
+                Assert.True(winMergeRow.HasIconBitmap);
+                Assert.False(winMergeRow.ShowPackagePlaceholder);
+                Assert.True(winMergeRow.NeedsLightBackdrop);
+                Assert.False(uncachedRow.HasIconBitmap);
+                Assert.True(uncachedRow.ShowPackagePlaceholder);
+            }
+
+            // 6. Simulate app restart: new SoftwareCatalogService instance immediately loads Tier 2 learned icon from disk with ZERO IPC!
+            int ipcBeforeRestart = Volatile.Read(ref ipcIconFetches);
+            var feedClientRestart = new CatalogFeedClient(
+                catalogBaseUrl: $"{server.BaseUrl}catalog/v1/",
+                cacheDirectory: catalogCacheDir,
+                allowInsecureLoopbackForTesting: true);
+            using var indexReaderRestart = new WingetIndexReader(
+                sourceMsixUrl: $"{server.BaseUrl}cache/source2.msix",
+                cacheDirectory: indexCacheDir,
+                requireMicrosoftSignature: false,
+                allowInsecureLoopbackForTesting: true);
+            using var catalogAfterRestart = new SoftwareCatalogService(backend, feedClientRestart, indexReaderRestart, disableNetworkForTesting: true);
+
+            Bitmap? persistedLearned = catalogAfterRestart.TryGetLearnedCommunityIcon("WinMerge.WinMerge", out bool persistedLight);
+            Assert.NotNull(persistedLearned);
+            Assert.True(persistedLight);
+            Assert.Null(catalogAfterRestart.TryGetLearnedCommunityIcon("Google.Chrome", out _));
+            Assert.Equal(ipcBeforeRestart, Volatile.Read(ref ipcIconFetches));
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    Directory.Delete(tempDir, recursive: true);
+                }
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
     }
 
     private static List<RunningSandboxInfo> CreateSeedRunning()

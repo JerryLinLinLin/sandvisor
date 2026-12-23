@@ -30,6 +30,9 @@ internal sealed partial class SandboxStorageCoordinator
     private readonly ILogger _logger;
     private readonly Func<CallerIdentityInfo, bool>? _isEffectiveAdmin;
     private Action<string>? _deleteSandboxTelemetry;
+    private TemplateSoftwareIconStore? _templateIconStore;
+    private Func<string, bool>? _hasActiveSoftwareJob;
+    private Func<SoftwareTemplateRecord, ActiveSandboxSession, CancellationToken, Task<SoftwareTemplateRecord>>? _scanInventoryBeforeSealAsync;
 
     public SandboxStorageCoordinator(
         SandvisorConfigStore configStore,
@@ -61,6 +64,19 @@ internal sealed partial class SandboxStorageCoordinator
     {
         ArgumentNullException.ThrowIfNull(deleteSandboxTelemetry);
         _deleteSandboxTelemetry = deleteSandboxTelemetry;
+    }
+
+    internal void AttachTemplateSoftwareHooks(
+        TemplateSoftwareIconStore templateIconStore,
+        Func<string, bool> hasActiveSoftwareJob,
+        Func<SoftwareTemplateRecord, ActiveSandboxSession, CancellationToken, Task<SoftwareTemplateRecord>> scanInventoryBeforeSealAsync)
+    {
+        ArgumentNullException.ThrowIfNull(templateIconStore);
+        ArgumentNullException.ThrowIfNull(hasActiveSoftwareJob);
+        ArgumentNullException.ThrowIfNull(scanInventoryBeforeSealAsync);
+        _templateIconStore = templateIconStore;
+        _hasActiveSoftwareJob = hasActiveSoftwareJob;
+        _scanInventoryBeforeSealAsync = scanInventoryBeforeSealAsync;
     }
 
     public async Task<IpcResponse> HandleDeleteBaseImageAsync(
@@ -251,6 +267,7 @@ internal sealed partial class SandboxStorageCoordinator
                         _logger);
                 }
 
+                _templateIconStore?.TryDeleteTemplateIconCache(dependentTemplate.Id);
                 await _configStore.DeleteTemplateAsync(dependentTemplate.Id, cancellationToken).ConfigureAwait(false);
             }
 
@@ -333,6 +350,15 @@ internal sealed partial class SandboxStorageCoordinator
                     ErrorCode: IpcErrorCodes.PreconditionFailed);
             }
 
+            if (_hasActiveSoftwareJob?.Invoke(sourceTemplate.Id) == true)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateSoftwareJobBlockingAction", sourceTemplate.Name),
+                    ErrorCode: IpcErrorCodes.Conflict);
+            }
+
             if (!sourceTemplate.IsSealedReadOnly)
             {
                 return new IpcResponse(
@@ -388,8 +414,11 @@ internal sealed partial class SandboxStorageCoordinator
                     GuestVpnTunnelExecutablePath: sourceTemplate.GuestVpnTunnelExecutablePath,
                     GuestVpnAdapterName: sourceTemplate.GuestVpnAdapterName,
                     GuestWinFspInstallDirectory: sourceTemplate.GuestWinFspInstallDirectory,
-                    GuestComputerName: sourceTemplate.GuestComputerName);
+                    GuestComputerName: sourceTemplate.GuestComputerName,
+                    SoftwareInventory: sourceTemplate.SoftwareInventory is null ? null : [.. sourceTemplate.SoftwareInventory],
+                    SoftwareInventoryScannedAtUtc: sourceTemplate.SoftwareInventoryScannedAtUtc);
 
+                _templateIconStore?.CopyTemplateIcons(sourceTemplate.Id, clonedTemplateId);
                 await _configStore.UpsertTemplateAsync(clonedTemplate, cancellationToken).ConfigureAwait(false);
                 LogTemplateCloned(_logger, clonedTemplateId, sourceTemplate.Id, clonedVhdxPath);
             }
@@ -469,6 +498,15 @@ internal sealed partial class SandboxStorageCoordinator
                         ErrorCode: IpcErrorCodes.NotFound);
                 }
 
+                if (_hasActiveSoftwareJob?.Invoke(template.Id) == true)
+                {
+                    return new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateSoftwareJobBlockingAction", template.Name),
+                        ErrorCode: IpcErrorCodes.Conflict);
+                }
+
                 if (GuestEnvironmentCompatibility.IsTemplateOutdated(currentState, template))
                 {
                     return new IpcResponse(
@@ -479,8 +517,15 @@ internal sealed partial class SandboxStorageCoordinator
                 }
 
                 bool stoppedMaintenance = false;
-                if (_runtime.IsRunning(maintenanceSandboxId))
+                if (_runtime.TryGetRunningSession(maintenanceSandboxId, out ActiveSandboxSession? runningMaint)
+                    && runningMaint is not null)
                 {
+                    if (_scanInventoryBeforeSealAsync is not null)
+                    {
+                        template = await _scanInventoryBeforeSealAsync(template, runningMaint, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+
                     await _runtime
                         .StopSandboxLockedAsync(
                             maintenanceSandboxId,
@@ -595,6 +640,15 @@ internal sealed partial class SandboxStorageCoordinator
                         ErrorCode: IpcErrorCodes.NotFound);
                 }
 
+                if (_hasActiveSoftwareJob?.Invoke(template.Id) == true)
+                {
+                    return new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateSoftwareJobBlockingAction", template.Name),
+                        ErrorCode: IpcErrorCodes.Conflict);
+                }
+
                 if (GuestEnvironmentCompatibility.IsTemplateOutdated(state, template))
                 {
                     IReadOnlyList<SandboxProfile> initialDependents =
@@ -669,6 +723,7 @@ internal sealed partial class SandboxStorageCoordinator
                                 _logger);
                         }
 
+                        _templateIconStore?.TryDeleteTemplateIconCache(template.Id);
                         await _configStore.DeleteTemplateAsync(template.Id, cancellationToken).ConfigureAwait(false);
 
                         if (HostEnvironmentService.IsRunningElevated())
@@ -726,6 +781,7 @@ internal sealed partial class SandboxStorageCoordinator
                     HostEnvironmentService.TryDeleteFileBestEffort(vmgsPath, _logger);
                 }
 
+                _templateIconStore?.TryDeleteTemplateIconCache(template.Id);
                 await _configStore.DeleteTemplateAsync(template.Id, cancellationToken).ConfigureAwait(false);
 
                 if (HostEnvironmentService.IsRunningElevated())
@@ -1000,6 +1056,15 @@ internal sealed partial class SandboxStorageCoordinator
                             Success: false,
                             ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", template.Name),
                             ErrorCode: IpcErrorCodes.PreconditionFailed);
+                    }
+
+                    if ((existing is null || templateChanged) && _hasActiveSoftwareJob?.Invoke(template.Id) == true)
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateSoftwareJobBlockingAction", template.Name),
+                            ErrorCode: IpcErrorCodes.Conflict);
                     }
 
                     if ((existing is null || templateChanged) && !template.IsSealedReadOnly)

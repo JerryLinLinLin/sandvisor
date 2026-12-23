@@ -105,6 +105,11 @@ public static class IpcCommandNames
     public const string ExecCommand = "ExecCommand";
     public const string ExecJobControl = "ExecJobControl";
     public const string CopySandboxFiles = "CopySandboxFiles";
+    public const string StartTemplateSoftwareJob = "StartTemplateSoftwareJob";
+    public const string GetTemplateSoftwareJobProgress = "GetTemplateSoftwareJobProgress";
+    public const string ModifyTemplateSoftwareJob = "ModifyTemplateSoftwareJob";
+    public const string GetTemplateSoftwareIcons = "GetTemplateSoftwareIcons";
+    public const string RefreshTemplateSoftwareInventory = "RefreshTemplateSoftwareInventory";
 }
 
 public static class IpcErrorCodes
@@ -155,6 +160,9 @@ public static class GuestControlCommands
     public const string ExecCommandStream = "ExecCommandStream";
     public const string ExecJobControl = "ExecJobControl";
     public const string InspectPath = "InspectPath";
+    public const string EnsureWinGetReady = "EnsureWinGetReady";
+    public const string RunWinGetPackageOp = "RunWinGetPackageOp";
+    public const string ScanInstalledSoftware = "ScanInstalledSoftware";
 }
 
 public static class ExecStreamFrameTypes
@@ -230,7 +238,9 @@ public sealed record IpcRequest(
     HostRemediationActions? RemediationActions = null,
     ExecCommandRequest? ExecCommand = null,
     ExecJobControlRequest? ExecJobControl = null,
-    CopySandboxFilesRequest? CopySandboxFiles = null);
+    CopySandboxFilesRequest? CopySandboxFiles = null,
+    StartTemplateSoftwareJobRequest? StartTemplateSoftwareJob = null,
+    ModifyTemplateSoftwareJobRequest? ModifyTemplateSoftwareJob = null);
 
 public sealed record ExecCommandRequest(
     string SandboxId,
@@ -435,7 +445,9 @@ public sealed record IpcResponse(
     HostRemediationProgress? HostRemediationProgress = null,
     string? ServiceVersion = null,
     ExecJobControlResponse? ExecJobControl = null,
-    CopySandboxFilesResponse? CopySandboxFiles = null);
+    CopySandboxFilesResponse? CopySandboxFiles = null,
+    TemplateSoftwareJobState? TemplateSoftwareJob = null,
+    TemplateSoftwareIconsResponse? TemplateSoftwareIcons = null);
 
 public sealed record BuildProgressInfo(
     string OperationId,
@@ -500,7 +512,10 @@ public sealed record GuestControlRequest(
     ExecJobControlRequest? ExecJobControl = null,
     bool EnumerateChildren = false,
     int MaxInspectDepth = 64,
-    int MaxInspectEntries = 10000);
+    int MaxInspectEntries = 10000,
+    GuestWinGetBootstrapRequest? WinGetBootstrap = null,
+    GuestSoftwareOpRequest? SoftwareOp = null,
+    GuestSoftwareScanRequest? SoftwareScan = null);
 
 public sealed record GuestControlResponse(
     string RequestId,
@@ -532,7 +547,10 @@ public sealed record GuestControlResponse(
     int? ActiveExecCount = null,
     ExecJobControlResponse? ExecJobResult = null,
     GuestPathInspectResult? PathInspect = null,
-    string? ErrorCode = null);
+    string? ErrorCode = null,
+    GuestWinGetReadyResult? WinGetReady = null,
+    GuestSoftwareOpResult? SoftwareOpResult = null,
+    GuestInstalledSoftwareScanResult? InstalledSoftwareScan = null);
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
@@ -594,4 +612,26 @@ public sealed record GuestControlResponse(
 [JsonSerializable(typeof(GuestPathInspectEntry))]
 [JsonSerializable(typeof(IReadOnlyList<GuestPathInspectEntry>))]
 [JsonSerializable(typeof(GuestPathInspectResult))]
+[JsonSerializable(typeof(TemplateSoftwareSource))]
+[JsonSerializable(typeof(TemplateSoftwareOperationKind))]
+[JsonSerializable(typeof(TemplateSoftwareJobItemStatus))]
+[JsonSerializable(typeof(TemplateSoftwareJobPhase))]
+[JsonSerializable(typeof(TemplateSoftwareEntry))]
+[JsonSerializable(typeof(IReadOnlyList<TemplateSoftwareEntry>))]
+[JsonSerializable(typeof(TemplateSoftwareOperationRequest))]
+[JsonSerializable(typeof(IReadOnlyList<TemplateSoftwareOperationRequest>))]
+[JsonSerializable(typeof(StartTemplateSoftwareJobRequest))]
+[JsonSerializable(typeof(ModifyTemplateSoftwareJobRequest))]
+[JsonSerializable(typeof(TemplateSoftwareJobItemState))]
+[JsonSerializable(typeof(IReadOnlyList<TemplateSoftwareJobItemState>))]
+[JsonSerializable(typeof(TemplateSoftwareJobState))]
+[JsonSerializable(typeof(TemplateSoftwareIconEntry))]
+[JsonSerializable(typeof(IReadOnlyList<TemplateSoftwareIconEntry>))]
+[JsonSerializable(typeof(TemplateSoftwareIconsResponse))]
+[JsonSerializable(typeof(GuestWinGetBootstrapRequest))]
+[JsonSerializable(typeof(GuestWinGetReadyResult))]
+[JsonSerializable(typeof(GuestSoftwareOpRequest))]
+[JsonSerializable(typeof(GuestSoftwareOpResult))]
+[JsonSerializable(typeof(GuestSoftwareScanRequest))]
+[JsonSerializable(typeof(GuestInstalledSoftwareScanResult))]
 public sealed partial class SandvisorIpcJsonContext : JsonSerializerContext;

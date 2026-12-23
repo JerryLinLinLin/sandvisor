@@ -93,7 +93,8 @@ public sealed class HcsComputeManager
         IReadOnlyList<HcsPlan9Share>? plan9Shares = null,
         string? gpuDriverCacheVhdxPath = null,
         string? restoreSaveStatePath = null,
-        string? templateSystemId = null)
+        string? templateSystemId = null,
+        bool stopOnReset = false)
     {
         HcsComputeSystemDocument document = CreateComputeSystemDocument(
             profile,
@@ -104,7 +105,8 @@ public sealed class HcsComputeManager
             plan9Shares,
             gpuDriverCacheVhdxPath,
             restoreSaveStatePath,
-            templateSystemId);
+            templateSystemId,
+            stopOnReset);
 
         return JsonSerializer.Serialize(document, HcsJsonContext.Default.HcsComputeSystemDocument);
     }
@@ -118,7 +120,8 @@ public sealed class HcsComputeManager
         IReadOnlyList<HcsPlan9Share>? plan9Shares = null,
         string? gpuDriverCacheVhdxPath = null,
         string? restoreSaveStatePath = null,
-        string? templateSystemId = null)
+        string? templateSystemId = null,
+        bool stopOnReset = false)
     {
         ArgumentNullException.ThrowIfNull(profile);
         ArgumentException.ThrowIfNullOrWhiteSpace(vhdxPath);
@@ -244,7 +247,7 @@ public sealed class HcsComputeManager
             ComPorts: null);
 
         var virtualMachine = new HcsVirtualMachine(
-            StopOnReset: false,
+            StopOnReset: stopOnReset,
             Chipset: new HcsChipset(uefi),
             ComputeTopology: new HcsComputeTopology(memory, processor),
             Devices: devices,
@@ -345,6 +348,7 @@ public sealed class HcsComputeManager
         string? gpuDriverCacheVhdxPath = null,
         string? restoreSaveStatePath = null,
         string? templateSystemId = null,
+        bool stopOnReset = false,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(computeSystemId);
@@ -391,7 +395,8 @@ public sealed class HcsComputeManager
             plan9Shares,
             gpuDriverCacheVhdxPath,
             restoreSaveStatePath,
-            templateSystemId);
+            templateSystemId,
+            stopOnReset);
 
         string configurationJson = JsonSerializer.Serialize(document, HcsJsonContext.Default.HcsComputeSystemDocument);
 

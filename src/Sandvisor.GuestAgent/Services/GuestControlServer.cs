@@ -137,6 +137,7 @@ public sealed class GuestControlServer : IAsyncDisposable
     private readonly bool _ownsVpnTunnelService;
     private readonly GuestPathInspector _pathInspector;
     private readonly GuestCommandExecutor _commandExecutor;
+    private readonly GuestSoftwareManager _softwareManager;
     private readonly GuestSessionKeyStore? _sessionKeyStore;
     private readonly bool _enforceRailCallerImagePath;
     private readonly string? _vpnExecutablePathForAcl;
@@ -329,6 +330,10 @@ public sealed class GuestControlServer : IAsyncDisposable
             () => IsGuestServiceRuntime,
             ResolveGuestUserProfilePathForPing,
             OnActiveExecCountBecameZero,
+            _logger);
+        _softwareManager = new GuestSoftwareManager(
+            _commandExecutor,
+            () => IsGuestServiceRuntime,
             _logger);
     }
 
@@ -903,7 +908,10 @@ public sealed class GuestControlServer : IAsyncDisposable
                 bool requiresAuthenticatedSession =
                     incomingCommand.Equals(GuestControlCommands.ExecCommandStream, StringComparison.OrdinalIgnoreCase)
                     || incomingCommand.Equals(GuestControlCommands.ExecJobControl, StringComparison.OrdinalIgnoreCase)
-                    || incomingCommand.Equals(GuestControlCommands.InspectPath, StringComparison.OrdinalIgnoreCase);
+                    || incomingCommand.Equals(GuestControlCommands.InspectPath, StringComparison.OrdinalIgnoreCase)
+                    || incomingCommand.Equals(GuestControlCommands.EnsureWinGetReady, StringComparison.OrdinalIgnoreCase)
+                    || incomingCommand.Equals(GuestControlCommands.RunWinGetPackageOp, StringComparison.OrdinalIgnoreCase)
+                    || incomingCommand.Equals(GuestControlCommands.ScanInstalledSoftware, StringComparison.OrdinalIgnoreCase);
 
                 if (requiresAuthenticatedSession
                     && !connectionAuthenticated
@@ -940,7 +948,62 @@ public sealed class GuestControlServer : IAsyncDisposable
                     break;
                 }
 
-                GuestControlResponse response = await HandleRequestCoreAsync(
+                bool isCancelableOneShotSoftwareOp =
+                    incomingCommand.Equals(GuestControlCommands.EnsureWinGetReady, StringComparison.OrdinalIgnoreCase)
+                    || incomingCommand.Equals(GuestControlCommands.RunWinGetPackageOp, StringComparison.OrdinalIgnoreCase)
+                    || incomingCommand.Equals(GuestControlCommands.ScanInstalledSoftware, StringComparison.OrdinalIgnoreCase);
+
+                GuestControlResponse response;
+                if (isCancelableOneShotSoftwareOp)
+                {
+                    using var opCts = CancellationTokenSource.CreateLinkedTokenSource(effectiveToken);
+                    using var watchStopCts = CancellationTokenSource.CreateLinkedTokenSource(effectiveToken);
+                    int opFinished = 0;
+                    _ = WatchClientDisconnectAsync(
+                        stream,
+                        () =>
+                        {
+                            if (Volatile.Read(ref opFinished) == 0)
+                            {
+                                try
+                                {
+                                    opCts.Cancel();
+                                }
+                                catch (ObjectDisposedException)
+                                {
+                                }
+                            }
+                        },
+                        watchStopCts.Token);
+
+                    try
+                    {
+                        response = await HandleRequestCoreAsync(
+                            request,
+                            openReceiveStreams,
+                            openHardenedReceiveSessions,
+                            opCts.Token).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        Volatile.Write(ref opFinished, 1);
+                        await watchStopCts.CancelAsync().ConfigureAwait(false);
+                    }
+
+                    if (!opCts.IsCancellationRequested)
+                    {
+                        await IpcFraming.SendAsync(
+                            stream,
+                            response,
+                            SandvisorIpcJsonContext.Default.GuestControlResponse,
+                            effectiveToken).ConfigureAwait(false);
+                    }
+
+                    // Dedicated one-shot software RPC stream closes on return, unblocking any pending ReadAsync.
+                    break;
+                }
+
+                response = await HandleRequestCoreAsync(
                     request,
                     openReceiveStreams,
                     openHardenedReceiveSessions,
@@ -1060,6 +1123,12 @@ public sealed class GuestControlServer : IAsyncDisposable
                     await _commandExecutor.HandleJobControlAsync(request, cancellationToken).ConfigureAwait(false),
                 string c when c.Equals(GuestControlCommands.InspectPath, StringComparison.OrdinalIgnoreCase) =>
                     HandleInspectPath(request),
+                string c when c.Equals(GuestControlCommands.EnsureWinGetReady, StringComparison.OrdinalIgnoreCase) =>
+                    await HandleEnsureWinGetReadyAsync(request, cancellationToken).ConfigureAwait(false),
+                string c when c.Equals(GuestControlCommands.RunWinGetPackageOp, StringComparison.OrdinalIgnoreCase) =>
+                    await HandleRunWinGetPackageOpAsync(request, cancellationToken).ConfigureAwait(false),
+                string c when c.Equals(GuestControlCommands.ScanInstalledSoftware, StringComparison.OrdinalIgnoreCase) =>
+                    await HandleScanInstalledSoftwareAsync(request, cancellationToken).ConfigureAwait(false),
                 _ => new GuestControlResponse(
                     requestId,
                     Success: false,
@@ -2383,6 +2452,108 @@ public sealed class GuestControlServer : IAsyncDisposable
                 ErrorMessage: ex.Message,
                 ErrorCode: IpcErrorCodes.InvalidArgument);
         }
+    }
+
+    private static async Task WatchClientDisconnectAsync(
+        Stream stream,
+        Action onDisconnected,
+        CancellationToken stopWatchingToken)
+    {
+        byte[] probe = new byte[1];
+        try
+        {
+            while (!stopWatchingToken.IsCancellationRequested)
+            {
+                int read = await stream.ReadAsync(probe.AsMemory(0, 1), stopWatchingToken).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    onDisconnected();
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+            if (!stopWatchingToken.IsCancellationRequested)
+            {
+                onDisconnected();
+            }
+        }
+    }
+
+    private async Task<GuestControlResponse> HandleEnsureWinGetReadyAsync(
+        GuestControlRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (request.WinGetBootstrap is null)
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "WinGetBootstrap payload is required.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        GuestWinGetReadyResult result = await _softwareManager
+            .EnsureWinGetReadyAsync(request.WinGetBootstrap, cancellationToken)
+            .ConfigureAwait(false);
+
+        return new GuestControlResponse(
+            RequestId: request.RequestId,
+            Success: result.IsReady,
+            ErrorMessage: result.IsReady ? null : (result.DiagnosticMessage ?? "WinGet could not be initialized in the guest."),
+            WinGetReady: result);
+    }
+
+    private async Task<GuestControlResponse> HandleRunWinGetPackageOpAsync(
+        GuestControlRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (request.SoftwareOp is null)
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "SoftwareOp payload is required.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        GuestSoftwareOpResult result = await _softwareManager
+            .RunWinGetPackageOpAsync(request.SoftwareOp, cancellationToken)
+            .ConfigureAwait(false);
+
+        return new GuestControlResponse(
+            RequestId: request.RequestId,
+            Success: result.Succeeded,
+            ErrorMessage: result.Succeeded ? null : result.DiagnosticTail,
+            ErrorCode: result.ErrorCode,
+            SoftwareOpResult: result);
+    }
+
+    private async Task<GuestControlResponse> HandleScanInstalledSoftwareAsync(
+        GuestControlRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (request.SoftwareScan is null)
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "SoftwareScan payload is required.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        GuestInstalledSoftwareScanResult result = await _softwareManager
+            .ScanInstalledSoftwareAsync(request.SoftwareScan, cancellationToken)
+            .ConfigureAwait(false);
+
+        return new GuestControlResponse(
+            RequestId: request.RequestId,
+            Success: true,
+            InstalledSoftwareScan: result);
     }
 
     private GuestControlResponse HandleGetTelemetry(GuestControlRequest request)

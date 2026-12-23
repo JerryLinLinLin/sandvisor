@@ -1,7 +1,9 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
+using Avalonia.Media;
 using CommunityToolkit.Mvvm.ComponentModel;
 using Sandvisor.App.Localization;
+using Sandvisor.App.Services;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.UI.Controls;
@@ -101,17 +103,37 @@ public sealed partial class HomeLaunchStepItem : ObservableObject
 
 public sealed partial class TemplateOptionItem : ObservableObject
 {
-    public TemplateOptionItem(string? templateId, string name)
+    public TemplateOptionItem(
+        string? templateId,
+        string name,
+        int installedSoftwareCount = 0,
+        string? softwareSummaryTooltip = null)
     {
         TemplateId = templateId;
         Name = name;
+        InstalledSoftwareCount = installedSoftwareCount;
+        SoftwareSummaryTooltip = softwareSummaryTooltip;
     }
 
     public string? TemplateId { get; }
 
     public string Name { get; }
 
+    public int InstalledSoftwareCount { get; }
+
+    public string? SoftwareSummaryTooltip { get; }
+
     public string DisplayName => Name;
+
+    public bool HasInstalledSoftware => InstalledSoftwareCount > 0;
+
+    public string SoftwareCountText => HasInstalledSoftware
+        ? Loc.FormatApp("SoftwareStore.DropdownCountFormat", InstalledSoftwareCount)
+        : string.Empty;
+
+    public string? TooltipText => !string.IsNullOrWhiteSpace(SoftwareSummaryTooltip)
+        ? SoftwareSummaryTooltip
+        : null;
 
     public static List<TemplateOptionItem> BuildDeduplicatedList(
         IReadOnlyList<SoftwareTemplateRecord> templates,
@@ -133,7 +155,8 @@ public sealed partial class TemplateOptionItem : ObservableObject
                 continue;
             }
 
-            result.Add(new TemplateOptionItem(template.Id, template.Name));
+            (int count, string? summary) = SummarizeTemplateSoftware(template);
+            result.Add(new TemplateOptionItem(template.Id, template.Name, count, summary));
         }
 
         return result;
@@ -151,7 +174,9 @@ public sealed partial class TemplateOptionItem : ObservableObject
         for (int i = 0; i < current.Count; i++)
         {
             if (!string.Equals(current[i].TemplateId, desired[i].TemplateId, StringComparison.OrdinalIgnoreCase)
-                || !string.Equals(current[i].Name, desired[i].Name, StringComparison.Ordinal))
+                || !string.Equals(current[i].Name, desired[i].Name, StringComparison.Ordinal)
+                || current[i].InstalledSoftwareCount != desired[i].InstalledSoftwareCount
+                || !string.Equals(current[i].SoftwareSummaryTooltip, desired[i].SoftwareSummaryTooltip, StringComparison.Ordinal))
             {
                 return false;
             }
@@ -178,7 +203,7 @@ public sealed partial class TemplateOptionItem : ObservableObject
             }
         }
 
-        // Align positions and update changed labels in place.
+        // Align positions and update changed labels/counts in place.
         for (int i = 0; i < desired.Count; i++)
         {
             TemplateOptionItem wanted = desired[i];
@@ -190,7 +215,9 @@ public sealed partial class TemplateOptionItem : ObservableObject
             else
             {
                 TemplateOptionItem existing = target[existingIdx];
-                if (!string.Equals(existing.Name, wanted.Name, StringComparison.Ordinal))
+                if (!string.Equals(existing.Name, wanted.Name, StringComparison.Ordinal)
+                    || existing.InstalledSoftwareCount != wanted.InstalledSoftwareCount
+                    || !string.Equals(existing.SoftwareSummaryTooltip, wanted.SoftwareSummaryTooltip, StringComparison.Ordinal))
                 {
                     target[existingIdx] = wanted;
                 }
@@ -208,6 +235,44 @@ public sealed partial class TemplateOptionItem : ObservableObject
     public void RefreshLocalizedText()
     {
         OnPropertyChanged(nameof(DisplayName));
+        OnPropertyChanged(nameof(SoftwareCountText));
+    }
+
+    private static (int Count, string? Summary) SummarizeTemplateSoftware(SoftwareTemplateRecord template)
+    {
+        if (template.SoftwareInventory is { Count: > 0 } inventory)
+        {
+            var names = new List<string>();
+            for (int i = 0; i < inventory.Count; i++)
+            {
+                if (!string.Equals(inventory[i].Category, "builtin", StringComparison.OrdinalIgnoreCase)
+                    && !string.IsNullOrWhiteSpace(inventory[i].DisplayName))
+                {
+                    names.Add(inventory[i].DisplayName);
+                }
+            }
+
+            if (names.Count == 0)
+            {
+                return (0, null);
+            }
+
+            string summary = names.Count <= 6
+                ? string.Join(", ", names)
+                : $"{string.Join(", ", names.GetRange(0, 6))} (+{names.Count - 6})";
+            return (names.Count, summary);
+        }
+
+        if (template.InstalledSoftware is { Count: > 0 } legacyNames)
+        {
+            int count = legacyNames.Count;
+            string summary = count <= 6
+                ? string.Join(", ", legacyNames)
+                : $"{string.Join(", ", legacyNames.Take(6))} (+{count - 6})";
+            return (count, summary);
+        }
+
+        return (0, null);
     }
 
     public override string ToString()
@@ -1277,6 +1342,29 @@ public sealed partial class VpnAdapterOptionItem : ObservableObject
     }
 }
 
+public sealed class TemplateMicroIconItem
+{
+    public TemplateMicroIconItem(
+        IImage? iconBitmap,
+        string fallbackGlyph,
+        bool needsLightBackdrop,
+        string tooltip)
+    {
+        IconBitmap = iconBitmap;
+        FallbackGlyph = fallbackGlyph;
+        NeedsLightBackdrop = needsLightBackdrop;
+        Tooltip = tooltip;
+    }
+
+    public IImage? IconBitmap { get; }
+
+    public string FallbackGlyph { get; }
+
+    public bool NeedsLightBackdrop { get; }
+
+    public string Tooltip { get; }
+}
+
 public sealed partial class TemplateItemViewModel : ObservableObject
 {
     public TemplateItemViewModel(
@@ -1398,6 +1486,7 @@ public sealed partial class TemplateItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(OutdatedDimOpacity))]
     [NotifyPropertyChangedFor(nameof(CanSeal))]
     [NotifyPropertyChangedFor(nameof(CanEdit))]
+    [NotifyPropertyChangedFor(nameof(CanOpenSoftwareModal))]
     [NotifyPropertyChangedFor(nameof(CanClone))]
     [NotifyPropertyChangedFor(nameof(CanDelete))]
     [NotifyPropertyChangedFor(nameof(IsDotOn))]
@@ -1406,17 +1495,58 @@ public sealed partial class TemplateItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(BusyStatusText))]
     public partial TemplateBusyAction BusyAction { get; set; }
 
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsBusy))]
+    [NotifyPropertyChangedFor(nameof(IsNotBusy))]
+    [NotifyPropertyChangedFor(nameof(IsActiveHighlight))]
+    [NotifyPropertyChangedFor(nameof(IsPulsing))]
+    [NotifyPropertyChangedFor(nameof(CanSeal))]
+    [NotifyPropertyChangedFor(nameof(CanOpenSoftwareModal))]
+    [NotifyPropertyChangedFor(nameof(CanClone))]
+    [NotifyPropertyChangedFor(nameof(CanDelete))]
+    [NotifyPropertyChangedFor(nameof(IsDotOn))]
+    [NotifyPropertyChangedFor(nameof(IsDotWarn))]
+    [NotifyPropertyChangedFor(nameof(IsDotBlue))]
+    [NotifyPropertyChangedFor(nameof(BusyStatusText))]
+    public partial bool HasActiveSoftwareJob { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(BusyStatusText))]
+    public partial string? ActiveSoftwareJobSummary { get; set; }
+
+    public ObservableCollection<TemplateMicroIconItem> SoftwarePreviewIcons { get; } = [];
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasSoftwareOverflow))]
+    [NotifyPropertyChangedFor(nameof(SoftwareOverflowText))]
+    public partial int SoftwareOverflowCount { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasSoftwarePreviewIcons))]
+    public partial int InstalledSoftwareCount { get; set; }
+
+    [ObservableProperty]
+    public partial string? SoftwareStripTooltip { get; set; }
+
+    public bool HasSoftwarePreviewIcons => SoftwarePreviewIcons.Count > 0;
+
+    public bool HasSoftwareOverflow => SoftwareOverflowCount > 0;
+
+    public string SoftwareOverflowText => SoftwareOverflowCount > 0
+        ? $"+{SoftwareOverflowCount.ToString(CultureInfo.InvariantCulture)}"
+        : string.Empty;
+
     public bool IsNotOutdated => !IsOutdated;
 
     public bool IsSealedReadOnly => Record.IsSealedReadOnly;
 
     public bool IsDraft => !Record.IsSealedReadOnly;
 
-    public bool IsBusy => BusyAction != TemplateBusyAction.None;
+    public bool IsBusy => BusyAction != TemplateBusyAction.None || HasActiveSoftwareJob;
 
-    public bool IsNotBusy => BusyAction == TemplateBusyAction.None;
+    public bool IsNotBusy => !IsBusy;
 
-    public bool IsActiveHighlight => IsMaintenanceOpen || (IsBusy && BusyAction != TemplateBusyAction.Deleting);
+    public bool IsActiveHighlight => IsMaintenanceOpen || HasActiveSoftwareJob || (BusyAction != TemplateBusyAction.None && BusyAction != TemplateBusyAction.Deleting);
 
     public bool IsPulsing => IsMaintenanceOpen || IsBusy;
 
@@ -1444,7 +1574,9 @@ public sealed partial class TemplateItemViewModel : ObservableObject
 
     public string RunningTooltip => Loc.FormatApp("Library.RunningCountFormat", RunningSandboxCount);
 
-    public bool CanEdit => !IsOutdated && !IsBusy && DependentSandboxCount == 0;
+    public bool CanEdit => !IsOutdated && BusyAction == TemplateBusyAction.None && DependentSandboxCount == 0;
+
+    public bool CanOpenSoftwareModal => !IsOutdated && BusyAction == TemplateBusyAction.None;
 
     public bool CanClone => !IsOutdated && !IsBusy && !IsMaintenanceOpen && Record.IsSealedReadOnly;
 
@@ -1456,13 +1588,15 @@ public sealed partial class TemplateItemViewModel : ObservableObject
 
     public string EditTooltip => IsOutdated
         ? Loc.Instance.LibraryTemplateOutdatedActionBlockedTooltip
-        : DependentSandboxCount > 0
-            ? Loc.Instance.LibraryTemplateEditBlockedTooltip
-            : IsMaintenanceOpen
-                ? Loc.Instance.LibraryTemplateReopenEditorTooltip
-                : !Record.IsSealedReadOnly
-                    ? Loc.Instance.LibraryTemplateContinueEditButton
-                    : Loc.Instance.LibraryTemplateEditButton;
+        : HasActiveSoftwareJob
+            ? Loc.Instance.SoftwareStoreViewProgressTooltip
+            : DependentSandboxCount > 0
+                ? Loc.Instance.SoftwareStoreViewInventoryOrCloneTooltip
+                : IsMaintenanceOpen
+                    ? Loc.Instance.LibraryTemplateReopenEditorTooltip
+                    : !Record.IsSealedReadOnly
+                        ? Loc.Instance.LibraryTemplateContinueEditButton
+                        : Loc.Instance.LibraryTemplateEditButton;
 
     public string CloneTooltip => IsOutdated
         ? Loc.Instance.LibraryTemplateOutdatedActionBlockedTooltip
@@ -1484,14 +1618,99 @@ public sealed partial class TemplateItemViewModel : ObservableObject
 
     public bool IsDotBlue => IsMaintenanceOpen || IsBusy;
 
-    public string BusyStatusText => BusyAction switch
+    public string BusyStatusText => HasActiveSoftwareJob
+        ? (!string.IsNullOrWhiteSpace(ActiveSoftwareJobSummary)
+            ? ActiveSoftwareJobSummary
+            : Loc.Instance.SoftwareStoreInstallingStatus)
+        : BusyAction switch
+        {
+            TemplateBusyAction.OpeningEditor => Loc.Instance.LibraryTemplateOpeningStatus,
+            TemplateBusyAction.Finalizing => Loc.Instance.LibraryTemplateFinalizingStatus,
+            TemplateBusyAction.Cloning => Loc.Instance.LibraryTemplateCloningStatus,
+            TemplateBusyAction.Deleting => Loc.Instance.LibraryTemplateDeletingStatus,
+            _ => string.Empty,
+        };
+
+    public void RefreshSoftwareIcons(SoftwareCatalogService? catalog)
     {
-        TemplateBusyAction.OpeningEditor => Loc.Instance.LibraryTemplateOpeningStatus,
-        TemplateBusyAction.Finalizing => Loc.Instance.LibraryTemplateFinalizingStatus,
-        TemplateBusyAction.Cloning => Loc.Instance.LibraryTemplateCloningStatus,
-        TemplateBusyAction.Deleting => Loc.Instance.LibraryTemplateDeletingStatus,
-        _ => string.Empty,
-    };
+        const int MaxPreviewIcons = 4;
+        var desired = new List<TemplateMicroIconItem>(MaxPreviewIcons);
+        var tooltipNames = new List<string>();
+        int totalUserApps = 0;
+
+        if (Record.SoftwareInventory is { Count: > 0 } inventory)
+        {
+            for (int i = 0; i < inventory.Count; i++)
+            {
+                TemplateSoftwareEntry entry = inventory[i];
+                if (string.Equals(entry.Category, "builtin", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                totalUserApps++;
+                tooltipNames.Add(entry.DisplayName);
+                if (desired.Count < MaxPreviewIcons)
+                {
+                    bool lightPlate = entry.NeedsLightBackdrop;
+                    IImage? bmp = catalog?.TryGetTemplateEntryIcon(Record.Id, entry, out lightPlate);
+                    string glyph = !string.IsNullOrWhiteSpace(entry.DisplayName) ? entry.DisplayName[..1] : "A";
+                    desired.Add(new TemplateMicroIconItem(bmp, glyph, lightPlate, entry.DisplayName));
+                }
+            }
+        }
+        else if (Record.InstalledSoftware is { Count: > 0 } names)
+        {
+            for (int i = 0; i < names.Count; i++)
+            {
+                string name = names[i];
+                if (string.IsNullOrWhiteSpace(name))
+                {
+                    continue;
+                }
+
+                totalUserApps++;
+                tooltipNames.Add(name);
+                if (desired.Count < MaxPreviewIcons)
+                {
+                    desired.Add(new TemplateMicroIconItem(null, name[..1], false, name));
+                }
+            }
+        }
+
+        // Reconcile SoftwarePreviewIcons in-place so 4-second polling never tears down unchanged icons or tooltips.
+        bool changed = desired.Count != SoftwarePreviewIcons.Count;
+        if (!changed)
+        {
+            for (int i = 0; i < desired.Count; i++)
+            {
+                TemplateMicroIconItem a = SoftwarePreviewIcons[i];
+                TemplateMicroIconItem b = desired[i];
+                if (!ReferenceEquals(a.IconBitmap, b.IconBitmap)
+                    || !string.Equals(a.FallbackGlyph, b.FallbackGlyph, StringComparison.Ordinal)
+                    || a.NeedsLightBackdrop != b.NeedsLightBackdrop
+                    || !string.Equals(a.Tooltip, b.Tooltip, StringComparison.Ordinal))
+                {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+
+        if (changed)
+        {
+            SoftwarePreviewIcons.Clear();
+            for (int i = 0; i < desired.Count; i++)
+            {
+                SoftwarePreviewIcons.Add(desired[i]);
+            }
+        }
+
+        InstalledSoftwareCount = totalUserApps;
+        SoftwareOverflowCount = Math.Max(0, totalUserApps - SoftwarePreviewIcons.Count);
+        SoftwareStripTooltip = tooltipNames.Count > 0 ? string.Join(", ", tooltipNames) : null;
+        OnPropertyChanged(nameof(HasSoftwarePreviewIcons));
+    }
 
     public bool IsSubtitleBlue => IsMaintenanceOpen;
 

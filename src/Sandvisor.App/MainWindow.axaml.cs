@@ -161,7 +161,8 @@ public sealed partial class MainWindow : Window
         for (int i = 0; i < _startupArgs.Count; i++)
         {
             if (string.Equals(_startupArgs[i], "--open-updates", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(_startupArgs[i], "--apply-update", StringComparison.OrdinalIgnoreCase))
+                || string.Equals(_startupArgs[i], "--apply-update", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(_startupArgs[i], "--open-software-job", StringComparison.OrdinalIgnoreCase))
             {
                 hasUpdateStartupNavigation = true;
                 break;
@@ -332,6 +333,7 @@ public sealed partial class MainWindow : Window
         UnmountHost(OnboardingViewHost);
         UnmountHost(WizardViewHost);
         UnmountHost(LaunchOptionsViewHost);
+        UnmountHost(TemplateSoftwareModalHost);
         UnmountHost(CustomNetworkEditorHost);
         UnmountHost(LicensesContentHost);
 
@@ -678,6 +680,13 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
+            if (_viewModel.IsTemplateSoftwareModalOpen)
+            {
+                _viewModel.CloseTemplateSoftwareModal();
+                e.Handled = true;
+                return;
+            }
+
             if (_viewModel.Library.IsCreateTemplateOpen)
             {
                 _viewModel.Library.CloseCreateTemplatePanelCommand.Execute(null);
@@ -750,6 +759,7 @@ public sealed partial class MainWindow : Window
             && !_viewModel.IsStatusPopoverOpen
             && !_viewModel.IsWizardOpen
             && !_viewModel.IsLaunchOptionsOpen
+            && !_viewModel.IsTemplateSoftwareModalOpen
             && !_viewModel.IsCustomNetworkDialogOpen
             && !_viewModel.IsLicensesDialogOpen)
         {
@@ -775,6 +785,7 @@ public sealed partial class MainWindow : Window
             || _viewModel.IsStatusPopoverOpen
             || _viewModel.IsWizardOpen
             || _viewModel.IsLaunchOptionsOpen
+            || _viewModel.IsTemplateSoftwareModalOpen
             || _viewModel.IsCustomNetworkDialogOpen
             || _viewModel.IsLicensesDialogOpen
             || _viewModel.Library.IsCreateTemplateOpen
@@ -822,6 +833,15 @@ public sealed partial class MainWindow : Window
         if (ReferenceEquals(e.Source, LaunchOptionsBackdrop))
         {
             _viewModel.LaunchOptions.CancelCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
+    private void OnTemplateSoftwareModalBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (ReferenceEquals(e.Source, TemplateSoftwareModalBackdrop))
+        {
+            _viewModel.CloseTemplateSoftwareModal();
             e.Handled = true;
         }
     }
@@ -899,6 +919,7 @@ public sealed partial class MainWindow : Window
 
         if (e.PropertyName is nameof(MainViewModel.IsWizardOpen)
             or nameof(MainViewModel.IsLaunchOptionsOpen)
+            or nameof(MainViewModel.IsTemplateSoftwareModalOpen)
             or nameof(MainViewModel.IsCustomNetworkDialogOpen)
             or nameof(MainViewModel.IsLicensesDialogOpen))
         {
@@ -1070,6 +1091,23 @@ public sealed partial class MainWindow : Window
         else
         {
             UnmountHost(LaunchOptionsViewHost);
+        }
+
+        if (_viewModel.IsTemplateSoftwareModalOpen)
+        {
+            if (TemplateSoftwareModalHost.Content is not TemplateSoftwareModalView)
+            {
+                TemplateSoftwareModalHost.Content = new TemplateSoftwareModalView
+                {
+                    DataContext = _viewModel.TemplateSoftwareModal,
+                    HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Stretch,
+                    VerticalAlignment = Avalonia.Layout.VerticalAlignment.Stretch,
+                };
+            }
+        }
+        else
+        {
+            UnmountHost(TemplateSoftwareModalHost);
         }
 
         if (_viewModel.IsCustomNetworkDialogOpen)

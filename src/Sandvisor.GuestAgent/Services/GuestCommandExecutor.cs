@@ -392,6 +392,92 @@ internal sealed class GuestCommandExecutor : IAsyncDisposable
 
     public int ActiveExecCount => Volatile.Read(ref _activeExecCount);
 
+    internal sealed record BufferedExecResult(
+        int ExitCode,
+        bool TimedOut,
+        bool Canceled,
+        string Stdout,
+        string Stderr,
+        long DurationMs);
+
+    internal async Task<BufferedExecResult> RunBufferedAsync(
+        IReadOnlyList<string> commandArgs,
+        string? guestUsername,
+        string? guestPassword,
+        bool elevated,
+        string? shell = null,
+        int timeoutSeconds = 900,
+        int maxOutputKb = 512,
+        IReadOnlyList<string>? environmentVariables = null,
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ArgumentNullException.ThrowIfNull(commandArgs);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        string execId = $"sw-{Guid.NewGuid():N}"[..15];
+        var start = new GuestExecStartRequest(
+            ExecutionId: execId,
+            CommandArgs: commandArgs,
+            Shell: shell,
+            WorkingDirectory: null,
+            EnvironmentVariables: environmentVariables,
+            Elevated: elevated,
+            StdinEnabled: false,
+            TimeoutSeconds: timeoutSeconds,
+            MaxOutputKb: Math.Clamp(maxOutputKb, 64, MaxAllowedOutputKb),
+            Detach: true,
+            GuestUsername: guestUsername,
+            GuestPassword: guestPassword,
+            ExcludedGuestPrefixes: null);
+
+        (ManagedExecJob job, OverlappedPipePair stdinPipe, OverlappedPipePair stdoutPipe, OverlappedPipePair stderrPipe) =
+            LaunchManagedProcess(start, isDetached: true);
+        stdinPipe.Dispose();
+
+        using CancellationTokenRegistration cancelReg = cancellationToken.Register(
+            static state => ((ManagedExecJob)state!).RequestCancel(timedOut: false),
+            job);
+
+        Task runner = RunDetachedJobLifecycleAsync(job, stdoutPipe, stderrPipe, start.TimeoutSeconds);
+        job.BackgroundRunnerTask = runner;
+        await runner.ConfigureAwait(false);
+
+        ExecJobInfo info = job.ToJobInfo(includeOutput: true);
+        string stdout = !string.IsNullOrEmpty(info.StdoutBase64)
+            ? Encoding.UTF8.GetString(Convert.FromBase64String(info.StdoutBase64))
+            : string.Empty;
+        string stderr = !string.IsNullOrEmpty(info.StderrBase64)
+            ? Encoding.UTF8.GetString(Convert.FromBase64String(info.StderrBase64))
+            : string.Empty;
+
+        return new BufferedExecResult(
+            ExitCode: info.ExitCode ?? -1,
+            TimedOut: info.TimedOut,
+            Canceled: info.Canceled,
+            Stdout: stdout,
+            Stderr: stderr,
+            DurationMs: info.DurationMs);
+    }
+
+    internal string ResolveUserProfileForSoftware(string? username, string? password)
+    {
+        bool isServiceRuntime = _isGuestServiceRuntime();
+        if (isServiceRuntime && !string.IsNullOrWhiteSpace(username) && !string.IsNullOrEmpty(password))
+        {
+            using GuestLogonExecutionContext ctx = _logonCache.AcquireExecutionContext(
+                username,
+                password,
+                elevated: true,
+                isGuestServiceRuntime: true,
+                defaultProfileFallback: _resolveDefaultProfilePath());
+            return ctx.ProfilePath;
+        }
+
+        return _resolveDefaultProfilePath()
+            ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+    }
+
     public async Task HandleExecStreamAsync(
         GuestControlRequest request,
         Stream controlStream,

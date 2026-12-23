@@ -31,7 +31,11 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
     private string? _activeTemplateBuildName;
     private string? _completedTemplateBuildOperationId;
     private bool _templateBuildPollInitiatedByCreate;
+    private bool _openStoreAfterActiveTemplateBuild;
     private SandvisorStateDocument? _lastState;
+    private SoftwareCatalogService? _softwareCatalog;
+    private Action<string, bool>? _openSoftwareStoreForTemplate;
+    private TemplateSoftwareJobState? _activeSoftwareJob;
 
     public LibraryViewModel(
         ISandvisorBackendClient backend,
@@ -210,6 +214,45 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     public partial BaseImageItemViewModel? SelectedBaseImageForTemplate { get; set; }
+
+    [ObservableProperty]
+    public partial bool OpenStoreAfterCreateTemplate { get; set; }
+
+    public string? ActiveSoftwareJobTemplateId =>
+        _activeSoftwareJob is { IsRunning: true } ? _activeSoftwareJob.TemplateId : null;
+
+    public bool HasActiveSoftwareJob => _activeSoftwareJob is { IsRunning: true };
+
+    public bool HasActiveSoftwareJobForTemplate(string? templateId) =>
+        _activeSoftwareJob is { IsRunning: true }
+        && !string.IsNullOrWhiteSpace(templateId)
+        && string.Equals(_activeSoftwareJob.TemplateId, templateId.Trim(), StringComparison.OrdinalIgnoreCase);
+
+    internal void AttachSoftwareStoreHooks(
+        SoftwareCatalogService catalog,
+        Action<string, bool> openSoftwareStoreForTemplate)
+    {
+        if (_softwareCatalog is not null)
+        {
+            _softwareCatalog.IconsUpdated -= OnCatalogIconsUpdated;
+        }
+
+        _softwareCatalog = catalog;
+        _openSoftwareStoreForTemplate = openSoftwareStoreForTemplate;
+        _softwareCatalog.IconsUpdated += OnCatalogIconsUpdated;
+        RefreshAllTemplateSoftwareIcons();
+    }
+
+    public void SyncTemplateSoftwareJob(TemplateSoftwareJobState? job)
+    {
+        _activeSoftwareJob = job is { IsRunning: true } ? job : null;
+        for (int i = 0; i < Templates.Count; i++)
+        {
+            ApplySoftwareJobToTemplateItem(Templates[i]);
+        }
+
+        ActivityStatusChanged?.Invoke();
+    }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasTemplateBuildProgress))]
@@ -485,9 +528,11 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             bool isOutdated = GuestEnvironmentCompatibility.IsTemplateOutdated(tpl, state.BaseImages);
 
             int existingIdx = FindTemplateIndex(tpl.Id);
+            TemplateItemViewModel item;
             if (existingIdx >= 0)
             {
-                Templates[existingIdx].Update(tpl, baseName, runningCount, dependentCount, isMaintOpen, isOutdated);
+                item = Templates[existingIdx];
+                item.Update(tpl, baseName, runningCount, dependentCount, isMaintOpen, isOutdated);
                 if (existingIdx != i)
                 {
                     Templates.Move(existingIdx, i);
@@ -495,8 +540,13 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             }
             else
             {
-                Templates.Insert(i, new TemplateItemViewModel(tpl, baseName, runningCount, dependentCount, isMaintOpen, isOutdated));
+                item = new TemplateItemViewModel(tpl, baseName, runningCount, dependentCount, isMaintOpen, isOutdated);
+                Templates.Insert(i, item);
             }
+
+            _softwareCatalog?.EnsureTemplateIconsLoaded(tpl);
+            item.RefreshSoftwareIcons(_softwareCatalog);
+            ApplySoftwareJobToTemplateItem(item);
         }
 
         OnPropertyChanged(nameof(HasTemplates));
@@ -765,6 +815,28 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             return true;
         }
 
+        if (_activeSoftwareJob is { IsRunning: true } swJob)
+        {
+            title = Loc.Instance.SidebarBusyInstallingSoftware;
+            int done = 0;
+            for (int i = 0; i < swJob.Items.Count; i++)
+            {
+                if (swJob.Items[i].Status is TemplateSoftwareJobItemStatus.Succeeded
+                    or TemplateSoftwareJobItemStatus.AlreadyUpToDate
+                    or TemplateSoftwareJobItemStatus.Failed
+                    or TemplateSoftwareJobItemStatus.Canceled)
+                {
+                    done++;
+                }
+            }
+
+            subtitle = swJob.Items.Count > 0
+                ? $"{swJob.TemplateName} ({done}/{swJob.Items.Count})"
+                : swJob.TemplateName;
+            targetSection = NavigationSection.Templates;
+            return true;
+        }
+
         for (int i = 0; i < BaseImages.Count; i++)
         {
             if (BaseImages[i].IsDeleting)
@@ -878,6 +950,11 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
     public void Dispose()
     {
+        if (_softwareCatalog is not null)
+        {
+            _softwareCatalog.IconsUpdated -= OnCatalogIconsUpdated;
+        }
+
         CancelBuildPolling();
         CancelTemplateBuildPolling();
     }
@@ -897,6 +974,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         IsCreateTemplateOpen = !IsCreateTemplateOpen;
         if (IsCreateTemplateOpen)
         {
+            OpenStoreAfterCreateTemplate = false;
             OnPropertyChanged(nameof(NewTemplateNamePlaceholder));
         }
     }
@@ -947,9 +1025,12 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             return;
         }
 
+        bool shouldOpenStoreAfterCreate = OpenStoreAfterCreateTemplate;
         NewTemplateName = string.Empty;
         NewTemplateDescription = string.Empty;
+        OpenStoreAfterCreateTemplate = false;
         IsCreateTemplateOpen = false;
+        _openStoreAfterActiveTemplateBuild = shouldOpenStoreAfterCreate;
 
         if (response.TemplateBuildProgress is BuildProgressInfo progress)
         {
@@ -985,6 +1066,11 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         string createdName = response.Template?.Name ?? name;
         ShowToast(Loc.Instance.LibraryTabTemplates, Loc.FormatApp("Library.TemplateBuildReadyDraftToastFormat", createdName));
         await _refreshStateAsync();
+        if (shouldOpenStoreAfterCreate && response.Template is not null)
+        {
+            _openStoreAfterActiveTemplateBuild = false;
+            _openSoftwareStoreForTemplate?.Invoke(response.Template.Id, false);
+        }
     }
 
     [RelayCommand]
@@ -1050,6 +1136,83 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             AppDiagnostics.Warning("Library", $"CancelTemplateBuild error: {ex.Message}", ex);
             IsCancelingTemplateBuild = false;
             ShowToast(Loc.Instance.LibraryTabTemplates, ex.Message, ToastSeverity.Error);
+        }
+    }
+
+    [RelayCommand]
+    private void OpenSoftwareStore(TemplateItemViewModel? template)
+    {
+        if (template is null || !template.CanOpenSoftwareModal)
+        {
+            return;
+        }
+
+        if (_openSoftwareStoreForTemplate is not null)
+        {
+            _openSoftwareStoreForTemplate(template.Id, template.DependentSandboxCount > 0);
+            return;
+        }
+
+        if (template.CanEdit)
+        {
+            _ = StartMaintenanceAsync(template);
+        }
+    }
+
+    public async Task StartMaintenanceByIdAsync(string templateId)
+    {
+        int idx = FindTemplateIndex(templateId);
+        if (idx >= 0)
+        {
+            await StartMaintenanceAsync(Templates[idx]);
+        }
+    }
+
+    public async Task<SoftwareTemplateRecord?> CloneTemplateByIdAsync(string templateId)
+    {
+        int idx = FindTemplateIndex(templateId);
+        if (idx < 0)
+        {
+            return null;
+        }
+
+        TemplateItemViewModel template = Templates[idx];
+        if (!template.CanClone)
+        {
+            return null;
+        }
+
+        template.BusyAction = TemplateBusyAction.Cloning;
+        ActivityStatusChanged?.Invoke();
+        try
+        {
+            IpcResponse response = await _backend.SendAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommands.CloneTemplate,
+                    TemplateId: template.Id));
+
+            if (!response.Success)
+            {
+                if (IsElevationRequired(response))
+                {
+                    ShowToast(template.Name, Loc.Instance.CommonElevationCancelled);
+                    return null;
+                }
+
+                _showErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
+                return null;
+            }
+
+            string clonedName = response.Template?.Name ?? template.Name;
+            ShowToast(clonedName, Loc.FormatApp("Library.ClonedTemplateStatus", clonedName));
+            await _refreshStateAsync();
+            return response.Template;
+        }
+        finally
+        {
+            template.BusyAction = TemplateBusyAction.None;
+            ActivityStatusChanged?.Invoke();
         }
     }
 
@@ -1870,6 +2033,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         string displayName = createdTemplate?.Name
             ?? (!string.IsNullOrWhiteSpace(progress.TargetName) ? progress.TargetName : fallbackTargetName);
 
+        bool shouldOpenStoreOnSuccess = _openStoreAfterActiveTemplateBuild;
         ClearTemplateBuildProgress();
 
         if (alreadyHandled)
@@ -1930,10 +2094,74 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         {
             await _refreshStateAsync();
         }
+
+        if (shouldOpenStoreOnSuccess)
+        {
+            string? targetId = createdTemplate?.Id;
+            if (string.IsNullOrWhiteSpace(targetId) && _lastState is not null)
+            {
+                for (int i = _lastState.Templates.Count - 1; i >= 0; i--)
+                {
+                    if (string.Equals(_lastState.Templates[i].Name, displayName, StringComparison.Ordinal))
+                    {
+                        targetId = _lastState.Templates[i].Id;
+                        break;
+                    }
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(targetId))
+            {
+                _openSoftwareStoreForTemplate?.Invoke(targetId, false);
+            }
+        }
+    }
+
+    private void OnCatalogIconsUpdated()
+    {
+        RefreshAllTemplateSoftwareIcons();
+    }
+
+    private void RefreshAllTemplateSoftwareIcons()
+    {
+        for (int i = 0; i < Templates.Count; i++)
+        {
+            Templates[i].RefreshSoftwareIcons(_softwareCatalog);
+        }
+    }
+
+    private void ApplySoftwareJobToTemplateItem(TemplateItemViewModel item)
+    {
+        if (_activeSoftwareJob is { IsRunning: true } job
+            && string.Equals(job.TemplateId, item.Id, StringComparison.OrdinalIgnoreCase))
+        {
+            int done = 0;
+            for (int i = 0; i < job.Items.Count; i++)
+            {
+                if (job.Items[i].Status is TemplateSoftwareJobItemStatus.Succeeded
+                    or TemplateSoftwareJobItemStatus.AlreadyUpToDate
+                    or TemplateSoftwareJobItemStatus.Failed
+                    or TemplateSoftwareJobItemStatus.Canceled)
+                {
+                    done++;
+                }
+            }
+
+            item.HasActiveSoftwareJob = true;
+            item.ActiveSoftwareJobSummary = job.Items.Count > 0
+                ? Loc.FormatApp("SoftwareStore.RowInstallingProgressFormat", done, job.Items.Count)
+                : Loc.Instance.SoftwareStoreInstallingStatus;
+        }
+        else
+        {
+            item.HasActiveSoftwareJob = false;
+            item.ActiveSoftwareJobSummary = null;
+        }
     }
 
     private void ClearTemplateBuildProgress()
     {
+        _openStoreAfterActiveTemplateBuild = false;
         _lastTemplateBuildProgress = null;
         _activeTemplateBuildOperationId = null;
         _activeTemplateBuildName = null;

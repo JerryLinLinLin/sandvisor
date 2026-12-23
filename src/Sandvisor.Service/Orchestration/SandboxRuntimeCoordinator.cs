@@ -268,6 +268,7 @@ internal sealed partial class SandboxRuntimeCoordinator
     private Action<string, string?>? _onAgentRestarted;
     private Action<string, string?, string?, IReadOnlyList<CopiedInBaselineFile>>? _onCopiedInFilesRecorded;
     private Action? _onBackgroundDiskMutation;
+    private Func<string, bool>? _hasActiveSoftwareJobForTemplate;
     private bool _defaultBehaviorMonitoringEnabled = true;
     private int _debugLoggingEnabled;
     private int _activeCopyCount;
@@ -280,6 +281,8 @@ internal sealed partial class SandboxRuntimeCoordinator
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _sandboxLocks =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _templateLocks =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, int> _inFlightEphemeralLaunchesByTemplate =
         new(StringComparer.OrdinalIgnoreCase);
 
     public SandboxRuntimeCoordinator(
@@ -353,6 +356,12 @@ internal sealed partial class SandboxRuntimeCoordinator
     {
         ArgumentNullException.ThrowIfNull(cleanupSandboxTelemetry);
         _onSandboxTelemetryCleanup = cleanupSandboxTelemetry;
+    }
+
+    internal void AttachSoftwareJobGuard(Func<string, bool> hasActiveSoftwareJobForTemplate)
+    {
+        ArgumentNullException.ThrowIfNull(hasActiveSoftwareJobForTemplate);
+        _hasActiveSoftwareJobForTemplate = hasActiveSoftwareJobForTemplate;
     }
 
     internal void AttachTelemetrySessionLifecycleHooks(
@@ -909,6 +918,11 @@ internal sealed partial class SandboxRuntimeCoordinator
             }
         }
 
+        if (_inFlightEphemeralLaunchesByTemplate.TryGetValue(templateId, out int inFlightCount) && inFlightCount > 0)
+        {
+            names.Add("Launching Sandbox");
+        }
+
         return names;
     }
 
@@ -937,6 +951,15 @@ internal sealed partial class SandboxRuntimeCoordinator
             if ((matchesTemplate || matchesMaintenance) && seen.Add(session.Name))
             {
                 names.Add(session.Name);
+            }
+        }
+
+        foreach (string tid in targetSet)
+        {
+            if (_inFlightEphemeralLaunchesByTemplate.TryGetValue(tid, out int inFlightCount) && inFlightCount > 0)
+            {
+                names.Add("Launching Sandbox");
+                break;
             }
         }
 
@@ -1428,6 +1451,15 @@ internal sealed partial class SandboxRuntimeCoordinator
                         WarningMessage: existingMaintVpnWarning);
                 }
 
+                if (_hasActiveSoftwareJobForTemplate?.Invoke(template.Id) == true)
+                {
+                    return new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateSoftwareJobBlockingAction", template.Name),
+                        ErrorCode: IpcErrorCodes.Conflict);
+                }
+
                 if (string.IsNullOrWhiteSpace(template.VhdxPath)
                     || !ResourceIdValidator.IsPathWithinDirectory(template.VhdxPath, _configStore.DataRootPath)
                     || !File.Exists(template.VhdxPath))
@@ -1537,6 +1569,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         maintenanceTemplateId: template.Id,
                         standbyVm: null,
                         defaultBehaviorMonitoring: false,
+                        stopOnReset: true,
                         cancellationToken: cancellationToken).ConfigureAwait(false);
 
                     _activityLog?.CompleteOperation(
@@ -1609,6 +1642,336 @@ internal sealed partial class SandboxRuntimeCoordinator
         finally
         {
             templateLock.Release();
+        }
+    }
+
+    internal async Task<ActiveSandboxSession> EnsureTemplateMaintenanceSessionForSoftwareJobAsync(
+        string templateId,
+        CallerIdentityInfo caller,
+        bool temporaryAllowInternet,
+        bool restartMaintenanceForNetwork,
+        CancellationToken cancellationToken)
+    {
+        string trimmedTemplateId = templateId.Trim();
+        SemaphoreSlim templateLock = GetTemplateLock(trimmedTemplateId);
+        string maintenanceSandboxId = GetMaintenanceSandboxId(trimmedTemplateId);
+        SemaphoreSlim sandboxLock = GetSandboxLock(maintenanceSandboxId);
+
+        await templateLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await sandboxLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+                SoftwareTemplateRecord template = FindTemplate(state, trimmedTemplateId)
+                    ?? throw new InvalidOperationException(SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", trimmedTemplateId));
+
+                BaseImageRecord baseImage = FindBaseImage(state, template.BaseImageId)
+                    ?? throw new InvalidOperationException(SandvisorLocalizer.Format(
+                        "ServiceErr.TemplateBaseImageNotFound",
+                        template.BaseImageId,
+                        template.Name));
+
+                if (_runningSessions.TryGetValue(maintenanceSandboxId, out ActiveSandboxSession? existingMaint))
+                {
+                    bool needsNetworkRestart = existingMaint.EffectiveNetwork.Mode == NetworkIsolationMode.AirGapped
+                        && temporaryAllowInternet;
+                    if (!needsNetworkRestart)
+                    {
+                        return existingMaint;
+                    }
+
+                    if (!restartMaintenanceForNetwork)
+                    {
+                        throw new InvalidOperationException(SandvisorLocalizer.Get("ServiceErr.MaintenanceAirGappedRestartRequired"));
+                    }
+
+                    await StopSandboxLockedAsync(
+                        maintenanceSandboxId,
+                        caller,
+                        cancellationToken,
+                        reconcileWarmStandby: false,
+                        sealMaintenanceTemplate: false).ConfigureAwait(false);
+                }
+
+                return await BootHeadlessMaintenanceLockedAsync(
+                    state,
+                    template,
+                    baseImage,
+                    maintenanceSandboxId,
+                    caller,
+                    temporaryAllowInternet,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                sandboxLock.Release();
+            }
+        }
+        finally
+        {
+            templateLock.Release();
+        }
+    }
+
+    internal async Task<ActiveSandboxSession> BounceTemplateMaintenanceSessionAsync(
+        string templateId,
+        CallerIdentityInfo caller,
+        bool temporaryAllowInternet,
+        CancellationToken cancellationToken)
+    {
+        string trimmedTemplateId = templateId.Trim();
+        SemaphoreSlim templateLock = GetTemplateLock(trimmedTemplateId);
+        string maintenanceSandboxId = GetMaintenanceSandboxId(trimmedTemplateId);
+        SemaphoreSlim sandboxLock = GetSandboxLock(maintenanceSandboxId);
+
+        await templateLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await sandboxLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (_runningSessions.ContainsKey(maintenanceSandboxId))
+                {
+                    await StopSandboxLockedAsync(
+                        maintenanceSandboxId,
+                        caller,
+                        cancellationToken,
+                        reconcileWarmStandby: false,
+                        sealMaintenanceTemplate: false).ConfigureAwait(false);
+                }
+
+                SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+                SoftwareTemplateRecord template = FindTemplate(state, trimmedTemplateId)
+                    ?? throw new InvalidOperationException(SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", trimmedTemplateId));
+
+                BaseImageRecord baseImage = FindBaseImage(state, template.BaseImageId)
+                    ?? throw new InvalidOperationException(SandvisorLocalizer.Format(
+                        "ServiceErr.TemplateBaseImageNotFound",
+                        template.BaseImageId,
+                        template.Name));
+
+                return await BootHeadlessMaintenanceLockedAsync(
+                    state,
+                    template,
+                    baseImage,
+                    maintenanceSandboxId,
+                    caller,
+                    temporaryAllowInternet,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                sandboxLock.Release();
+            }
+        }
+        finally
+        {
+            templateLock.Release();
+        }
+    }
+
+    internal async Task<SoftwareTemplateRecord?> StopMaintenanceAndSealTemplateAsync(
+        string templateId,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        string trimmedTemplateId = templateId.Trim();
+        SemaphoreSlim templateLock = GetTemplateLock(trimmedTemplateId);
+        string maintenanceSandboxId = GetMaintenanceSandboxId(trimmedTemplateId);
+        SemaphoreSlim sandboxLock = GetSandboxLock(maintenanceSandboxId);
+
+        await templateLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await sandboxLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+                SoftwareTemplateRecord? template = FindTemplate(state, trimmedTemplateId);
+                if (template is null)
+                {
+                    return null;
+                }
+
+                bool stoppedMaintenance = false;
+                if (_runningSessions.ContainsKey(maintenanceSandboxId))
+                {
+                    await StopSandboxLockedAsync(
+                        maintenanceSandboxId,
+                        caller,
+                        cancellationToken,
+                        reconcileWarmStandby: false,
+                        sealMaintenanceTemplate: false).ConfigureAwait(false);
+                    stoppedMaintenance = true;
+                }
+
+                if (string.IsNullOrWhiteSpace(template.VhdxPath)
+                    || !ResourceIdValidator.IsPathWithinDirectory(template.VhdxPath, _configStore.DataRootPath)
+                    || !File.Exists(template.VhdxPath))
+                {
+                    return null;
+                }
+
+                SoftwareTemplateRecord sealedTemplate = await FinalizeTemplateDiskLockedAsync(
+                    template,
+                    forceCompactCheck: stoppedMaintenance,
+                    cancellationToken).ConfigureAwait(false);
+
+                SandvisorStateDocument postSealState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+                SoftwareTemplateRecord? currentDefault = !string.IsNullOrWhiteSpace(postSealState.Settings.DefaultTemplateId)
+                    ? FindTemplate(postSealState, postSealState.Settings.DefaultTemplateId)
+                    : null;
+                if (currentDefault is null || GuestEnvironmentCompatibility.IsTemplateOutdated(postSealState, currentDefault))
+                {
+                    await _configStore.UpdateSettingsAsync(
+                        postSealState.Settings with { DefaultTemplateId = sealedTemplate.Id },
+                        cancellationToken).ConfigureAwait(false);
+                }
+
+                if (HostEnvironmentService.IsRunningElevated())
+                {
+                    await _warmStandbyPool.ReconcileAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                return sealedTemplate;
+            }
+            finally
+            {
+                sandboxLock.Release();
+            }
+        }
+        finally
+        {
+            templateLock.Release();
+        }
+    }
+
+    private async Task<ActiveSandboxSession> BootHeadlessMaintenanceLockedAsync(
+        SandvisorStateDocument state,
+        SoftwareTemplateRecord template,
+        BaseImageRecord baseImage,
+        string maintenanceSandboxId,
+        CallerIdentityInfo caller,
+        bool temporaryAllowInternet,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(template.VhdxPath)
+            || !ResourceIdValidator.IsPathWithinDirectory(template.VhdxPath, _configStore.DataRootPath)
+            || !File.Exists(template.VhdxPath))
+        {
+            throw new FileNotFoundException(
+                SandvisorLocalizer.Format("ServiceErr.TemplateDiskMissing", template.VhdxPath ?? string.Empty),
+                template.VhdxPath);
+        }
+
+        IReadOnlyList<string> dependents = GetDependentSandboxNames(state, template.Id);
+        if (dependents.Count > 0)
+        {
+            throw new InvalidOperationException(SandvisorLocalizer.Format(
+                "ServiceErr.TemplateDependentSandboxes",
+                template.Name,
+                string.Join(", ", dependents)));
+        }
+
+        bool wasSealedReadOnly = template.IsSealedReadOnly;
+        bool persistedUnsealed = false;
+        bool unlockedDisk = false;
+
+        try
+        {
+            if (wasSealedReadOnly)
+            {
+                template = template with
+                {
+                    IsSealedReadOnly = false,
+                    UpdatedAtUtc = DateTimeOffset.UtcNow,
+                };
+                await _configStore.UpsertTemplateAsync(template, cancellationToken).ConfigureAwait(false);
+                persistedUnsealed = true;
+            }
+
+            await _warmStandbyPool.InvalidateTemplateAsync(template.Id, cancellationToken).ConfigureAwait(false);
+            await WaitForExclusiveVhdxAccessAsync(template.VhdxPath, template.Name, cancellationToken).ConfigureAwait(false);
+            _vhdxManager.SetReadOnlyLock(template.VhdxPath, readOnly: false);
+            unlockedDisk = true;
+
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            NetworkProfileConfig maintenanceNetwork = ResolveTemplateMaintenanceNetwork(state.Settings);
+            if (temporaryAllowInternet && maintenanceNetwork.Mode == NetworkIsolationMode.AirGapped)
+            {
+                maintenanceNetwork = new NetworkProfileConfig(Mode: NetworkIsolationMode.InternetOnly);
+            }
+
+            var maintenanceProfile = new SandboxProfile(
+                Id: maintenanceSandboxId,
+                Name: $"{template.Name} (Editor)",
+                TemplateId: template.Id,
+                LifecycleMode: LifecycleMode.Persistent,
+                ActiveVhdxPath: template.VhdxPath,
+                SavedStateFilePath: null,
+                Resources: new ResourceQuotaSettings(
+                    ProcessorCount: Math.Clamp(state.Settings.TemplateProcessorCount, 1, Environment.ProcessorCount),
+                    MemoryLimitMb: Math.Clamp(state.Settings.TemplateMemoryLimitMb, 2048, 65536),
+                    AllowMemoryOvercommit: true,
+                    EnableColdDiscardHint: true),
+                Gpu: new GpuSettings(GpuMode.Disabled),
+                Network: maintenanceNetwork,
+                Redirection: new DeviceRedirectionSettings(
+                    Clipboard: state.Settings.TemplateClipboardMode,
+                    RedirectAudioOutput: true),
+                SharedFolders: [],
+                Snapshots: [],
+                BorderAccentHex: MaintenanceBorderAccentHex,
+                PinnedOnHome: false,
+                CreatedAtUtc: now,
+                LastUsedAtUtc: now);
+
+            string guestDropFolder = ResolveGuestDropFolder(
+                state.Settings.DefaultDropLocation,
+                BaseImageBuilder.ResolveGuestUsername(template, baseImage));
+
+            (ActiveSandboxSession session, _, _) = await BootNewSessionAsync(
+                profile: maintenanceProfile,
+                template: template,
+                baseImage: baseImage,
+                targetPaths: [],
+                arguments: null,
+                guestDropFolder: guestDropFolder,
+                caller: caller,
+                isTemplateMaintenance: true,
+                maintenanceTemplateId: template.Id,
+                standbyVm: null,
+                defaultBehaviorMonitoring: false,
+                stopOnReset: true,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            return session;
+        }
+        catch
+        {
+            if (wasSealedReadOnly)
+            {
+                if (unlockedDisk && File.Exists(template.VhdxPath))
+                {
+                    _vhdxManager.SetReadOnlyLock(template.VhdxPath, readOnly: true);
+                }
+
+                if (persistedUnsealed)
+                {
+                    await _configStore.UpsertTemplateAsync(
+                        template with { IsSealedReadOnly = true, UpdatedAtUtc = DateTimeOffset.UtcNow },
+                        CancellationToken.None).ConfigureAwait(false);
+                }
+
+                if (HostEnvironmentService.IsRunningElevated())
+                {
+                    await _warmStandbyPool.ReconcileAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+            }
+
+            throw;
         }
     }
 
@@ -1843,10 +2206,23 @@ internal sealed partial class SandboxRuntimeCoordinator
         await sandboxLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_runningSessions.TryGetValue(trimmedId, out ActiveSandboxSession? runningSession)
-                && !IsAuthorizedForSession(caller, runningSession))
+            if (_runningSessions.TryGetValue(trimmedId, out ActiveSandboxSession? runningSession))
             {
-                return ElevationRequiredResponse(requestId);
+                if (!IsAuthorizedForSession(caller, runningSession))
+                {
+                    return ElevationRequiredResponse(requestId);
+                }
+
+                if (runningSession.IsTemplateMaintenance
+                    && !string.IsNullOrWhiteSpace(runningSession.MaintenanceTemplateId)
+                    && _hasActiveSoftwareJobForTemplate?.Invoke(runningSession.MaintenanceTemplateId) == true)
+                {
+                    return new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateSoftwareJobBlockingAction", runningSession.Name),
+                        ErrorCode: IpcErrorCodes.Conflict);
+                }
             }
 
             if (runningSession is null)
@@ -2005,6 +2381,15 @@ internal sealed partial class SandboxRuntimeCoordinator
                             Success: false,
                             ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", template.Name),
                             ErrorCode: IpcErrorCodes.PreconditionFailed);
+                    }
+
+                    if (_hasActiveSoftwareJobForTemplate?.Invoke(template.Id) == true)
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateSoftwareJobBlockingAction", template.Name),
+                            ErrorCode: IpcErrorCodes.Conflict);
                     }
 
                     if (runningSession is not null)
@@ -2428,12 +2813,16 @@ internal sealed partial class SandboxRuntimeCoordinator
             }
             else if (session.IsTemplateMaintenance)
             {
-                if (sealMaintenanceTemplate)
+                bool blockedBySoftwareJob = !string.IsNullOrWhiteSpace(session.MaintenanceTemplateId)
+                    && _hasActiveSoftwareJobForTemplate?.Invoke(session.MaintenanceTemplateId) == true;
+                if (sealMaintenanceTemplate && !blockedBySoftwareJob)
                 {
                     await SealMaintenanceTemplateBestEffortAsync(session).ConfigureAwait(false);
                 }
 
-                shouldReconcileWarmStandby = reconcileWarmStandby && HostEnvironmentService.IsRunningElevated();
+                shouldReconcileWarmStandby = !blockedBySoftwareJob
+                    && reconcileWarmStandby
+                    && HostEnvironmentService.IsRunningElevated();
             }
             else
             {
@@ -2568,7 +2957,10 @@ internal sealed partial class SandboxRuntimeCoordinator
         for (int i = 0; i < activeIds.Length; i++)
         {
             string sandboxId = activeIds[i];
-            stopTasks[i] = StopSandboxBestEffortAsync(sandboxId, reconcileWarmStandby: false);
+            stopTasks[i] = StopSandboxBestEffortAsync(
+                sandboxId,
+                reconcileWarmStandby: false,
+                sealMaintenanceTemplate: false);
         }
 
         await Task.WhenAll(stopTasks).ConfigureAwait(false);
@@ -2578,6 +2970,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         string sandboxId,
         bool calledFromWatcher = false,
         bool reconcileWarmStandby = true,
+        bool sealMaintenanceTemplate = true,
         CancellationToken cancellationToken = default)
     {
         SemaphoreSlim sandboxLock = GetSandboxLock(sandboxId);
@@ -2589,7 +2982,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                 caller: null,
                 CancellationToken.None,
                 calledFromWatcher,
-                reconcileWarmStandby).ConfigureAwait(false);
+                reconcileWarmStandby,
+                sealMaintenanceTemplate).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -2919,6 +3313,15 @@ internal sealed partial class SandboxRuntimeCoordinator
                             ErrorCode: IpcErrorCodes.PreconditionFailed);
                     }
 
+                    if (_hasActiveSoftwareJobForTemplate?.Invoke(template.Id) == true)
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateSoftwareJobBlockingAction", template.Name),
+                            ErrorCode: IpcErrorCodes.Conflict);
+                    }
+
                     if (string.IsNullOrWhiteSpace(persisted.ActiveVhdxPath)
                         || !ResourceIdValidator.IsPathWithinDirectory(persisted.ActiveVhdxPath, _configStore.DataRootPath)
                         || !File.Exists(persisted.ActiveVhdxPath))
@@ -3031,6 +3434,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         string? guestDropFolder = null;
         ActiveVmHandle? claimedStandby = null;
         SemaphoreSlim? newSandboxLock = null;
+        string? trackedEphemeralTemplateId = null;
         bool defaultBehaviorMonitoring = Volatile.Read(ref _defaultBehaviorMonitoringEnabled);
         bool allowStandbyAttempt = true;
 
@@ -3092,6 +3496,15 @@ internal sealed partial class SandboxRuntimeCoordinator
                             Success: false,
                             ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", template.Name),
                             ErrorCode: IpcErrorCodes.PreconditionFailed);
+                    }
+
+                    if (_hasActiveSoftwareJobForTemplate?.Invoke(template.Id) == true)
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateSoftwareJobBlockingAction", template.Name),
+                            ErrorCode: IpcErrorCodes.Conflict);
                     }
 
                     if (!template.IsSealedReadOnly)
@@ -3199,6 +3612,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                         if (!pendingReservation.HasReservation)
                         {
                             _vhdxManager.CreateDifferencingVhdx(ephemeralVhdxPath, template.VhdxPath);
+                            _inFlightEphemeralLaunchesByTemplate.AddOrUpdate(template.Id, 1, static (_, c) => c + 1);
+                            trackedEphemeralTemplateId = template.Id;
                         }
 
                         DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -3302,6 +3717,14 @@ internal sealed partial class SandboxRuntimeCoordinator
                                     ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateInMaintenance", recheckedTemplate.Name),
                                     ErrorCode: IpcErrorCodes.PreconditionFailed);
                             }
+                            else if (_hasActiveSoftwareJobForTemplate?.Invoke(recheckedTemplate.Id) == true)
+                            {
+                                validationError = new IpcResponse(
+                                    requestId,
+                                    Success: false,
+                                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateSoftwareJobBlockingAction", recheckedTemplate.Name),
+                                    ErrorCode: IpcErrorCodes.Conflict);
+                            }
                             else if (!recheckedTemplate.IsSealedReadOnly)
                             {
                                 validationError = new IpcResponse(
@@ -3315,6 +3738,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 resolvedTemplate = recheckedTemplate;
                                 baseImage = recheckedBase;
                                 claimedStandby = resolvedHandle;
+                                _inFlightEphemeralLaunchesByTemplate.AddOrUpdate(recheckedTemplate.Id, 1, static (_, c) => c + 1);
+                                trackedEphemeralTemplateId = recheckedTemplate.Id;
                                 effectiveProfile = effectiveProfile! with
                                 {
                                     ActiveVhdxPath = resolvedHandle.EphemeralVhdxPath,
@@ -3377,6 +3802,14 @@ internal sealed partial class SandboxRuntimeCoordinator
         }
         finally
         {
+            if (trackedEphemeralTemplateId is not null)
+            {
+                _inFlightEphemeralLaunchesByTemplate.AddOrUpdate(
+                    trackedEphemeralTemplateId,
+                    0,
+                    static (_, c) => Math.Max(0, c - 1));
+            }
+
             newSandboxLock?.Release();
         }
     }
@@ -3505,6 +3938,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         bool allowSavedStateRestore = true,
         IReadOnlyList<ResolvedTargetItem>? resolvedTargets = null,
         TrackedCopyOperation? trackedCopyOp = null,
+        bool stopOnReset = false,
         CancellationToken cancellationToken = default)
     {
         bool fromStandby = standbyVm is not null;
@@ -3707,6 +4141,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                             gpuDriverCacheVhdxPath: null,
                             restoreSaveStatePath: staleSavedStatePath,
                             templateSystemId: null,
+                            stopOnReset: stopOnReset,
                             cancellationToken: cancellationToken).ConfigureAwait(false);
                     }
                     catch (Exception restoreEx) when (restoreEx is not OutOfMemoryException
@@ -3795,6 +4230,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                             gpuDriverCacheVhdxPath: gpuDriverDiffVhdxPath,
                             restoreSaveStatePath: null,
                             templateSystemId: null,
+                            stopOnReset: stopOnReset,
                             cancellationToken: cancellationToken).ConfigureAwait(false);
                     }
                 }
@@ -3811,6 +4247,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         gpuDriverCacheVhdxPath: gpuDriverDiffVhdxPath,
                         restoreSaveStatePath: null,
                         templateSystemId: null,
+                        stopOnReset: stopOnReset,
                         cancellationToken: cancellationToken).ConfigureAwait(false);
                 }
 
@@ -5437,8 +5874,13 @@ internal sealed partial class SandboxRuntimeCoordinator
                 }
                 else if (session.IsTemplateMaintenance)
                 {
-                    await SealMaintenanceTemplateBestEffortAsync(session).ConfigureAwait(false);
-                    shouldReconcileWarmStandby = HostEnvironmentService.IsRunningElevated();
+                    bool blockedBySoftwareJob = !string.IsNullOrWhiteSpace(session.MaintenanceTemplateId)
+                        && _hasActiveSoftwareJobForTemplate?.Invoke(session.MaintenanceTemplateId) == true;
+                    if (!blockedBySoftwareJob)
+                    {
+                        await SealMaintenanceTemplateBestEffortAsync(session).ConfigureAwait(false);
+                        shouldReconcileWarmStandby = HostEnvironmentService.IsRunningElevated();
+                    }
                 }
                 else
                 {

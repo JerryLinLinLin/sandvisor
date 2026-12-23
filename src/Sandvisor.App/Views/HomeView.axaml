@@ -239,10 +239,29 @@
                             PlaceholderText="{Binding HomeNoTemplatesPlaceholder, Source={x:Static loc:Loc.Instance}}"
                             ItemsSource="{Binding TemplateOptions}"
                             SelectedItem="{Binding SelectedTemplateOption}">
-                    <ComboBox.ItemTemplate>
+                    <ComboBox.SelectionBoxItemTemplate>
                       <DataTemplate x:DataType="vm:TemplateOptionItem">
                         <TextBlock Text="{Binding DisplayName}"
                                    TextTrimming="CharacterEllipsis" />
+                      </DataTemplate>
+                    </ComboBox.SelectionBoxItemTemplate>
+                    <ComboBox.ItemTemplate>
+                      <DataTemplate x:DataType="vm:TemplateOptionItem">
+                        <Grid ColumnDefinitions="*,Auto"
+                              Background="Transparent"
+                              ToolTip.Tip="{Binding TooltipText}">
+                          <TextBlock Grid.Column="0"
+                                     Text="{Binding DisplayName}"
+                                     TextTrimming="CharacterEllipsis"
+                                     VerticalAlignment="Center" />
+                          <TextBlock Grid.Column="1"
+                                     Text="{Binding SoftwareCountText}"
+                                     FontSize="11.5"
+                                     Foreground="{DynamicResource InkMutedBrush}"
+                                     Margin="10,0,0,0"
+                                     VerticalAlignment="Center"
+                                     IsVisible="{Binding HasInstalledSoftware}" />
+                        </Grid>
                       </DataTemplate>
                     </ComboBox.ItemTemplate>
                   </ComboBox>
