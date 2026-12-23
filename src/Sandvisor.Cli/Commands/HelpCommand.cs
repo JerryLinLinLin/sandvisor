@@ -101,6 +101,36 @@ internal static class HelpCommand
                 stdout.WriteLine("  sandvisor-cli cp Dev-Box:C:\\Users\\admin\\out.json .\\out.json --overwrite --json");
                 return 0;
 
+            case "gui":
+                stdout.WriteLine("Usage: sandvisor-cli gui <subcommand> <sandbox-id-or-name> [options]");
+                stdout.WriteLine("Alias: sandvisor-cli sandbox gui ...");
+                stdout.WriteLine("Privilege: [Owner or Admin] (maint-* sessions: [Admin / UAC])");
+                stdout.WriteLine();
+                stdout.WriteLine("Inspect and automate GUI applications running inside one or more interactive Windows 11 sandboxes.");
+                stdout.WriteLine("Works simultaneously across multiple sandboxes while the user watches live in RAIL windows.");
+                stdout.WriteLine();
+                stdout.WriteLine("Subcommands:");
+                stdout.WriteLine("  status <sandbox>                              Inspect interactive GUI session state, DPI, and foreground window");
+                stdout.WriteLine("  windows <sandbox> [--all]                     List visible GUI windows (hwnd, pid, title, rect, zIndex)");
+                stdout.WriteLine("  window <focus|move|resize|minimize|maximize|restore|close> <sandbox> [--hwnd <id>] [--x N] [--y N] [--width N] [--height N]");
+                stdout.WriteLine("  launch <sandbox> (--exe <path> | --file <path>) [--args <str>] [--workdir <dir>] [--elevated]");
+                stdout.WriteLine("  snapshot <sandbox> [--hwnd <id>] [--max-depth 1..16] [--max-nodes 1..1000] [--screenshot <host-path>] [--overwrite] [--annotate]");
+                stdout.WriteLine("  screenshot <sandbox> [-o <host-path>] [--overwrite] [--hwnd <id>] [--window-union] [--rect x,y,w,h] [--max-width N] [--format png|jpeg] [--quality 30..100] [--annotate]");
+                stdout.WriteLine("  click <sandbox> (--ref <eN> [--snapshot-id <id>] | --x N --y N) [--hwnd <id>] [--button left|right|middle] [--double] [--method auto|uia|input]");
+                stdout.WriteLine("  drag <sandbox> --from-x N --from-y N --to-x N --to-y N [--hwnd <id>] [--button left|right|middle] [--duration-ms 50..5000]");
+                stdout.WriteLine("  scroll <sandbox> --delta N [--ref <eN> [--snapshot-id <id>] | --x N --y N] [--hwnd <id>] [--horizontal] [--method auto|uia|input]");
+                stdout.WriteLine("  type <sandbox> (<text> | --text <text>) [--ref <eN> [--snapshot-id <id>]] [--hwnd <id>] [--clear] [--enter] [--method auto|uia|unicode|paste] [--allow-clipboard-sync]");
+                stdout.WriteLine("  key <sandbox> (<combo> | --key <combo>) [--hwnd <id>]");
+                stdout.WriteLine("  wait <sandbox> [--window-title <substr>] [--name <substr>] [--automation-id <id>] [--hwnd <id>] [--timeout 1..300]");
+                stdout.WriteLine();
+                stdout.WriteLine("Examples:");
+                stdout.WriteLine("  sandvisor-cli gui status Dev-Box --json");
+                stdout.WriteLine("  sandvisor-cli gui snapshot Dev-Box --annotate --screenshot .\\ui.png --overwrite --json");
+                stdout.WriteLine("  sandvisor-cli gui click Dev-Box --ref e12 --snapshot-id snap-1 --json");
+                stdout.WriteLine("  sandvisor-cli gui type Dev-Box --ref e14 --clear --enter --text \"hello\" --json");
+                stdout.WriteLine("  sandvisor-cli gui wait Dev-Box --window-title \"Save As\" --timeout 20 --json");
+                return 0;
+
             case "choose":
                 stdout.WriteLine("Usage: sandvisor-cli choose [--mode ephemeral|persistent] [--delivery auto|copy|map-ro|map-rw] [--paths-file <file>] [path...]");
                 stdout.WriteLine("Privilege: [Standard User]");
@@ -135,6 +165,7 @@ internal static class HelpCommand
                 stdout.WriteLine("  share list|add|remove|unmount <id-or-name> ...");
                 stdout.WriteLine("  exec <id-or-name> [options] -- <command> ...  (alias: sandvisor-cli exec)");
                 stdout.WriteLine("  cp <src> <dst> [options]                      (alias: sandvisor-cli cp)");
+                stdout.WriteLine("  gui <subcommand> <id-or-name> [options]       (alias: sandvisor-cli gui)");
                 stdout.WriteLine("  job list|status|wait|kill <id-or-name> [execution-id]");
                 stdout.WriteLine();
                 stdout.WriteLine("Config flags (create / update):");
@@ -316,11 +347,12 @@ internal static class HelpCommand
         stdout.WriteLine("  run                    Launch file(s), folder(s), or an existing/headless sandbox");
         stdout.WriteLine("  exec                   Execute a command headlessly inside a sandbox (no GUI required)");
         stdout.WriteLine("  cp                     Copy files or directories between host and sandbox");
+        stdout.WriteLine("  gui                    Inspect and automate GUI applications inside running sandboxes");
         stdout.WriteLine("  choose                 Open target(s) in the desktop Launch Options dialog");
         stdout.WriteLine("  launch                 Manage in-flight launch operations (cancel)");
         stdout.WriteLine();
         stdout.WriteLine("Management Commands:");
-        stdout.WriteLine("  sandbox                Manage sandboxes (list, get, create, update, delete, start, stop, restart, save-state, compact, attach, share, exec, cp, job)");
+        stdout.WriteLine("  sandbox                Manage sandboxes (list, get, create, update, delete, start, stop, restart, save-state, compact, attach, share, exec, cp, gui, job)");
         stdout.WriteLine("  snapshot               Manage persistent sandbox snapshots (list, create, rollback, delete)");
         stdout.WriteLine("  network                Inspect host/VPN adapters and manage sandbox network & NAT ACLs");
         stdout.WriteLine("  telemetry              Inspect ETW behavior telemetry, run disk scans, extract Artifacts, dump memory");

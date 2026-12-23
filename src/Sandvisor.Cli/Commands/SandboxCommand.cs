@@ -109,6 +109,7 @@ internal static class SandboxCommand
             "share" or "shares" => await HandleShareGroupAsync(rest, ctx, cancellationToken).ConfigureAwait(false),
             "exec" => await ExecCommand.ExecuteAsync(rest, ctx, cancellationToken, commandName: "sandbox exec").ConfigureAwait(false),
             "cp" => await CpCommand.ExecuteAsync(rest, ctx, cancellationToken, commandName: "sandbox cp").ConfigureAwait(false),
+            "gui" => await GuiCommand.ExecuteAsync(rest, ctx, cancellationToken, commandName: "sandbox gui").ConfigureAwait(false),
             "job" or "jobs" => await HandleJobGroupAsync(rest, ctx, cancellationToken).ConfigureAwait(false),
             _ => throw CliException.Usage(
                 $"Unknown subcommand 'sandbox {args[0]}'.",

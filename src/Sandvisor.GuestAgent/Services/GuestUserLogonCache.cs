@@ -272,7 +272,7 @@ internal sealed class GuestUserLogonCache : IDisposable
         }
     }
 
-    private static unsafe SafeKernelHandle? TryResolveElevatedPrimaryToken(SafeKernelHandle logonToken)
+    internal static unsafe SafeKernelHandle? TryResolveElevatedPrimaryToken(SafeKernelHandle logonToken)
     {
         uint elevationType = 0;
         if (!GuestSystemNative.GetTokenInformation(
@@ -334,7 +334,7 @@ internal sealed class GuestUserLogonCache : IDisposable
         return elevation.TokenIsElevated != 0;
     }
 
-    private static SafeKernelHandle DuplicateAsPrimaryToken(SafeKernelHandle sourceToken)
+    internal static SafeKernelHandle DuplicateAsPrimaryToken(SafeKernelHandle sourceToken)
     {
         if (!GuestSystemNative.DuplicateTokenEx(
                 sourceToken,

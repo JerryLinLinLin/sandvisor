@@ -256,6 +256,60 @@ internal sealed class CliException : Exception
                 command: command);
         }
 
+        if (string.Equals(code, IpcErrorCodes.GuiSessionNotActive, StringComparison.OrdinalIgnoreCase))
+        {
+            return PreconditionFailed(
+                IpcErrorCodes.GuiSessionNotActive,
+                rawMessage,
+                hint: "Open an application window in Sandvisor or attach the sandbox (`sandvisor-cli sandbox attach <id>`) so an interactive GUI session is active.",
+                command: command);
+        }
+
+        if (string.Equals(code, IpcErrorCodes.ClipboardPolicyConflict, StringComparison.OrdinalIgnoreCase))
+        {
+            return PreconditionFailed(
+                IpcErrorCodes.ClipboardPolicyConflict,
+                rawMessage,
+                hint: "Use default Unicode typing (`gui type`) without `--method paste`, switch clipboard mode away from bidirectional, or pass `--allow-clipboard-sync` explicitly.",
+                command: command);
+        }
+
+        if (string.Equals(code, IpcErrorCodes.StaleElementRef, StringComparison.OrdinalIgnoreCase))
+        {
+            return PreconditionFailed(
+                IpcErrorCodes.StaleElementRef,
+                rawMessage,
+                hint: "Run 'sandvisor-cli gui snapshot <sandbox> --json' to obtain fresh element refs and snapshotId.",
+                command: command);
+        }
+
+        if (string.Equals(code, IpcErrorCodes.GuiHelperUnavailable, StringComparison.OrdinalIgnoreCase))
+        {
+            return PreconditionFailed(
+                IpcErrorCodes.GuiHelperUnavailable,
+                rawMessage,
+                hint: "Retry the GUI command; if the interactive session closed, verify 'sandvisor-cli gui status <sandbox> --json'.",
+                command: command);
+        }
+
+        if (string.Equals(code, IpcErrorCodes.FocusFailed, StringComparison.OrdinalIgnoreCase))
+        {
+            return PreconditionFailed(
+                IpcErrorCodes.FocusFailed,
+                rawMessage,
+                hint: "Ensure the target window is open and not minimized (`sandvisor-cli gui window restore <sandbox> --hwnd <id>`).",
+                command: command);
+        }
+
+        if (string.Equals(code, IpcErrorCodes.DesktopLocked, StringComparison.OrdinalIgnoreCase))
+        {
+            return PreconditionFailed(
+                IpcErrorCodes.DesktopLocked,
+                rawMessage,
+                hint: "Unlock the sandbox desktop or dismiss the UAC secure desktop prompt before issuing GUI automation commands.",
+                command: command);
+        }
+
         if (string.Equals(code, IpcErrorCodes.PreconditionFailed, StringComparison.OrdinalIgnoreCase)
             || string.Equals(code, IpcErrorCodes.Conflict, StringComparison.OrdinalIgnoreCase))
         {
@@ -264,9 +318,12 @@ internal sealed class CliException : Exception
                 && rawMessage.Contains("not currently running", StringComparison.OrdinalIgnoreCase)
                 && !string.IsNullOrWhiteSpace(command)
                 && (command.Contains("exec", StringComparison.OrdinalIgnoreCase)
-                    || command.Contains("cp", StringComparison.OrdinalIgnoreCase)))
+                    || command.Contains("cp", StringComparison.OrdinalIgnoreCase)
+                    || command.Contains("gui", StringComparison.OrdinalIgnoreCase)))
             {
-                hint = "Start the sandbox first with 'sandvisor-cli sandbox start <id> --no-attach', or pass --start.";
+                hint = command.Contains("gui", StringComparison.OrdinalIgnoreCase)
+                    ? "Start and attach the sandbox first with 'sandvisor-cli sandbox start <id>' or 'sandvisor-cli run'."
+                    : "Start the sandbox first with 'sandvisor-cli sandbox start <id> --no-attach', or pass --start.";
             }
 
             return PreconditionFailed(code!, rawMessage, hint: hint, command: command);

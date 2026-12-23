@@ -23,7 +23,8 @@ internal readonly record struct GuestAgentIdentity(
     string? AgentSha256,
     string? AgentInstanceId,
     string? GuestUserProfilePath = null,
-    bool SupportsExecStream = false);
+    bool SupportsExecStream = false,
+    bool SupportsGuiAutomation = false);
 
 internal sealed class GuestControlErrorException : InvalidOperationException
 {
@@ -91,6 +92,7 @@ internal sealed partial class GuestControlClient
     private readonly Func<string, string?> _signerThumbprintResolver;
     private readonly Func<string, string?> _authenticodeSha256Resolver;
     private readonly ConcurrentDictionary<Guid, byte[]> _vmSessionKeys = new();
+    private readonly ConcurrentDictionary<Guid, SemaphoreSlim> _vmBootstrapLocks = new();
 
     public GuestControlClient(ILogger? logger = null)
         : this(
@@ -201,6 +203,7 @@ internal sealed partial class GuestControlClient
         if (runtimeVmId != Guid.Empty)
         {
             _vmSessionKeys.TryRemove(runtimeVmId, out _);
+            _vmBootstrapLocks.TryRemove(runtimeVmId, out _);
         }
     }
 
@@ -227,6 +230,27 @@ internal sealed partial class GuestControlClient
             return existing;
         }
 
+        SemaphoreSlim bootstrapLock = _vmBootstrapLocks.GetOrAdd(runtimeVmId, static _ => new SemaphoreSlim(1, 1));
+        await bootstrapLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_vmSessionKeys.TryGetValue(runtimeVmId, out byte[]? alreadyBootstrapped))
+            {
+                return alreadyBootstrapped;
+            }
+
+            return await BootstrapSessionKeyCoreAsync(runtimeVmId, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            bootstrapLock.Release();
+        }
+    }
+
+    private async Task<byte[]?> BootstrapSessionKeyCoreAsync(
+        Guid runtimeVmId,
+        CancellationToken cancellationToken)
+    {
         byte[] candidateKey = HvSocketChannelAuth.CreateSessionKey();
         string candidateKeyBase64 = Convert.ToBase64String(candidateKey);
         TimeSpan bootstrapTimeout = TimeSpan.FromSeconds(8);
@@ -577,7 +601,8 @@ internal sealed partial class GuestControlClient
                 response.AgentSha256,
                 safeInstanceId,
                 response.GuestUserProfilePath,
-                response.SupportsExecStream == true);
+                response.SupportsExecStream == true,
+                response.SupportsGuiAutomation == true);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -612,6 +637,57 @@ internal sealed partial class GuestControlClient
         CancellationToken cancellationToken = default)
     {
         return SendRequestCoreAsync(runtimeVmId, request, timeout, requireAuthentication: false, cancellationToken);
+    }
+
+    public Task<GuestControlResponse> SendGuiCommandAsync(
+        Guid runtimeVmId,
+        GuiCommandRequest command,
+        TimeSpan timeout,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+
+        return SendRequestCoreAsync(
+            runtimeVmId,
+            new GuestControlRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: GuestControlCommands.GuiCommand,
+                GuiCommand: command),
+            timeout,
+            requireAuthentication: true,
+            cancellationToken);
+    }
+
+    public async Task<bool> TryPrepareGuestForSaveStateAsync(
+        Guid runtimeVmId,
+        TimeSpan timeout,
+        CancellationToken cancellationToken = default)
+    {
+        if (runtimeVmId == Guid.Empty)
+        {
+            return false;
+        }
+
+        try
+        {
+            GuestControlResponse response = await SendRequestCoreAsync(
+                runtimeVmId,
+                new GuestControlRequest(
+                    RequestId: Guid.NewGuid().ToString("N"),
+                    Command: GuestControlCommands.PrepareForSaveState),
+                timeout,
+                requireAuthentication: HasVmSessionKey(runtimeVmId),
+                cancellationToken).ConfigureAwait(false);
+            return response.Success;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or SocketException or IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     private async Task<GuestControlResponse> SendRequestCoreAsync(

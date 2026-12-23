@@ -42,6 +42,20 @@ All commands support global flags anywhere before `--`:
   - `--overwrite` (overwrite existing destination files; refused by default with Exit Code `6` `Conflict`)
   - `--max-mb <1..2048>` (total transfer limit in MiB; default `256`)
   - `--start` (headlessly start a stopped or saved persistent sandbox before copying)
+- `sandvisor-cli gui <subcommand> <sandbox-id-or-name> [options]` *(alias: `sandbox gui`)* `[Owner or Admin | maint-* Admin]`
+  - GuestAgent-native multi-sandbox GUI inspection and automation over authenticated HvSocket while the user watches live in RAIL windows (zero host cursor hijacking, zero RDP disconnect, zero host UAC for own sandboxes).
+  - `gui status <sandbox>`: interactive session state (`active`/`locked`/`none`), session ID/type (`rail`/`desktop`/`console`), elevated helper status, DPI scale, virtual screen bounds, foreground window.
+  - `gui windows <sandbox> [--all]`: list visible GUI windows (`hwnd`, `pid`, `processName`, `title`, `className`, `rect`, `minimized`, `foreground`, `zIndex`).
+  - `gui window <focus|move|resize|minimize|maximize|restore|close> <sandbox> [--hwnd <hex-or-dec>] [--x N] [--y N] [--width N] [--height N]`: manage window state and geometry.
+  - `gui launch <sandbox> (--exe <guest-path> | --file <guest-path>) [--args <str>] [--workdir <guest-path>] [--elevated]`: launch a GUI app, file, folder, or MSIX/UWP app inside the active interactive session (tracked in Session 0 job object and ETW telemetry).
+  - `gui snapshot <sandbox> [--hwnd <id>] [--max-depth 1..16] [--max-nodes 1..1000] [--screenshot <host-path>] [--overwrite] [--annotate] [--format png|jpeg] [--quality 30..100] [--max-width 160..7680]`: capture a bounded UI Automation tree (`snapshotId` + `e1..eN` refs, auto-including owned/same-PID popups) and optional Set-of-Marks annotated screenshot.
+  - `gui screenshot <sandbox> [-o|--output <host-path>] [--overwrite] [--hwnd <id>] [--window-union] [--rect x,y,w,h] [--max-width 160..7680] [--format png|jpeg] [--quality 30..100] [--annotate]`: capture window (`PrintWindow` with black-frame BitBlt fallback + popup compositing), region, window-union, or virtual screen; writes atomically to host disk in Medium-IL CLI with header/dimension validation (or inline base64 with `--json` when `-o` is omitted).
+  - `gui click <sandbox> (--ref <eN> [--snapshot-id <id>] | --x N --y N) [--hwnd <id>] [--button left|right|middle] [--double] [--method auto|uia|input]`: invoke UIA pattern (`Invoke`/`Toggle`/`SelectionItem`/`ExpandCollapse`) or send DPI-aware virtual-desktop mouse click.
+  - `gui drag <sandbox> --from-x N --from-y N --to-x N --to-y N [--hwnd <id>] [--button left|right|middle] [--duration-ms 50..5000]`: smooth interpolated mouse drag.
+  - `gui scroll <sandbox> --delta N [--ref <eN> [--snapshot-id <id>] | --x N --y N] [--hwnd <id>] [--horizontal] [--method auto|uia|input]`: UIA `ScrollPattern` or mouse wheel scroll.
+  - `gui type <sandbox> (<text> | --text <text>) [--ref <eN> [--snapshot-id <id>]] [--hwnd <id>] [--clear] [--enter] [--method auto|uia|unicode|paste] [--allow-clipboard-sync]`: type via UIA `ValuePattern`, `KEYEVENTF_UNICODE`, or guarded guest-local clipboard paste (blocked with Exit Code `6` `ClipboardPolicyConflict` when `ClipboardMode.Bidirectional` is active unless `--allow-clipboard-sync` is passed).
+  - `gui key <sandbox> (<combo> | --key <combo>) [--hwnd <id>]`: send scancode-mapped key chords (`ctrl+s`, `alt+f4`, `ctrl+shift+esc`, `enter`, `f5`).
+  - `gui wait <sandbox> [--window-title <substr>] [--name <substr>] [--automation-id <id>] [--hwnd <id>] [--timeout 1..300]`: non-blocking service-side polling until a matching window or UIA element appears (Exit Code `7` on timeout).
 - `sandvisor-cli choose [--mode ...] [--delivery ...] [--paths-file <file>] [path...]` `[Standard User]`
 - `sandvisor-cli launch cancel <operation-id>` `[Owner or Admin]`
 
@@ -66,6 +80,7 @@ All commands support global flags anywhere before `--`:
 - `sandvisor-cli sandbox share unmount <id-or-name> <share-id>` `[Owner or Admin]`
 - `sandvisor-cli sandbox exec ...` *(alias for `sandvisor-cli exec ...`)* `[Owner or Admin | maint-* Admin]`
 - `sandvisor-cli sandbox cp ...` *(alias for `sandvisor-cli cp ...`)* `[Owner or Admin | maint-* Admin]`
+- `sandvisor-cli sandbox gui ...` *(alias for `sandvisor-cli gui ...`)* `[Owner or Admin | maint-* Admin]`
 - `sandvisor-cli sandbox job list <sandbox-id-or-name>` `[Owner or Admin | maint-* Admin]`
 - `sandvisor-cli sandbox job status <sandbox-id-or-name> <execution-id> [--output-encoding utf8|base64]` `[Owner or Admin | maint-* Admin]`
 - `sandvisor-cli sandbox job wait <sandbox-id-or-name> <execution-id> [--timeout <1..900>] [--output-encoding utf8|base64]` `[Owner or Admin | maint-* Admin]`

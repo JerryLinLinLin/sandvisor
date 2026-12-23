@@ -92,6 +92,8 @@ internal sealed class ActiveSandboxSession
     private SandboxInstanceState _state;
     private GuestAgentHealth _agentHealth = GuestAgentHealth.Healthy;
     private string? _lastKnownAgentInstanceId;
+    private bool? _cachedSupportsGuiAutomation;
+    private string? _cachedGuiCapabilityInstanceId;
     private string? _lastAdmittedRestartInstanceId;
     private DateTimeOffset? _lastAdmittedRestartUtc;
     private int _consecutiveProbeFailures;
@@ -187,6 +189,7 @@ internal sealed class ActiveSandboxSession
         Template = template;
         WatcherCts = new CancellationTokenSource();
         SessionLock = new SemaphoreSlim(1, 1);
+        GuiActionGate = new SemaphoreSlim(1, 1);
 
         if (initialProfileMounts is { Count: > 0 })
         {
@@ -306,6 +309,8 @@ internal sealed class ActiveSandboxSession
 
     public SemaphoreSlim SessionLock { get; }
 
+    public SemaphoreSlim GuiActionGate { get; }
+
     public Task? WatcherTask { get; set; }
 
     public string BorderAccentHex
@@ -375,9 +380,47 @@ internal sealed class ActiveSandboxSession
         {
             lock (_stateLock)
             {
-                _lastKnownAgentInstanceId = GuestControlClient.TryNormalizeAgentInstanceId(value, out string? normalized)
-                    ? normalized
+                string? normalized = GuestControlClient.TryNormalizeAgentInstanceId(value, out string? n)
+                    ? n
                     : null;
+                if (!string.Equals(_lastKnownAgentInstanceId, normalized, StringComparison.Ordinal))
+                {
+                    _lastKnownAgentInstanceId = normalized;
+                    _cachedSupportsGuiAutomation = null;
+                    _cachedGuiCapabilityInstanceId = null;
+                }
+            }
+        }
+    }
+
+    public bool? TryGetCachedSupportsGuiAutomation()
+    {
+        lock (_stateLock)
+        {
+            if (_cachedSupportsGuiAutomation.HasValue
+                && string.Equals(_cachedGuiCapabilityInstanceId, _lastKnownAgentInstanceId, StringComparison.Ordinal))
+            {
+                return _cachedSupportsGuiAutomation;
+            }
+
+            return null;
+        }
+    }
+
+    public void CacheSupportsGuiAutomation(string? agentInstanceId, bool supported)
+    {
+        lock (_stateLock)
+        {
+            string? normalized = GuestControlClient.TryNormalizeAgentInstanceId(agentInstanceId, out string? n)
+                ? n
+                : null;
+
+            // Never mutate _lastKnownAgentInstanceId here; SandboxRuntimeCoordinator owns instance-ID
+            // transitions so GuestAgent restart detection and ResyncRecoveredGuestAgentAsync are never bypassed.
+            if (string.Equals(_lastKnownAgentInstanceId, normalized, StringComparison.Ordinal))
+            {
+                _cachedGuiCapabilityInstanceId = normalized;
+                _cachedSupportsGuiAutomation = supported;
             }
         }
     }

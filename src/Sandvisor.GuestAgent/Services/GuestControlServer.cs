@@ -19,6 +19,7 @@ using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Storage;
+using Sandvisor.GuestAgent.Gui;
 using Sandvisor.GuestAgent.WinFsp;
 
 namespace Sandvisor.GuestAgent.Services;
@@ -138,6 +139,7 @@ public sealed class GuestControlServer : IAsyncDisposable
     private readonly GuestPathInspector _pathInspector;
     private readonly GuestCommandExecutor _commandExecutor;
     private readonly GuestSoftwareManager _softwareManager;
+    private readonly GuestGuiBroker _guiBroker;
     private readonly GuestSessionKeyStore? _sessionKeyStore;
     private readonly bool _enforceRailCallerImagePath;
     private readonly string? _vpnExecutablePathForAcl;
@@ -290,7 +292,10 @@ public sealed class GuestControlServer : IAsyncDisposable
         bool launchProcessesWithoutWindow,
         Func<string, GuestProfileEnsureResult>? ensureUserProfileForPathOverride,
         Func<string?>? resolveGuestUserProfilePathOverride,
-        string? serviceName = null)
+        string? serviceName = null,
+        Func<ActiveInteractiveSessionInfo?>? guiSessionDiscoveryOverride = null,
+        Func<GuiHelperRequest, CancellationToken, Task<GuiHelperResponse>>? guiHelperDispatchOverride = null,
+        TimeSpan? guiLeaseTtlOverride = null)
     {
         _mountManager = mountManager ?? new Plan9MountManager();
         _ownsMountManager = mountManager is null || ownsMountManager;
@@ -335,6 +340,57 @@ public sealed class GuestControlServer : IAsyncDisposable
             _commandExecutor,
             () => IsGuestServiceRuntime,
             _logger);
+        _guiBroker = new GuestGuiBroker(
+            OnGuiAutomationLeaseExpired,
+            AttachGuiLaunchedProcessToBusinessJob,
+            _pathInspector,
+            _railTrackerPipeName,
+            _logger,
+            guiSessionDiscoveryOverride,
+            guiHelperDispatchOverride,
+            guiLeaseTtlOverride,
+            OnGuiAutomationLeaseRefreshed);
+    }
+
+    internal static GuestControlServer CreateForGuiAutomationTests(
+        TcpListener tcpListener,
+        Func<ActiveInteractiveSessionInfo?> sessionDiscoveryOverride,
+        Func<GuiHelperRequest, CancellationToken, Task<GuiHelperResponse>> helperDispatchOverride,
+        TimeSpan? leaseTtlOverride = null,
+        GuestSessionKeyStore? sessionKeyStore = null,
+        string? railTrackerPipeName = null,
+        string? allowedUpgradeDirectory = null,
+        Action<string>? scheduleServiceRestartAction = null)
+    {
+        ArgumentNullException.ThrowIfNull(tcpListener);
+        var server = new GuestControlServer(
+            mountManager: null,
+            ownsMountManager: true,
+            shutdownAction: null,
+            logger: null,
+            railTrackerPipeName: railTrackerPipeName,
+            telemetryCollector: new KernelTelemetryCollector(enableEtwSession: false),
+            ownsTelemetryCollector: true,
+            scheduleServiceRestartAction: scheduleServiceRestartAction,
+            applyGuestSessionHardening: false,
+            diagnosticRingBuffer: null,
+            vpnTunnelService: null,
+            ownsVpnTunnelService: true,
+            agentInstanceId: null,
+            sessionKeyStore: sessionKeyStore,
+            enforceRailCallerImagePath: false,
+            vpnExecutablePathForAcl: null,
+            allowedUpgradeDirectory: allowedUpgradeDirectory,
+            launchProcessesWithoutWindow: false,
+            ensureUserProfileForPathOverride: null,
+            resolveGuestUserProfilePathOverride: null,
+            serviceName: null,
+            guiSessionDiscoveryOverride: sessionDiscoveryOverride,
+            guiHelperDispatchOverride: helperDispatchOverride,
+            guiLeaseTtlOverride: leaseTtlOverride);
+        server._tcpListener = tcpListener;
+        server._ownsTcpListener = true;
+        return server;
     }
 
     public GuestControlServer(
@@ -911,7 +967,9 @@ public sealed class GuestControlServer : IAsyncDisposable
                     || incomingCommand.Equals(GuestControlCommands.InspectPath, StringComparison.OrdinalIgnoreCase)
                     || incomingCommand.Equals(GuestControlCommands.EnsureWinGetReady, StringComparison.OrdinalIgnoreCase)
                     || incomingCommand.Equals(GuestControlCommands.RunWinGetPackageOp, StringComparison.OrdinalIgnoreCase)
-                    || incomingCommand.Equals(GuestControlCommands.ScanInstalledSoftware, StringComparison.OrdinalIgnoreCase);
+                    || incomingCommand.Equals(GuestControlCommands.ScanInstalledSoftware, StringComparison.OrdinalIgnoreCase)
+                    || incomingCommand.Equals(GuestControlCommands.GuiCommand, StringComparison.OrdinalIgnoreCase)
+                    || incomingCommand.Equals(GuestControlCommands.PrepareForSaveState, StringComparison.OrdinalIgnoreCase);
 
                 if (requiresAuthenticatedSession
                     && !connectionAuthenticated
@@ -1129,6 +1187,10 @@ public sealed class GuestControlServer : IAsyncDisposable
                     await HandleRunWinGetPackageOpAsync(request, cancellationToken).ConfigureAwait(false),
                 string c when c.Equals(GuestControlCommands.ScanInstalledSoftware, StringComparison.OrdinalIgnoreCase) =>
                     await HandleScanInstalledSoftwareAsync(request, cancellationToken).ConfigureAwait(false),
+                string c when c.Equals(GuestControlCommands.GuiCommand, StringComparison.OrdinalIgnoreCase) =>
+                    await HandleGuiCommandAsync(request, cancellationToken).ConfigureAwait(false),
+                string c when c.Equals(GuestControlCommands.PrepareForSaveState, StringComparison.OrdinalIgnoreCase) =>
+                    await HandlePrepareForSaveStateAsync(requestId, cancellationToken).ConfigureAwait(false),
                 _ => new GuestControlResponse(
                     requestId,
                     Success: false,
@@ -1194,6 +1256,7 @@ public sealed class GuestControlServer : IAsyncDisposable
         }
 
         await _commandExecutor.DisposeAsync().ConfigureAwait(false);
+        await _guiBroker.DisposeAsync().ConfigureAwait(false);
 
         CancellationTokenSource? monitorCts;
         Task? monitorTask;
@@ -1264,6 +1327,7 @@ public sealed class GuestControlServer : IAsyncDisposable
 
     private GuestControlResponse HandlePing(string requestId)
     {
+        _guiBroker.ResetActiveLeaseClockOnPing();
         (int activeCount, bool exited) = ReadProcessState();
         string? guestUserProfilePath = ResolveGuestUserProfilePathForPing();
         return new GuestControlResponse(
@@ -1279,7 +1343,34 @@ public sealed class GuestControlServer : IAsyncDisposable
             SupportsStreamingDirectoryCopy: true,
             GuestUserProfilePath: guestUserProfilePath,
             SupportsExecStream: true,
-            ActiveExecCount: _commandExecutor.ActiveExecCount);
+            ActiveExecCount: _commandExecutor.ActiveExecCount,
+            SupportsGuiAutomation: true);
+    }
+
+    private async Task<GuestControlResponse> HandleGuiCommandAsync(
+        GuestControlRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (request.GuiCommand is null)
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "GuiCommand payload is required.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        return await _guiBroker
+            .HandleGuiCommandAsync(request.RequestId, request.GuiCommand, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private async Task<GuestControlResponse> HandlePrepareForSaveStateAsync(
+        string requestId,
+        CancellationToken cancellationToken)
+    {
+        await _guiBroker.PrepareForSaveStateAsync(cancellationToken).ConfigureAwait(false);
+        return new GuestControlResponse(requestId, Success: true);
     }
 
     private GuestControlResponse HandleBootstrapSessionKey(GuestControlRequest request)
@@ -3193,31 +3284,42 @@ public sealed class GuestControlServer : IAsyncDisposable
                 ErrorMessage: $"Staged binary SHA-256 mismatch (expected '{expectedHash}', actual '{actualHash}').");
         }
 
-        string previousExePath = $"{normalizedCurrentExe}.prev";
-        if (!GuestSystemNative.MoveFileExW(
-                normalizedCurrentExe,
-                previousExePath,
-                GuestSystemNative.MoveFileReplaceExisting))
-        {
-            int error = Marshal.GetLastPInvokeError();
-            throw new Win32Exception(
-                error,
-                $"Failed to move current GuestAgent binary to '{previousExePath}' (Win32 error {error}).");
-        }
+        // Synchronously terminate any --gui-helper child so no open handle blocks binary replacement.
+        await _guiBroker.BeginUpgradeShutdownAsync(cancellationToken).ConfigureAwait(false);
 
-        if (!GuestSystemNative.MoveFileExW(
-                stagedPath,
-                normalizedCurrentExe,
-                GuestSystemNative.MoveFileReplaceExisting))
+        string previousExePath = $"{normalizedCurrentExe}.prev";
+        try
         {
-            int moveError = Marshal.GetLastPInvokeError();
-            _ = GuestSystemNative.MoveFileExW(
-                previousExePath,
-                normalizedCurrentExe,
-                GuestSystemNative.MoveFileReplaceExisting);
-            throw new Win32Exception(
-                moveError,
-                $"Failed to promote staged binary '{stagedPath}' to '{normalizedCurrentExe}' (Win32 error {moveError}).");
+            if (!GuestSystemNative.MoveFileExW(
+                    normalizedCurrentExe,
+                    previousExePath,
+                    GuestSystemNative.MoveFileReplaceExisting))
+            {
+                int error = Marshal.GetLastPInvokeError();
+                throw new Win32Exception(
+                    error,
+                    $"Failed to move current GuestAgent binary to '{previousExePath}' (Win32 error {error}).");
+            }
+
+            if (!GuestSystemNative.MoveFileExW(
+                    stagedPath,
+                    normalizedCurrentExe,
+                    GuestSystemNative.MoveFileReplaceExisting))
+            {
+                int moveError = Marshal.GetLastPInvokeError();
+                _ = GuestSystemNative.MoveFileExW(
+                    previousExePath,
+                    normalizedCurrentExe,
+                    GuestSystemNative.MoveFileReplaceExisting);
+                throw new Win32Exception(
+                    moveError,
+                    $"Failed to promote staged binary '{stagedPath}' to '{normalizedCurrentExe}' (Win32 error {moveError}).");
+            }
+        }
+        catch
+        {
+            await _guiBroker.AbortUpgradeShutdownAsync().ConfigureAwait(false);
+            throw;
         }
 
         TryResetToInheritedAcl(normalizedCurrentExe);
@@ -3618,6 +3720,120 @@ public sealed class GuestControlServer : IAsyncDisposable
         DisposeCancellationSourceBestEffort(previousGraceCts);
     }
 
+    private void OnGuiAutomationLeaseRefreshed()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        CancellationTokenSource? previousGraceCts;
+        lock (_processLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            _processTreeExited = false;
+            previousGraceCts = CancelExitGraceLocked();
+        }
+
+        DisposeCancellationSourceBestEffort(previousGraceCts);
+    }
+
+    private void OnGuiAutomationLeaseExpired()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        CancellationTokenSource? previousGraceCts = null;
+        lock (_processLock)
+        {
+            if (Volatile.Read(ref _disposed) == 0 && _hasLaunchedProcess && !_processTreeExited)
+            {
+                previousGraceCts = ScheduleExitGraceIfIdleLocked(_latestJobGracePeriod);
+            }
+        }
+
+        DisposeCancellationSourceBestEffort(previousGraceCts);
+    }
+
+    private void AttachGuiLaunchedProcessToBusinessJob(int processId, string? targetPath)
+    {
+        if (processId <= 4 || processId == Environment.ProcessId)
+        {
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(targetPath))
+        {
+            _telemetryCollector.AddWatchedLaunchPaths([targetPath]);
+        }
+
+        ProcessTreeJobTracker? retiredTracker = null;
+        CancellationTokenSource? previousMonitorCts = null;
+        CancellationTokenSource? previousGraceCts = null;
+
+        try
+        {
+            lock (_processLock)
+            {
+                if (_jobTracker is not null && _processTreeExited && _jobTracker.GetActiveProcessCount() == 0)
+                {
+                    retiredTracker = _jobTracker;
+                    _jobTracker = null;
+                }
+
+                _jobTracker ??= CreateAndWireJobTrackerLocked();
+                ProcessTreeJobTracker tracker = _jobTracker;
+
+                try
+                {
+                    tracker.AssignProcess(processId);
+                }
+                catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorAccessDenied
+                    && TryEnablePrivilege(SeDebugPrivilegeName))
+                {
+                    tracker.AssignProcess(processId);
+                }
+
+                if (IsExplorerOrDirectoryTarget(targetPath, processId))
+                {
+                    _telemetryCollector.RegisterExplorerProcess(processId);
+                }
+                else if (ShouldTrackRailProcessAsRoot(targetPath, processId))
+                {
+                    ResolveTelemetryLaunchMetadata(
+                        explicitExecutablePath: null,
+                        targetPath,
+                        rawArguments: null,
+                        out string? rootImagePath,
+                        out string? rootCommandLine);
+                    _telemetryCollector.RegisterTrackedRootProcess(processId, rootImagePath, rootCommandLine);
+                }
+
+                _telemetryCollector.ReconcileJobTrackedProcesses(tracker.GetActiveProcessIds());
+                _hasLaunchedProcess = true;
+                _processTreeExited = false;
+                previousGraceCts = CancelExitGraceLocked();
+                previousMonitorCts = EnsureJobTrackerMonitorStartedLocked(tracker, _latestJobGracePeriod);
+            }
+        }
+        finally
+        {
+            DisposeCancellationSourceBestEffort(previousMonitorCts);
+            DisposeCancellationSourceBestEffort(previousGraceCts);
+            if (retiredTracker is not null)
+            {
+                retiredTracker.ProcessAdded -= OnJobTrackerProcessAdded;
+                retiredTracker.Dispose();
+            }
+        }
+    }
+
     private CancellationTokenSource? CancelExitGraceLocked()
     {
         _exitGraceGeneration++;
@@ -3632,7 +3848,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         if (!_hasLaunchedProcess
             || jobActive > 0
             || _interactiveRailSessions.Count > 0
-            || _commandExecutor.ActiveExecCount > 0)
+            || _commandExecutor.ActiveExecCount > 0
+            || _guiBroker.HasActiveLease)
         {
             return null;
         }
@@ -3750,7 +3967,8 @@ public sealed class GuestControlServer : IAsyncDisposable
                     if (generation != _exitGraceGeneration
                         || !_hasLaunchedProcess
                         || _interactiveRailSessions.Count > 0
-                        || _commandExecutor.ActiveExecCount > 0)
+                        || _commandExecutor.ActiveExecCount > 0
+                        || _guiBroker.HasActiveLease)
                     {
                         return;
                     }
@@ -4076,7 +4294,10 @@ public sealed class GuestControlServer : IAsyncDisposable
                 currentSession0Active = _jobTracker is not null ? _jobTracker.GetActiveProcessCount() : 0;
             }
 
-            return new RailTrackerAck(Success: true, Session0ActiveProcessCount: currentSession0Active);
+            return new RailTrackerAck(
+                Success: true,
+                Session0ActiveProcessCount: currentSession0Active,
+                AutomationKeepAlive: _guiBroker.HasActiveLease);
         }
 
         if (action.Equals(RailTrackerActions.PreLaunch, StringComparison.OrdinalIgnoreCase))
@@ -4116,7 +4337,10 @@ public sealed class GuestControlServer : IAsyncDisposable
                 GuestControlServerLog.RailTrackerEvent(_logger, action, sessionId, message.ProcessId, preLaunchSession0Active);
             }
 
-            return new RailTrackerAck(Success: true, Session0ActiveProcessCount: preLaunchSession0Active);
+            return new RailTrackerAck(
+                Success: true,
+                Session0ActiveProcessCount: preLaunchSession0Active,
+                AutomationKeepAlive: _guiBroker.HasActiveLease);
         }
 
         if (action.Equals(RailTrackerActions.AttachPid, StringComparison.OrdinalIgnoreCase))
@@ -4260,6 +4484,7 @@ public sealed class GuestControlServer : IAsyncDisposable
                 if (message.TerminateOrphanedElevated
                     && callerOwnedSession
                     && _interactiveRailSessions.Count == 0
+                    && !_guiBroker.HasActiveLease
                     && _jobTracker is not null)
                 {
                     // When the interactive RAIL desktop stays permanently disconnected, retire the
@@ -4297,7 +4522,10 @@ public sealed class GuestControlServer : IAsyncDisposable
             GuestControlServerLog.RailTrackerEvent(_logger, action, sessionId, message.ProcessId, totalActive);
         }
 
-        return new RailTrackerAck(Success: true, Session0ActiveProcessCount: session0Active);
+        return new RailTrackerAck(
+            Success: true,
+            Session0ActiveProcessCount: session0Active,
+            AutomationKeepAlive: _guiBroker.HasActiveLease);
     }
 
     private RailTrackerAck AttachExistingProcessToJobTracker(
@@ -4432,7 +4660,10 @@ public sealed class GuestControlServer : IAsyncDisposable
             GuestControlServerLog.ElevatedProcessAttached(_logger, sessionId, processId, totalActive);
         }
 
-        return new RailTrackerAck(Success: true, Session0ActiveProcessCount: session0Active);
+        return new RailTrackerAck(
+            Success: true,
+            Session0ActiveProcessCount: session0Active,
+            AutomationKeepAlive: _guiBroker.HasActiveLease);
     }
 
     private ProcessTreeJobTracker CreateAndWireJobTrackerLocked()

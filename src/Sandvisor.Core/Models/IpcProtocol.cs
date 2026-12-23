@@ -110,6 +110,7 @@ public static class IpcCommandNames
     public const string ModifyTemplateSoftwareJob = "ModifyTemplateSoftwareJob";
     public const string GetTemplateSoftwareIcons = "GetTemplateSoftwareIcons";
     public const string RefreshTemplateSoftwareInventory = "RefreshTemplateSoftwareInventory";
+    public const string GuiCommand = "GuiCommand";
 }
 
 public static class IpcErrorCodes
@@ -129,6 +130,13 @@ public static class IpcErrorCodes
     public const string Conflict = "Conflict";
     public const string Timeout = "Timeout";
     public const string PayloadTooLarge = "PayloadTooLarge";
+    public const string GuiSessionNotActive = "GuiSessionNotActive";
+    public const string ClipboardPolicyConflict = "ClipboardPolicyConflict";
+    public const string StaleElementRef = "StaleElementRef";
+    public const string GuiHelperUnavailable = "GuiHelperUnavailable";
+    public const string FocusFailed = "FocusFailed";
+    public const string DesktopLocked = "DesktopLocked";
+    public const string InternalError = "InternalError";
 }
 
 public static class GuestControlCommands
@@ -163,6 +171,8 @@ public static class GuestControlCommands
     public const string EnsureWinGetReady = "EnsureWinGetReady";
     public const string RunWinGetPackageOp = "RunWinGetPackageOp";
     public const string ScanInstalledSoftware = "ScanInstalledSoftware";
+    public const string GuiCommand = "GuiCommand";
+    public const string PrepareForSaveState = "PrepareForSaveState";
 }
 
 public static class ExecStreamFrameTypes
@@ -240,7 +250,8 @@ public sealed record IpcRequest(
     ExecJobControlRequest? ExecJobControl = null,
     CopySandboxFilesRequest? CopySandboxFiles = null,
     StartTemplateSoftwareJobRequest? StartTemplateSoftwareJob = null,
-    ModifyTemplateSoftwareJobRequest? ModifyTemplateSoftwareJob = null);
+    ModifyTemplateSoftwareJobRequest? ModifyTemplateSoftwareJob = null,
+    GuiCommandRequest? GuiCommand = null);
 
 public sealed record ExecCommandRequest(
     string SandboxId,
@@ -447,7 +458,8 @@ public sealed record IpcResponse(
     ExecJobControlResponse? ExecJobControl = null,
     CopySandboxFilesResponse? CopySandboxFiles = null,
     TemplateSoftwareJobState? TemplateSoftwareJob = null,
-    TemplateSoftwareIconsResponse? TemplateSoftwareIcons = null);
+    TemplateSoftwareIconsResponse? TemplateSoftwareIcons = null,
+    GuiCommandResponse? GuiResult = null);
 
 public sealed record BuildProgressInfo(
     string OperationId,
@@ -515,7 +527,8 @@ public sealed record GuestControlRequest(
     int MaxInspectEntries = 10000,
     GuestWinGetBootstrapRequest? WinGetBootstrap = null,
     GuestSoftwareOpRequest? SoftwareOp = null,
-    GuestSoftwareScanRequest? SoftwareScan = null);
+    GuestSoftwareScanRequest? SoftwareScan = null,
+    GuiCommandRequest? GuiCommand = null);
 
 public sealed record GuestControlResponse(
     string RequestId,
@@ -550,7 +563,9 @@ public sealed record GuestControlResponse(
     string? ErrorCode = null,
     GuestWinGetReadyResult? WinGetReady = null,
     GuestSoftwareOpResult? SoftwareOpResult = null,
-    GuestInstalledSoftwareScanResult? InstalledSoftwareScan = null);
+    GuestInstalledSoftwareScanResult? InstalledSoftwareScan = null,
+    bool? SupportsGuiAutomation = null,
+    GuiCommandResponse? GuiResult = null);
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
@@ -634,4 +649,13 @@ public sealed record GuestControlResponse(
 [JsonSerializable(typeof(GuestSoftwareOpResult))]
 [JsonSerializable(typeof(GuestSoftwareScanRequest))]
 [JsonSerializable(typeof(GuestInstalledSoftwareScanResult))]
+[JsonSerializable(typeof(GuiRect))]
+[JsonSerializable(typeof(GuiPoint))]
+[JsonSerializable(typeof(GuiWindowInfo))]
+[JsonSerializable(typeof(IReadOnlyList<GuiWindowInfo>))]
+[JsonSerializable(typeof(GuiElementNode))]
+[JsonSerializable(typeof(IReadOnlyList<GuiElementNode>))]
+[JsonSerializable(typeof(GuiScreenshotInfo))]
+[JsonSerializable(typeof(GuiCommandRequest))]
+[JsonSerializable(typeof(GuiCommandResponse))]
 public sealed partial class SandvisorIpcJsonContext : JsonSerializerContext;

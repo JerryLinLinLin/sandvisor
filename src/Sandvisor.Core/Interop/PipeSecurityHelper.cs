@@ -21,6 +21,17 @@ public sealed class HostWriteDestinationExistsException : IOException
     public string DestinationPath { get; }
 }
 
+public sealed class HostWriteDestinationIsDirectoryException : IOException
+{
+    public HostWriteDestinationIsDirectoryException(string path)
+        : base($"Host destination path '{path}' is an existing directory, not a file.")
+    {
+        DestinationPath = path;
+    }
+
+    public string DestinationPath { get; }
+}
+
 public sealed class SafeCallerWriteFileSession : IAsyncDisposable, IDisposable
 {
     private readonly CallerIdentityInfo _caller;
@@ -1388,6 +1399,164 @@ public static class PipeSecurityHelper
         return finalDirectory;
     }
 
+    public static unsafe string WriteLocalFileAtomicallyNoReparse(
+        string hostFilePath,
+        ReadOnlySpan<byte> content,
+        bool overwrite,
+        Action<string> validateCanonicalDestination)
+    {
+        ArgumentNullException.ThrowIfNull(validateCanonicalDestination);
+
+        string fullPath = ValidateCallerHostPathSyntax(hostFilePath);
+        string? parentPath = Path.GetDirectoryName(fullPath);
+        string fileName = Path.GetFileName(fullPath);
+        if (string.IsNullOrWhiteSpace(parentPath) || string.IsNullOrWhiteSpace(fileName))
+        {
+            throw new ArgumentException(
+                $"Host destination path '{hostFilePath}' must include both a directory and a file name.",
+                nameof(hostFilePath));
+        }
+
+        // Pin the entire parent directory chain (including drive root / subst resolution) without
+        // FILE_SHARE_DELETE across temp creation, write, destination validation, and atomic rename.
+        (string finalParentDir, List<SafeFileHandle> pinnedParents) = EnsureDirectoryChainNoReparsePinnedCore(
+            parentPath,
+            out _,
+            projectedParent => validateCanonicalDestination(Path.Combine(projectedParent, fileName)));
+
+        try
+        {
+            string canonicalDestPath = Path.Combine(finalParentDir, fileName);
+            validateCanonicalDestination(canonicalDestPath);
+            ValidateExistingDestinationForWrite(canonicalDestPath, overwrite);
+
+            string tempFileName = $".sandvisor-shot-{Guid.NewGuid():N}.tmp";
+            string tempFilePath = Path.Combine(finalParentDir, tempFileName);
+            SafeFileHandle tempHandle = PipeSecurityNative.CreateFileW(
+                ToWin32Path(tempFilePath),
+                PipeSecurityNative.GenericWrite | PipeSecurityNative.DeleteAccess,
+                dwShareMode: 0u,
+                nint.Zero,
+                PipeSecurityNative.CreateNew,
+                PipeSecurityNative.FileAttributeNormal | PipeSecurityNative.FileFlagOpenReparsePoint,
+                nint.Zero);
+
+            if (tempHandle.IsInvalid)
+            {
+                int error = Marshal.GetLastPInvokeError();
+                tempHandle.Dispose();
+                throw CreateOpenPathException(tempFilePath, isDirectory: false, error);
+            }
+
+            bool committed = false;
+            try
+            {
+                uint fileType = PipeSecurityNative.GetFileType(tempHandle);
+                if (fileType != PipeSecurityNative.FileTypeDisk)
+                {
+                    throw new UnauthorizedAccessException(
+                        $"Temporary host path '{tempFilePath}' does not refer to a regular disk file.");
+                }
+
+                EnsureNoForbiddenReparseTag(tempHandle, tempFilePath);
+                string resolvedTempPath = ResolveFinalPathByHandle(tempHandle);
+                string? resolvedTempParent = Path.GetDirectoryName(resolvedTempPath);
+                if (string.IsNullOrEmpty(resolvedTempParent)
+                    || !string.Equals(
+                        resolvedTempParent.TrimEnd('\\'),
+                        finalParentDir.TrimEnd('\\'),
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new UnauthorizedAccessException(
+                        $"Temporary host path '{tempFilePath}' resolved outside '{finalParentDir}'.");
+                }
+
+                using var stream = new FileStream(tempHandle, FileAccess.Write, DefaultBufferSize, isAsync: false);
+                try
+                {
+                    stream.Write(content);
+                    stream.Flush(flushToDisk: true);
+
+                    ValidateExistingDestinationForWrite(canonicalDestPath, overwrite);
+
+                    string win32Target = ToWin32Path(canonicalDestPath);
+                    int nameByteLength = checked(win32Target.Length * sizeof(char));
+                    int headerSize = Marshal.OffsetOf<FILE_RENAME_INFO_LAYOUT>(nameof(FILE_RENAME_INFO_LAYOUT.FirstChar)).ToInt32();
+                    int totalBytes = checked(headerSize + nameByteLength + sizeof(char));
+                    byte[] buffer = new byte[totalBytes];
+
+                    fixed (byte* bufferPtr = buffer)
+                    {
+                        FILE_RENAME_INFO_LAYOUT* info = (FILE_RENAME_INFO_LAYOUT*)bufferPtr;
+                        info->ReplaceIfExists = overwrite ? 1u : 0u;
+                        info->RootDirectory = nint.Zero;
+                        info->FileNameLength = (uint)nameByteLength;
+                        char* destChars = (char*)(bufferPtr + headerSize);
+                        win32Target.AsSpan().CopyTo(new Span<char>(destChars, win32Target.Length));
+                        destChars[win32Target.Length] = '\0';
+
+                        if (!PipeSecurityNative.SetFileInformationByHandle(
+                                tempHandle,
+                                PipeSecurityNative.FileRenameInfoClass,
+                                bufferPtr,
+                                (uint)totalBytes))
+                        {
+                            int error = Marshal.GetLastPInvokeError();
+                            if (error is PipeSecurityNative.ErrorFileExists or PipeSecurityNative.ErrorAlreadyExists)
+                            {
+                                throw new HostWriteDestinationExistsException(canonicalDestPath);
+                            }
+
+                            if (TryInspectLocalPathNoReparse(
+                                    canonicalDestPath,
+                                    out bool destExists,
+                                    out bool destIsDir,
+                                    out _,
+                                    out _,
+                                    out _)
+                                && destExists
+                                && destIsDir)
+                            {
+                                throw new HostWriteDestinationIsDirectoryException(canonicalDestPath);
+                            }
+
+                            throw new Win32Exception(
+                                error,
+                                $"Failed to finalize host file '{canonicalDestPath}' (Win32 error {error}).");
+                        }
+                    }
+
+                    committed = true;
+                    return canonicalDestPath;
+                }
+                finally
+                {
+                    if (!committed)
+                    {
+                        TryMarkHandleDeleteOnClose(tempHandle);
+                    }
+                }
+            }
+            catch
+            {
+                if (!committed && !tempHandle.IsClosed)
+                {
+                    TryMarkHandleDeleteOnClose(tempHandle);
+                    tempHandle.Dispose();
+                }
+
+                throw;
+            }
+        }
+        finally
+        {
+            for (int i = pinnedParents.Count - 1; i >= 0; i--)
+            {
+                pinnedParents[i].Dispose();
+            }
+        }
+    }
+
     public static SafeCallerWriteFileSession OpenFileForWriteNoReparseAsCaller(
         CallerIdentityInfo caller,
         string hostFilePath,
@@ -1810,7 +1979,7 @@ public static class PipeSecurityHelper
 
         if ((info.dwFileAttributes & PipeSecurityNative.FileAttributeDirectory) != 0)
         {
-            throw new IOException($"Host destination path '{canonicalDestPath}' is an existing directory, not a file.");
+            throw new HostWriteDestinationIsDirectoryException(canonicalDestPath);
         }
 
         if (!overwrite)
