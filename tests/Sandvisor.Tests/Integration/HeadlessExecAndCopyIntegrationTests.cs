@@ -930,8 +930,8 @@ public sealed class HeadlessExecAndCopyIntegrationTests : IAsyncDisposable
         (int skillExit, string skillBundle, string skillErr) = await InvokeCliAsync(["skill", "show", "--bundle"], MakeOfflineEnv);
         Assert.Equal(0, skillExit);
         Assert.True(string.IsNullOrWhiteSpace(skillErr), skillErr);
-        Assert.Contains("sandvisor-cli exec", skillBundle, StringComparison.Ordinal);
-        Assert.Contains("sandvisor-cli cp", skillBundle, StringComparison.Ordinal);
+        Assert.Contains("sandvisor exec", skillBundle, StringComparison.Ordinal);
+        Assert.Contains("sandvisor cp", skillBundle, StringComparison.Ordinal);
         Assert.Contains("sandbox job wait", skillBundle, StringComparison.Ordinal);
         Assert.Contains("--ephemeral", skillBundle, StringComparison.Ordinal);
         Assert.Contains("Prompt Injection Defense", skillBundle, StringComparison.Ordinal);

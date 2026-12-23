@@ -30,7 +30,7 @@ public static class SkillCatalog
             SkillOperationErrorKind.NotFound,
             IpcErrorCodes.NotFound,
             $"Embedded skill '{requested}' was not found.",
-            hint: $"Run 'sandvisor-cli skill list' to see available skills (default: '{DefaultSkillName}').");
+            hint: $"Run 'sandvisor skill list' to see available skills (default: '{DefaultSkillName}').");
     }
 
     public static string NormalizeToLf(string text) =>
@@ -79,9 +79,9 @@ public static class SkillCatalog
         return new EmbeddedSkillPackage(
             Name: DefaultSkillName,
             Version: normalizedVersion,
-            Description: "Launch, execute commands in, transfer files with, manage, and inspect Windows 11 hardware-isolated Hyper-V sandboxes using sandvisor-cli.",
+            Description: "Launch, execute commands in, transfer files with, manage, and inspect Windows 11 hardware-isolated Hyper-V sandboxes using the sandvisor CLI.",
             License: "Apache-2.0",
-            Compatibility: "Requires Windows 11 with Sandvisor installed and sandvisor-cli on PATH.",
+            Compatibility: "Requires Windows 11 with Sandvisor installed and sandvisor on PATH (legacy alias: sandvisor-cli).",
             SkillMarkdown: skillMarkdown,
             ReferenceFiles: references);
     }

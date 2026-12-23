@@ -52,7 +52,7 @@ internal static class DiagnosticsCommand
         if (parsed.Positionals.Count > 1)
         {
             throw CliException.Usage(
-                "Usage: sandvisor-cli diagnostics export [output-path] [-o|--output <path>] [--offline] [--no-fallback]",
+                "Usage: sandvisor diagnostics export [output-path] [-o|--output <path>] [--offline] [--no-fallback]",
                 command: "diagnostics export");
         }
 

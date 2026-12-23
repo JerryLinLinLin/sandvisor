@@ -90,8 +90,8 @@ internal static class ResourceResolver
         }
 
         string hint = hasHiddenResources
-            ? "Run 'sandvisor-cli sandbox list' to see your sandboxes, or pass --elevate to resolve sandboxes owned by other users."
-            : "Run 'sandvisor-cli sandbox list' to see available sandboxes.";
+            ? "Run 'sandvisor sandbox list' to see your sandboxes, or pass --elevate to resolve sandboxes owned by other users."
+            : "Run 'sandvisor sandbox list' to see available sandboxes.";
         throw CliException.NotFound($"Sandbox '{trimmed}' was not found.", hint: hint, command: commandContext);
     }
 
@@ -169,7 +169,7 @@ internal static class ResourceResolver
 
         throw CliException.NotFound(
             $"Sandbox '{trimmed}' was not found.",
-            hint: "Run 'sandvisor-cli sandbox list' to see available sandboxes.",
+            hint: "Run 'sandvisor sandbox list' to see available sandboxes.",
             command: commandContext);
     }
 
@@ -230,7 +230,7 @@ internal static class ResourceResolver
 
         throw CliException.NotFound(
             $"Software template '{trimmed}' was not found.",
-            hint: "Run 'sandvisor-cli template list' to see available templates.",
+            hint: "Run 'sandvisor template list' to see available templates.",
             command: commandContext);
     }
 
@@ -291,7 +291,7 @@ internal static class ResourceResolver
 
         throw CliException.NotFound(
             $"Base image '{trimmed}' was not found.",
-            hint: "Run 'sandvisor-cli image list' to see available base images.",
+            hint: "Run 'sandvisor image list' to see available base images.",
             command: commandContext);
     }
 
@@ -344,8 +344,8 @@ internal static class ResourceResolver
             if (resolvedSandboxId is null)
             {
                 string hint = hasHiddenResources
-                    ? "Run 'sandvisor-cli sandbox list' to see your sandboxes, or pass --elevate to access sandboxes owned by other users."
-                    : "Run 'sandvisor-cli sandbox list' to see available sandboxes.";
+                    ? "Run 'sandvisor sandbox list' to see your sandboxes, or pass --elevate to access sandboxes owned by other users."
+                    : "Run 'sandvisor sandbox list' to see available sandboxes.";
                 throw CliException.NotFound($"Sandbox '{trimmedSandbox}' was not found.", hint: hint, command: commandContext);
             }
         }
@@ -395,7 +395,7 @@ internal static class ResourceResolver
 
         throw CliException.NotFound(
             $"Snapshot '{trimmedSnapshot}' was not found on sandbox '{resolvedSandboxId}'.",
-            hint: $"Run 'sandvisor-cli snapshot list {resolvedSandboxId}' to see available snapshots.",
+            hint: $"Run 'sandvisor snapshot list {resolvedSandboxId}' to see available snapshots.",
             command: commandContext);
     }
 
@@ -440,8 +440,8 @@ internal static class ResourceResolver
             if (profile is null && running is null)
             {
                 string hint = hasHiddenResources
-                    ? "Run 'sandvisor-cli sandbox list' to see your sandboxes, or pass --elevate to inspect sandboxes owned by other users."
-                    : "Run 'sandvisor-cli sandbox list' to see available sandboxes.";
+                    ? "Run 'sandvisor sandbox list' to see your sandboxes, or pass --elevate to inspect sandboxes owned by other users."
+                    : "Run 'sandvisor sandbox list' to see available sandboxes.";
                 throw CliException.NotFound(
                     $"Sandbox '{trimmed}' was not found.",
                     hint: hint,

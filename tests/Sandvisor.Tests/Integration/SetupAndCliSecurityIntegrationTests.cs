@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Compression;
 using System.IO.Pipes;
@@ -576,7 +577,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
 
         Assert.Equal(AdminElevationHelper.ExitCodeAccessDenied, grantFailExitCode);
 
-        // 5. Invalid PID/arity returns exit code 2 without contacting the service; sandvisor-cli rejects the old flag
+        // 5. Invalid PID/arity returns exit code 2 without contacting the service; sandvisor rejects the old flag
         //    and --help never exposes it.
         int invalidPidExitCode = await AdminElevationHelper.RunGrantAdminSessionAsync(
             [AdminElevationHelper.GrantAdminSessionFlag, "0"],
@@ -1630,7 +1631,8 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         Assert.False((bool)InvokeUnwrapping(syncShellLanguageMethod, [Registry.CurrentUser, junctionStateDir, fakeShellLangKeyPath, null])!);
         Assert.Null(ShellLanguageRegistryHelper.TryReadConfiguredLanguage(Registry.CurrentUser, fakeShellLangKeyPath));
 
-        // 7. Upgrade from legacy v1.5.0 root ShellExt layout cleanly removes stale root files and rolls back atomically.
+        // 7. Upgrade from legacy v1.5.0 root ShellExt & sandvisor-cli.exe layout cleanly migrates to
+        //    ShellExt\ + sandvisor.exe + NTFS hardlink sandvisor-cli.exe, passes ACL hardening, and rolls back atomically.
         MethodInfo backupMethod = installerEngineType.GetMethod(
             "BackupExistingBinaries",
             BindingFlags.NonPublic | BindingFlags.Static)!;
@@ -1640,9 +1642,17 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         MethodInfo rollbackFilesMethod = installerEngineType.GetMethod(
             "RollbackFiles",
             BindingFlags.NonPublic | BindingFlags.Static)!;
+        MethodInfo ensureAliasMethod = installerEngineType.GetMethod(
+            "EnsureCliCompatibilityAlias",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        MethodInfo resolveContextMenuCliMethod = installerEngineType.GetMethod(
+            "ResolveContextMenuCliPath",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
         Assert.NotNull(backupMethod);
         Assert.NotNull(deployMethod);
         Assert.NotNull(rollbackFilesMethod);
+        Assert.NotNull(ensureAliasMethod);
+        Assert.NotNull(resolveContextMenuCliMethod);
 
         string legacyInstallDir = Path.Combine(_tempRoot, "upgrade-legacy-install");
         string stagingDir = Path.Combine(_tempRoot, "upgrade-staging");
@@ -1652,20 +1662,30 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         Directory.CreateDirectory(rollbackDir);
 
         string oldRootApp = Path.Combine(legacyInstallDir, "Sandvisor.App.exe");
+        string oldRootLegacyCli = Path.Combine(legacyInstallDir, "sandvisor-cli.exe");
+        string newRootCanonicalCli = Path.Combine(legacyInstallDir, "sandvisor.exe");
         string oldRootDll = Path.Combine(legacyInstallDir, ModernContextMenuRegistrar.ShellExtDllFileName);
         string oldRootMsix = Path.Combine(legacyInstallDir, ModernContextMenuRegistrar.MsixFileName);
         File.WriteAllText(oldRootApp, "app-v1.5.0");
+        File.WriteAllText(oldRootLegacyCli, "cli-v1.5.0");
         File.WriteAllText(oldRootDll, "dll-v1.5.0");
         File.WriteAllText(oldRootMsix, "msix-v1.5.0");
 
+        // Cross-release uninstall migration: vNext Setup uninstalling v1.x resolves legacy sandvisor-cli.exe
+        // only when install == false (install == true strictly requires canonical sandvisor.exe).
+        Assert.Null(InvokeUnwrapping(resolveContextMenuCliMethod, [legacyInstallDir, true]));
+        Assert.Equal(oldRootLegacyCli, InvokeUnwrapping(resolveContextMenuCliMethod, [legacyInstallDir, false]));
+
         string newRelApp = "Sandvisor.App.exe";
+        string newRelCli = "sandvisor.exe";
         string newRelDll = Path.Combine(ModernContextMenuRegistrar.ShellExtDirectoryName, ModernContextMenuRegistrar.ShellExtDllFileName);
         string newRelMsix = Path.Combine(ModernContextMenuRegistrar.ShellExtDirectoryName, ModernContextMenuRegistrar.MsixFileName);
-        File.WriteAllText(Path.Combine(stagingDir, newRelApp), "app-v1.5.1");
-        File.WriteAllText(Path.Combine(stagingDir, newRelDll), "dll-v1.5.1");
-        File.WriteAllText(Path.Combine(stagingDir, newRelMsix), "msix-v1.5.1");
+        File.WriteAllText(Path.Combine(stagingDir, newRelApp), "app-v1.7.0");
+        File.WriteAllText(Path.Combine(stagingDir, newRelCli), "cli-v1.7.0");
+        File.WriteAllText(Path.Combine(stagingDir, newRelDll), "dll-v1.7.0");
+        File.WriteAllText(Path.Combine(stagingDir, newRelMsix), "msix-v1.7.0");
 
-        IReadOnlyList<string> stagedRelPaths = [newRelApp, newRelDll, newRelMsix];
+        IReadOnlyList<string> stagedRelPaths = [newRelApp, newRelCli, newRelDll, newRelMsix];
         var backedUpPaths = new List<string>();
         var deployedPaths = new List<string>();
 
@@ -1674,16 +1694,103 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
 
         Assert.False(File.Exists(oldRootDll));
         Assert.False(File.Exists(oldRootMsix));
-        Assert.Equal("app-v1.5.1", File.ReadAllText(oldRootApp));
-        Assert.Equal("dll-v1.5.1", File.ReadAllText(Path.Combine(legacyInstallDir, newRelDll)));
-        Assert.Equal("msix-v1.5.1", File.ReadAllText(Path.Combine(legacyInstallDir, newRelMsix)));
+        Assert.Equal("app-v1.7.0", File.ReadAllText(oldRootApp));
+        Assert.Equal("cli-v1.7.0", File.ReadAllText(newRootCanonicalCli));
+        Assert.Equal("cli-v1.7.0", File.ReadAllText(oldRootLegacyCli));
+        Assert.Equal("dll-v1.7.0", File.ReadAllText(Path.Combine(legacyInstallDir, newRelDll)));
+        Assert.Equal("msix-v1.7.0", File.ReadAllText(Path.Combine(legacyInstallDir, newRelMsix)));
+        Assert.Equal(0, (int)(File.GetAttributes(oldRootLegacyCli) & FileAttributes.ReparsePoint));
+        AssertSameNtfsHardLinkIdentity(newRootCanonicalCli, oldRootLegacyCli);
+        Assert.Equal(newRootCanonicalCli, InvokeUnwrapping(resolveContextMenuCliMethod, [legacyInstallDir, true]));
+        Assert.Equal(newRootCanonicalCli, InvokeUnwrapping(resolveContextMenuCliMethod, [legacyInstallDir, false]));
+
+        // ACL hardening accepts hardlinked install binaries cleanly (no reparse points).
+        _hardenedDirectories.Add(legacyInstallDir);
+        DirectoryAclHelper.HardenInstallDirectoryAcl(legacyInstallDir);
 
         bool rolledBack = (bool)InvokeUnwrapping(rollbackFilesMethod, [legacyInstallDir, rollbackDir, deployedPaths, backedUpPaths])!;
         Assert.True(rolledBack);
         Assert.Equal("app-v1.5.0", File.ReadAllText(oldRootApp));
+        Assert.False(File.Exists(newRootCanonicalCli));
+        Assert.Equal("cli-v1.5.0", File.ReadAllText(oldRootLegacyCli));
         Assert.Equal("dll-v1.5.0", File.ReadAllText(oldRootDll));
         Assert.Equal("msix-v1.5.0", File.ReadAllText(oldRootMsix));
         Assert.False(Directory.Exists(Path.Combine(legacyInstallDir, ModernContextMenuRegistrar.ShellExtDirectoryName)));
+
+        // 8. vNext -> vNext+1 upgrade (both sandvisor.exe and hardlinked sandvisor-cli.exe present)
+        //    and atomic rollback restore the original hardlinked pair intact.
+        string vNextInstallDir = Path.Combine(_tempRoot, "upgrade-vnext-install");
+        string vNextStageV1 = Path.Combine(_tempRoot, "upgrade-vnext-stage-v1");
+        string vNextStageV2 = Path.Combine(_tempRoot, "upgrade-vnext-stage-v2");
+        string vNextRollbackDir = Path.Combine(_tempRoot, "upgrade-vnext-rollback");
+        Directory.CreateDirectory(vNextInstallDir);
+        Directory.CreateDirectory(vNextStageV1);
+        Directory.CreateDirectory(vNextStageV2);
+        Directory.CreateDirectory(vNextRollbackDir);
+        File.WriteAllText(Path.Combine(vNextStageV1, newRelCli), "cli-vNext-1");
+        File.WriteAllText(Path.Combine(vNextStageV2, newRelCli), "cli-vNext-2");
+
+        _ = InvokeUnwrapping(deployMethod, [vNextStageV1, vNextInstallDir, (IReadOnlyList<string>)[newRelCli], new List<string>()]);
+        string vNextCanonical = Path.Combine(vNextInstallDir, newRelCli);
+        string vNextAlias = Path.Combine(vNextInstallDir, "sandvisor-cli.exe");
+        AssertSameNtfsHardLinkIdentity(vNextCanonical, vNextAlias);
+
+        var vNextBackedUp = new List<string>();
+        var vNextDeployed = new List<string>();
+        _ = InvokeUnwrapping(backupMethod, [vNextInstallDir, vNextRollbackDir, (IReadOnlyList<string>)[newRelCli], vNextBackedUp]);
+        _ = InvokeUnwrapping(deployMethod, [vNextStageV2, vNextInstallDir, (IReadOnlyList<string>)[newRelCli], vNextDeployed]);
+        Assert.Equal("cli-vNext-2", File.ReadAllText(vNextCanonical));
+        Assert.Equal("cli-vNext-2", File.ReadAllText(vNextAlias));
+        AssertSameNtfsHardLinkIdentity(vNextCanonical, vNextAlias);
+
+        Assert.True((bool)InvokeUnwrapping(rollbackFilesMethod, [vNextInstallDir, vNextRollbackDir, vNextDeployed, vNextBackedUp])!);
+        Assert.Equal("cli-vNext-1", File.ReadAllText(vNextCanonical));
+        Assert.Equal("cli-vNext-1", File.ReadAllText(vNextAlias));
+        AssertSameNtfsHardLinkIdentity(vNextCanonical, vNextAlias);
+
+        // 9. EnsureCliCompatibilityAlias falls back to atomic File.Copy strictly on unsupported-FS Win32 errors (1/50)
+        //    and retries then fails fast on access/sharing errors (5).
+        string fallbackDir = Path.Combine(_tempRoot, "cli-alias-fallback");
+        Directory.CreateDirectory(fallbackDir);
+        string fallbackCanonical = Path.Combine(fallbackDir, newRelCli);
+        string fallbackAlias = Path.Combine(fallbackDir, "sandvisor-cli.exe");
+        File.WriteAllText(fallbackCanonical, "cli-copy-fallback-payload");
+
+        foreach (int unsupportedFsError in new[] { 1, 50 })
+        {
+            var copyDeployed = new List<string>();
+            Func<string, string, int> simulateUnsupportedFs = (_, _) => unsupportedFsError;
+            bool usedHardLink = (bool)InvokeUnwrapping(
+                ensureAliasMethod,
+                [fallbackDir, copyDeployed, simulateUnsupportedFs, 2, 0])!;
+            Assert.False(usedHardLink);
+            Assert.Contains("sandvisor-cli.exe", copyDeployed);
+            Assert.Equal("cli-copy-fallback-payload", File.ReadAllText(fallbackAlias));
+        }
+
+        int deniedAttempts = 0;
+        Func<string, string, int> simulateAccessDenied = (_, _) =>
+        {
+            deniedAttempts++;
+            return 5;
+        };
+        Win32Exception deniedEx = Assert.Throws<Win32Exception>(() =>
+            InvokeUnwrapping(ensureAliasMethod, [fallbackDir, new List<string>(), simulateAccessDenied, 3, 0]));
+        Assert.Equal(5, deniedEx.NativeErrorCode);
+        Assert.Equal(3, deniedAttempts);
+        Assert.False(File.Exists(fallbackAlias));
+    }
+
+    private static void AssertSameNtfsHardLinkIdentity(string firstPath, string secondPath)
+    {
+        using SafeFileHandle firstHandle = File.OpenHandle(firstPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using SafeFileHandle secondHandle = File.OpenHandle(secondPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        Assert.True(PipeSecurityNative.GetFileInformationByHandle(firstHandle, out BY_HANDLE_FILE_INFORMATION firstInfo));
+        Assert.True(PipeSecurityNative.GetFileInformationByHandle(secondHandle, out BY_HANDLE_FILE_INFORMATION secondInfo));
+        Assert.Equal(firstInfo.dwVolumeSerialNumber, secondInfo.dwVolumeSerialNumber);
+        Assert.Equal(firstInfo.nFileIndexHigh, secondInfo.nFileIndexHigh);
+        Assert.Equal(firstInfo.nFileIndexLow, secondInfo.nFileIndexLow);
+        Assert.True(firstInfo.nNumberOfLinks >= 2, $"Expected hardlink count >= 2, got {firstInfo.nNumberOfLinks}.");
     }
 
     public void Dispose()
@@ -1866,6 +1973,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
             Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Engine", "ServiceControlManager.cs"),
             Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Engine", "SetupDiagnosticLog.cs"),
             Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Engine", "SetupOptions.cs"),
+            Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Interop", "Kernel32.cs"),
         ];
 
         DateTime sourceWriteTimeUtc = DateTime.MinValue;

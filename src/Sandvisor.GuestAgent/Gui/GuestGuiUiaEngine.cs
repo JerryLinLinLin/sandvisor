@@ -784,7 +784,7 @@ internal sealed unsafe class GuestGuiUiaEngine : IDisposable
         {
             errorCode = IpcErrorCodes.StaleElementRef;
             errorMessage = string.IsNullOrWhiteSpace(snapshotId)
-                ? "No UI snapshot is cached yet. Run 'sandvisor-cli gui snapshot <sandbox>' first."
+                ? "No UI snapshot is cached yet. Run 'sandvisor gui snapshot <sandbox>' first."
                 : $"Snapshot '{snapshotId}' has expired or does not exist. Take a fresh 'gui snapshot'.";
             return false;
         }

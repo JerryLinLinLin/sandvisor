@@ -340,8 +340,8 @@ internal static class CliArgumentParser
                 {
                     string? suggestion = SuggestClosest("--" + optName, knownNames);
                     string hint = suggestion is not null
-                        ? $"Did you mean '{suggestion}'? Run 'sandvisor-cli {commandName} --help' to see valid options."
-                        : $"Run 'sandvisor-cli {commandName} --help' to see valid options.";
+                        ? $"Did you mean '{suggestion}'? Run 'sandvisor {commandName} --help' to see valid options."
+                        : $"Run 'sandvisor {commandName} --help' to see valid options.";
                     throw CliException.Usage(
                         $"Unknown option '--{optName}' for command '{commandName}'.",
                         hint: hint,
@@ -361,7 +361,7 @@ internal static class CliArgumentParser
                         {
                             throw CliException.Usage(
                                 $"Option '--{spec.LongName}' requires a value.",
-                                hint: $"Run 'sandvisor-cli {commandName} --help' for usage.",
+                                hint: $"Run 'sandvisor {commandName} --help' for usage.",
                                 command: commandName);
                         }
 
@@ -400,8 +400,8 @@ internal static class CliArgumentParser
                 {
                     string? suggestion = SuggestClosest(token, knownNames);
                     string hint = suggestion is not null
-                        ? $"Did you mean '{suggestion}'? Run 'sandvisor-cli {commandName} --help' to see valid options."
-                        : $"Run 'sandvisor-cli {commandName} --help' to see valid options.";
+                        ? $"Did you mean '{suggestion}'? Run 'sandvisor {commandName} --help' to see valid options."
+                        : $"Run 'sandvisor {commandName} --help' to see valid options.";
                     throw CliException.Usage(
                         $"Unknown option '{token}' for command '{commandName}'.",
                         hint: hint,

@@ -587,7 +587,7 @@ internal static class HostCommand
     {
         string? suggestion = CliArgumentParser.SuggestClosest(sub, s_subcommands);
         string hint = suggestion is not null
-            ? $"Did you mean 'sandvisor-cli host {suggestion}'? Valid subcommands: {string.Join(", ", s_subcommands)}."
+            ? $"Did you mean 'sandvisor host {suggestion}'? Valid subcommands: {string.Join(", ", s_subcommands)}."
             : $"Valid subcommands: {string.Join(", ", s_subcommands)}.";
         return CliException.Usage($"Unknown 'host' subcommand '{sub}'.", hint: hint, command: "host");
     }

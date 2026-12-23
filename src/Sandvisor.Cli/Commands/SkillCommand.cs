@@ -90,7 +90,7 @@ internal static class SkillCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, specs, "skill show");
         if (parsed.Positionals.Count > 1)
         {
-            throw CliException.Usage("Usage: sandvisor-cli skill show [name] [--ref <ref-name>] [--bundle]", command: "skill show");
+            throw CliException.Usage("Usage: sandvisor skill show [name] [--ref <ref-name>] [--bundle]", command: "skill show");
         }
 
         string? refName = parsed.GetValue("ref");
@@ -715,7 +715,7 @@ internal static class SkillCommand
     {
         string? suggestion = CliArgumentParser.SuggestClosest(sub, s_subcommands);
         string hint = suggestion is not null
-            ? $"Did you mean 'sandvisor-cli skill {suggestion}'? Valid subcommands: {string.Join(", ", s_subcommands)}."
+            ? $"Did you mean 'sandvisor skill {suggestion}'? Valid subcommands: {string.Join(", ", s_subcommands)}."
             : $"Valid subcommands: {string.Join(", ", s_subcommands)}.";
         return CliException.Usage($"Unknown 'skill' subcommand '{sub}'.", hint: hint, command: "skill");
     }

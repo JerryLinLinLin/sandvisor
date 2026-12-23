@@ -107,7 +107,7 @@ internal static class ImageCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, [], "image get");
         if (parsed.Positionals.Count != 1)
         {
-            throw CliException.Usage("Usage: sandvisor-cli image get <id-or-name>", command: "image get");
+            throw CliException.Usage("Usage: sandvisor image get <id-or-name>", command: "image get");
         }
 
         IpcResponse status = await ResourceResolver.FetchStatusAsync(ctx.Ipc, "image get", cancellationToken)
@@ -156,7 +156,7 @@ internal static class ImageCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, [], "image inspect-iso");
         if (parsed.Positionals.Count != 1)
         {
-            throw CliException.Usage("Usage: sandvisor-cli image inspect-iso <host-iso-path>", command: "image inspect-iso");
+            throw CliException.Usage("Usage: sandvisor image inspect-iso <host-iso-path>", command: "image inspect-iso");
         }
 
         string isoPath = CliPathHelper.NormalizeLocalHostPath(
@@ -390,7 +390,7 @@ internal static class ImageCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, specs, "image delete");
         if (parsed.Positionals.Count != 1)
         {
-            throw CliException.Usage("Usage: sandvisor-cli image delete <id-or-name> [--yes]", command: "image delete");
+            throw CliException.Usage("Usage: sandvisor image delete <id-or-name> [--yes]", command: "image delete");
         }
 
         string imageId = await ResourceResolver.ResolveBaseImageIdForDirectCommandAsync(
@@ -451,7 +451,7 @@ internal static class ImageCommand
             {
                 throw CliException.Timeout(
                     $"Timed out waiting for base image build operation '{pinnedOpId}' after {(int)waitLimit.TotalSeconds}s.",
-                    hint: "Check status with 'sandvisor-cli image build-status' or pass a larger --timeout.",
+                    hint: "Check status with 'sandvisor image build-status' or pass a larger --timeout.",
                     command: "image build");
             }
 
@@ -540,7 +540,7 @@ internal static class ImageCommand
     {
         string? suggestion = CliArgumentParser.SuggestClosest(sub, s_subcommands);
         string hint = suggestion is not null
-            ? $"Did you mean 'sandvisor-cli image {suggestion}'? Valid subcommands: {string.Join(", ", s_subcommands)}."
+            ? $"Did you mean 'sandvisor image {suggestion}'? Valid subcommands: {string.Join(", ", s_subcommands)}."
             : $"Valid subcommands: {string.Join(", ", s_subcommands)}.";
         return CliException.Usage($"Unknown 'image' subcommand '{sub}'.", hint: hint, command: "image");
     }

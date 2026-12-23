@@ -143,7 +143,7 @@ internal static class TelemetryCommand
         if (parsed.Positionals.Count != 1)
         {
             throw CliException.Usage(
-                "Usage: sandvisor-cli telemetry summary <sandbox-id-or-name> [--include-graph] [--include-icons]",
+                "Usage: sandvisor telemetry summary <sandbox-id-or-name> [--include-graph] [--include-icons]",
                 command: "telemetry summary");
         }
 
@@ -246,7 +246,7 @@ internal static class TelemetryCommand
         if (parsed.Positionals.Count != 1)
         {
             throw CliException.Usage(
-                "Usage: sandvisor-cli telemetry query <sandbox-id-or-name> --tab <processes|artifacts|files|registry|network> [options]",
+                "Usage: sandvisor telemetry query <sandbox-id-or-name> --tab <processes|artifacts|files|registry|network> [options]",
                 command: "telemetry query");
         }
 
@@ -350,7 +350,7 @@ internal static class TelemetryCommand
         if (parsed.Positionals.Count != 1)
         {
             throw CliException.Usage(
-                "Usage: sandvisor-cli telemetry events <sandbox-id-or-name> [--after-seq <n>] [--include-icons]",
+                "Usage: sandvisor telemetry events <sandbox-id-or-name> [--after-seq <n>] [--include-icons]",
                 command: "telemetry events");
         }
 
@@ -389,7 +389,7 @@ internal static class TelemetryCommand
         if (parsed.Positionals.Count != 1)
         {
             throw CliException.Usage(
-                "Usage: sandvisor-cli telemetry scan <sandbox-id-or-name>",
+                "Usage: sandvisor telemetry scan <sandbox-id-or-name>",
                 command: "telemetry scan");
         }
 
@@ -431,7 +431,7 @@ internal static class TelemetryCommand
         if (parsed.Positionals.Count != 1)
         {
             throw CliException.Usage(
-                "Usage: sandvisor-cli telemetry extract <sandbox-id-or-name> [--path <guest-path>...] [-o|--output <zip-path>]",
+                "Usage: sandvisor telemetry extract <sandbox-id-or-name> [--path <guest-path>...] [-o|--output <zip-path>]",
                 command: "telemetry extract");
         }
 
@@ -511,7 +511,7 @@ internal static class TelemetryCommand
         if (parsed.Positionals.Count != 1)
         {
             throw CliException.Usage(
-                "Usage: sandvisor-cli telemetry dump-memory <sandbox-id-or-name> --pid <guest-pid> [-o|--output <dmp-path>]",
+                "Usage: sandvisor telemetry dump-memory <sandbox-id-or-name> --pid <guest-pid> [-o|--output <dmp-path>]",
                 command: "telemetry dump-memory");
         }
 
@@ -840,7 +840,7 @@ internal static class TelemetryCommand
     {
         string? suggestion = CliArgumentParser.SuggestClosest(sub, s_subcommands);
         string hint = suggestion is not null
-            ? $"Did you mean 'sandvisor-cli telemetry {suggestion}'? Valid subcommands: {string.Join(", ", s_subcommands)}."
+            ? $"Did you mean 'sandvisor telemetry {suggestion}'? Valid subcommands: {string.Join(", ", s_subcommands)}."
             : $"Valid subcommands: {string.Join(", ", s_subcommands)}.";
         return CliException.Usage($"Unknown 'telemetry' subcommand '{sub}'.", hint: hint, command: "telemetry");
     }

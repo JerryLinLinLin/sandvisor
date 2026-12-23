@@ -88,7 +88,7 @@ internal static class RunCommand
         {
             throw CliException.Usage(
                 "Option '--gpu specific' requires '--gpu-device <interface-path>'.",
-                hint: "Run 'sandvisor-cli host gpus' to list partitionable GPU device interface paths.",
+                hint: "Run 'sandvisor host gpus' to list partitionable GPU device interface paths.",
                 command: "run");
         }
 
@@ -107,7 +107,7 @@ internal static class RunCommand
             {
                 throw CliException.Usage(
                     "Creation-only options (--mode, --template, --gpu, --gpu-device, --clipboard, --monitoring/--no-monitoring) cannot be used with '--sandbox'.",
-                    hint: "Modify an existing sandbox's configuration with 'sandvisor-cli sandbox update <id> ...'.",
+                    hint: "Modify an existing sandbox's configuration with 'sandvisor sandbox update <id> ...'.",
                     command: "run");
             }
         }
@@ -341,7 +341,7 @@ internal static class RunCommand
             if (!attachOk)
             {
                 warnings.Add(
-                    $"Sandbox '{launched.SandboxId}' is running, but attaching desktop RAIL display failed: {attachErr ?? "Sandvisor.App.exe unavailable"}. Attach later with 'sandvisor-cli sandbox attach {launched.SandboxId}' or stop it with 'sandvisor-cli sandbox stop {launched.SandboxId}'.");
+                    $"Sandbox '{launched.SandboxId}' is running, but attaching desktop RAIL display failed: {attachErr ?? "Sandvisor.App.exe unavailable"}. Attach later with 'sandvisor sandbox attach {launched.SandboxId}' or stop it with 'sandvisor sandbox stop {launched.SandboxId}'.");
             }
         }
 
@@ -445,7 +445,7 @@ internal static class RunCommand
             .ConfigureAwait(false);
         if (!success)
         {
-            throw CliException.General("DesktopAppUnavailable", error ?? "Sandvisor.App.exe not found next to sandvisor-cli.exe.", command: "choose");
+            throw CliException.General("DesktopAppUnavailable", error ?? "Sandvisor.App.exe not found next to sandvisor.exe.", command: "choose");
         }
 
         var dto = new CliSimpleActionDto(
@@ -487,7 +487,7 @@ internal static class RunCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args.AsSpan(1), [], "launch cancel");
         if (parsed.Positionals.Count != 1 || string.IsNullOrWhiteSpace(parsed.Positionals[0]))
         {
-            throw CliException.Usage("Usage: sandvisor-cli launch cancel <operation-id>", command: "launch cancel");
+            throw CliException.Usage("Usage: sandvisor launch cancel <operation-id>", command: "launch cancel");
         }
 
         string operationId = parsed.Positionals[0].Trim();

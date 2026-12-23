@@ -35,7 +35,7 @@ internal static class DesktopAppActivator
         string? appPath = FindSiblingDesktopAppPath();
         if (appPath is null)
         {
-            string message = "Sandvisor.App.exe not found next to sandvisor-cli.exe.";
+            string message = "Sandvisor.App.exe not found next to sandvisor.exe.";
             logger?.Warning(CliLogCategory, $"{message} (dir='{AppContext.BaseDirectory}').");
             return (false, message);
         }

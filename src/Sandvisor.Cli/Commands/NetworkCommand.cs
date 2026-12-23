@@ -180,7 +180,7 @@ internal static class NetworkCommand
         if (parsed.Positionals.Count != 1)
         {
             throw CliException.Usage(
-                "Usage: sandvisor-cli network set <sandbox-id-or-name> --mode <mode> [--vpn-adapter <name-or-id>] [--bridge-adapter <name>]",
+                "Usage: sandvisor network set <sandbox-id-or-name> --mode <mode> [--vpn-adapter <name-or-id>] [--bridge-adapter <name>]",
                 command: "network set");
         }
 
@@ -237,7 +237,7 @@ internal static class NetworkCommand
         if (args.Length == 0)
         {
             throw CliException.Usage(
-                "Usage: sandvisor-cli network acl <list|add|remove|clear> <sandbox-id-or-name> ...",
+                "Usage: sandvisor network acl <list|add|remove|clear> <sandbox-id-or-name> ...",
                 command: "network acl");
         }
 
@@ -265,7 +265,7 @@ internal static class NetworkCommand
         if (parsed.Positionals.Count != 1)
         {
             throw CliException.Usage(
-                "Usage: sandvisor-cli network acl list <sandbox-id-or-name>",
+                "Usage: sandvisor network acl list <sandbox-id-or-name>",
                 command: "network acl list");
         }
 
@@ -335,7 +335,7 @@ internal static class NetworkCommand
         if (parsed.Positionals.Count != 1)
         {
             throw CliException.Usage(
-                "Usage: sandvisor-cli network acl add <sandbox-id-or-name> --address <ipv4-cidr-csv> --protocol <tcp|udp|both|icmp|any> [--ports <ports|*>] [--description <text>]",
+                "Usage: sandvisor network acl add <sandbox-id-or-name> --address <ipv4-cidr-csv> --protocol <tcp|udp|both|icmp|any> [--ports <ports|*>] [--description <text>]",
                 command: "network acl add");
         }
 
@@ -405,7 +405,7 @@ internal static class NetworkCommand
         if (parsed.Positionals.Count != 2)
         {
             throw CliException.Usage(
-                "Usage: sandvisor-cli network acl remove <sandbox-id-or-name> <rule-id>",
+                "Usage: sandvisor network acl remove <sandbox-id-or-name> <rule-id>",
                 command: "network acl remove");
         }
 
@@ -428,7 +428,7 @@ internal static class NetworkCommand
         {
             throw CliException.NotFound(
                 $"ACL rule '{ruleId}' was not found on sandbox '{sandboxId}'.",
-                hint: $"Run 'sandvisor-cli network acl list {sandboxId}' to see rule IDs.",
+                hint: $"Run 'sandvisor network acl list {sandboxId}' to see rule IDs.",
                 command: "network acl remove");
         }
 
@@ -447,7 +447,7 @@ internal static class NetworkCommand
         if (parsed.Positionals.Count != 1)
         {
             throw CliException.Usage(
-                "Usage: sandvisor-cli network acl clear <sandbox-id-or-name> [--yes]",
+                "Usage: sandvisor network acl clear <sandbox-id-or-name> [--yes]",
                 command: "network acl clear");
         }
 
@@ -541,7 +541,7 @@ internal static class NetworkCommand
     {
         string? suggestion = CliArgumentParser.SuggestClosest(sub, s_subcommands);
         string hint = suggestion is not null
-            ? $"Did you mean 'sandvisor-cli network {suggestion}'? Valid subcommands: {string.Join(", ", s_subcommands)}."
+            ? $"Did you mean 'sandvisor network {suggestion}'? Valid subcommands: {string.Join(", ", s_subcommands)}."
             : $"Valid subcommands: {string.Join(", ", s_subcommands)}.";
         return CliException.Usage($"Unknown 'network' subcommand '{sub}'.", hint: hint, command: "network");
     }

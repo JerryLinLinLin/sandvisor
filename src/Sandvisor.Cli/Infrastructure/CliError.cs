@@ -166,7 +166,7 @@ internal sealed class CliException : Exception
             return PreconditionFailed(
                 IpcErrorCodes.GuestElevationRequired,
                 rawMessage,
-                hint: "Re-run 'sandvisor-cli gui launch' with --elevated to launch an elevated process inside the sandbox.",
+                hint: "Re-run 'sandvisor gui launch' with --elevated to launch an elevated process inside the sandbox.",
                 command: command);
         }
 
@@ -178,7 +178,7 @@ internal sealed class CliException : Exception
             return AccessDenied(
                 IpcErrorCodes.UnauthorizedClient,
                 msg,
-                hint: "Ensure sandvisor-cli.exe matches the installed Sandvisor.Service.exe version and Authenticode signature.",
+                hint: "Ensure sandvisor.exe matches the installed Sandvisor.Service.exe version and Authenticode signature.",
                 command: command);
         }
 
@@ -233,7 +233,7 @@ internal sealed class CliException : Exception
             return PreconditionFailed(
                 IpcErrorCodes.HostEnvironmentNotReady,
                 rawMessage,
-                hint: "Run 'sandvisor-cli host doctor' to inspect missing prerequisites, or 'sandvisor-cli host remediate' to enable virtualization features.",
+                hint: "Run 'sandvisor host doctor' to inspect missing prerequisites, or 'sandvisor host remediate' to enable virtualization features.",
                 command: command);
         }
 
@@ -264,7 +264,7 @@ internal sealed class CliException : Exception
             return PreconditionFailed(
                 IpcErrorCodes.GuiSessionNotActive,
                 rawMessage,
-                hint: "Open an application window in Sandvisor or attach the sandbox (`sandvisor-cli sandbox attach <id>`) so an interactive GUI session is active.",
+                hint: "Open an application window in Sandvisor or attach the sandbox (`sandvisor sandbox attach <id>`) so an interactive GUI session is active.",
                 command: command);
         }
 
@@ -282,7 +282,7 @@ internal sealed class CliException : Exception
             return PreconditionFailed(
                 IpcErrorCodes.StaleElementRef,
                 rawMessage,
-                hint: "Run 'sandvisor-cli gui snapshot <sandbox> --json' to obtain fresh element refs and snapshotId.",
+                hint: "Run 'sandvisor gui snapshot <sandbox> --json' to obtain fresh element refs and snapshotId.",
                 command: command);
         }
 
@@ -291,7 +291,7 @@ internal sealed class CliException : Exception
             return PreconditionFailed(
                 IpcErrorCodes.GuiHelperUnavailable,
                 rawMessage,
-                hint: "Retry the GUI command; if the interactive session closed, verify 'sandvisor-cli gui status <sandbox> --json'.",
+                hint: "Retry the GUI command; if the interactive session closed, verify 'sandvisor gui status <sandbox> --json'.",
                 command: command);
         }
 
@@ -300,7 +300,7 @@ internal sealed class CliException : Exception
             return PreconditionFailed(
                 IpcErrorCodes.FocusFailed,
                 rawMessage,
-                hint: "Ensure the target window is open and not minimized (`sandvisor-cli gui window restore <sandbox> --hwnd <id>`).",
+                hint: "Ensure the target window is open and not minimized (`sandvisor gui window restore <sandbox> --hwnd <id>`).",
                 command: command);
         }
 
@@ -325,8 +325,8 @@ internal sealed class CliException : Exception
                     || command.Contains("gui", StringComparison.OrdinalIgnoreCase)))
             {
                 hint = command.Contains("gui", StringComparison.OrdinalIgnoreCase)
-                    ? "Start and attach the sandbox first with 'sandvisor-cli sandbox start <id>' or 'sandvisor-cli run'."
-                    : "Start the sandbox first with 'sandvisor-cli sandbox start <id> --no-attach', or pass --start.";
+                    ? "Start and attach the sandbox first with 'sandvisor sandbox start <id>' or 'sandvisor run'."
+                    : "Start the sandbox first with 'sandvisor sandbox start <id> --no-attach', or pass --start.";
             }
 
             return PreconditionFailed(code!, rawMessage, hint: hint, command: command);

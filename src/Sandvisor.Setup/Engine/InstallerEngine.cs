@@ -105,6 +105,13 @@ internal sealed class InstallerEngine
     public const string DefaultDataRoot = SandvisorConstants.DefaultDataRoot;
     public const string EmbeddedPayloadResourceName = "Sandvisor.Setup.payload.zip";
     public const string InstalledSetupFileName = "Sandvisor-Setup.exe";
+    public const string CliExecutableFileName = "sandvisor.exe";
+    public const string LegacyCliAliasFileName = "sandvisor-cli.exe";
+
+    private const string CliProcessName = "sandvisor";
+    private const string LegacyCliProcessName = "sandvisor-cli";
+    private const int DefaultHardLinkLockRetryAttempts = 4;
+    private const int DefaultHardLinkLockRetryDelayMs = 150;
 
     private const string ManifestFileName = "manifest.sha256";
     private const string UninstallRegistryPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Sandvisor";
@@ -2931,7 +2938,9 @@ internal sealed class InstallerEngine
 
         await StopProcessesByNameAsync("Sandvisor.App", currentPid, filterInstallDir: null, cancellationToken)
             .ConfigureAwait(false);
-        await StopProcessesByNameAsync("sandvisor-cli", currentPid, filterInstallDir: normalizedInstallDir, cancellationToken)
+        await StopProcessesByNameAsync(CliProcessName, currentPid, filterInstallDir: normalizedInstallDir, cancellationToken)
+            .ConfigureAwait(false);
+        await StopProcessesByNameAsync(LegacyCliProcessName, currentPid, filterInstallDir: normalizedInstallDir, cancellationToken)
             .ConfigureAwait(false);
 
         if (!string.IsNullOrWhiteSpace(additionalInstallDir))
@@ -2940,7 +2949,12 @@ internal sealed class InstallerEngine
             if (!string.Equals(normalizedAdditionalDir, normalizedInstallDir, StringComparison.OrdinalIgnoreCase))
             {
                 await StopProcessesByNameAsync(
-                    "sandvisor-cli",
+                    CliProcessName,
+                    currentPid,
+                    filterInstallDir: normalizedAdditionalDir,
+                    cancellationToken).ConfigureAwait(false);
+                await StopProcessesByNameAsync(
+                    LegacyCliProcessName,
                     currentPid,
                     filterInstallDir: normalizedAdditionalDir,
                     cancellationToken).ConfigureAwait(false);
@@ -3074,6 +3088,7 @@ internal sealed class InstallerEngine
         }
 
         candidateRelativePaths.Add(InstalledSetupFileName);
+        candidateRelativePaths.Add(LegacyCliAliasFileName);
 
         foreach (string relativePath in candidateRelativePaths)
         {
@@ -3108,6 +3123,8 @@ internal sealed class InstallerEngine
         List<string> deployedRelativePaths)
     {
         string? currentExe = Environment.ProcessPath is not null ? Path.GetFullPath(Environment.ProcessPath) : null;
+        bool deployedCanonicalCli = false;
+        bool stagedLegacyCliAlias = false;
 
         for (int i = 0; i < stagedRelativePaths.Count; i++)
         {
@@ -3129,7 +3146,168 @@ internal sealed class InstallerEngine
 
             File.Move(sourcePath, destinationPath, overwrite: true);
             deployedRelativePaths.Add(relativePath);
+
+            if (string.Equals(relativePath, CliExecutableFileName, StringComparison.OrdinalIgnoreCase))
+            {
+                deployedCanonicalCli = true;
+            }
+            else if (string.Equals(relativePath, LegacyCliAliasFileName, StringComparison.OrdinalIgnoreCase))
+            {
+                stagedLegacyCliAlias = true;
+            }
         }
+
+        if (deployedCanonicalCli && !stagedLegacyCliAlias)
+        {
+            _ = EnsureCliCompatibilityAlias(installDir, deployedRelativePaths);
+        }
+    }
+
+    internal static bool EnsureCliCompatibilityAlias(
+        string installDir,
+        List<string> deployedRelativePaths,
+        Func<string, string, int>? hardLinkCreator = null,
+        int maxLockRetryAttempts = DefaultHardLinkLockRetryAttempts,
+        int retryDelayMs = DefaultHardLinkLockRetryDelayMs)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(installDir);
+        ArgumentNullException.ThrowIfNull(deployedRelativePaths);
+
+        string canonicalCliPath = Path.Combine(installDir, CliExecutableFileName);
+        if (!File.Exists(canonicalCliPath))
+        {
+            throw new FileNotFoundException(
+                $"Canonical CLI binary '{CliExecutableFileName}' was not found in '{installDir}'.",
+                canonicalCliPath);
+        }
+
+        string legacyAliasPath = Path.Combine(installDir, LegacyCliAliasFileName);
+        try
+        {
+            FileAttributes existingAttributes = File.GetAttributes(legacyAliasPath);
+            if ((existingAttributes & FileAttributes.ReparsePoint) != 0)
+            {
+                throw new UnauthorizedAccessException(
+                    $"Refusing to overwrite reparse point at '{legacyAliasPath}'.");
+            }
+
+            if ((existingAttributes & FileAttributes.Directory) != 0)
+            {
+                throw new IOException(
+                    $"Cannot create CLI compatibility alias '{legacyAliasPath}' because a directory exists at that path.");
+            }
+
+            if ((existingAttributes & FileAttributes.ReadOnly) != 0)
+            {
+                File.SetAttributes(legacyAliasPath, existingAttributes & ~FileAttributes.ReadOnly);
+            }
+
+            File.Delete(legacyAliasPath);
+        }
+        catch (FileNotFoundException)
+        {
+            // Expected when no pre-existing alias remains after backup.
+        }
+        catch (DirectoryNotFoundException)
+        {
+            // Expected when no pre-existing alias remains after backup.
+        }
+
+        if (!ContainsPathIgnoreCase(deployedRelativePaths, LegacyCliAliasFileName))
+        {
+            deployedRelativePaths.Add(LegacyCliAliasFileName);
+        }
+
+        Func<string, string, int> createLink = hardLinkCreator ?? CreateHardLinkWin32;
+        int attempts = Math.Max(1, maxLockRetryAttempts);
+        for (int attempt = 0; attempt < attempts; attempt++)
+        {
+            int win32Error = createLink(legacyAliasPath, canonicalCliPath);
+            if (win32Error == 0)
+            {
+                return true;
+            }
+
+            if (win32Error is Kernel32.ERROR_INVALID_FUNCTION or Kernel32.ERROR_NOT_SUPPORTED)
+            {
+                SetupDiagnosticLog.Info(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Hard links are not supported in '{installDir}' (Win32 error {win32Error}); copying '{LegacyCliAliasFileName}' from '{CliExecutableFileName}'."));
+
+                CopyFileAtomically(canonicalCliPath, legacyAliasPath, installDir);
+                return false;
+            }
+
+            bool isTransientLock = win32Error is Kernel32.ERROR_SHARING_VIOLATION
+                or Kernel32.ERROR_LOCK_VIOLATION
+                or Kernel32.ERROR_ACCESS_DENIED;
+            if (isTransientLock && attempt + 1 < attempts)
+            {
+                if (retryDelayMs > 0)
+                {
+                    Thread.Sleep(retryDelayMs);
+                }
+
+                continue;
+            }
+
+            throw new Win32Exception(
+                win32Error,
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Failed to create CLI compatibility alias '{legacyAliasPath}' linked to '{canonicalCliPath}' (Win32 error {win32Error})."));
+        }
+
+        throw new InvalidOperationException(
+            $"Failed to create CLI compatibility alias '{legacyAliasPath}' linked to '{canonicalCliPath}'.");
+    }
+
+    private static int CreateHardLinkWin32(string linkPath, string targetPath)
+    {
+        if (Kernel32.CreateHardLinkW(linkPath, targetPath, nint.Zero) != 0)
+        {
+            return 0;
+        }
+
+        int error = Marshal.GetLastPInvokeError();
+        return error != 0 ? error : Kernel32.ERROR_GEN_FAILURE;
+    }
+
+    private static void CopyFileAtomically(string sourcePath, string destinationPath, string directory)
+    {
+        string tempCopyPath = Path.Combine(directory, $".{LegacyCliAliasFileName}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            File.Copy(sourcePath, tempCopyPath, overwrite: true);
+            File.Move(tempCopyPath, destinationPath, overwrite: true);
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(tempCopyPath))
+                {
+                    File.Delete(tempCopyPath);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Best-effort cleanup of staging copy.
+            }
+        }
+    }
+
+    private static bool ContainsPathIgnoreCase(List<string> paths, string candidate)
+    {
+        for (int i = 0; i < paths.Count; i++)
+        {
+            if (string.Equals(paths[i], candidate, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool CopySelfToInstallDirectory(string installDir)
@@ -3330,7 +3508,8 @@ internal sealed class InstallerEngine
 
     private static void RegisterAppPaths(string installDir)
     {
-        RegisterSingleAppPath("sandvisor-cli.exe", Path.Combine(installDir, "sandvisor-cli.exe"), installDir);
+        RegisterSingleAppPath(CliExecutableFileName, Path.Combine(installDir, CliExecutableFileName), installDir);
+        RegisterSingleAppPath(LegacyCliAliasFileName, Path.Combine(installDir, LegacyCliAliasFileName), installDir);
         RegisterSingleAppPath("Sandvisor.App.exe", Path.Combine(installDir, "Sandvisor.App.exe"), installDir);
     }
 
@@ -3343,7 +3522,8 @@ internal sealed class InstallerEngine
 
     private static void UnregisterAppPaths()
     {
-        Registry.LocalMachine.DeleteSubKeyTree($@"{AppPathsBasePath}\sandvisor-cli.exe", throwOnMissingSubKey: false);
+        Registry.LocalMachine.DeleteSubKeyTree($@"{AppPathsBasePath}\{CliExecutableFileName}", throwOnMissingSubKey: false);
+        Registry.LocalMachine.DeleteSubKeyTree($@"{AppPathsBasePath}\{LegacyCliAliasFileName}", throwOnMissingSubKey: false);
         Registry.LocalMachine.DeleteSubKeyTree($@"{AppPathsBasePath}\Sandvisor.App.exe", throwOnMissingSubKey: false);
     }
 
@@ -3611,13 +3791,35 @@ internal sealed class InstallerEngine
         }
     }
 
+    internal static string? ResolveContextMenuCliPath(string installDir, bool install)
+    {
+        string canonicalCli = Path.Combine(installDir, CliExecutableFileName);
+        if (File.Exists(canonicalCli))
+        {
+            return canonicalCli;
+        }
+
+        // Cross-release uninstall migration boundary: allow vNext Setup to run uninstall-menu
+        // cleanly against an existing v1.x installation that only has sandvisor-cli.exe.
+        if (!install)
+        {
+            string legacyCli = Path.Combine(installDir, LegacyCliAliasFileName);
+            if (File.Exists(legacyCli))
+            {
+                return legacyCli;
+            }
+        }
+
+        return null;
+    }
+
     private static async Task RunContextMenuCommandAsync(
         string installDir,
         bool install,
         CancellationToken cancellationToken)
     {
-        string cliExe = Path.Combine(installDir, "sandvisor-cli.exe");
-        if (!File.Exists(cliExe))
+        string? cliExe = ResolveContextMenuCliPath(installDir, install);
+        if (cliExe is null)
         {
             return;
         }

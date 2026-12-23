@@ -283,7 +283,7 @@ internal sealed class CliIpcClient : IAsyncDisposable
             {
                 throw CliException.ServiceUnavailable(
                     $"Connection to Sandvisor service was interrupted during '{request.Command}': {ex.Message}",
-                    hint: "Check 'sandvisor-cli host doctor' or verify that SandvisorService is running.",
+                    hint: "Check 'sandvisor host doctor' or verify that SandvisorService is running.",
                     command: commandContext);
             }
         }
@@ -513,7 +513,7 @@ internal sealed class CliIpcClient : IAsyncDisposable
         {
             throw CliException.ServiceUnavailable(
                 $"Connection to Sandvisor service was interrupted during '{request.Command}': {ex.Message}",
-                hint: "Check 'sandvisor-cli host doctor' or verify that SandvisorService is running.",
+                hint: "Check 'sandvisor host doctor' or verify that SandvisorService is running.",
                 command: commandContext);
         }
     }
@@ -548,7 +548,7 @@ internal sealed class CliIpcClient : IAsyncDisposable
 
         return CliException.ServiceUnavailable(
             $"SandvisorService is unreachable (SCM state: {serviceState}).",
-            hint: "Run 'sandvisor-cli host doctor' or check service logs under C:\\ProgramData\\Sandvisor\\logs.",
+            hint: "Run 'sandvisor host doctor' or check service logs under C:\\ProgramData\\Sandvisor\\logs.",
             command: commandContext);
     }
 }

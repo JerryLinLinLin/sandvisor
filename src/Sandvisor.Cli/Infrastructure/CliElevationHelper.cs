@@ -15,7 +15,7 @@ internal static class CliElevationHelper
         RollingDiagnosticLogger? logger,
         CancellationToken cancellationToken)
     {
-        // Elevate sibling WinExe Sandvisor.App.exe rather than console sandvisor-cli.exe so
+        // Elevate sibling WinExe Sandvisor.App.exe rather than console sandvisor.exe so
         // ShellExecuteEx("runas") never allocates an elevated console host or flashes Windows Terminal.
         string appPath = Path.Combine(AppContext.BaseDirectory, AppExecutableName);
         if (!File.Exists(appPath))

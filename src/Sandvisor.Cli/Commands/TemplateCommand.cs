@@ -115,7 +115,7 @@ internal static class TemplateCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, [], "template get");
         if (parsed.Positionals.Count != 1)
         {
-            throw CliException.Usage("Usage: sandvisor-cli template get <id-or-name>", command: "template get");
+            throw CliException.Usage("Usage: sandvisor template get <id-or-name>", command: "template get");
         }
 
         IpcResponse status = await ResourceResolver.FetchStatusAsync(ctx.Ipc, "template get", cancellationToken)
@@ -363,7 +363,7 @@ internal static class TemplateCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, specs, "template clone");
         if (parsed.Positionals.Count != 1)
         {
-            throw CliException.Usage("Usage: sandvisor-cli template clone <id-or-name> --name <new-name>", command: "template clone");
+            throw CliException.Usage("Usage: sandvisor template clone <id-or-name> --name <new-name>", command: "template clone");
         }
 
         string? newName = parsed.GetValue("name");
@@ -427,7 +427,7 @@ internal static class TemplateCommand
         if (parsed.Positionals.Count != 1)
         {
             throw CliException.Usage(
-                "Usage: sandvisor-cli template maintain <id-or-name> [--target <host-installer-path>] [--no-attach]",
+                "Usage: sandvisor template maintain <id-or-name> [--target <host-installer-path>] [--no-attach]",
                 command: "template maintain");
         }
 
@@ -502,7 +502,7 @@ internal static class TemplateCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, [], "template seal");
         if (parsed.Positionals.Count != 1)
         {
-            throw CliException.Usage("Usage: sandvisor-cli template seal <id-or-name>", command: "template seal");
+            throw CliException.Usage("Usage: sandvisor template seal <id-or-name>", command: "template seal");
         }
 
         string templateId = await ResourceResolver.ResolveTemplateIdForDirectCommandAsync(
@@ -555,7 +555,7 @@ internal static class TemplateCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, specs, "template delete");
         if (parsed.Positionals.Count != 1)
         {
-            throw CliException.Usage("Usage: sandvisor-cli template delete <id-or-name> [--yes]", command: "template delete");
+            throw CliException.Usage("Usage: sandvisor template delete <id-or-name> [--yes]", command: "template delete");
         }
 
         string templateId = await ResourceResolver.ResolveTemplateIdForDirectCommandAsync(
@@ -616,7 +616,7 @@ internal static class TemplateCommand
             {
                 throw CliException.Timeout(
                     $"Timed out waiting for template build operation '{pinnedOpId}' after {(int)waitLimit.TotalSeconds}s.",
-                    hint: "Check status with 'sandvisor-cli template build-status' or pass a larger --timeout.",
+                    hint: "Check status with 'sandvisor template build-status' or pass a larger --timeout.",
                     command: "template create");
             }
 
@@ -626,7 +626,7 @@ internal static class TemplateCommand
             }
             catch (OperationCanceledException)
             {
-                throw CliException.Canceled("Wait cancelled by user (build continues in service; run 'sandvisor-cli template build-cancel' to stop it).", command: "template create");
+                throw CliException.Canceled("Wait cancelled by user (build continues in service; run 'sandvisor template build-cancel' to stop it).", command: "template create");
             }
 
             IpcResponse poll = await ctx.Ipc.SendAsync(
@@ -705,7 +705,7 @@ internal static class TemplateCommand
     {
         string? suggestion = CliArgumentParser.SuggestClosest(sub, s_subcommands);
         string hint = suggestion is not null
-            ? $"Did you mean 'sandvisor-cli template {suggestion}'? Valid subcommands: {string.Join(", ", s_subcommands)}."
+            ? $"Did you mean 'sandvisor template {suggestion}'? Valid subcommands: {string.Join(", ", s_subcommands)}."
             : $"Valid subcommands: {string.Join(", ", s_subcommands)}.";
         return CliException.Usage($"Unknown 'template' subcommand '{sub}'.", hint: hint, command: "template");
     }

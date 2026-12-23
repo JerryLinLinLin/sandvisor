@@ -73,7 +73,7 @@ internal static class SettingsCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, [], "settings get");
         if (parsed.Positionals.Count > 1)
         {
-            throw CliException.Usage("Usage: sandvisor-cli settings get [key]", command: "settings get");
+            throw CliException.Usage("Usage: sandvisor settings get [key]", command: "settings get");
         }
 
         IpcResponse status = await ResourceResolver.FetchStatusAsync(ctx.Ipc, "settings get", cancellationToken)
@@ -136,7 +136,7 @@ internal static class SettingsCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, specs, "settings set");
         if (parsed.Positionals.Count != 2)
         {
-            throw CliException.Usage("Usage: sandvisor-cli settings set <key> <value> [--yes]", command: "settings set");
+            throw CliException.Usage("Usage: sandvisor settings set <key> <value> [--yes]", command: "settings set");
         }
 
         string key = parsed.Positionals[0].Trim().ToLowerInvariant();
@@ -146,7 +146,7 @@ internal static class SettingsCommand
         {
             throw CliException.Usage(
                 "Setting 'context-menu-installed' is read-only.",
-                hint: "Use 'sandvisor-cli menu install' or 'sandvisor-cli menu uninstall' to manage the Windows 11 Explorer context menu.",
+                hint: "Use 'sandvisor menu install' or 'sandvisor menu uninstall' to manage the Windows 11 Explorer context menu.",
                 command: "settings set");
         }
 
@@ -591,8 +591,8 @@ internal static class SettingsCommand
     {
         string? suggestion = CliArgumentParser.SuggestClosest(key, s_allKeys);
         string hint = suggestion is not null
-            ? $"Did you mean '{suggestion}'? Run 'sandvisor-cli settings get' to see all valid keys."
-            : "Run 'sandvisor-cli settings get' to see all valid keys.";
+            ? $"Did you mean '{suggestion}'? Run 'sandvisor settings get' to see all valid keys."
+            : "Run 'sandvisor settings get' to see all valid keys.";
         return CliException.Usage($"Unknown setting key '{key}'.", hint: hint, command: commandContext);
     }
 
@@ -600,7 +600,7 @@ internal static class SettingsCommand
     {
         string? suggestion = CliArgumentParser.SuggestClosest(sub, s_subcommands);
         string hint = suggestion is not null
-            ? $"Did you mean 'sandvisor-cli settings {suggestion}'? Valid subcommands: {string.Join(", ", s_subcommands)}."
+            ? $"Did you mean 'sandvisor settings {suggestion}'? Valid subcommands: {string.Join(", ", s_subcommands)}."
             : $"Valid subcommands: {string.Join(", ", s_subcommands)}.";
         return CliException.Usage($"Unknown 'settings' subcommand '{sub}'.", hint: hint, command: "settings");
     }

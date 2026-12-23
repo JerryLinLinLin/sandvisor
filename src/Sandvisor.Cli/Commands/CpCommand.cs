@@ -31,7 +31,7 @@ internal static class CpCommand
         if (parsed.Positionals.Count != 2)
         {
             throw CliException.Usage(
-                "Usage: sandvisor-cli cp <source> <destination> [--overwrite] [--max-mb <mb>] [--start]",
+                "Usage: sandvisor cp <source> <destination> [--overwrite] [--max-mb <mb>] [--start]",
                 hint: "Specify one local host path and one sandbox endpoint (<sandbox-id-or-name>:<guest-path>).",
                 command: commandName);
         }

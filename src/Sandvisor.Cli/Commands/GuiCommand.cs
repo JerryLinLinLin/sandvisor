@@ -175,7 +175,7 @@ internal static class GuiCommand
             "wait" => await HandleWaitAsync(rest, ctx, fullCmd, cancellationToken).ConfigureAwait(false),
             _ => throw CliException.Usage(
                 $"Unknown subcommand '{commandName} {args[0]}'.",
-                hint: "Run 'sandvisor-cli gui --help' to see available GUI automation subcommands.",
+                hint: "Run 'sandvisor gui --help' to see available GUI automation subcommands.",
                 command: commandName),
         };
     }
@@ -259,7 +259,7 @@ internal static class GuiCommand
         if (args.Length == 0)
         {
             throw CliException.Usage(
-                "Usage: sandvisor-cli gui window <focus|move|resize|minimize|maximize|restore|close> <sandbox> [--hwnd <id>] [--x N] [--y N] [--width N] [--height N]",
+                "Usage: sandvisor gui window <focus|move|resize|minimize|maximize|restore|close> <sandbox> [--hwnd <id>] [--x N] [--y N] [--width N] [--height N]",
                 command: cmdName);
         }
 
@@ -696,7 +696,7 @@ internal static class GuiCommand
         if (parsed.Positionals.Count is < 1 or > 2)
         {
             throw CliException.Usage(
-                "Usage: sandvisor-cli gui type <sandbox> (<text> | --text <text>) [--ref <eN>] [--clear] [--enter] [--method auto|uia|unicode|paste] [--allow-clipboard-sync]",
+                "Usage: sandvisor gui type <sandbox> (<text> | --text <text>) [--ref <eN>] [--clear] [--enter] [--method auto|uia|unicode|paste] [--allow-clipboard-sync]",
                 command: cmdName);
         }
 
@@ -766,7 +766,7 @@ internal static class GuiCommand
         if (parsed.Positionals.Count is < 1 or > 2)
         {
             throw CliException.Usage(
-                "Usage: sandvisor-cli gui key <sandbox> (<combo> | --key <combo>) [--hwnd <id>]",
+                "Usage: sandvisor gui key <sandbox> (<combo> | --key <combo>) [--hwnd <id>]",
                 command: cmdName);
         }
 

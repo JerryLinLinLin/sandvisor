@@ -137,25 +137,25 @@
 
 ## CLI と AI エージェントスキル
 
-`sandvisor-cli` はサンドボックス、ヘッドレスコマンド実行（`exec`、`sandbox job`）、双方向ファイルコピー（`cp`）、複数サンドボックス向け GUI 検査・自動操作（`gui`）、スナップショット、ネットワーク分離、動作テレメトリ、テンプレート、ベースイメージ、設定、診断エクスポートを操作できる Native AOT CLI です。構造化 `--json` 出力、決定的な終了コード、Windows UAC 権限連携に対応しています：
+`sandvisor`（互換エイリアス `sandvisor-cli` も利用可能）はサンドボックス、ヘッドレスコマンド実行（`exec`、`sandbox job`）、双方向ファイルコピー（`cp`）、複数サンドボックス向け GUI 検査・自動操作（`gui`）、スナップショット、ネットワーク分離、動作テレメトリ、テンプレート、ベースイメージ、設定、診断エクスポートを操作できる Native AOT CLI です。構造化 `--json` 出力、決定的な終了コード、Windows UAC 権限連携に対応しています：
 
 ```powershell
 # サービス状態と実行中サンドボックスを確認
-sandvisor-cli status --json
+sandvisor status --json
 
 # 自動クリーンアップされる一時サンドボックス内でヘッドレスコマンドを実行（GUI/RDP 不要）
-sandvisor-cli exec --ephemeral --network air-gapped --json -- whoami /groups
+sandvisor exec --ephemeral --network air-gapped --json -- whoami /groups
 
 # 実行中サンドボックス内の GUI アプリを検査・操作（ホストのカーソルを奪わず RAIL ウィンドウで同時確認可能）
-sandvisor-cli gui snapshot Dev-Box --annotate --screenshot .\ui.png --overwrite --json
-sandvisor-cli gui click Dev-Box --ref e12 --snapshot-id snap-1 --json
+sandvisor gui snapshot Dev-Box --annotate --screenshot .\ui.png --overwrite --json
+sandvisor gui click Dev-Box --ref e12 --snapshot-id snap-1 --json
 
 # インターネット専用の一時サンドボックスで動作監視付き実行
-sandvisor-cli run --mode ephemeral --network internet-only --monitoring C:\Downloads\sample.exe
+sandvisor run --mode ephemeral --network internet-only --monitoring C:\Downloads\sample.exe
 
 # 内蔵 AI エージェントスキルを表示、または Claude Code / Antigravity / Gemini CLI / Codex / Copilot 等へインストール
-sandvisor-cli skill show
-sandvisor-cli skill install --detected
+sandvisor skill show
+sandvisor skill install --detected
 ```
 
 ## ドキュメント
