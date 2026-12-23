@@ -1,0 +1,799 @@
+{
+  "schemaVersion": 1,
+  "updatedAtUtc": "2026-12-23T06:47:14.2559596+00:00",
+  "entries": [
+    {
+      "wingetId": "Google.Chrome",
+      "displayName": "Google Chrome",
+      "category": "browser",
+      "summary": {
+        "enUs": "Fast mainstream web browser",
+        "zhCn": "主流网页浏览器",
+        "zhTw": "主流網頁瀏覽器",
+        "jaJp": "主流の Web ブラウザ"
+      },
+      "iconKey": "google-chrome",
+      "iconRelativePath": "icons/google-chrome.png",
+      "estimatedSizeMb": 112,
+      "searchKeywords": [
+        "chrome",
+        "browser",
+        "web",
+        "google"
+      ],
+      "latestVersion": "159.0.8154.113",
+      "iconSha256": "42ead7acd2e395cbf7eb5765dd0889ff6d66ad639f3e1c1a78928e374b5d5284",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "Mozilla.Firefox",
+      "displayName": "Firefox",
+      "category": "browser",
+      "summary": {
+        "enUs": "Open-source privacy browser",
+        "zhCn": "开源隐私浏览器",
+        "zhTw": "開源隱私瀏覽器",
+        "jaJp": "オープンソースのプライバシーブラウザ"
+      },
+      "iconKey": "mozilla-firefox",
+      "iconRelativePath": "icons/mozilla-firefox.png",
+      "estimatedSizeMb": 64,
+      "searchKeywords": [
+        "firefox",
+        "mozilla",
+        "browser"
+      ],
+      "latestVersion": "162.0.2",
+      "iconSha256": "d8eb89ee13f2cfc1b2a961084af918a22fa6bbf5899b6d69c76daa99c42b725d",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "Brave.Brave",
+      "displayName": "Brave",
+      "category": "browser",
+      "summary": {
+        "enUs": "Privacy browser with built-in blocker",
+        "zhCn": "内置拦截隐私浏览器",
+        "zhTw": "內建攔截隱私瀏覽器",
+        "jaJp": "広告ブロック内蔵ブラウザ"
+      },
+      "iconKey": "brave-brave",
+      "iconRelativePath": "icons/brave-brave.png",
+      "estimatedSizeMb": 108,
+      "searchKeywords": [
+        "brave",
+        "browser",
+        "privacy"
+      ],
+      "latestVersion": "159.1.101.68",
+      "iconSha256": "59513c2735b98a9617808c47f5f9b6d57590f2e70f8453c4a4ef13c1a78ac9c3",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "TorProject.TorBrowser",
+      "displayName": "Tor Browser",
+      "category": "browser",
+      "summary": {
+        "enUs": "Anonymous onion-routed browser",
+        "zhCn": "洋葱路由匿名浏览器",
+        "zhTw": "洋蔥路由匿名瀏覽器",
+        "jaJp": "匿名ルーティングブラウザ"
+      },
+      "iconKey": "torproject-torbrowser",
+      "iconRelativePath": "icons/torproject-torbrowser.png",
+      "estimatedSizeMb": 98,
+      "searchKeywords": [
+        "tor",
+        "onion",
+        "anonymous"
+      ],
+      "latestVersion": "16.0.4",
+      "iconSha256": "41ae1de5246d2d8c23179fb7fae647f17d96205e3687952880c7b16e270832ac",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "SumatraPDF.SumatraPDF",
+      "displayName": "SumatraPDF",
+      "category": "office",
+      "summary": {
+        "enUs": "Ultra-fast lightweight PDF viewer",
+        "zhCn": "极轻量 PDF 阅读器",
+        "zhTw": "極輕量 PDF 閱讀器",
+        "jaJp": "超軽量 PDF ビューア"
+      },
+      "iconKey": "sumatrapdf-sumatrapdf",
+      "iconRelativePath": "icons/sumatrapdf-sumatrapdf.png",
+      "estimatedSizeMb": 15,
+      "searchKeywords": [
+        "pdf",
+        "epub",
+        "reader",
+        "sumatra"
+      ],
+      "latestVersion": "3.6.1",
+      "iconSha256": "62fbd7d8e3e258f9b328b961039bbd2d1e6ca939bcd4f7bc7be8b27d2b5c4649",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "TheDocumentFoundation.LibreOffice",
+      "displayName": "LibreOffice",
+      "category": "office",
+      "summary": {
+        "enUs": "Open-source Word, Excel & PPT suite",
+        "zhCn": "开源办公文档套件",
+        "zhTw": "開源辦公文件套件",
+        "jaJp": "オープンソースオフィススイート"
+      },
+      "iconKey": "thedocumentfoundation-libreoffice",
+      "iconRelativePath": "icons/thedocumentfoundation-libreoffice.png",
+      "estimatedSizeMb": 345,
+      "searchKeywords": [
+        "office",
+        "word",
+        "excel",
+        "docx",
+        "xlsx"
+      ],
+      "latestVersion": "26.8.4.1",
+      "iconSha256": "54d722458740b1d09969a658ff7c1327f8248af4aca9dab80ffdaac7f4ad2d03",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "Kingsoft.WPSOffice.CN",
+      "displayName": "WPS Office",
+      "category": "office",
+      "summary": {
+        "enUs": "Office suite for Chinese documents",
+        "zhCn": "兼容中文排版办公套件",
+        "zhTw": "相容中文排版辦公套件",
+        "jaJp": "ドキュメント作成オフィスソフト"
+      },
+      "iconKey": "kingsoft-wpsoffice-cn",
+      "iconRelativePath": "icons/kingsoft-wpsoffice-cn.png",
+      "needsLightBackdrop": false,
+      "estimatedSizeMb": 260,
+      "searchKeywords": [
+        "wps",
+        "office",
+        "kingsoft"
+      ],
+      "latestVersion": "12.1.0.30321"
+    },
+    {
+      "wingetId": "Adobe.Acrobat.Reader.64-bit",
+      "displayName": "Acrobat Reader",
+      "category": "office",
+      "summary": {
+        "enUs": "Official Adobe PDF viewer",
+        "zhCn": "Adobe 官方 PDF 阅读器",
+        "zhTw": "Adobe 官方 PDF 閱讀器",
+        "jaJp": "Adobe 公式 PDF ビューア"
+      },
+      "iconKey": "adobe-acrobat-reader-64-bit",
+      "iconRelativePath": "icons/adobe-acrobat-reader-64-bit.png",
+      "estimatedSizeMb": 295,
+      "searchKeywords": [
+        "adobe",
+        "pdf",
+        "acrobat"
+      ],
+      "latestVersion": "26.003.22210",
+      "iconSha256": "8fd810d815549467f014f410e00a40988c8ca16d2e54249be059e7b0d6beca0d",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "Notepad++.Notepad++",
+      "displayName": "Notepad++",
+      "category": "office",
+      "summary": {
+        "enUs": "Fast code and plain-text editor",
+        "zhCn": "轻快代码与文本查看器",
+        "zhTw": "輕快程式碼與純文字編輯器",
+        "jaJp": "軽量コード・テキストエディタ"
+      },
+      "iconKey": "notepad-notepad",
+      "iconRelativePath": "icons/notepad-notepad.png",
+      "estimatedSizeMb": 5,
+      "searchKeywords": [
+        "notepad",
+        "text",
+        "editor"
+      ],
+      "latestVersion": "8.9.9.1",
+      "iconSha256": "386679592d8decdcccae98d4e68166de0536c8aa7aa77b9043cbaab2b5728feb",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "Obsidian.Obsidian",
+      "displayName": "Obsidian",
+      "category": "office",
+      "summary": {
+        "enUs": "Local-first Markdown knowledge base",
+        "zhCn": "本地 Markdown 笔记软件",
+        "zhTw": "本機 Markdown 筆記軟體",
+        "jaJp": "ローカル Markdown ノート"
+      },
+      "iconKey": "obsidian-obsidian",
+      "iconRelativePath": "icons/obsidian-obsidian.png",
+      "estimatedSizeMb": 86,
+      "searchKeywords": [
+        "markdown",
+        "notes",
+        "obsidian"
+      ],
+      "latestVersion": "1.15.1",
+      "iconSha256": "930d5d8e44e51e1504e921864cc2c8133adf8f8da46f917578e5d2311f976fb8",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "Microsoft.VisualStudioCode",
+      "displayName": "VS Code",
+      "category": "dev",
+      "summary": {
+        "enUs": "Versatile code editor and debugger",
+        "zhCn": "通用代码编辑器",
+        "zhTw": "通用程式碼編輯器",
+        "jaJp": "汎用コードエディタ"
+      },
+      "iconKey": "microsoft-visualstudiocode",
+      "iconRelativePath": "icons/microsoft-visualstudiocode.png",
+      "estimatedSizeMb": 102,
+      "searchKeywords": [
+        "vscode",
+        "code",
+        "editor",
+        "ide"
+      ],
+      "latestVersion": "1.151.1",
+      "iconSha256": "341110a81de052947ab05388d1f549ca7cf4cf052cfdc10af5a7a7b646448eac",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "Git.Git",
+      "displayName": "Git",
+      "category": "dev",
+      "summary": {
+        "enUs": "Version control and Git Bash",
+        "zhCn": "分布式版本控制与 Bash",
+        "zhTw": "分散式版本控制與 Bash",
+        "jaJp": "バージョン管理と Git Bash"
+      },
+      "iconKey": "git-git",
+      "iconRelativePath": "icons/git-git.png",
+      "estimatedSizeMb": 66,
+      "searchKeywords": [
+        "git",
+        "scm",
+        "bash"
+      ],
+      "latestVersion": "2.56.1.2",
+      "iconSha256": "d5c41f26e34aea09833c366fae06ce23976c94918ca61af47aeefee4f13fa31f",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "Python.Python.3.12",
+      "displayName": "Python 3.12",
+      "category": "dev",
+      "summary": {
+        "enUs": "Python runtime and pip toolchain",
+        "zhCn": "Python 与 pip 环境",
+        "zhTw": "Python 與 pip 環境",
+        "jaJp": "Python ランタイムと pip"
+      },
+      "iconKey": "python-python-3-12",
+      "iconRelativePath": "icons/python-python-3-12.png",
+      "estimatedSizeMb": 26,
+      "searchKeywords": [
+        "python",
+        "pip",
+        "script"
+      ],
+      "latestVersion": "3.12.10",
+      "iconSha256": "1bf400ba03106f976ba1450e1518d030382926f57e44724be72d9638c8840e96",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "OpenJS.NodeJS.LTS",
+      "displayName": "Node.js LTS",
+      "category": "dev",
+      "summary": {
+        "enUs": "Long-term support Node & npm runtime",
+        "zhCn": "Node 与 npm 运行时",
+        "zhTw": "Node 與 npm 執行環境",
+        "jaJp": "Node.js と npm ランタイム"
+      },
+      "iconKey": "openjs-nodejs-lts",
+      "iconRelativePath": "icons/openjs-nodejs-lts.png",
+      "estimatedSizeMb": 31,
+      "searchKeywords": [
+        "node",
+        "nodejs",
+        "npm",
+        "javascript"
+      ],
+      "latestVersion": "26.15.1",
+      "iconSha256": "301284dde9d3c9cd85c4618861718db7307ab8679d7df987e5cc87e66b6a031d",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "Microsoft.WindowsTerminal",
+      "displayName": "Windows Terminal",
+      "category": "dev",
+      "summary": {
+        "enUs": "Modern tabbed command-line terminal",
+        "zhCn": "现代多标签终端",
+        "zhTw": "現代多分頁終端機",
+        "jaJp": "モダンなタブ対応ターミナル"
+      },
+      "iconKey": "microsoft-windowsterminal",
+      "iconRelativePath": "icons/microsoft-windowsterminal.png",
+      "estimatedSizeMb": 38,
+      "searchKeywords": [
+        "terminal",
+        "wt",
+        "shell",
+        "powershell"
+      ],
+      "latestVersion": "1.25.3551.0",
+      "iconSha256": "5ecdd0009ddef3cc448bb83fd4bfb753b035f08bf687443ffcee602ee6544c94",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "Postman.Postman",
+      "displayName": "Postman",
+      "category": "dev",
+      "summary": {
+        "enUs": "API inspection and request client",
+        "zhCn": "API 接口调试工具",
+        "zhTw": "API 介面除錯工具",
+        "jaJp": "API テスト・デバッグツール"
+      },
+      "iconKey": "postman-postman",
+      "iconRelativePath": "icons/postman-postman.png",
+      "estimatedSizeMb": 145,
+      "searchKeywords": [
+        "api",
+        "http",
+        "rest",
+        "postman"
+      ],
+      "latestVersion": "12.42.3",
+      "iconSha256": "b45ee771f55b48092a3eaff221a660b45586ce32ae108cad3e566282ca6efe20",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "Microsoft.Sysinternals.Suite",
+      "displayName": "Sysinternals",
+      "category": "security",
+      "summary": {
+        "enUs": "ProcMon & Process Explorer toolkit",
+        "zhCn": "微软系统诊断套件",
+        "zhTw": "微軟系統診斷套件",
+        "jaJp": "Microsoft 診断ツール群"
+      },
+      "iconKey": "microsoft-sysinternals-suite",
+      "iconRelativePath": "icons/microsoft-sysinternals-suite.png",
+      "estimatedSizeMb": 48,
+      "searchKeywords": [
+        "sysinternals",
+        "procmon",
+        "procexp"
+      ],
+      "latestVersion": "2026-10-15",
+      "iconSha256": "c324ddb9e178554d37de4c59639be8132597da622bbc27d76f689ae2cafbd514",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "x64dbg.x64dbg",
+      "displayName": "x64dbg",
+      "category": "security",
+      "summary": {
+        "enUs": "Open-source x64/x32 binary debugger",
+        "zhCn": "开源二进制调试器",
+        "zhTw": "開源二進位除錯器",
+        "jaJp": "オープンソースバイナリデバッガ"
+      },
+      "iconKey": "x64dbg-x64dbg",
+      "iconRelativePath": "icons/x64dbg-x64dbg.png",
+      "estimatedSizeMb": 34,
+      "searchKeywords": [
+        "debugger",
+        "reverse",
+        "x64dbg",
+        "re"
+      ],
+      "latestVersion": "2026.05.27",
+      "iconSha256": "acb231ec10f1550c19e6ff8b8cdc4321fa3c4db58ef31e76e963cacbc1d215e1",
+      "needsLightBackdrop": true
+    },
+    {
+      "wingetId": "WiresharkFoundation.Wireshark",
+      "displayName": "Wireshark",
+      "category": "security",
+      "summary": {
+        "enUs": "Network packet capture analyzer",
+        "zhCn": "网络协议抓包分析",
+        "zhTw": "網路協定封包分析",
+        "jaJp": "ネットワークパケット解析"
+      },
+      "iconKey": "wiresharkfoundation-wireshark",
+      "iconRelativePath": "icons/wiresharkfoundation-wireshark.png",
+      "estimatedSizeMb": 86,
+      "noteTip": {
+        "enUs": "Includes the Npcap driver; if silent setup prompts, finish installation in the editor desktop.",
+        "zhCn": "包含 Npcap 驱动，静默安装若遇弹窗可一键转编辑桌面确认。",
+        "zhTw": "包含 Npcap 驅動程式，靜默安裝若遇提示可一鍵轉編輯桌面確認。",
+        "jaJp": "Npcap ドライバを含みます。サイレント導入で応答が必要な場合は編集デスクトップで完了できます。"
+      },
+      "searchKeywords": [
+        "pcap",
+        "network",
+        "packet",
+        "wireshark"
+      ],
+      "latestVersion": "5.0.1",
+      "iconSha256": "edf7c8e01b39311960020b3cf6e82f2f617c7beadb41cc5cce381e12255acc1a",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "horsicq.DIE-engine",
+      "displayName": "Detect It Easy",
+      "category": "security",
+      "summary": {
+        "enUs": "PE packer and compiler detector",
+        "zhCn": "PE 查壳与静态识别",
+        "zhTw": "PE 查殼與靜態識別",
+        "jaJp": "PE パッカー・コンパイラ判定"
+      },
+      "iconKey": "horsicq-die-engine",
+      "iconRelativePath": "icons/horsicq-die-engine.png",
+      "estimatedSizeMb": 42,
+      "searchKeywords": [
+        "die",
+        "pe",
+        "packer",
+        "malware"
+      ],
+      "latestVersion": "4.0.0",
+      "iconSha256": "91f8ae514d1006e5990ecb483f657f6009cbbe6d1d2716ab05a9b5934912ccd1",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "MHNexus.HxD",
+      "displayName": "HxD",
+      "category": "security",
+      "summary": {
+        "enUs": "Fast hexadecimal binary editor",
+        "zhCn": "高速十六进制编辑器",
+        "zhTw": "高速十六進位編輯器",
+        "jaJp": "高速バイナリエディタ"
+      },
+      "iconKey": "mhnexus-hxd",
+      "iconRelativePath": "icons/mhnexus-hxd.png",
+      "needsLightBackdrop": false,
+      "estimatedSizeMb": 4,
+      "searchKeywords": [
+        "hex",
+        "binary",
+        "hxd"
+      ],
+      "latestVersion": "2.5"
+    },
+    {
+      "wingetId": "Tencent.WeChat",
+      "displayName": "WeChat",
+      "category": "messaging",
+      "summary": {
+        "enUs": "Isolated messaging desktop client",
+        "zhCn": "隔离运行微信客户端",
+        "zhTw": "隔離執行微信用戶端",
+        "jaJp": "デスクトップメッセージアプリ"
+      },
+      "iconKey": "tencent-wechat",
+      "iconRelativePath": "icons/tencent-wechat.png",
+      "estimatedSizeMb": 215,
+      "noteTip": {
+        "enUs": "After silent install, open the editor desktop or sandbox to sign in via QR code.",
+        "zhCn": "静默安装完成后，可打开编辑桌面或在沙盒内扫码登录。",
+        "zhTw": "靜默安裝完成後，可開啟編輯桌面或在沙盒內掃碼登入。",
+        "jaJp": "インストール完了後、編集デスクトップまたはサンドボックス内で QR ログインしてください。"
+      },
+      "searchKeywords": [
+        "wechat",
+        "weixin",
+        "微信",
+        "im"
+      ],
+      "latestVersion": "3.9.12.57",
+      "iconSha256": "3c782866c0aef417048e119933ee7637e09b62632df3bc5d135ec4822b4a0e00",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "Tencent.QQ",
+      "displayName": "QQ",
+      "category": "messaging",
+      "summary": {
+        "enUs": "Tencent instant messaging client",
+        "zhCn": "腾讯即时通讯客户端",
+        "zhTw": "騰訊即時通訊用戶端",
+        "jaJp": "Tencent メッセンジャー"
+      },
+      "iconKey": "tencent-qq",
+      "iconRelativePath": "icons/tencent-qq.png",
+      "needsLightBackdrop": true,
+      "estimatedSizeMb": 185,
+      "searchKeywords": [
+        "qq",
+        "tencent",
+        "im"
+      ],
+      "latestVersion": "9.5.3.28008"
+    },
+    {
+      "wingetId": "Telegram.TelegramDesktop",
+      "displayName": "Telegram",
+      "category": "messaging",
+      "summary": {
+        "enUs": "Lightweight cross-platform messenger",
+        "zhCn": "轻量跨平台即时通讯",
+        "zhTw": "輕量跨平台即時通訊",
+        "jaJp": "軽量メッセンジャー"
+      },
+      "iconKey": "telegram-telegramdesktop",
+      "iconRelativePath": "icons/telegram-telegramdesktop.png",
+      "estimatedSizeMb": 52,
+      "searchKeywords": [
+        "telegram",
+        "tg",
+        "im"
+      ],
+      "latestVersion": "7.5.4",
+      "iconSha256": "dfa5bc1616fdeb8c325390bef3764aa7576eda92aa3c168fc564c1eeac475be4",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "Discord.Discord",
+      "displayName": "Discord",
+      "category": "messaging",
+      "summary": {
+        "enUs": "Voice and community chat client",
+        "zhCn": "社区语音与消息客户端",
+        "zhTw": "社群語音與訊息用戶端",
+        "jaJp": "音声・テキストチャット"
+      },
+      "iconKey": "discord-discord",
+      "iconRelativePath": "icons/discord-discord.png",
+      "estimatedSizeMb": 118,
+      "searchKeywords": [
+        "discord",
+        "chat",
+        "voice"
+      ],
+      "latestVersion": "1.0.9275",
+      "iconSha256": "e02ecaf930b4a73111ad6b5ee148a9b5e176119cc17baa685511bccd6dbe42db",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "Alibaba.DingTalk.Mainland",
+      "displayName": "DingTalk",
+      "category": "messaging",
+      "summary": {
+        "enUs": "Enterprise collaboration client",
+        "zhCn": "钉钉协同办公客户端",
+        "zhTw": "釘釘協同辦公用戶端",
+        "jaJp": "ビジネスチャットツール"
+      },
+      "iconKey": "alibaba-dingtalk-mainland",
+      "iconRelativePath": "icons/alibaba-dingtalk-mainland.png",
+      "estimatedSizeMb": 240,
+      "searchKeywords": [
+        "dingtalk",
+        "钉钉",
+        "alibaba"
+      ],
+      "latestVersion": "7.1.0-Release.10199111",
+      "iconSha256": "ed6669c02c629c9f1ef1efac32374a881ffd9d6f4308b68d512948ce49af4761",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "7zip.7zip",
+      "displayName": "7-Zip",
+      "category": "util",
+      "summary": {
+        "enUs": "Essential 7z/RAR/ZIP archive tool",
+        "zhCn": "压缩解压必备工具",
+        "zhTw": "壓縮解壓必備工具",
+        "jaJp": "定番圧縮・展開ツール"
+      },
+      "iconKey": "7zip-7zip",
+      "iconRelativePath": "icons/7zip-7zip.png",
+      "estimatedSizeMb": 2,
+      "searchKeywords": [
+        "7z",
+        "zip",
+        "rar",
+        "archive"
+      ],
+      "latestVersion": "26.06",
+      "iconSha256": "c7aec35e3fbbdd567b7bcda3f53f95f1e9f482bf9aec39139415066e7c62e099",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "VideoLAN.VLC",
+      "displayName": "VLC",
+      "category": "util",
+      "summary": {
+        "enUs": "All-format open-source media player",
+        "zhCn": "全格式开源影音播放器",
+        "zhTw": "全格式開源影音播放器",
+        "jaJp": "多形式対応メディアプレイヤー"
+      },
+      "iconKey": "videolan-vlc",
+      "iconRelativePath": "icons/videolan-vlc.png",
+      "estimatedSizeMb": 43,
+      "searchKeywords": [
+        "vlc",
+        "video",
+        "audio",
+        "media"
+      ],
+      "latestVersion": "3.0.24",
+      "iconSha256": "1f41165f9569e284d7dc9653a71ed9994eccfb08db2bd42c7792e3d0e9328bc2",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "Daum.PotPlayer",
+      "displayName": "PotPlayer",
+      "category": "util",
+      "summary": {
+        "enUs": "High-performance local video player",
+        "zhCn": "高性能本地影音播放器",
+        "zhTw": "高效能本機影音播放器",
+        "jaJp": "高性能ローカル動画プレイヤー"
+      },
+      "iconKey": "daum-potplayer",
+      "iconRelativePath": "icons/daum-potplayer.png",
+      "estimatedSizeMb": 36,
+      "searchKeywords": [
+        "potplayer",
+        "video",
+        "media"
+      ],
+      "latestVersion": "26.10.21.0",
+      "iconSha256": "8cb5b2fd0a40721bdaafeb69586dace145905adc22a412bea62d174f5220f8a5",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "voidtools.Everything",
+      "displayName": "Everything",
+      "category": "util",
+      "summary": {
+        "enUs": "Instant local NTFS file search",
+        "zhCn": "瞬时本地文件搜索",
+        "zhTw": "瞬時本機檔案搜尋",
+        "jaJp": "高速ローカルファイル検索"
+      },
+      "iconKey": "voidtools-everything",
+      "iconRelativePath": "icons/voidtools-everything.png",
+      "estimatedSizeMb": 2,
+      "searchKeywords": [
+        "search",
+        "everything",
+        "ntfs"
+      ],
+      "latestVersion": "1.4.1.1032",
+      "iconSha256": "3b965647384dda4ec99864077b679e5bdb9bc10b3ebb4b0e46bd199c2b69964d",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "Microsoft.PowerToys",
+      "displayName": "PowerToys",
+      "category": "util",
+      "summary": {
+        "enUs": "Windows power-user utilities",
+        "zhCn": "微软系统增强工具集",
+        "zhTw": "微軟系統增強工具集",
+        "jaJp": "Windows 拡張ユーティリティ"
+      },
+      "iconKey": "microsoft-powertoys",
+      "iconRelativePath": "icons/microsoft-powertoys.png",
+      "estimatedSizeMb": 280,
+      "searchKeywords": [
+        "powertoys",
+        "utilities",
+        "microsoft"
+      ],
+      "latestVersion": "0.103.3551",
+      "iconSha256": "8186a275129f5a40a9779ce19bbf6d0f43dad583d813256312e34ef63ae63a9b",
+      "needsLightBackdrop": false
+    },
+    {
+      "wingetId": "Microsoft.VCRedist.2015+.x64",
+      "displayName": "VC++ Runtime",
+      "category": "util",
+      "summary": {
+        "enUs": "Visual C++ runtime for portable apps",
+        "zhCn": "便携软件基础运行库",
+        "zhTw": "可攜軟體基礎執行庫",
+        "jaJp": "Visual C++ ランタイム"
+      },
+      "iconKey": "microsoft-vcredist-2015-x64",
+      "iconRelativePath": "icons/microsoft-vcredist-2015-x64.png",
+      "needsLightBackdrop": false,
+      "estimatedSizeMb": 24,
+      "searchKeywords": [
+        "vcredist",
+        "cpp",
+        "runtime",
+        "dll"
+      ],
+      "latestVersion": "14.52.37029.0"
+    }
+  ],
+  "combos": [
+    {
+      "id": "office",
+      "name": {
+        "enUs": "Office & Reading",
+        "zhCn": "办公与阅读",
+        "zhTw": "辦公與閱讀",
+        "jaJp": "オフィス・閲覧"
+      },
+      "wingetIds": [
+        "Google.Chrome",
+        "SumatraPDF.SumatraPDF",
+        "TheDocumentFoundation.LibreOffice",
+        "7zip.7zip",
+        "Microsoft.VCRedist.2015+.x64"
+      ]
+    },
+    {
+      "id": "dev",
+      "name": {
+        "enUs": "Isolated Dev",
+        "zhCn": "隔离开发",
+        "zhTw": "隔離開發",
+        "jaJp": "隔離開発"
+      },
+      "wingetIds": [
+        "Microsoft.VisualStudioCode",
+        "Git.Git",
+        "Python.Python.3.12",
+        "OpenJS.NodeJS.LTS",
+        "7zip.7zip"
+      ]
+    },
+    {
+      "id": "security",
+      "name": {
+        "enUs": "Security & RE",
+        "zhCn": "安全分析",
+        "zhTw": "安全分析",
+        "jaJp": "セキュリティ解析"
+      },
+      "wingetIds": [
+        "Microsoft.Sysinternals.Suite",
+        "x64dbg.x64dbg",
+        "horsicq.DIE-engine",
+        "MHNexus.HxD",
+        "Notepad++.Notepad++",
+        "7zip.7zip"
+      ]
+    },
+    {
+      "id": "messaging",
+      "name": {
+        "enUs": "Messaging",
+        "zhCn": "通讯隔离",
+        "zhTw": "通訊隔離",
+        "jaJp": "メッセージ隔離"
+      },
+      "wingetIds": [
+        "Tencent.WeChat",
+        "Telegram.TelegramDesktop",
+        "Google.Chrome",
+        "7zip.7zip"
+      ]
+    }
+  ]
+}

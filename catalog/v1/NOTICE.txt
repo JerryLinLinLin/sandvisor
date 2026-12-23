@@ -1,0 +1,9 @@
+Sandvisor Curated Software Store Catalog - Third-Party Trademark Notice
+
+Application icons under catalog/v1/icons/ are trademarks and copyrighted assets of
+their respective owners. They are hosted solely to identify official WinGet packages
+inside Sandvisor's Template Software Store and are excluded from Sandvisor's
+Apache-2.0 source tree.
+
+Rightsholders requesting removal or replacement of any icon may open an issue at:
+https://github.com/JerryLinLinLin/sandvisor/issues
