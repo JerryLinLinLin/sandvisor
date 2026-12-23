@@ -133,7 +133,8 @@ internal sealed partial class UpdateProgressViewModel : ObservableObject
                 InstallContextMenu: installContextMenu,
                 CreateShortcuts: true,
                 PayloadDirectory: _options.PayloadDirectory,
-                CreateDesktopShortcut: createDesktopShortcut);
+                CreateDesktopShortcut: createDesktopShortcut,
+                IsUpdate: true);
 
             var progress = new Progress<SetupProgress>(report =>
             {

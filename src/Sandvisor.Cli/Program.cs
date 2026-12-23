@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using Sandvisor.Cli.Commands;
@@ -98,16 +99,14 @@ internal static class Program
         ArgumentNullException.ThrowIfNull(args);
         ArgumentNullException.ThrowIfNull(env);
 
-        using var logger = new RollingDiagnosticLogger(
-            DiagnosticLogPaths.GetUserLogsDirectory(),
-            "cli",
-            debugEnabled: TryReadDebugEnabledFromConfig());
-
         // Hidden internal helper used by UAC elevation bootstrapper (never shown in --help).
+        // Branch BEFORE opening any file logger so elevated UAC helpers never touch user-writable log directories.
         if (args.Length > 0 && string.Equals(args[0], "--grant-admin-session", StringComparison.Ordinal))
         {
-            return await HandleGrantAdminSessionAsync(args[1..], env, logger, cancellationToken).ConfigureAwait(false);
+            return await HandleGrantAdminSessionAsync(args[1..], env, logger: null, cancellationToken).ConfigureAwait(false);
         }
+
+        using RollingDiagnosticLogger? logger = CreateCliLoggerOrNull(env);
 
         CliGlobalOptions globals;
         string[] remaining;
@@ -192,7 +191,7 @@ internal static class Program
             return HelpCommand.PrintHelp(env.Stdout, command);
         }
 
-        logger.Debug(
+        logger?.Debug(
             CliLogCategory,
             string.Create(CultureInfo.InvariantCulture, $"Invoking CLI command '{command}' (argCount={subArgs.Length}, mode={globals.OutputMode})."));
 
@@ -229,14 +228,14 @@ internal static class Program
                 _ => throw UnknownTopLevelCommand(command),
             };
 
-            logger.Debug(
+            logger?.Debug(
                 CliLogCategory,
                 string.Create(CultureInfo.InvariantCulture, $"CLI command '{command}' completed with exit code {exitCode}."));
             return exitCode;
         }
         catch (CliException ex)
         {
-            logger.Warning(
+            logger?.Warning(
                 CliLogCategory,
                 $"CLI command '{command}' failed (code={ex.Error.Code}, exit={ex.Error.ExitCode}): {ex.Error.Message}");
             output.WriteError(ex.Error);
@@ -250,7 +249,7 @@ internal static class Program
         }
         catch (UnauthorizedAccessException ex)
         {
-            logger.Warning(CliLogCategory, $"CLI command '{command}' denied access.", ex);
+            logger?.Warning(CliLogCategory, $"CLI command '{command}' denied access.", ex);
             var err = CliException.AccessDenied(
                 IpcErrorCodes.AccessDenied,
                 $"Access denied: {ex.Message}",
@@ -260,7 +259,7 @@ internal static class Program
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            logger.Error(CliLogCategory, $"CLI command '{command}' failed with unhandled exception.", ex);
+            logger?.Error(CliLogCategory, $"CLI command '{command}' failed with unhandled exception.", ex);
             var err = CliException.General(
                 "UnhandledError",
                 $"Sandvisor CLI error: {ex.Message}",
@@ -270,17 +269,51 @@ internal static class Program
         }
     }
 
+    private static RollingDiagnosticLogger? CreateCliLoggerOrNull(CliRuntimeEnvironment env)
+    {
+        if (PipeSecurityHelper.IsCurrentProcessElevatedAdmin())
+        {
+            // Never write elevated CLI logs into user-writable %LocalAppData%\Sandvisor\logs,
+            // and never touch host C:\ProgramData during in-process test runs.
+            if (env.HasInjectedTextStdout || env.HasInjectedTextStderr)
+            {
+                return null;
+            }
+
+            string dataRoot = SandvisorConstants.DefaultDataRoot;
+            string serviceLogsDir = Path.Combine(dataRoot, "logs");
+            if (Directory.Exists(serviceLogsDir)
+                && !DirectoryAclHelper.IsDirectoryReparsePoint(dataRoot)
+                && !DirectoryAclHelper.IsDirectoryReparsePoint(serviceLogsDir)
+                && DirectoryAclHelper.IsOwnedByAdminOrSystem(dataRoot)
+                && DirectoryAclHelper.IsOwnedByAdminOrSystem(serviceLogsDir))
+            {
+                return new RollingDiagnosticLogger(
+                    serviceLogsDir,
+                    "cli",
+                    debugEnabled: TryReadDebugEnabledFromConfig());
+            }
+
+            return null;
+        }
+
+        return new RollingDiagnosticLogger(
+            DiagnosticLogPaths.GetUserLogsDirectory(),
+            "cli",
+            debugEnabled: TryReadDebugEnabledFromConfig());
+    }
+
     private static async Task<int> HandleGrantAdminSessionAsync(
         string[] args,
         CliRuntimeEnvironment env,
-        RollingDiagnosticLogger logger,
+        RollingDiagnosticLogger? logger,
         CancellationToken cancellationToken)
     {
         if (args.Length != 1
             || !int.TryParse(args[0].Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out int targetPid)
             || targetPid <= 0)
         {
-            logger.Warning(CliLogCategory, "CLI '--grant-admin-session' invoked with invalid target process ID.");
+            logger?.Warning(CliLogCategory, "CLI '--grant-admin-session' invoked with invalid target process ID.");
             await env.Stderr.WriteLineAsync("Invalid target process ID for --grant-admin-session.").ConfigureAwait(false);
             return CliExitCodes.UsageError;
         }
@@ -298,6 +331,8 @@ internal static class Program
 
         try
         {
+            // Use TokenImpersonationLevel.Identification so an elevated UAC helper never exposes
+            // an impersonable administrator token on the named pipe.
             IpcResponse response = await ipc.SendAsync(
                 new IpcRequest(
                     Guid.NewGuid().ToString("N"),
@@ -305,7 +340,8 @@ internal static class Program
                     TargetProcessId: targetPid),
                 "--grant-admin-session",
                 cancellationToken,
-                allowUacRetry: false).ConfigureAwait(false);
+                allowUacRetry: false,
+                impersonationLevel: TokenImpersonationLevel.Identification).ConfigureAwait(false);
 
             if (!response.Success)
             {
@@ -314,7 +350,7 @@ internal static class Program
                     "Failed to grant administrator session.",
                     "--grant-admin-session",
                     alwaysAccessDenied: true);
-                logger.Warning(CliLogCategory, $"GrantAdminSession for PID {targetPid} failed: {failure.Error.Message}");
+                logger?.Warning(CliLogCategory, $"GrantAdminSession for PID {targetPid} failed: {failure.Error.Message}");
                 await env.Stderr.WriteLineAsync(failure.Error.Message).ConfigureAwait(false);
                 return CliExitCodes.AccessDenied;
             }
@@ -323,7 +359,7 @@ internal static class Program
         }
         catch (CliException ex)
         {
-            logger.Warning(CliLogCategory, $"GrantAdminSession for PID {targetPid} failed: {ex.Error.Message}");
+            logger?.Warning(CliLogCategory, $"GrantAdminSession for PID {targetPid} failed: {ex.Error.Message}");
             await env.Stderr.WriteLineAsync(ex.Error.Message).ConfigureAwait(false);
             return CliExitCodes.AccessDenied;
         }

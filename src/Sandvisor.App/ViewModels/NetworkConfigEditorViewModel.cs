@@ -3,8 +3,10 @@ using Avalonia;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using Sandvisor.App.Localization;
 using Sandvisor.App.Services;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
 
 namespace Sandvisor.App.ViewModels;
 
@@ -146,6 +148,18 @@ public sealed partial class NetworkConfigEditorViewModel : ObservableObject
     public partial string NewRuleRemotePorts { get; set; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasWhitelistValidationError))]
+    public partial string? WhitelistValidationError { get; set; }
+
+    public bool HasWhitelistValidationError => !string.IsNullOrWhiteSpace(WhitelistValidationError);
+
+    partial void OnNewRuleRemotePrefixChanged(string value) => WhitelistValidationError = null;
+
+    partial void OnSelectedNewRuleProtocolChanged(ProtocolOptionItem? value) => WhitelistValidationError = null;
+
+    partial void OnNewRuleRemotePortsChanged(string value) => WhitelistValidationError = null;
+
+    [ObservableProperty]
     public partial string NewPortProtocol { get; set; }
 
     [ObservableProperty]
@@ -258,6 +272,7 @@ public sealed partial class NetworkConfigEditorViewModel : ObservableObject
             NewRuleRemotePrefix = string.Empty;
             SelectedNewRuleProtocol = ProtocolOptions[0];
             NewRuleRemotePorts = "443";
+            WhitelistValidationError = null;
             NewPortProtocol = "TCP";
             NewInternalPortText = "8080";
             NewExternalPortText = "8080";
@@ -382,6 +397,11 @@ public sealed partial class NetworkConfigEditorViewModel : ObservableObject
         for (int i = 0; i < WhitelistRules.Count; i++)
         {
             WhitelistRules[i].RefreshLocalizedText();
+        }
+
+        if (HasWhitelistValidationError)
+        {
+            WhitelistValidationError = Loc.Instance.NetworkInvalidWhitelistRule;
         }
 
         OnPropertyChanged(nameof(SelectedVpnAdapterStatusText));
@@ -552,12 +572,33 @@ public sealed partial class NetworkConfigEditorViewModel : ObservableObject
             ? "*"
             : NewRuleRemotePorts.Trim();
 
-        WhitelistRules.Add(new WhitelistRuleItemViewModel(new NetworkWhitelistRule(
+        if (!WfpIsolationManager.TryValidateWhitelistRule(prefix, protocol, ports, out _))
+        {
+            WhitelistValidationError = Loc.Instance.NetworkInvalidWhitelistRule;
+            return;
+        }
+
+        var candidateRule = new NetworkWhitelistRule(
             Id: Guid.NewGuid().ToString("N")[..10],
             Description: description,
             RemoteAddressPrefix: prefix,
             Protocol: protocol,
-            RemotePorts: ports)));
+            RemotePorts: ports);
+
+        List<NetworkWhitelistRule> candidateRules = BuildWhitelistRuleList();
+        candidateRules.Add(candidateRule);
+        var candidateProfile = new NetworkProfileConfig(
+            Mode: NetworkIsolationMode.StandardNat,
+            WhitelistRules: candidateRules,
+            PortMappings: BuildPortMappingList());
+        if (!WfpIsolationManager.TryValidateNetworkProfile(candidateProfile, out _))
+        {
+            WhitelistValidationError = Loc.Instance.NetworkInvalidWhitelistRule;
+            return;
+        }
+
+        WhitelistValidationError = null;
+        WhitelistRules.Add(new WhitelistRuleItemViewModel(candidateRule));
 
         NewRuleDescription = string.Empty;
         NewRuleRemotePrefix = string.Empty;

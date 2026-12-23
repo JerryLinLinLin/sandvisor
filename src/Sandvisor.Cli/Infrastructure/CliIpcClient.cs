@@ -3,6 +3,7 @@ using System.Globalization;
 using System.IO.Pipes;
 using System.Security.Principal;
 using Sandvisor.Core.Diagnostics;
+using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
@@ -70,7 +71,7 @@ internal sealed class CliIpcClient : IAsyncDisposable
     private readonly CliRuntimeEnvironment _env;
     private readonly CliGlobalOptions _globals;
     private readonly CliOutputWriter _output;
-    private readonly RollingDiagnosticLogger _logger;
+    private readonly RollingDiagnosticLogger? _logger;
     private bool _acquiredAdminLease;
     private bool _disposed;
 
@@ -78,7 +79,7 @@ internal sealed class CliIpcClient : IAsyncDisposable
         CliRuntimeEnvironment env,
         CliGlobalOptions globals,
         CliOutputWriter output,
-        RollingDiagnosticLogger logger)
+        RollingDiagnosticLogger? logger)
     {
         _env = env;
         _globals = globals;
@@ -94,7 +95,8 @@ internal sealed class CliIpcClient : IAsyncDisposable
         CancellationToken cancellationToken,
         TimeSpan? defaultTimeout = null,
         bool allowUacRetry = true,
-        bool ignoreGlobalTimeoutOverride = false)
+        bool ignoreGlobalTimeoutOverride = false,
+        TokenImpersonationLevel impersonationLevel = TokenImpersonationLevel.Impersonation)
     {
         ArgumentNullException.ThrowIfNull(request);
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -104,7 +106,12 @@ internal sealed class CliIpcClient : IAsyncDisposable
             ? (defaultTimeout ?? s_defaultCommandTimeout)
             : (_globals.TimeoutOverride ?? defaultTimeout ?? s_defaultCommandTimeout);
 
-        IpcResponse response = await SendCoreAsync(englishRequest, effectiveTimeout, commandContext, cancellationToken)
+        IpcResponse response = await SendCoreAsync(
+                englishRequest,
+                effectiveTimeout,
+                commandContext,
+                impersonationLevel,
+                cancellationToken)
             .ConfigureAwait(false);
 
         if (!response.Success
@@ -118,7 +125,12 @@ internal sealed class CliIpcClient : IAsyncDisposable
             if (elevation.Status == ElevationRequestStatus.Granted)
             {
                 _acquiredAdminLease = true;
-                response = await SendCoreAsync(englishRequest, effectiveTimeout, commandContext, cancellationToken)
+                response = await SendCoreAsync(
+                        englishRequest,
+                        effectiveTimeout,
+                        commandContext,
+                        impersonationLevel,
+                        cancellationToken)
                     .ConfigureAwait(false);
             }
             else if (elevation.Status == ElevationRequestStatus.Cancelled)
@@ -215,6 +227,7 @@ internal sealed class CliIpcClient : IAsyncDisposable
             try
             {
                 await pipe.ConnectAsync(DefaultConnectTimeoutMs, linkedCts.Token).ConfigureAwait(false);
+                PipeSecurityHelper.VerifyServerPipeIdentity(pipe, _env.PipeName);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -341,18 +354,19 @@ internal sealed class CliIpcClient : IAsyncDisposable
                 _env.PipeName,
                 PipeDirection.InOut,
                 PipeOptions.Asynchronous,
-                TokenImpersonationLevel.Impersonation);
+                TokenImpersonationLevel.Identification);
 
             await pipe.ConnectAsync((int)s_revokeTimeout.TotalMilliseconds, revokeCts.Token).ConfigureAwait(false);
+            PipeSecurityHelper.VerifyServerPipeIdentity(pipe, _env.PipeName);
             await IpcFraming.SendAsync(pipe, revokeRequest, SandvisorIpcJsonContext.Default.IpcRequest, revokeCts.Token)
                 .ConfigureAwait(false);
             _ = await IpcFraming.ReceiveAsync(pipe, SandvisorIpcJsonContext.Default.IpcResponse, revokeCts.Token)
                 .ConfigureAwait(false);
-            _logger.Debug(CliLogCategory, "Revoked CLI admin session lease.");
+            _logger?.Debug(CliLogCategory, "Revoked CLI admin session lease.");
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            _logger.Warning(CliLogCategory, "Best-effort RevokeAdminSession cleanup failed.", ex);
+            _logger?.Warning(CliLogCategory, "Best-effort RevokeAdminSession cleanup failed.", ex);
         }
     }
 
@@ -377,9 +391,10 @@ internal sealed class CliIpcClient : IAsyncDisposable
                 _env.PipeName,
                 PipeDirection.InOut,
                 PipeOptions.Asynchronous,
-                TokenImpersonationLevel.Impersonation);
+                TokenImpersonationLevel.Identification);
 
             await pipe.ConnectAsync(2000, cancelCts.Token).ConfigureAwait(false);
+            PipeSecurityHelper.VerifyServerPipeIdentity(pipe, _env.PipeName);
             await IpcFraming.SendAsync(pipe, request, SandvisorIpcJsonContext.Default.IpcRequest, cancelCts.Token)
                 .ConfigureAwait(false);
             _ = await IpcFraming.ReceiveAsync(pipe, SandvisorIpcJsonContext.Default.IpcResponse, cancelCts.Token)
@@ -387,7 +402,7 @@ internal sealed class CliIpcClient : IAsyncDisposable
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            _logger.Debug(CliLogCategory, $"Best-effort CancelLaunchOperation('{operationId}') failed: {ex.Message}");
+            _logger?.Debug(CliLogCategory, $"Best-effort CancelLaunchOperation('{operationId}') failed: {ex.Message}");
         }
     }
 
@@ -418,6 +433,7 @@ internal sealed class CliIpcClient : IAsyncDisposable
         IpcRequest request,
         TimeSpan timeout,
         string commandContext,
+        TokenImpersonationLevel impersonationLevel,
         CancellationToken cancellationToken)
     {
         long startedAt = Stopwatch.GetTimestamp();
@@ -429,13 +445,14 @@ internal sealed class CliIpcClient : IAsyncDisposable
             _env.PipeName,
             PipeDirection.InOut,
             PipeOptions.Asynchronous,
-            TokenImpersonationLevel.Impersonation);
+            impersonationLevel);
 
         int connectTimeoutMs = (int)Math.Clamp(timeout.TotalMilliseconds, 500, DefaultConnectTimeoutMs);
 
         try
         {
             await pipe.ConnectAsync(connectTimeoutMs, linkedCts.Token).ConfigureAwait(false);
+            PipeSecurityHelper.VerifyServerPipeIdentity(pipe, _env.PipeName);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -469,13 +486,13 @@ internal sealed class CliIpcClient : IAsyncDisposable
             double elapsedMs = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
             if (response is null)
             {
-                _logger.Warning(
+                _logger?.Warning(
                     CliLogCategory,
                     string.Create(CultureInfo.InvariantCulture, $"IPC command '{request.Command}' received empty response after {elapsedMs:F1} ms."));
                 return new IpcResponse(request.RequestId, Success: false, ErrorMessage: "Empty response from Sandvisor service.");
             }
 
-            _logger.Debug(
+            _logger?.Debug(
                 CliLogCategory,
                 string.Create(CultureInfo.InvariantCulture, $"IPC command '{request.Command}' returned success={response.Success} in {elapsedMs:F1} ms."));
             return response;

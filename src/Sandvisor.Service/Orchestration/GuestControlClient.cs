@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Security.Cryptography;
+using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Win32.SafeHandles;
@@ -52,6 +53,10 @@ internal sealed partial class GuestControlClient
     private const int MaxDiagnosticsChars = 1024 * 1024;
     private const int MaxDirectoryCopyDepth = 64;
     private const int MaxPrepareDirectoryBatchSize = 500;
+    private const int MaxAgentInstanceIdChars = 128;
+    private const int MaxGuestAgentVersionChars = 64;
+    private const int MaxGuestErrorMessageChars = 512;
+    private const long FreeSpaceCheckIntervalBytes = 16L * 1024 * 1024;
     private const long GuestCopyFreeSpaceSafetyMarginBytes = 256L * 1024 * 1024;
     internal const long DefaultMaxReadFileBytes = 512L * 1024 * 1024;
     internal const long MinHostFreeDiskReserveBytes = 1024L * 1024 * 1024;
@@ -59,6 +64,7 @@ internal sealed partial class GuestControlClient
     private static readonly TimeSpan s_connectTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan s_defaultRequestTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan s_defaultReadFileOverallTimeout = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan s_defaultGuardedReadOverallTimeout = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan s_pingTimeout = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan s_pingRetryDelay = TimeSpan.FromMilliseconds(150);
     private static readonly TimeSpan s_telemetryTimeout = TimeSpan.FromSeconds(5);
@@ -78,6 +84,7 @@ internal sealed partial class GuestControlClient
     private readonly string _hostBinaryDirectory;
     private readonly string? _serviceImagePath;
     private readonly string? _serviceSignerThumbprint;
+    private readonly bool _selfSignatureVerificationFailed;
     private readonly Func<string, string?> _signerThumbprintResolver;
     private readonly Func<string, string?> _authenticodeSha256Resolver;
     private readonly ConcurrentDictionary<Guid, byte[]> _vmSessionKeys = new();
@@ -135,12 +142,27 @@ internal sealed partial class GuestControlClient
         {
             _serviceSignerThumbprint = serviceSignerThumbprint;
         }
-        else
+        else if (!string.IsNullOrWhiteSpace(_serviceImagePath)
+            && AdminSessionLeaseManager.IsSandvisorServiceBinary(_serviceImagePath))
         {
-            _serviceSignerThumbprint = !string.IsNullOrWhiteSpace(_serviceImagePath)
-                && AdminSessionLeaseManager.IsSandvisorServiceBinary(_serviceImagePath)
-                ? _signerThumbprintResolver(_serviceImagePath)
-                : null;
+            if (signerThumbprintResolver is not null)
+            {
+                _serviceSignerThumbprint = signerThumbprintResolver(_serviceImagePath);
+            }
+            else
+            {
+                BinarySignatureState selfState = AuthenticodeVerifier.GetBinarySignatureState(
+                    _serviceImagePath,
+                    out string? selfThumbprint);
+                if (selfState == BinarySignatureState.VerifiedSigned)
+                {
+                    _serviceSignerThumbprint = selfThumbprint;
+                }
+                else if (selfState == BinarySignatureState.VerificationError)
+                {
+                    _selfSignatureVerificationFailed = true;
+                }
+            }
         }
     }
 
@@ -446,6 +468,87 @@ internal sealed partial class GuestControlClient
         return (identity.Ready, identity.AgentVersion);
     }
 
+    internal static bool TryNormalizeAgentInstanceId(string? raw, out string? normalized)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            normalized = null;
+            return true;
+        }
+
+        string trimmed = raw.Trim();
+        if (trimmed.Length > MaxAgentInstanceIdChars)
+        {
+            normalized = null;
+            return false;
+        }
+
+        for (int i = 0; i < trimmed.Length; i++)
+        {
+            char c = trimmed[i];
+            if (!char.IsAsciiLetterOrDigit(c) && c is not ('.' or '_' or ':' or '-'))
+            {
+                normalized = null;
+                return false;
+            }
+        }
+
+        normalized = trimmed;
+        return true;
+    }
+
+    internal static bool TryNormalizeGuestAgentVersion(string? raw, out string? normalized)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            normalized = null;
+            return true;
+        }
+
+        string trimmed = raw.Trim();
+        if (trimmed.Length > MaxGuestAgentVersionChars)
+        {
+            normalized = null;
+            return false;
+        }
+
+        for (int i = 0; i < trimmed.Length; i++)
+        {
+            char c = trimmed[i];
+            if (c is < '!' or > '~')
+            {
+                normalized = null;
+                return false;
+            }
+        }
+
+        normalized = trimmed;
+        return true;
+    }
+
+    internal static async Task<GuestControlResponse?> ReceiveGuestResponseAsync(
+        Stream stream,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            GuestControlResponse? response = await IpcFraming.ReceiveAsync(
+                stream,
+                SandvisorIpcJsonContext.Default.GuestControlResponse,
+                cancellationToken).ConfigureAwait(false);
+            if (response is not null && response.ErrorMessage is { Length: > MaxGuestErrorMessageChars })
+            {
+                response = response with { ErrorMessage = response.ErrorMessage[..MaxGuestErrorMessageChars] };
+            }
+
+            return response;
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException)
+        {
+            throw new IOException($"GuestAgent returned a malformed control frame: {ex.Message}", ex);
+        }
+    }
+
     public async Task<GuestAgentIdentity> PingIdentityAsync(
         Guid runtimeVmId,
         CancellationToken cancellationToken = default)
@@ -458,11 +561,18 @@ internal sealed partial class GuestControlClient
                 s_pingTimeout,
                 cancellationToken).ConfigureAwait(false);
 
+            string? safeVersion = TryNormalizeGuestAgentVersion(response.GuestAgentVersion, out string? normalizedVersion)
+                ? normalizedVersion
+                : null;
+            string? safeInstanceId = TryNormalizeAgentInstanceId(response.AgentInstanceId, out string? normalizedInstanceId)
+                ? normalizedInstanceId
+                : null;
+
             return new GuestAgentIdentity(
                 response.Success,
-                response.GuestAgentVersion,
+                safeVersion,
                 response.AgentSha256,
-                response.AgentInstanceId,
+                safeInstanceId,
                 response.GuestUserProfilePath,
                 response.SupportsExecStream == true);
         }
@@ -539,9 +649,8 @@ internal sealed partial class GuestControlClient
                 SandvisorIpcJsonContext.Default.GuestControlRequest,
                 timeoutCts.Token).ConfigureAwait(false);
 
-            GuestControlResponse? response = await IpcFraming.ReceiveAsync(
+            GuestControlResponse? response = await ReceiveGuestResponseAsync(
                 stream,
-                SandvisorIpcJsonContext.Default.GuestControlResponse,
                 timeoutCts.Token).ConfigureAwait(false);
 
             if (response is null)
@@ -986,6 +1095,13 @@ internal sealed partial class GuestControlClient
 
         string fullPath = Path.GetFullPath(hostPath);
         byte[] rawBytes;
+        if (_selfSignatureVerificationFailed)
+        {
+            LogHostBinarySignatureMismatch(_logger, hostFileName, fullPath);
+            throw new InvalidDataException(
+                SandvisorLocalizer.Format("ServiceErr.VpnRuntimeCorruptedOnHost", hostFileName));
+        }
+
         if (!string.IsNullOrEmpty(_serviceSignerThumbprint))
         {
             string? binaryThumbprint = _signerThumbprintResolver(fullPath);
@@ -1234,6 +1350,7 @@ internal sealed partial class GuestControlClient
         ActivityLogStore? activityLog = null,
         string? targetId = null,
         ILogger? logger = null,
+        string? ownerSid = null,
         CancellationToken cancellationToken = default)
     {
         ILogger effectiveLogger = logger ?? _logger;
@@ -1275,7 +1392,10 @@ internal sealed partial class GuestControlClient
                 GuestUserProfilePath: identity.GuestUserProfilePath);
         }
 
-        string oldVersion = string.IsNullOrWhiteSpace(currentVersion) ? "unknown" : currentVersion.Trim();
+        string oldVersion = TryNormalizeGuestAgentVersion(currentVersion, out string? safeOldVersion)
+            && !string.IsNullOrEmpty(safeOldVersion)
+                ? safeOldVersion
+                : "unknown";
         string guestExePath = BaseImageBuilder.ResolveGuestAgentExecutablePath(template, baseImage);
         string guestSvcName = BaseImageBuilder.ResolveGuestAgentServiceName(template, baseImage);
         string stagedPath = guestExePath + ".next";
@@ -1372,7 +1492,8 @@ internal sealed partial class GuestControlClient
                         titleKey: "Activity.GuestAgentUpgraded",
                         detailKey: "Activity.GuestAgentUpgradedDetail",
                         detailArgs: [oldVersion, ExpectedGuestAgentVersion],
-                        diagnosticTrace: $"vmId={vmGuid:D}\noldVersion={oldVersion}\nnewVersion={ExpectedGuestAgentVersion}\nsha256={expectedSha256}\nservice={guestSvcName}\npath={guestExePath}");
+                        diagnosticTrace: $"vmId={vmGuid:D}\noldVersion={oldVersion}\nnewVersion={ExpectedGuestAgentVersion}\nsha256={expectedSha256}",
+                        ownerSid: ownerSid);
                     return new GuestAgentUpgradeResult(
                         UpToDate: true,
                         AgentInstanceId: upgradedIdentity.AgentInstanceId,
@@ -1503,10 +1624,11 @@ internal sealed partial class GuestControlClient
         }
 
         long bytesCopied = 0;
+        string sha256Hex;
         await using (fileStream)
         {
             onProgress?.Invoke(0, fileLength);
-            await SendFileFromStreamAsync(
+            sha256Hex = await SendFileFromStreamAsync(
                 runtimeVmId,
                 fileStream,
                 guestDestinationPath,
@@ -1521,10 +1643,10 @@ internal sealed partial class GuestControlClient
         }
 
         onProgress?.Invoke(bytesCopied, bytesCopied);
-        onFileCopied?.Invoke(new CopiedInBaselineFile(guestDestinationPath, bytesCopied, lastWriteTimeUtc));
+        onFileCopied?.Invoke(new CopiedInBaselineFile(guestDestinationPath, bytesCopied, lastWriteTimeUtc, sha256Hex));
     }
 
-    public async Task SendFileFromStreamAsync(
+    public async Task<string> SendFileFromStreamAsync(
         Guid runtimeVmId,
         Stream sourceStream,
         string guestDestinationPath,
@@ -1548,7 +1670,7 @@ internal sealed partial class GuestControlClient
                 runtimeVmId,
                 cancellationToken).ConfigureAwait(false);
 
-            totalLength = await SendFileOverControlStreamAsync(
+            (long writtenLength, string sha256Hex) = await SendFileOverControlStreamAsync(
                 stream,
                 sourceStream,
                 guestDestinationPath,
@@ -1558,12 +1680,15 @@ internal sealed partial class GuestControlClient
                 skipAclUpdate,
                 onBytesWritten: onBytesWritten,
                 cancellationToken).ConfigureAwait(false);
+            totalLength = writtenLength;
 
             if (_logger.IsEnabled(LogLevel.Debug))
             {
                 double elapsedMs = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
                 LogSendFileCompleted(_logger, runtimeVmId, guestDestinationPath, totalLength, elapsedMs);
             }
+
+            return sha256Hex;
         }
         catch (Exception ex) when (ex is not OutOfMemoryException && !(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
         {
@@ -1764,7 +1889,7 @@ internal sealed partial class GuestControlClient
                                 FileTransferChunkBytes,
                                 isAsync: false);
 
-                            long written = await SendFileOverControlStreamAsync(
+                            (long written, string sha256Hex) = await SendFileOverControlStreamAsync(
                                 stream,
                                 fileStream,
                                 guestFilePath,
@@ -1785,7 +1910,7 @@ internal sealed partial class GuestControlClient
                                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
                             filesCompleted++;
-                            onFileCopied?.Invoke(new CopiedInBaselineFile(guestFilePath, written, lastWriteUtc));
+                            onFileCopied?.Invoke(new CopiedInBaselineFile(guestFilePath, written, lastWriteUtc, sha256Hex));
                             onProgress?.Invoke(filesCompleted, totalFiles, bytesCopied, Math.Max(totalBytes, bytesCopied));
                         }
                     }
@@ -1919,9 +2044,8 @@ internal sealed partial class GuestControlClient
                 SandvisorIpcJsonContext.Default.GuestControlRequest,
                 timeoutCts.Token).ConfigureAwait(false);
 
-            GuestControlResponse? response = await IpcFraming.ReceiveAsync(
+            GuestControlResponse? response = await ReceiveGuestResponseAsync(
                 stream,
-                SandvisorIpcJsonContext.Default.GuestControlResponse,
                 timeoutCts.Token).ConfigureAwait(false);
 
             if (response is null)
@@ -1949,7 +2073,7 @@ internal sealed partial class GuestControlClient
         return true;
     }
 
-    private static async Task<long> SendFileOverControlStreamAsync(
+    private static async Task<(long BytesWritten, string Sha256Hex)> SendFileOverControlStreamAsync(
         Stream stream,
         Stream sourceStream,
         string guestDestinationPath,
@@ -1963,12 +2087,18 @@ internal sealed partial class GuestControlClient
         long totalLength = sourceStream.Length;
         byte[] buffer = new byte[Math.Min(FileTransferChunkBytes, (int)Math.Max(1L, totalLength))];
         long offset = 0;
+        using var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
 
         do
         {
             int bytesRead = await sourceStream
                 .ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken)
                 .ConfigureAwait(false);
+
+            if (bytesRead > 0)
+            {
+                sha256.AppendData(buffer, 0, bytesRead);
+            }
 
             bool isFinal = offset + bytesRead >= totalLength || bytesRead == 0;
             string payloadBase64 = bytesRead > 0
@@ -1996,9 +2126,8 @@ internal sealed partial class GuestControlClient
                 SandvisorIpcJsonContext.Default.GuestControlRequest,
                 chunkTimeoutCts.Token).ConfigureAwait(false);
 
-            GuestControlResponse? response = await IpcFraming.ReceiveAsync(
+            GuestControlResponse? response = await ReceiveGuestResponseAsync(
                 stream,
-                SandvisorIpcJsonContext.Default.GuestControlResponse,
                 chunkTimeoutCts.Token).ConfigureAwait(false);
 
             if (response is null || !response.Success)
@@ -2020,7 +2149,7 @@ internal sealed partial class GuestControlClient
         }
         while (offset < totalLength);
 
-        return offset;
+        return (offset, Convert.ToHexStringLower(sha256.GetHashAndReset()));
     }
 
     private static string FormatByteCountForError(long bytes)
@@ -2147,9 +2276,8 @@ internal sealed partial class GuestControlClient
                     SandvisorIpcJsonContext.Default.GuestControlRequest,
                     chunkTimeoutCts.Token).ConfigureAwait(false);
 
-                GuestControlResponse? response = await IpcFraming.ReceiveAsync(
+                GuestControlResponse? response = await ReceiveGuestResponseAsync(
                     stream,
-                    SandvisorIpcJsonContext.Default.GuestControlResponse,
                     chunkTimeoutCts.Token).ConfigureAwait(false);
 
                 if (response is null || !response.Success)
@@ -2393,16 +2521,28 @@ internal sealed partial class GuestControlClient
                 FailIfExists: offset == 0 && failIfExists,
                 ExcludedGuestPrefixes: excludedGuestPrefixes);
 
-            await IpcFraming.SendAsync(
-                controlStream,
-                chunkReq,
-                SandvisorIpcJsonContext.Default.GuestControlRequest,
-                cancellationToken).ConfigureAwait(false);
+            using var chunkTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            chunkTimeoutCts.CancelAfter(s_defaultRequestTimeout);
 
-            GuestControlResponse? response = await IpcFraming.ReceiveAsync(
-                controlStream,
-                SandvisorIpcJsonContext.Default.GuestControlResponse,
-                cancellationToken).ConfigureAwait(false);
+            GuestControlResponse? response;
+            try
+            {
+                await IpcFraming.SendAsync(
+                    controlStream,
+                    chunkReq,
+                    SandvisorIpcJsonContext.Default.GuestControlRequest,
+                    chunkTimeoutCts.Token).ConfigureAwait(false);
+
+                response = await ReceiveGuestResponseAsync(
+                    controlStream,
+                    chunkTimeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException(
+                    $"Timed out writing '{guestDestinationPath}' to GuestAgent.",
+                    ex);
+            }
 
             if (response is null)
             {
@@ -2416,9 +2556,14 @@ internal sealed partial class GuestControlClient
                     response.ErrorMessage ?? $"GuestAgent failed to write '{guestDestinationPath}'.");
             }
 
-            if (!string.IsNullOrWhiteSpace(response.ResolvedGuestPath))
+            if (!string.IsNullOrWhiteSpace(response.ResolvedGuestPath)
+                && !string.Equals(
+                    Path.TrimEndingDirectorySeparator(response.ResolvedGuestPath.Trim()),
+                    Path.TrimEndingDirectorySeparator(guestDestinationPath.Trim()),
+                    StringComparison.OrdinalIgnoreCase))
             {
-                resolvedPath = response.ResolvedGuestPath;
+                throw new UnauthorizedAccessException(
+                    $"GuestAgent reported an unexpected written path '{response.ResolvedGuestPath}' for destination '{guestDestinationPath}'.");
             }
 
             offset += read;
@@ -2438,81 +2583,103 @@ internal sealed partial class GuestControlClient
         Stream destinationStream,
         long maxBytes,
         IReadOnlyList<string>? excludedGuestPrefixes,
+        Action? onPeriodicFreeSpaceCheck = null,
+        TimeSpan? overallTimeout = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(controlStream);
         ArgumentException.ThrowIfNullOrWhiteSpace(guestFilePath);
         ArgumentNullException.ThrowIfNull(destinationStream);
+        ArgumentOutOfRangeException.ThrowIfNegative(maxBytes);
+
+        TimeSpan effectiveOverallTimeout = overallTimeout ?? s_defaultGuardedReadOverallTimeout;
+        using var overallCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        overallCts.CancelAfter(effectiveOverallTimeout);
 
         long offset = 0;
+        long nextFreeSpaceCheckAt = FreeSpaceCheckIntervalBytes;
         using var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
 
-        while (true)
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            int requestedChunk = (int)Math.Min(FileTransferChunkBytes, Math.Max(1L, maxBytes - offset + 1));
-            var chunkReq = new GuestControlRequest(
-                RequestId: Guid.NewGuid().ToString("N"),
-                Command: GuestControlCommands.ReadFile,
-                FilePath: guestFilePath,
-                FileOffset: offset,
-                MaxChunkBytes: Math.Min(FileTransferChunkBytes, requestedChunk),
-                RejectReparsePoints: true,
-                ExcludedGuestPrefixes: excludedGuestPrefixes);
-
-            using var chunkTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            chunkTimeoutCts.CancelAfter(s_defaultRequestTimeout);
-
-            await IpcFraming.SendAsync(
-                controlStream,
-                chunkReq,
-                SandvisorIpcJsonContext.Default.GuestControlRequest,
-                chunkTimeoutCts.Token).ConfigureAwait(false);
-
-            GuestControlResponse? response = await IpcFraming.ReceiveAsync(
-                controlStream,
-                SandvisorIpcJsonContext.Default.GuestControlResponse,
-                chunkTimeoutCts.Token).ConfigureAwait(false);
-
-            if (response is null)
+            while (true)
             {
-                throw new IOException($"GuestAgent closed control channel while reading '{guestFilePath}'.");
-            }
+                overallCts.Token.ThrowIfCancellationRequested();
 
-            if (!response.Success)
-            {
-                throw new GuestControlErrorException(
-                    response.ErrorCode,
-                    response.ErrorMessage ?? $"GuestAgent failed to read '{guestFilePath}'.");
-            }
+                int requestedChunk = (int)Math.Min(FileTransferChunkBytes, Math.Max(1L, maxBytes - offset + 1));
+                var chunkReq = new GuestControlRequest(
+                    RequestId: Guid.NewGuid().ToString("N"),
+                    Command: GuestControlCommands.ReadFile,
+                    FilePath: guestFilePath,
+                    FileOffset: offset,
+                    MaxChunkBytes: Math.Min(FileTransferChunkBytes, requestedChunk),
+                    RejectReparsePoints: true,
+                    ExcludedGuestPrefixes: excludedGuestPrefixes);
 
-            byte[] chunk = DecodeValidatedReadChunk(response.ContentBase64, guestFilePath);
-            if (chunk.Length > 0)
-            {
-                if (offset + chunk.Length > maxBytes)
+                using var chunkTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(overallCts.Token);
+                chunkTimeoutCts.CancelAfter(s_defaultRequestTimeout);
+
+                await IpcFraming.SendAsync(
+                    controlStream,
+                    chunkReq,
+                    SandvisorIpcJsonContext.Default.GuestControlRequest,
+                    chunkTimeoutCts.Token).ConfigureAwait(false);
+
+                GuestControlResponse? response = await ReceiveGuestResponseAsync(
+                    controlStream,
+                    chunkTimeoutCts.Token).ConfigureAwait(false);
+
+                if (response is null)
                 {
-                    throw new GuestControlErrorException(
-                        IpcErrorCodes.PreconditionFailed,
-                        $"Transfer size exceeded maximum allowed limit ({maxBytes} bytes).");
+                    throw new IOException($"GuestAgent closed control channel while reading '{guestFilePath}'.");
                 }
 
-                sha256.AppendData(chunk);
-                await destinationStream.WriteAsync(chunk, cancellationToken).ConfigureAwait(false);
-                offset += chunk.Length;
+                if (!response.Success)
+                {
+                    throw new GuestControlErrorException(
+                        response.ErrorCode,
+                        response.ErrorMessage ?? $"GuestAgent failed to read '{guestFilePath}'.");
+                }
+
+                byte[] chunk = DecodeValidatedReadChunk(response.ContentBase64, guestFilePath);
+                if (chunk.Length > 0)
+                {
+                    if (offset + chunk.Length > maxBytes)
+                    {
+                        throw new GuestControlErrorException(
+                            IpcErrorCodes.PreconditionFailed,
+                            $"Transfer size exceeded maximum allowed limit ({maxBytes} bytes).");
+                    }
+
+                    if (onPeriodicFreeSpaceCheck is not null && offset + chunk.Length >= nextFreeSpaceCheckAt)
+                    {
+                        onPeriodicFreeSpaceCheck();
+                        nextFreeSpaceCheckAt = offset + chunk.Length + FreeSpaceCheckIntervalBytes;
+                    }
+
+                    sha256.AppendData(chunk);
+                    await destinationStream.WriteAsync(chunk, overallCts.Token).ConfigureAwait(false);
+                    offset += chunk.Length;
+                }
+
+                if (response.IsEndOfFile == true
+                    || chunk.Length == 0
+                    || (response.TotalFileBytes.HasValue && offset >= response.TotalFileBytes.Value))
+                {
+                    break;
+                }
             }
 
-            if (response.IsEndOfFile == true
-                || chunk.Length == 0
-                || (response.TotalFileBytes.HasValue && offset >= response.TotalFileBytes.Value))
-            {
-                break;
-            }
+            await destinationStream.FlushAsync(overallCts.Token).ConfigureAwait(false);
+            string hashHex = Convert.ToHexStringLower(sha256.GetHashAndReset());
+            return (offset, hashHex);
         }
-
-        await destinationStream.FlushAsync(cancellationToken).ConfigureAwait(false);
-        string hashHex = Convert.ToHexStringLower(sha256.GetHashAndReset());
-        return (offset, hashHex);
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"Reading guest file '{guestFilePath}' timed out after {effectiveOverallTimeout.TotalSeconds:F1}s.",
+                ex);
+        }
     }
 
     private Task<Stream> ConnectControlStreamAsync(
@@ -2644,6 +2811,12 @@ internal sealed partial class GuestControlClient
 
     private bool VerifyHostBinaryPublisherIfServiceSigned(string fullPath, string displayName)
     {
+        if (_selfSignatureVerificationFailed)
+        {
+            LogHostBinarySignatureMismatch(_logger, displayName, fullPath);
+            return false;
+        }
+
         if (string.IsNullOrEmpty(_serviceSignerThumbprint))
         {
             return true;

@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Security.Principal;
 using Microsoft.Win32.SafeHandles;
 using Sandvisor.App.Localization;
+using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
@@ -368,6 +369,7 @@ public sealed partial class NamedPipeBackendClient : ISandvisorBackendClient, ID
         try
         {
             await freshPipe.ConnectAsync(PipeConnectTimeoutMs, cancellationToken);
+            PipeSecurityHelper.VerifyServerPipeIdentity(freshPipe, _pipeName);
             await IpcFraming.SendAsync(freshPipe, localizedRequest, SandvisorIpcJsonContext.Default.IpcRequest, cancellationToken);
             IpcResponse? response = await IpcFraming.ReceiveAsync(
                 freshPipe,

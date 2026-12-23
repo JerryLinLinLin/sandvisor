@@ -357,7 +357,8 @@ public sealed record RunningSandboxInfo(
     IReadOnlyList<SessionMountInfo>? ActiveSessionMounts = null,
     string? GuestUserProfilePath = null,
     IReadOnlyList<string>? CopiedGuestPaths = null,
-    int ActiveExecCount = 0);
+    int ActiveExecCount = 0,
+    DeviceRedirectionSettings? EffectiveRedirection = null);
 
 public sealed record WarmStandbyStatus(
     bool Enabled,
@@ -415,12 +416,132 @@ public sealed record SandvisorGlobalSettings(
     bool EnableSidebarMica = true,
     FileDeliveryMode HomeFileDeliveryMode = FileDeliveryMode.Auto);
 
+public sealed record UserSettingsOverride(
+    string? DefaultTemplateId = null,
+    bool? ClearDefaultTemplateId = null,
+    LifecycleMode? DefaultLifecycleMode = null,
+    NetworkIsolationMode? DefaultNetworkMode = null,
+    string? DefaultBorderAccentHex = null,
+    bool? ModernContextMenuInstalled = null,
+    int? ProcessExitGracePeriodSeconds = null,
+    string? UiLanguage = null,
+    string? UiTheme = null,
+    int? DefaultProcessorCount = null,
+    int? DefaultMemoryLimitMb = null,
+    GpuMode? DefaultGpuMode = null,
+    ClipboardMode? DefaultClipboardMode = null,
+    bool? OnboardingCompleted = null,
+    string? DefaultDropLocation = null,
+    NetworkProfileConfig? DefaultCustomNetworkProfile = null,
+    bool? ClearDefaultCustomNetworkProfile = null,
+    string? ToastPosition = null,
+    bool? EnableAnimations = null,
+    string? HomeTargetMode = null,
+    string? HomeSelectedSandboxId = null,
+    bool? EnableSidebarMica = null,
+    FileDeliveryMode? HomeFileDeliveryMode = null)
+{
+    public bool IsEmpty() =>
+        DefaultTemplateId is null
+        && ClearDefaultTemplateId != true
+        && DefaultLifecycleMode is null
+        && DefaultNetworkMode is null
+        && DefaultBorderAccentHex is null
+        && ModernContextMenuInstalled is null
+        && ProcessExitGracePeriodSeconds is null
+        && UiLanguage is null
+        && UiTheme is null
+        && DefaultProcessorCount is null
+        && DefaultMemoryLimitMb is null
+        && DefaultGpuMode is null
+        && DefaultClipboardMode is null
+        && OnboardingCompleted is null
+        && DefaultDropLocation is null
+        && DefaultCustomNetworkProfile is null
+        && ClearDefaultCustomNetworkProfile != true
+        && ToastPosition is null
+        && EnableAnimations is null
+        && HomeTargetMode is null
+        && HomeSelectedSandboxId is null
+        && EnableSidebarMica is null
+        && HomeFileDeliveryMode is null;
+}
+
 public sealed record SandvisorStateDocument(
     int SchemaVersion,
     SandvisorGlobalSettings Settings,
     IReadOnlyList<BaseImageRecord> BaseImages,
     IReadOnlyList<SoftwareTemplateRecord> Templates,
-    IReadOnlyList<SandboxProfile> Sandboxes);
+    IReadOnlyList<SandboxProfile> Sandboxes,
+    Dictionary<string, UserSettingsOverride>? UserSettings = null)
+{
+    public bool TryGetUserSettingsOverride(string? userSid, out UserSettingsOverride? userOverride)
+    {
+        userOverride = null;
+        if (string.IsNullOrWhiteSpace(userSid) || UserSettings is null || UserSettings.Count == 0)
+        {
+            return false;
+        }
+
+        string trimmedSid = userSid.Trim();
+        if (UserSettings.TryGetValue(trimmedSid, out UserSettingsOverride? exact) && exact is not null)
+        {
+            userOverride = exact;
+            return true;
+        }
+
+        foreach (KeyValuePair<string, UserSettingsOverride> pair in UserSettings)
+        {
+            if (string.Equals(pair.Key, trimmedSid, StringComparison.OrdinalIgnoreCase) && pair.Value is not null)
+            {
+                userOverride = pair.Value;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public SandvisorGlobalSettings GetEffectiveSettingsForUser(string? userSid)
+    {
+        if (!TryGetUserSettingsOverride(userSid, out UserSettingsOverride? ov) || ov is null)
+        {
+            return Settings;
+        }
+
+        string? effectiveDefaultTemplateId = ov.ClearDefaultTemplateId == true
+            ? null
+            : ov.DefaultTemplateId ?? Settings.DefaultTemplateId;
+        NetworkProfileConfig? effectiveDefaultCustomNetwork = ov.ClearDefaultCustomNetworkProfile == true
+            ? null
+            : ov.DefaultCustomNetworkProfile ?? Settings.DefaultCustomNetworkProfile;
+
+        return Settings with
+        {
+            DefaultTemplateId = effectiveDefaultTemplateId,
+            DefaultLifecycleMode = ov.DefaultLifecycleMode ?? Settings.DefaultLifecycleMode,
+            DefaultNetworkMode = ov.DefaultNetworkMode ?? Settings.DefaultNetworkMode,
+            DefaultBorderAccentHex = ov.DefaultBorderAccentHex ?? Settings.DefaultBorderAccentHex,
+            ModernContextMenuInstalled = ov.ModernContextMenuInstalled ?? Settings.ModernContextMenuInstalled,
+            ProcessExitGracePeriodSeconds = ov.ProcessExitGracePeriodSeconds ?? Settings.ProcessExitGracePeriodSeconds,
+            UiLanguage = ov.UiLanguage ?? Settings.UiLanguage,
+            UiTheme = ov.UiTheme ?? Settings.UiTheme,
+            DefaultProcessorCount = ov.DefaultProcessorCount ?? Settings.DefaultProcessorCount,
+            DefaultMemoryLimitMb = ov.DefaultMemoryLimitMb ?? Settings.DefaultMemoryLimitMb,
+            DefaultGpuMode = ov.DefaultGpuMode ?? Settings.DefaultGpuMode,
+            DefaultClipboardMode = ov.DefaultClipboardMode ?? Settings.DefaultClipboardMode,
+            OnboardingCompleted = ov.OnboardingCompleted ?? Settings.OnboardingCompleted,
+            DefaultDropLocation = ov.DefaultDropLocation ?? Settings.DefaultDropLocation,
+            DefaultCustomNetworkProfile = effectiveDefaultCustomNetwork,
+            ToastPosition = ov.ToastPosition ?? Settings.ToastPosition,
+            EnableAnimations = ov.EnableAnimations ?? Settings.EnableAnimations,
+            HomeTargetMode = ov.HomeTargetMode ?? Settings.HomeTargetMode,
+            HomeSelectedSandboxId = ov.HomeSelectedSandboxId ?? Settings.HomeSelectedSandboxId,
+            EnableSidebarMica = ov.EnableSidebarMica ?? Settings.EnableSidebarMica,
+            HomeFileDeliveryMode = ov.HomeFileDeliveryMode ?? Settings.HomeFileDeliveryMode,
+        };
+    }
+}
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
@@ -429,6 +550,8 @@ public sealed record SandvisorStateDocument(
     UseStringEnumConverter = true)]
 [JsonSerializable(typeof(SandvisorStateDocument))]
 [JsonSerializable(typeof(SandvisorGlobalSettings))]
+[JsonSerializable(typeof(UserSettingsOverride))]
+[JsonSerializable(typeof(Dictionary<string, UserSettingsOverride>))]
 [JsonSerializable(typeof(BaseImageRecord))]
 [JsonSerializable(typeof(SoftwareTemplateRecord))]
 [JsonSerializable(typeof(SandboxProfile))]

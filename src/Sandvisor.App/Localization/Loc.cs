@@ -248,6 +248,7 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string NetworkRemotePrefixPlaceholder => GetApp("Network.RemotePrefixPlaceholder");
     public string NetworkRemotePortsPlaceholder => GetApp("Network.RemotePortsPlaceholder");
     public string NetworkAddRuleTooltip => GetApp("Network.AddRuleTooltip");
+    public string NetworkInvalidWhitelistRule => GetApp("Network.InvalidWhitelistRule");
     public string NetworkRemoveRuleTooltip => GetApp("Network.RemoveRuleTooltip");
     public string NetworkNoWhitelistRules => GetApp("Network.NoWhitelistRules");
     public string NetworkPortMappingsSectionTitle => GetApp("Network.PortMappingsSectionTitle");

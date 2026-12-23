@@ -16,7 +16,18 @@ namespace Sandvisor.Service.Ipc;
 
 public sealed partial class NamedPipeIpcServer : IAsyncDisposable
 {
-    private static readonly TimeSpan s_rejectedClientReadTimeout = TimeSpan.FromSeconds(2);
+    private const int MaxNonAdminConnectionsPerSid = 16;
+    private const int MaxGlobalNonAdminConnections = 64;
+    private const int MaxIngressLogTokenChars = 64;
+    private const int RejectedClientMaxFrameBytes = 4096;
+    private const int PreBindRetryAttempts = 10;
+    private const int PreBindRetryDelayMs = 150;
+
+    private static readonly TimeSpan s_rejectedClientReadTimeout = TimeSpan.FromMilliseconds(500);
+    private static readonly TimeSpan s_initialFrameFirstByteTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan s_pooledIdleFirstByteTimeout = TimeSpan.FromSeconds(90);
+    private static readonly TimeSpan s_frameBodyTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan s_responseWriteTimeout = TimeSpan.FromSeconds(30);
     private static readonly HashSet<string> s_allowedClientExecutables = new(
         ["Sandvisor.App.exe", "sandvisor-cli.exe", "Sandvisor-Setup.exe"],
         StringComparer.OrdinalIgnoreCase);
@@ -27,12 +38,17 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
     private readonly ILogger<NamedPipeIpcServer> _logger;
     private readonly string? _serviceImagePath;
     private readonly string? _serviceSignerThumbprint;
+    private readonly bool _selfSignatureVerificationFailed;
     private readonly Func<string, string?>? _signerResolver;
     private readonly IReadOnlySet<string> _allowedClientExecutables;
     private readonly CancellationTokenSource _shutdownCts = new();
     private readonly ConcurrentDictionary<long, Task> _activeClients = new();
+    private readonly Lock _nonAdminQuotaLock = new();
+    private readonly Dictionary<string, int> _nonAdminConnectionsBySid = new(StringComparer.OrdinalIgnoreCase);
 
+    private NamedPipeServerStream? _preBoundInitialPipe;
     private Task? _acceptLoopTask;
+    private int _globalNonAdminConnectionCount;
     private long _nextClientId;
     private int _started;
     private int _stopped;
@@ -109,13 +125,27 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
         {
             _serviceSignerThumbprint = serviceSignerThumbprint;
         }
-        else
+        else if (!string.IsNullOrWhiteSpace(_serviceImagePath)
+            && AdminSessionLeaseManager.IsSandvisorServiceBinary(_serviceImagePath))
         {
-            Func<string, string?> resolver = signerResolver ?? AuthenticodeVerifier.TryGetSignerThumbprint;
-            _serviceSignerThumbprint = !string.IsNullOrWhiteSpace(_serviceImagePath)
-                && AdminSessionLeaseManager.IsSandvisorServiceBinary(_serviceImagePath)
-                ? resolver(_serviceImagePath)
-                : null;
+            if (signerResolver is not null)
+            {
+                _serviceSignerThumbprint = signerResolver(_serviceImagePath);
+            }
+            else
+            {
+                BinarySignatureState selfState = AuthenticodeVerifier.GetBinarySignatureState(
+                    _serviceImagePath,
+                    out string? selfThumbprint);
+                if (selfState == BinarySignatureState.VerifiedSigned)
+                {
+                    _serviceSignerThumbprint = selfThumbprint;
+                }
+                else if (selfState == BinarySignatureState.VerificationError)
+                {
+                    _selfSignatureVerificationFailed = true;
+                }
+            }
         }
     }
 
@@ -128,6 +158,34 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
 
     public int ActiveClientCount => _activeClients.Count;
 
+    /// <summary>
+    /// Synchronously claims the named pipe namespace with <c>FILE_FLAG_FIRST_PIPE_INSTANCE</c>
+    /// before long-running orchestrator initialization begins, eliminating the startup pipe-squatting window.
+    /// </summary>
+    public void PreBindInitialPipe()
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        if (Volatile.Read(ref _started) != 0
+            || Volatile.Read(ref _stopped) != 0
+            || Volatile.Read(ref _preBoundInitialPipe) is not null)
+        {
+            return;
+        }
+
+        NamedPipeServerStream candidate = CreateInitialServerPipeWithRetry();
+        if (Interlocked.CompareExchange(ref _preBoundInitialPipe, candidate, null) is not null)
+        {
+            candidate.Dispose();
+            return;
+        }
+
+        if (Volatile.Read(ref _stopped) != 0 || Volatile.Read(ref _disposed) != 0)
+        {
+            Interlocked.Exchange(ref _preBoundInitialPipe, null)?.Dispose();
+        }
+    }
+
     public void Start()
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -137,10 +195,10 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
             throw new InvalidOperationException("NamedPipeIpcServer has already been started.");
         }
 
-        // Create the first server pipe synchronously so clients can connect immediately after Start() returns.
-        NamedPipeServerStream initialPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
-            PipeName,
-            _allowedUserSid);
+        // Reuse the pre-bound first pipe instance if claimed earlier during startup, otherwise
+        // claim the first instance synchronously with retry so clients can connect immediately.
+        NamedPipeServerStream initialPipe = Interlocked.Exchange(ref _preBoundInitialPipe, null)
+            ?? CreateInitialServerPipeWithRetry();
 
         try
         {
@@ -165,6 +223,12 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
         }
 
         LogServerStopping(_logger, PipeName);
+        NamedPipeServerStream? unconsumedPipe = Interlocked.Exchange(ref _preBoundInitialPipe, null);
+        if (unconsumedPipe is not null)
+        {
+            await unconsumedPipe.DisposeAsync().ConfigureAwait(false);
+        }
+
         await _shutdownCts.CancelAsync().ConfigureAwait(false);
 
         if (_acceptLoopTask is not null)
@@ -204,6 +268,31 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
         _shutdownCts.Dispose();
     }
 
+    private NamedPipeServerStream CreateInitialServerPipeWithRetry()
+    {
+        for (int attempt = 0; attempt < PreBindRetryAttempts; attempt++)
+        {
+            try
+            {
+                return PipeSecurityHelper.CreateAuthenticatedServerPipe(
+                    PipeName,
+                    _allowedUserSid,
+                    firstPipeInstance: true);
+            }
+            catch (UnauthorizedAccessException) when (attempt + 1 < PreBindRetryAttempts)
+            {
+                // During rapid SCM service restarts, NPFS rundown of the exiting instance can briefly
+                // return ERROR_ACCESS_DENIED for FILE_FLAG_FIRST_PIPE_INSTANCE.
+                Thread.Sleep(PreBindRetryDelayMs);
+            }
+        }
+
+        return PipeSecurityHelper.CreateAuthenticatedServerPipe(
+            PipeName,
+            _allowedUserSid,
+            firstPipeInstance: true);
+    }
+
     private async Task AcceptLoopAsync(
         NamedPipeServerStream? initialPipe,
         CancellationToken cancellationToken)
@@ -214,14 +303,52 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
         {
             while (!cancellationToken.IsCancellationRequested)
             {
-                NamedPipeServerStream serverPipe = pendingPipe
-                    ?? PipeSecurityHelper.CreateAuthenticatedServerPipe(PipeName, _allowedUserSid);
-                pendingPipe = null;
+                NamedPipeServerStream serverPipe;
+                if (pendingPipe is not null)
+                {
+                    serverPipe = pendingPipe;
+                    pendingPipe = null;
+                }
+                else
+                {
+                    try
+                    {
+                        serverPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(PipeName, _allowedUserSid);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        LogAcceptIoError(_logger, PipeName, ex);
+                        try
+                        {
+                            await Task.Delay(PreBindRetryDelayMs, cancellationToken).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            break;
+                        }
+
+                        continue;
+                    }
+                }
 
                 bool handoffSucceeded = false;
                 try
                 {
                     await serverPipe.WaitForConnectionAsync(cancellationToken).ConfigureAwait(false);
+
+                    // Pre-create the next server pipe instance BEFORE handing off the connected pipe
+                    // so NPFS never briefly drops to zero live instances (preventing pipe-squatting).
+                    if (!cancellationToken.IsCancellationRequested)
+                    {
+                        try
+                        {
+                            pendingPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(PipeName, _allowedUserSid);
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                            LogAcceptIoError(_logger, PipeName, ex);
+                        }
+                    }
 
                     long clientId = Interlocked.Increment(ref _nextClientId);
                     Task clientTask = Task.Run(
@@ -249,6 +376,20 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
                 }
                 catch (IOException ex)
                 {
+                    // Ensure a replacement server pipe instance exists BEFORE finally disposes serverPipe
+                    // so an aborted handshake cannot create a zero-instance pipe-squatting window.
+                    if (!cancellationToken.IsCancellationRequested && pendingPipe is null)
+                    {
+                        try
+                        {
+                            pendingPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(PipeName, _allowedUserSid);
+                        }
+                        catch (Exception replacementEx) when (replacementEx is IOException or UnauthorizedAccessException)
+                        {
+                            LogAcceptIoError(_logger, PipeName, replacementEx);
+                        }
+                    }
+
                     LogAcceptIoError(_logger, PipeName, ex);
                 }
                 finally
@@ -274,6 +415,7 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
         NamedPipeServerStream pipe,
         CancellationToken cancellationToken)
     {
+        string? countedNonAdminSid = null;
         try
         {
             await using (pipe.ConfigureAwait(false))
@@ -294,12 +436,24 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
                     return;
                 }
 
+                if (!caller.IsElevatedAdmin)
+                {
+                    if (!TryAcquireNonAdminConnectionSlot(caller.Sid))
+                    {
+                        LogClientConnectionQuotaExceeded(_logger, caller.ProcessId, caller.Sid);
+                        return;
+                    }
+
+                    countedNonAdminSid = caller.Sid;
+                }
+
                 (bool gateAllowed, string gateReason) = AuthenticodeVerifier.EvaluateClientAccess(
                     caller.ProcessImagePath,
                     _serviceImagePath,
                     _serviceSignerThumbprint,
                     _allowedClientExecutables,
-                    _signerResolver);
+                    _signerResolver,
+                    _selfSignatureVerificationFailed);
 
                 if (!gateAllowed)
                 {
@@ -315,15 +469,26 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
 
                 LogClientConnected(_logger, clientId, caller.ProcessId, caller.Sid);
 
+                bool receivedAnyFrame = false;
                 while (!cancellationToken.IsCancellationRequested && pipe.IsConnected)
                 {
                     IpcRequest? request;
                     try
                     {
-                        request = await IpcFraming.ReceiveAsync(
+                        TimeSpan firstByteTimeout = receivedAnyFrame
+                            ? s_pooledIdleFirstByteTimeout
+                            : s_initialFrameFirstByteTimeout;
+                        request = await IpcFraming.ReceiveWithSplitTimeoutsAsync(
                             pipe,
                             SandvisorIpcJsonContext.Default.IpcRequest,
+                            firstByteTimeout,
+                            s_frameBodyTimeout,
+                            IpcFraming.MaxFrameSizeBytes,
                             cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (TimeoutException)
+                    {
+                        break;
                     }
                     catch (EndOfStreamException)
                     {
@@ -349,9 +514,10 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
                         break;
                     }
 
+                    receivedAnyFrame = true;
                     long dispatchStart = Stopwatch.GetTimestamp();
-                    string commandName = string.IsNullOrWhiteSpace(request.Command) ? "(empty)" : request.Command.Trim();
-                    string requestId = string.IsNullOrWhiteSpace(request.RequestId) ? "(none)" : request.RequestId.Trim();
+                    string commandName = TruncateIngressToken(request.Command, "(empty)");
+                    string safeRequestId = TruncateIngressToken(request.RequestId, "(none)");
 
                     if (_streamingRequestHandler is not null
                         && string.Equals(commandName, IpcCommandNames.ExecCommand, StringComparison.OrdinalIgnoreCase))
@@ -360,7 +526,7 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
                         {
                             await _streamingRequestHandler(request, pipe, caller, cancellationToken).ConfigureAwait(false);
                             double streamElapsedMs = Stopwatch.GetElapsedTime(dispatchStart).TotalMilliseconds;
-                            LogCommandCompleted(_logger, commandName, requestId, caller.ProcessId, streamElapsedMs);
+                            LogCommandCompleted(_logger, commandName, safeRequestId, caller.ProcessId, streamElapsedMs);
                         }
                         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                         {
@@ -388,7 +554,7 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
                         response = new IpcResponse(
                             RequestId: string.IsNullOrWhiteSpace(request.RequestId)
                                 ? Guid.NewGuid().ToString("N")
-                                : request.RequestId,
+                                : safeRequestId,
                             Success: false,
                             ErrorMessage: ex.Message);
                     }
@@ -399,23 +565,36 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
                         LogCommandReturnedError(
                             _logger,
                             commandName,
-                            requestId,
+                            safeRequestId,
                             caller.ProcessId,
                             elapsedMs,
                             response.ErrorMessage ?? "Unknown error");
                     }
                     else
                     {
-                        LogCommandCompleted(_logger, commandName, requestId, caller.ProcessId, elapsedMs);
+                        LogCommandCompleted(_logger, commandName, safeRequestId, caller.ProcessId, elapsedMs);
                     }
 
                     try
                     {
+                        using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                        writeCts.CancelAfter(s_responseWriteTimeout);
                         await IpcFraming.SendAsync(
                             pipe,
                             response,
                             SandvisorIpcJsonContext.Default.IpcResponse,
-                            cancellationToken).ConfigureAwait(false);
+                            writeCts.Token).ConfigureAwait(false);
+                    }
+                    catch (InvalidDataException ex)
+                    {
+                        LogResponseTooLarge(_logger, commandName, caller.ProcessId, ex);
+                        await TrySendPayloadTooLargeResponseAsync(pipe, safeRequestId, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                    {
+                        LogResponseWriteTimeout(_logger, commandName, caller.ProcessId);
+                        break;
                     }
                     catch (IOException ex)
                     {
@@ -435,7 +614,100 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
         }
         finally
         {
+            if (countedNonAdminSid is not null)
+            {
+                ReleaseNonAdminConnectionSlot(countedNonAdminSid);
+            }
+
             _activeClients.TryRemove(clientId, out _);
+        }
+    }
+
+    private bool TryAcquireNonAdminConnectionSlot(string sid)
+    {
+        lock (_nonAdminQuotaLock)
+        {
+            if (_globalNonAdminConnectionCount >= MaxGlobalNonAdminConnections)
+            {
+                return false;
+            }
+
+            _ = _nonAdminConnectionsBySid.TryGetValue(sid, out int sidCount);
+            if (sidCount >= MaxNonAdminConnectionsPerSid)
+            {
+                return false;
+            }
+
+            _globalNonAdminConnectionCount++;
+            _nonAdminConnectionsBySid[sid] = sidCount + 1;
+            return true;
+        }
+    }
+
+    private void ReleaseNonAdminConnectionSlot(string sid)
+    {
+        lock (_nonAdminQuotaLock)
+        {
+            if (_globalNonAdminConnectionCount > 0)
+            {
+                _globalNonAdminConnectionCount--;
+            }
+
+            if (_nonAdminConnectionsBySid.TryGetValue(sid, out int sidCount))
+            {
+                if (sidCount <= 1)
+                {
+                    _nonAdminConnectionsBySid.Remove(sid);
+                }
+                else
+                {
+                    _nonAdminConnectionsBySid[sid] = sidCount - 1;
+                }
+            }
+        }
+    }
+
+    private static string TruncateIngressToken(string? rawValue, string fallback)
+    {
+        if (string.IsNullOrWhiteSpace(rawValue))
+        {
+            return fallback;
+        }
+
+        string trimmed = rawValue.Trim();
+        return trimmed.Length <= MaxIngressLogTokenChars
+            ? trimmed
+            : trimmed[..MaxIngressLogTokenChars];
+    }
+
+    private static async Task TrySendPayloadTooLargeResponseAsync(
+        NamedPipeServerStream pipe,
+        string safeRequestId,
+        CancellationToken cancellationToken)
+    {
+        if (!pipe.IsConnected)
+        {
+            return;
+        }
+
+        try
+        {
+            using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            writeCts.CancelAfter(s_responseWriteTimeout);
+            var errorResponse = new IpcResponse(
+                RequestId: safeRequestId == "(none)" ? Guid.NewGuid().ToString("N") : safeRequestId,
+                Success: false,
+                ErrorMessage: "Response payload exceeded the maximum IPC frame size.",
+                ErrorCode: IpcErrorCodes.PayloadTooLarge);
+
+            await IpcFraming.SendAsync(
+                pipe,
+                errorResponse,
+                SandvisorIpcJsonContext.Default.IpcResponse,
+                writeCts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException)
+        {
         }
     }
 
@@ -456,6 +728,7 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
             IpcRequest? request = await IpcFraming.ReceiveAsync(
                 pipe,
                 SandvisorIpcJsonContext.Default.IpcRequest,
+                RejectedClientMaxFrameBytes,
                 readCts.Token).ConfigureAwait(false);
 
             if (request is null)
@@ -465,7 +738,7 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
 
             string requestId = string.IsNullOrWhiteSpace(request.RequestId)
                 ? Guid.NewGuid().ToString("N")
-                : request.RequestId;
+                : TruncateIngressToken(request.RequestId, Guid.NewGuid().ToString("N"));
 
             using IDisposable langScope = SandvisorLocalizer.BeginScope(request.ClientLanguage);
             var rejectedResponse = new IpcResponse(
@@ -593,4 +866,32 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
         string command,
         int processId,
         Exception exception);
+
+    [LoggerMessage(
+        EventId = 3013,
+        Level = LogLevel.Warning,
+        Message = "Rejected IPC connection from PID {ProcessId} (sid={UserSid}): non-admin connection quota exceeded.")]
+    private static partial void LogClientConnectionQuotaExceeded(
+        ILogger logger,
+        int processId,
+        string userSid);
+
+    [LoggerMessage(
+        EventId = 3014,
+        Level = LogLevel.Warning,
+        Message = "IPC response for '{Command}' to client PID {ProcessId} exceeded maximum frame size.")]
+    private static partial void LogResponseTooLarge(
+        ILogger logger,
+        string command,
+        int processId,
+        Exception exception);
+
+    [LoggerMessage(
+        EventId = 3015,
+        Level = LogLevel.Warning,
+        Message = "Timed out writing IPC response for '{Command}' to client PID {ProcessId}; disconnecting slow client.")]
+    private static partial void LogResponseWriteTimeout(
+        ILogger logger,
+        string command,
+        int processId);
 }

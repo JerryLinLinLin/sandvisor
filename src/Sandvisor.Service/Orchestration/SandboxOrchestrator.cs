@@ -373,7 +373,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 titleKey: "Activity.ServiceReady",
                 detailKey: "Activity.ServiceReadyDetail",
                 detailArgs: [templateCount, sandboxCount],
-                diagnosticTrace: readyTrace);
+                diagnosticTrace: readyTrace,
+                isPublicSystemEvent: true);
         }
         else
         {
@@ -384,7 +385,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 SandvisorLocalizer.Get("Activity.ServiceDegradedModeDetail"),
                 titleKey: "Activity.ServiceDegradedMode",
                 detailKey: "Activity.ServiceDegradedModeDetail",
-                diagnosticTrace: readyTrace);
+                diagnosticTrace: readyTrace,
+                isPublicSystemEvent: true);
         }
 
         _updateStagingCoordinator.RecordVersionTransitionAndScheduleCleanup(_activityLog, _orchestratorCts.Token);
@@ -399,11 +401,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(caller);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-        string requestId = string.IsNullOrWhiteSpace(request.RequestId)
-            ? Guid.NewGuid().ToString("N")
-            : request.RequestId;
-
-        string command = request.Command?.Trim() ?? string.Empty;
+        string requestId = TruncateIngressIdentifier(request.RequestId) ?? Guid.NewGuid().ToString("N");
+        string command = TruncateIngressIdentifier(request.Command) ?? string.Empty;
 
         using IDisposable langScope = SandvisorLocalizer.BeginScope(request.ClientLanguage);
         using IDisposable reqScope = RollingFileLoggerProvider.BeginRequestScope(requestId);
@@ -424,7 +423,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 return HandleRevokeAdminSession(requestId, caller, request.TargetProcessId);
             }
 
-            bool isPassivePollCommand = IsPassiveReadOnlyCommand(request.Command);
+            bool isPassivePollCommand = IsPassiveReadOnlyCommand(command);
             bool isAdmin = _adminLeases.IsEffectiveAdmin(caller, touchLease: !isPassivePollCommand);
 
             if (!IsHostEnvironmentReady && IsVirtualizationRequiredCommand(normalizedCommand))
@@ -447,7 +446,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                     ? HandleRequestSystemRestart(requestId)
                     : ElevationRequiredResponse(requestId),
                 "UPDATESETTINGS" =>
-                    await HandleUpdateSettingsAsync(requestId, request.Settings, isAdmin, cancellationToken).ConfigureAwait(false),
+                    await HandleUpdateSettingsAsync(requestId, request.Settings, caller, isAdmin, cancellationToken).ConfigureAwait(false),
                 "INSPECTISO" => isAdmin
                     ? await _provisioningService.HandleInspectIsoAsync(requestId, request.Path, caller, cancellationToken).ConfigureAwait(false)
                     : ElevationRequiredResponse(requestId),
@@ -511,7 +510,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                         Success: true,
                         ActivityEntries: _activityLog.GetSnapshot(
                             request.AfterActivityId,
-                            filterCallerSid: isAdmin ? null : caller.Sid)),
+                            filterCallerSid: isAdmin ? null : (caller.Sid ?? string.Empty))),
                 "CLEARACTIVITYLOG" => isAdmin
                     ? HandleClearActivityLog(requestId)
                     : ElevationRequiredResponse(requestId),
@@ -543,7 +542,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 _ => new IpcResponse(
                     requestId,
                     Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.UnsupportedCommand", request.Command ?? string.Empty)),
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.UnsupportedCommand", command)),
             };
 
             if (!isPassivePollCommand && response.Success)
@@ -602,10 +601,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(caller);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-        string requestId = string.IsNullOrWhiteSpace(request.RequestId)
-            ? Guid.NewGuid().ToString("N")
-            : request.RequestId;
-        string command = request.Command?.Trim() ?? string.Empty;
+        string requestId = TruncateIngressIdentifier(request.RequestId) ?? Guid.NewGuid().ToString("N");
+        string command = TruncateIngressIdentifier(request.Command) ?? string.Empty;
 
         using IDisposable langScope = SandvisorLocalizer.BeginScope(request.ClientLanguage);
         using IDisposable reqScope = RollingFileLoggerProvider.BeginRequestScope(requestId);
@@ -1095,6 +1092,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     private async Task<IpcResponse> HandleUpdateSettingsAsync(
         string requestId,
         SandvisorGlobalSettings? settings,
+        CallerIdentityInfo caller,
         bool isAdmin,
         CancellationToken cancellationToken)
     {
@@ -1106,35 +1104,59 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"));
         }
 
+        if (!SandvisorConfigStore.TryValidateSettings(
+                settings,
+                out SandvisorGlobalSettings sanitizedSettings,
+                out string? validationError))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: validationError ?? "Invalid settings payload.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
         SandvisorStateDocument currentState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-        SandvisorGlobalSettings effectiveSettings = settings.HomeFileDeliveryMode == FileDeliveryMode.MapReadWrite
-            ? settings with { HomeFileDeliveryMode = FileDeliveryMode.Auto }
-            : settings;
 
         if (!isAdmin)
         {
-            if (HasAdminSettingChanged(currentState.Settings, settings))
+            if (HasAdminSettingChanged(currentState.Settings, sanitizedSettings))
             {
                 return ElevationRequiredResponse(requestId);
             }
 
-            effectiveSettings = settings with
+            if (string.IsNullOrWhiteSpace(caller.Sid))
             {
-                DataRootPath = currentState.Settings.DataRootPath,
-                EnableWarmStandby = currentState.Settings.EnableWarmStandby,
-                LogLevel = currentState.Settings.LogLevel,
-                MaxTelemetryStorageMb = currentState.Settings.MaxTelemetryStorageMb,
-                EnableBehaviorMonitoring = currentState.Settings.EnableBehaviorMonitoring,
-                TemplateProcessorCount = currentState.Settings.TemplateProcessorCount,
-                TemplateMemoryLimitMb = currentState.Settings.TemplateMemoryLimitMb,
-                TemplateNetworkMode = currentState.Settings.TemplateNetworkMode,
-                TemplateClipboardMode = currentState.Settings.TemplateClipboardMode,
-                TemplateCustomNetworkProfile = currentState.Settings.TemplateCustomNetworkProfile,
-            };
+                return ElevationRequiredResponse(requestId);
+            }
+
+            SandvisorGlobalSettings updatedUserSettings = await _configStore
+                .UpdateUserSettingsAsync(caller.Sid, sanitizedSettings, cancellationToken)
+                .ConfigureAwait(false);
+
+            SandvisorStateDocument userState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+            WarmStandbyStatus userStandby = await _warmStandbyPool.GetStatusAsync(cancellationToken).ConfigureAwait(false);
+
+            _activityLog.RecordDebug(
+                ActivityCategory.System,
+                "User preferences updated",
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"ToastPosition={updatedUserSettings.ToastPosition}, Animations={updatedUserSettings.EnableAnimations}, UiLanguage={updatedUserSettings.UiLanguage}, UiTheme={updatedUserSettings.UiTheme}"),
+                diagnosticTrace: string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"scope=User\ntoastPosition={updatedUserSettings.ToastPosition}\nenableAnimations={updatedUserSettings.EnableAnimations}\ndefaultGpu={updatedUserSettings.DefaultGpuMode}\ndefaultNetwork={updatedUserSettings.DefaultNetworkMode}\ndefaultLifecycle={updatedUserSettings.DefaultLifecycleMode}\nuiLanguage={updatedUserSettings.UiLanguage}\nuiTheme={updatedUserSettings.UiTheme}"),
+                ownerSid: caller.Sid);
+
+            return new IpcResponse(
+                RequestId: requestId,
+                Success: true,
+                State: userState,
+                StandbyStatus: userStandby);
         }
 
         SandvisorGlobalSettings updated = await _configStore
-            .UpdateSettingsAsync(effectiveSettings, cancellationToken)
+            .UpdateAdminSettingsAsync(caller.Sid, sanitizedSettings, cancellationToken)
             .ConfigureAwait(false);
 
         SandvisorLocalizer.SetLanguage(updated.UiLanguage);
@@ -1170,7 +1192,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 $"LogLevel={updated.LogLevel}, ToastPosition={updated.ToastPosition}, Animations={updated.EnableAnimations}, BehaviorMonitoring={updated.EnableBehaviorMonitoring}, MaxTelemetryMb={updated.MaxTelemetryStorageMb}"),
             diagnosticTrace: string.Create(
                 CultureInfo.InvariantCulture,
-                $"logLevel={updated.LogLevel}\ntoastPosition={updated.ToastPosition}\nenableAnimations={updated.EnableAnimations}\nenableBehaviorMonitoring={updated.EnableBehaviorMonitoring}\nmaxTelemetryStorageMb={updated.MaxTelemetryStorageMb}\nwarmStandby={updated.EnableWarmStandby}\ndefaultGpu={updated.DefaultGpuMode}\ndefaultNetwork={updated.DefaultNetworkMode}\ndefaultLifecycle={updated.DefaultLifecycleMode}\nuiLanguage={updated.UiLanguage}\nuiTheme={updated.UiTheme}"));
+                $"scope=Machine\nlogLevel={updated.LogLevel}\ntoastPosition={updated.ToastPosition}\nenableAnimations={updated.EnableAnimations}\nenableBehaviorMonitoring={updated.EnableBehaviorMonitoring}\nmaxTelemetryStorageMb={updated.MaxTelemetryStorageMb}\nwarmStandby={updated.EnableWarmStandby}\ndefaultGpu={updated.DefaultGpuMode}\ndefaultNetwork={updated.DefaultNetworkMode}\ndefaultLifecycle={updated.DefaultLifecycleMode}\nuiLanguage={updated.UiLanguage}\nuiTheme={updated.UiTheme}"),
+            ownerSid: caller.Sid);
 
         return new IpcResponse(
             RequestId: requestId,
@@ -2075,12 +2098,47 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             sizedSandboxes.Add(PopulateSandboxDiskSizes(rawVisibleSandboxes[i]));
         }
 
+        SandvisorGlobalSettings effectiveSettings = state.GetEffectiveSettingsForUser(caller.Sid);
+        if (!isAdmin && !string.IsNullOrWhiteSpace(effectiveSettings.HomeSelectedSandboxId))
+        {
+            bool canSeeSelected = false;
+            for (int i = 0; i < sizedSandboxes.Count; i++)
+            {
+                if (string.Equals(
+                    sizedSandboxes[i].Id,
+                    effectiveSettings.HomeSelectedSandboxId,
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    canSeeSelected = true;
+                    break;
+                }
+            }
+
+            if (!canSeeSelected)
+            {
+                effectiveSettings = effectiveSettings with { HomeSelectedSandboxId = null };
+            }
+        }
+
         return state with
         {
+            Settings = effectiveSettings,
             BaseImages = sanitizedBaseImages,
             Templates = sanitizedTemplates,
             Sandboxes = sizedSandboxes,
+            UserSettings = null,
         };
+    }
+
+    private static string? TruncateIngressIdentifier(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        string trimmed = raw.Trim();
+        return trimmed.Length <= 64 ? trimmed : trimmed[..64];
     }
 
     private SoftwareTemplateRecord SanitizeTemplateForCaller(SoftwareTemplateRecord template)
@@ -2217,6 +2275,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         {
             BaseImages = redactedBaseImages,
             Templates = redactedTemplates,
+            UserSettings = null,
         };
     }
 

@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
@@ -8,6 +9,13 @@ using Sandvisor.Core.Models;
 using Sandvisor.Core.Versioning;
 
 namespace Sandvisor.Core.Interop;
+
+public enum BinarySignatureState
+{
+    VerifiedSigned = 0,
+    ConfirmedUnsigned = 1,
+    VerificationError = 2,
+}
 
 public sealed record SignerIdentity(
     string Sha256Thumbprint,
@@ -50,7 +58,71 @@ public static class AuthenticodeVerifier
         0x95,
         0xEE);
 
-    private static readonly ConcurrentDictionary<SignerCacheKey, string?> s_thumbprintCache = new();
+    private static readonly ConcurrentDictionary<SignerCacheKey, string> s_thumbprintCache = new();
+
+    public static BinarySignatureState GetBinarySignatureState(string? filePath) =>
+        GetBinarySignatureState(filePath, out SignerIdentity? _);
+
+    public static BinarySignatureState GetBinarySignatureState(
+        string? filePath,
+        out SignerIdentity? verifiedSigner)
+    {
+        verifiedSigner = null;
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return BinarySignatureState.VerificationError;
+        }
+
+        try
+        {
+            string fullPath = Path.GetFullPath(filePath);
+            if (!File.Exists(fullPath))
+            {
+                return BinarySignatureState.VerificationError;
+            }
+
+            using SafeFileHandle handle = File.OpenHandle(
+                fullPath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read | FileShare.Delete);
+
+            (int status, SignerIdentity? identity, _, _) = VerifyTrustAndExtractChainOnHandle(
+                handle,
+                fullPath,
+                revocationMode: RevocationCheckMode.None,
+                requireTimestampCounterSigner: false);
+
+            if (status == 0 && identity is not null)
+            {
+                verifiedSigner = identity;
+                return BinarySignatureState.VerifiedSigned;
+            }
+
+            if (status == AuthenticodeNative.TRUST_E_NOSIGNATURE
+                && IsConfirmedUnsignedPeHandle(handle))
+            {
+                return BinarySignatureState.ConfirmedUnsigned;
+            }
+
+            return BinarySignatureState.VerificationError;
+        }
+        catch (Exception ex) when (ex is ArgumentException
+            or NotSupportedException
+            or PathTooLongException
+            or IOException
+            or UnauthorizedAccessException)
+        {
+            return BinarySignatureState.VerificationError;
+        }
+    }
+
+    public static BinarySignatureState GetBinarySignatureState(string? filePath, out string? verifiedSignerThumbprint)
+    {
+        BinarySignatureState state = GetBinarySignatureState(filePath, out SignerIdentity? identity);
+        verifiedSignerThumbprint = state == BinarySignatureState.VerifiedSigned ? identity?.Sha256Thumbprint : null;
+        return state;
+    }
 
     public static string? TryGetSignerThumbprint(string filePath)
     {
@@ -89,9 +161,12 @@ public static class AuthenticodeVerifier
             return cachedThumbprint;
         }
 
-        string? thumbprint = VerifyAuthenticodeSignatureOffline(fullPath)
-            ? ExtractEmbeddedSignerSha256Thumbprint(fullPath)
-            : null;
+        string? thumbprint = TryGetVerifiedSignerIdentity(fullPath)?.Sha256Thumbprint;
+        if (thumbprint is null)
+        {
+            // Never cache negative verification outcomes so transient sharing/lock errors cannot poison state.
+            return null;
+        }
 
         if (s_thumbprintCache.Count > MaxCacheEntries)
         {
@@ -126,7 +201,7 @@ public static class AuthenticodeVerifier
                 fullPath,
                 FileMode.Open,
                 FileAccess.Read,
-                FileShare.Read);
+                FileShare.Read | FileShare.Delete);
 
             (int status, SignerIdentity? identity, _, _) = VerifyTrustAndExtractChainOnHandle(
                 handle,
@@ -221,8 +296,8 @@ public static class AuthenticodeVerifier
                 ComputedSha256: computedSha);
         }
 
-        SignerIdentity? referenceSigner = TryGetVerifiedSignerIdentity(referenceSignedBinaryPath);
-        if (referenceSigner is null)
+        BinarySignatureState referenceState = GetBinarySignatureState(referenceSignedBinaryPath, out SignerIdentity? referenceSigner);
+        if (referenceState == BinarySignatureState.ConfirmedUnsigned)
         {
             if (!allowUnsignedDevOverride)
             {
@@ -236,6 +311,14 @@ public static class AuthenticodeVerifier
                 IsValid: true,
                 VerifiedVersion: expectedSemVer.NormalizedString,
                 ComputedSha256: computedSha);
+        }
+
+        if (referenceState != BinarySignatureState.VerifiedSigned || referenceSigner is null)
+        {
+            return new UpdatePackageVerificationResult(
+                false,
+                "HostSignatureVerificationError",
+                "Failed to verify the Authenticode signature of the installed Sandvisor binary.");
         }
 
         // Verify Authenticode chain directly against the locked handle (+ required non-null file path).
@@ -407,9 +490,15 @@ public static class AuthenticodeVerifier
         string? serviceImagePath,
         string? serviceSignerThumbprint,
         IReadOnlySet<string> allowedClientFileNames,
-        Func<string, string?>? signerThumbprintResolver = null)
+        Func<string, string?>? signerThumbprintResolver = null,
+        bool selfSignatureVerificationFailed = false)
     {
         ArgumentNullException.ThrowIfNull(allowedClientFileNames);
+
+        if (selfSignatureVerificationFailed)
+        {
+            return (false, "ServiceSignatureVerificationFailed");
+        }
 
         if (string.IsNullOrEmpty(serviceSignerThumbprint))
         {
@@ -905,145 +994,110 @@ public static class AuthenticodeVerifier
         return result;
     }
 
-    private static unsafe bool VerifyAuthenticodeSignatureOffline(string fullPath)
+    private static bool IsConfirmedUnsignedPeHandle(SafeFileHandle handle)
     {
-        Guid actionId = s_wintrustActionGenericVerifyV2;
-        fixed (char* filePathPtr = fullPath)
+        long fileLength = RandomAccess.GetLength(handle);
+        if (fileLength < 64)
         {
-            WINTRUST_FILE_INFO fileInfo = new()
-            {
-                cbStruct = (uint)sizeof(WINTRUST_FILE_INFO),
-                pcwszFilePath = filePathPtr,
-                hFile = nint.Zero,
-                pgKnownSubject = null,
-            };
-
-            WINTRUST_DATA trustData = new()
-            {
-                cbStruct = (uint)sizeof(WINTRUST_DATA),
-                pPolicyCallbackData = nint.Zero,
-                pSIPClientData = nint.Zero,
-                dwUIChoice = AuthenticodeNative.WTD_UI_NONE,
-                fdwRevocationChecks = AuthenticodeNative.WTD_REVOKE_NONE,
-                dwUnionChoice = AuthenticodeNative.WTD_CHOICE_FILE,
-                pFile = &fileInfo,
-                dwStateAction = AuthenticodeNative.WTD_STATEACTION_VERIFY,
-                hWVTStateData = nint.Zero,
-                pwszURLReference = null,
-                dwProvFlags = AuthenticodeNative.WTD_REVOCATION_CHECK_NONE
-                    | AuthenticodeNative.WTD_CACHE_ONLY_URL_RETRIEVAL,
-                dwUIContext = AuthenticodeNative.WTD_UICONTEXT_EXECUTE,
-                pSignatureSettings = nint.Zero,
-            };
-
-            int status;
-            try
-            {
-                status = AuthenticodeNative.WinVerifyTrust(
-                    AuthenticodeNative.s_invalidHandleValue,
-                    ref actionId,
-                    &trustData);
-            }
-            finally
-            {
-                trustData.dwStateAction = AuthenticodeNative.WTD_STATEACTION_CLOSE;
-                _ = AuthenticodeNative.WinVerifyTrust(
-                    AuthenticodeNative.s_invalidHandleValue,
-                    ref actionId,
-                    &trustData);
-            }
-
-            return status == 0;
+            return false;
         }
+
+        Span<byte> dosHeader = stackalloc byte[64];
+        if (!TryReadExact(handle, 0, dosHeader))
+        {
+            return false;
+        }
+
+        if (dosHeader[0] != (byte)'M' || dosHeader[1] != (byte)'Z')
+        {
+            return false;
+        }
+
+        uint eLfaNew = BinaryPrimitives.ReadUInt32LittleEndian(dosHeader.Slice(0x3C, 4));
+        if (eLfaNew < 64 || (long)eLfaNew + 24 > fileLength)
+        {
+            return false;
+        }
+
+        int peReadLength = (int)Math.Min(176L, fileLength - (long)eLfaNew);
+        if (peReadLength < 26)
+        {
+            return false;
+        }
+
+        Span<byte> peHeader = stackalloc byte[176];
+        Span<byte> peSlice = peHeader[..peReadLength];
+        if (!TryReadExact(handle, eLfaNew, peSlice))
+        {
+            return false;
+        }
+
+        if (peSlice[0] != (byte)'P' || peSlice[1] != (byte)'E' || peSlice[2] != 0 || peSlice[3] != 0)
+        {
+            return false;
+        }
+
+        ushort sizeOfOptionalHeader = BinaryPrimitives.ReadUInt16LittleEndian(peSlice.Slice(20, 2));
+        ushort magic = BinaryPrimitives.ReadUInt16LittleEndian(peSlice.Slice(24, 2));
+
+        int numRvaOffsetInOptional;
+        int certEntryOffsetInOptional;
+        if (magic == 0x010B)
+        {
+            // PE32
+            numRvaOffsetInOptional = 92;
+            certEntryOffsetInOptional = 96 + (4 * 8); // DataDirectory[4] (128..136)
+        }
+        else if (magic == 0x020B)
+        {
+            // PE32+
+            numRvaOffsetInOptional = 108;
+            certEntryOffsetInOptional = 112 + (4 * 8); // DataDirectory[4] (144..152)
+        }
+        else
+        {
+            return false;
+        }
+
+        if (sizeOfOptionalHeader < numRvaOffsetInOptional + 4
+            || 24 + numRvaOffsetInOptional + 4 > peReadLength)
+        {
+            return false;
+        }
+
+        uint numberOfRvaAndSizes = BinaryPrimitives.ReadUInt32LittleEndian(
+            peSlice.Slice(24 + numRvaOffsetInOptional, 4));
+        if (numberOfRvaAndSizes <= 4)
+        {
+            return true;
+        }
+
+        if (sizeOfOptionalHeader < certEntryOffsetInOptional + 8
+            || 24 + certEntryOffsetInOptional + 8 > peReadLength)
+        {
+            return false;
+        }
+
+        uint certTableRva = BinaryPrimitives.ReadUInt32LittleEndian(peSlice.Slice(24 + certEntryOffsetInOptional, 4));
+        uint certTableSize = BinaryPrimitives.ReadUInt32LittleEndian(peSlice.Slice(24 + certEntryOffsetInOptional + 4, 4));
+        return certTableRva == 0 && certTableSize == 0;
     }
 
-    private static unsafe string? ExtractEmbeddedSignerSha256Thumbprint(string fullPath)
+    private static bool TryReadExact(SafeFileHandle handle, long offset, Span<byte> buffer)
     {
-        nint certStore = nint.Zero;
-        nint cryptMsg = nint.Zero;
-        nint certContext = nint.Zero;
-
-        try
+        int totalRead = 0;
+        while (totalRead < buffer.Length)
         {
-            fixed (char* filePathPtr = fullPath)
+            int read = RandomAccess.Read(handle, buffer[totalRead..], offset + totalRead);
+            if (read <= 0)
             {
-                bool queried = AuthenticodeNative.CryptQueryObject(
-                    AuthenticodeNative.CERT_QUERY_OBJECT_FILE,
-                    filePathPtr,
-                    AuthenticodeNative.CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
-                    AuthenticodeNative.CERT_QUERY_FORMAT_FLAG_BINARY,
-                    0,
-                    null,
-                    null,
-                    null,
-                    out certStore,
-                    out cryptMsg,
-                    null);
-
-                if (!queried || certStore == nint.Zero || cryptMsg == nint.Zero)
-                {
-                    return null;
-                }
+                return false;
             }
 
-            uint certInfoLength = 0;
-            if (!AuthenticodeNative.CryptMsgGetParam(
-                    cryptMsg,
-                    AuthenticodeNative.CMSG_SIGNER_CERT_INFO_PARAM,
-                    0,
-                    null,
-                    ref certInfoLength)
-                || certInfoLength == 0)
-            {
-                return null;
-            }
-
-            byte[] certInfoBuffer = new byte[certInfoLength];
-            fixed (byte* certInfoPtr = certInfoBuffer)
-            {
-                if (!AuthenticodeNative.CryptMsgGetParam(
-                        cryptMsg,
-                        AuthenticodeNative.CMSG_SIGNER_CERT_INFO_PARAM,
-                        0,
-                        certInfoPtr,
-                        ref certInfoLength))
-                {
-                    return null;
-                }
-
-                certContext = AuthenticodeNative.CertFindCertificateInStore(
-                    certStore,
-                    AuthenticodeNative.X509_ASN_ENCODING | AuthenticodeNative.PKCS_7_ASN_ENCODING,
-                    0,
-                    AuthenticodeNative.CERT_FIND_SUBJECT_CERT,
-                    certInfoPtr,
-                    nint.Zero);
-
-                if (certContext == nint.Zero)
-                {
-                    return null;
-                }
-            }
-
-            return ExtractSha256ThumbprintFromCertContext(certContext);
+            totalRead += read;
         }
-        finally
-        {
-            if (certContext != nint.Zero)
-            {
-                _ = AuthenticodeNative.CertFreeCertificateContext(certContext);
-            }
 
-            if (cryptMsg != nint.Zero)
-            {
-                _ = AuthenticodeNative.CryptMsgClose(cryptMsg);
-            }
-
-            if (certStore != nint.Zero)
-            {
-                _ = AuthenticodeNative.CertCloseStore(certStore, 0);
-            }
-        }
+        return true;
     }
 
     private static unsafe string? ExtractSha256ThumbprintFromCertContext(nint certContext)
@@ -1146,17 +1200,11 @@ internal static partial class AuthenticodeNative
     internal const uint WTD_UICONTEXT_EXECUTE = 0;
     internal const uint SGNR_TYPE_TIMESTAMP = 0x00000010u;
 
+    internal const int TRUST_E_NOSIGNATURE = unchecked((int)0x800B0100);
     internal const int CERT_E_REVOKED = unchecked((int)0x800B010C);
     internal const int CERT_E_REVOCATION_FAILURE = unchecked((int)0x800B010E);
     internal const int CRYPT_E_REVOCATION_OFFLINE = unchecked((int)0x80092013);
 
-    internal const uint CERT_QUERY_OBJECT_FILE = 1;
-    internal const uint CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED = 1u << 10;
-    internal const uint CERT_QUERY_FORMAT_FLAG_BINARY = 1u << 1;
-    internal const uint X509_ASN_ENCODING = 0x00000001u;
-    internal const uint PKCS_7_ASN_ENCODING = 0x00010000u;
-    internal const uint CMSG_SIGNER_CERT_INFO_PARAM = 7;
-    internal const uint CERT_FIND_SUBJECT_CERT = 11u << 16;
     internal const uint CERT_SHA256_HASH_PROP_ID = 107;
 
     internal static readonly nint s_invalidHandleValue = new(-1);
@@ -1216,42 +1264,6 @@ internal static partial class AuthenticodeNative
         nint hCatAdmin,
         uint dwFlags);
 
-    [LibraryImport(Crypt32Dll, EntryPoint = "CryptQueryObject", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    internal static unsafe partial bool CryptQueryObject(
-        uint dwObjectType,
-        void* pvObject,
-        uint dwExpectedContentTypeFlags,
-        uint dwExpectedFormatTypeFlags,
-        uint dwFlags,
-        uint* pdwMsgAndCertEncodingType,
-        uint* pdwContentType,
-        uint* pdwFormatType,
-        out nint phCertStore,
-        out nint phMsg,
-        void** ppvContext);
-
-    [LibraryImport(Crypt32Dll, EntryPoint = "CryptMsgGetParam", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    internal static unsafe partial bool CryptMsgGetParam(
-        nint hCryptMsg,
-        uint dwParamType,
-        uint dwIndex,
-        void* pvData,
-        ref uint pcbData);
-
-    [LibraryImport(Crypt32Dll, EntryPoint = "CertFindCertificateInStore", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    internal static unsafe partial nint CertFindCertificateInStore(
-        nint hCertStore,
-        uint dwCertEncodingType,
-        uint dwFindFlags,
-        uint dwFindType,
-        void* pvFindPara,
-        nint pPrevCertContext);
-
     [LibraryImport(Crypt32Dll, EntryPoint = "CertGetCertificateContextProperty", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -1260,19 +1272,4 @@ internal static partial class AuthenticodeNative
         uint dwPropId,
         void* pvData,
         ref uint pcbData);
-
-    [LibraryImport(Crypt32Dll, EntryPoint = "CertFreeCertificateContext", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    internal static partial bool CertFreeCertificateContext(nint pCertContext);
-
-    [LibraryImport(Crypt32Dll, EntryPoint = "CertCloseStore", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    internal static partial bool CertCloseStore(nint hCertStore, uint dwFlags);
-
-    [LibraryImport(Crypt32Dll, EntryPoint = "CryptMsgClose", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    internal static partial bool CryptMsgClose(nint hCryptMsg);
 }

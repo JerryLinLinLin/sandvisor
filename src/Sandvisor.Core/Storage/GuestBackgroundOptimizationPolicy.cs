@@ -15,7 +15,7 @@ public readonly record struct GuestRegistryDwordPolicy(
 /// </summary>
 public static class GuestBackgroundOptimizationPolicy
 {
-    public const int CurrentBaselineRevision = 2;
+    public const int CurrentBaselineRevision = 3;
     public const string BaselineRevisionValueName = "BaselineRevision";
     public const string EdgeUpdateFirewallRuleNamePrefix = "Block Browser Auto-Update";
 
@@ -308,6 +308,7 @@ public static class GuestBackgroundOptimizationPolicy
         "OneDriveSetup",
         "OneDrive.exe",
         "tzsync",
+        "rgnupdt",
     ];
 
     private static readonly string[] s_edgeUpdateBinaryFileNames =

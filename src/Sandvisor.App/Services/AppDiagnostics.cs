@@ -2,6 +2,8 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text;
 using Sandvisor.Core.Diagnostics;
+using Sandvisor.Core.Interop;
+using Sandvisor.Core.Models;
 
 namespace Sandvisor.App.Services;
 
@@ -155,7 +157,12 @@ public static class AppDiagnostics
                 return;
             }
 
-            string logsDirectory = DiagnosticLogPaths.GetUserLogsDirectory();
+            string? logsDirectory = ResolveSafeAppLogsDirectory();
+            if (string.IsNullOrWhiteSpace(logsDirectory))
+            {
+                return;
+            }
+
             RollingDiagnosticLogger.PrunePrefixFiles(
                 logsDirectory,
                 normalizedPrefix,
@@ -166,6 +173,28 @@ public static class AppDiagnostics
                 Volatile.Read(ref s_debugEnabled));
             Volatile.Write(ref s_logger, created);
         }
+    }
+
+    private static string? ResolveSafeAppLogsDirectory()
+    {
+        if (!PipeSecurityHelper.IsCurrentProcessElevatedAdmin())
+        {
+            return DiagnosticLogPaths.GetUserLogsDirectory();
+        }
+
+        // Never write elevated process logs into user-writable %LocalAppData%\Sandvisor\logs.
+        string dataRoot = SandvisorConstants.DefaultDataRoot;
+        string serviceLogsDir = Path.Combine(dataRoot, "logs");
+        if (Directory.Exists(serviceLogsDir)
+            && !DirectoryAclHelper.IsDirectoryReparsePoint(dataRoot)
+            && !DirectoryAclHelper.IsDirectoryReparsePoint(serviceLogsDir)
+            && DirectoryAclHelper.IsOwnedByAdminOrSystem(dataRoot)
+            && DirectoryAclHelper.IsOwnedByAdminOrSystem(serviceLogsDir))
+        {
+            return serviceLogsDir;
+        }
+
+        return null;
     }
 
     public static void SetDebugEnabled(bool enabled)

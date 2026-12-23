@@ -11,7 +11,7 @@ internal static class CliElevationHelper
     private const string CliLogCategory = "Sandvisor.Cli";
 
     public static async Task<ElevationRequestResult> RequestAdminLeaseForCurrentProcessAsync(
-        RollingDiagnosticLogger logger,
+        RollingDiagnosticLogger? logger,
         CancellationToken cancellationToken)
     {
         string? cliPath = Environment.ProcessPath;
@@ -50,11 +50,11 @@ internal static class CliElevationHelper
             await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
             if (process.ExitCode == 0)
             {
-                logger.Info(CliLogCategory, $"UAC elevation granted admin lease for CLI PID {Environment.ProcessId}.");
+                logger?.Info(CliLogCategory, $"UAC elevation granted admin lease for CLI PID {Environment.ProcessId}.");
                 return new ElevationRequestResult(ElevationRequestStatus.Granted);
             }
 
-            logger.Warning(
+            logger?.Warning(
                 CliLogCategory,
                 string.Create(CultureInfo.InvariantCulture, $"Elevated UAC helper exited with code {process.ExitCode}."));
             return new ElevationRequestResult(
@@ -63,21 +63,21 @@ internal static class CliElevationHelper
         }
         catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorCancelled)
         {
-            logger.Info(CliLogCategory, "Windows UAC elevation prompt was cancelled by the user.");
+            logger?.Info(CliLogCategory, "Windows UAC elevation prompt was cancelled by the user.");
             return new ElevationRequestResult(
                 ElevationRequestStatus.Cancelled,
                 "Elevation was cancelled by the user.");
         }
         catch (Win32Exception ex)
         {
-            logger.Warning(CliLogCategory, $"Windows UAC elevation failed with Win32 error {ex.NativeErrorCode}.", ex);
+            logger?.Warning(CliLogCategory, $"Windows UAC elevation failed with Win32 error {ex.NativeErrorCode}.", ex);
             return new ElevationRequestResult(
                 ElevationRequestStatus.Failed,
                 $"Windows UAC elevation failed (Win32 error {ex.NativeErrorCode}): {ex.Message}");
         }
         catch (InvalidOperationException ex)
         {
-            logger.Warning(CliLogCategory, "Windows UAC elevation failed to start.", ex);
+            logger?.Warning(CliLogCategory, "Windows UAC elevation failed to start.", ex);
             return new ElevationRequestResult(ElevationRequestStatus.Failed, ex.Message);
         }
     }

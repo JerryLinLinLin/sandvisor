@@ -5,6 +5,8 @@ using System.Security.AccessControl;
 using System.Security.Principal;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
+using Sandvisor.Core.Diagnostics;
+using Sandvisor.Core.Models;
 
 namespace Sandvisor.Core.Interop;
 
@@ -204,23 +206,144 @@ public static class PipeSecurityHelper
         SecurityIdentifier? allowedUserSid = null,
         int maxNumberOfServerInstances = NamedPipeServerStream.MaxAllowedServerInstances,
         int inBufferSize = DefaultBufferSize,
-        int outBufferSize = DefaultBufferSize)
+        int outBufferSize = DefaultBufferSize,
+        bool firstPipeInstance = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(pipeName);
 
         PipeSecurity pipeSecurity = CreateRestrictedPipeSecurity(allowedUserSid);
+        PipeOptions options = PipeOptions.Asynchronous;
+        if (firstPipeInstance)
+        {
+            options |= PipeOptions.FirstPipeInstance;
+        }
 
         return NamedPipeServerStreamAcl.Create(
             pipeName,
             PipeDirection.InOut,
             maxNumberOfServerInstances,
             PipeTransmissionMode.Byte,
-            PipeOptions.Asynchronous,
+            options,
             inBufferSize,
             outBufferSize,
             pipeSecurity,
             HandleInheritability.None);
     }
+
+    /// <summary>
+    /// Verifies that a connected client named pipe belongs to a legitimate Sandvisor control server
+    /// before any request bytes are transmitted. Checks the pipe kernel object owner SID (LocalSystem or
+    /// Builtin Administrators; also allowing the current user only on custom test pipe names in confirmed
+    /// unsigned dev/test builds) and, for the production control pipe, verifies the server PID matches
+    /// the running <c>SandvisorService</c> reported by SCM.
+    /// </summary>
+    public static void VerifyServerPipeIdentity(
+        NamedPipeClientStream pipe,
+        string pipeName)
+    {
+        ArgumentNullException.ThrowIfNull(pipe);
+        ArgumentException.ThrowIfNullOrWhiteSpace(pipeName);
+
+        if (!pipe.IsConnected)
+        {
+            throw new InvalidOperationException("The named pipe client stream is not connected.");
+        }
+
+        string ownerSid = GetPipeObjectOwnerSid(pipe.SafePipeHandle);
+        bool isDefaultProductionPipe = string.Equals(
+            pipeName.Trim(),
+            SandvisorConstants.PipeName,
+            StringComparison.OrdinalIgnoreCase);
+
+        bool ownerIsPrivileged = IsAdminOrSystemSidString(ownerSid);
+        if (!ownerIsPrivileged)
+        {
+            bool allowCustomDevPipe = !isDefaultProductionPipe
+                && AuthenticodeVerifier.GetBinarySignatureState(Environment.ProcessPath)
+                    == BinarySignatureState.ConfirmedUnsigned
+                && string.Equals(ownerSid, GetCurrentUserSid(), StringComparison.OrdinalIgnoreCase);
+
+            if (!allowCustomDevPipe)
+            {
+                throw new UnauthorizedAccessException(
+                    $"Named pipe '{pipeName}' is owned by untrusted SID '{ownerSid}'; refusing to send IPC requests.");
+            }
+        }
+
+        if (isDefaultProductionPipe
+            && HostDiagnosticsSnapshot.TryQueryWindowsServiceProcessId(
+                SandvisorConstants.ServiceName,
+                out uint serviceState,
+                out int servicePid)
+            && serviceState != 1u /* SERVICE_STOPPED */
+            && servicePid > 0)
+        {
+            if (!PipeSecurityNative.GetNamedPipeServerProcessId(pipe.SafePipeHandle, out uint serverPid))
+            {
+                int err = Marshal.GetLastPInvokeError();
+                throw new UnauthorizedAccessException(
+                    $"Unable to verify server PID for named pipe '{pipeName}' (Win32 error {err}).");
+            }
+
+            if (serverPid != (uint)servicePid)
+            {
+                throw new UnauthorizedAccessException(
+                    $"Named pipe '{pipeName}' is hosted by unexpected PID {serverPid} (expected SandvisorService PID {servicePid}).");
+            }
+        }
+    }
+
+    private static string GetPipeObjectOwnerSid(SafePipeHandle pipeHandle)
+    {
+        nint securityDescriptor = nint.Zero;
+        try
+        {
+            uint status = PipeSecurityNative.GetSecurityInfoPipe(
+                pipeHandle,
+                PipeSecurityNative.SeKernelObject,
+                PipeSecurityNative.OwnerSecurityInformation,
+                out nint ownerSidPtr,
+                out _,
+                out _,
+                out _,
+                out securityDescriptor);
+
+            if (status != 0 || ownerSidPtr == nint.Zero)
+            {
+                throw new UnauthorizedAccessException(
+                    $"Unable to query named pipe server owner security descriptor (Win32 error {status}).");
+            }
+
+            if (!PipeSecurityNative.ConvertSidToStringSidW(ownerSidPtr, out nint stringSidPtr)
+                || stringSidPtr == nint.Zero)
+            {
+                int err = Marshal.GetLastPInvokeError();
+                throw new UnauthorizedAccessException(
+                    $"Unable to convert named pipe server owner SID (Win32 error {err}).");
+            }
+
+            try
+            {
+                return Marshal.PtrToStringUni(stringSidPtr)
+                    ?? throw new UnauthorizedAccessException("Named pipe server owner SID resolved to null.");
+            }
+            finally
+            {
+                _ = PipeSecurityNative.LocalFree(stringSidPtr);
+            }
+        }
+        finally
+        {
+            if (securityDescriptor != nint.Zero)
+            {
+                _ = PipeSecurityNative.LocalFree(securityDescriptor);
+            }
+        }
+    }
+
+    private static bool IsAdminOrSystemSidString(string sid) =>
+        string.Equals(sid, LocalSystemSidValue, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(sid, "S-1-5-32-544", StringComparison.OrdinalIgnoreCase);
 
     public static CallerIdentityInfo VerifyClientCaller(
         NamedPipeServerStream pipe,
@@ -2422,6 +2545,7 @@ internal static partial class PipeSecurityNative
     internal const uint IoReparseTagCloudMask = 0xFFFF0FFFu;
     internal const uint IoReparseTagCloudBase = 0x9000001Au;
     internal const uint SeFileObject = 1u;
+    internal const uint SeKernelObject = 6u;
     internal const uint OwnerSecurityInformation = 0x00000001u;
 
     internal const int ErrorFileNotFound = 2;
@@ -2441,6 +2565,13 @@ internal static partial class PipeSecurityNative
     internal static partial bool GetNamedPipeClientProcessId(
         SafePipeHandle pipe,
         out uint clientProcessId);
+
+    [LibraryImport(Kernel32Dll, EntryPoint = "GetNamedPipeServerProcessId", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool GetNamedPipeServerProcessId(
+        SafePipeHandle pipe,
+        out uint serverProcessId);
 
     [LibraryImport(Kernel32Dll, EntryPoint = "OpenProcess", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -2609,6 +2740,18 @@ internal static partial class PipeSecurityNative
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial uint GetSecurityInfo(
         SafeFileHandle handle,
+        uint objectType,
+        uint securityInfo,
+        out nint ppsidOwner,
+        out nint ppsidGroup,
+        out nint ppDacl,
+        out nint ppSacl,
+        out nint ppSecurityDescriptor);
+
+    [LibraryImport(Advapi32Dll, EntryPoint = "GetSecurityInfo")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial uint GetSecurityInfoPipe(
+        SafePipeHandle handle,
         uint objectType,
         uint securityInfo,
         out nint ppsidOwner,

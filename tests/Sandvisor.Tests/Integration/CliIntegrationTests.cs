@@ -167,9 +167,16 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         Assert.Equal(0, netSetExit);
 
         // Setting default-vpn-adapter synchronizes DefaultCustomNetworkProfile.Mode = VpnTunnel.
+        // For non-admin callers, writes stay isolated in UserSettings[callerSid] without mutating machine-wide defaults;
+        // when running elevated (e.g., on CI runners), admin writes update machine-wide Settings directly.
         (int vpnSetExit, _, _) = await InvokeCliAsync(["settings", "set", "default-vpn-adapter", "WireGuard0"], MakeEnv);
         Assert.Equal(0, vpnSetExit);
-        SandvisorGlobalSettings afterVpnSettings = await fixture.ConfigStore.GetSettingsAsync(ct);
+        SandvisorStateDocument afterVpnState = await fixture.ConfigStore.GetStateAsync(ct);
+        NetworkIsolationMode expectedGlobalDefaultMode = PipeSecurityHelper.IsCurrentProcessElevatedAdmin()
+            ? NetworkIsolationMode.VpnTunnel
+            : NetworkIsolationMode.InternetOnly;
+        Assert.Equal(expectedGlobalDefaultMode, afterVpnState.Settings.DefaultNetworkMode);
+        SandvisorGlobalSettings afterVpnSettings = afterVpnState.GetEffectiveSettingsForUser(PipeSecurityHelper.GetCurrentUserSid());
         Assert.Equal(NetworkIsolationMode.VpnTunnel, afterVpnSettings.DefaultNetworkMode);
         Assert.Equal(NetworkIsolationMode.VpnTunnel, afterVpnSettings.DefaultCustomNetworkProfile?.Mode);
         Assert.Equal("WireGuard0", afterVpnSettings.DefaultCustomNetworkProfile?.VpnAdapterName);

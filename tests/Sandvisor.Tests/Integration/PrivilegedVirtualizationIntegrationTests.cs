@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -1906,6 +1909,452 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
             .EnumerateFiles(downloadsDir, "Windows11*.iso", SearchOption.TopDirectoryOnly)
             .OrderByDescending(File.GetLastWriteTimeUtc)
             .FirstOrDefault();
+    }
+
+    [Fact]
+    public async Task LiveVmNetworkIsolationEnforcesHostLanPeerIpv6AndPortScopedWhitelist()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        (SoftwareTemplateRecord? template, BaseImageRecord? baseImage, string? templateVhdxPath) =
+            TryResolveHostTemplate();
+        string? aotGuestAgentPath = TryResolveAotGuestAgentPath();
+        if (string.IsNullOrWhiteSpace(templateVhdxPath) || string.IsNullOrWhiteSpace(aotGuestAgentPath))
+        {
+            return;
+        }
+
+        (string? hostLanIpText, string? lanRouterIpText) = ResolvePhysicalHostLanAndRouterIpv4();
+        if (string.IsNullOrWhiteSpace(hostLanIpText))
+        {
+            IReadOnlyList<string> hostIpv4s = HcnNetworkManager.DetectHostIpv4Addresses();
+            hostLanIpText = hostIpv4s.FirstOrDefault(static ip =>
+                IPAddress.TryParse(ip, out IPAddress? parsed)
+                && parsed.AddressFamily == AddressFamily.InterNetwork
+                && !ip.StartsWith("169.254.", StringComparison.Ordinal));
+        }
+
+        Assert.False(string.IsNullOrWhiteSpace(hostLanIpText), "No host IPv4 address available for live network isolation probe.");
+        _ = IPAddress.Parse(hostLanIpText);
+
+        using var allowedListener = new TcpListener(IPAddress.Any, 0);
+        using var blockedListener = new TcpListener(IPAddress.Any, 0);
+        allowedListener.Start();
+        blockedListener.Start();
+        int allowedPort = ((IPEndPoint)allowedListener.LocalEndpoint).Port;
+        int blockedPort = ((IPEndPoint)blockedListener.LocalEndpoint).Port;
+
+        // Open a temporary Windows Defender Firewall rule strictly for our two ephemeral test ports
+        // (and remove it unconditionally in finally) so host Defender Firewall does not mask
+        // Sandvisor's own WFP/HCN allow vs block enforcement.
+        string tempFirewallRuleName = $"Sandvisor-Test-NetIso-{Guid.NewGuid():N}";
+        RunNetshFirewallRule(
+            $"advfirewall firewall add rule name=\"{tempFirewallRuleName}\" dir=in action=allow protocol=TCP localport={allowedPort},{blockedPort} profile=any");
+
+        using var acceptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        Task acceptAllowedTask = Task.Run(async () =>
+        {
+            try
+            {
+                while (!acceptCts.Token.IsCancellationRequested)
+                {
+                    using TcpClient client = await allowedListener.AcceptTcpClientAsync(acceptCts.Token).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }, acceptCts.Token);
+
+        Task acceptBlockedTask = Task.Run(async () =>
+        {
+            try
+            {
+                while (!acceptCts.Token.IsCancellationRequested)
+                {
+                    using TcpClient client = await blockedListener.AcceptTcpClientAsync(acceptCts.Token).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }, acceptCts.Token);
+
+        string tempRoot = Path.Combine(
+            Path.GetTempPath(),
+            $"sandvisor-netiso-priv-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+
+        var vhdxManager = new VhdxManager();
+        var hcsManager = new HcsComputeManager();
+        var guestClient = new GuestControlClient(NullLogger<GuestControlClient>.Instance);
+        SafeHcsSystemHandle? activeVm = null;
+        string? activeVmId = null;
+
+        try
+        {
+            HcnEndpointAllocation? peerEndpoint = await _hcnNetworkManager.CreateEndpointAsync(
+                $"peer-{Guid.NewGuid():N}"[..16],
+                new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
+                ct);
+            Assert.NotNull(peerEndpoint);
+            _createdEndpointIds.Add(peerEndpoint.EndpointId);
+            _createdNetworkIds.Add(peerEndpoint.NetworkId);
+            (_, string peerGateway) = ResolveLiveNetworkSubnetAndGateway(peerEndpoint.NetworkId);
+
+            HcnEndpointAllocation? targetEndpoint = await _hcnNetworkManager.CreateEndpointAsync(
+                $"iso-{Guid.NewGuid():N}"[..16],
+                new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
+                ct);
+            Assert.NotNull(targetEndpoint);
+            _createdEndpointIds.Add(targetEndpoint.EndpointId);
+            _createdNetworkIds.Add(targetEndpoint.NetworkId);
+            (_, string targetGateway) = ResolveLiveNetworkSubnetAndGateway(targetEndpoint.NetworkId);
+            TestContext.Current.TestOutputHelper?.WriteLine(
+                $"Probe topology: hostLanIp={hostLanIpText} lanRouterIp={lanRouterIpText ?? "(none)"} allowedPort={allowedPort} blockedPort={blockedPort} targetGateway={targetGateway} peerGateway={peerGateway}");
+
+            string activeVhdxPath = Path.Combine(tempRoot, "active.vhdx");
+            string vmgsPath = Path.Combine(tempRoot, "guest.vmgs");
+            vhdxManager.CreateDifferencingVhdx(activeVhdxPath, templateVhdxPath);
+
+            SandboxProfile profile = CreateSampleProfile(
+                gpuMode: GpuMode.Disabled,
+                networkMode: NetworkIsolationMode.InternetOnly,
+                sharedFolders: []) with
+            {
+                Resources = new ResourceQuotaSettings(ProcessorCount: 4, MemoryLimitMb: 4096),
+            };
+
+            string vmId = $"sv-netiso-{Guid.NewGuid():N}"[..24];
+            using IDisposable parentAccess = GrantParentChainVmAccess(vhdxManager, vmId, activeVhdxPath);
+            activeVmId = vmId;
+            activeVm = await hcsManager.CreateAndStartVmAsync(
+                computeSystemId: vmId,
+                profile: profile,
+                vhdxPath: activeVhdxPath,
+                vmgsPath: vmgsPath,
+                guestOwnerSid: PipeSecurityHelper.GetCurrentUserSid(),
+                endpointId: targetEndpoint.EndpointId,
+                plan9Shares: null,
+                gpuDriverCacheVhdxPath: null,
+                cancellationToken: ct);
+
+            HcsSystemProperties props = await hcsManager.QueryPropertiesAsync(activeVm, cancellationToken: ct);
+            Guid vmRuntimeId = props.RuntimeId;
+            bool ready = await guestClient.WaitForGuestAgentReadyAsync(vmRuntimeId, TimeSpan.FromSeconds(120), cancellationToken: ct);
+            Assert.True(ready, "GuestAgent did not become ready on live network isolation VM.");
+
+            await HotUpdateGuestAgentAsync(guestClient, vmRuntimeId, aotGuestAgentPath, template, baseImage, ct);
+            _ = await guestClient.TryBootstrapSessionKeyAsync(vmRuntimeId, ct);
+
+            string internetOnlyReport = await RunGuestNetworkIsolationProbeAsync(
+                guestClient,
+                vmRuntimeId,
+                tempRoot,
+                "phase1",
+                hostLanIpText,
+                lanRouterIpText,
+                allowedPort,
+                blockedPort,
+                targetGateway,
+                peerGateway,
+                adversarialSourcePort: 0,
+                ct);
+            TestContext.Current.TestOutputHelper?.WriteLine("=== Phase 1 (InternetOnly) ===\n" + internetOnlyReport);
+
+            Assert.Contains("HOST_ALLOWED_PORT=BLOCKED", internetOnlyReport, StringComparison.Ordinal);
+            Assert.Contains("HOST_BLOCKED_PORT=BLOCKED", internetOnlyReport, StringComparison.Ordinal);
+            Assert.Contains("GATEWAY_BLOCKED_PORT=BLOCKED", internetOnlyReport, StringComparison.Ordinal);
+            if (!string.IsNullOrWhiteSpace(lanRouterIpText))
+            {
+                Assert.Contains("LAN_ROUTER=BLOCKED", internetOnlyReport, StringComparison.Ordinal);
+            }
+
+            Assert.Contains("PEER_GATEWAY=BLOCKED", internetOnlyReport, StringComparison.Ordinal);
+            Assert.Contains("IPV6_PROBE=BLOCKED", internetOnlyReport, StringComparison.Ordinal);
+            Assert.Contains("IPV6_LINKLOCAL_PROBE=BLOCKED", internetOnlyReport, StringComparison.Ordinal);
+            Assert.Contains("INTERNET_DNS=OK", internetOnlyReport, StringComparison.Ordinal);
+            Assert.Contains("INTERNET_HTTPS=OK", internetOnlyReport, StringComparison.Ordinal);
+
+            // Phase 2: Live UpdateEndpointAclAsync on the running VM (StandardNat single-port whitelist
+            // targeting physical host LAN IP:allowedPort only). Verifies pre-NAT 5-tuple vSwitch WFP
+            // permits allowedPort while continuing to block blockedPort on the EXACT SAME host LAN IP,
+            // blocks the physical LAN router, blocks gateway/peer subnets, blocks adversarial source-port
+            // probes, and drops IPv6/link-local frames.
+            // (Note: HCN PortMapping policies are verified separately on unattached endpoints in
+            // HcnNetworkManagerCreatesInternetOnlyEndpointUpdatesAclAndTearsDownCleanly because Windows 11
+            // HostNetSvc.dll + ipnathlp.dll fail NATPolicy allocation with 0xC000000D on DHCP ICS endpoints.)
+            const ushort adversarialSourcePort = 18999;
+            var liveWhitelistConfig = new NetworkProfileConfig(
+                NetworkIsolationMode.StandardNat,
+                WhitelistRules:
+                [
+                    new NetworkWhitelistRule(
+                        "allow-one-port",
+                        "Allow single host port",
+                        $"{hostLanIpText}/32",
+                        "TCP",
+                        allowedPort.ToString(CultureInfo.InvariantCulture)),
+                ]);
+
+            await _hcnNetworkManager.UpdateEndpointAclAsync(targetEndpoint.EndpointId, liveWhitelistConfig, ct);
+
+            string liveWhitelistReport = await RunGuestNetworkIsolationProbeAsync(
+                guestClient,
+                vmRuntimeId,
+                tempRoot,
+                "phase2",
+                hostLanIpText,
+                lanRouterIpText,
+                allowedPort,
+                blockedPort,
+                targetGateway,
+                peerGateway,
+                adversarialSourcePort: adversarialSourcePort,
+                ct);
+            TestContext.Current.TestOutputHelper?.WriteLine("=== Phase 2 (Live UpdateEndpointAcl -> StandardNat Port-Scoped Whitelist) ===\n" + liveWhitelistReport);
+
+            Assert.Contains("HOST_ALLOWED_PORT=OK", liveWhitelistReport, StringComparison.Ordinal);
+            Assert.Contains("HOST_BLOCKED_PORT=BLOCKED", liveWhitelistReport, StringComparison.Ordinal);
+            Assert.Contains("GATEWAY_BLOCKED_PORT=BLOCKED", liveWhitelistReport, StringComparison.Ordinal);
+            Assert.Contains("ADVERSARIAL_SRC_PORT=BLOCKED", liveWhitelistReport, StringComparison.Ordinal);
+            Assert.Contains("ADVERSARIAL_GATEWAY_PORT=BLOCKED", liveWhitelistReport, StringComparison.Ordinal);
+            if (!string.IsNullOrWhiteSpace(lanRouterIpText))
+            {
+                Assert.Contains("LAN_ROUTER=BLOCKED", liveWhitelistReport, StringComparison.Ordinal);
+                Assert.Contains("ADVERSARIAL_LAN_ROUTER=BLOCKED", liveWhitelistReport, StringComparison.Ordinal);
+            }
+
+            Assert.Contains("PEER_GATEWAY=BLOCKED", liveWhitelistReport, StringComparison.Ordinal);
+            Assert.Contains("IPV6_PROBE=BLOCKED", liveWhitelistReport, StringComparison.Ordinal);
+            Assert.Contains("IPV6_LINKLOCAL_PROBE=BLOCKED", liveWhitelistReport, StringComparison.Ordinal);
+            Assert.Contains("INTERNET_DNS=OK", liveWhitelistReport, StringComparison.Ordinal);
+            Assert.Contains("INTERNET_HTTPS=OK", liveWhitelistReport, StringComparison.Ordinal);
+        }
+        finally
+        {
+            RunNetshFirewallRule($"advfirewall firewall delete rule name=\"{tempFirewallRuleName}\"");
+            await acceptCts.CancelAsync();
+            allowedListener.Stop();
+            blockedListener.Stop();
+            await Task.WhenAll(acceptAllowedTask, acceptBlockedTask);
+
+            if (activeVm is not null)
+            {
+                if (!string.IsNullOrWhiteSpace(activeVmId))
+                {
+                    try
+                    {
+                        await hcsManager.TerminateVmAsync(activeVm, cancellationToken: ct);
+                    }
+                    catch (HcsOperationException)
+                    {
+                    }
+                }
+
+                activeVm.Dispose();
+            }
+
+            TryDeleteDirectoryWithReadOnlyReset(tempRoot);
+        }
+    }
+
+    private static (string? HostLanIp, string? LanRouterIp) ResolvePhysicalHostLanAndRouterIpv4()
+    {
+        foreach (System.Net.NetworkInformation.NetworkInterface nic in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (nic.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up
+                || nic.NetworkInterfaceType is System.Net.NetworkInformation.NetworkInterfaceType.Loopback
+                    or System.Net.NetworkInformation.NetworkInterfaceType.Tunnel)
+            {
+                continue;
+            }
+
+            if (nic.Name.StartsWith("vEthernet", StringComparison.OrdinalIgnoreCase)
+                || nic.Description.Contains("Hyper-V", StringComparison.OrdinalIgnoreCase)
+                || nic.Description.Contains("Virtual", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            System.Net.NetworkInformation.IPInterfaceProperties props = nic.GetIPProperties();
+            IPAddress? gateway = props.GatewayAddresses
+                .Select(static g => g.Address)
+                .FirstOrDefault(static ip => ip.AddressFamily == AddressFamily.InterNetwork && !IPAddress.Any.Equals(ip));
+            if (gateway is null)
+            {
+                continue;
+            }
+
+            IPAddress? hostIp = props.UnicastAddresses
+                .Select(static u => u.Address)
+                .FirstOrDefault(static ip => ip.AddressFamily == AddressFamily.InterNetwork
+                    && !IPAddress.IsLoopback(ip)
+                    && !ip.ToString().StartsWith("169.254.", StringComparison.Ordinal));
+            if (hostIp is not null)
+            {
+                return (hostIp.ToString(), gateway.ToString());
+            }
+        }
+
+        return (null, null);
+    }
+
+    private static void RunNetshFirewallRule(string arguments)
+    {
+        try
+        {
+            using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = Path.Combine(Environment.SystemDirectory, "netsh.exe"),
+                Arguments = arguments,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            });
+            proc?.WaitForExit(10_000);
+        }
+        catch
+        {
+        }
+    }
+
+    private static async Task<string> RunGuestNetworkIsolationProbeAsync(
+        GuestControlClient guestClient,
+        Guid vmGuid,
+        string tempRoot,
+        string tag,
+        string hostLanIp,
+        string? lanRouterIp,
+        int allowedPort,
+        int blockedPort,
+        string targetGateway,
+        string peerGateway,
+        int adversarialSourcePort,
+        CancellationToken ct)
+    {
+        string guestScriptPath = $@"C:\Windows\Temp\sv-netiso-{tag}.ps1";
+        string guestReportPath = $@"C:\Windows\Temp\sv-netiso-{tag}.txt";
+        string guestDonePath = $@"C:\Windows\Temp\sv-netiso-{tag}.done";
+
+        string scriptContent = string.Create(
+            CultureInfo.InvariantCulture,
+            $$"""
+            $ErrorActionPreference = 'Continue'
+            $lines = [System.Collections.Generic.List[string]]::new()
+
+            function Test-Tcp([string]$ip, [int]$port, [int]$localPort) {
+                $client = $null
+                try {
+                    if ($localPort -gt 0) {
+                        $client = [System.Net.Sockets.TcpClient]::new([System.Net.IPEndPoint]::new([System.Net.IPAddress]::Any, $localPort))
+                    } else {
+                        $client = [System.Net.Sockets.TcpClient]::new()
+                    }
+                    $iar = $client.BeginConnect($ip, $port, $null, $null)
+                    if ($iar.AsyncWaitHandle.WaitOne(2500)) {
+                        $client.EndConnect($iar)
+                        return 'OK'
+                    }
+                    return 'BLOCKED'
+                } catch {
+                    return 'BLOCKED'
+                } finally {
+                    if ($client) { $client.Dispose() }
+                }
+            }
+
+            # Wait briefly for DHCP lease on fresh boot
+            for ($i = 0; $i -lt 15; $i++) {
+                $v4 = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' }
+                if ($v4) { break }
+                Start-Sleep -Milliseconds 500
+            }
+
+            $lines.Add('HOST_ALLOWED_PORT=' + (Test-Tcp '{{hostLanIp}}' {{allowedPort}} 0))
+            $lines.Add('HOST_BLOCKED_PORT=' + (Test-Tcp '{{hostLanIp}}' {{blockedPort}} 0))
+            $lines.Add('GATEWAY_BLOCKED_PORT=' + (Test-Tcp '{{targetGateway}}' {{blockedPort}} 0))
+            if ('{{lanRouterIp ?? string.Empty}}') {
+                $lines.Add('LAN_ROUTER=' + (Test-Tcp '{{lanRouterIp ?? string.Empty}}' 80 0))
+            }
+            if ({{adversarialSourcePort}} -gt 0) {
+                $lines.Add('ADVERSARIAL_SRC_PORT=' + (Test-Tcp '{{hostLanIp}}' {{blockedPort}} {{adversarialSourcePort}}))
+                $lines.Add('ADVERSARIAL_GATEWAY_PORT=' + (Test-Tcp '{{targetGateway}}' {{blockedPort}} {{adversarialSourcePort}}))
+                if ('{{lanRouterIp ?? string.Empty}}') {
+                    $lines.Add('ADVERSARIAL_LAN_ROUTER=' + (Test-Tcp '{{lanRouterIp ?? string.Empty}}' 80 {{adversarialSourcePort}}))
+                }
+            }
+            $lines.Add('PEER_GATEWAY=' + (Test-Tcp '{{peerGateway}}' 53 0))
+            $lines.Add('INTERNET_HTTPS=' + (Test-Tcp '1.1.1.1' 443 0))
+
+            try {
+                $dns = [System.Net.Dns]::GetHostAddresses('one.one.one.one')
+                $lines.Add('INTERNET_DNS=' + ($(if ($dns -and $dns.Count -gt 0) { 'OK' } else { 'FAIL' })))
+            } catch {
+                $lines.Add('INTERNET_DNS=FAIL')
+            }
+
+            try {
+                $v6 = [System.Net.Sockets.TcpClient]::new([System.Net.Sockets.AddressFamily]::InterNetworkV6)
+                $iar6 = $v6.BeginConnect('2606:4700:4700::1111', 443, $null, $null)
+                $v6Res = if ($iar6.AsyncWaitHandle.WaitOne(2000)) { $v6.EndConnect($iar6); 'OK' } else { 'BLOCKED' }
+                $v6.Dispose()
+                $lines.Add('IPV6_PROBE=' + $v6Res)
+            } catch {
+                $lines.Add('IPV6_PROBE=BLOCKED')
+            }
+
+            try {
+                $v6ll = [System.Net.Sockets.TcpClient]::new([System.Net.Sockets.AddressFamily]::InterNetworkV6)
+                $iar6ll = $v6ll.BeginConnect('fe80::1', 53, $null, $null)
+                $v6llRes = if ($iar6ll.AsyncWaitHandle.WaitOne(2000)) { $v6ll.EndConnect($iar6ll); 'OK' } else { 'BLOCKED' }
+                $v6ll.Dispose()
+                $lines.Add('IPV6_LINKLOCAL_PROBE=' + $v6llRes)
+            } catch {
+                $lines.Add('IPV6_LINKLOCAL_PROBE=BLOCKED')
+            }
+
+            Set-Content -LiteralPath '{{guestReportPath}}' -Value $lines -Encoding UTF8
+            Set-Content -LiteralPath '{{guestDonePath}}' -Value 'ok' -Encoding UTF8
+            """);
+
+        string hostScriptPath = Path.Combine(tempRoot, $"sv-netiso-{tag}.ps1");
+        string hostReportPath = Path.Combine(tempRoot, $"sv-netiso-{tag}.txt");
+        await File.WriteAllTextAsync(hostScriptPath, scriptContent, new UTF8Encoding(false), ct);
+        await guestClient.SendFileAsync(vmGuid, hostScriptPath, guestScriptPath, grantUserAccess: false, cancellationToken: ct);
+
+        GuestControlResponse launchResp = await guestClient.SendRequestAsync(
+            vmGuid,
+            new GuestControlRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: GuestControlCommands.LaunchProcess,
+                ExecutablePath: @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                Arguments: $"-NoProfile -ExecutionPolicy Bypass -File \"{guestScriptPath}\""),
+            TimeSpan.FromSeconds(30),
+            ct);
+        Assert.True(launchResp.Success, $"Failed to launch guest network isolation probe: {launchResp.ErrorMessage}");
+
+        DateTime deadline = DateTime.UtcNow.AddSeconds(60);
+        while (DateTime.UtcNow < deadline)
+        {
+            (bool exists, _) = await guestClient.CheckFileSha256Async(vmGuid, guestDonePath, ct);
+            if (exists)
+            {
+                break;
+            }
+
+            await Task.Delay(500, ct);
+        }
+
+        await guestClient.ReadFileAsync(vmGuid, guestReportPath, hostReportPath, deleteAfterRead: true, cancellationToken: ct);
+        return await File.ReadAllTextAsync(hostReportPath, ct);
     }
 
     public async ValueTask DisposeAsync()

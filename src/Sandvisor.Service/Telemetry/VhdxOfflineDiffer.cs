@@ -18,11 +18,24 @@ internal sealed class VhdxOfflineDiffer
     private const int MaxFileEvents = 5000;
     private const long MaxHashFileBytes = 64L * 1024 * 1024;
     private const long MaxTotalHashedBytes = 512L * 1024 * 1024;
+    private const long MaxCopiedInHashFileBytes = 512L * 1024 * 1024;
+    private const long MaxTotalCopiedInHashedBytes = 1024L * 1024 * 1024;
     private const int MaxScannedDirectories = 25_000;
+    private const int MaxQueuedPerRoot = 8_192;
+    private const int MaxSubdirsPerDirectory = 2_048;
     private const int MaxDirectoryDepth = 32;
     private const double ModifiedTimestampToleranceSeconds = 2.0;
 
-    private static readonly TimeSpan s_defaultScanTimeout = TimeSpan.FromSeconds(45);
+    private static readonly TimeSpan s_baselineScanTimeout = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan s_activeDiffScanTimeout = TimeSpan.FromSeconds(30);
+
+    private static readonly EnumerationOptions s_safeEnumOptions = new()
+    {
+        AttributesToSkip = FileAttributes.ReparsePoint,
+        IgnoreInaccessible = true,
+        RecurseSubdirectories = false,
+        ReturnSpecialDirectories = false,
+    };
 
     private static readonly string[] s_scanFolders =
     [
@@ -85,7 +98,7 @@ internal sealed class VhdxOfflineDiffer
         string? templateVhdxPath,
         DateTimeOffset createdAfterUtc,
         IReadOnlyList<string>? additionalExcludedPrefixes = null,
-        IReadOnlyDictionary<string, (long SizeBytes, DateTime LastWriteTimeUtc)>? copiedInBaselineFiles = null,
+        IReadOnlyDictionary<string, CopiedInBaselineEntry>? copiedInBaselineFiles = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(activeVhdxPath);
@@ -98,6 +111,8 @@ internal sealed class VhdxOfflineDiffer
 
         // Mount template and active VHDX sequentially (never simultaneously) because differencing disks
         // share identical GPT disk/partition GUIDs and simultaneous attachment causes Windows disk signature collisions.
+        // Give template baseline capture and active diffing independent bounded budgets so a template baseline
+        // timeout cleanly falls back to createdAfterUtc diffing instead of cancelling the active scan immediately.
         Dictionary<string, BaselineFileEntry>? baselineFiles = null;
         if (!string.IsNullOrWhiteSpace(templateVhdxPath))
         {
@@ -111,20 +126,24 @@ internal sealed class VhdxOfflineDiffer
                         .AttachAsync(fullTemplatePath, cancellationToken)
                         .ConfigureAwait(false);
 
+                    using var baselineTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    baselineTimeoutCts.CancelAfter(s_baselineScanTimeout);
+
                     baselineFiles = await Task.Run(
                         () => CaptureBaselineFiles(
                             templateMount.VolumeRootPath,
                             additionalExcludedPrefixes,
+                            baselineTimeoutCts.Token,
                             cancellationToken),
                         cancellationToken).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
                     throw;
                 }
-                catch (Exception ex) when (ex is IOException or TimeoutException or InvalidOperationException or System.ComponentModel.Win32Exception)
+                catch (Exception ex) when (ex is OperationCanceledException or IOException or TimeoutException or InvalidOperationException or System.ComponentModel.Win32Exception)
                 {
-                    // Fall back cleanly to createdAfterUtc comparison if the parent template cannot be attached.
+                    // Fall back cleanly to createdAfterUtc comparison if the parent template cannot be attached or timed out.
                     baselineFiles = null;
                 }
             }
@@ -134,6 +153,9 @@ internal sealed class VhdxOfflineDiffer
             .AttachAsync(fullActivePath, cancellationToken)
             .ConfigureAwait(false);
 
+        using var activeDiffTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        activeDiffTimeoutCts.CancelAfter(s_activeDiffScanTimeout);
+
         return await Task.Run(
             () => new OfflineDiffResult(DiffFiles(
                 activeMount.VolumeRootPath,
@@ -141,6 +163,7 @@ internal sealed class VhdxOfflineDiffer
                 createdAfterUtc,
                 additionalExcludedPrefixes,
                 copiedInBaselineFiles,
+                activeDiffTimeoutCts.Token,
                 cancellationToken)),
             cancellationToken).ConfigureAwait(false);
     }
@@ -165,15 +188,21 @@ internal sealed class VhdxOfflineDiffer
         string activeRootDir,
         DateTimeOffset createdAfterUtc,
         IReadOnlyList<string>? additionalExcludedPrefixes,
-        IReadOnlyDictionary<string, (long SizeBytes, DateTime LastWriteTimeUtc)>? copiedInBaselineFiles = null,
+        IReadOnlyDictionary<string, CopiedInBaselineEntry>? copiedInBaselineFiles = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(activeRootDir);
 
-        Dictionary<string, BaselineFileEntry>? baselineFiles =
-            !string.IsNullOrWhiteSpace(templateRootDir) && Directory.Exists(templateRootDir)
-                ? CaptureBaselineFiles(templateRootDir, additionalExcludedPrefixes, cancellationToken)
-                : null;
+        Dictionary<string, BaselineFileEntry>? baselineFiles = null;
+        if (!string.IsNullOrWhiteSpace(templateRootDir) && Directory.Exists(templateRootDir))
+        {
+            using var baselineTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            baselineTimeoutCts.CancelAfter(s_baselineScanTimeout);
+            baselineFiles = CaptureBaselineFiles(templateRootDir, additionalExcludedPrefixes, baselineTimeoutCts.Token, cancellationToken);
+        }
+
+        using var activeDiffTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        activeDiffTimeoutCts.CancelAfter(s_activeDiffScanTimeout);
 
         List<TelemetryFileEvent> files = DiffFiles(
             activeRootDir,
@@ -181,6 +210,7 @@ internal sealed class VhdxOfflineDiffer
             createdAfterUtc,
             additionalExcludedPrefixes,
             copiedInBaselineFiles,
+            activeDiffTimeoutCts.Token,
             cancellationToken);
 
         return new OfflineDiffResult(files);
@@ -315,18 +345,17 @@ internal sealed class VhdxOfflineDiffer
         return false;
     }
 
-    private static Dictionary<string, BaselineFileEntry> CaptureBaselineFiles(
+    private static Dictionary<string, BaselineFileEntry>? CaptureBaselineFiles(
         string rootDir,
         IReadOnlyList<string>? additionalExcludedPrefixes,
-        CancellationToken cancellationToken)
+        CancellationToken scanToken,
+        CancellationToken callerToken)
     {
         var baselineFiles = new Dictionary<string, BaselineFileEntry>(StringComparer.OrdinalIgnoreCase);
-        using var scanTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        scanTimeoutCts.CancelAfter(s_defaultScanTimeout);
 
         try
         {
-            EnumerateTargetFiles(
+            bool completedWithoutTruncation = EnumerateTargetFiles(
                 rootDir,
                 (relativePath, fileInfo) =>
                 {
@@ -335,14 +364,16 @@ internal sealed class VhdxOfflineDiffer
                     return true;
                 },
                 additionalExcludedPrefixes,
-                scanTimeoutCts.Token);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            // Bound baseline scan runtime on adversarial/deep guest trees and return partial baseline.
-        }
+                scanToken);
 
-        return baselineFiles;
+            // If baseline enumeration truncated on a cap, discard the partial baseline so DiffFiles
+            // safely falls back to createdAfterUtc instead of flagging unvisited baseline files as Created.
+            return completedWithoutTruncation ? baselineFiles : null;
+        }
+        catch (OperationCanceledException) when (!callerToken.IsCancellationRequested)
+        {
+            return null;
+        }
     }
 
     private static List<TelemetryFileEvent> DiffFiles(
@@ -350,20 +381,19 @@ internal sealed class VhdxOfflineDiffer
         Dictionary<string, BaselineFileEntry>? templateFiles,
         DateTimeOffset createdAfterUtc,
         IReadOnlyList<string>? additionalExcludedPrefixes,
-        IReadOnlyDictionary<string, (long SizeBytes, DateTime LastWriteTimeUtc)>? copiedInBaselineFiles,
-        CancellationToken cancellationToken)
+        IReadOnlyDictionary<string, CopiedInBaselineEntry>? copiedInBaselineFiles,
+        CancellationToken scanToken,
+        CancellationToken callerToken)
     {
         List<TelemetryFileEvent> results = [];
         long sequence = 0;
         long totalHashedBytes = 0;
+        long totalCopiedInHashedBytes = 0;
         DateTime thresholdUtc = createdAfterUtc.UtcDateTime;
-
-        using var scanTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        scanTimeoutCts.CancelAfter(s_defaultScanTimeout);
 
         try
         {
-            EnumerateTargetFiles(
+            _ = EnumerateTargetFiles(
                 activeRootDir,
                 (relativePath, fileInfo) =>
                 {
@@ -374,19 +404,55 @@ internal sealed class VhdxOfflineDiffer
 
                     string guestPath = ToGuestPath(relativePath);
                     string? action = null;
+                    string? precomputedSha256 = null;
+                    bool isSparse = (fileInfo.Attributes & FileAttributes.SparseFile) != 0;
 
                     // Filter unmodified host-copied input files from offline artifacts while still reporting
-                    // copied-in files that processes inside the sandbox subsequently modified.
+                    // copied-in files that processes inside the sandbox subsequently modified (including
+                    // same-size/same-mtime in-place tampering detected via SHA-256).
                     if (copiedInBaselineFiles is not null
-                        && copiedInBaselineFiles.TryGetValue(guestPath, out (long SizeBytes, DateTime LastWriteTimeUtc) copiedEntry))
+                        && copiedInBaselineFiles.TryGetValue(guestPath, out CopiedInBaselineEntry copiedEntry))
                     {
-                        if (fileInfo.Length == copiedEntry.SizeBytes
-                            && Math.Abs((fileInfo.LastWriteTimeUtc - copiedEntry.LastWriteTimeUtc).TotalSeconds) <= ModifiedTimestampToleranceSeconds)
+                        if (!string.IsNullOrWhiteSpace(copiedEntry.Sha256))
                         {
-                            return true;
-                        }
+                            if (isSparse || fileInfo.Length != copiedEntry.SizeBytes)
+                            {
+                                action = "Modified";
+                            }
+                            else if (fileInfo.Length <= MaxCopiedInHashFileBytes
+                                && totalCopiedInHashedBytes <= MaxTotalCopiedInHashedBytes - fileInfo.Length)
+                            {
+                                precomputedSha256 = TryComputeFileSha256Hex(
+                                    fileInfo.FullName,
+                                    MaxCopiedInHashFileBytes,
+                                    scanToken,
+                                    out long copiedHashedBytes);
+                                totalCopiedInHashedBytes += copiedHashedBytes;
 
-                        action = "Modified";
+                                if (precomputedSha256 is not null
+                                    && string.Equals(precomputedSha256, copiedEntry.Sha256, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    return true;
+                                }
+
+                                action = "Modified";
+                            }
+                            else
+                            {
+                                // Fail closed to Modified when copied-in file exceeds verification hash budget.
+                                action = "Modified";
+                            }
+                        }
+                        else
+                        {
+                            if (fileInfo.Length == copiedEntry.SizeBytes
+                                && Math.Abs((fileInfo.LastWriteTimeUtc - copiedEntry.LastWriteTimeUtc).TotalSeconds) <= ModifiedTimestampToleranceSeconds)
+                            {
+                                return true;
+                            }
+
+                            action = "Modified";
+                        }
                     }
                     else if (templateFiles is not null)
                     {
@@ -417,14 +483,18 @@ internal sealed class VhdxOfflineDiffer
                         return true;
                     }
 
-                    string? sha256 = null;
-                    bool isSparse = (fileInfo.Attributes & FileAttributes.SparseFile) != 0;
-                    if (!isSparse
+                    string? sha256 = precomputedSha256;
+                    if (sha256 is null
+                        && !isSparse
                         && fileInfo.Length >= 0
                         && fileInfo.Length <= MaxHashFileBytes
                         && totalHashedBytes + fileInfo.Length <= MaxTotalHashedBytes)
                     {
-                        sha256 = TryComputeFileSha256Hex(fileInfo.FullName, MaxHashFileBytes, out long hashedBytes);
+                        sha256 = TryComputeFileSha256Hex(
+                            fileInfo.FullName,
+                            MaxHashFileBytes,
+                            scanToken,
+                            out long hashedBytes);
                         totalHashedBytes += hashedBytes;
                     }
 
@@ -444,9 +514,9 @@ internal sealed class VhdxOfflineDiffer
                     return results.Count < MaxFileEvents;
                 },
                 additionalExcludedPrefixes,
-                scanTimeoutCts.Token);
+                scanToken);
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (!callerToken.IsCancellationRequested)
         {
             // Bound offline diff runtime on pathological guest directory trees and return events collected so far.
         }
@@ -454,23 +524,18 @@ internal sealed class VhdxOfflineDiffer
         return results;
     }
 
-    private static void EnumerateTargetFiles(
+    private static bool EnumerateTargetFiles(
         string volumeRoot,
         Func<string, FileInfo, bool> onFile,
         IReadOnlyList<string>? additionalExcludedPrefixes,
         CancellationToken cancellationToken)
     {
         string normalizedRoot = Path.TrimEndingDirectorySeparator(volumeRoot);
-        int scannedDirectories = 0;
+        var rootQueues = new List<Queue<(string DirPath, int Depth)>>(s_scanFolders.Length);
 
         for (int i = 0; i < s_scanFolders.Length; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (scannedDirectories >= MaxScannedDirectories)
-            {
-                return;
-            }
-
             if (ContainsReparsePointInRelativePath(volumeRoot, s_scanFolders[i]))
             {
                 continue;
@@ -482,18 +547,33 @@ internal sealed class VhdxOfflineDiffer
                 continue;
             }
 
-            var pendingDirs = new Stack<(string DirPath, int Depth)>();
-            pendingDirs.Push((folderPath, 0));
+            var queue = new Queue<(string DirPath, int Depth)>();
+            queue.Enqueue((folderPath, 0));
+            rootQueues.Add(queue);
+        }
 
-            while (pendingDirs.Count > 0)
+        int scannedDirectories = 0;
+        bool truncated = false;
+
+        while (true)
+        {
+            bool anyDequeued = false;
+            for (int q = 0; q < rootQueues.Count; q++)
             {
+                Queue<(string DirPath, int Depth)> queue = rootQueues[q];
+                if (queue.Count == 0)
+                {
+                    continue;
+                }
+
+                anyDequeued = true;
                 cancellationToken.ThrowIfCancellationRequested();
                 if (scannedDirectories >= MaxScannedDirectories)
                 {
-                    return;
+                    return false;
                 }
 
-                (string currentDir, int currentDepth) = pendingDirs.Pop();
+                (string currentDir, int currentDepth) = queue.Dequeue();
                 scannedDirectories++;
 
                 try
@@ -515,7 +595,7 @@ internal sealed class VhdxOfflineDiffer
 
                 try
                 {
-                    foreach (string filePath in Directory.EnumerateFiles(currentDir))
+                    foreach (string filePath in Directory.EnumerateFiles(currentDir, "*", s_safeEnumOptions))
                     {
                         cancellationToken.ThrowIfCancellationRequested();
 
@@ -535,7 +615,7 @@ internal sealed class VhdxOfflineDiffer
 
                             if (!onFile(relativePath, fileInfo))
                             {
-                                return;
+                                return !truncated;
                             }
                         }
                         catch (IOException)
@@ -550,15 +630,25 @@ internal sealed class VhdxOfflineDiffer
 
                     if (currentDepth < MaxDirectoryDepth)
                     {
-                        foreach (string subDir in Directory.EnumerateDirectories(currentDir))
+                        int childSubdirs = 0;
+                        foreach (string subDir in Directory.EnumerateDirectories(currentDir, "*", s_safeEnumOptions))
                         {
+                            cancellationToken.ThrowIfCancellationRequested();
+
                             string relativeSubDir = Path.GetRelativePath(normalizedRoot, subDir);
                             if (ShouldSkipRelativePath(relativeSubDir + @"\", additionalExcludedPrefixes))
                             {
                                 continue;
                             }
 
-                            pendingDirs.Push((subDir, currentDepth + 1));
+                            if (childSubdirs >= MaxSubdirsPerDirectory || queue.Count >= MaxQueuedPerRoot)
+                            {
+                                truncated = true;
+                                break;
+                            }
+
+                            childSubdirs++;
+                            queue.Enqueue((subDir, currentDepth + 1));
                         }
                     }
                 }
@@ -571,7 +661,14 @@ internal sealed class VhdxOfflineDiffer
                     // Skip protected directories.
                 }
             }
+
+            if (!anyDequeued)
+            {
+                break;
+            }
         }
+
+        return !truncated;
     }
 
     private static string ToGuestPath(string relativePath)
@@ -579,7 +676,11 @@ internal sealed class VhdxOfflineDiffer
         return @"C:\" + relativePath.Replace('/', '\\').TrimStart('\\');
     }
 
-    private static string? TryComputeFileSha256Hex(string filePath, long maxBytes, out long bytesReadTotal)
+    private static string? TryComputeFileSha256Hex(
+        string filePath,
+        long maxBytes,
+        CancellationToken cancellationToken,
+        out long bytesReadTotal)
     {
         bytesReadTotal = 0;
         try
@@ -595,6 +696,7 @@ internal sealed class VhdxOfflineDiffer
             byte[] buffer = new byte[65536];
             while (true)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 int read = stream.Read(buffer, 0, buffer.Length);
                 if (read <= 0)
                 {

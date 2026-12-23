@@ -123,6 +123,7 @@ public static class IpcErrorCodes
     public const string InvalidArgument = "InvalidArgument";
     public const string Conflict = "Conflict";
     public const string Timeout = "Timeout";
+    public const string PayloadTooLarge = "PayloadTooLarge";
 }
 
 public static class GuestControlCommands

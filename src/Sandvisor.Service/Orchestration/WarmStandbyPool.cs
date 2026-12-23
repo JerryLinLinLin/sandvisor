@@ -1899,7 +1899,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                         _activityLog,
                         template.Id,
                         _logger,
-                        cancellationToken)
+                        ownerSid: null,
+                        cancellationToken: cancellationToken)
                     .ConfigureAwait(false);
 
                 string? guestAgentInstanceId = upgradeResult.AgentInstanceId;

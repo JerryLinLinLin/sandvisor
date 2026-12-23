@@ -72,6 +72,10 @@ internal sealed class SessionExecScope : IDisposable
 
 internal sealed class ActiveSandboxSession
 {
+    private static readonly TimeSpan s_agentRestartCooldown = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan s_agentRestartWindow = TimeSpan.FromMinutes(5);
+    private const int MaxAgentRestartsPerWindow = 5;
+
     private readonly Lock _stateLock = new();
     private readonly Lock _execLifetimeLock = new();
     private readonly List<HcsPlan9Share> _extraPlan9Shares = [];
@@ -82,11 +86,14 @@ internal sealed class ActiveSandboxSession
     private readonly HashSet<string> _deliveredDropPaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<string> _watchLaunchPaths = [];
     private readonly HashSet<string> _watchLaunchPathSet = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Queue<DateTimeOffset> _recentAgentRestartTimestamps = new();
     private readonly bool _canSaveVmState;
 
     private SandboxInstanceState _state;
     private GuestAgentHealth _agentHealth = GuestAgentHealth.Healthy;
     private string? _lastKnownAgentInstanceId;
+    private string? _lastAdmittedRestartInstanceId;
+    private DateTimeOffset? _lastAdmittedRestartUtc;
     private int _consecutiveProbeFailures;
     private bool _trackInteractiveShellChildren;
     private bool _hasPendingHardwareRestart;
@@ -140,7 +147,8 @@ internal sealed class ActiveSandboxSession
         BaseImageRecord? baseImage = null,
         SoftwareTemplateRecord? template = null,
         string? gpuDriverDiffVhdxPath = null,
-        string? guestUserProfilePath = null)
+        string? guestUserProfilePath = null,
+        DeviceRedirectionSettings? effectiveRedirection = null)
     {
         SandboxId = sandboxId;
         ComputeSystemId = computeSystemId;
@@ -155,6 +163,7 @@ internal sealed class ActiveSandboxSession
         RdpTunnel = rdpTunnel;
         NetworkEndpoint = networkEndpoint;
         _effectiveNetwork = effectiveNetwork;
+        EffectiveRedirection = effectiveRedirection ?? new DeviceRedirectionSettings();
         _vpnTunnelBridge = vpnTunnelBridge;
         _borderAccentHex = borderAccentHex;
         GuestUsername = guestUsername;
@@ -221,6 +230,8 @@ internal sealed class ActiveSandboxSession
     public LoopbackHvSocketTunnel RdpTunnel { get; }
 
     public HcnEndpointAllocation? NetworkEndpoint { get; }
+
+    public DeviceRedirectionSettings EffectiveRedirection { get; }
 
     public string GuestUsername { get; }
 
@@ -364,8 +375,56 @@ internal sealed class ActiveSandboxSession
         {
             lock (_stateLock)
             {
-                _lastKnownAgentInstanceId = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+                _lastKnownAgentInstanceId = GuestControlClient.TryNormalizeAgentInstanceId(value, out string? normalized)
+                    ? normalized
+                    : null;
             }
+        }
+    }
+
+    /// <summary>
+    /// Enforces a per-session GuestAgent restart rate limit shared across both the lifecycle watcher
+    /// and telemetry polling: first restart is immediate, subsequent restarts require a 15s cooldown
+    /// and at most 5 executed resyncs within any rolling 5-minute window.
+    /// </summary>
+    public bool TryConsumeAgentRestartBudget(string candidateInstanceId, DateTimeOffset? utcNow = null)
+    {
+        if (!GuestControlClient.TryNormalizeAgentInstanceId(candidateInstanceId, out string? normalized)
+            || string.IsNullOrEmpty(normalized))
+        {
+            return false;
+        }
+
+        DateTimeOffset now = utcNow ?? DateTimeOffset.UtcNow;
+        lock (_stateLock)
+        {
+            // If another subsystem (watcher vs telemetry poller) already admitted this exact instance
+            // transition, let the companion subsystem observe it without consuming a second slot.
+            if (string.Equals(_lastAdmittedRestartInstanceId, normalized, StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            if (_lastAdmittedRestartUtc.HasValue && (now - _lastAdmittedRestartUtc.Value) < s_agentRestartCooldown)
+            {
+                return false;
+            }
+
+            DateTimeOffset windowStart = now - s_agentRestartWindow;
+            while (_recentAgentRestartTimestamps.Count > 0 && _recentAgentRestartTimestamps.Peek() <= windowStart)
+            {
+                _recentAgentRestartTimestamps.Dequeue();
+            }
+
+            if (_recentAgentRestartTimestamps.Count >= MaxAgentRestartsPerWindow)
+            {
+                return false;
+            }
+
+            _recentAgentRestartTimestamps.Enqueue(now);
+            _lastAdmittedRestartUtc = now;
+            _lastAdmittedRestartInstanceId = normalized;
+            return true;
         }
     }
 
@@ -1042,7 +1101,8 @@ internal sealed class ActiveSandboxSession
                 ActiveSessionMounts: activeSessionMounts.Count > 0 ? activeSessionMounts : null,
                 GuestUserProfilePath: GuestUserProfilePath,
                 CopiedGuestPaths: _deliveredDropPaths.Count > 0 ? [.. _deliveredDropPaths] : null,
-                ActiveExecCount: _activeExecCount);
+                ActiveExecCount: _activeExecCount,
+                EffectiveRedirection: EffectiveRedirection);
         }
     }
 }

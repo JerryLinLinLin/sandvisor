@@ -776,6 +776,16 @@ internal sealed partial class SandboxStorageCoordinator
             return InvalidResourceIdResponse(requestId, incomingProfile.TemplateId.Trim());
         }
 
+        if (incomingProfile.Network is not null
+            && !WfpIsolationManager.TryValidateNetworkProfile(incomingProfile.Network, out string? networkError))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: networkError ?? "Invalid network profile configuration.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
         if (incomingProfile.SharedFolders is { Count: > 0 })
         {
             string? callerProfileDir = PipeSecurityHelper.TryResolveCallerUserProfileDirectory(caller);
@@ -889,7 +899,7 @@ internal sealed partial class SandboxStorageCoordinator
         {
             SandvisorStateDocument peekState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
             SandboxProfile? peekExisting = FindSandbox(peekState, sandboxId);
-            SoftwareTemplateRecord? peekTemplate = ResolveTemplate(peekState, incomingProfile.TemplateId);
+            SoftwareTemplateRecord? peekTemplate = ResolveTemplate(peekState, incomingProfile.TemplateId, caller.Sid);
             string? lockedTemplateId = peekTemplate?.Id ?? peekExisting?.TemplateId;
 
             SemaphoreSlim? templateLock = lockedTemplateId is not null ? _runtime.GetTemplateLock(lockedTemplateId) : null;
@@ -943,7 +953,7 @@ internal sealed partial class SandboxStorageCoordinator
                             ErrorCode: IpcErrorCodes.PreconditionFailed);
                     }
 
-                    SoftwareTemplateRecord? template = ResolveTemplate(state, incomingProfile.TemplateId);
+                    SoftwareTemplateRecord? template = ResolveTemplate(state, incomingProfile.TemplateId, caller.Sid);
                     if (template is null)
                     {
                         bool hasExplicitTemplate = !string.IsNullOrWhiteSpace(incomingProfile.TemplateId);
@@ -1087,6 +1097,7 @@ internal sealed partial class SandboxStorageCoordinator
                         activeVhdxPath = string.Empty;
                     }
 
+                    SandvisorGlobalSettings callerSettings = state.GetEffectiveSettingsForUser(caller.Sid);
                     SandboxProfile normalized = incomingProfile with
                     {
                         Id = sandboxId,
@@ -1096,7 +1107,7 @@ internal sealed partial class SandboxStorageCoordinator
                         SavedStateFilePath = resolvedSavedStatePath,
                         Snapshots = existing is not null ? existing.Snapshots : [],
                         BorderAccentHex = string.IsNullOrWhiteSpace(incomingProfile.BorderAccentHex)
-                            ? state.Settings.DefaultBorderAccentHex
+                            ? callerSettings.DefaultBorderAccentHex
                             : incomingProfile.BorderAccentHex.Trim(),
                         CreatedAtUtc = existing?.CreatedAtUtc ?? now,
                         LastUsedAtUtc = existing?.LastUsedAtUtc ?? now,
@@ -1856,6 +1867,15 @@ internal sealed partial class SandboxStorageCoordinator
             return InvalidResourceIdResponse(requestId, sandboxId);
         }
 
+        if (!WfpIsolationManager.TryValidateNetworkProfile(aclRequest.Network, out string? networkError))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: networkError ?? "Invalid network profile configuration.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
         SemaphoreSlim sandboxLock = _runtime.GetSandboxLock(sandboxId);
         await sandboxLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -2037,8 +2057,18 @@ internal sealed partial class SandboxStorageCoordinator
             EnableBehaviorMonitoring = incomingProfile.EnableBehaviorMonitoring
                 ?? runningSession.IsTelemetryEnabled,
             Network = incomingProfile.Network ?? runningSession.EffectiveNetwork,
+            Redirection = incomingProfile.Redirection ?? runningSession.EffectiveRedirection,
             SharedFolders = incomingProfile.SharedFolders ?? [],
         };
+
+        if (!WfpIsolationManager.TryValidateNetworkProfile(targetProfile.Network, out string? targetNetworkError))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: targetNetworkError ?? "Invalid network profile configuration.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
 
         List<string> liveApplied = [];
         List<string> ignoredRestartFields = [];
@@ -2131,7 +2161,7 @@ internal sealed partial class SandboxStorageCoordinator
             Resources: incomingProfile?.Resources ?? new ResourceQuotaSettings(),
             Gpu: incomingProfile?.Gpu ?? new GpuSettings(session.HasGpuPv ? GpuMode.Default : GpuMode.Disabled),
             Network: session.EffectiveNetwork,
-            Redirection: incomingProfile?.Redirection ?? new DeviceRedirectionSettings(),
+            Redirection: session.EffectiveRedirection,
             SharedFolders: activeSharedFolders,
             Snapshots: [],
             BorderAccentHex: session.BorderAccentHex,
@@ -2193,6 +2223,11 @@ internal sealed partial class SandboxStorageCoordinator
             }
 
             // 5. Hardware/VM-boot fields that require restart to take effect.
+            if (session.EffectiveRedirection != updatedProfile.Redirection)
+            {
+                restartRequiredFields.Add("Redirection");
+            }
+
             if (previousProfile is not null)
             {
                 if (previousProfile.Resources != updatedProfile.Resources)
@@ -2203,11 +2238,6 @@ internal sealed partial class SandboxStorageCoordinator
                 if (previousProfile.Gpu != updatedProfile.Gpu)
                 {
                     restartRequiredFields.Add("Gpu");
-                }
-
-                if (previousProfile.Redirection != updatedProfile.Redirection)
-                {
-                    restartRequiredFields.Add("Redirection");
                 }
 
                 if (previousProfile.LifecycleMode != updatedProfile.LifecycleMode)
@@ -2348,26 +2378,34 @@ internal sealed partial class SandboxStorageCoordinator
             return null;
         }
 
+        bool portMappingsChanged = !ArePortMappingsEqual(currentNetwork.PortMappings, nextNetwork.PortMappings);
         bool aclOrModeChanged = currentNetwork.Mode != nextNetwork.Mode
             || !AreWhitelistRulesEqual(currentNetwork.WhitelistRules, nextNetwork.WhitelistRules);
 
         if (aclOrModeChanged && currentNetwork.Mode != NetworkIsolationMode.Transparent)
         {
+            // Keep currently attached PortMappings unchanged during live HcnModifyEndpoint because
+            // Windows HCN rejects dynamic PortMapping mutations on attached ICS endpoints (0xC000000D);
+            // any PortMapping change is reported as restart-required below.
+            NetworkProfileConfig liveUpdateNetwork = portMappingsChanged
+                ? nextNetwork with { PortMappings = currentNetwork.PortMappings }
+                : nextNetwork;
+
             await _hcnNetworkManager.UpdateEndpointAclAsync(
                 session.NetworkEndpoint!.EndpointId,
-                nextNetwork,
+                liveUpdateNetwork,
                 cancellationToken).ConfigureAwait(false);
-            session.EffectiveNetwork = nextNetwork;
+            session.EffectiveNetwork = liveUpdateNetwork;
             liveApplied.Add("NetworkAcl");
             LogLiveNetworkAclApplied(
                 _logger,
                 session.SandboxId,
                 session.NetworkEndpoint.EndpointId,
-                nextNetwork.Mode,
-                nextNetwork.WhitelistRules?.Count ?? 0);
+                liveUpdateNetwork.Mode,
+                liveUpdateNetwork.WhitelistRules?.Count ?? 0);
         }
 
-        if (!ArePortMappingsEqual(currentNetwork.PortMappings, nextNetwork.PortMappings))
+        if (portMappingsChanged)
         {
             reportRestartNeeded(
                 SandvisorLocalizer.Format("ServiceErr.SettingsRestartWarning", "PortMappings"));
@@ -3410,7 +3448,10 @@ internal sealed partial class SandboxStorageCoordinator
         }
     }
 
-    private static SoftwareTemplateRecord? ResolveTemplate(SandvisorStateDocument state, string? requestedTemplateId)
+    private static SoftwareTemplateRecord? ResolveTemplate(
+        SandvisorStateDocument state,
+        string? requestedTemplateId,
+        string? callerSid = null)
     {
         if (!string.IsNullOrWhiteSpace(requestedTemplateId))
         {
@@ -3424,13 +3465,14 @@ internal sealed partial class SandboxStorageCoordinator
             return null;
         }
 
-        if (!string.IsNullOrWhiteSpace(state.Settings.DefaultTemplateId))
+        SandvisorGlobalSettings effectiveSettings = state.GetEffectiveSettingsForUser(callerSid);
+        if (!string.IsNullOrWhiteSpace(effectiveSettings.DefaultTemplateId))
         {
             for (int i = 0; i < compatibleSealed.Count; i++)
             {
                 if (string.Equals(
                     compatibleSealed[i].Id,
-                    state.Settings.DefaultTemplateId,
+                    effectiveSettings.DefaultTemplateId,
                     StringComparison.OrdinalIgnoreCase))
                 {
                     return compatibleSealed[i];

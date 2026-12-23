@@ -44,6 +44,7 @@ internal static partial class Program
         public async Task StartAsync(CancellationToken cancellationToken)
         {
             LogServiceStarting(_logger, _options.ConsoleMode, _options.DataRootPath, _options.PipeName);
+            _ipcServer.PreBindInitialPipe();
             await _orchestrator.InitializeAsync(cancellationToken).ConfigureAwait(false);
             _ipcServer.Start();
             LogServiceStarted(_logger, _options.PipeName);
@@ -111,7 +112,7 @@ internal static partial class Program
 
         _ = DirectoryAclHelper.EnsureAdminOnlyDirectoryAtomically(
             options.DataRootPath,
-            quarantineUntrustedExisting: false,
+            quarantineUntrustedExisting: true,
             takeOwnershipIfExistingRealDirectory: false);
 
         using var fileLoggerProvider = new RollingFileLoggerProvider(options.DataRootPath);

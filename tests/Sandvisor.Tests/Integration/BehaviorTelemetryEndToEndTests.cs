@@ -1110,14 +1110,14 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 Assert.True(migratedChild.IsAlive);
             }
 
-            // Inspect migrated SQLite table directly to confirm schema_version='3' (v1->v2->v3) and synthesized instance_key values.
+            // Inspect migrated SQLite table directly to confirm schema_version='4' (v1->v2->v3->v4) and synthesized instance_key values.
             using (var verifyConn = new SqliteConnection(legacyConnBuilder.ToString()))
             {
                 verifyConn.Open();
                 using (SqliteCommand verCmd = verifyConn.CreateCommand())
                 {
                     verCmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                    Assert.Equal("3", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                    Assert.Equal("4", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
                 }
 
                 Dictionary<int, string> keysByPid = [];
@@ -1320,7 +1320,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 cmd.ExecuteNonQuery();
             }
 
-            Dictionary<string, (long SizeBytes, DateTime LastWriteTimeUtc)> baseline;
+            Dictionary<string, CopiedInBaselineEntry> baseline;
             DateTime copiedTimestamp = new(2026, 6, 15, 12, 0, 0, DateTimeKind.Utc);
             byte[] unmodifiedBytes = "copied-in-unmodified-payload"u8.ToArray();
             byte[] modifiedInitialBytes = "copied-in-before-modification"u8.ToArray();
@@ -1353,7 +1353,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 verifyConn.Open();
                 using SqliteCommand verCmd = verifyConn.CreateCommand();
                 verCmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                Assert.Equal("3", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                Assert.Equal("4", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
             }
 
             // 2. Run VhdxOfflineDiffer with the copied_in_files baseline:
@@ -2167,6 +2167,324 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 liveChild.Dispose();
             }
 
+            SandboxTelemetryDatabase.DeleteDatabaseFiles(dbPath);
+            if (Directory.Exists(workspace))
+            {
+                try
+                {
+                    Directory.Delete(workspace, recursive: true);
+                }
+                catch (IOException)
+                {
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task SecurityAuditTelemetryQuotaCpDifferAndWatcherResilienceIntegration()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string workspace = Path.Combine(Path.GetTempPath(), $"SandvisorSecAuditTrack4_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+        string dbPath = Path.Combine(workspace, "telemetry-hardening.db");
+
+        try
+        {
+            // 1. F-03: Ingest text truncation, iterative deep tree (no stack overflow, depth <= 64),
+            //    CandidateTimelineIndex O(N log N) equivalence on >16 recycled PIDs, decoy-event quota defense, and BuildSnapshot budget.
+            DateTimeOffset baseTime = new(2026, 7, 1, 10, 0, 0, TimeSpan.Zero);
+            string hugePath = @"C:\Users\admin\" + new string('a', 5000) + ".exe";
+            string hugeCmdLine = new string('x', 8000);
+            string hugeValueData = new string('v', 8000);
+
+            using (var db = new SandboxTelemetryDatabase("sbx-track4", "Track 4 Box", dbPath, NullLogger.Instance))
+            {
+                var hugeBatch = new GuestTelemetryBatch(
+                    LastSequence: 2,
+                    Processes:
+                    [
+                        new TelemetryProcessRecord(
+                            ProcessId: 1001,
+                            ParentProcessId: 4,
+                            ImageName: new string('n', 500),
+                            ImagePath: hugePath,
+                            CommandLine: hugeCmdLine,
+                            StartedAtUtc: baseTime,
+                            ExitedAtUtc: null,
+                            ExitCode: null,
+                            IsAlive: true,
+                            IsTrackedRoot: true,
+                            Source: TelemetrySource.LiveKernel,
+                            ProcessStartKey: 1001UL,
+                            CreationMethod: new string('m', 120)),
+                    ],
+                    Files:
+                    [
+                        new TelemetryFileEvent(1, baseTime, new string('C', 100), hugePath, new string('p', 400), 1001, 64, null, true),
+                    ],
+                    Registry:
+                    [
+                        new TelemetryRegistryEvent(2, baseTime, "SetValue", @"HKCU\" + new string('k', 4000), new string('w', 400), hugeValueData, new string('p', 400), 1001, false),
+                    ],
+                    Network: [],
+                    AgentInstanceId: "agent-valid_01:ok");
+
+                db.MergeGuestBatch("Track 4 Box", hugeBatch, Guid.NewGuid());
+                SandboxTelemetrySnapshot snap = db.BuildSnapshot("Track 4 Box", isRunning: true, isMonitoringEnabled: true, canOfflineScan: false, afterSequence: null);
+                TelemetryProcessRecord proc = Assert.Single(snap.Processes);
+                Assert.True(proc.ImageName.Length <= 260);
+                Assert.True(proc.ImagePath!.Length <= 2048);
+                Assert.True(proc.CommandLine!.Length <= 4096);
+                Assert.True(proc.CreationMethod!.Length <= 64);
+                Assert.True(Assert.Single(snap.Files).Path.Length <= 2048);
+                TelemetryRegistryEvent reg = Assert.Single(snap.Registry);
+                Assert.True(reg.KeyPath.Length <= 2048);
+                Assert.True(reg.ValueData!.Length <= 4096);
+
+                // Spoofed-live processes + tiny decoy event cannot defeat rolling quota (prunes processes down to safety floor).
+                List<TelemetryProcessRecord> floodProcs = new(250);
+                for (int i = 0; i < 250; i++)
+                {
+                    floodProcs.Add(new TelemetryProcessRecord(
+                        ProcessId: 2000 + i,
+                        ParentProcessId: 1001,
+                        ImageName: $"proc{i}.exe",
+                        ImagePath: $@"C:\Apps\proc{i}.exe",
+                        CommandLine: new string('z', 3000),
+                        StartedAtUtc: baseTime.AddSeconds(i + 1),
+                        ExitedAtUtc: null,
+                        ExitCode: null,
+                        IsAlive: true,
+                        IsTrackedRoot: false,
+                        Source: TelemetrySource.LiveKernel,
+                        ProcessStartKey: (ulong)(20000 + i)));
+                }
+
+                db.MergeGuestBatch(
+                    "Track 4 Box",
+                    new GuestTelemetryBatch(3, floodProcs, [], [], [], AgentInstanceId: "agent-valid_01:ok"),
+                    Guid.Empty,
+                    maxStorageBytes: 64 * 1024);
+                db.EnforceRollingQuotaNow(maxStorageBytes: 64 * 1024);
+                TelemetrySummaryResponse postQuota = db.GetSummary("Track 4 Box", isRunning: true, isMonitoringEnabled: true, canOfflineScan: false);
+                Assert.True(postQuota.ProcessCount < 251, $"Expected spoofed-live process pruning below 251, got {postQuota.ProcessCount}");
+                Assert.True(postQuota.ProcessCount >= 100, $"Expected safety floor of 100 retained processes, got {postQuota.ProcessCount}");
+            }
+
+            // Iterative process tree handles 4,000-deep chain without StackOverflowException and clamps depth at 64.
+            var deepChain = new List<TelemetryProcessRecord>(4000);
+            for (int i = 0; i < 4000; i++)
+            {
+                deepChain.Add(new TelemetryProcessRecord(
+                    ProcessId: 100 + i,
+                    ParentProcessId: i == 0 ? 0 : 99 + i,
+                    ImageName: $"n{i}.exe",
+                    ImagePath: null,
+                    CommandLine: null,
+                    StartedAtUtc: baseTime.AddMilliseconds(i),
+                    ExitedAtUtc: null,
+                    ExitCode: null,
+                    IsAlive: true,
+                    IsTrackedRoot: i == 0,
+                    Source: TelemetrySource.LiveKernel,
+                    ProcessStartKey: (ulong)(1000 + i),
+                    ParentProcessStartKey: i == 0 ? 0UL : (ulong)(999 + i)));
+            }
+
+            List<(TelemetryProcessRecord Process, int Depth)> deepRows = SandboxTelemetryDatabase.BuildIndentedProcessRows(deepChain);
+            Assert.Equal(4000, deepRows.Count);
+            Assert.Equal(0, deepRows[0].Depth);
+            Assert.Equal(64, deepRows[^1].Depth);
+
+            // CandidateTimelineIndex (>16 recycled PIDs) preserves exact alive-at-spawn parent attribution.
+            var recycled = new List<TelemetryProcessRecord>();
+            for (int i = 0; i < 24; i++)
+            {
+                bool staysAliveLong = i == 10;
+                recycled.Add(new TelemetryProcessRecord(
+                    ProcessId: 777,
+                    ParentProcessId: 0,
+                    ImageName: $"recycled_{i}.exe",
+                    ImagePath: null,
+                    CommandLine: null,
+                    StartedAtUtc: baseTime.AddSeconds(i * 10),
+                    ExitedAtUtc: staysAliveLong ? baseTime.AddSeconds(500) : baseTime.AddSeconds(i * 10 + 1),
+                    ExitCode: 0,
+                    IsAlive: false,
+                    IsTrackedRoot: false,
+                    Source: TelemetrySource.LiveKernel,
+                    ProcessStartKey: (ulong)(77700 + i)));
+            }
+
+            // Spawn child at t=235s: PID 777 instance #23 exited at t=231s, whereas instance #10 was STILL alive until t=500s!
+            recycled.Add(new TelemetryProcessRecord(
+                ProcessId: 888,
+                ParentProcessId: 777,
+                ImageName: "child_of_10.exe",
+                ImagePath: null,
+                CommandLine: null,
+                StartedAtUtc: baseTime.AddSeconds(235),
+                ExitedAtUtc: null,
+                ExitCode: null,
+                IsAlive: true,
+                IsTrackedRoot: false,
+                Source: TelemetrySource.LiveKernel,
+                ProcessStartKey: 88800UL));
+
+            List<(TelemetryProcessRecord Process, int Depth)> recycledRows = SandboxTelemetryDatabase.BuildIndentedProcessRows(recycled);
+            int idxParent10 = recycledRows.FindIndex(static r => r.Process.ImageName == "recycled_10.exe");
+            int idxChild = recycledRows.FindIndex(static r => r.Process.ImageName == "child_of_10.exe");
+            Assert.Equal(idxParent10 + 1, idxChild);
+            Assert.Equal(1, recycledRows[idxChild].Depth);
+
+            // 2. F-04: AgentInstanceId/Version validation, restart rate limiter, and ActivityLogStore memory caps.
+            Assert.True(GuestControlClient.TryNormalizeAgentInstanceId("abc-123_45.67:89", out string? goodAgentId));
+            Assert.Equal("abc-123_45.67:89", goodAgentId);
+            Assert.False(GuestControlClient.TryNormalizeAgentInstanceId(new string('a', 129), out _));
+            Assert.False(GuestControlClient.TryNormalizeAgentInstanceId("bad\r\nid", out _));
+            Assert.True(GuestControlClient.TryNormalizeGuestAgentVersion("1.5.1-rc.1", out string? goodVer));
+            Assert.Equal("1.5.1-rc.1", goodVer);
+            Assert.False(GuestControlClient.TryNormalizeGuestAgentVersion("1.5.1 bad space", out _));
+            Assert.False(GuestControlClient.TryNormalizeGuestAgentVersion(new string('1', 65), out _));
+
+            using var dummyHcs = new SafeHcsSystemHandle();
+            await using var dummyTunnel = new LoopbackHvSocketTunnel(
+                static _ => Task.FromResult<Stream>(Stream.Null),
+                allowedProcessIds: [Environment.ProcessId]);
+            var limiterSession = new ActiveSandboxSession(
+                sandboxId: "sbx-rl",
+                computeSystemId: "vm-rl",
+                runtimeVmId: Guid.NewGuid(),
+                name: "RateLimit Box",
+                templateId: "tpl-1",
+                lifecycleMode: LifecycleMode.Ephemeral,
+                vhdxPath: Path.Combine(workspace, "rl.vhdx"),
+                vmgsPath: Path.Combine(workspace, "rl.vmgs"),
+                systemHandle: dummyHcs,
+                rdpTunnel: dummyTunnel,
+                networkEndpoint: null,
+                effectiveNetwork: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+                borderAccentHex: "#0066CC",
+                guestUsername: "admin",
+                protectedPasswordBase64: string.Empty,
+                ownerSid: "S-1-5-21-1-2-3-1001",
+                isTemplateMaintenance: false,
+                maintenanceTemplateId: null,
+                hasPlan9Device: false,
+                canSaveVmState: false,
+                initialProfileMounts: null,
+                initialExtraShares: null,
+                initialState: SandboxInstanceState.Running,
+                startedAtUtc: baseTime);
+
+            Assert.True(limiterSession.TryConsumeAgentRestartBudget("inst-1", baseTime));
+            Assert.True(limiterSession.TryConsumeAgentRestartBudget("inst-1", baseTime.AddSeconds(1))); // idempotent same ID
+            Assert.False(limiterSession.TryConsumeAgentRestartBudget("inst-2", baseTime.AddSeconds(5))); // <15s cooldown
+            Assert.True(limiterSession.TryConsumeAgentRestartBudget("inst-2", baseTime.AddSeconds(16)));
+            Assert.True(limiterSession.TryConsumeAgentRestartBudget("inst-3", baseTime.AddSeconds(32)));
+            Assert.True(limiterSession.TryConsumeAgentRestartBudget("inst-4", baseTime.AddSeconds(48)));
+            Assert.True(limiterSession.TryConsumeAgentRestartBudget("inst-5", baseTime.AddSeconds(64)));
+            Assert.False(limiterSession.TryConsumeAgentRestartBudget("inst-6", baseTime.AddSeconds(80))); // 5-in-5m cap reached
+            Assert.True(limiterSession.TryConsumeAgentRestartBudget("inst-6", baseTime.AddMinutes(5).AddSeconds(2))); // window expired
+
+            var activityStore = new ActivityLogStore(capacity: 500);
+            long opId = activityStore.StartOperation(ActivityCategory.System, new string('T', 600), new string('D', 2000), diagnosticTrace: new string('X', 8000));
+            activityStore.UpdateOperationProgress(opId, updatedDetail: new string('U', 2000), diagnosticTrace: new string('Y', 8000));
+            ActivityLogEntry cappedEntry = Assert.Single(activityStore.GetSnapshot());
+            Assert.Equal(256, cappedEntry.Title.Length);
+            Assert.Equal(1024, cappedEntry.Detail!.Length);
+            Assert.Equal(4096, cappedEntry.DiagnosticTrace!.Length);
+
+            // 3. F-10 & F-12: Canonical guest path resolution, strict relative entry validation, and ReceiveGuestResponseAsync wrapping.
+            Assert.True(SandboxExecCoordinator.TryResolveCanonicalGuestPath(
+                @"Desktop\report.txt",
+                @"C:\Users\admin",
+                excludedPrefixes: [@"C:\ProgramData\SandvisorAgent"],
+                out string resolvedRel,
+                out _,
+                out _));
+            Assert.Equal(@"C:\Users\admin\Desktop\report.txt", resolvedRel);
+            Assert.False(SandboxExecCoordinator.TryResolveCanonicalGuestPath(@"\\server\share\x", @"C:\Users\admin", null, out _, out _, out _));
+            Assert.False(SandboxExecCoordinator.TryResolveCanonicalGuestPath(@"C:\Users\admin\file.txt:ads", @"C:\Users\admin", null, out _, out _, out _));
+            Assert.False(SandboxExecCoordinator.TryResolveCanonicalGuestPath(@"C:relative.txt", @"C:\Users\admin", null, out _, out _, out _));
+            Assert.False(SandboxExecCoordinator.TryResolveCanonicalGuestPath(@"C:\ProgramData\SandvisorAgent\agent.exe", @"C:\Users\admin", [@"C:\ProgramData\SandvisorAgent"], out _, out _, out _));
+
+            Assert.Equal(" leading space.txt", SandboxExecCoordinator.ValidateRelativeEntryPath(" leading space.txt"));
+            Assert.Throws<UnauthorizedAccessException>(() => SandboxExecCoordinator.ValidateRelativeEntryPath("trailing "));
+            Assert.Throws<UnauthorizedAccessException>(() => SandboxExecCoordinator.ValidateRelativeEntryPath("trailing."));
+            Assert.Throws<UnauthorizedAccessException>(() => SandboxExecCoordinator.ValidateRelativeEntryPath("sub\\CON.txt"));
+            Assert.Throws<UnauthorizedAccessException>(() => SandboxExecCoordinator.ValidateRelativeEntryPath("sub\\NUL"));
+            Assert.Throws<UnauthorizedAccessException>(() => SandboxExecCoordinator.ValidateRelativeEntryPath(string.Join('\\', Enumerable.Repeat("d", 65))));
+
+            // Malformed JSON and oversized frame length prefix both convert to IOException inside ReceiveGuestResponseAsync.
+            byte[] badJsonPayload = "{not valid json"u8.ToArray();
+            using (var badJsonStream = new MemoryStream())
+            {
+                byte[] lenPrefix = new byte[4];
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(lenPrefix, badJsonPayload.Length);
+                badJsonStream.Write(lenPrefix);
+                badJsonStream.Write(badJsonPayload);
+                badJsonStream.Position = 0;
+                await Assert.ThrowsAsync<IOException>(() => GuestControlClient.ReceiveGuestResponseAsync(badJsonStream, ct));
+            }
+
+            using (var hugeFrameStream = new MemoryStream())
+            {
+                byte[] lenPrefix = new byte[4];
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(lenPrefix, IpcFraming.MaxFrameSizeBytes + 1024);
+                hugeFrameStream.Write(lenPrefix);
+                hugeFrameStream.Position = 0;
+                await Assert.ThrowsAsync<IOException>(() => GuestControlClient.ReceiveGuestResponseAsync(hugeFrameStream, ct));
+            }
+
+            // 4. F-15 Part 2 & F-11: Copied-in SHA-256 tamper detection (same size + same mtime) & round-robin BFS fairness.
+            string diffTemplateRoot = Path.Combine(workspace, "diff-tpl");
+            string diffActiveRoot = Path.Combine(workspace, "diff-active");
+            Directory.CreateDirectory(Path.Combine(diffTemplateRoot, "Users", "admin", "Desktop"));
+            Directory.CreateDirectory(Path.Combine(diffActiveRoot, "Users", "admin", "Desktop"));
+            Directory.CreateDirectory(Path.Combine(diffActiveRoot, "ProgramData", "AppOut"));
+
+            byte[] originalBytes = "AAAABBBBCCCCDDDD"u8.ToArray();
+            byte[] tamperedSameSizeBytes = "ZZZZYYYYXXXXWWWW"u8.ToArray();
+            string originalSha256 = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(originalBytes));
+            string tamperedSha256 = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(tamperedSameSizeBytes));
+            DateTime fixedMtime = new(2026, 7, 1, 12, 0, 0, DateTimeKind.Utc);
+
+            string untouchedFile = Path.Combine(diffActiveRoot, "Users", "admin", "Desktop", "clean.bin");
+            string tamperedFile = Path.Combine(diffActiveRoot, "Users", "admin", "Desktop", "tampered.bin");
+            string programDataArtifact = Path.Combine(diffActiveRoot, "ProgramData", "AppOut", "drop.txt");
+            await File.WriteAllBytesAsync(untouchedFile, originalBytes, ct);
+            await File.WriteAllBytesAsync(tamperedFile, tamperedSameSizeBytes, ct);
+            await File.WriteAllTextAsync(programDataArtifact, "artifact-in-programdata", ct);
+            File.SetLastWriteTimeUtc(untouchedFile, fixedMtime);
+            File.SetLastWriteTimeUtc(tamperedFile, fixedMtime);
+
+            var copiedBaseline = new Dictionary<string, CopiedInBaselineEntry>(StringComparer.OrdinalIgnoreCase)
+            {
+                [@"C:\Users\admin\Desktop\clean.bin"] = new CopiedInBaselineEntry(originalBytes.Length, fixedMtime, originalSha256),
+                [@"C:\Users\admin\Desktop\tampered.bin"] = new CopiedInBaselineEntry(originalBytes.Length, fixedMtime, originalSha256),
+            };
+
+            OfflineDiffResult diff = VhdxOfflineDiffer.DiffDirectories(
+                diffTemplateRoot,
+                diffActiveRoot,
+                createdAfterUtc: new DateTimeOffset(fixedMtime.AddHours(-1)),
+                additionalExcludedPrefixes: null,
+                copiedInBaselineFiles: copiedBaseline,
+                cancellationToken: ct);
+
+            Assert.DoesNotContain(diff.Files, f => string.Equals(f.Path, @"C:\Users\admin\Desktop\clean.bin", StringComparison.OrdinalIgnoreCase));
+            TelemetryFileEvent tamperedEvent = Assert.Single(diff.Files, f => string.Equals(f.Path, @"C:\Users\admin\Desktop\tampered.bin", StringComparison.OrdinalIgnoreCase));
+            Assert.Equal("Modified", tamperedEvent.Action);
+            Assert.Equal(tamperedSha256, tamperedEvent.Sha256);
+            Assert.Contains(diff.Files, f => string.Equals(f.Path, @"C:\ProgramData\AppOut\drop.txt", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
             SandboxTelemetryDatabase.DeleteDatabaseFiles(dbPath);
             if (Directory.Exists(workspace))
             {

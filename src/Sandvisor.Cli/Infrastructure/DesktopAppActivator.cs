@@ -18,7 +18,7 @@ internal static class DesktopAppActivator
     public static async Task<(bool Success, string? ErrorMessage)> LaunchOrActivateAsync(
         string[] arguments,
         CliRuntimeEnvironment env,
-        RollingDiagnosticLogger logger,
+        RollingDiagnosticLogger? logger,
         CancellationToken cancellationToken)
     {
         if (env.DesktopActivator is not null)
@@ -28,7 +28,7 @@ internal static class DesktopAppActivator
 
         if (await TryForwardToRunningAppAsync(arguments, logger, cancellationToken).ConfigureAwait(false))
         {
-            logger.Debug(CliLogCategory, "Forwarded activation arguments to existing Sandvisor.App instance.");
+            logger?.Debug(CliLogCategory, "Forwarded activation arguments to existing Sandvisor.App instance.");
             return (true, null);
         }
 
@@ -36,7 +36,7 @@ internal static class DesktopAppActivator
         if (appPath is null)
         {
             string message = "Sandvisor.App.exe not found next to sandvisor-cli.exe.";
-            logger.Warning(CliLogCategory, $"{message} (dir='{AppContext.BaseDirectory}').");
+            logger?.Warning(CliLogCategory, $"{message} (dir='{AppContext.BaseDirectory}').");
             return (false, message);
         }
 
@@ -51,7 +51,7 @@ internal static class DesktopAppActivator
             startInfo.ArgumentList.Add(startArgs[i]);
         }
 
-        logger.Debug(CliLogCategory, $"Starting desktop app '{appPath}' with {startArgs.Length} argument(s).");
+        logger?.Debug(CliLogCategory, $"Starting desktop app '{appPath}' with {startArgs.Length} argument(s).");
         try
         {
             _ = ForegroundWindowHelper.TryAllowAnySetForegroundWindow();
@@ -65,7 +65,7 @@ internal static class DesktopAppActivator
         }
         catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or IOException)
         {
-            logger.Warning(CliLogCategory, $"Failed to start desktop app '{appPath}'.", ex);
+            logger?.Warning(CliLogCategory, $"Failed to start desktop app '{appPath}'.", ex);
             return (false, $"Failed to start Sandvisor.App.exe: {ex.Message}");
         }
     }
@@ -152,7 +152,7 @@ internal static class DesktopAppActivator
 
     private static async Task<bool> TryForwardToRunningAppAsync(
         string[] arguments,
-        RollingDiagnosticLogger logger,
+        RollingDiagnosticLogger? logger,
         CancellationToken cancellationToken)
     {
         string currentUserSid;
@@ -162,7 +162,7 @@ internal static class DesktopAppActivator
         }
         catch (Win32Exception ex)
         {
-            logger.Warning(CliLogCategory, "Unable to query current user SID for app activation pipe.", ex);
+            logger?.Warning(CliLogCategory, "Unable to query current user SID for app activation pipe.", ex);
             return false;
         }
 
@@ -204,7 +204,7 @@ internal static class DesktopAppActivator
         }
         catch (UnauthorizedAccessException ex)
         {
-            logger.Warning(CliLogCategory, $"Access denied connecting to activation pipe '{activationPipeName}'.", ex);
+            logger?.Warning(CliLogCategory, $"Access denied connecting to activation pipe '{activationPipeName}'.", ex);
             return false;
         }
     }

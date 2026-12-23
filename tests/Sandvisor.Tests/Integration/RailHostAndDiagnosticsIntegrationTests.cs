@@ -64,7 +64,12 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
     private const uint WsPopup = 0x80000000u;
     private const uint WsVisible = 0x10000000u;
     private const uint WsExToolWindow = 0x00000080u;
+    private const uint WsExTopmost = 0x00000008u;
     private const uint WsExNoActivate = 0x08000000u;
+    private const int GwlExStyle = -20;
+    private const uint SwpNoSize = 0x0001u;
+    private const uint SwpNoMove = 0x0002u;
+    private const uint SwpNoActivate = 0x0010u;
     private const uint PmRemove = 0x0001u;
     private const int ErrorClassAlreadyExists = 1410;
     private const string CloakTestWindowClassName = "SandvisorCloakWinEventTestClass";
@@ -2085,6 +2090,296 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
     [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial nint GetModuleHandleW(string? lpModuleName);
+
+    [Fact]
+    public async Task RailAntiSpoofingTopmostZOrderAndManualClipboardSyncIntegration()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // 1. F-02: Live Win32 STA test verifying dynamic WS_EX_TOPMOST promotion/demotion AND live
+        //    GW_HWNDPREV relative Z-order recovery on repeated HWND_TOPMOST / HWND_TOP raises.
+        const uint gwHwndPrev = 3;
+        Exception? borderStaException = null;
+        bool initialOverlayTopmost = true;
+        bool initialOverlayAboveTarget = false;
+        bool promotedOverlayTopmost = false;
+        bool promotedOverlayAboveTarget = false;
+        bool repeatedTopmostOverlayAboveTarget = false;
+        bool demotedOverlayTopmost = true;
+        bool demotedOverlayAboveTarget = false;
+        bool raisedNormalOverlayAboveTarget = false;
+        bool topOfNonTopmostBandOverlayAboveTarget = false;
+
+        var borderStaThread = new Thread(() =>
+        {
+            nint targetHwnd = nint.Zero;
+            nint topmostBlockerHwnd = nint.Zero;
+            try
+            {
+                EnsureCloakTestWindowClassRegistered();
+                targetHwnd = CreateWindowExW(
+                    WsExToolWindow,
+                    CloakTestWindowClassName,
+                    "Windows Security",
+                    WsPopup | WsVisible,
+                    160,
+                    160,
+                    420,
+                    260,
+                    nint.Zero,
+                    nint.Zero,
+                    GetModuleHandleW(null),
+                    nint.Zero);
+                Assert.NotEqual(nint.Zero, targetHwnd);
+
+                // Create a topmost sibling so when targetHwnd is at the very top of the non-topmost band,
+                // GW_HWNDPREV points to a WS_EX_TOPMOST window (mirroring Windows Taskbar / Shell_TrayWnd).
+                topmostBlockerHwnd = CreateWindowExW(
+                    WsExToolWindow | WsExTopmost,
+                    CloakTestWindowClassName,
+                    "Topmost Reference",
+                    WsPopup | WsVisible,
+                    620,
+                    160,
+                    120,
+                    80,
+                    nint.Zero,
+                    nint.Zero,
+                    GetModuleHandleW(null),
+                    nint.Zero);
+                Assert.NotEqual(nint.Zero, topmostBlockerHwnd);
+
+                using var borderManager = new SandboxBorderManager();
+                borderManager.AttachBorder(targetHwnd, "sbx-topmost", "Untrusted Box", "#DC2626");
+                PumpWin32Messages(TimeSpan.FromMilliseconds(120));
+
+                Assert.True(borderManager.TryGetOverlayHandle(targetHwnd, out nint overlayHwnd));
+                Assert.True(IsWindow(overlayHwnd));
+                initialOverlayTopmost = ((uint)GetWindowLongPtrW(overlayHwnd, GwlExStyle) & WsExTopmost) != 0;
+                initialOverlayAboveTarget = GetWindow(targetHwnd, gwHwndPrev) == overlayHwnd;
+
+                // Promote target window to WS_EX_TOPMOST -> overlay MUST promote and stay directly above target.
+                Assert.True(SetWindowPos(targetHwnd, (nint)(-1), 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate));
+                WaitForWin32Condition(
+                    () => ((uint)GetWindowLongPtrW(overlayHwnd, GwlExStyle) & WsExTopmost) != 0
+                        && GetWindow(targetHwnd, gwHwndPrev) == overlayHwnd,
+                    TimeSpan.FromSeconds(2));
+                promotedOverlayTopmost = ((uint)GetWindowLongPtrW(overlayHwnd, GwlExStyle) & WsExTopmost) != 0;
+                promotedOverlayAboveTarget = GetWindow(targetHwnd, gwHwndPrev) == overlayHwnd;
+
+                // Repeat HWND_TOPMOST on target (attempting to jump above its own overlay) -> overlay MUST recover above target.
+                Assert.True(SetWindowPos(targetHwnd, (nint)(-1), 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate));
+                WaitForWin32Condition(
+                    () => GetWindow(targetHwnd, gwHwndPrev) == overlayHwnd,
+                    TimeSpan.FromSeconds(2));
+                repeatedTopmostOverlayAboveTarget = GetWindow(targetHwnd, gwHwndPrev) == overlayHwnd;
+
+                // Demote target window back to HWND_NOTOPMOST -> overlay MUST demote cleanly and stay directly above target.
+                Assert.True(SetWindowPos(targetHwnd, (nint)(-2), 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate));
+                WaitForWin32Condition(
+                    () => ((uint)GetWindowLongPtrW(overlayHwnd, GwlExStyle) & WsExTopmost) == 0
+                        && GetWindow(targetHwnd, gwHwndPrev) == overlayHwnd,
+                    TimeSpan.FromSeconds(2));
+                demotedOverlayTopmost = ((uint)GetWindowLongPtrW(overlayHwnd, GwlExStyle) & WsExTopmost) != 0;
+                demotedOverlayAboveTarget = GetWindow(targetHwnd, gwHwndPrev) == overlayHwnd;
+
+                // Raise normal target window to HWND_TOP -> overlay MUST recover immediately above target.
+                Assert.True(SetWindowPos(targetHwnd, nint.Zero, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate));
+                WaitForWin32Condition(
+                    () => GetWindow(targetHwnd, gwHwndPrev) == overlayHwnd,
+                    TimeSpan.FromSeconds(2));
+                raisedNormalOverlayAboveTarget = GetWindow(targetHwnd, gwHwndPrev) == overlayHwnd;
+
+                // Place target directly below topmostBlockerHwnd (very top of non-topmost band, jumping above non-topmost overlay)
+                // -> ResolveZOrderAnchor returns HWND_TOP (NOT HWND_NOTOPMOST, which is a Win32 no-op on non-topmost windows).
+                Assert.True(SetWindowPos(targetHwnd, topmostBlockerHwnd, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate));
+                WaitForWin32Condition(
+                    () => GetWindow(targetHwnd, gwHwndPrev) == overlayHwnd,
+                    TimeSpan.FromSeconds(2));
+                topOfNonTopmostBandOverlayAboveTarget = GetWindow(targetHwnd, gwHwndPrev) == overlayHwnd;
+            }
+            catch (Exception ex)
+            {
+                borderStaException = ex;
+            }
+            finally
+            {
+                if (topmostBlockerHwnd != nint.Zero && IsWindow(topmostBlockerHwnd))
+                {
+                    _ = DestroyWindow(topmostBlockerHwnd);
+                }
+
+                if (targetHwnd != nint.Zero && IsWindow(targetHwnd))
+                {
+                    _ = DestroyWindow(targetHwnd);
+                }
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "Sandvisor.TopmostBorderTestSta",
+        };
+        borderStaThread.SetApartmentState(ApartmentState.STA);
+        borderStaThread.Start();
+
+        Assert.True(await Task.Run(() => borderStaThread.Join(TimeSpan.FromSeconds(10)), ct));
+        Assert.Null(borderStaException);
+        Assert.False(initialOverlayTopmost, "Initial overlay for a normal window should be non-topmost.");
+        Assert.True(initialOverlayAboveTarget, "Initial overlay must sit directly above target window.");
+        Assert.True(promotedOverlayTopmost, "Overlay MUST dynamically promote to WS_EX_TOPMOST when target promotes.");
+        Assert.True(promotedOverlayAboveTarget, "Promoted overlay MUST sit directly above target window.");
+        Assert.True(repeatedTopmostOverlayAboveTarget, "Overlay MUST recover above target after repeated HWND_TOPMOST raise.");
+        Assert.False(demotedOverlayTopmost, "Overlay MUST demote back to non-topmost when target demotes.");
+        Assert.True(demotedOverlayAboveTarget, "Demoted overlay MUST sit directly above target window.");
+        Assert.True(raisedNormalOverlayAboveTarget, "Overlay MUST recover above target after HWND_TOP raise.");
+        Assert.True(topOfNonTopmostBandOverlayAboveTarget, "Non-topmost overlay MUST recover above target at very top of non-topmost band.");
+
+        // 2. F-09 & F-05: Live STA NativeHiddenRailHost verification across BOTH RAIL (UseFullDesktopRdp=false)
+        //    and Full-Desktop (UseFullDesktopRdp=true): verifies IMsRdpClientNonScriptable7 QI + ManualClipboardSyncEnabled readback.
+        Exception? rdpStaException = null;
+        bool railManualSyncActive = false;
+        bool railManualSyncPropReadback = false;
+        bool railNonScriptable7Available = false;
+        bool desktopManualSyncActive = false;
+        bool desktopManualSyncPropReadback = false;
+        bool bidirManualSyncActive = true;
+        bool bidirManualSyncPropReadback = true;
+        bool disabledRedirectClipboard = true;
+
+        var rdpStaThread = new Thread(() =>
+        {
+            try
+            {
+                static RunningSandboxInfo MakeSandbox(bool fullDesktop, DeviceRedirectionSettings redirection) =>
+                    new(
+                        SandboxId: fullDesktop ? "sbx-rdp-desk" : "sbx-rdp-rail",
+                        ComputeSystemId: "vm-rdp-test",
+                        Name: "Clipboard Test",
+                        LifecycleMode: LifecycleMode.Ephemeral,
+                        State: SandboxInstanceState.Running,
+                        ActiveWindowCount: 0,
+                        ActiveProcessCount: 0,
+                        LocalRdpTunnelPort: 33890,
+                        BorderAccentHex: "#0066CC",
+                        GuestUsername: "admin",
+                        ProtectedPasswordBase64: null,
+                        StartedAtUtc: DateTimeOffset.UtcNow,
+                        UseFullDesktopRdp: fullDesktop,
+                        EffectiveRedirection: redirection);
+
+                var testDesktopSize = new VirtualDesktopSize(1920, 1080);
+
+                // (a) RAIL + HostToGuestOnly
+                using (var railHost = new NativeHiddenRailHost(sandboxId: "sbx-rdp-rail"))
+                {
+                    railHost.Start();
+                    IMsRdpClient10 client = railHost.Client!;
+                    railNonScriptable7Available = client is IMsRdpClientNonScriptable7;
+                    var oneWay = new DeviceRedirectionSettings(Clipboard: ClipboardMode.HostToGuestOnly);
+                    railManualSyncActive = RailSessionManager.ConfigureClientSettings(
+                        client,
+                        MakeSandbox(fullDesktop: false, oneWay),
+                        oneWay,
+                        "test-pass",
+                        testDesktopSize,
+                        96u);
+                    object? propVal = ((IMsRdpExtendedSettings)client).GetProperty(new BinaryString("ManualClipboardSyncEnabled"));
+                    railManualSyncPropReadback = propVal is true;
+                }
+
+                // (b) Full-Desktop + HostToGuestOnly
+                using (var deskHost = new NativeHiddenRailHost(sandboxId: "sbx-rdp-desk"))
+                {
+                    deskHost.Start();
+                    IMsRdpClient10 client = deskHost.Client!;
+                    var oneWay = new DeviceRedirectionSettings(Clipboard: ClipboardMode.HostToGuestOnly);
+                    desktopManualSyncActive = RailSessionManager.ConfigureClientSettings(
+                        client,
+                        MakeSandbox(fullDesktop: true, oneWay),
+                        oneWay,
+                        "test-pass",
+                        testDesktopSize,
+                        96u);
+                    object? propVal = ((IMsRdpExtendedSettings)client).GetProperty(new BinaryString("ManualClipboardSyncEnabled"));
+                    desktopManualSyncPropReadback = propVal is true;
+                }
+
+                // (c) Bidirectional -> ManualClipboardSyncEnabled explicitly false
+                using (var bidirHost = new NativeHiddenRailHost(sandboxId: "sbx-rdp-bidir"))
+                {
+                    bidirHost.Start();
+                    IMsRdpClient10 client = bidirHost.Client!;
+                    var bidir = new DeviceRedirectionSettings(Clipboard: ClipboardMode.Bidirectional);
+                    bidirManualSyncActive = RailSessionManager.ConfigureClientSettings(
+                        client,
+                        MakeSandbox(fullDesktop: false, bidir),
+                        bidir,
+                        "test-pass",
+                        testDesktopSize,
+                        96u);
+                    object? propVal = ((IMsRdpExtendedSettings)client).GetProperty(new BinaryString("ManualClipboardSyncEnabled"));
+                    bidirManualSyncPropReadback = propVal is true;
+                }
+
+                // (d) Disabled -> RedirectClipboard explicitly false
+                using (var disHost = new NativeHiddenRailHost(sandboxId: "sbx-rdp-dis"))
+                {
+                    disHost.Start();
+                    IMsRdpClient10 client = disHost.Client!;
+                    var disabled = new DeviceRedirectionSettings(Clipboard: ClipboardMode.Disabled);
+                    _ = RailSessionManager.ConfigureClientSettings(
+                        client,
+                        MakeSandbox(fullDesktop: false, disabled),
+                        disabled,
+                        "test-pass",
+                        testDesktopSize,
+                        96u);
+                    disabledRedirectClipboard = client.AdvancedSettings9.RedirectClipboard;
+                }
+            }
+            catch (Exception ex)
+            {
+                rdpStaException = ex;
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "Sandvisor.ManualClipboardSyncTestSta",
+        };
+        rdpStaThread.SetApartmentState(ApartmentState.STA);
+        rdpStaThread.Start();
+
+        Assert.True(await Task.Run(() => rdpStaThread.Join(TimeSpan.FromSeconds(15)), ct));
+        Assert.Null(rdpStaException);
+        Assert.True(railNonScriptable7Available, "Windows 11 mstscax.dll must support IMsRdpClientNonScriptable7.");
+        Assert.True(railManualSyncActive);
+        Assert.True(railManualSyncPropReadback);
+        Assert.True(desktopManualSyncActive);
+        Assert.True(desktopManualSyncPropReadback);
+        Assert.False(bidirManualSyncActive);
+        Assert.False(bidirManualSyncPropReadback);
+        Assert.False(disabledRedirectClipboard);
+    }
+
+    [LibraryImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial nint GetWindow(nint hWnd, uint uCmd);
+
+    [LibraryImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial nint GetWindowLongPtrW(nint hWnd, int nIndex);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetWindowPos(
+        nint hWnd,
+        nint hWndInsertAfter,
+        int x,
+        int y,
+        int cx,
+        int cy,
+        uint uFlags);
 
     [LibraryImport("dwmapi.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

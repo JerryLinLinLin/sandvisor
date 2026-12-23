@@ -13,6 +13,7 @@ using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
 using Sandvisor.Core.Updates;
 
@@ -422,14 +423,15 @@ internal sealed partial class TrayDaemonHost : IDisposable
         bool visualsChanged = false;
         if (!string.IsNullOrWhiteSpace(uiLanguage))
         {
-            SandvisorLocalizer.SetLanguage(uiLanguage);
-            ShellLanguageRegistryHelper.WriteConfiguredLanguage(uiLanguage);
+            string normalizedLanguage = SandvisorConfigStore.NormalizeUiLanguage(uiLanguage);
+            SandvisorLocalizer.SetLanguage(normalizedLanguage);
+            ShellLanguageRegistryHelper.WriteConfiguredLanguage(normalizedLanguage);
             visualsChanged = true;
         }
 
         if (!string.IsNullOrWhiteSpace(uiTheme))
         {
-            _currentUiTheme = uiTheme.Trim().ToLowerInvariant();
+            _currentUiTheme = SandvisorConfigStore.NormalizeUiTheme(uiTheme);
             _popupMenu.SetThemePreference(_currentUiTheme);
             _statusFlyout.SetThemePreference(_currentUiTheme);
             visualsChanged = true;
@@ -954,7 +956,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
         RunningSandboxInfo launched = response.LaunchedSandbox;
         if (launched.LocalRdpTunnelPort > 0)
         {
-            DeviceRedirectionSettings redirection = ResolveRedirectionForSandbox(sandboxId);
+            DeviceRedirectionSettings redirection = ResolveRedirectionForSandbox(launched);
             GuestLaunchDescriptor? cmd = launched.LaunchCommand;
             int graceSeconds = Volatile.Read(ref _gracePeriodSeconds);
 
@@ -1038,7 +1040,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
         if (response.LaunchedSandbox is { LocalRdpTunnelPort: > 0 } restarted)
         {
-            DeviceRedirectionSettings redirection = ResolveRedirectionForSandbox(sandboxId);
+            DeviceRedirectionSettings redirection = ResolveRedirectionForSandbox(restarted);
             GuestLaunchDescriptor? cmd = restarted.LaunchCommand;
             int graceSeconds = Volatile.Read(ref _gracePeriodSeconds);
 
@@ -1194,7 +1196,8 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
             if (launched.LocalRdpTunnelPort > 0)
             {
-                var redirection = new DeviceRedirectionSettings(Clipboard: state.Settings.DefaultClipboardMode);
+                DeviceRedirectionSettings redirection = launched.EffectiveRedirection
+                    ?? new DeviceRedirectionSettings(Clipboard: state.Settings.DefaultClipboardMode);
                 GuestLaunchDescriptor? cmd = launched.LaunchCommand;
                 int graceSeconds = Math.Clamp(state.Settings.ProcessExitGracePeriodSeconds, 10, 300);
 
@@ -1266,15 +1269,20 @@ internal sealed partial class TrayDaemonHost : IDisposable
         return null;
     }
 
-    private DeviceRedirectionSettings ResolveRedirectionForSandbox(string sandboxId)
+    private DeviceRedirectionSettings ResolveRedirectionForSandbox(RunningSandboxInfo sandbox)
     {
+        if (sandbox.EffectiveRedirection is not null)
+        {
+            return sandbox.EffectiveRedirection;
+        }
+
         lock (_flyoutStateLock)
         {
             if (_lastKnownState is { } state)
             {
                 for (int i = 0; i < state.Sandboxes.Count; i++)
                 {
-                    if (string.Equals(state.Sandboxes[i].Id, sandboxId, StringComparison.OrdinalIgnoreCase))
+                    if (string.Equals(state.Sandboxes[i].Id, sandbox.SandboxId, StringComparison.OrdinalIgnoreCase))
                     {
                         return state.Sandboxes[i].Redirection ?? new DeviceRedirectionSettings();
                     }
@@ -1382,8 +1390,8 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
         UpdateApplyLaunchResult result = await _updateCoordinator.TryLaunchStagedUpdateAsync(
             waitForPid: Environment.ProcessId,
-            language: SandvisorLocalizer.ConfiguredLanguage,
-            theme: _currentUiTheme,
+            language: SandvisorConfigStore.NormalizeUiLanguage(SandvisorLocalizer.ConfiguredLanguage),
+            theme: SandvisorConfigStore.NormalizeUiTheme(_currentUiTheme),
             relaunchUi: _bridgeServer.IsUiConnected,
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
@@ -2147,12 +2155,14 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
             case TrayBridgeCommands.ApplyUpdateAndShutdown:
             {
-                string effectiveLang = !string.IsNullOrWhiteSpace(request.UiLanguage)
-                    ? request.UiLanguage
-                    : SandvisorLocalizer.ConfiguredLanguage;
-                string effectiveTheme = !string.IsNullOrWhiteSpace(request.UiTheme)
-                    ? request.UiTheme
-                    : _currentUiTheme;
+                string effectiveLang = SandvisorConfigStore.NormalizeUiLanguage(
+                    !string.IsNullOrWhiteSpace(request.UiLanguage)
+                        ? request.UiLanguage
+                        : SandvisorLocalizer.ConfiguredLanguage);
+                string effectiveTheme = SandvisorConfigStore.NormalizeUiTheme(
+                    !string.IsNullOrWhiteSpace(request.UiTheme)
+                        ? request.UiTheme
+                        : _currentUiTheme);
 
                 UpdateApplyLaunchResult launchResult = await _updateCoordinator.TryLaunchStagedUpdateAsync(
                     waitForPid: Environment.ProcessId,
@@ -2707,7 +2717,8 @@ internal sealed partial class TrayDaemonHost : IDisposable
                     progressValue: 0.90,
                     valueStringOverride: "90%");
 
-                var redirection = new DeviceRedirectionSettings(Clipboard: state.Settings.DefaultClipboardMode);
+                DeviceRedirectionSettings redirection = launched.EffectiveRedirection
+                    ?? new DeviceRedirectionSettings(Clipboard: state.Settings.DefaultClipboardMode);
                 GuestLaunchDescriptor? cmd = launched.LaunchCommand;
                 int graceSeconds = Math.Clamp(state.Settings.ProcessExitGracePeriodSeconds, 10, 300);
                 bool shouldWaitForReady = !launched.UseFullDesktopRdp && cmd is not null;

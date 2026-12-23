@@ -14,8 +14,115 @@ public static class DirectoryAclHelper
     private const int MaxEnsureDirectoryAttempts = 2;
     private const int MinimumBinaryAclLength = 8;
 
+    private static readonly Lock s_privilegeScopeLock = new();
     private static readonly byte[] s_builtinAdministratorsSidBytes = CreateBuiltinAdministratorsSidBinaryForm();
     private static readonly byte[] s_emptyInheritableAclBytes = CreateEmptyInheritableAclBinaryForm();
+
+    private sealed class NoOpDisposable : IDisposable
+    {
+        public static readonly NoOpDisposable Instance = new();
+
+        public void Dispose()
+        {
+        }
+    }
+
+    private sealed unsafe class OwnershipPrivilegeScope : IDisposable
+    {
+        private readonly SafeKernelHandle? _tokenHandle;
+        private readonly TOKEN_PRIVILEGES[]? _previousStates;
+        private readonly int _previousCount;
+        private bool _disposed;
+
+        public OwnershipPrivilegeScope()
+        {
+            s_privilegeScopeLock.Enter();
+            try
+            {
+                nint currentProcess = PipeSecurityNative.GetCurrentProcess();
+                bool tokenOpened = PipeSecurityNative.OpenProcessTokenRaw(
+                    currentProcess,
+                    DirectoryAclNative.TokenAdjustPrivileges | PipeSecurityNative.TokenQuery,
+                    out SafeKernelHandle tokenHandle);
+
+                if (!tokenOpened || tokenHandle.IsInvalid)
+                {
+                    tokenHandle.Dispose();
+                    return;
+                }
+
+                _tokenHandle = tokenHandle;
+                var previousStates = new TOKEN_PRIVILEGES[3];
+                int count = 0;
+
+                if (TryEnablePrivilegeWithPrevious(tokenHandle, DirectoryAclNative.SeTakeOwnershipName, out TOKEN_PRIVILEGES prevTakeOwnership))
+                {
+                    previousStates[count++] = prevTakeOwnership;
+                }
+
+                if (TryEnablePrivilegeWithPrevious(tokenHandle, DirectoryAclNative.SeRestoreName, out TOKEN_PRIVILEGES prevRestore))
+                {
+                    previousStates[count++] = prevRestore;
+                }
+
+                if (TryEnablePrivilegeWithPrevious(tokenHandle, DirectoryAclNative.SeBackupName, out TOKEN_PRIVILEGES prevBackup))
+                {
+                    previousStates[count++] = prevBackup;
+                }
+
+                _previousStates = previousStates;
+                _previousCount = count;
+            }
+            catch
+            {
+                _tokenHandle?.Dispose();
+                s_privilegeScopeLock.Exit();
+                throw;
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            try
+            {
+                if (_tokenHandle is not null && !_tokenHandle.IsInvalid && _previousStates is not null)
+                {
+                    for (int i = _previousCount - 1; i >= 0; i--)
+                    {
+                        TOKEN_PRIVILEGES previous = _previousStates[i];
+                        if (previous.PrivilegeCount > 0)
+                        {
+                            _ = DirectoryAclNative.AdjustTokenPrivileges(
+                                _tokenHandle,
+                                disableAllPrivileges: false,
+                                in previous,
+                                bufferLength: 0,
+                                previousState: null,
+                                returnLength: null);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                _tokenHandle?.Dispose();
+                s_privilegeScopeLock.Exit();
+            }
+        }
+    }
+
+    internal static IDisposable AcquireOwnershipPrivilegeScope(bool isElevated)
+    {
+        return isElevated && PipeSecurityHelper.IsCurrentProcessElevatedAdmin()
+            ? new OwnershipPrivilegeScope()
+            : NoOpDisposable.Instance;
+    }
 
     public static byte[] CreateEmptyInheritableAclBinaryForm()
     {
@@ -131,30 +238,23 @@ public static class DirectoryAclHelper
         }
     }
 
-    public static bool TryEnableOwnershipPrivileges()
+    public static void VerifyAdminOnlyDirectoryRoot(string path)
     {
-        if (!PipeSecurityHelper.IsCurrentProcessElevatedAdmin())
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+
+        string fullPath = NormalizePathWithoutTrailingSeparator(Path.GetFullPath(path));
+        EnsureNoNameSurrogateReparsePointsInAncestors(fullPath);
+
+        if (!Directory.Exists(fullPath) || IsDirectoryReparsePoint(fullPath))
         {
-            return false;
+            throw new UnauthorizedAccessException(
+                $"Directory '{fullPath}' is missing or is a reparse point.");
         }
 
-        nint currentProcess = PipeSecurityNative.GetCurrentProcess();
-        bool tokenOpened = PipeSecurityNative.OpenProcessTokenRaw(
-            currentProcess,
-            DirectoryAclNative.TokenAdjustPrivileges | PipeSecurityNative.TokenQuery,
-            out SafeKernelHandle tokenHandle);
-
-        using (tokenHandle)
+        if (PipeSecurityHelper.IsCurrentProcessElevatedAdmin() && !IsOwnedByAdminOrSystem(fullPath))
         {
-            if (!tokenOpened || tokenHandle.IsInvalid)
-            {
-                return false;
-            }
-
-            bool takeOwnershipEnabled = TryEnablePrivilege(tokenHandle, DirectoryAclNative.SeTakeOwnershipName);
-            bool restoreEnabled = TryEnablePrivilege(tokenHandle, DirectoryAclNative.SeRestoreName);
-            bool backupEnabled = TryEnablePrivilege(tokenHandle, DirectoryAclNative.SeBackupName);
-            return takeOwnershipEnabled || restoreEnabled || backupEnabled;
+            throw new UnauthorizedAccessException(
+                $"Directory '{fullPath}' is not owned by SYSTEM or Administrators.");
         }
     }
 
@@ -176,6 +276,8 @@ public static class DirectoryAclHelper
             return null;
         }
 
+        EnsureNoNameSurrogateReparsePointsInAncestors(fullPath);
+
         string? quarantinedPath = null;
         for (int attempt = 0; attempt < MaxEnsureDirectoryAttempts; attempt++)
         {
@@ -193,9 +295,12 @@ public static class DirectoryAclHelper
                     {
                         try
                         {
-                            EnsureNoReparsePointsInReadableSubtree(fullPath, ignoreUnreadableDirectories: isElevated);
-                            TakeOwnershipAndApplySecurity(fullPath, CreateAdminSystemOnlyDirectorySecurity());
-                            HardenExistingSubtreeNoReparse(fullPath, isElevated);
+                            EnsureNoReparsePointsInReadableSubtree(fullPath);
+                            using (AcquireOwnershipPrivilegeScope(isElevated))
+                            {
+                                TakeOwnershipAndApplySecurity(fullPath, CreateAdminSystemOnlyDirectorySecurity());
+                                HardenExistingSubtreeNoReparse(fullPath, isElevated);
+                            }
 
                             if (Directory.Exists(fullPath)
                                 && !IsDirectoryReparsePoint(fullPath)
@@ -220,9 +325,12 @@ public static class DirectoryAclHelper
                     {
                         try
                         {
-                            EnsureNoReparsePointsInReadableSubtree(fullPath, ignoreUnreadableDirectories: isElevated);
-                            TakeOwnershipAndApplySecurity(fullPath, CreateAdminSystemOnlyDirectorySecurity());
-                            HardenExistingSubtreeNoReparse(fullPath, isElevated);
+                            EnsureNoReparsePointsInReadableSubtree(fullPath);
+                            using (AcquireOwnershipPrivilegeScope(isElevated))
+                            {
+                                TakeOwnershipAndApplySecurity(fullPath, CreateAdminSystemOnlyDirectorySecurity());
+                                HardenExistingSubtreeNoReparse(fullPath, isElevated);
+                            }
 
                             if (Directory.Exists(fullPath)
                                 && !IsDirectoryReparsePoint(fullPath)
@@ -298,7 +406,10 @@ public static class DirectoryAclHelper
                 {
                     try
                     {
-                        TakeOwnershipAndApplySecurity(fullPath, CreateAdminSystemOnlyDirectorySecurity());
+                        using (AcquireOwnershipPrivilegeScope(isElevated: true))
+                        {
+                            TakeOwnershipAndApplySecurity(fullPath, CreateAdminSystemOnlyDirectorySecurity());
+                        }
                     }
                     catch (ReparsePointDetectedException ex)
                     {
@@ -360,7 +471,7 @@ public static class DirectoryAclHelper
         HardenInstallDirectoryAclCore(installDir, recurseSubtree: true);
     }
 
-    public static void EnsureInstallReadableDirectoryRootAtomically(string path)
+    public static void EnsureInstallReadableDirectoryRootAtomically(string path, bool recurseSubtree = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
 
@@ -371,6 +482,8 @@ public static class DirectoryAclHelper
             Directory.CreateDirectory(fullPath);
             return;
         }
+
+        EnsureNoNameSurrogateReparsePointsInAncestors(fullPath);
 
         for (int attempt = 0; attempt < MaxEnsureDirectoryAttempts; attempt++)
         {
@@ -398,6 +511,12 @@ public static class DirectoryAclHelper
 
             if (!Directory.Exists(fullPath))
             {
+                string? parentDirectory = Path.GetDirectoryName(fullPath);
+                if (!string.IsNullOrEmpty(parentDirectory) && !Directory.Exists(parentDirectory))
+                {
+                    Directory.CreateDirectory(parentDirectory);
+                }
+
                 _ = FileSystemAclExtensions.CreateDirectory(CreateInstallDirectorySecurity(), fullPath);
             }
 
@@ -405,9 +524,10 @@ public static class DirectoryAclHelper
                 && !IsDirectoryReparsePoint(fullPath)
                 && IsOwnedByAdminOrSystem(fullPath))
             {
-                // Harden only the root directory so protected Admin-only subfolders (e.g. '.tmp')
-                // preserve their own protected DACL without any transient exposure window.
-                HardenInstallDirectoryAclCore(fullPath, recurseSubtree: false);
+                // Default recurseSubtree: false hardens only the root directory so protected
+                // Admin-only subfolders (e.g. 'SandvisorUpdates\.tmp') preserve their own DACL.
+                // Installers pass recurseSubtree: true to verify/harden the full install tree.
+                HardenInstallDirectoryAclCore(fullPath, recurseSubtree: recurseSubtree);
                 return;
             }
         }
@@ -421,6 +541,7 @@ public static class DirectoryAclHelper
         ArgumentException.ThrowIfNullOrWhiteSpace(installDir);
 
         string fullPath = NormalizePathWithoutTrailingSeparator(Path.GetFullPath(installDir));
+        EnsureNoNameSurrogateReparsePointsInAncestors(fullPath);
         if (IsDirectoryReparsePoint(fullPath))
         {
             throw new UnauthorizedAccessException(
@@ -437,14 +558,17 @@ public static class DirectoryAclHelper
         {
             if (recurseSubtree)
             {
-                EnsureNoReparsePointsInReadableSubtree(fullPath, ignoreUnreadableDirectories: true);
+                EnsureNoReparsePointsInReadableSubtree(fullPath);
             }
 
-            TakeOwnershipAndApplySecurity(fullPath, CreateInstallDirectorySecurity());
-
-            if (recurseSubtree)
+            using (AcquireOwnershipPrivilegeScope(isElevated: true))
             {
-                HardenExistingSubtreeNoReparse(fullPath, isElevated: true);
+                TakeOwnershipAndApplySecurity(fullPath, CreateInstallDirectorySecurity());
+
+                if (recurseSubtree)
+                {
+                    HardenExistingSubtreeNoReparse(fullPath, isElevated: true);
+                }
             }
         }
         catch (ReparsePointDetectedException ex)
@@ -461,6 +585,82 @@ public static class DirectoryAclHelper
         }
     }
 
+    private static unsafe void EnsureNoNameSurrogateReparsePointsInAncestors(string fullPath)
+    {
+        string? root = Path.GetPathRoot(fullPath);
+        string? current = Path.GetDirectoryName(fullPath);
+
+        while (!string.IsNullOrEmpty(current))
+        {
+            string normalized = NormalizePathWithoutTrailingSeparator(current);
+            if (!string.IsNullOrEmpty(root)
+                && string.Equals(
+                    normalized.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                    root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                break;
+            }
+
+            if (Directory.Exists(normalized))
+            {
+                FileAttributes attrs;
+                try
+                {
+                    attrs = File.GetAttributes(normalized);
+                }
+                catch (DirectoryNotFoundException)
+                {
+                    current = Path.GetDirectoryName(normalized);
+                    continue;
+                }
+                catch (FileNotFoundException)
+                {
+                    current = Path.GetDirectoryName(normalized);
+                    continue;
+                }
+
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
+                {
+                    using SafeFileHandle handle = PipeSecurityNative.CreateFileW(
+                        normalized,
+                        PipeSecurityNative.FileReadAttributes,
+                        PipeSecurityNative.FileShareRead | PipeSecurityNative.FileShareWrite | PipeSecurityNative.FileShareDelete,
+                        nint.Zero,
+                        PipeSecurityNative.OpenExisting,
+                        PipeSecurityNative.FileFlagBackupSemantics | DirectoryAclNative.FileFlagOpenReparsePoint,
+                        nint.Zero);
+
+                    if (handle.IsInvalid)
+                    {
+                        throw new UnauthorizedAccessException(
+                            $"Ancestor directory '{normalized}' is a reparse point that could not be verified.");
+                    }
+
+                    FILE_ATTRIBUTE_TAG_INFO tagInfo = default;
+                    if (!PipeSecurityNative.GetFileInformationByHandleEx(
+                            handle,
+                            PipeSecurityNative.FileAttributeTagInfoClass,
+                            &tagInfo,
+                            (uint)sizeof(FILE_ATTRIBUTE_TAG_INFO)))
+                    {
+                        throw new UnauthorizedAccessException(
+                            $"Ancestor directory '{normalized}' is a reparse point whose tag could not be verified.");
+                    }
+
+                    if ((tagInfo.FileAttributes & PipeSecurityNative.FileAttributeReparsePoint) != 0
+                        && !PipeSecurityHelper.IsSafeNonRedirectingFilterReparseTag(tagInfo.ReparseTag))
+                    {
+                        throw new UnauthorizedAccessException(
+                            $"Ancestor directory '{normalized}' is a name-surrogate or unsupported reparse point (0x{tagInfo.ReparseTag:X8}).");
+                    }
+                }
+            }
+
+            current = Path.GetDirectoryName(normalized);
+        }
+    }
+
     private static byte[] CreateBuiltinAdministratorsSidBinaryForm()
     {
         var adminSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
@@ -469,19 +669,23 @@ public static class DirectoryAclHelper
         return sidBytes;
     }
 
-    private static byte[] ExtractDaclBinaryForm(DirectorySecurity targetSecurity)
+    internal static byte[] ExtractDaclBinaryForm(FileSystemSecurity targetSecurity)
     {
         byte[] sdBytes = targetSecurity.GetSecurityDescriptorBinaryForm();
         var rawSd = new RawSecurityDescriptor(sdBytes, 0);
         RawAcl dacl = rawSd.DiscretionaryAcl
-            ?? throw new InvalidOperationException("Target DirectorySecurity did not contain a discretionary ACL.");
+            ?? throw new InvalidOperationException("Target FileSystemSecurity did not contain a discretionary ACL.");
         byte[] daclBytes = new byte[dacl.BinaryLength];
         dacl.GetBinaryForm(daclBytes, 0);
         return daclBytes;
     }
 
-    private static bool TryEnablePrivilege(SafeKernelHandle tokenHandle, string privilegeName)
+    private static unsafe bool TryEnablePrivilegeWithPrevious(
+        SafeKernelHandle tokenHandle,
+        string privilegeName,
+        out TOKEN_PRIVILEGES previousState)
     {
+        previousState = default;
         if (!DirectoryAclNative.LookupPrivilegeValueW(lpSystemName: null, privilegeName, out LUID luid))
         {
             return false;
@@ -497,24 +701,30 @@ public static class DirectoryAclHelper
             },
         };
 
+        TOKEN_PRIVILEGES previous = default;
+        uint returnLength = 0;
         if (!DirectoryAclNative.AdjustTokenPrivileges(
                 tokenHandle,
                 disableAllPrivileges: false,
                 in privileges,
-                bufferLength: 0,
-                previousState: nint.Zero,
-                returnLength: nint.Zero))
+                (uint)sizeof(TOKEN_PRIVILEGES),
+                &previous,
+                &returnLength))
         {
             return false;
         }
 
-        return Marshal.GetLastPInvokeError() == DirectoryAclNative.ErrorSuccess;
+        if (Marshal.GetLastPInvokeError() != DirectoryAclNative.ErrorSuccess)
+        {
+            return false;
+        }
+
+        previousState = previous;
+        return true;
     }
 
     private static void TakeOwnershipAndApplySecurity(string fullPath, DirectorySecurity targetSecurity)
     {
-        _ = TryEnableOwnershipPrivileges();
-
         byte[] daclBytes = ExtractDaclBinaryForm(targetSecurity);
         ApplySecurityByHandle(
             fullPath,
@@ -523,7 +733,7 @@ public static class DirectoryAclHelper
             protectDacl: true);
     }
 
-    private static void EnsureNoReparsePointsInReadableSubtree(string rootPath, bool ignoreUnreadableDirectories)
+    private static void EnsureNoReparsePointsInReadableSubtree(string rootPath)
     {
         string normalizedRoot = NormalizePathWithoutTrailingSeparator(Path.GetFullPath(rootPath));
         if (IsDirectoryReparsePoint(normalizedRoot))
@@ -543,9 +753,10 @@ public static class DirectoryAclHelper
             {
                 entries = Directory.EnumerateFileSystemEntries(currentDirectory);
             }
-            catch (UnauthorizedAccessException) when (ignoreUnreadableDirectories)
+            catch (UnauthorizedAccessException ex)
             {
-                continue;
+                throw new ReparsePointDetectedException(
+                    $"Refusing to adopt directory '{normalizedRoot}' because '{currentDirectory}' could not be enumerated: {ex.Message}");
             }
             catch (DirectoryNotFoundException)
             {
@@ -565,9 +776,10 @@ public static class DirectoryAclHelper
 
                     entry = enumerator.Current;
                 }
-                catch (UnauthorizedAccessException) when (ignoreUnreadableDirectories)
+                catch (UnauthorizedAccessException ex)
                 {
-                    break;
+                    throw new ReparsePointDetectedException(
+                        $"Refusing to adopt directory '{normalizedRoot}' because '{currentDirectory}' could not be enumerated: {ex.Message}");
                 }
                 catch (DirectoryNotFoundException)
                 {
@@ -587,9 +799,10 @@ public static class DirectoryAclHelper
                 {
                     continue;
                 }
-                catch (UnauthorizedAccessException) when (ignoreUnreadableDirectories)
+                catch (UnauthorizedAccessException ex)
                 {
-                    continue;
+                    throw new ReparsePointDetectedException(
+                        $"Refusing to adopt directory '{normalizedRoot}' because attributes of '{entry}' could not be inspected: {ex.Message}");
                 }
 
                 if ((attrs & FileAttributes.ReparsePoint) != 0)
@@ -613,11 +826,6 @@ public static class DirectoryAclHelper
         {
             throw new ReparsePointDetectedException(
                 $"Directory '{normalizedRoot}' is a reparse point and cannot be hardened in place.");
-        }
-
-        if (isElevated)
-        {
-            _ = TryEnableOwnershipPrivileges();
         }
 
         var pendingDirectories = new Queue<string>();
@@ -677,7 +885,7 @@ public static class DirectoryAclHelper
         }
     }
 
-    private static unsafe void ApplySecurityByHandle(
+    internal static unsafe void ApplySecurityByHandle(
         string fullPath,
         bool expectedIsDirectory,
         byte[] daclBytes,
@@ -1014,13 +1222,13 @@ internal static partial class DirectoryAclNative
     [LibraryImport(Advapi32Dll, EntryPoint = "AdjustTokenPrivileges", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    internal static partial bool AdjustTokenPrivileges(
+    internal static unsafe partial bool AdjustTokenPrivileges(
         SafeKernelHandle tokenHandle,
         [MarshalAs(UnmanagedType.Bool)] bool disableAllPrivileges,
         in TOKEN_PRIVILEGES newState,
         uint bufferLength,
-        nint previousState,
-        nint returnLength);
+        TOKEN_PRIVILEGES* previousState,
+        uint* returnLength);
 
     [LibraryImport(Advapi32Dll, EntryPoint = "SetSecurityInfo")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

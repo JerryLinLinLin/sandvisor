@@ -65,9 +65,10 @@ public sealed partial class UpdateStagingCoordinator : IDisposable
         }
         else
         {
-            bool serviceIsSigned = !string.IsNullOrWhiteSpace(_serviceExecutablePath)
-                && AuthenticodeVerifier.TryGetSignerThumbprint(_serviceExecutablePath) is not null;
-            _allowUnsignedDevOverride = !serviceIsSigned
+            // Fail closed: only allow unsigned dev override when the running binary is confirmed unsigned.
+            bool serviceIsSignedOrUnverified = !string.IsNullOrWhiteSpace(_serviceExecutablePath)
+                && AuthenticodeVerifier.GetBinarySignatureState(_serviceExecutablePath) != BinarySignatureState.ConfirmedUnsigned;
+            _allowUnsignedDevOverride = !serviceIsSignedOrUnverified
                 && string.Equals(
                     Environment.GetEnvironmentVariable(UpdateCoordinator.DevAllowUnsignedEnvVar),
                     "1",
@@ -245,7 +246,8 @@ public sealed partial class UpdateStagingCoordinator : IDisposable
                     titleKey: "Activity.ServiceUpdated",
                     titleArgs: [currDisplay],
                     detailKey: "Activity.ServiceUpdatedDetail",
-                    detailArgs: [prevDisplay, currDisplay]);
+                    detailArgs: [prevDisplay, currDisplay],
+                    isPublicSystemEvent: true);
             }
 
             if (!string.Equals(previousRaw, _currentServiceVersion, StringComparison.OrdinalIgnoreCase))

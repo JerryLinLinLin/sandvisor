@@ -161,6 +161,7 @@ internal sealed class TrayHostBridgeServer : IDisposable
     private readonly Func<int?>? _expectedClientPidProvider;
     private readonly string? _hostImagePath;
     private readonly string? _hostSignerThumbprint;
+    private readonly bool _hostSignatureVerificationFailed;
     private readonly CancellationTokenSource _shutdownCts = new();
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly Lock _clientLock = new();
@@ -193,11 +194,22 @@ internal sealed class TrayHostBridgeServer : IDisposable
         _requestHandler = requestHandler;
         _expectedClientPidProvider = expectedClientPidProvider;
         _hostImagePath = Environment.ProcessPath;
-        _hostSignerThumbprint = enforceAuthenticodeGate
+        if (enforceAuthenticodeGate
             && !string.IsNullOrWhiteSpace(_hostImagePath)
-            && string.Equals(Path.GetFileName(_hostImagePath), "Sandvisor.App.exe", StringComparison.OrdinalIgnoreCase)
-            ? AuthenticodeVerifier.TryGetSignerThumbprint(_hostImagePath)
-            : null;
+            && string.Equals(Path.GetFileName(_hostImagePath), "Sandvisor.App.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            BinarySignatureState selfState = AuthenticodeVerifier.GetBinarySignatureState(
+                _hostImagePath,
+                out string? selfThumbprint);
+            if (selfState == BinarySignatureState.VerifiedSigned)
+            {
+                _hostSignerThumbprint = selfThumbprint;
+            }
+            else if (selfState == BinarySignatureState.VerificationError)
+            {
+                _hostSignatureVerificationFailed = true;
+            }
+        }
         _orderedCommandTask = Task.Run(() => ProcessOrderedCommandsLoopAsync(_shutdownCts.Token));
         _acceptLoopTask = Task.Run(() => AcceptLoopAsync(_shutdownCts.Token));
     }
@@ -361,7 +373,8 @@ internal sealed class TrayHostBridgeServer : IDisposable
                     caller.ProcessImagePath,
                     _hostImagePath,
                     _hostSignerThumbprint,
-                    s_allowedBridgeClientExecutables);
+                    s_allowedBridgeClientExecutables,
+                    selfSignatureVerificationFailed: _hostSignatureVerificationFailed);
                 if (!gateAllowed)
                 {
                     AppDiagnostics.Warning(

@@ -89,7 +89,7 @@ internal static class MenuCommand
         {
             const string SkipMessage =
                 "Skipping Windows 11 modern context menu registration (unsigned local build or Sandvisor.ShellExt.msix not present).";
-            ctx.Logger.Info(CliLogCategory, $"{SkipMessage} (dir='{installDir}').");
+            ctx.Logger?.Info(CliLogCategory, $"{SkipMessage} (dir='{installDir}').");
 
             var skipDto = new CliMenuActionDto("install", AllUsers: false, Skipped: true, Message: SkipMessage);
             if (ctx.Output.IsJson)
@@ -113,7 +113,7 @@ internal static class MenuCommand
             string detail = string.IsNullOrWhiteSpace(errorMessage)
                 ? "Failed to register Windows 11 modern context menu package."
                 : errorMessage;
-            ctx.Logger.Warning(CliLogCategory, $"Modern context menu installation failed (dir='{installDir}'): {detail}");
+            ctx.Logger?.Warning(CliLogCategory, $"Modern context menu installation failed (dir='{installDir}'): {detail}");
             throw CliException.General(
                 "ContextMenuInstallFailed",
                 $"Failed to install Windows 11 modern context menu: {detail}",
@@ -121,7 +121,7 @@ internal static class MenuCommand
         }
 
         const string SuccessMessage = "Windows 11 modern Sandvisor context menu installed.";
-        ctx.Logger.Info(CliLogCategory, $"Installed Windows 11 modern context menu package from '{installDir}'.");
+        ctx.Logger?.Info(CliLogCategory, $"Installed Windows 11 modern context menu package from '{installDir}'.");
         var dto = new CliMenuActionDto("install", AllUsers: false, Skipped: false, Message: SuccessMessage);
 
         if (ctx.Output.IsJson)
@@ -170,7 +170,7 @@ internal static class MenuCommand
             string detail = string.IsNullOrWhiteSpace(errorMessage)
                 ? "Failed to remove Windows 11 modern context menu package."
                 : errorMessage;
-            ctx.Logger.Warning(CliLogCategory, $"Modern context menu uninstallation failed (allUsers={allUsers}): {detail}");
+            ctx.Logger?.Warning(CliLogCategory, $"Modern context menu uninstallation failed (allUsers={allUsers}): {detail}");
             throw CliException.General(
                 "ContextMenuUninstallFailed",
                 $"Failed to uninstall Windows 11 modern context menu: {detail}",
@@ -180,7 +180,7 @@ internal static class MenuCommand
         string msg = allUsers
             ? "Windows 11 modern Sandvisor context menu removed for all users."
             : "Windows 11 modern Sandvisor context menu removed.";
-        ctx.Logger.Info(CliLogCategory, $"Uninstalled Windows 11 modern context menu package (allUsers={allUsers}).");
+        ctx.Logger?.Info(CliLogCategory, $"Uninstalled Windows 11 modern context menu package (allUsers={allUsers}).");
         var dto = new CliMenuActionDto("uninstall", AllUsers: allUsers, Skipped: false, Message: msg);
 
         if (ctx.Output.IsJson)

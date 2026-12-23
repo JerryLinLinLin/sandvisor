@@ -519,17 +519,20 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
             Assert.False(string.IsNullOrWhiteSpace(statusStderr.ToString()));
         }
 
-        // 3. --grant-admin-session <pid> sends IpcCommandNames.GrantAdminSession with TargetProcessId.
+        // 3. --grant-admin-session <pid> sends IpcCommandNames.GrantAdminSession with TargetProcessId
+        //    and downgrades pipe impersonation to Identification so a hijacked pipe cannot impersonate an elevated admin token.
         const int TargetAppPid = 42424;
         string grantPipeName = $"Sandvisor.CliTest.Grant.{Guid.NewGuid():N}";
         IpcRequest? observedGrantRequest = null;
+        TokenImpersonationLevel? observedGrantImpersonationLevel = null;
 
         Task grantServerTask = RunSingleRequestMockPipeServerAsync(
             grantPipeName,
             currentUserSid,
-            (request, _) =>
+            (request, impersonationLevel) =>
             {
                 observedGrantRequest = request;
+                observedGrantImpersonationLevel = impersonationLevel;
                 return new IpcResponse(request.RequestId, Success: true, HasAdminAccess: true);
             },
             ct);
@@ -547,6 +550,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         Assert.NotNull(observedGrantRequest);
         Assert.Equal(IpcCommandNames.GrantAdminSession, observedGrantRequest.Command);
         Assert.Equal(TargetAppPid, observedGrantRequest.TargetProcessId);
+        Assert.Equal(TokenImpersonationLevel.Identification, observedGrantImpersonationLevel);
         Assert.True(string.IsNullOrEmpty(grantStderr.ToString()));
 
         // 4. --grant-admin-session failure returns exit code 5 and writes to stderr.
@@ -1544,48 +1548,67 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         Assert.Null(win10UninstallErr);
         Assert.Null(Registry.CurrentUser.OpenSubKey($@"{fakeWin10Classes}\Directory\shell\Sandvisor"));
 
-        // 6. InstallerEngine.SyncShellLanguagePreferenceFromState backfills HKCU from state.json and rejects junctions.
+        // 6. InstallerEngine.SyncShellLanguagePreferenceFromState backfills HKCU from state.json (respecting per-user overrides) and rejects junctions.
         Type installerEngineType = setupAssembly.GetType("Sandvisor.Setup.Engine.InstallerEngine", throwOnError: true)!;
         MethodInfo syncShellLanguageMethod = installerEngineType.GetMethod(
             "SyncShellLanguagePreferenceFromState",
             BindingFlags.NonPublic | BindingFlags.Static,
             binder: null,
-            types: [typeof(RegistryKey), typeof(string), typeof(string)],
+            types: [typeof(RegistryKey), typeof(string), typeof(string), typeof(string)],
             modifiers: null)!;
         Assert.NotNull(syncShellLanguageMethod);
 
         string fakeShellLangKeyPath = $@"{_testRegistryBasePath}\ShellLanguageBackfill";
         string emptyStateDir = Path.Combine(_tempRoot, "shell-lang-missing");
         Directory.CreateDirectory(emptyStateDir);
-        Assert.False((bool)InvokeUnwrapping(syncShellLanguageMethod, [Registry.CurrentUser, emptyStateDir, fakeShellLangKeyPath])!);
+        Assert.False((bool)InvokeUnwrapping(syncShellLanguageMethod, [Registry.CurrentUser, emptyStateDir, fakeShellLangKeyPath, null])!);
         Assert.Null(ShellLanguageRegistryHelper.TryReadConfiguredLanguage(Registry.CurrentUser, fakeShellLangKeyPath));
 
         string validStateDir = Path.Combine(_tempRoot, "shell-lang-valid");
         Directory.CreateDirectory(validStateDir);
+        const string UserOverrideSid = "S-1-5-21-1000000001-2000000002-3000000003-1077";
         var localizedState = new SandvisorStateDocument(
             SchemaVersion: SandvisorConfigStore.CurrentSchemaVersion,
-            Settings: new SandvisorGlobalSettings(DataRootPath: validStateDir, UiLanguage: "ja-JP"),
+            Settings: new SandvisorGlobalSettings(DataRootPath: validStateDir, UiLanguage: "ja-JP", ModernContextMenuInstalled: true),
             BaseImages: [],
             Templates: [],
-            Sandboxes: []);
+            Sandboxes: [],
+            UserSettings: new Dictionary<string, UserSettingsOverride>(StringComparer.OrdinalIgnoreCase)
+            {
+                [UserOverrideSid] = new UserSettingsOverride(UiLanguage: "zh-CN", ModernContextMenuInstalled: false),
+            });
         File.WriteAllText(
             Path.Combine(validStateDir, SandvisorConfigStore.StateFileName),
             JsonSerializer.Serialize(localizedState, SandvisorStateJsonContext.Default.SandvisorStateDocument));
 
-        Assert.True((bool)InvokeUnwrapping(syncShellLanguageMethod, [Registry.CurrentUser, validStateDir, fakeShellLangKeyPath])!);
+        Assert.True((bool)InvokeUnwrapping(syncShellLanguageMethod, [Registry.CurrentUser, validStateDir, fakeShellLangKeyPath, null])!);
         Assert.Equal("ja-JP", ShellLanguageRegistryHelper.TryReadConfiguredLanguage(Registry.CurrentUser, fakeShellLangKeyPath));
+
+        // Per-user override wins when targetUserSid matches UserSettings.
+        Assert.True((bool)InvokeUnwrapping(syncShellLanguageMethod, [Registry.CurrentUser, validStateDir, fakeShellLangKeyPath, UserOverrideSid])!);
+        Assert.Equal("zh-CN", ShellLanguageRegistryHelper.TryReadConfiguredLanguage(Registry.CurrentUser, fakeShellLangKeyPath));
+
+        MethodInfo readMenuPrefMethod = installerEngineType.GetMethod(
+            "ReadPersistedContextMenuPreference",
+            BindingFlags.NonPublic | BindingFlags.Static,
+            binder: null,
+            types: [typeof(IReadOnlyList<string>), typeof(string)],
+            modifiers: null)!;
+        Assert.NotNull(readMenuPrefMethod);
+        Assert.False((bool)InvokeUnwrapping(readMenuPrefMethod, [new[] { validStateDir }, UserOverrideSid])!);
+        Assert.True((bool)InvokeUnwrapping(readMenuPrefMethod, [new[] { validStateDir }, "S-1-5-21-1000000001-2000000002-3000000003-1099"])!);
 
         string corruptLangStateDir = Path.Combine(_tempRoot, "shell-lang-corrupt");
         Directory.CreateDirectory(corruptLangStateDir);
         File.WriteAllText(Path.Combine(corruptLangStateDir, SandvisorConfigStore.StateFileName), "{corrupt-json");
-        Assert.False((bool)InvokeUnwrapping(syncShellLanguageMethod, [Registry.CurrentUser, corruptLangStateDir, fakeShellLangKeyPath])!);
-        Assert.Equal("ja-JP", ShellLanguageRegistryHelper.TryReadConfiguredLanguage(Registry.CurrentUser, fakeShellLangKeyPath));
+        Assert.False((bool)InvokeUnwrapping(syncShellLanguageMethod, [Registry.CurrentUser, corruptLangStateDir, fakeShellLangKeyPath, null])!);
+        Assert.Equal("zh-CN", ShellLanguageRegistryHelper.TryReadConfiguredLanguage(Registry.CurrentUser, fakeShellLangKeyPath));
 
         string junctionStateDir = Path.Combine(_tempRoot, "shell-lang-junction");
         CreateNtfsJunction(junctionStateDir, validStateDir);
         _junctionPaths.Add(junctionStateDir);
         ShellLanguageRegistryHelper.Remove(Registry.CurrentUser, fakeShellLangKeyPath);
-        Assert.False((bool)InvokeUnwrapping(syncShellLanguageMethod, [Registry.CurrentUser, junctionStateDir, fakeShellLangKeyPath])!);
+        Assert.False((bool)InvokeUnwrapping(syncShellLanguageMethod, [Registry.CurrentUser, junctionStateDir, fakeShellLangKeyPath, null])!);
         Assert.Null(ShellLanguageRegistryHelper.TryReadConfiguredLanguage(Registry.CurrentUser, fakeShellLangKeyPath));
 
         // 7. Upgrade from legacy v1.5.0 root ShellExt layout cleanly removes stale root files and rolls back atomically.
@@ -1724,6 +1747,12 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         CallerIdentityInfo caller = PipeSecurityHelper.VerifyClientCaller(serverPipe, expectedUserSid: allowedUserSid);
         Assert.Equal(Environment.ProcessId, caller.ProcessId);
 
+        IpcRequest? request = await IpcFraming.ReceiveAsync(
+            serverPipe,
+            SandvisorIpcJsonContext.Default.IpcRequest,
+            cancellationToken).ConfigureAwait(false);
+        Assert.NotNull(request);
+
         TokenImpersonationLevel impersonationLevel = TokenImpersonationLevel.None;
         serverPipe.RunAsClient(() =>
         {
@@ -1733,12 +1762,6 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
                 impersonationLevel = impersonated.ImpersonationLevel;
             }
         });
-
-        IpcRequest? request = await IpcFraming.ReceiveAsync(
-            serverPipe,
-            SandvisorIpcJsonContext.Default.IpcRequest,
-            cancellationToken).ConfigureAwait(false);
-        Assert.NotNull(request);
 
         IpcResponse response = handler(request, impersonationLevel);
         await IpcFraming.SendAsync(
