@@ -43,8 +43,8 @@
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-native-windows-dark.png">
         <img src="docs/images/feature-native-windows-light.png" alt="Sandboxed apps running side by side with a host desktop window on Windows 11 with color-coded isolation borders">
       </picture>
-      <p><strong>Native Desktop Windows on Your Host PC</strong></p>
-      <p>Run sandboxed programs directly as native top-level windows alongside your regular apps on the host desktop. Move windows freely across monitors with crisp high-DPI scaling, Alt+Tab switching, and projected UAC prompts. Color-coded security borders and title badges mark each sandbox at a glance, even when completely offline.</p>
+      <p><strong>Native Desktop Windows &amp; Multi-Instance Apps</strong></p>
+      <p>Sandboxed apps open directly as native windows alongside your regular desktop software. Launch the same program in separate sandboxes to run multiple instances or accounts side by side with isolated data. Move windows across monitors with crisp high-DPI scaling, Alt+Tab switching, and UAC prompts, while color-coded borders and title badges distinguish every sandbox at a glance.</p>
     </td>
   </tr>
   <tr>
