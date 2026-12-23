@@ -317,9 +317,10 @@ public sealed partial class MainViewModel
             return;
         }
 
-        // Safety Gate A: Block while a base image build, template build, or host environment remediation is actively running.
+        // Safety Gate A: Block while a base image build, template build, template software job, or host environment remediation is actively running.
         if (Library.IsBuilding
             || Library.IsTemplateBuilding
+            || Library.HasActiveSoftwareJob
             || Onboarding.IsBuilding
             || Onboarding.IsCreatingTemplate
             || IsHostRemediationInProgress

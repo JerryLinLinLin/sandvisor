@@ -48,4 +48,9 @@ public static class IpcCommands
     public const string RemediateHostPrerequisites = IpcCommandNames.RemediateHostPrerequisites;
     public const string GetHostRemediationProgress = IpcCommandNames.GetHostRemediationProgress;
     public const string RequestSystemRestart = IpcCommandNames.RequestSystemRestart;
+    public const string StartTemplateSoftwareJob = IpcCommandNames.StartTemplateSoftwareJob;
+    public const string GetTemplateSoftwareJobProgress = IpcCommandNames.GetTemplateSoftwareJobProgress;
+    public const string ModifyTemplateSoftwareJob = IpcCommandNames.ModifyTemplateSoftwareJob;
+    public const string GetTemplateSoftwareIcons = IpcCommandNames.GetTemplateSoftwareIcons;
+    public const string RefreshTemplateSoftwareInventory = IpcCommandNames.RefreshTemplateSoftwareInventory;
 }

@@ -74,6 +74,9 @@ internal sealed partial class GuestControlClient
     private static readonly TimeSpan s_upgradeReadyTimeout = TimeSpan.FromSeconds(25);
     private static readonly TimeSpan s_upgradePollDelay = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan s_vpnConfigureTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan s_wingetBootstrapTimeout = TimeSpan.FromMinutes(4);
+    private static readonly TimeSpan s_wingetPackageOpTimeout = TimeSpan.FromMinutes(20);
+    private static readonly TimeSpan s_softwareScanTimeout = TimeSpan.FromSeconds(90);
     private static readonly ConcurrentDictionary<string, CachedHostFileHash> s_hostFileHashCache =
         new(StringComparer.OrdinalIgnoreCase);
     private static readonly ConcurrentDictionary<string, CachedHostFileHash> s_strippedPeHashCache =
@@ -2464,6 +2467,111 @@ internal sealed partial class GuestControlClient
             s_defaultRequestTimeout,
             requireAuthentication: true,
             cancellationToken);
+    }
+
+    public async Task<GuestWinGetReadyResult> EnsureWinGetReadyAsync(
+        Guid runtimeVmId,
+        GuestWinGetBootstrapRequest bootstrapRequest,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(bootstrapRequest);
+
+        GuestControlResponse response = await SendRequestCoreAsync(
+            runtimeVmId,
+            new GuestControlRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: GuestControlCommands.EnsureWinGetReady,
+                WinGetBootstrap: bootstrapRequest),
+            s_wingetBootstrapTimeout,
+            requireAuthentication: true,
+            cancellationToken).ConfigureAwait(false);
+
+        if (response.WinGetReady is not null)
+        {
+            return response.WinGetReady with
+            {
+                WingetExecutablePath = TruncateGuestString(response.WinGetReady.WingetExecutablePath, 512),
+                WingetVersion = TruncateGuestString(response.WinGetReady.WingetVersion, 64),
+                DiagnosticMessage = TruncateGuestString(response.WinGetReady.DiagnosticMessage, 4096),
+            };
+        }
+
+        return new GuestWinGetReadyResult(
+            IsReady: response.Success,
+            DiagnosticMessage: TruncateGuestString(response.ErrorMessage, 4096));
+    }
+
+    public async Task<GuestSoftwareOpResult> RunWinGetPackageOpAsync(
+        Guid runtimeVmId,
+        GuestSoftwareOpRequest operationRequest,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(operationRequest);
+
+        GuestControlResponse response = await SendRequestCoreAsync(
+            runtimeVmId,
+            new GuestControlRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: GuestControlCommands.RunWinGetPackageOp,
+                SoftwareOp: operationRequest),
+            s_wingetPackageOpTimeout,
+            requireAuthentication: true,
+            cancellationToken).ConfigureAwait(false);
+
+        if (response.SoftwareOpResult is not null)
+        {
+            return response.SoftwareOpResult with
+            {
+                WingetId = operationRequest.WingetId,
+                Kind = operationRequest.Kind,
+                InstalledVersion = TruncateGuestString(response.SoftwareOpResult.InstalledVersion, 64),
+                ErrorCode = TruncateGuestString(response.SoftwareOpResult.ErrorCode, 64),
+                DiagnosticTail = TruncateGuestString(response.SoftwareOpResult.DiagnosticTail, 4096),
+            };
+        }
+
+        return new GuestSoftwareOpResult(
+            WingetId: operationRequest.WingetId,
+            Kind: operationRequest.Kind,
+            Succeeded: response.Success,
+            ExitCode: response.Success ? 0 : -1,
+            ErrorCode: TruncateGuestString(response.ErrorCode, 64),
+            DiagnosticTail: TruncateGuestString(response.ErrorMessage, 4096));
+    }
+
+    private static string? TruncateGuestString(string? value, int maxChars)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return value;
+        }
+
+        return value.Length <= maxChars ? value : value[..maxChars];
+    }
+
+    public async Task<GuestInstalledSoftwareScanResult?> ScanInstalledSoftwareAsync(
+        Guid runtimeVmId,
+        GuestSoftwareScanRequest scanRequest,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(scanRequest);
+
+        GuestControlResponse response = await SendRequestCoreAsync(
+            runtimeVmId,
+            new GuestControlRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: GuestControlCommands.ScanInstalledSoftware,
+                SoftwareScan: scanRequest),
+            s_softwareScanTimeout,
+            requireAuthentication: true,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!response.Success)
+        {
+            return null;
+        }
+
+        return response.InstalledSoftwareScan;
     }
 
     public async Task<(string ResolvedGuestPath, long BytesWritten, string Sha256Hex)> SendPinnedFileOverStreamWithGuardsAsync(

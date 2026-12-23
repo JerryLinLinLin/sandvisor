@@ -430,6 +430,38 @@ public sealed class SandvisorConfigStore : IDisposable
         }
     }
 
+    public async Task<SoftwareTemplateRecord?> UpdateTemplateAsync(
+        string templateId,
+        Func<SoftwareTemplateRecord, SoftwareTemplateRecord> updater,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(templateId);
+        ArgumentNullException.ThrowIfNull(updater);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            SandvisorStateDocument state = await GetOrLoadUnlockedAsync(cancellationToken).ConfigureAwait(false);
+            List<SoftwareTemplateRecord> templates = [.. state.Templates];
+            int index = FindIndexById(templates, templateId, static item => item.Id);
+            if (index < 0)
+            {
+                return null;
+            }
+
+            SoftwareTemplateRecord updatedTemplate = updater(templates[index]);
+            templates[index] = updatedTemplate;
+            SandvisorStateDocument updated = state with { Templates = templates };
+            await SaveUnlockedAsync(updated, cancellationToken).ConfigureAwait(false);
+            return updatedTemplate;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     public async Task<bool> DeleteTemplateAsync(
         string templateId,
         CancellationToken cancellationToken = default)

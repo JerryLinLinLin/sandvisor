@@ -1,0 +1,964 @@
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.IO.Compression;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging.Abstractions;
+using Sandvisor.App.Services;
+using Sandvisor.Core.Interop;
+using Sandvisor.Core.Localization;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
+using Sandvisor.Core.Protocols;
+using Sandvisor.Core.Software;
+using Sandvisor.Core.Storage;
+using Sandvisor.Core.Virtualization;
+using Sandvisor.GuestAgent.Services;
+using Sandvisor.Service.Ipc;
+using Sandvisor.Service.Orchestration;
+using Sandvisor.Tests.Helpers;
+using Xunit;
+
+namespace Sandvisor.Tests.Integration;
+
+public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
+{
+    private const ulong TestVhdxVirtualSizeBytes = 16UL * 1024 * 1024;
+    private const uint TestVhdxBlockSizeBytes = 1 * 1024 * 1024;
+
+    // Minimal valid 1x1 RGBA PNG (67 bytes) for icon SHA-256 and IPC roundtrip tests.
+    private static readonly byte[] s_validPngBytes = Convert.FromBase64String(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==");
+
+    private readonly string _tempRoot;
+    private readonly string _originalLanguage;
+
+    public TemplateSoftwareStoreIntegrationTests()
+    {
+        _originalLanguage = SandvisorLocalizer.ConfiguredLanguage;
+        _tempRoot = Path.Combine(Path.GetTempPath(), $"SandvisorSwStoreTests_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_tempRoot);
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        SandvisorLocalizer.SetLanguage(_originalLanguage);
+        try
+        {
+            if (Directory.Exists(_tempRoot))
+            {
+                Directory.Delete(_tempRoot, recursive: true);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+
+        return ValueTask.CompletedTask;
+    }
+
+    [Fact]
+    public async Task CatalogFeedClientFetchesManifestHonorsETagVerifiesIconSha256AndRejectsTamperedOrHttpHosts()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string cacheDir = Path.Combine(_tempRoot, "catalog-cache");
+        string validSha = Convert.ToHexStringLower(SHA256.HashData(s_validPngBytes));
+        string wrongSha = new('a', 64);
+
+        var manifest = new SoftwareCatalogManifest(
+            SchemaVersion: 1,
+            UpdatedAtUtc: DateTimeOffset.UtcNow,
+            Entries:
+            [
+                new SoftwareCatalogEntry(
+                    WingetId: "Google.Chrome",
+                    DisplayName: "Google Chrome",
+                    Category: CuratedSoftwareCatalogDefaults.CategoryIds.Browser,
+                    Summary: new SoftwareCatalogLocalizedText("Web browser"),
+                    IconKey: "google-chrome",
+                    IconRelativePath: "icons/google-chrome.png",
+                    IconSha256: validSha,
+                    LatestVersion: "135.0.1"),
+                new SoftwareCatalogEntry(
+                    WingetId: "Git.Git",
+                    DisplayName: "Git",
+                    Category: CuratedSoftwareCatalogDefaults.CategoryIds.Dev,
+                    Summary: new SoftwareCatalogLocalizedText("SCM"),
+                    IconKey: "git-tampered",
+                    IconRelativePath: "icons/git-tampered.png",
+                    IconSha256: wrongSha),
+            ],
+            Combos: []);
+
+        byte[] manifestBytes = JsonSerializer.SerializeToUtf8Bytes(
+            manifest,
+            SandvisorCatalogJsonContext.Default.SoftwareCatalogManifest);
+        const string etag = "\"catalog-v1-test\"";
+
+        await using var server = new LoopbackHttpFileServer(
+            new Dictionary<string, (byte[] Body, string ContentType, string? ETag)>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["/catalog/v1/manifest.json"] = (manifestBytes, "application/json", etag),
+                ["/catalog/v1/icons/google-chrome.png"] = (s_validPngBytes, "image/png", null),
+                ["/catalog/v1/icons/git-tampered.png"] = (s_validPngBytes, "image/png", null),
+            });
+        server.Start();
+
+        var client = new CatalogFeedClient(
+            catalogBaseUrl: $"{server.BaseUrl}catalog/v1/",
+            cacheDirectory: cacheDir,
+            allowInsecureLoopbackForTesting: true);
+
+        CatalogFetchResult first = await client.FetchManifestAsync(cancellationToken: ct);
+        Assert.True(first.FromNetwork);
+        Assert.False(first.NotModified);
+        Assert.Equal(etag, first.ETag);
+        Assert.Equal(2, first.Manifest.Entries.Count);
+
+        // Conditional ETag must return 304 NotModified without re-downloading payload.
+        CatalogFetchResult second = await client.FetchManifestAsync(first.ETag, cancellationToken: ct);
+        Assert.True(second.FromNetwork);
+        Assert.True(second.NotModified);
+        Assert.Equal(2, second.Manifest.Entries.Count);
+
+        // bypassETag:true must bypass disk manifest.etag and perform a full 200 OK refresh.
+        CatalogFetchResult forced = await client.FetchManifestAsync(previousETag: null, bypassETag: true, cancellationToken: ct);
+        Assert.True(forced.FromNetwork);
+        Assert.False(forced.NotModified);
+        Assert.Equal(2, forced.Manifest.Entries.Count);
+
+        // Corrupt manifest.json with a stale manifest.etag must clear cachedETag and recover cleanly via 200 OK.
+        await File.WriteAllTextAsync(Path.Combine(cacheDir, "manifest.json"), "{corrupt-json", ct);
+        SoftwareCatalogManifest recoveredFallback = client.LoadCachedOrDefaultManifest(out string? recoveredTag);
+        Assert.Null(recoveredTag);
+        Assert.True(recoveredFallback.Entries.Count > 2);
+        CatalogFetchResult recovered = await client.FetchManifestAsync(cancellationToken: ct);
+        Assert.False(recovered.NotModified);
+        Assert.Equal(2, recovered.Manifest.Entries.Count);
+
+        // Valid SHA-256 icon succeeds and caches locally.
+        string? cachedValidPath = await client.EnsureIconCachedAsync(first.Manifest.Entries[0], ct);
+        Assert.NotNull(cachedValidPath);
+        Assert.True(File.Exists(cachedValidPath));
+        Assert.Equal(cachedValidPath, client.TryGetCachedIconPath("google-chrome", validSha));
+        Assert.Null(client.TryGetCachedIconPath("google-chrome", expectedSha256: null));
+
+        // Tampered SHA-256 icon must be hard-rejected and never written to cache.
+        string? cachedTamperedPath = await client.EnsureIconCachedAsync(first.Manifest.Entries[1], ct);
+        Assert.Null(cachedTamperedPath);
+        Assert.Null(client.TryGetCachedIconPath("git-tampered", wrongSha));
+        Assert.False(File.Exists(Path.Combine(client.IconsCacheDirectory, "git-tampered.png")));
+
+        // Missing or malformed IconSha256 must skip HTTP completely and refuse caching.
+        var missingShaEntry = new SoftwareCatalogEntry(
+            WingetId: "Mozilla.Firefox",
+            DisplayName: "Firefox",
+            Category: CuratedSoftwareCatalogDefaults.CategoryIds.Browser,
+            Summary: new SoftwareCatalogLocalizedText("Browser"),
+            IconKey: "firefox-nosha",
+            IconRelativePath: "icons/google-chrome.png",
+            IconSha256: null);
+        Assert.Null(await client.EnsureIconCachedAsync(missingShaEntry, ct));
+        Assert.Null(await client.EnsureIconCachedAsync(missingShaEntry with { IconSha256 = "not-valid-hex" }, ct));
+
+        // Forged PNG dimension bomb (512x512 IHDR > 128px limit) must be rejected even with matching SHA-256!
+        byte[] forgedBombPng = (byte[])s_validPngBytes.Clone();
+        BinaryPrimitives.WriteInt32BigEndian(forgedBombPng.AsSpan(16, 4), 512);
+        BinaryPrimitives.WriteInt32BigEndian(forgedBombPng.AsSpan(20, 4), 512);
+        string bombSha = Convert.ToHexStringLower(SHA256.HashData(forgedBombPng));
+        server.SetRoute("/catalog/v1/icons/bomb.png", (forgedBombPng, "image/png", null));
+        var bombEntry = new SoftwareCatalogEntry(
+            WingetId: "Evil.Bomb",
+            DisplayName: "Bomb",
+            Category: CuratedSoftwareCatalogDefaults.CategoryIds.Util,
+            Summary: new SoftwareCatalogLocalizedText("Bomb"),
+            IconKey: "bomb",
+            IconRelativePath: "icons/bomb.png",
+            IconSha256: bombSha);
+        Assert.Null(await client.EnsureIconCachedAsync(bombEntry, ct));
+        Assert.False(File.Exists(Path.Combine(client.IconsCacheDirectory, "bomb.png")));
+
+        // TemplateSoftwareIconStore must reject oversized (>64px) PNG headers on BOTH save and disk load.
+        string iconStoreRoot = Path.Combine(_tempRoot, "icon-store-test");
+        var iconStore = new TemplateSoftwareIconStore(iconStoreRoot);
+        byte[] forged128Png = (byte[])s_validPngBytes.Clone();
+        BinaryPrimitives.WriteInt32BigEndian(forged128Png.AsSpan(16, 4), 128);
+        BinaryPrimitives.WriteInt32BigEndian(forged128Png.AsSpan(20, 4), 128);
+        iconStore.SaveExtractedIcons(
+            "tpl-png-check",
+            [
+                new TemplateSoftwareIconEntry("ok-icon", Convert.ToBase64String(s_validPngBytes), NeedsLightBackdrop: false),
+                new TemplateSoftwareIconEntry("too-big", Convert.ToBase64String(forged128Png), NeedsLightBackdrop: false),
+            ]);
+        IReadOnlyList<TemplateSoftwareIconEntry> loadedAfterSave = iconStore.LoadIcons("tpl-png-check").Icons;
+        Assert.Single(loadedAfterSave);
+        Assert.Equal("ok-icon", loadedAfterSave[0].IconKey);
+
+        // Tamper the on-disk PNG file directly with a forged 128x128 PNG header and verify LoadIcons rejects it.
+        string tplIconDir = Path.Combine(iconStoreRoot, TemplateSoftwareIconStore.IconsRootFolderName, "tpl-png-check");
+        await File.WriteAllBytesAsync(Path.Combine(tplIconDir, "ok-icon.png"), forged128Png, ct);
+        await File.WriteAllBytesAsync(Path.Combine(tplIconDir, "tampered-disk.png"), forged128Png, ct);
+        Assert.Empty(iconStore.LoadIcons("tpl-png-check").Icons);
+
+        // Non-HTTPS external host must be rejected when testing override is disabled.
+        var strictClient = new CatalogFeedClient(
+            catalogBaseUrl: "http://evil.example.com/catalog/v1/",
+            cacheDirectory: cacheDir,
+            allowInsecureLoopbackForTesting: false);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => strictClient.FetchManifestAsync(cancellationToken: ct));
+    }
+
+    [Fact]
+    public async Task WingetIndexReaderQueriesRealSqliteV2AndV1SchemasAndExtractsSource2Msix()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        SQLitePCL.Batteries_V2.Init();
+
+        // 1. Real SQLite v2 ("packages") schema.
+        string v2DbPath = Path.Combine(_tempRoot, "index-v2.db");
+        using (var conn = new SqliteConnection($"Data Source={v2DbPath};Pooling=false"))
+        {
+            conn.Open();
+            using SqliteCommand cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                CREATE TABLE packages (
+                    id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    latest_version TEXT,
+                    moniker TEXT,
+                    publisher TEXT
+                );
+                INSERT INTO packages VALUES ('Microsoft.VisualStudioCode', 'Visual Studio Code', '1.99.2', 'vscode', 'Microsoft');
+                INSERT INTO packages VALUES ('7zip.7zip', '7-Zip', '24.09', '7zip', 'Igor Pavlov');
+                INSERT INTO packages VALUES ('Invalid;Id', 'Bad Row', '1.0', 'bad', 'Evil');
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        IReadOnlyList<WingetCommunityPackage> v2Hits = WingetIndexReader.QuerySearchSync(v2DbPath, "vscode", 10, ct);
+        Assert.Single(v2Hits);
+        Assert.Equal("Microsoft.VisualStudioCode", v2Hits[0].WingetId);
+        Assert.Equal("1.99.2", v2Hits[0].LatestVersion);
+
+        IReadOnlyDictionary<string, string> v2Versions = WingetIndexReader.QueryLatestVersionsSync(
+            v2DbPath,
+            ["Microsoft.VisualStudioCode", "7zip.7zip"],
+            ct);
+        Assert.Equal("1.99.2", v2Versions["Microsoft.VisualStudioCode"]);
+        Assert.Equal("24.09", v2Versions["7zip.7zip"]);
+
+        // 2. Real SQLite v1 ("manifest"/"ids"/"names"/"versions") schema packaged into synthetic source2.msix over loopback HTTP.
+        string v1DbPath = Path.Combine(_tempRoot, "index-v1.db");
+        using (var conn = new SqliteConnection($"Data Source={v1DbPath};Pooling=false"))
+        {
+            conn.Open();
+            using SqliteCommand cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                CREATE TABLE ids (rowid INTEGER PRIMARY KEY, id TEXT NOT NULL);
+                CREATE TABLE names (rowid INTEGER PRIMARY KEY, name TEXT NOT NULL);
+                CREATE TABLE versions (rowid INTEGER PRIMARY KEY, version TEXT NOT NULL);
+                CREATE TABLE manifest (id INTEGER NOT NULL, name INTEGER NOT NULL, version INTEGER NOT NULL);
+                INSERT INTO ids VALUES (1, 'Mozilla.Firefox');
+                INSERT INTO names VALUES (1, 'Mozilla Firefox');
+                INSERT INTO versions VALUES (1, '136.0');
+                INSERT INTO versions VALUES (2, '137.0.1');
+                INSERT INTO manifest VALUES (1, 1, 1);
+                INSERT INTO manifest VALUES (1, 1, 2);
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        string msixPath = Path.Combine(_tempRoot, "source2.msix");
+        using (var zip = ZipFile.Open(msixPath, ZipArchiveMode.Create))
+        {
+            zip.CreateEntryFromFile(v1DbPath, "Public/index.db");
+        }
+
+        byte[] msixBytes = await File.ReadAllBytesAsync(msixPath, ct);
+        await using var server = new LoopbackHttpFileServer(
+            new Dictionary<string, (byte[] Body, string ContentType, string? ETag)>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["/cache/source2.msix"] = (msixBytes, "application/octet-stream", "\"msix-v1\""),
+            });
+        server.Start();
+
+        using var reader = new WingetIndexReader(
+            sourceMsixUrl: $"{server.BaseUrl}cache/source2.msix",
+            cacheDirectory: Path.Combine(_tempRoot, "winget-idx-cache"),
+            requireMicrosoftSignature: false,
+            allowInsecureLoopbackForTesting: true);
+
+        IReadOnlyList<WingetCommunityPackage> v1Hits = await reader.SearchAsync("Firefox", 10, ct);
+        Assert.Single(v1Hits);
+        Assert.Equal("Mozilla.Firefox", v1Hits[0].WingetId);
+        Assert.Equal("137.0.1", v1Hits[0].LatestVersion);
+
+        IReadOnlyDictionary<string, string> v1Versions = await reader.LookupLatestVersionsAsync(["Mozilla.Firefox"], cancellationToken: ct);
+        Assert.Equal("137.0.1", v1Versions["Mozilla.Firefox"]);
+    }
+
+    [Fact]
+    public void WingetValidatorsComparersExitCodesAndGuestParsersHandleEdgeCases()
+    {
+        // WingetIdValidator strict boundary.
+        Assert.True(WingetIdValidator.TryNormalize("  Microsoft.VisualStudioCode  ", out string norm));
+        Assert.Equal("Microsoft.VisualStudioCode", norm);
+        Assert.True(WingetIdValidator.IsValid("Notepad++.Notepad++"));
+        Assert.False(WingetIdValidator.IsValid("Git.Git && calc.exe"));
+        Assert.False(WingetIdValidator.IsValid("--silent"));
+        Assert.False(WingetIdValidator.IsValid("..\\evil.exe"));
+        Assert.False(WingetIdValidator.IsValid("no-dot-id"));
+
+        // Bootstrap filename safety (rejects PowerShell Unicode smart-quote smuggling, wildcards, reserved names).
+        Assert.True(WingetIdValidator.IsSafeBootstrapFileName("Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle"));
+        Assert.False(WingetIdValidator.IsSafeBootstrapFileName("pkg\u2019;Write-Output PWN;#.msix"));
+        Assert.False(WingetIdValidator.IsSafeBootstrapFileName("pkg[1].msix"));
+        Assert.False(WingetIdValidator.IsSafeBootstrapFileName("nul.msix"));
+        Assert.Equal(string.Empty, WingetIdValidator.SanitizeIconKey("CON"));
+        Assert.Equal(string.Empty, WingetIdValidator.SanitizeIconKey("nul"));
+
+        // WingetVersionComparer conservative normalization (zero infinite upgrade loops).
+        Assert.False(WingetVersionComparer.IsUpdateAvailable("24.09", "24.09.00.0"));
+        Assert.False(WingetVersionComparer.IsUpdateAvailable("v1.2.3 (x64)", "1.2.3"));
+        Assert.True(WingetVersionComparer.IsUpdateAvailable("1.2.3-rc.1", "1.2.3"));
+        Assert.True(WingetVersionComparer.IsUpdateAvailable("1.98.0", "1.99.2"));
+        Assert.False(WingetVersionComparer.IsUpdateAvailable("Unknown", "2.0.0"));
+        Assert.False(WingetVersionComparer.IsUpdateAvailable("< 1.0.0", "2.0.0"));
+
+        // WingetExitCodes classification.
+        Assert.True(WingetExitCodes.IsSuccessForOperation(0, TemplateSoftwareOperationKind.Install, out bool upToDate0, out bool reboot0));
+        Assert.False(upToDate0);
+        Assert.False(reboot0);
+
+        Assert.True(WingetExitCodes.IsSuccessForOperation(WingetExitCodes.RebootRequired, TemplateSoftwareOperationKind.Install, out _, out bool reboot3010));
+        Assert.True(reboot3010);
+        Assert.True(WingetExitCodes.IsRebootCode(WingetExitCodes.RebootRequired));
+        Assert.True(WingetExitCodes.IsRebootCode(WingetExitCodes.RebootInitiated));
+
+        Assert.True(WingetExitCodes.IsSuccessForOperation(WingetExitCodes.UpdateNotApplicable, TemplateSoftwareOperationKind.Upgrade, out bool upToDateUpgrade, out _));
+        Assert.True(upToDateUpgrade);
+        Assert.True(WingetExitCodes.IsSuccessForOperation(WingetExitCodes.PackageAlreadyInstalled, TemplateSoftwareOperationKind.Install, out bool upToDateInstall, out _));
+        Assert.True(upToDateInstall);
+
+        // GuestSoftwareManager DisplayIcon negative resource ID parser.
+        Assert.True(GuestSoftwareManager.TryParseDisplayIcon("\"C:\\Program Files\\App\\app.exe\",-101", @"C:\Users\User", out string? path1, out int idx1));
+        Assert.Equal(@"C:\Program Files\App\app.exe", path1);
+        Assert.Equal(-101, idx1);
+
+        Assert.True(GuestSoftwareManager.TryParseDisplayIcon(@"C:\Tools\tool.exe, 2", @"C:\Users\User", out string? path2, out int idx2));
+        Assert.Equal(@"C:\Tools\tool.exe", path2);
+        Assert.Equal(2, idx2);
+
+        // GuestSoftwareManager winget list output parser (including real single-space & widest-ID rows).
+        string sampleWingetList = """
+            Name                                                  Id                                     Version  Available  Source
+            -----------------------------------------------------------------------------------------------------------------------
+            Git  Git.Git 2.56.1  2.56.1.2
+            DB Browser for SQLite                                 DBBrowserForSQLite.DBBrowserForSQLite 3.13.1
+            Node.js                                               OpenJS.NodeJS.LTS 22.14.0 winget
+            Visual Studio Code   Microsoft.VisualStudioCode   1.99.2   winget
+            7-Zip 24.09 (x64)    7zip.7zip                    24.09    winget
+            Python 3.12.7        Python.Python.3.12           3.12.7   winget
+            """;
+        var parsed = new Dictionary<string, (string WingetId, string? Version)>(StringComparer.OrdinalIgnoreCase);
+        GuestSoftwareManager.ParseWingetListOutput(sampleWingetList, parsed);
+        Assert.Equal(("Git.Git", "2.56.1"), parsed["Git"]);
+        Assert.Equal(("DBBrowserForSQLite.DBBrowserForSQLite", "3.13.1"), parsed["DB Browser for SQLite"]);
+        Assert.Equal(("OpenJS.NodeJS.LTS", "22.14.0"), parsed["Node.js"]);
+        Assert.Equal("Microsoft.VisualStudioCode", parsed["Visual Studio Code"].WingetId);
+        Assert.Equal("7zip.7zip", parsed["7-Zip 24.09 (x64)"].WingetId);
+        Assert.Equal(("Python.Python.3.12", "3.12.7"), parsed["Python 3.12.7"]);
+    }
+
+    [Fact]
+    public async Task OrchestratorSoftwareJobEnforcesHostBounceOrderingConflictsPrivacyCloneAndIconCleanup()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string dataRoot = Path.Combine(_tempRoot, "orch-data");
+        Directory.CreateDirectory(dataRoot);
+        string pipeName = $"Sandvisor.SwTest.{Guid.NewGuid():N}";
+
+        var driver = new RecordingSoftwareExecutionDriver();
+        var configStore = new SandvisorConfigStore(dataRoot);
+        var vhdxManager = new VhdxManager();
+        var baseImageBuilder = new BaseImageBuilder(vhdxManager);
+        var hcsComputeManager = new HcsComputeManager();
+        var hcnNetworkManager = new HcnNetworkManager();
+        var warmStandbyPool = new WarmStandbyPool(configStore, hcsComputeManager, hcnNetworkManager, vhdxManager);
+
+        await using var orchestrator = new SandboxOrchestrator(
+            configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            vhdxManager,
+            baseImageBuilder,
+            warmStandbyPool,
+            templateProvisioningHook: null,
+            ownsDependencies: true,
+            hostPrerequisiteProbe: FakeHostPrerequisiteProbe.CreateReady(),
+            templateSoftwareExecutionDriver: driver);
+
+        await orchestrator.InitializeAsync(ct);
+
+        var currentUserSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        await using var ipcServer = new NamedPipeIpcServer(orchestrator, pipeName, allowedUserSid: currentUserSid);
+        ipcServer.Start();
+
+        using var client = new NamedPipeBackendClient(pipeName, requestAdminElevationAsync: static _ => Task.FromResult(false));
+
+        // Seed base image + sealed template VHDX.
+        configStore.EnsureDirectoryStructure();
+        string baseVhdx = Path.Combine(configStore.BaseImagesDirectory, "base-sw-test.vhdx");
+        vhdxManager.CreateDynamicBaseVhdx(baseVhdx, TestVhdxVirtualSizeBytes, TestVhdxBlockSizeBytes);
+        vhdxManager.SetReadOnlyLock(baseVhdx, readOnly: true);
+        var baseImage = new BaseImageRecord(
+            Id: "base-sw-test",
+            Name: "Win11 Test Base",
+            EditionName: "Windows 11 Pro",
+            VhdxPath: baseVhdx,
+            VirtualSizeBytes: (long)TestVhdxVirtualSizeBytes,
+            FileSizeBytes: (long)TestVhdxVirtualSizeBytes,
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: string.Empty,
+            CreatedAtUtc: DateTimeOffset.UtcNow,
+            GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentBaseImageFormatVersion);
+        await configStore.UpsertBaseImageAsync(baseImage, ct);
+
+        string tplVhdx = Path.Combine(configStore.TemplatesDirectory, "tpl-sw-1.vhdx");
+        vhdxManager.CreateDifferencingVhdx(tplVhdx, baseVhdx);
+        vhdxManager.SetReadOnlyLock(tplVhdx, readOnly: true);
+        var template = new SoftwareTemplateRecord(
+            Id: "tpl-sw-1",
+            Name: "Store Test Template",
+            Description: string.Empty,
+            BaseImageId: baseImage.Id,
+            VhdxPath: tplVhdx,
+            InstalledSoftware: [],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: DateTimeOffset.UtcNow,
+            UpdatedAtUtc: DateTimeOffset.UtcNow,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
+        await configStore.UpsertTemplateAsync(template, ct);
+
+        var adminCaller = new CallerIdentityInfo(ProcessId: Environment.ProcessId, Sid: currentUserSid.Value, IsElevatedAdmin: true);
+        var otherStandardCaller = new CallerIdentityInfo(ProcessId: 12345, Sid: "S-1-5-21-9999-8888-7777-1005", IsElevatedAdmin: false);
+
+        // 1. Security: invalid WinGet ID must be rejected immediately.
+        IpcResponse badIdResp = await orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                "req-bad-id",
+                IpcCommandNames.StartTemplateSoftwareJob,
+                StartTemplateSoftwareJob: new StartTemplateSoftwareJobRequest(
+                    TemplateId: template.Id,
+                    Operations: [new TemplateSoftwareOperationRequest("Git.Git && calc.exe", "Evil")])),
+            adminCaller,
+            ct);
+        Assert.False(badIdResp.Success);
+        Assert.Equal(IpcErrorCodes.InvalidArgument, badIdResp.ErrorCode);
+
+        // 2. Start a serial 3-item job:
+        //    - Item 1 returns 3010 (RebootRequired) -> must trigger Host Bounce BEFORE ScanInstalledSoftware!
+        //    - Item 2 fails with DownloadFailed -> must NOT abort Item 3!
+        //    - Item 3 returns 0x8A15002B (AlreadyUpToDate) -> normalized to AlreadyUpToDate!
+        //    - Gate inside Item 1 lets us test mid-job Conflict guards on SealTemplate & DeleteTemplate + multi-user privacy!
+        driver.PauseFirstOperation = true;
+        driver.ResultsByWingetId["Git.Git"] = new GuestSoftwareOpResult(
+            "Git.Git", TemplateSoftwareOperationKind.Install, Succeeded: true, ExitCode: WingetExitCodes.RebootRequired, RequiresReboot: true, InstalledVersion: "2.48.1");
+        driver.ResultsByWingetId["Broken.App"] = new GuestSoftwareOpResult(
+            "Broken.App", TemplateSoftwareOperationKind.Install, Succeeded: false, ExitCode: WingetExitCodes.DownloadFailed, ErrorCode: "DownloadFailed", DiagnosticTail: "HTTP 503");
+        driver.ResultsByWingetId["7zip.7zip"] = new GuestSoftwareOpResult(
+            "7zip.7zip", TemplateSoftwareOperationKind.Upgrade, Succeeded: true, ExitCode: WingetExitCodes.UpdateNotApplicable, AlreadyUpToDate: true, InstalledVersion: "24.09");
+        driver.ScanResult = new GuestInstalledSoftwareScanResult(
+            Entries:
+            [
+                new TemplateSoftwareEntry("Git", "Git.Git", "2.48.1", "Git", "dev", TemplateSoftwareSource.Store, IconKey: "git"),
+                new TemplateSoftwareEntry("Manual Custom App", null, "1.0.0", "Acme", null, TemplateSoftwareSource.Manual, IconKey: "guest-custom1", NeedsLightBackdrop: true),
+            ],
+            ExtractedIcons:
+            [
+                new TemplateSoftwareIconEntry("guest-custom1", Convert.ToBase64String(s_validPngBytes), NeedsLightBackdrop: true),
+            ]);
+
+        IpcResponse startResp = await orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                "req-start",
+                IpcCommandNames.StartTemplateSoftwareJob,
+                StartTemplateSoftwareJob: new StartTemplateSoftwareJobRequest(
+                    TemplateId: template.Id,
+                    Operations:
+                    [
+                        new TemplateSoftwareOperationRequest("Git.Git", "Git", TemplateSoftwareOperationKind.Install, "git"),
+                        new TemplateSoftwareOperationRequest("Broken.App", "Broken App", TemplateSoftwareOperationKind.Install),
+                        new TemplateSoftwareOperationRequest("7zip.7zip", "7-Zip", TemplateSoftwareOperationKind.Upgrade, "7zip"),
+                    ],
+                    AutoSeal: true)),
+            adminCaller,
+            ct);
+        Assert.True(startResp.Success, startResp.ErrorMessage);
+        Assert.NotNull(startResp.TemplateSoftwareJob);
+
+        await driver.FirstOperationEntered.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        // 2a. Mid-job Conflict guards on SealTemplate, DeleteTemplate, CloneTemplate, and StartTemplateMaintenance.
+        IpcResponse sealBlocked = await orchestrator.HandleRequestAsync(
+            new IpcRequest("req-seal-mid", IpcCommandNames.SealTemplate, TemplateId: template.Id),
+            adminCaller,
+            ct);
+        Assert.False(sealBlocked.Success);
+        Assert.Equal(IpcErrorCodes.Conflict, sealBlocked.ErrorCode);
+
+        IpcResponse deleteBlocked = await orchestrator.HandleRequestAsync(
+            new IpcRequest("req-del-mid", IpcCommandNames.DeleteTemplate, TemplateId: template.Id),
+            adminCaller,
+            ct);
+        Assert.False(deleteBlocked.Success);
+        Assert.Equal(IpcErrorCodes.Conflict, deleteBlocked.ErrorCode);
+
+        IpcResponse cloneBlocked = await orchestrator.HandleRequestAsync(
+            new IpcRequest("req-clone-mid", IpcCommandNames.CloneTemplate, TemplateId: template.Id),
+            adminCaller,
+            ct);
+        Assert.False(cloneBlocked.Success);
+        Assert.Equal(IpcErrorCodes.Conflict, cloneBlocked.ErrorCode);
+
+        IpcResponse maintBlocked = await orchestrator.HandleRequestAsync(
+            new IpcRequest("req-maint-mid", IpcCommandNames.StartTemplateMaintenance, TemplateId: template.Id),
+            adminCaller,
+            ct);
+        Assert.False(maintBlocked.Success);
+        Assert.Equal(IpcErrorCodes.Conflict, maintBlocked.ErrorCode);
+
+        // 2a-ii. Atomic batch validation on ModifyTemplateSoftwareJob(Append): invalid second ID must NOT partially append first ID.
+        IpcResponse badBatchAppend = await orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                "req-append-bad-batch",
+                IpcCommandNames.ModifyTemplateSoftwareJob,
+                ModifyTemplateSoftwareJob: new ModifyTemplateSoftwareJobRequest(
+                    template.Id,
+                    TemplateSoftwareJobActions.Append,
+                    Operations:
+                    [
+                        new TemplateSoftwareOperationRequest("VideoLAN.VLC", "VLC"),
+                        new TemplateSoftwareOperationRequest("Bad && Id", "Bad"),
+                    ])),
+            adminCaller,
+            ct);
+        Assert.False(badBatchAppend.Success);
+        Assert.Equal(IpcErrorCodes.InvalidArgument, badBatchAppend.ErrorCode);
+
+        // 2b. Multi-user privacy: non-admin different SID sees redacted snapshot without items/logs/SID.
+        IpcResponse otherUserPoll = await orchestrator.HandleRequestAsync(
+            new IpcRequest("req-poll-other", IpcCommandNames.GetTemplateSoftwareJobProgress, TemplateId: template.Id),
+            otherStandardCaller,
+            ct);
+        Assert.True(otherUserPoll.Success);
+        Assert.NotNull(otherUserPoll.TemplateSoftwareJob);
+        Assert.False(otherUserPoll.TemplateSoftwareJob.CanViewDetails);
+        Assert.Empty(otherUserPoll.TemplateSoftwareJob.Items);
+        Assert.Null(otherUserPoll.TemplateSoftwareJob.LogTail);
+        Assert.Null(otherUserPoll.TemplateSoftwareJob.InitiatorSid);
+
+        // 2c. Live ModifyTemplateSoftwareJob: append + remove-queued.
+        IpcResponse appendResp = await orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                "req-append",
+                IpcCommandNames.ModifyTemplateSoftwareJob,
+                ModifyTemplateSoftwareJob: new ModifyTemplateSoftwareJobRequest(
+                    template.Id,
+                    TemplateSoftwareJobActions.Append,
+                    Operations: [new TemplateSoftwareOperationRequest("SumatraPDF.SumatraPDF", "SumatraPDF")])),
+            adminCaller,
+            ct);
+        Assert.True(appendResp.Success, appendResp.ErrorMessage);
+        Assert.Equal(4, appendResp.TemplateSoftwareJob!.Items.Count);
+
+        IpcResponse removeResp = await orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                "req-remove",
+                IpcCommandNames.ModifyTemplateSoftwareJob,
+                ModifyTemplateSoftwareJob: new ModifyTemplateSoftwareJobRequest(
+                    template.Id,
+                    TemplateSoftwareJobActions.RemoveQueued,
+                    TargetWingetId: "SumatraPDF.SumatraPDF")),
+            adminCaller,
+            ct);
+        Assert.True(removeResp.Success, removeResp.ErrorMessage);
+        Assert.Equal(3, removeResp.TemplateSoftwareJob!.Items.Count);
+
+        // Release gate and wait for completion.
+        driver.ReleaseFirstOperation.TrySetResult();
+        TemplateSoftwareJobState finalJob = await WaitForJobCompletionAsync(orchestrator, adminCaller, template.Id, ct);
+
+        Assert.Equal(TemplateSoftwareJobPhase.CompletedWithErrors, finalJob.Phase);
+        Assert.False(finalJob.AutoSealed); // Has a failed item -> must NOT auto-seal!
+        Assert.Equal(TemplateSoftwareJobItemStatus.Succeeded, finalJob.Items[0].Status);
+        Assert.Equal(TemplateSoftwareJobItemStatus.Failed, finalJob.Items[1].Status);
+        Assert.Equal(TemplateSoftwareJobItemStatus.AlreadyUpToDate, finalJob.Items[2].Status);
+
+        // CRITICAL ORDERING INVARIANT: Host Bounce MUST occur BEFORE ScanInstalledSoftware!
+        int bounceIdx = driver.StepLog.IndexOf("Bounce");
+        int scanIdx = driver.StepLog.IndexOf("Scan");
+        Assert.True(bounceIdx >= 0, "Expected Host Bounce after 3010 exit code.");
+        Assert.True(scanIdx > bounceIdx, $"Expected Scan after Bounce, got order: {string.Join(" -> ", driver.StepLog)}");
+
+        // 3. Passive read-only IPC GetTemplateSoftwareIcons returns guest-extracted PNG icon (both direct and over real Named Pipe!).
+        IpcResponse iconsResp = await orchestrator.HandleRequestAsync(
+            new IpcRequest("req-icons", IpcCommandNames.GetTemplateSoftwareIcons, TemplateId: template.Id),
+            otherStandardCaller,
+            ct);
+        Assert.True(iconsResp.Success);
+        Assert.NotNull(iconsResp.TemplateSoftwareIcons);
+        Assert.Single(iconsResp.TemplateSoftwareIcons.Icons);
+        Assert.Equal("guest-custom1", iconsResp.TemplateSoftwareIcons.Icons[0].IconKey);
+        Assert.True(iconsResp.TemplateSoftwareIcons.Icons[0].NeedsLightBackdrop);
+
+        IpcResponse pipeIconsResp = await client.SendAsync(
+            new IpcRequest("req-icons-pipe", IpcCommandNames.GetTemplateSoftwareIcons, TemplateId: template.Id),
+            ct);
+        Assert.True(pipeIconsResp.Success, pipeIconsResp.ErrorMessage);
+        Assert.NotNull(pipeIconsResp.TemplateSoftwareIcons);
+        Assert.Single(pipeIconsResp.TemplateSoftwareIcons.Icons);
+        Assert.Equal("guest-custom1", pipeIconsResp.TemplateSoftwareIcons.Icons[0].IconKey);
+
+        // 4. Clean 1-item job with AutoSeal:true must invoke FinalizeAndSealTemplateAsync autonomously.
+        driver.StepLog.Clear();
+        IpcResponse cleanStart = await orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                "req-start-clean",
+                IpcCommandNames.StartTemplateSoftwareJob,
+                StartTemplateSoftwareJob: new StartTemplateSoftwareJobRequest(
+                    TemplateId: template.Id,
+                    Operations: [new TemplateSoftwareOperationRequest("7zip.7zip", "7-Zip")],
+                    AutoSeal: true)),
+            adminCaller,
+            ct);
+        Assert.True(cleanStart.Success, cleanStart.ErrorMessage);
+        TemplateSoftwareJobState cleanFinal = await WaitForJobCompletionAsync(orchestrator, adminCaller, template.Id, ct);
+        Assert.Equal(TemplateSoftwareJobPhase.Completed, cleanFinal.Phase);
+        Assert.True(cleanFinal.AutoSealed);
+        Assert.Contains("FinalizeAndSeal", driver.StepLog);
+
+        // 5. CloneTemplate must copy SoftwareInventory, SoftwareInventoryScannedAtUtc, AND icon cache!
+        IpcResponse cloneResp = await orchestrator.HandleRequestAsync(
+            new IpcRequest("req-clone", IpcCommandNames.CloneTemplate, TemplateId: template.Id, Name: "Cloned Store Template"),
+            adminCaller,
+            ct);
+        Assert.True(cloneResp.Success, cloneResp.ErrorMessage);
+        Assert.NotNull(cloneResp.Template);
+        Assert.NotNull(cloneResp.Template.SoftwareInventory);
+        Assert.Equal(2, cloneResp.Template.SoftwareInventory.Count);
+        Assert.NotNull(cloneResp.Template.SoftwareInventoryScannedAtUtc);
+
+        IpcResponse clonedIconsResp = await orchestrator.HandleRequestAsync(
+            new IpcRequest("req-cloned-icons", IpcCommandNames.GetTemplateSoftwareIcons, TemplateId: cloneResp.Template.Id),
+            otherStandardCaller,
+            ct);
+        Assert.True(clonedIconsResp.Success);
+        Assert.Single(clonedIconsResp.TemplateSoftwareIcons!.Icons);
+
+        // 6. Normal DeleteTemplate cleans up template icon cache directory.
+        string clonedIconDir = Path.Combine(configStore.CacheDirectory, TemplateSoftwareIconStore.IconsRootFolderName, cloneResp.Template.Id);
+        Assert.True(Directory.Exists(clonedIconDir));
+
+        IpcResponse delCloned = await orchestrator.HandleRequestAsync(
+            new IpcRequest("req-del-clone", IpcCommandNames.DeleteTemplate, TemplateId: cloneResp.Template.Id),
+            adminCaller,
+            ct);
+        Assert.True(delCloned.Success, delCloned.ErrorMessage);
+        Assert.False(Directory.Exists(clonedIconDir));
+
+        // 7. Outdated BaseImage cascade delete cleans up dependent template icon cache directory.
+        string origIconDir = Path.Combine(configStore.CacheDirectory, TemplateSoftwareIconStore.IconsRootFolderName, template.Id);
+        Assert.True(Directory.Exists(origIconDir));
+
+        await configStore.UpsertBaseImageAsync(baseImage with { GuestEnvironmentVersion = 1 }, ct);
+        IpcResponse delOutdatedBase = await orchestrator.HandleRequestAsync(
+            new IpcRequest("req-del-outdated-base", IpcCommandNames.DeleteBaseImage, BaseImageId: baseImage.Id),
+            adminCaller,
+            ct);
+        Assert.True(delOutdatedBase.Success, delOutdatedBase.ErrorMessage);
+        Assert.False(Directory.Exists(origIconDir));
+
+        // 8. Host-side inventory sanitizer bounds malicious oversized guest scan payloads (prevents state.json / 16MB IPC DoS).
+        var oversizedRaw = new List<TemplateSoftwareEntry>(300);
+        for (int i = 0; i < 300; i++)
+        {
+            oversizedRaw.Add(new TemplateSoftwareEntry(
+                DisplayName: new string('X', 400),
+                WingetId: i == 0 ? "Git.Git" : "Bad && Id",
+                Version: new string('9', 200),
+                Publisher: new string('P', 300),
+                Category: new string('C', 120),
+                Source: TemplateSoftwareSource.Store,
+                IconKey: i == 0 ? "git" : "../../CON",
+                EstimatedSizeBytes: -10));
+        }
+
+        IReadOnlyList<TemplateSoftwareEntry> bounded = TemplateSoftwareJobCoordinator.SanitizeGuestInventoryEntries(oversizedRaw);
+        Assert.Equal(256, bounded.Count);
+        Assert.Equal(128, bounded[0].DisplayName.Length);
+        Assert.Equal("Git.Git", bounded[0].WingetId);
+        Assert.Equal(64, bounded[0].Version!.Length);
+        Assert.Equal(128, bounded[0].Publisher!.Length);
+        Assert.Equal(64, bounded[0].Category!.Length);
+        Assert.Equal("git", bounded[0].IconKey);
+        Assert.Null(bounded[0].EstimatedSizeBytes);
+        Assert.Null(bounded[1].WingetId);
+        Assert.Null(bounded[1].IconKey);
+    }
+
+    private static async Task<TemplateSoftwareJobState> WaitForJobCompletionAsync(
+        SandboxOrchestrator orchestrator,
+        CallerIdentityInfo caller,
+        string templateId,
+        CancellationToken ct)
+    {
+        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            IpcResponse poll = await orchestrator.HandleRequestAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetTemplateSoftwareJobProgress, TemplateId: templateId),
+                caller,
+                ct);
+            if (poll.Success && poll.TemplateSoftwareJob is { IsCompleted: true } completed)
+            {
+                return completed;
+            }
+
+            await Task.Delay(30, ct);
+        }
+
+        throw new TimeoutException("Timed out waiting for template software job completion.");
+    }
+
+    private sealed class RecordingSoftwareExecutionDriver : ITemplateSoftwareExecutionDriver
+    {
+        public List<string> StepLog { get; } = [];
+
+        public Dictionary<string, GuestSoftwareOpResult> ResultsByWingetId { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public GuestInstalledSoftwareScanResult? ScanResult { get; set; }
+
+        public bool PauseFirstOperation { get; set; }
+
+        public TaskCompletionSource FirstOperationEnteredTcs { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task FirstOperationEntered => FirstOperationEnteredTcs.Task;
+
+        public TaskCompletionSource ReleaseFirstOperation { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        private int _opCount;
+
+        public Task<ActiveSandboxSession?> EnsureHeadlessMaintenanceSessionAsync(
+            SoftwareTemplateRecord template,
+            CallerIdentityInfo caller,
+            bool temporaryAllowInternet,
+            bool restartMaintenanceForNetwork,
+            CancellationToken cancellationToken)
+        {
+            StepLog.Add("EnsureSession");
+            return Task.FromResult<ActiveSandboxSession?>(null);
+        }
+
+        public Task<ActiveSandboxSession?> BounceMaintenanceSessionAsync(
+            SoftwareTemplateRecord template,
+            CallerIdentityInfo caller,
+            bool temporaryAllowInternet,
+            CancellationToken cancellationToken)
+        {
+            StepLog.Add("Bounce");
+            return Task.FromResult<ActiveSandboxSession?>(null);
+        }
+
+        public Task<GuestWinGetReadyResult> EnsureWinGetReadyAsync(
+            SoftwareTemplateRecord template,
+            ActiveSandboxSession? session,
+            IReadOnlyList<string>? stagedHostBootstrapPaths,
+            CallerIdentityInfo caller,
+            CancellationToken cancellationToken)
+        {
+            StepLog.Add("EnsureWinGetReady");
+            return Task.FromResult(new GuestWinGetReadyResult(IsReady: true, WingetExecutablePath: @"C:\winget.exe", WingetVersion: "v1.10.0"));
+        }
+
+        public async Task<GuestSoftwareOpResult> RunWinGetPackageOpAsync(
+            SoftwareTemplateRecord template,
+            ActiveSandboxSession? session,
+            TemplateSoftwareOperationRequest operation,
+            string? wingetExecutablePath,
+            CancellationToken cancellationToken)
+        {
+            StepLog.Add($"Op:{operation.Kind}:{operation.WingetId}");
+            if (Interlocked.Increment(ref _opCount) == 1 && PauseFirstOperation)
+            {
+                FirstOperationEnteredTcs.TrySetResult();
+                await ReleaseFirstOperation.Task.WaitAsync(cancellationToken);
+            }
+
+            if (ResultsByWingetId.TryGetValue(operation.WingetId, out GuestSoftwareOpResult? configured))
+            {
+                return configured;
+            }
+
+            return new GuestSoftwareOpResult(operation.WingetId, operation.Kind, Succeeded: true, ExitCode: 0, InstalledVersion: "1.0.0");
+        }
+
+        public Task<GuestInstalledSoftwareScanResult?> ScanInstalledSoftwareAsync(
+            SoftwareTemplateRecord template,
+            ActiveSandboxSession? session,
+            string? wingetExecutablePath,
+            CancellationToken cancellationToken)
+        {
+            StepLog.Add("Scan");
+            return Task.FromResult(ScanResult);
+        }
+
+        public Task<SoftwareTemplateRecord?> FinalizeAndSealTemplateAsync(
+            SoftwareTemplateRecord template,
+            CallerIdentityInfo caller,
+            CancellationToken cancellationToken)
+        {
+            StepLog.Add("FinalizeAndSeal");
+            return Task.FromResult<SoftwareTemplateRecord?>(template with { IsSealedReadOnly = true });
+        }
+    }
+
+    internal sealed class LoopbackHttpFileServer : IAsyncDisposable
+    {
+        private readonly ConcurrentDictionary<string, (byte[] Body, string ContentType, string? ETag)> _routes;
+        private readonly TcpListener _listener;
+        private readonly CancellationTokenSource _cts = new();
+        private Task? _acceptLoop;
+
+        public LoopbackHttpFileServer(Dictionary<string, (byte[] Body, string ContentType, string? ETag)> routes)
+        {
+            _routes = new ConcurrentDictionary<string, (byte[] Body, string ContentType, string? ETag)>(routes, StringComparer.OrdinalIgnoreCase);
+            _listener = new TcpListener(IPAddress.Loopback, 0);
+        }
+
+        public void SetRoute(string path, (byte[] Body, string ContentType, string? ETag) route) => _routes[path] = route;
+
+        public string BaseUrl { get; private set; } = string.Empty;
+
+        public void Start()
+        {
+            _listener.Start();
+            int port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            BaseUrl = $"http://127.0.0.1:{port}/";
+            _acceptLoop = Task.Run(AcceptLoopAsync);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await _cts.CancelAsync();
+            _listener.Stop();
+            if (_acceptLoop is not null)
+            {
+                try
+                {
+                    await _acceptLoop;
+                }
+                catch (Exception)
+                {
+                }
+            }
+
+            _cts.Dispose();
+        }
+
+        private async Task AcceptLoopAsync()
+        {
+            while (!_cts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try
+                {
+                    client = await _listener.AcceptTcpClientAsync(_cts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (SocketException)
+                {
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+
+                _ = HandleClientAsync(client);
+            }
+        }
+
+        private async Task HandleClientAsync(TcpClient client)
+        {
+            using (client)
+            using (NetworkStream stream = client.GetStream())
+            using (var reader = new StreamReader(stream, Encoding.ASCII, leaveOpen: true))
+            {
+                string? requestLine = await reader.ReadLineAsync();
+                if (string.IsNullOrWhiteSpace(requestLine))
+                {
+                    return;
+                }
+
+                string[] parts = requestLine.Split(' ');
+                string path = parts.Length >= 2 ? parts[1] : "/";
+                string? ifNoneMatch = null;
+                while (true)
+                {
+                    string? header = await reader.ReadLineAsync();
+                    if (string.IsNullOrEmpty(header))
+                    {
+                        break;
+                    }
+
+                    if (header.StartsWith("If-None-Match:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ifNoneMatch = header["If-None-Match:".Length..].Trim();
+                    }
+                }
+
+                if (!_routes.TryGetValue(path, out (byte[] Body, string ContentType, string? ETag) route))
+                {
+                    byte[] notFound = Encoding.ASCII.GetBytes("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    await stream.WriteAsync(notFound);
+                    return;
+                }
+
+                if (!string.IsNullOrEmpty(route.ETag)
+                    && !string.IsNullOrEmpty(ifNoneMatch)
+                    && string.Equals(ifNoneMatch, route.ETag, StringComparison.Ordinal))
+                {
+                    string headerText = $"HTTP/1.1 304 Not Modified\r\nETag: {route.ETag}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes(headerText));
+                    return;
+                }
+
+                var sb = new StringBuilder();
+                sb.Append("HTTP/1.1 200 OK\r\n");
+                sb.Append(CultureInfo.InvariantCulture, $"Content-Type: {route.ContentType}\r\n");
+                if (!string.IsNullOrEmpty(route.ETag))
+                {
+                    sb.Append(CultureInfo.InvariantCulture, $"ETag: {route.ETag}\r\n");
+                }
+
+                sb.Append(CultureInfo.InvariantCulture, $"Content-Length: {route.Body.Length}\r\n");
+                sb.Append("Connection: close\r\n\r\n");
+                await stream.WriteAsync(Encoding.ASCII.GetBytes(sb.ToString()));
+                await stream.WriteAsync(route.Body);
+            }
+        }
+    }
+}

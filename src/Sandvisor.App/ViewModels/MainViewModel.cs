@@ -30,6 +30,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private readonly IModernContextMenuService _contextMenuService;
     private readonly bool _ownsBackend;
     private readonly bool _ownsRailController;
+    private readonly bool _ownsSoftwareCatalog;
 
     private SandvisorStateDocument? _lastState;
     private IReadOnlyList<RunningSandboxInfo> _lastRunning = [];
@@ -73,10 +74,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         IModernContextMenuService? contextMenuService = null,
         IUpdateClientService? updateService = null,
         bool ownsUpdateService = false,
-        IShellLanguagePreferenceService? shellLanguageService = null)
+        IShellLanguagePreferenceService? shellLanguageService = null,
+        SoftwareCatalogService? softwareCatalog = null)
     {
         _ownsBackend = backend is null;
         _ownsRailController = railController is null;
+        _ownsSoftwareCatalog = softwareCatalog is null;
         _backend = backend ?? new NamedPipeBackendClient();
         _railController = railController ?? new OutOfProcessRailController();
         _nativeNotifications = nativeNotifications;
@@ -156,6 +159,19 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             ShowDialog,
             CloseDialog);
 
+        SoftwareCatalog = softwareCatalog ?? new SoftwareCatalogService(_backend);
+        TemplateSoftwareModal = new TemplateSoftwareModalViewModel(
+            _backend,
+            SoftwareCatalog,
+            () => RefreshStateAsync(),
+            templateId => Library.StartMaintenanceByIdAsync(templateId),
+            templateId => Library.CloneTemplateByIdAsync(templateId),
+            (templateId, name) => Library.SealTemplateByIdAsync(templateId, name),
+            ShowToast,
+            ShowErrorDialog,
+            CloseTemplateSoftwareModal);
+        Library.AttachSoftwareStoreHooks(SoftwareCatalog, (id, preferInv) => OpenTemplateSoftwareModal(id, preferInv));
+
         Settings = new SettingsViewModel(
             _backend,
             () => RefreshStateAsync(),
@@ -232,6 +248,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public InspectorViewModel Inspector { get; }
 
     public LibraryViewModel Library { get; }
+
+    public SoftwareCatalogService SoftwareCatalog { get; }
+
+    public TemplateSoftwareModalViewModel TemplateSoftwareModal { get; }
+
+    [ObservableProperty]
+    public partial bool IsTemplateSoftwareModalOpen { get; set; }
+
+    private TemplateSoftwareJobState? _lastTemplateSoftwareJob;
 
     public ActivityViewModel Activity { get; }
 
@@ -1326,6 +1351,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             }
 
             CurrentSection = target;
+
+            if (target == NavigationSection.Templates
+                && !string.IsNullOrWhiteSpace(Library.ActiveSoftwareJobTemplateId))
+            {
+                OpenTemplateSoftwareModal(Library.ActiveSoftwareJobTemplateId, preferInventoryTab: false);
+            }
+
             return;
         }
 
@@ -1376,6 +1408,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 || Onboarding.IsRemediatingEnvironment
                 || Library.IsBuilding
                 || Library.IsTemplateBuilding
+                || Library.HasActiveSoftwareJob
                 || Onboarding.IsBuilding
                 || Onboarding.IsCreatingTemplate)
             {
@@ -1428,6 +1461,80 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             IsStatusPopoverOpen = false;
         }
+    }
+
+    partial void OnIsTemplateSoftwareModalOpenChanged(bool value)
+    {
+        if (value)
+        {
+            IsStatusPopoverOpen = false;
+        }
+        else
+        {
+            TemplateSoftwareModal.OnModalClosed();
+        }
+    }
+
+    public void OpenTemplateSoftwareModal(
+        string templateId,
+        bool preferInventoryTab = false,
+        bool showCompletedJobSummary = false)
+    {
+        if (_lastState is null || string.IsNullOrWhiteSpace(templateId))
+        {
+            return;
+        }
+
+        SoftwareTemplateRecord? template = null;
+        for (int i = 0; i < _lastState.Templates.Count; i++)
+        {
+            if (string.Equals(_lastState.Templates[i].Id, templateId, StringComparison.OrdinalIgnoreCase))
+            {
+                template = _lastState.Templates[i];
+                break;
+            }
+        }
+
+        if (template is null || GuestEnvironmentCompatibility.IsTemplateOutdated(_lastState, template))
+        {
+            return;
+        }
+
+        int depCount = 0;
+        for (int i = 0; i < _lastState.Sandboxes.Count; i++)
+        {
+            if (string.Equals(_lastState.Sandboxes[i].TemplateId, template.Id, StringComparison.OrdinalIgnoreCase))
+            {
+                depCount++;
+            }
+        }
+
+        bool maintOpen = false;
+        string maintId = $"maint-{template.Id}";
+        for (int i = 0; i < _lastRunning.Count; i++)
+        {
+            if (string.Equals(_lastRunning[i].SandboxId, maintId, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(_lastRunning[i].MaintenanceTemplateId, template.Id, StringComparison.OrdinalIgnoreCase))
+            {
+                maintOpen = true;
+                break;
+            }
+        }
+
+        TemplateSoftwareModal.OpenForTemplate(
+            template,
+            _lastState.Settings,
+            depCount,
+            maintOpen,
+            _lastTemplateSoftwareJob,
+            preferInventoryTab,
+            showCompletedJobSummary);
+        IsTemplateSoftwareModalOpen = true;
+    }
+
+    public void CloseTemplateSoftwareModal()
+    {
+        IsTemplateSoftwareModalOpen = false;
     }
 
     partial void OnIsCustomNetworkDialogOpenChanged(bool value)
@@ -1656,8 +1763,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             }
             else
             {
+                _lastTemplateSoftwareJob = response.TemplateSoftwareJob;
                 Library.SyncLiveBuildProgress(response.BuildProgress);
                 Library.SyncExternalTemplateBuildProgress(response.TemplateBuildProgress, state);
+                Library.SyncTemplateSoftwareJob(response.TemplateSoftwareJob);
+                if (IsTemplateSoftwareModalOpen)
+                {
+                    TemplateSoftwareModal.SyncFromState(state, _lastRunning, response.TemplateSoftwareJob);
+                }
             }
         }
 
@@ -1980,6 +2093,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 return;
             }
 
+            if (string.Equals(expandedArgs[i], "--open-software-job", StringComparison.OrdinalIgnoreCase) && i + 1 < expandedArgs.Count)
+            {
+                string softwareJobTemplateId = expandedArgs[++i];
+                CurrentSection = NavigationSection.Templates;
+                OpenTemplateSoftwareModal(softwareJobTemplateId, preferInventoryTab: false, showCompletedJobSummary: true);
+                return;
+            }
+
             if (string.Equals(expandedArgs[i], "--maintenance-closed", StringComparison.OrdinalIgnoreCase) && i + 1 < expandedArgs.Count)
             {
                 string maintenanceSandboxId = expandedArgs[++i];
@@ -2097,6 +2218,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Inspector.Dispose();
         Settings.Dispose();
         Library.Dispose();
+        TemplateSoftwareModal.Dispose();
+        if (_ownsSoftwareCatalog)
+        {
+            SoftwareCatalog.Dispose();
+        }
         LaunchOptions.Dispose();
 
         if (_ownsRailController)
@@ -5159,6 +5285,16 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     }
                 }
 
+                // Suppress "Seal now?" dialog while a headless software install job is active on this template.
+                if (Library.HasActiveSoftwareJobForTemplate(templateId))
+                {
+                    ShowToast(
+                        templateName,
+                        Loc.Instance.SoftwareStoreRdpClosedWhileInstallingToast,
+                        ToastSeverity.Info);
+                    return;
+                }
+
                 ShowDialog(new ModalDialogViewModel(
                     kind: ModalDialogKind.Confirm,
                     title: Loc.Instance.DialogMaintenanceClosedTitle,
@@ -5310,6 +5446,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             Sandboxes.RefreshLocalizedText();
             Inspector.RefreshLocalizedText();
             Library.RefreshLocalizedText();
+            TemplateSoftwareModal.RefreshLocalizedText();
             Activity.RefreshLocalizedText();
             Settings.RefreshLocalizedText();
             CustomNetworkDialog.RefreshLocalizedText();

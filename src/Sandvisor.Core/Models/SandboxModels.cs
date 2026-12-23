@@ -290,7 +290,9 @@ public sealed record SoftwareTemplateRecord(
     string? GuestVpnAdapterName = null,
     string? GuestWinFspInstallDirectory = null,
     string? GuestComputerName = null,
-    long? FileSizeBytes = null);
+    long? FileSizeBytes = null,
+    IReadOnlyList<TemplateSoftwareEntry>? SoftwareInventory = null,
+    DateTimeOffset? SoftwareInventoryScannedAtUtc = null);
 
 public sealed record SnapshotRecord(
     string Id,
@@ -576,4 +578,7 @@ public sealed record SandvisorStateDocument(
 [JsonSerializable(typeof(IReadOnlyList<SessionMountInfo>))]
 [JsonSerializable(typeof(CopyProgressInfo))]
 [JsonSerializable(typeof(IReadOnlyList<CopyProgressInfo>))]
+[JsonSerializable(typeof(TemplateSoftwareSource))]
+[JsonSerializable(typeof(TemplateSoftwareEntry))]
+[JsonSerializable(typeof(IReadOnlyList<TemplateSoftwareEntry>))]
 public sealed partial class SandvisorStateJsonContext : JsonSerializerContext;

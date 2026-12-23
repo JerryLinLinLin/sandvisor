@@ -18,10 +18,12 @@ public static class ToastXmlBuilder
     public const string ActionOpenApp = "open-app";
     public const string ActionOpenSandbox = "open-sandbox";
     public const string ActionOpenUpdates = "open-updates";
+    public const string ActionOpenSoftwareJob = "open-software-job";
     public const string ActionCancelOp = "cancel-op";
 
     private const string OpenAppArguments = "action=open-app";
     private const string OpenUpdatesArguments = "action=open-updates";
+    private const string OpenSoftwareJobPrefix = "action=open-software-job&opId=";
     private const string OpenSandboxPrefix = "action=open-sandbox&sandboxId=";
     private const string CancelOpPrefix = "action=cancel-op&opId=";
 
@@ -36,6 +38,12 @@ public static class ToastXmlBuilder
     }
 
     public static string BuildOpenUpdatesArguments() => OpenUpdatesArguments;
+
+    public static string BuildOpenSoftwareJobArguments(string templateId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(templateId);
+        return OpenSoftwareJobPrefix + Uri.EscapeDataString(templateId.Trim());
+    }
 
     public static string BuildCancelOpArguments(string operationId)
     {

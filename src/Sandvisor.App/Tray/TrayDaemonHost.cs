@@ -91,6 +91,9 @@ internal sealed partial class TrayDaemonHost : IDisposable
     private bool _lastKnownHostEnvironmentReady = true;
     private int _activeBackgroundLaunches;
     private int _lastKnownRunningCount;
+    private int _hasActiveSoftwareJob;
+    private string? _lastObservedRunningSoftwareJobOpId;
+    private string? _notifiedSoftwareJobOpId;
     private int _gracePeriodSeconds = 30;
     private volatile string _currentUiTheme = "system";
     private bool _watchdogArmed;
@@ -1316,6 +1319,13 @@ internal sealed partial class TrayDaemonHost : IDisposable
             return;
         }
 
+        if (string.Equals(payload.Action, ToastXmlBuilder.ActionOpenSoftwareJob, StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(payload.OperationId))
+        {
+            OpenOrActivateUi(["--open-software-job", payload.OperationId], openSandboxId: null);
+            return;
+        }
+
         OpenOrActivateUi([], openSandboxId: payload.SandboxId);
     }
 
@@ -1368,6 +1378,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
                     || status.HasActiveTemplateMaintenance;
                 bool hasActiveBuild = (status.BuildProgress is { IsCompleted: false })
                     || (status.TemplateBuildProgress is { IsCompleted: false })
+                    || (status.TemplateSoftwareJob is { IsRunning: true })
                     || status.IsHostRemediationInProgress;
                 bool hasTierBImpact = HasTierBImpactOnInstalledResources(state, snap);
                 needsInteractiveConfirmation = hasRunning || hasActiveBuild || hasTierBImpact;
@@ -1837,7 +1848,17 @@ internal sealed partial class TrayDaemonHost : IDisposable
     {
         UpdateBackgroundWatchdogSchedule();
 
-        if (!connected || _disposed || _exiting)
+        if (!connected)
+        {
+            if (!_disposed && !_exiting)
+            {
+                _ = Task.Run(() => ProbeSoftwareJobOnUiDisconnectAsync(_shutdownCts.Token));
+            }
+
+            return;
+        }
+
+        if (_disposed || _exiting)
         {
             return;
         }
@@ -2831,7 +2852,8 @@ internal sealed partial class TrayDaemonHost : IDisposable
         bool needsWatchdog = !_bridgeServer.IsUiConnected
             && (_railController.HasActiveSessions
                 || Volatile.Read(ref _lastKnownRunningCount) > 0
-                || Volatile.Read(ref _activeBackgroundLaunches) > 0);
+                || Volatile.Read(ref _activeBackgroundLaunches) > 0
+                || Volatile.Read(ref _hasActiveSoftwareJob) != 0);
 
         lock (_watchdogLock)
         {
@@ -2903,6 +2925,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
                     activeIds,
                     includeMaintenance: response.HasAdminAccess).ConfigureAwait(false);
                 NotifyUnresponsiveGuestAgents(running);
+                ObserveBackgroundSoftwareJob(response.TemplateSoftwareJob);
             }
             catch (OperationCanceledException)
             {
@@ -2950,6 +2973,97 @@ internal sealed partial class TrayDaemonHost : IDisposable
         if (_notifiedUnresponsiveSandboxIds.Count > 0)
         {
             _notifiedUnresponsiveSandboxIds.RemoveWhere(key => !activeUnresponsiveKeys.Contains(key));
+        }
+    }
+
+    private async Task ProbeSoftwareJobOnUiDisconnectAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            IpcResponse response = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
+                cancellationToken).ConfigureAwait(false);
+            if (!response.Success)
+            {
+                return;
+            }
+
+            ObserveBackgroundSoftwareJob(response.TemplateSoftwareJob);
+            UpdateBackgroundWatchdogSchedule();
+            if (Volatile.Read(ref _hasActiveSoftwareJob) == 0
+                && Volatile.Read(ref _lastKnownRunningCount) == 0
+                && !_bridgeServer.IsUiConnected
+                && !_statusFlyout.IsVisible)
+            {
+                _backend.CloseIdleConnections();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Debug("TrayHost", $"Software job disconnect probe skipped: {ex.Message}");
+        }
+    }
+
+    private void ObserveBackgroundSoftwareJob(TemplateSoftwareJobState? job)
+    {
+        if (job is null || !job.CanViewDetails)
+        {
+            Volatile.Write(ref _hasActiveSoftwareJob, 0);
+            return;
+        }
+
+        if (job.IsRunning)
+        {
+            Volatile.Write(ref _hasActiveSoftwareJob, 1);
+            Volatile.Write(ref _lastObservedRunningSoftwareJobOpId, job.OperationId);
+            return;
+        }
+
+        Volatile.Write(ref _hasActiveSoftwareJob, 0);
+        if (!job.IsCompleted || _bridgeServer.IsUiConnected)
+        {
+            return;
+        }
+
+        string? lastRunningOpId = Volatile.Read(ref _lastObservedRunningSoftwareJobOpId);
+        if (!string.Equals(lastRunningOpId, job.OperationId, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        if (string.Equals(Interlocked.Exchange(ref _notifiedSoftwareJobOpId, job.OperationId), job.OperationId, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        string launchArgs = ToastXmlBuilder.BuildOpenSoftwareJobArguments(job.TemplateId);
+        if (job.Phase is TemplateSoftwareJobPhase.Failed or TemplateSoftwareJobPhase.CompletedWithErrors)
+        {
+            _toastNotifications.ShowActionToast(
+                AppStrings.Format("SoftwareStore.ToastFailedTitleFormat", job.TemplateName),
+                job.ErrorMessage ?? AppStrings.Get("SoftwareStore.ToastFailedBody"),
+                launchArgs,
+                NativeNotificationSeverity.Warning,
+                tag: $"swjob-{job.TemplateId}",
+                group: "sandvisor-software");
+        }
+        else if (job.Phase == TemplateSoftwareJobPhase.Completed)
+        {
+            string body = job.AutoSealed
+                ? AppStrings.Get("SoftwareStore.ToastCompletedSealedBody")
+                : (job.ReadyToOpenRdp
+                    ? AppStrings.Get("SoftwareStore.ToastReadyForDesktopBody")
+                    : AppStrings.Get("SoftwareStore.ToastCompletedBody"));
+            _toastNotifications.ShowActionToast(
+                AppStrings.Format("SoftwareStore.ToastCompletedTitleFormat", job.TemplateName),
+                body,
+                launchArgs,
+                NativeNotificationSeverity.Info,
+                tag: $"swjob-{job.TemplateId}",
+                group: "sandvisor-software");
         }
     }
 

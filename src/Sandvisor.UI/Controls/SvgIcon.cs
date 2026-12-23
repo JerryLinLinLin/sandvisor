@@ -59,6 +59,14 @@ public enum IconKind
     CircleArrowUp,
     ExternalLink,
     FolderPen,
+    Code,
+    FileText,
+    Image,
+    MessageSquare,
+    Package,
+    Monitor,
+    Sparkles,
+    RotateCcw,
 }
 
 /// <summary>
@@ -490,6 +498,76 @@ public sealed class SvgIcon : Control
                 [
                     "M11.378 13.626a1 1 0 10-3.004-3.004l-5.01 5.012a2 2 0 00-.506.854l-.837 2.87a.5.5 0 00.62.62l2.87-.837a2 2 0 00.854-.506z",
                     "M2 11.5V5a2 2 0 012-2h3.9c.7 0 1.3.3 1.7.9l.8 1.2c.4.6 1 .9 1.7.9H20a2 2 0 012 2v10a2 2 0 01-2 2h-9.5",
+                ],
+                [],
+                []),
+
+            IconKind.Code => new(
+                [
+                    "M16 18L22 12L16 6",
+                    "M8 6L2 12L8 18",
+                ],
+                [],
+                []),
+
+            IconKind.FileText => new(
+                [
+                    "M15 2H6A2 2 0 0 0 4 4V20A2 2 0 0 0 6 22H18A2 2 0 0 0 20 20V7Z",
+                    "M14 2V6A2 2 0 0 0 16 8H20",
+                    "M10 9H8",
+                    "M16 13H8",
+                    "M16 17H8",
+                ],
+                [],
+                []),
+
+            IconKind.Image => new(
+                [
+                    "M21 15L17.914 11.914A2 2 0 0 0 15.086 11.914L6 21",
+                ],
+                [new(9, 9, 2)],
+                [new(3, 3, 18, 18, 2)]),
+
+            IconKind.MessageSquare => new(
+                [
+                    "M21 15A2 2 0 0 1 19 17H7L3 21V5A2 2 0 0 1 5 3H19A2 2 0 0 1 21 5Z",
+                ],
+                [],
+                []),
+
+            IconKind.Package => new(
+                [
+                    "M11 21.73A2 2 0 0 0 13 21.73L20 17.73A2 2 0 0 0 21 16V8A2 2 0 0 0 20 6.27L13 2.27A2 2 0 0 0 11 2.27L4 6.27A2 2 0 0 0 3 8V16A2 2 0 0 0 4 17.73Z",
+                    "M12 22V12",
+                    "M3.29 7L12 12L20.71 7",
+                    "M7.5 4.27L16.5 9.42",
+                ],
+                [],
+                []),
+
+            IconKind.Monitor => new(
+                [
+                    "M12 17V21",
+                    "M8 21H16",
+                ],
+                [],
+                [new(2, 3, 20, 14, 2)]),
+
+            IconKind.Sparkles => new(
+                [
+                    "M12 3L13.9 8.1L19 10L13.9 11.9L12 17L10.1 11.9L5 10L10.1 8.1Z",
+                    "M19 3V7",
+                    "M17 5H21",
+                    "M5 17V21",
+                    "M3 19H7",
+                ],
+                [],
+                []),
+
+            IconKind.RotateCcw => new(
+                [
+                    "M3 12A9 9 0 1 0 6.2 5.1L3 8",
+                    "M3 3V8H8",
                 ],
                 [],
                 []),

@@ -1,0 +1,1618 @@
+using System.Globalization;
+using System.Text;
+using Microsoft.Extensions.Logging;
+using Sandvisor.Core.Interop;
+using Sandvisor.Core.Localization;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Protocols;
+using Sandvisor.Core.Software;
+using Sandvisor.Core.Storage;
+
+namespace Sandvisor.Service.Orchestration;
+
+/// <summary>
+/// Testable execution hook allowing integration tests to exercise the real
+/// <see cref="TemplateSoftwareJobCoordinator"/> state machine, lock discipline, Host Bounce ordering,
+/// multi-user privacy, and persistence without requiring a live Hyper-V VM.
+/// </summary>
+internal interface ITemplateSoftwareExecutionDriver
+{
+    Task<ActiveSandboxSession?> EnsureHeadlessMaintenanceSessionAsync(
+        SoftwareTemplateRecord template,
+        CallerIdentityInfo caller,
+        bool temporaryAllowInternet,
+        bool restartMaintenanceForNetwork,
+        CancellationToken cancellationToken);
+
+    Task<ActiveSandboxSession?> BounceMaintenanceSessionAsync(
+        SoftwareTemplateRecord template,
+        CallerIdentityInfo caller,
+        bool temporaryAllowInternet,
+        CancellationToken cancellationToken);
+
+    Task<GuestWinGetReadyResult> EnsureWinGetReadyAsync(
+        SoftwareTemplateRecord template,
+        ActiveSandboxSession? session,
+        IReadOnlyList<string>? stagedHostBootstrapPaths,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken);
+
+    Task<GuestSoftwareOpResult> RunWinGetPackageOpAsync(
+        SoftwareTemplateRecord template,
+        ActiveSandboxSession? session,
+        TemplateSoftwareOperationRequest operation,
+        string? wingetExecutablePath,
+        CancellationToken cancellationToken);
+
+    Task<GuestInstalledSoftwareScanResult?> ScanInstalledSoftwareAsync(
+        SoftwareTemplateRecord template,
+        ActiveSandboxSession? session,
+        string? wingetExecutablePath,
+        CancellationToken cancellationToken);
+
+    Task<SoftwareTemplateRecord?> FinalizeAndSealTemplateAsync(
+        SoftwareTemplateRecord template,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken);
+
+    Task<bool> IsMaintenanceSessionReachableAsync(
+        ActiveSandboxSession? session,
+        CancellationToken cancellationToken) => Task.FromResult(true);
+}
+
+/// <summary>
+/// Coordinates headless serial WinGet install/upgrade/uninstall queues on software templates.
+/// Holds per-template locks strictly for atomic state transitions (never across long-running
+/// package installs), prevents mid-install <c>SealTemplate</c>/<c>DeleteTemplate</c> races,
+/// performs Host Bounce for 3010/1641 reboots before inventory scanning, and executes autonomous
+/// auto-seal even if the desktop UI closes to tray.
+/// </summary>
+internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
+{
+    private const int MaxOperationsPerJob = 48;
+    private const int MaxLogTailChars = 16384;
+    private static readonly TimeSpan s_disposeDrainTimeout = TimeSpan.FromSeconds(15);
+
+    private sealed class MutableJobItem
+    {
+        public MutableJobItem(TemplateSoftwareOperationRequest req)
+        {
+            WingetId = req.WingetId;
+            DisplayName = string.IsNullOrWhiteSpace(req.DisplayName) ? req.WingetId : req.DisplayName.Trim();
+            Kind = req.Kind;
+            IconKey = req.IconKey;
+            Status = TemplateSoftwareJobItemStatus.Queued;
+        }
+
+        public string WingetId { get; }
+
+        public string DisplayName { get; }
+
+        public TemplateSoftwareOperationKind Kind { get; }
+
+        public string? IconKey { get; }
+
+        public TemplateSoftwareJobItemStatus Status { get; set; }
+
+        public int PercentComplete { get; set; }
+
+        public string? Detail { get; set; }
+
+        public string? DetailKey { get; set; }
+
+        public IReadOnlyList<string>? DetailArgs { get; set; }
+
+        public string? ErrorCode { get; set; }
+
+        public string? InstalledVersion { get; set; }
+
+        public long DurationMs { get; set; }
+
+        public bool RequiresReboot { get; set; }
+
+        public TemplateSoftwareJobItemState Snapshot()
+        {
+            return new TemplateSoftwareJobItemState(
+                WingetId: WingetId,
+                DisplayName: DisplayName,
+                Kind: Kind,
+                Status: Status,
+                PercentComplete: PercentComplete,
+                Detail: Detail,
+                DetailKey: DetailKey,
+                DetailArgs: DetailArgs,
+                ErrorCode: ErrorCode,
+                InstalledVersion: InstalledVersion,
+                DurationMs: DurationMs,
+                RequiresReboot: RequiresReboot,
+                IconKey: IconKey);
+        }
+    }
+
+    private sealed class TrackedSoftwareJob
+    {
+        public TrackedSoftwareJob(
+            string operationId,
+            string templateId,
+            string templateName,
+            string? initiatorSid,
+            bool autoSeal,
+            bool openRdpAfter,
+            bool temporaryAllowInternet,
+            bool restartMaintenanceForNetwork,
+            IReadOnlyList<string>? stagedBootstrapPaths,
+            List<MutableJobItem> items,
+            CancellationToken orchestratorToken)
+        {
+            OperationId = operationId;
+            TemplateId = templateId;
+            TemplateName = templateName;
+            InitiatorSid = initiatorSid;
+            AutoSeal = autoSeal;
+            OpenRdpAfter = openRdpAfter;
+            TemporaryAllowInternet = temporaryAllowInternet;
+            RestartMaintenanceForNetwork = restartMaintenanceForNetwork;
+            StagedBootstrapPaths = stagedBootstrapPaths;
+            Items = items;
+            JobCts = CancellationTokenSource.CreateLinkedTokenSource(orchestratorToken);
+            StartedAtUtc = DateTimeOffset.UtcNow;
+            Phase = TemplateSoftwareJobPhase.PreparingVm;
+            IsRunning = true;
+        }
+
+        public string OperationId { get; }
+
+        public string TemplateId { get; }
+
+        public string TemplateName { get; }
+
+        public string? InitiatorSid { get; }
+
+        public bool AutoSeal { get; set; }
+
+        public bool OpenRdpAfter { get; set; }
+
+        public bool TemporaryAllowInternet { get; }
+
+        public bool RestartMaintenanceForNetwork { get; }
+
+        public IReadOnlyList<string>? StagedBootstrapPaths { get; }
+
+        public List<MutableJobItem> Items { get; }
+
+        public CancellationTokenSource JobCts { get; }
+
+        public CancellationTokenSource? CurrentItemCts { get; set; }
+
+        public string? CurrentItemWingetId { get; set; }
+
+        public DateTimeOffset StartedAtUtc { get; }
+
+        public DateTimeOffset? CompletedAtUtc { get; set; }
+
+        public TemplateSoftwareJobPhase Phase { get; set; }
+
+        public bool IsRunning { get; set; }
+
+        public bool IsCompleted { get; set; }
+
+        public bool PendingReboot { get; set; }
+
+        public bool WinGetReady { get; set; }
+
+        public bool AutoSealed { get; set; }
+
+        public bool ReadyToOpenRdp { get; set; }
+
+        public string? ErrorMessage { get; set; }
+
+        public StringBuilder LogTail { get; } = new();
+
+        public Task? RunnerTask { get; set; }
+
+        public void AppendLog(string line)
+        {
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                return;
+            }
+
+            LogTail.AppendLine(line.TrimEnd());
+            if (LogTail.Length > MaxLogTailChars)
+            {
+                LogTail.Remove(0, LogTail.Length - MaxLogTailChars);
+            }
+        }
+
+        public TemplateSoftwareJobState Snapshot(bool canViewDetails)
+        {
+            if (!canViewDetails)
+            {
+                return new TemplateSoftwareJobState(
+                    OperationId: OperationId,
+                    TemplateId: TemplateId,
+                    TemplateName: TemplateName,
+                    Phase: Phase,
+                    IsRunning: IsRunning,
+                    IsCompleted: IsCompleted,
+                    AutoSeal: AutoSeal,
+                    OpenRdpAfter: false,
+                    PendingReboot: false,
+                    WinGetReady: WinGetReady,
+                    Items: [],
+                    LogTail: null,
+                    StartedAtUtc: StartedAtUtc,
+                    CompletedAtUtc: CompletedAtUtc,
+                    ErrorMessage: null,
+                    InitiatorSid: null,
+                    CanViewDetails: false,
+                    AutoSealed: AutoSealed,
+                    ReadyToOpenRdp: false);
+            }
+
+            var itemSnapshots = new List<TemplateSoftwareJobItemState>(Items.Count);
+            for (int i = 0; i < Items.Count; i++)
+            {
+                itemSnapshots.Add(Items[i].Snapshot());
+            }
+
+            return new TemplateSoftwareJobState(
+                OperationId: OperationId,
+                TemplateId: TemplateId,
+                TemplateName: TemplateName,
+                Phase: Phase,
+                IsRunning: IsRunning,
+                IsCompleted: IsCompleted,
+                AutoSeal: AutoSeal,
+                OpenRdpAfter: OpenRdpAfter,
+                PendingReboot: PendingReboot,
+                WinGetReady: WinGetReady,
+                Items: itemSnapshots,
+                LogTail: LogTail.Length > 0 ? LogTail.ToString() : null,
+                StartedAtUtc: StartedAtUtc,
+                CompletedAtUtc: CompletedAtUtc,
+                ErrorMessage: ErrorMessage,
+                InitiatorSid: InitiatorSid,
+                CanViewDetails: true,
+                AutoSealed: AutoSealed,
+                ReadyToOpenRdp: ReadyToOpenRdp);
+        }
+    }
+
+    private readonly SandvisorConfigStore _configStore;
+    private readonly SandboxRuntimeCoordinator _runtime;
+    private readonly GuestControlClient _guestControlClient;
+    private readonly TemplateSoftwareIconStore _iconStore;
+    private readonly ActivityLogStore? _activityLog;
+    private readonly ILogger _logger;
+    private readonly CancellationToken _orchestratorToken;
+    private readonly ITemplateSoftwareExecutionDriver _driver;
+    private readonly Lock _stateLock = new();
+
+    private TrackedSoftwareJob? _activeOrLatestJob;
+    private int _disposed;
+
+    public TemplateSoftwareJobCoordinator(
+        SandvisorConfigStore configStore,
+        SandboxRuntimeCoordinator runtime,
+        GuestControlClient guestControlClient,
+        TemplateSoftwareIconStore iconStore,
+        ActivityLogStore? activityLog,
+        ILogger logger,
+        CancellationToken orchestratorToken,
+        ITemplateSoftwareExecutionDriver? executionDriver = null)
+    {
+        _configStore = configStore;
+        _runtime = runtime;
+        _guestControlClient = guestControlClient;
+        _iconStore = iconStore;
+        _activityLog = activityLog;
+        _logger = logger;
+        _orchestratorToken = orchestratorToken;
+        _driver = executionDriver ?? new LiveTemplateSoftwareExecutionDriver(
+            configStore,
+            runtime,
+            guestControlClient,
+            logger);
+    }
+
+    public bool HasActiveJobForTemplate(string? templateId)
+    {
+        if (string.IsNullOrWhiteSpace(templateId))
+        {
+            return false;
+        }
+
+        string trimmed = templateId.Trim();
+        lock (_stateLock)
+        {
+            return _activeOrLatestJob is { IsRunning: true } job
+                && string.Equals(job.TemplateId, trimmed, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    public bool HasAnyActiveJob()
+    {
+        lock (_stateLock)
+        {
+            return _activeOrLatestJob is { IsRunning: true };
+        }
+    }
+
+    public TemplateSoftwareJobState? GetJobSnapshotForCaller(
+        CallerIdentityInfo caller,
+        bool isAdmin,
+        string? filterTemplateId = null)
+    {
+        lock (_stateLock)
+        {
+            if (_activeOrLatestJob is null)
+            {
+                return null;
+            }
+
+            if (!string.IsNullOrWhiteSpace(filterTemplateId)
+                && !string.Equals(_activeOrLatestJob.TemplateId, filterTemplateId.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            bool canView = isAdmin
+                || HostEnvironmentService.IsOwnedByCaller(_activeOrLatestJob.InitiatorSid, caller.Sid);
+            return _activeOrLatestJob.Snapshot(canView);
+        }
+    }
+
+    public async Task<IpcResponse> HandleStartJobAsync(
+        string requestId,
+        StartTemplateSoftwareJobRequest? request,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (request is null
+            || string.IsNullOrWhiteSpace(request.TemplateId)
+            || request.Operations is null
+            || request.Operations.Count == 0)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"),
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        string templateId = request.TemplateId.Trim();
+        if (!ResourceIdValidator.IsValidId(templateId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.InvalidResourceId", templateId),
+                ErrorCode: IpcErrorCodes.AccessDenied);
+        }
+
+        if (request.Operations.Count > MaxOperationsPerJob)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: $"At most {MaxOperationsPerJob} software operations may be queued per job.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        List<MutableJobItem> validatedItems = [];
+        var seenOps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < request.Operations.Count; i++)
+        {
+            TemplateSoftwareOperationRequest op = request.Operations[i];
+            if (!WingetIdValidator.TryNormalize(op.WingetId, out string normalizedId))
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.InvalidWingetId", op.WingetId ?? string.Empty),
+                    ErrorCode: IpcErrorCodes.InvalidArgument);
+            }
+
+            if (!seenOps.Add($"{op.Kind}:{normalizedId}"))
+            {
+                continue;
+            }
+
+            validatedItems.Add(new MutableJobItem(op with { WingetId = normalizedId }));
+        }
+
+        if (validatedItems.Count == 0)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"),
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        SemaphoreSlim templateLock = _runtime.GetTemplateLock(templateId);
+        await templateLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        TrackedSoftwareJob job;
+        try
+        {
+            SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+            SoftwareTemplateRecord? template = FindTemplate(state, templateId);
+            if (template is null)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", templateId),
+                    ErrorCode: IpcErrorCodes.NotFound);
+            }
+
+            if (GuestEnvironmentCompatibility.IsTemplateOutdated(state, template))
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateOutdated", template.Name),
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
+            }
+
+            IReadOnlyList<string> dependents = _runtime.GetDependentSandboxNames(state, template.Id);
+            if (dependents.Count > 0)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format(
+                        "ServiceErr.TemplateDependentSandboxes",
+                        template.Name,
+                        string.Join(", ", dependents)),
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
+            }
+
+            // Check if maintenance VM is already running under AirGapped without restart confirmation.
+            string maintSandboxId = SandboxRuntimeCoordinator.GetMaintenanceSandboxId(template.Id);
+            if (_runtime.TryGetRunningSession(maintSandboxId, out ActiveSandboxSession? existingMaint)
+                && existingMaint is not null
+                && existingMaint.EffectiveNetwork.Mode == NetworkIsolationMode.AirGapped
+                && request.TemporaryAllowInternet
+                && !request.RestartMaintenanceForNetwork)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MaintenanceAirGappedRestartRequired"),
+                    ErrorCode: IpcErrorCodes.PreconditionFailed,
+                    RequiresRestart: true);
+            }
+
+            lock (_stateLock)
+            {
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+                if (_activeOrLatestJob is { IsRunning: true } existingJob)
+                {
+                    return new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SoftwareJobAlreadyRunning", existingJob.TemplateName),
+                        ErrorCode: IpcErrorCodes.Conflict,
+                        TemplateSoftwareJob: existingJob.Snapshot(canViewDetails: true));
+                }
+
+                string opId = $"swjob-{Guid.NewGuid().ToString("N")[..12]}";
+                job = new TrackedSoftwareJob(
+                    operationId: opId,
+                    templateId: template.Id,
+                    templateName: template.Name,
+                    initiatorSid: caller.Sid,
+                    autoSeal: request.AutoSeal && !request.OpenRdpAfter,
+                    openRdpAfter: request.OpenRdpAfter,
+                    temporaryAllowInternet: request.TemporaryAllowInternet,
+                    restartMaintenanceForNetwork: request.RestartMaintenanceForNetwork,
+                    stagedBootstrapPaths: request.StagedBootstrapPackagePaths,
+                    items: validatedItems,
+                    orchestratorToken: _orchestratorToken);
+
+                _activeOrLatestJob = job;
+                job.RunnerTask = Task.Run(
+                    () => RunJobBackgroundAsync(job, template, caller),
+                    CancellationToken.None);
+            }
+        }
+        finally
+        {
+            templateLock.Release();
+        }
+
+        TemplateSoftwareJobState initialSnapshot;
+        lock (_stateLock)
+        {
+            initialSnapshot = job.Snapshot(canViewDetails: true);
+        }
+
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            TemplateSoftwareJob: initialSnapshot);
+    }
+
+    public IpcResponse HandleGetJobProgress(
+        string requestId,
+        string? templateId,
+        CallerIdentityInfo caller,
+        bool isAdmin)
+    {
+        TemplateSoftwareJobState? snapshot = GetJobSnapshotForCaller(caller, isAdmin, templateId);
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            TemplateSoftwareJob: snapshot);
+    }
+
+    public IpcResponse HandleModifyJob(
+        string requestId,
+        ModifyTemplateSoftwareJobRequest? request)
+    {
+        if (request is null
+            || string.IsNullOrWhiteSpace(request.TemplateId)
+            || string.IsNullOrWhiteSpace(request.Action))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"),
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        string templateId = request.TemplateId.Trim();
+        string action = request.Action.Trim().ToLowerInvariant();
+
+        lock (_stateLock)
+        {
+            TrackedSoftwareJob? job = _activeOrLatestJob;
+            if (job is null
+                || !string.Equals(job.TemplateId, templateId, StringComparison.OrdinalIgnoreCase))
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Get("ServiceErr.SoftwareJobNotFound"),
+                    ErrorCode: IpcErrorCodes.NotFound);
+            }
+
+            switch (action)
+            {
+                case TemplateSoftwareJobActions.Append:
+                {
+                    bool queueAcceptsMutations = job.IsRunning
+                        && job.Phase is TemplateSoftwareJobPhase.PreparingVm
+                            or TemplateSoftwareJobPhase.PreparingWinGet
+                            or TemplateSoftwareJobPhase.RunningQueue;
+                    if (!queueAcceptsMutations || request.Operations is null || request.Operations.Count == 0)
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: SandvisorLocalizer.Get("ServiceErr.SoftwareJobNotRunning"),
+                            ErrorCode: IpcErrorCodes.PreconditionFailed,
+                            TemplateSoftwareJob: job.Snapshot(canViewDetails: true));
+                    }
+
+                    // Validate the entire incoming batch atomically before mutating job.Items.
+                    var pendingAdds = new List<MutableJobItem>(request.Operations.Count);
+                    var batchSeenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    int remainingCapacity = Math.Max(0, MaxOperationsPerJob - job.Items.Count);
+                    for (int i = 0; i < request.Operations.Count; i++)
+                    {
+                        TemplateSoftwareOperationRequest op = request.Operations[i];
+                        if (!WingetIdValidator.TryNormalize(op.WingetId, out string normalizedId))
+                        {
+                            return new IpcResponse(
+                                requestId,
+                                Success: false,
+                                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.InvalidWingetId", op.WingetId ?? string.Empty),
+                                ErrorCode: IpcErrorCodes.InvalidArgument);
+                        }
+
+                        if (!batchSeenIds.Add(normalizedId))
+                        {
+                            continue;
+                        }
+
+                        bool alreadyQueuedOrActive = job.Items.Any(item =>
+                            string.Equals(item.WingetId, normalizedId, StringComparison.OrdinalIgnoreCase)
+                            && item.Status is TemplateSoftwareJobItemStatus.Queued
+                                or TemplateSoftwareJobItemStatus.Downloading
+                                or TemplateSoftwareJobItemStatus.Installing);
+                        if (!alreadyQueuedOrActive && pendingAdds.Count < remainingCapacity)
+                        {
+                            pendingAdds.Add(new MutableJobItem(op with { WingetId = normalizedId }));
+                        }
+                    }
+
+                    for (int i = 0; i < pendingAdds.Count; i++)
+                    {
+                        job.Items.Add(pendingAdds[i]);
+                    }
+
+                    return new IpcResponse(requestId, Success: true, TemplateSoftwareJob: job.Snapshot(canViewDetails: true));
+                }
+
+                case TemplateSoftwareJobActions.RemoveQueued:
+                {
+                    bool queueAcceptsMutations = job.IsRunning
+                        && job.Phase is TemplateSoftwareJobPhase.PreparingVm
+                            or TemplateSoftwareJobPhase.PreparingWinGet
+                            or TemplateSoftwareJobPhase.RunningQueue;
+                    if (!queueAcceptsMutations)
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: SandvisorLocalizer.Get("ServiceErr.SoftwareJobNotRunning"),
+                            ErrorCode: IpcErrorCodes.PreconditionFailed,
+                            TemplateSoftwareJob: job.Snapshot(canViewDetails: true));
+                    }
+
+                    if (string.IsNullOrWhiteSpace(request.TargetWingetId))
+                    {
+                        return new IpcResponse(
+                            requestId,
+                            Success: false,
+                            ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"),
+                            ErrorCode: IpcErrorCodes.InvalidArgument);
+                    }
+
+                    string targetId = request.TargetWingetId.Trim();
+                    for (int i = job.Items.Count - 1; i >= 0; i--)
+                    {
+                        if (string.Equals(job.Items[i].WingetId, targetId, StringComparison.OrdinalIgnoreCase)
+                            && job.Items[i].Status == TemplateSoftwareJobItemStatus.Queued)
+                        {
+                            job.Items.RemoveAt(i);
+                            break;
+                        }
+                    }
+
+                    return new IpcResponse(requestId, Success: true, TemplateSoftwareJob: job.Snapshot(canViewDetails: true));
+                }
+
+                case TemplateSoftwareJobActions.CancelCurrent:
+                {
+                    if (job.IsRunning && job.CurrentItemCts is not null)
+                    {
+                        try
+                        {
+                            job.CurrentItemCts.Cancel();
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                        }
+                    }
+
+                    return new IpcResponse(requestId, Success: true, TemplateSoftwareJob: job.Snapshot(canViewDetails: true));
+                }
+
+                case TemplateSoftwareJobActions.CancelAll:
+                {
+                    if (job.IsRunning)
+                    {
+                        try
+                        {
+                            job.JobCts.Cancel();
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                        }
+                    }
+
+                    return new IpcResponse(requestId, Success: true, TemplateSoftwareJob: job.Snapshot(canViewDetails: true));
+                }
+
+                default:
+                    return new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: $"Unsupported software job action '{request.Action}'.",
+                        ErrorCode: IpcErrorCodes.InvalidArgument);
+            }
+        }
+    }
+
+    public IpcResponse HandleGetTemplateSoftwareIcons(string requestId, string? templateId)
+    {
+        if (string.IsNullOrWhiteSpace(templateId) || !ResourceIdValidator.IsValidId(templateId.Trim()))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.InvalidResourceId", templateId ?? string.Empty),
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        TemplateSoftwareIconsResponse icons = _iconStore.LoadIcons(templateId.Trim());
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            TemplateSoftwareIcons: icons);
+    }
+
+    public async Task<IpcResponse> HandleRefreshTemplateInventoryAsync(
+        string requestId,
+        string? templateId,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(templateId) || !ResourceIdValidator.IsValidId(templateId.Trim()))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.InvalidResourceId", templateId ?? string.Empty),
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        string trimmedId = templateId.Trim();
+        SemaphoreSlim templateLock = _runtime.GetTemplateLock(trimmedId);
+        await templateLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+            SoftwareTemplateRecord? template = FindTemplate(state, trimmedId);
+            if (template is null)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", trimmedId),
+                    ErrorCode: IpcErrorCodes.NotFound);
+            }
+
+            if (GuestEnvironmentCompatibility.IsTemplateOutdated(state, template))
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateOutdated", template.Name),
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
+            }
+
+            if (HasActiveJobForTemplate(trimmedId))
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateSoftwareJobBlockingAction", template.Name),
+                    ErrorCode: IpcErrorCodes.Conflict);
+            }
+
+            string maintId = SandboxRuntimeCoordinator.GetMaintenanceSandboxId(trimmedId);
+            if (!_runtime.TryGetRunningSession(maintId, out ActiveSandboxSession? runningSession) || runningSession is null)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotRunning", template.Name),
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
+            }
+
+            SoftwareTemplateRecord updated = await ScanAndPersistTemplateInventoryBestEffortAsync(
+                template,
+                runningSession,
+                wingetExecutablePath: null,
+                cancellationToken).ConfigureAwait(false);
+
+            SandvisorStateDocument refreshedState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+            return new IpcResponse(
+                RequestId: requestId,
+                Success: true,
+                State: refreshedState,
+                Template: updated);
+        }
+        finally
+        {
+            templateLock.Release();
+        }
+    }
+
+    public async Task<SoftwareTemplateRecord> ScanAndPersistTemplateInventoryBestEffortAsync(
+        SoftwareTemplateRecord template,
+        ActiveSandboxSession? session,
+        string? wingetExecutablePath,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            GuestInstalledSoftwareScanResult? scan = await _driver
+                .ScanInstalledSoftwareAsync(template, session, wingetExecutablePath, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (scan is null)
+            {
+                return template;
+            }
+
+            if (scan.ExtractedIcons is { Count: > 0 })
+            {
+                _iconStore.SaveExtractedIcons(template.Id, scan.ExtractedIcons);
+            }
+
+            IReadOnlyList<TemplateSoftwareEntry> sanitizedEntries = SanitizeGuestInventoryEntries(scan.Entries);
+            var displayNames = new List<string>(sanitizedEntries.Count);
+            for (int i = 0; i < sanitizedEntries.Count; i++)
+            {
+                displayNames.Add(sanitizedEntries[i].DisplayName);
+            }
+
+            DateTimeOffset scannedAtUtc = DateTimeOffset.UtcNow;
+            SoftwareTemplateRecord? updated = await _configStore.UpdateTemplateAsync(
+                template.Id,
+                latest => latest with
+                {
+                    InstalledSoftware = displayNames,
+                    SoftwareInventory = sanitizedEntries,
+                    SoftwareInventoryScannedAtUtc = scannedAtUtc,
+                    UpdatedAtUtc = scannedAtUtc,
+                },
+                cancellationToken).ConfigureAwait(false);
+            return updated ?? template;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            if (_logger.IsEnabled(LogLevel.Warning))
+            {
+                _logger.LogWarning(ex, "Best-effort software inventory scan failed for template '{TemplateId}'.", template.Id);
+            }
+
+            return template;
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        Task? activeRunner = null;
+        CancellationTokenSource? cts = null;
+        lock (_stateLock)
+        {
+            if (_activeOrLatestJob is { IsRunning: true } job)
+            {
+                activeRunner = job.RunnerTask;
+                cts = job.JobCts;
+            }
+        }
+
+        if (cts is not null)
+        {
+            try
+            {
+                await cts.CancelAsync().ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        if (activeRunner is not null)
+        {
+            try
+            {
+                await activeRunner.WaitAsync(s_disposeDrainTimeout).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+
+        if (activeRunner is null || activeRunner.IsCompleted)
+        {
+            lock (_stateLock)
+            {
+                _activeOrLatestJob?.CurrentItemCts?.Dispose();
+                if (_activeOrLatestJob is not null)
+                {
+                    _activeOrLatestJob.CurrentItemCts = null;
+                    _activeOrLatestJob.JobCts.Dispose();
+                }
+            }
+        }
+    }
+
+    private async Task RunJobBackgroundAsync(
+        TrackedSoftwareJob job,
+        SoftwareTemplateRecord initialTemplate,
+        CallerIdentityInfo caller)
+    {
+        CancellationToken jobToken = job.JobCts.Token;
+        long activityId = _activityLog?.StartOperation(
+            ActivityCategory.Template,
+            SandvisorLocalizer.Format("Activity.SoftwareJobStarting", initialTemplate.Name),
+            SandvisorLocalizer.Format("Activity.SoftwareJobItemCount", job.Items.Count),
+            targetId: initialTemplate.Id,
+            titleKey: "Activity.SoftwareJobStarting",
+            titleArgs: [initialTemplate.Name],
+            ownerSid: caller.Sid) ?? 0;
+
+        try
+        {
+            // Phase 1: Boot or reuse headless maintenance VM (with StopOnReset = true).
+            SetPhase(job, TemplateSoftwareJobPhase.PreparingVm);
+            ActiveSandboxSession? session = await _driver.EnsureHeadlessMaintenanceSessionAsync(
+                initialTemplate,
+                caller,
+                job.TemporaryAllowInternet,
+                job.RestartMaintenanceForNetwork,
+                jobToken).ConfigureAwait(false);
+
+            // Phase 2: Ensure WinGet is ready in Guest elevated user session.
+            SetPhase(job, TemplateSoftwareJobPhase.PreparingWinGet);
+            GuestWinGetReadyResult ready = await _driver.EnsureWinGetReadyAsync(
+                initialTemplate,
+                session,
+                job.StagedBootstrapPaths,
+                caller,
+                jobToken).ConfigureAwait(false);
+
+            if (!ready.IsReady)
+            {
+                string err = !string.IsNullOrWhiteSpace(ready.DiagnosticMessage)
+                    ? ready.DiagnosticMessage
+                    : SandvisorLocalizer.Get("SoftwareErr.WinGetNotReady");
+                FailEntireJob(job, err, activityId);
+                return;
+            }
+
+            lock (_stateLock)
+            {
+                job.WinGetReady = true;
+                job.AppendLog($"[WinGet] Ready ({ready.WingetVersion ?? "unknown"}) at {ready.WingetExecutablePath}");
+            }
+
+            // Phase 3: Serial execution loop (dynamically supports appended items).
+            SetPhase(job, TemplateSoftwareJobPhase.RunningQueue);
+            while (!jobToken.IsCancellationRequested)
+            {
+                MutableJobItem? nextItem;
+                int completedBefore;
+                int totalItems;
+                lock (_stateLock)
+                {
+                    nextItem = null;
+                    completedBefore = 0;
+                    totalItems = job.Items.Count;
+                    for (int i = 0; i < job.Items.Count; i++)
+                    {
+                        MutableJobItem candidate = job.Items[i];
+                        if (candidate.Status == TemplateSoftwareJobItemStatus.Queued && nextItem is null)
+                        {
+                            nextItem = candidate;
+                        }
+                        else if (candidate.Status is TemplateSoftwareJobItemStatus.Succeeded
+                            or TemplateSoftwareJobItemStatus.AlreadyUpToDate
+                            or TemplateSoftwareJobItemStatus.Failed
+                            or TemplateSoftwareJobItemStatus.Canceled)
+                        {
+                            completedBefore++;
+                        }
+                    }
+
+                    if (nextItem is not null)
+                    {
+                        nextItem.Status = TemplateSoftwareJobItemStatus.Downloading;
+                        nextItem.PercentComplete = 15;
+                        nextItem.DetailKey = nextItem.Kind == TemplateSoftwareOperationKind.Uninstall
+                            ? "SoftwareJob.StepUninstalling"
+                            : "SoftwareJob.StepInstalling";
+                        nextItem.Detail = SandvisorLocalizer.Get(nextItem.DetailKey);
+                        job.CurrentItemWingetId = nextItem.WingetId;
+                        job.CurrentItemCts?.Dispose();
+                        job.CurrentItemCts = CancellationTokenSource.CreateLinkedTokenSource(jobToken);
+                    }
+                }
+
+                if (nextItem is null)
+                {
+                    break;
+                }
+
+                _activityLog?.UpdateOperationProgress(
+                    activityId,
+                    SandvisorLocalizer.Format("Activity.SoftwareJobProgress", job.TemplateName, completedBefore + 1, totalItems),
+                    nextItem.DisplayName);
+
+                var opReq = new TemplateSoftwareOperationRequest(
+                    WingetId: nextItem.WingetId,
+                    DisplayName: nextItem.DisplayName,
+                    Kind: nextItem.Kind,
+                    IconKey: nextItem.IconKey);
+
+                CancellationToken itemToken;
+                lock (_stateLock)
+                {
+                    itemToken = job.CurrentItemCts?.Token ?? jobToken;
+                }
+
+                bool transportDisconnectedMidOp = false;
+                GuestSoftwareOpResult opResult;
+                try
+                {
+                    opResult = await _driver.RunWinGetPackageOpAsync(
+                        initialTemplate,
+                        session,
+                        opReq,
+                        ready.WingetExecutablePath,
+                        itemToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!jobToken.IsCancellationRequested)
+                {
+                    opResult = new GuestSoftwareOpResult(
+                        WingetId: nextItem.WingetId,
+                        Kind: nextItem.Kind,
+                        Succeeded: false,
+                        ExitCode: -1,
+                        ErrorCode: IpcErrorCodes.OperationCanceled);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    transportDisconnectedMidOp = true;
+                    opResult = new GuestSoftwareOpResult(
+                        WingetId: nextItem.WingetId,
+                        Kind: nextItem.Kind,
+                        Succeeded: false,
+                        ExitCode: -1,
+                        ErrorCode: ex.GetType().Name,
+                        DiagnosticTail: ex.Message);
+                }
+
+                bool spontaneousReboot = opResult.ExitCode == WingetExitCodes.RebootInitiated;
+                if (!spontaneousReboot
+                    && transportDisconnectedMidOp
+                    && session is not null
+                    && !jobToken.IsCancellationRequested)
+                {
+                    bool reachable = await _driver
+                        .IsMaintenanceSessionReachableAsync(session, jobToken)
+                        .ConfigureAwait(false);
+                    spontaneousReboot = !reachable;
+                }
+                lock (_stateLock)
+                {
+                    nextItem.DurationMs = opResult.DurationMs;
+                    nextItem.InstalledVersion = TruncateField(opResult.InstalledVersion, 64);
+                    nextItem.RequiresReboot = opResult.RequiresReboot;
+                    if (opResult.RequiresReboot)
+                    {
+                        job.PendingReboot = true;
+                    }
+
+                    string? boundedDiagnostic = TruncateField(opResult.DiagnosticTail, 4096);
+                    if (!string.IsNullOrWhiteSpace(boundedDiagnostic))
+                    {
+                        job.AppendLog($"[{nextItem.DisplayName}] {boundedDiagnostic}");
+                    }
+
+                    if (opResult.Succeeded)
+                    {
+                        nextItem.Status = opResult.AlreadyUpToDate
+                            ? TemplateSoftwareJobItemStatus.AlreadyUpToDate
+                            : TemplateSoftwareJobItemStatus.Succeeded;
+                        nextItem.PercentComplete = 100;
+                        nextItem.DetailKey = opResult.AlreadyUpToDate
+                            ? "SoftwareJob.ItemAlreadyUpToDate"
+                            : (opResult.RequiresReboot ? "SoftwareJob.ItemRebootPending" : "SoftwareJob.ItemDone");
+                        nextItem.Detail = SandvisorLocalizer.Get(nextItem.DetailKey);
+                    }
+                    else if (string.Equals(opResult.ErrorCode, IpcErrorCodes.OperationCanceled, StringComparison.OrdinalIgnoreCase))
+                    {
+                        nextItem.Status = TemplateSoftwareJobItemStatus.Canceled;
+                        nextItem.DetailKey = "SoftwareJob.ItemCanceled";
+                        nextItem.Detail = SandvisorLocalizer.Get(nextItem.DetailKey);
+                    }
+                    else
+                    {
+                        nextItem.Status = TemplateSoftwareJobItemStatus.Failed;
+                        nextItem.ErrorCode = TruncateField(opResult.ErrorCode, 64);
+                        bool timedOut = string.Equals(opResult.ErrorCode, IpcErrorCodes.Timeout, StringComparison.OrdinalIgnoreCase);
+                        nextItem.DetailKey = WingetExitCodes.MapErrorLocalizationKey(opResult.ExitCode, timedOut);
+                        nextItem.Detail = SandvisorLocalizer.Get(nextItem.DetailKey);
+                    }
+
+                    job.CurrentItemWingetId = null;
+                }
+
+                // If an installer triggered an immediate reboot (1641), bounce the VM cleanly before continuing.
+                if (spontaneousReboot && !jobToken.IsCancellationRequested)
+                {
+                    SetPhase(job, TemplateSoftwareJobPhase.RebootingGuest);
+                    session = await _driver.BounceMaintenanceSessionAsync(
+                        initialTemplate,
+                        caller,
+                        job.TemporaryAllowInternet,
+                        jobToken).ConfigureAwait(false);
+                    lock (_stateLock)
+                    {
+                        job.PendingReboot = false;
+                    }
+
+                    SetPhase(job, TemplateSoftwareJobPhase.RunningQueue);
+                }
+            }
+
+            jobToken.ThrowIfCancellationRequested();
+
+            // Phase 4: Host-orchestrated VM bounce for 3010 PendingReboot BEFORE scanning inventory.
+            bool needsBounce;
+            lock (_stateLock)
+            {
+                needsBounce = job.PendingReboot;
+            }
+
+            if (needsBounce)
+            {
+                SetPhase(job, TemplateSoftwareJobPhase.RebootingGuest);
+                lock (_stateLock)
+                {
+                    job.AppendLog("[Service] Performing host-orchestrated maintenance VM bounce for pending reboot (3010).");
+                }
+
+                session = await _driver.BounceMaintenanceSessionAsync(
+                    initialTemplate,
+                    caller,
+                    job.TemporaryAllowInternet,
+                    jobToken).ConfigureAwait(false);
+
+                lock (_stateLock)
+                {
+                    job.PendingReboot = false;
+                }
+            }
+
+            // Phase 5: Scan final installed software & extract native icons AFTER reboot commits.
+            SetPhase(job, TemplateSoftwareJobPhase.ScanningInventory);
+            SoftwareTemplateRecord latestTemplate = await ScanAndPersistTemplateInventoryBestEffortAsync(
+                initialTemplate,
+                session,
+                ready.WingetExecutablePath,
+                jobToken).ConfigureAwait(false);
+
+            bool hasFailures;
+            bool shouldAutoSeal;
+            bool openRdpAfter;
+            lock (_stateLock)
+            {
+                hasFailures = job.Items.Any(i => i.Status == TemplateSoftwareJobItemStatus.Failed);
+                shouldAutoSeal = job.AutoSeal && !hasFailures && !job.OpenRdpAfter;
+                openRdpAfter = job.OpenRdpAfter;
+            }
+
+            // Phase 6: Autonomous AutoSeal if requested and clean.
+            bool sealedNow = false;
+            if (shouldAutoSeal)
+            {
+                SetPhase(job, TemplateSoftwareJobPhase.FinalizingTemplate);
+                SoftwareTemplateRecord? sealedRecord = await _driver
+                    .FinalizeAndSealTemplateAsync(latestTemplate, caller, jobToken)
+                    .ConfigureAwait(false);
+                sealedNow = sealedRecord is { IsSealedReadOnly: true };
+            }
+
+            lock (_stateLock)
+            {
+                job.AutoSealed = sealedNow;
+                job.ReadyToOpenRdp = openRdpAfter && !sealedNow;
+                job.Phase = hasFailures
+                    ? TemplateSoftwareJobPhase.CompletedWithErrors
+                    : TemplateSoftwareJobPhase.Completed;
+                job.IsRunning = false;
+                job.IsCompleted = true;
+                job.CompletedAtUtc = DateTimeOffset.UtcNow;
+            }
+
+            _activityLog?.CompleteOperation(
+                activityId,
+                hasFailures ? ActivitySeverity.Warning : ActivitySeverity.Success,
+                SandvisorLocalizer.Format(
+                    hasFailures ? "Activity.SoftwareJobCompletedWithErrors" : "Activity.SoftwareJobCompleted",
+                    job.TemplateName),
+                sealedNow ? SandvisorLocalizer.Get("Activity.SoftwareJobAutoSealedDetail") : null,
+                titleKey: hasFailures ? "Activity.SoftwareJobCompletedWithErrors" : "Activity.SoftwareJobCompleted",
+                titleArgs: [job.TemplateName]);
+        }
+        catch (OperationCanceledException)
+        {
+            lock (_stateLock)
+            {
+                for (int i = 0; i < job.Items.Count; i++)
+                {
+                    if (job.Items[i].Status is TemplateSoftwareJobItemStatus.Queued
+                        or TemplateSoftwareJobItemStatus.Downloading
+                        or TemplateSoftwareJobItemStatus.Installing)
+                    {
+                        job.Items[i].Status = TemplateSoftwareJobItemStatus.Canceled;
+                        job.Items[i].DetailKey = "SoftwareJob.ItemCanceled";
+                        job.Items[i].Detail = SandvisorLocalizer.Get("SoftwareJob.ItemCanceled");
+                    }
+                }
+
+                job.Phase = TemplateSoftwareJobPhase.Canceled;
+                job.IsRunning = false;
+                job.IsCompleted = true;
+                job.CompletedAtUtc = DateTimeOffset.UtcNow;
+                job.AutoSealed = false;
+            }
+
+            _activityLog?.CompleteOperation(
+                activityId,
+                ActivitySeverity.Warning,
+                SandvisorLocalizer.Format("Activity.SoftwareJobCanceled", job.TemplateName),
+                null,
+                titleKey: "Activity.SoftwareJobCanceled",
+                titleArgs: [job.TemplateName]);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            FailEntireJob(job, ex.Message, activityId);
+        }
+        finally
+        {
+            lock (_stateLock)
+            {
+                job.IsRunning = false;
+                job.CurrentItemCts?.Dispose();
+                job.CurrentItemCts = null;
+                job.CurrentItemWingetId = null;
+                job.JobCts.Dispose();
+            }
+        }
+    }
+
+    private void SetPhase(TrackedSoftwareJob job, TemplateSoftwareJobPhase phase)
+    {
+        lock (_stateLock)
+        {
+            job.Phase = phase;
+        }
+    }
+
+    private void FailEntireJob(TrackedSoftwareJob job, string errorMessage, long activityId)
+    {
+        string boundedError = TruncateField(errorMessage, 4096) ?? string.Empty;
+        lock (_stateLock)
+        {
+            job.ErrorMessage = boundedError;
+            job.Phase = TemplateSoftwareJobPhase.Failed;
+            job.IsRunning = false;
+            job.IsCompleted = true;
+            job.CompletedAtUtc = DateTimeOffset.UtcNow;
+            job.AppendLog($"[Error] {boundedError}");
+        }
+
+        _activityLog?.CompleteOperation(
+            activityId,
+            ActivitySeverity.Error,
+            SandvisorLocalizer.Format("Activity.SoftwareJobFailed", job.TemplateName),
+            boundedError,
+            titleKey: "Activity.SoftwareJobFailed",
+            titleArgs: [job.TemplateName]);
+    }
+
+    internal static IReadOnlyList<TemplateSoftwareEntry> SanitizeGuestInventoryEntries(
+        IReadOnlyList<TemplateSoftwareEntry>? rawEntries)
+    {
+        const int maxHostInventoryEntries = 256;
+        if (rawEntries is null || rawEntries.Count == 0)
+        {
+            return [];
+        }
+
+        int capacity = Math.Min(rawEntries.Count, maxHostInventoryEntries);
+        var sanitized = new List<TemplateSoftwareEntry>(capacity);
+        for (int i = 0; i < rawEntries.Count && sanitized.Count < maxHostInventoryEntries; i++)
+        {
+            TemplateSoftwareEntry? raw = rawEntries[i];
+            if (raw is null || string.IsNullOrWhiteSpace(raw.DisplayName))
+            {
+                continue;
+            }
+
+            string displayName = TruncateField(raw.DisplayName.Trim(), 128)!;
+            string? normalizedWingetId = WingetIdValidator.TryNormalize(raw.WingetId, out string validId)
+                ? validId
+                : null;
+            string? sanitizedIconKey = !string.IsNullOrWhiteSpace(raw.IconKey)
+                ? WingetIdValidator.SanitizeIconKey(raw.IconKey)
+                : null;
+            if (string.IsNullOrEmpty(sanitizedIconKey))
+            {
+                sanitizedIconKey = null;
+            }
+
+            long? sizeBytes = raw.EstimatedSizeBytes is > 0 ? raw.EstimatedSizeBytes : null;
+            sanitized.Add(new TemplateSoftwareEntry(
+                DisplayName: displayName,
+                WingetId: normalizedWingetId,
+                Version: TruncateField(raw.Version?.Trim(), 64),
+                Publisher: TruncateField(raw.Publisher?.Trim(), 128),
+                Category: TruncateField(raw.Category?.Trim(), 64),
+                Source: raw.Source,
+                IconKey: sanitizedIconKey,
+                NeedsLightBackdrop: raw.NeedsLightBackdrop,
+                EstimatedSizeBytes: sizeBytes,
+                InstalledAtUtc: raw.InstalledAtUtc));
+        }
+
+        return sanitized;
+    }
+
+    private static string? TruncateField(string? value, int maxChars)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return value;
+        }
+
+        return value.Length <= maxChars ? value : value[..maxChars];
+    }
+
+    private static SoftwareTemplateRecord? FindTemplate(SandvisorStateDocument state, string templateId)
+    {
+        for (int i = 0; i < state.Templates.Count; i++)
+        {
+            if (string.Equals(state.Templates[i].Id, templateId, StringComparison.OrdinalIgnoreCase))
+            {
+                return state.Templates[i];
+            }
+        }
+
+        return null;
+    }
+
+    private sealed class LiveTemplateSoftwareExecutionDriver : ITemplateSoftwareExecutionDriver
+    {
+        private readonly SandvisorConfigStore _configStore;
+        private readonly SandboxRuntimeCoordinator _runtime;
+        private readonly GuestControlClient _guestControl;
+        private readonly ILogger _logger;
+
+        public LiveTemplateSoftwareExecutionDriver(
+            SandvisorConfigStore configStore,
+            SandboxRuntimeCoordinator runtime,
+            GuestControlClient guestControl,
+            ILogger logger)
+        {
+            _configStore = configStore;
+            _runtime = runtime;
+            _guestControl = guestControl;
+            _logger = logger;
+        }
+
+        public async Task<ActiveSandboxSession?> EnsureHeadlessMaintenanceSessionAsync(
+            SoftwareTemplateRecord template,
+            CallerIdentityInfo caller,
+            bool temporaryAllowInternet,
+            bool restartMaintenanceForNetwork,
+            CancellationToken cancellationToken)
+        {
+            return await _runtime.EnsureTemplateMaintenanceSessionForSoftwareJobAsync(
+                template.Id,
+                caller,
+                temporaryAllowInternet,
+                restartMaintenanceForNetwork,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        public async Task<ActiveSandboxSession?> BounceMaintenanceSessionAsync(
+            SoftwareTemplateRecord template,
+            CallerIdentityInfo caller,
+            bool temporaryAllowInternet,
+            CancellationToken cancellationToken)
+        {
+            return await _runtime.BounceTemplateMaintenanceSessionAsync(
+                template.Id,
+                caller,
+                temporaryAllowInternet,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        public async Task<GuestWinGetReadyResult> EnsureWinGetReadyAsync(
+            SoftwareTemplateRecord template,
+            ActiveSandboxSession? session,
+            IReadOnlyList<string>? stagedHostBootstrapPaths,
+            CallerIdentityInfo caller,
+            CancellationToken cancellationToken)
+        {
+            if (session is null)
+            {
+                return new GuestWinGetReadyResult(IsReady: false, DiagnosticMessage: "Maintenance VM session is unavailable.");
+            }
+
+            (string guestUsername, string guestPassword) = await ResolveGuestCredentialsAsync(template, session, cancellationToken)
+                .ConfigureAwait(false);
+
+            // Stage host-verified MSIX/Appx bootstrap packages into Guest C:\Windows\Temp\sv-wg\ via ReceiveFile.
+            const int MaxBootstrapPackages = 8;
+            List<string>? guestPackagePaths = null;
+            if (stagedHostBootstrapPaths is { Count: > 0 })
+            {
+                guestPackagePaths = [];
+                int limit = Math.Min(stagedHostBootstrapPaths.Count, MaxBootstrapPackages);
+                for (int i = 0; i < limit; i++)
+                {
+                    string hostPath = stagedHostBootstrapPaths[i]?.Trim() ?? string.Empty;
+                    if (string.IsNullOrWhiteSpace(hostPath) || !File.Exists(hostPath))
+                    {
+                        continue;
+                    }
+
+                    string fileName = Path.GetFileName(hostPath);
+                    if (!WingetIdValidator.IsSafeBootstrapFileName(fileName))
+                    {
+                        if (_logger.IsEnabled(LogLevel.Warning))
+                        {
+                            _logger.LogWarning("Rejected unsafe WinGet bootstrap filename '{File}'.", fileName);
+                        }
+
+                        continue;
+                    }
+
+                    if (!CatalogFeedClient.IsVerifiedMicrosoftPackage(hostPath))
+                    {
+                        if (_logger.IsEnabled(LogLevel.Warning))
+                        {
+                            _logger.LogWarning("Rejected WinGet bootstrap file '{File}' failing Microsoft Authenticode check.", fileName);
+                        }
+
+                        continue;
+                    }
+
+                    string guestDest = $@"C:\Windows\Temp\sv-wg\{fileName}";
+                    try
+                    {
+                        await _guestControl.SendFileAsync(
+                            session.RuntimeVmId,
+                            hostPath,
+                            guestDest,
+                            grantUserAccess: true,
+                            caller: caller,
+                            dataRootPath: _configStore.DataRootPath,
+                            cancellationToken: cancellationToken).ConfigureAwait(false);
+                        guestPackagePaths.Add(guestDest);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        if (_logger.IsEnabled(LogLevel.Warning))
+                        {
+                            _logger.LogWarning(ex, "Failed to stage WinGet bootstrap file '{File}' into guest.", fileName);
+                        }
+                    }
+                }
+            }
+
+            return await _guestControl.EnsureWinGetReadyAsync(
+                session.RuntimeVmId,
+                new GuestWinGetBootstrapRequest(guestUsername, guestPassword, guestPackagePaths),
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        public async Task<GuestSoftwareOpResult> RunWinGetPackageOpAsync(
+            SoftwareTemplateRecord template,
+            ActiveSandboxSession? session,
+            TemplateSoftwareOperationRequest operation,
+            string? wingetExecutablePath,
+            CancellationToken cancellationToken)
+        {
+            if (session is null)
+            {
+                return new GuestSoftwareOpResult(
+                    operation.WingetId,
+                    operation.Kind,
+                    Succeeded: false,
+                    ExitCode: -1,
+                    ErrorCode: IpcErrorCodes.PreconditionFailed,
+                    DiagnosticTail: "Maintenance VM session is unavailable.");
+            }
+
+            (string guestUsername, string guestPassword) = await ResolveGuestCredentialsAsync(template, session, cancellationToken)
+                .ConfigureAwait(false);
+
+            return await _guestControl.RunWinGetPackageOpAsync(
+                session.RuntimeVmId,
+                new GuestSoftwareOpRequest(
+                    WingetId: operation.WingetId,
+                    Kind: operation.Kind,
+                    GuestUsername: guestUsername,
+                    GuestPassword: guestPassword,
+                    WingetExecutablePath: wingetExecutablePath),
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        public async Task<GuestInstalledSoftwareScanResult?> ScanInstalledSoftwareAsync(
+            SoftwareTemplateRecord template,
+            ActiveSandboxSession? session,
+            string? wingetExecutablePath,
+            CancellationToken cancellationToken)
+        {
+            if (session is null)
+            {
+                return null;
+            }
+
+            (string guestUsername, string guestPassword) = await ResolveGuestCredentialsAsync(template, session, cancellationToken)
+                .ConfigureAwait(false);
+
+            IReadOnlyList<string> excludedPrefixes = GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(
+                session.Template,
+                session.BaseImage);
+
+            return await _guestControl.ScanInstalledSoftwareAsync(
+                session.RuntimeVmId,
+                new GuestSoftwareScanRequest(
+                    GuestUsername: guestUsername,
+                    GuestPassword: guestPassword,
+                    WingetExecutablePath: wingetExecutablePath,
+                    ExcludedGuestPrefixes: excludedPrefixes),
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        public async Task<SoftwareTemplateRecord?> FinalizeAndSealTemplateAsync(
+            SoftwareTemplateRecord template,
+            CallerIdentityInfo caller,
+            CancellationToken cancellationToken)
+        {
+            return await _runtime.StopMaintenanceAndSealTemplateAsync(
+                template.Id,
+                caller,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        public async Task<bool> IsMaintenanceSessionReachableAsync(
+            ActiveSandboxSession? session,
+            CancellationToken cancellationToken)
+        {
+            if (session is null || !_runtime.TryGetRunningSession(session.SandboxId, out _))
+            {
+                return false;
+            }
+
+            GuestAgentIdentity ping = await _guestControl
+                .PingIdentityAsync(session.RuntimeVmId, cancellationToken)
+                .ConfigureAwait(false);
+            return ping.Ready && _runtime.TryGetRunningSession(session.SandboxId, out _);
+        }
+
+        private async Task<(string Username, string Password)> ResolveGuestCredentialsAsync(
+            SoftwareTemplateRecord template,
+            ActiveSandboxSession session,
+            CancellationToken cancellationToken)
+        {
+            BaseImageRecord? baseImage = await _configStore
+                .GetBaseImageAsync(template.BaseImageId, cancellationToken)
+                .ConfigureAwait(false);
+            string username = !string.IsNullOrWhiteSpace(session.GuestUsername)
+                ? session.GuestUsername
+                : BaseImageBuilder.ResolveGuestUsername(template, baseImage);
+            string protectedPassword = !string.IsNullOrWhiteSpace(session.ProtectedPasswordBase64)
+                ? session.ProtectedPasswordBase64
+                : BaseImageBuilder.ResolveProtectedPasswordBase64(template, baseImage);
+            string plainPassword = !string.IsNullOrWhiteSpace(protectedPassword)
+                ? BaseImageBuilder.UnprotectPassword(protectedPassword)
+                : string.Empty;
+            return (username, plainPassword);
+        }
+    }
+}

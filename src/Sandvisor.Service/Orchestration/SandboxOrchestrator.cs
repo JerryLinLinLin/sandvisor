@@ -58,6 +58,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     private readonly SandboxTelemetryCoordinator _telemetryCoordinator;
     private readonly SandboxExecCoordinator _execCoordinator;
     private readonly UpdateStagingCoordinator _updateStagingCoordinator;
+    private readonly TemplateSoftwareIconStore _templateIconStore;
+    private readonly TemplateSoftwareJobCoordinator _softwareJobCoordinator;
     private readonly IHostPrerequisiteProbe? _prerequisiteProbe;
     private readonly SystemPowerMonitor? _injectedPowerMonitor;
     private readonly HostPrerequisiteRemediationService _remediationService;
@@ -106,7 +108,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             hostPrerequisiteProbe: null,
             hostRemediationExecutor: null,
             systemPowerMonitor: null,
-            guestControlClient: null)
+            guestControlClient: null,
+            templateSoftwareExecutionDriver: null)
     {
     }
 
@@ -126,7 +129,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         IHostPrerequisiteProbe? hostPrerequisiteProbe = null,
         IHostRemediationExecutor? hostRemediationExecutor = null,
         SystemPowerMonitor? systemPowerMonitor = null,
-        GuestControlClient? guestControlClient = null)
+        GuestControlClient? guestControlClient = null,
+        ITemplateSoftwareExecutionDriver? templateSoftwareExecutionDriver = null)
         : this(
             configStore,
             hcsComputeManager,
@@ -143,7 +147,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             hostPrerequisiteProbe,
             hostRemediationExecutor,
             systemPowerMonitor,
-            guestControlClient)
+            guestControlClient,
+            templateSoftwareExecutionDriver)
     {
     }
 
@@ -163,7 +168,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         IHostPrerequisiteProbe? hostPrerequisiteProbe,
         IHostRemediationExecutor? hostRemediationExecutor,
         SystemPowerMonitor? systemPowerMonitor,
-        GuestControlClient? guestControlClient)
+        GuestControlClient? guestControlClient,
+        ITemplateSoftwareExecutionDriver? templateSoftwareExecutionDriver)
     {
         ArgumentNullException.ThrowIfNull(configStore);
         ArgumentNullException.ThrowIfNull(hcsComputeManager);
@@ -259,6 +265,21 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             _logger,
             isEffectiveAdmin: c => _adminLeases.IsEffectiveAdmin(c, touchLease: false));
         _updateStagingCoordinator = new UpdateStagingCoordinator(_configStore.DataRootPath, _logger);
+        _templateIconStore = new TemplateSoftwareIconStore(_configStore.CacheDirectory, _logger);
+        _softwareJobCoordinator = new TemplateSoftwareJobCoordinator(
+            _configStore,
+            _runtimeCoordinator,
+            _guestControlClient,
+            _templateIconStore,
+            _activityLog,
+            _logger,
+            _orchestratorCts.Token,
+            templateSoftwareExecutionDriver);
+        _runtimeCoordinator.AttachSoftwareJobGuard(_softwareJobCoordinator.HasActiveJobForTemplate);
+        _storageCoordinator.AttachTemplateSoftwareHooks(
+            _templateIconStore,
+            _softwareJobCoordinator.HasActiveJobForTemplate,
+            (tpl, sess, ct) => _softwareJobCoordinator.ScanAndPersistTemplateInventoryBestEffortAsync(tpl, sess, null, ct));
     }
 
     internal ActivityLogStore ActivityLog => _activityLog;
@@ -478,6 +499,19 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 "DELETETEMPLATE" => isAdmin
                     ? await _storageCoordinator.HandleDeleteTemplateAsync(requestId, request.TemplateId, caller, cancellationToken).ConfigureAwait(false)
                     : ElevationRequiredResponse(requestId),
+                "STARTTEMPLATESOFTWAREJOB" => isAdmin
+                    ? await _softwareJobCoordinator.HandleStartJobAsync(requestId, request.StartTemplateSoftwareJob, caller, cancellationToken).ConfigureAwait(false)
+                    : ElevationRequiredResponse(requestId),
+                "GETTEMPLATESOFTWAREJOBPROGRESS" =>
+                    _softwareJobCoordinator.HandleGetJobProgress(requestId, request.TemplateId, caller, isAdmin),
+                "MODIFYTEMPLATESOFTWAREJOB" => isAdmin
+                    ? _softwareJobCoordinator.HandleModifyJob(requestId, request.ModifyTemplateSoftwareJob)
+                    : ElevationRequiredResponse(requestId),
+                "GETTEMPLATESOFTWAREICONS" =>
+                    _softwareJobCoordinator.HandleGetTemplateSoftwareIcons(requestId, request.TemplateId),
+                "REFRESHTEMPLATESOFTWAREINVENTORY" => isAdmin
+                    ? await _softwareJobCoordinator.HandleRefreshTemplateInventoryAsync(requestId, request.TemplateId, caller, cancellationToken).ConfigureAwait(false)
+                    : ElevationRequiredResponse(requestId),
                 "UPSERTSANDBOX" =>
                     await _storageCoordinator.HandleUpsertSandboxAsync(requestId, request.Profile, caller, cancellationToken).ConfigureAwait(false),
                 "DELETESANDBOX" =>
@@ -655,6 +689,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         await _remediationService.DisposeAsync().ConfigureAwait(false);
         await _provisioningService.DisposeAsync().ConfigureAwait(false);
         await _templateProvisioningService.DisposeAsync().ConfigureAwait(false);
+        await _softwareJobCoordinator.DisposeAsync().ConfigureAwait(false);
         await _runtimeCoordinator.StopAllSessionsBestEffortAsync().ConfigureAwait(false);
         await _warmStandbyPool.DisposeAsync().ConfigureAwait(false);
         _telemetryCoordinator.Dispose();
@@ -915,7 +950,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             IsHostRemediationInProgress: _remediationService.IsRemediationInProgress,
             HostPrerequisites: hostPrerequisites,
             HostRemediationProgress: remediationProgress,
-            ServiceVersion: HostDiagnosticsSnapshot.GetInformationalVersion(typeof(SandboxOrchestrator).Assembly));
+            ServiceVersion: HostDiagnosticsSnapshot.GetInformationalVersion(typeof(SandboxOrchestrator).Assembly),
+            TemplateSoftwareJob: _softwareJobCoordinator.GetJobSnapshotForCaller(caller, isAdmin));
     }
 
     private async Task<IpcResponse> HandleGetHostPrerequisitesAsync(
@@ -1876,6 +1912,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             or "GETACTIVITYLOG"
             or "GETBUILDPROGRESS"
             or "GETTEMPLATEBUILDPROGRESS"
+            or "GETTEMPLATESOFTWAREJOBPROGRESS"
+            or "GETTEMPLATESOFTWAREICONS"
             or "GETSANDBOXTELEMETRY"
             or "GETSANDBOXTELEMETRYSUMMARY"
             or "QUERYSANDBOXTELEMETRYPAGE"
@@ -1895,6 +1933,9 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             or "CLONETEMPLATE"
             or "STARTTEMPLATEMAINTENANCE"
             or "SEALTEMPLATE"
+            or "STARTTEMPLATESOFTWAREJOB"
+            or "MODIFYTEMPLATESOFTWAREJOB"
+            or "REFRESHTEMPLATESOFTWAREINVENTORY"
             or "UPSERTSANDBOX"
             or "LAUNCHSANDBOX"
             or "RESTARTSANDBOX"

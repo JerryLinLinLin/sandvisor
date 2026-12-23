@@ -188,10 +188,49 @@
                                Opacity="{Binding OutdatedDimOpacity}"
                                Text="{Binding Name}"
                                TextTrimming="CharacterEllipsis" />
-                    <TextBlock Classes="PropSub"
-                               Text="{Binding SubtitleText}"
-                               TextTrimming="CharacterEllipsis"
-                               IsVisible="{Binding IsSubtitleNormal}" />
+                    <Grid ColumnDefinitions="*,Auto"
+                          ColumnSpacing="8"
+                          HorizontalAlignment="Left"
+                          VerticalAlignment="Center"
+                          IsVisible="{Binding IsSubtitleNormal}">
+                      <TextBlock Grid.Column="0"
+                                 Classes="PropSub"
+                                 Text="{Binding SubtitleText}"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center" />
+
+                      <!-- Compact Real-App Micro-Icon Strip (Strictly on Normal Compatible Rows) -->
+                      <StackPanel Grid.Column="1"
+                                  Orientation="Horizontal"
+                                  Spacing="4"
+                                  VerticalAlignment="Center"
+                                  Background="Transparent"
+                                  ToolTip.Tip="{Binding SoftwareStripTooltip}"
+                                  IsVisible="{Binding HasSoftwarePreviewIcons}">
+                        <ItemsControl ItemsSource="{Binding SoftwarePreviewIcons}">
+                          <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                              <StackPanel Orientation="Horizontal" Spacing="3" />
+                            </ItemsPanelTemplate>
+                          </ItemsControl.ItemsPanel>
+                          <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="vm:TemplateMicroIconItem">
+                              <controls:AppIcon Source="{Binding IconBitmap}"
+                                                FallbackGlyph="{Binding FallbackGlyph}"
+                                                NeedsLightBackdrop="{Binding NeedsLightBackdrop}"
+                                                BoxSize="16"
+                                                IconSize="12"
+                                                BoxCornerRadius="3.5" />
+                            </DataTemplate>
+                          </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                        <TextBlock Text="{Binding SoftwareOverflowText}"
+                                   FontSize="11"
+                                   Foreground="{DynamicResource InkMutedBrush}"
+                                   VerticalAlignment="Center"
+                                   IsVisible="{Binding HasSoftwareOverflow}" />
+                      </StackPanel>
+                    </Grid>
                     <TextBlock FontSize="12"
                                FontWeight="Medium"
                                Foreground="{DynamicResource DotWarnBrush}"
@@ -337,8 +376,8 @@
                   <Grid ColumnDefinitions="30,4,30,4,30" VerticalAlignment="Center">
                     <Button Grid.Column="0"
                             Classes="IconBtn"
-                            IsEnabled="{Binding CanEdit}"
-                            Command="{Binding $parent[UserControl].((vm:LibraryViewModel)DataContext).StartMaintenanceCommand}"
+                            IsEnabled="{Binding CanOpenSoftwareModal}"
+                            Command="{Binding $parent[UserControl].((vm:LibraryViewModel)DataContext).OpenSoftwareStoreCommand}"
                             CommandParameter="{Binding}"
                             ToolTip.Tip="{Binding EditTooltip}"
                             ToolTip.ShowOnDisabled="True">
