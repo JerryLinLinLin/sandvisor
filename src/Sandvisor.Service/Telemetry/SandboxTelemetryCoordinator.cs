@@ -626,6 +626,42 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         ObjectDisposedException.ThrowIf(!merged && Volatile.Read(ref _disposed) != 0, this);
     }
 
+    public void UpdateSandboxName(string sandboxId, string newName)
+    {
+        if (Volatile.Read(ref _disposed) != 0
+            || string.IsNullOrWhiteSpace(sandboxId)
+            || string.IsNullOrWhiteSpace(newName))
+        {
+            return;
+        }
+
+        string trimmedId = sandboxId.Trim();
+        string trimmedName = newName.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return;
+        }
+
+        try
+        {
+            _ = TryExecuteWithDatabase(
+                trimmedId,
+                trimmedName,
+                createIfMissing: false,
+                preOpenGuard: null,
+                db =>
+                {
+                    db.UpdateSandboxName(trimmedName);
+                    return true;
+                },
+                out _);
+        }
+        catch (Exception ex) when (ex is SqliteException or IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            LogTelemetryMetadataRenameSkipped(_logger, trimmedId, ex);
+        }
+    }
+
     public async Task<IpcResponse> HandleGetSandboxTelemetryAsync(
         string requestId,
         string? sandboxId,
@@ -2593,4 +2629,13 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         int page,
         int totalCount,
         double elapsedMs);
+
+    [LoggerMessage(
+        EventId = 2327,
+        Level = LogLevel.Debug,
+        Message = "Skipped telemetry metadata rename for sandbox '{SandboxId}'.")]
+    private static partial void LogTelemetryMetadataRenameSkipped(
+        ILogger logger,
+        string sandboxId,
+        Exception exception);
 }

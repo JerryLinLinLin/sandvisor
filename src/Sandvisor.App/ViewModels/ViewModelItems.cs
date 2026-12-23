@@ -117,11 +117,18 @@ public sealed partial class TemplateOptionItem : ObservableObject
 
     public string? TemplateId { get; }
 
-    public string Name { get; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(DisplayName))]
+    public partial string Name { get; set; }
 
-    public int InstalledSoftwareCount { get; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasInstalledSoftware))]
+    [NotifyPropertyChangedFor(nameof(SoftwareCountText))]
+    public partial int InstalledSoftwareCount { get; set; }
 
-    public string? SoftwareSummaryTooltip { get; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(TooltipText))]
+    public partial string? SoftwareSummaryTooltip { get; set; }
 
     public string DisplayName => Name;
 
@@ -219,7 +226,9 @@ public sealed partial class TemplateOptionItem : ObservableObject
                     || existing.InstalledSoftwareCount != wanted.InstalledSoftwareCount
                     || !string.Equals(existing.SoftwareSummaryTooltip, wanted.SoftwareSummaryTooltip, StringComparison.Ordinal))
                 {
-                    target[existingIdx] = wanted;
+                    existing.Name = wanted.Name;
+                    existing.InstalledSoftwareCount = wanted.InstalledSoftwareCount;
+                    existing.SoftwareSummaryTooltip = wanted.SoftwareSummaryTooltip;
                 }
 
                 if (existingIdx != i && i < target.Count)
@@ -1395,6 +1404,7 @@ public sealed partial class TemplateItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(CanEdit))]
     [NotifyPropertyChangedFor(nameof(CanClone))]
     [NotifyPropertyChangedFor(nameof(CanDelete))]
+    [NotifyPropertyChangedFor(nameof(CanRename))]
     [NotifyPropertyChangedFor(nameof(EditTooltip))]
     [NotifyPropertyChangedFor(nameof(DeleteTooltip))]
     [NotifyPropertyChangedFor(nameof(IsDotOn))]
@@ -1467,6 +1477,7 @@ public sealed partial class TemplateItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(CanEdit))]
     [NotifyPropertyChangedFor(nameof(CanClone))]
     [NotifyPropertyChangedFor(nameof(CanDelete))]
+    [NotifyPropertyChangedFor(nameof(CanRename))]
     [NotifyPropertyChangedFor(nameof(EditTooltip))]
     [NotifyPropertyChangedFor(nameof(CloneTooltip))]
     [NotifyPropertyChangedFor(nameof(DeleteTooltip))]
@@ -1489,6 +1500,7 @@ public sealed partial class TemplateItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(CanOpenSoftwareModal))]
     [NotifyPropertyChangedFor(nameof(CanClone))]
     [NotifyPropertyChangedFor(nameof(CanDelete))]
+    [NotifyPropertyChangedFor(nameof(CanRename))]
     [NotifyPropertyChangedFor(nameof(IsDotOn))]
     [NotifyPropertyChangedFor(nameof(IsDotWarn))]
     [NotifyPropertyChangedFor(nameof(IsDotBlue))]
@@ -1504,6 +1516,7 @@ public sealed partial class TemplateItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(CanOpenSoftwareModal))]
     [NotifyPropertyChangedFor(nameof(CanClone))]
     [NotifyPropertyChangedFor(nameof(CanDelete))]
+    [NotifyPropertyChangedFor(nameof(CanRename))]
     [NotifyPropertyChangedFor(nameof(IsDotOn))]
     [NotifyPropertyChangedFor(nameof(IsDotWarn))]
     [NotifyPropertyChangedFor(nameof(IsDotBlue))]
@@ -1577,6 +1590,8 @@ public sealed partial class TemplateItemViewModel : ObservableObject
     public bool CanEdit => !IsOutdated && BusyAction == TemplateBusyAction.None && DependentSandboxCount == 0;
 
     public bool CanOpenSoftwareModal => !IsOutdated && BusyAction == TemplateBusyAction.None;
+
+    public bool CanRename => !IsOutdated && !IsBusy;
 
     public bool CanClone => !IsOutdated && !IsBusy && !IsMaintenanceOpen && Record.IsSealedReadOnly;
 
@@ -1836,6 +1851,7 @@ public sealed partial class BaseImageItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsSubtitleNormal))]
     [NotifyPropertyChangedFor(nameof(OutdatedDimOpacity))]
     [NotifyPropertyChangedFor(nameof(CanDelete))]
+    [NotifyPropertyChangedFor(nameof(CanRename))]
     [NotifyPropertyChangedFor(nameof(DeleteTooltip))]
     [NotifyPropertyChangedFor(nameof(SubtitleText))]
     public partial BaseImageRecord Record { get; set; }
@@ -1870,6 +1886,7 @@ public sealed partial class BaseImageItemViewModel : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsNotDeleting))]
     [NotifyPropertyChangedFor(nameof(CanDelete))]
+    [NotifyPropertyChangedFor(nameof(CanRename))]
     [NotifyPropertyChangedFor(nameof(IsDotOn))]
     [NotifyPropertyChangedFor(nameof(IsDotWarn))]
     [NotifyPropertyChangedFor(nameof(IsDotBlue))]
@@ -1905,6 +1922,8 @@ public sealed partial class BaseImageItemViewModel : ObservableObject
     public bool CanDelete => IsOutdated
         ? !IsDeleting && RunningDependentCount == 0
         : !IsDeleting && DependentTemplateCount == 0;
+
+    public bool CanRename => !IsOutdated && !IsDeleting;
 
     public string DeleteTooltip => IsOutdated
         ? RunningDependentCount > 0

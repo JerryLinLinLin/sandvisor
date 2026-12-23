@@ -5,6 +5,7 @@ using Sandvisor.App.Localization;
 using Sandvisor.App.Services;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Protocols;
 
 namespace Sandvisor.App.ViewModels;
 
@@ -2191,6 +2192,102 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             {
             }
         }
+    }
+
+    public async Task<bool> RenameTemplateAsync(TemplateItemViewModel? template, string newName)
+    {
+        if (template is null || !template.CanRename)
+        {
+            return false;
+        }
+
+        if (!ResourceNameValidator.TryNormalize(newName, out string trimmed))
+        {
+            return false;
+        }
+
+        if (string.Equals(trimmed, template.Name, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        IpcResponse response = await _backend.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.RenameTemplate,
+                TemplateId: template.Id,
+                Name: trimmed));
+
+        if (!response.Success)
+        {
+            if (IsElevationRequired(response))
+            {
+                AppDiagnostics.Info("Library", $"RenameTemplate elevation prompt was cancelled for '{template.Id}'.");
+                ShowToast(template.Name, Loc.Instance.CommonElevationCancelled);
+                return false;
+            }
+
+            AppDiagnostics.Warning("Library", $"RenameTemplate failed for '{template.Id}': {response.ErrorMessage}");
+            ShowToast(
+                Loc.Instance.DialogErrorTitle,
+                response.ErrorMessage ?? Loc.Instance.CommonError,
+                ToastSeverity.Error);
+            return false;
+        }
+
+        SoftwareTemplateRecord updated = response.Template ?? template.Record with { Name = trimmed };
+        template.Record = updated;
+        ShowToast(updated.Name, Loc.FormatApp("Common.RenamedStatus", updated.Name));
+        await _refreshStateAsync();
+        return true;
+    }
+
+    public async Task<bool> RenameBaseImageAsync(BaseImageItemViewModel? baseImage, string newName)
+    {
+        if (baseImage is null || !baseImage.CanRename)
+        {
+            return false;
+        }
+
+        if (!ResourceNameValidator.TryNormalize(newName, out string trimmed))
+        {
+            return false;
+        }
+
+        if (string.Equals(trimmed, baseImage.Name, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        IpcResponse response = await _backend.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.RenameBaseImage,
+                BaseImageId: baseImage.Id,
+                Name: trimmed));
+
+        if (!response.Success)
+        {
+            if (IsElevationRequired(response))
+            {
+                AppDiagnostics.Info("Library", $"RenameBaseImage elevation prompt was cancelled for '{baseImage.Id}'.");
+                ShowToast(baseImage.Name, Loc.Instance.CommonElevationCancelled);
+                return false;
+            }
+
+            AppDiagnostics.Warning("Library", $"RenameBaseImage failed for '{baseImage.Id}': {response.ErrorMessage}");
+            ShowToast(
+                Loc.Instance.DialogErrorTitle,
+                response.ErrorMessage ?? Loc.Instance.CommonError,
+                ToastSeverity.Error);
+            return false;
+        }
+
+        BaseImageRecord updated = response.BaseImage ?? baseImage.Record with { Name = trimmed };
+        baseImage.Record = updated;
+        ShowToast(updated.Name, Loc.FormatApp("Common.RenamedStatus", updated.Name));
+        await _refreshStateAsync();
+        return true;
     }
 
     private void ShowToast(string title, string body, ToastSeverity severity = ToastSeverity.Info)

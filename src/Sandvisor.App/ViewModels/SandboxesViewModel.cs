@@ -9,6 +9,7 @@ using Sandvisor.App.Localization;
 using Sandvisor.App.Services;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
 
 namespace Sandvisor.App.ViewModels;
@@ -146,7 +147,6 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         try
         {
             SelectedDetailTab = SandboxDetailTab.Status;
-            EditName = string.Empty;
             EditBorderAccentHex = "#0066CC";
             EditEnableBehaviorMonitoring = true;
             EditProcessorCount = 4;
@@ -362,6 +362,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(CanHibernateSelected))]
     [NotifyPropertyChangedFor(nameof(CanSnapshotSelected))]
     [NotifyPropertyChangedFor(nameof(CanDeleteSelected))]
+    [NotifyPropertyChangedFor(nameof(CanRenameSelected))]
     [NotifyPropertyChangedFor(nameof(CanRestartSelectedNow))]
     [NotifyPropertyChangedFor(nameof(CanEditSelectedTemplate))]
     [NotifyPropertyChangedFor(nameof(CanToggleBehaviorMonitoring))]
@@ -586,6 +587,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     public bool CanDeleteSelected => SelectedSandboxItem is { IsBusy: false } item
         && (item.IsPersistentProfile || item.IsOutdated);
 
+    public bool CanRenameSelected => SelectedSandboxItem is { IsBusy: false, IsOutdated: false };
+
     public string LaunchTooltip => !IsHostEnvironmentReady
         ? Loc.Instance.HomeEnvBlockedTooltip
         : IsSelectedSandboxOutdated
@@ -731,9 +734,6 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             : null;
 
     // ---------- General Tab Fields ----------
-
-    [ObservableProperty]
-    public partial string EditName { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsEditEphemeral))]
@@ -1184,6 +1184,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         }
     }
 
+    private int _activeSaveLockUsers;
+
     public void Dispose()
     {
         bool disposeLockNow;
@@ -1199,7 +1201,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             _debounceCts?.Dispose();
             _debounceCts = null;
             _resaveRequested = false;
-            disposeLockNow = !_saveLoopRunning;
+            disposeLockNow = _activeSaveLockUsers == 0;
         }
 
         NetworkEditor.ConfigurationChanged -= OnNetworkEditorConfigurationChanged;
@@ -1255,11 +1257,6 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         {
             OnPropertyChanged(nameof(SnapshotNamePlaceholder));
         }
-    }
-
-    partial void OnEditNameChanged(string value)
-    {
-        TriggerAutoSave(debounce: true, Loc.Instance.SandboxesApplyingSettings);
     }
 
     partial void OnEditLifecycleModeChanged(LifecycleMode value)
@@ -2422,6 +2419,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         if (!_saveLoopRunning)
         {
             _saveLoopRunning = true;
+            _activeSaveLockUsers++;
             _saveLoopTask = RunCoalescedSaveLoopAsync();
         }
     }
@@ -2453,7 +2451,6 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     private async Task RunCoalescedSaveLoopAsync()
     {
         await _saveLock.WaitAsync();
-        bool shouldDisposeLock = false;
         try
         {
             while (true)
@@ -2464,7 +2461,6 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                     if (!_resaveRequested || _disposed)
                     {
                         _saveLoopRunning = false;
-                        shouldDisposeLock = _disposed;
                         return;
                     }
 
@@ -2483,7 +2479,6 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             lock (_autoSaveSync)
             {
                 _saveLoopRunning = false;
-                shouldDisposeLock = _disposed;
             }
 
             RunOnUiThread(() =>
@@ -2496,11 +2491,142 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         finally
         {
             _saveLock.Release();
+            bool shouldDisposeLock;
+            lock (_autoSaveSync)
+            {
+                _activeSaveLockUsers--;
+                shouldDisposeLock = _disposed && _activeSaveLockUsers == 0;
+            }
+
             if (shouldDisposeLock)
             {
                 _saveLock.Dispose();
             }
         }
+    }
+
+    public async Task<bool> RenameSelectedSandboxAsync(string newName)
+    {
+        SandboxListItemViewModel? selected = SelectedSandboxItem;
+        if (selected is null || selected.IsBusy || selected.IsOutdated)
+        {
+            return false;
+        }
+
+        if (!ResourceNameValidator.TryNormalize(newName, out string trimmed))
+        {
+            return false;
+        }
+
+        if (string.Equals(trimmed, selected.Name, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        lock (_autoSaveSync)
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
+            _activeSaveLockUsers++;
+        }
+
+        string targetSandboxId = selected.Id;
+        bool renamed = false;
+        await _saveLock.WaitAsync();
+        try
+        {
+            lock (_autoSaveSync)
+            {
+                if (_disposed)
+                {
+                    return false;
+                }
+            }
+
+            SandboxListItemViewModel? current = FindListItem(targetSandboxId);
+            if (current is null || current.IsBusy || current.IsOutdated)
+            {
+                return false;
+            }
+
+            IpcResponse response = await _backend.SendAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommands.RenameSandbox,
+                    SandboxId: targetSandboxId,
+                    Name: trimmed));
+
+            if (!response.Success)
+            {
+                AppDiagnostics.Warning("Sandboxes", $"RenameSandbox failed for '{targetSandboxId}': {response.ErrorMessage}");
+                RunOnUiThread(() => ShowToast(
+                    Loc.Instance.DialogErrorTitle,
+                    response.ErrorMessage ?? Loc.Instance.CommonError,
+                    ToastSeverity.Error));
+                return false;
+            }
+
+            SandboxProfile savedProfile = response.Sandbox ?? current.Profile with { Name = trimmed };
+            if (_lastLoadedProfile is not null
+                && string.Equals(_lastLoadedProfile.Id, savedProfile.Id, StringComparison.OrdinalIgnoreCase))
+            {
+                _lastLoadedProfile = _lastLoadedProfile with { Name = savedProfile.Name };
+            }
+
+            if (current.IsRunning)
+            {
+                _railController.UpdateBorderColor(savedProfile.Id, savedProfile.BorderAccentHex, savedProfile.Name);
+            }
+
+            RunOnUiThread(() =>
+            {
+                SandboxListItemViewModel? item = FindListItem(savedProfile.Id);
+                if (item is not null)
+                {
+                    item.Profile = item.Profile with { Name = savedProfile.Name };
+                }
+
+                ShowToast(
+                    savedProfile.Name,
+                    Loc.FormatApp("Common.RenamedStatus", savedProfile.Name));
+            });
+
+            renamed = true;
+        }
+        finally
+        {
+            _saveLock.Release();
+            bool shouldDisposeLock;
+            lock (_autoSaveSync)
+            {
+                _activeSaveLockUsers--;
+                shouldDisposeLock = _disposed && _activeSaveLockUsers == 0;
+            }
+
+            if (shouldDisposeLock)
+            {
+                _saveLock.Dispose();
+            }
+        }
+
+        if (renamed)
+        {
+            bool isDisposed;
+            lock (_autoSaveSync)
+            {
+                isDisposed = _disposed;
+            }
+
+            if (!isDisposed)
+            {
+                await _refreshStateAsync();
+            }
+        }
+
+        return renamed;
     }
 
     private async Task PersistSandboxSnapshotAsync(string applyingMessage)
@@ -2635,8 +2761,14 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
             nextShares = liveShares;
 
+            string resolvedTempName = _lastLoadedProfile is not null
+                && string.Equals(_lastLoadedProfile.Id, existing.Id, StringComparison.OrdinalIgnoreCase)
+                ? _lastLoadedProfile.Name
+                : existing.Name;
+
             return existing with
             {
+                Name = resolvedTempName,
                 BorderAccentHex = borderHex,
                 EnableBehaviorMonitoring = EditEnableBehaviorMonitoring,
                 Network = nextNet,
@@ -2644,7 +2776,10 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             };
         }
 
-        string trimmedName = string.IsNullOrWhiteSpace(EditName) ? existing.Name : EditName.Trim();
+        string trimmedName = _lastLoadedProfile is not null
+            && string.Equals(_lastLoadedProfile.Id, existing.Id, StringComparison.OrdinalIgnoreCase)
+            ? _lastLoadedProfile.Name
+            : existing.Name;
         GpuSettings resolvedGpu;
         if (!EditGpuEnabled)
         {
@@ -2973,7 +3108,6 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
             if (profile is null)
             {
-                EditName = string.Empty;
                 EditLifecycleMode = LifecycleMode.Persistent;
                 EditSelectedTemplate = TemplateOptions.Count > 0 ? TemplateOptions[0] : null;
                 _confirmedTemplateOption = EditSelectedTemplate;
@@ -3001,7 +3135,6 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 NetworkProfileConfig network = profile.Network ?? new NetworkProfileConfig(NetworkIsolationMode.InternetOnly);
                 DeviceRedirectionSettings redirection = profile.Redirection ?? new DeviceRedirectionSettings();
 
-                EditName = profile.Name;
                 EditLifecycleMode = profile.LifecycleMode;
                 EditSelectedTemplate = FindTemplateOption(profile.TemplateId);
                 _confirmedTemplateOption = EditSelectedTemplate;
@@ -3130,6 +3263,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(CanHibernateSelected));
         OnPropertyChanged(nameof(CanSnapshotSelected));
         OnPropertyChanged(nameof(CanDeleteSelected));
+        OnPropertyChanged(nameof(CanRenameSelected));
         OnPropertyChanged(nameof(CanRestartSelectedNow));
         OnPropertyChanged(nameof(CanEditSelectedTemplate));
         OnPropertyChanged(nameof(CanToggleBehaviorMonitoring));

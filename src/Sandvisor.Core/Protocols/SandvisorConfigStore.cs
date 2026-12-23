@@ -341,6 +341,45 @@ public sealed class SandvisorConfigStore : IDisposable
         }
     }
 
+    public async Task<BaseImageRecord?> TryUpdateBaseImageAsync(
+        string baseImageId,
+        Func<BaseImageRecord, BaseImageRecord> updater,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(baseImageId);
+        ArgumentNullException.ThrowIfNull(updater);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            SandvisorStateDocument state = await GetOrLoadUnlockedAsync(cancellationToken).ConfigureAwait(false);
+            List<BaseImageRecord> baseImages = [.. state.BaseImages];
+
+            int index = FindIndexById(baseImages, baseImageId, static item => item.Id);
+            if (index < 0)
+            {
+                return null;
+            }
+
+            BaseImageRecord updatedBaseImage = updater(baseImages[index])
+                ?? throw new InvalidOperationException("Base image updater delegate returned null.");
+
+            if (!Equals(baseImages[index], updatedBaseImage))
+            {
+                baseImages[index] = updatedBaseImage;
+                SandvisorStateDocument updated = state with { BaseImages = baseImages };
+                await SaveUnlockedAsync(updated, cancellationToken).ConfigureAwait(false);
+            }
+
+            return updatedBaseImage;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     public async Task<bool> DeleteBaseImageAsync(
         string baseImageId,
         CancellationToken cancellationToken = default)

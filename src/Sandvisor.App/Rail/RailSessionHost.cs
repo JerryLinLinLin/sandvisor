@@ -190,13 +190,23 @@ public sealed partial class RailSessionManager : IDisposable
 
     public void UpdateBorderColor(string sandboxId, string accentColorHex, string? sandboxLabel = null)
     {
+        void ApplyOnUiThread()
+        {
+            if (_sessions.TryGetValue(sandboxId, out RailSessionInstance? session))
+            {
+                session.UpdateAppearance(accentColorHex, sandboxLabel);
+            }
+
+            _borderManager.UpdateAccentColor(sandboxId, accentColorHex, sandboxLabel);
+        }
+
         if (Dispatcher.UIThread.CheckAccess())
         {
-            _borderManager.UpdateAccentColor(sandboxId, accentColorHex, sandboxLabel);
+            ApplyOnUiThread();
         }
         else
         {
-            Dispatcher.UIThread.Post(() => _borderManager.UpdateAccentColor(sandboxId, accentColorHex, sandboxLabel));
+            Dispatcher.UIThread.Post(ApplyOnUiThread);
         }
     }
 
@@ -625,7 +635,7 @@ public sealed partial class RailSessionManager : IDisposable
 
     private sealed class RailSessionInstance : IDisposable
     {
-        private readonly RunningSandboxInfo _sandbox;
+        private RunningSandboxInfo _sandbox;
         private readonly DeviceRedirectionSettings _redirection;
         private readonly string _password;
         private readonly SandboxBorderManager _borderManager;
@@ -674,6 +684,32 @@ public sealed partial class RailSessionManager : IDisposable
         public bool IsConnected => _isConnected && !_disposed;
 
         public int TrackedWindowCount => _trackedWindows.Count;
+
+        public void UpdateAppearance(string accentColorHex, string? sandboxLabel)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            string nextHex = string.IsNullOrWhiteSpace(accentColorHex)
+                ? _sandbox.BorderAccentHex
+                : accentColorHex.Trim();
+            string nextName = string.IsNullOrWhiteSpace(sandboxLabel)
+                ? _sandbox.Name
+                : sandboxLabel.Trim();
+
+            _sandbox = _sandbox with
+            {
+                BorderAccentHex = nextHex,
+                Name = nextName,
+            };
+
+            if (_desktopHostWindow is not null)
+            {
+                _desktopHostWindow.Title = $"Sandvisor — {nextName}";
+            }
+        }
 
         public void StartHost()
         {

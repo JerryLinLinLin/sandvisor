@@ -292,9 +292,15 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
                 IpcCommands.CloneTemplate when !string.IsNullOrWhiteSpace(request.TemplateId) => HandleCloneTemplate(request),
 
+                IpcCommands.RenameTemplate when !string.IsNullOrWhiteSpace(request.TemplateId) => HandleRenameTemplate(request),
+
+                IpcCommands.RenameBaseImage when !string.IsNullOrWhiteSpace(request.BaseImageId) => HandleRenameBaseImage(request),
+
                 IpcCommands.StartTemplateMaintenance when !string.IsNullOrWhiteSpace(request.TemplateId) => HandleStartTemplateMaintenance(request),
 
                 IpcCommands.SaveSandbox when request.Profile is not null => HandleSaveSandbox(request),
+
+                IpcCommands.RenameSandbox when !string.IsNullOrWhiteSpace(request.SandboxId) => HandleRenameSandbox(request),
 
                 IpcCommands.LaunchSandbox when request.Launch is not null => HandleLaunchSandbox(request),
 
@@ -2061,6 +2067,113 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             return new IpcResponse(request.RequestId, Success: true, State: _state, Template: cloned);
         }
 
+        private IpcResponse HandleRenameTemplate(IpcRequest request)
+        {
+            if (!ResourceNameValidator.TryNormalize(request.Name, out string normalizedName))
+            {
+                return new IpcResponse(
+                    request.RequestId,
+                    Success: false,
+                    ErrorMessage: "Invalid template name.",
+                    ErrorCode: IpcErrorCodes.InvalidArgument);
+            }
+
+            List<SoftwareTemplateRecord> updated = [.. _state.Templates];
+            int idx = updated.FindIndex(t => string.Equals(t.Id, request.TemplateId, StringComparison.OrdinalIgnoreCase));
+            if (idx < 0)
+            {
+                return new IpcResponse(request.RequestId, Success: false, ErrorMessage: "Template not found.", ErrorCode: IpcErrorCodes.NotFound);
+            }
+
+            SoftwareTemplateRecord renamed = updated[idx] with
+            {
+                Name = normalizedName,
+                UpdatedAtUtc = DateTimeOffset.UtcNow,
+            };
+            updated[idx] = renamed;
+            _state = _state with { Templates = updated };
+
+            string maintId = $"maint-{renamed.Id}";
+            int maintIdx = _running.FindIndex(r => string.Equals(r.SandboxId, maintId, StringComparison.OrdinalIgnoreCase));
+            if (maintIdx >= 0)
+            {
+                _running[maintIdx] = _running[maintIdx] with { Name = $"{normalizedName} (Editor)" };
+            }
+
+            return new IpcResponse(request.RequestId, Success: true, State: _state, Template: renamed);
+        }
+
+        private IpcResponse HandleRenameBaseImage(IpcRequest request)
+        {
+            if (!ResourceNameValidator.TryNormalize(request.Name, out string normalizedName))
+            {
+                return new IpcResponse(
+                    request.RequestId,
+                    Success: false,
+                    ErrorMessage: "Invalid base image name.",
+                    ErrorCode: IpcErrorCodes.InvalidArgument);
+            }
+
+            List<BaseImageRecord> updated = [.. _state.BaseImages];
+            int idx = updated.FindIndex(b => string.Equals(b.Id, request.BaseImageId, StringComparison.OrdinalIgnoreCase));
+            if (idx < 0)
+            {
+                return new IpcResponse(request.RequestId, Success: false, ErrorMessage: "Base image not found.", ErrorCode: IpcErrorCodes.NotFound);
+            }
+
+            BaseImageRecord renamed = updated[idx] with { Name = normalizedName };
+            updated[idx] = renamed;
+            _state = _state with { BaseImages = updated };
+            return new IpcResponse(request.RequestId, Success: true, State: _state, BaseImage: renamed);
+        }
+
+        private IpcResponse HandleRenameSandbox(IpcRequest request)
+        {
+            if (!ResourceNameValidator.TryNormalize(request.Name, out string normalizedName))
+            {
+                return new IpcResponse(
+                    request.RequestId,
+                    Success: false,
+                    ErrorMessage: "Invalid sandbox name.",
+                    ErrorCode: IpcErrorCodes.InvalidArgument);
+            }
+
+            List<SandboxProfile> updated = [.. _state.Sandboxes];
+            int idx = updated.FindIndex(s => string.Equals(s.Id, request.SandboxId, StringComparison.OrdinalIgnoreCase));
+            int runIdx = _running.FindIndex(r => string.Equals(r.SandboxId, request.SandboxId, StringComparison.OrdinalIgnoreCase));
+            if (idx < 0 && runIdx < 0)
+            {
+                return new IpcResponse(request.RequestId, Success: false, ErrorMessage: "Sandbox not found.", ErrorCode: IpcErrorCodes.NotFound);
+            }
+
+            SandboxProfile resultProfile;
+            if (idx >= 0)
+            {
+                resultProfile = updated[idx] with { Name = normalizedName };
+                updated[idx] = resultProfile;
+                _state = _state with { Sandboxes = updated };
+            }
+            else
+            {
+                resultProfile = SandboxesViewModel.CreateTransientDisplayProfile(_running[runIdx], _state.Settings) with
+                {
+                    Name = normalizedName,
+                };
+            }
+
+            if (runIdx >= 0)
+            {
+                _running[runIdx] = _running[runIdx] with { Name = normalizedName };
+            }
+
+            return new IpcResponse(
+                request.RequestId,
+                Success: true,
+                State: _state,
+                Sandbox: resultProfile,
+                LiveAppliedChanges: runIdx >= 0 ? ["Name"] : null);
+        }
+
         private IpcResponse HandleStartTemplateMaintenance(IpcRequest request)
         {
             SoftwareTemplateRecord? tpl = _state.Templates.FirstOrDefault(
@@ -2144,7 +2257,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
         public List<RailLaunchCall> LaunchCalls { get; } = [];
 
-        public List<(string SandboxId, string AccentHex)> BorderColorUpdates { get; } = [];
+        public List<(string SandboxId, string AccentHex, string? Label)> BorderColorUpdates { get; } = [];
 
         public Task ConnectAndLaunchAsync(
             RunningSandboxInfo sandbox,
@@ -2181,7 +2294,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
         public void UpdateBorderColor(string sandboxId, string accentColorHex, string? sandboxLabel = null)
         {
-            BorderColorUpdates.Add((sandboxId, accentColorHex));
+            BorderColorUpdates.Add((sandboxId, accentColorHex, sandboxLabel));
         }
 
         public int GetTrackedWindowCount(string sandboxId)
@@ -2701,8 +2814,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             SandboxesViewModel sb = viewModel.Sandboxes;
             Assert.NotNull(sb.SelectedSandboxItem);
 
-            // Debounced edits (name + compute sliders) MUST survive 4s background polling while debounce timer is pending.
-            sb.EditName = "Edited Lab Live";
+            // Debounced edits (compute sliders) MUST survive 4s background polling while debounce timer is pending.
             sb.EditProcessorCount = 8;
             sb.EditMemoryLimitMb = 8192;
 
@@ -2710,7 +2822,6 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             await viewModel.RefreshStateAsync();
             PumpUi(window);
 
-            Assert.Equal("Edited Lab Live", sb.EditName);
             Assert.Equal(8, sb.EditProcessorCount);
             Assert.Equal(8192, sb.EditMemoryLimitMb);
 
@@ -2728,7 +2839,6 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             await sb.WaitForPendingSaveAsync();
             PumpUi(window);
 
-            Assert.Equal("Edited Lab Live", sb.EditName);
             Assert.Equal(NetworkIsolationMode.StandardNat, sb.NetworkEditor.SelectedMode);
             Assert.Contains(sb.NetworkEditor.WhitelistRules, r => r.Description == "Local Proxy");
             Assert.Contains(sb.EditSharedFolders, f => f.GuestMountPath == @"C:\Shared\Samples");
@@ -7827,24 +7937,25 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Equal("运行中", viewModel.Sandboxes.SelectedStatusText);
             Assert.DoesNotContain("自动清理", viewModel.Sandboxes.SelectedStatusText, StringComparison.Ordinal);
 
-            // General tab: Name/Template/Lifecycle/PinOnHome disabled; BorderAccent & BehaviorMonitoring live-editable!
+            // General tab: Template/Lifecycle/PinOnHome disabled; Header inline title, BorderAccent & BehaviorMonitoring live-editable!
             viewModel.Sandboxes.SelectTabGeneralCommand.Execute(null);
             PumpUi(window);
             Assert.False(viewModel.Sandboxes.CanEditPersistentOnlyFields);
             Assert.False(viewModel.Sandboxes.CanEditSelectedTemplate);
+            Assert.True(viewModel.Sandboxes.CanRenameSelected);
 
+            InlineEditableTitle? headerTitle = sandboxesView.FindControl<InlineEditableTitle>("SelectedSandboxHeaderTitle");
             ComboBox? templateCombo = sandboxesView.FindControl<ComboBox>("SandboxTemplateComboBox");
             ToggleButton? monitoringToggle = sandboxesView.FindControl<ToggleButton>("SandboxBehaviorMonitoringToggle");
+            Assert.NotNull(headerTitle);
             Assert.NotNull(templateCombo);
             Assert.NotNull(monitoringToggle);
+            Assert.True(headerTitle.IsEditable);
             Assert.False(templateCombo.IsEnabled);
             Assert.True(monitoringToggle.IsEnabled);
-
-            TextBox visibleNameBox = sandboxesView
-                .GetVisualDescendants()
-                .OfType<TextBox>()
-                .First(tb => tb.IsEffectivelyVisible && tb.Classes.Contains("Field"));
-            Assert.False(visibleNameBox.IsEnabled);
+            Assert.DoesNotContain(
+                sandboxesView.GetVisualDescendants().OfType<TextBox>(),
+                static tb => tb.IsEffectivelyVisible && tb.Classes.Contains("Field"));
 
             List<Button> visibleLifecycleButtons = sandboxesView
                 .GetVisualDescendants()
@@ -9480,8 +9591,11 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.True(viewModel.Sandboxes.CanDeleteSelected);
 
             int saveCountBefore = backend.SentRequests.Count(r => r.Command == IpcCommands.SaveSandbox);
+            int renameCountBefore = backend.SentRequests.Count(r => r.Command == IpcCommands.RenameSandbox);
             int launchCountBefore = backend.SentRequests.Count(r => r.Command == IpcCommands.LaunchSandbox);
-            viewModel.Sandboxes.EditName = "Blocked Outdated Rename";
+            Assert.False(viewModel.Sandboxes.CanRenameSelected);
+            bool outdatedRenamed = await viewModel.Sandboxes.RenameSelectedSandboxAsync("Blocked Outdated Rename");
+            Assert.False(outdatedRenamed);
             viewModel.Sandboxes.NewShareHostPath = @"D:\BlockedOutdatedShare";
             viewModel.Sandboxes.AddSharedFolderCommand.Execute(null);
             await viewModel.Sandboxes.WaitForPendingSaveAsync();
@@ -9489,6 +9603,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             PumpUi(window);
 
             Assert.Equal(saveCountBefore, backend.SentRequests.Count(r => r.Command == IpcCommands.SaveSandbox));
+            Assert.Equal(renameCountBefore, backend.SentRequests.Count(r => r.Command == IpcCommands.RenameSandbox));
             Assert.Equal(launchCountBefore, backend.SentRequests.Count(r => r.Command == IpcCommands.LaunchSandbox));
             Assert.Empty(viewModel.Sandboxes.EditSharedFolders);
 
@@ -12814,7 +12929,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             PumpUi(window);
 
             SandboxesView sandboxesView = FindSingleDescendant<SandboxesView>(window);
-            TextBlock? headerTitle = sandboxesView.FindControl<TextBlock>("SelectedSandboxHeaderTitle");
+            InlineEditableTitle? headerTitle = sandboxesView.FindControl<InlineEditableTitle>("SelectedSandboxHeaderTitle");
             Panel? headerStatusPanel = sandboxesView.FindControl<Panel>("SelectedSandboxHeaderStatusPanel");
             TextBlock? headerStatusNormal = sandboxesView.FindControl<TextBlock>("SelectedSandboxHeaderStatusNormal");
             StackPanel? headerActions = sandboxesView.FindControl<StackPanel>("SelectedSandboxHeaderActions");
@@ -12827,7 +12942,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
             static void AssertSandboxesHeaderZeroOverflow(
                 SandboxesView view,
-                TextBlock title,
+                InlineEditableTitle title,
                 Panel statusPanel,
                 StackPanel actions,
                 double minTitleWidth,
@@ -16950,6 +17065,388 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         {
             global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
             window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task InlineRenameSandboxesTemplatesAndBaseImagesHoverEditCommitSyncAndVisualCapture()
+    {
+        SandvisorStateDocument seedState = CreateSeedState("en-US");
+        List<RunningSandboxInfo> seedRunning = CreateSeedRunning();
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        const string tempSandboxId = "ephemeral-inline-01";
+        seedRunning.Insert(
+            0,
+            new RunningSandboxInfo(
+                SandboxId: tempSandboxId,
+                ComputeSystemId: "vm-ephemeral-inline-01",
+                Name: "installer.exe",
+                LifecycleMode: LifecycleMode.Ephemeral,
+                State: SandboxInstanceState.Running,
+                ActiveWindowCount: 1,
+                ActiveProcessCount: 2,
+                LocalRdpTunnelPort: 54099,
+                BorderAccentHex: "#0066CC",
+                GuestUsername: SandvisorConstants.DefaultGuestUsername,
+                ProtectedPasswordBase64: null,
+                StartedAtUtc: now,
+                TemplateId: CleanTemplateId,
+                HasPlan9Device: true));
+
+        var backend = new RecordingBackendClient(seedState, seedRunning);
+        using var rail = new RecordingRailSessionController();
+        var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+            // =========================================================================
+            // 1. SandboxesView Detail Header: Hover -> Instant Leave -> Edit -> Validate -> Commit
+            // =========================================================================
+            viewModel.NavigateSandboxesCommand.Execute(null);
+            viewModel.Sandboxes.SelectSandboxById(ReviewSandboxId);
+            PumpUi(window);
+
+            SandboxesView sandboxesView = FindSingleDescendant<SandboxesView>(window);
+            InlineEditableTitle? sbTitle = sandboxesView.FindControl<InlineEditableTitle>("SelectedSandboxHeaderTitle");
+            Assert.NotNull(sbTitle);
+            Assert.True(sbTitle.IsEditable);
+            Assert.False(sbTitle.IsEditing);
+
+            Border? displayChrome = sbTitle.GetVisualDescendants().OfType<Border>().FirstOrDefault(b => b.Name == "PART_DisplayChrome");
+            SvgIcon? editCue = sbTitle.GetVisualDescendants().OfType<SvgIcon>().FirstOrDefault(i => i.Name == "PART_EditCueIcon");
+            Button? confirmBtn = sbTitle.GetVisualDescendants().OfType<Button>().FirstOrDefault(b => b.Name == "PART_ConfirmButton");
+            Assert.NotNull(displayChrome);
+            Assert.NotNull(editCue);
+            Assert.NotNull(confirmBtn);
+
+            // Variant B without cancel X button: strictly one Button inside InlineEditableTitle template.
+            Assert.Single(sbTitle.GetVisualDescendants().OfType<Button>());
+            Assert.False(editCue.IsVisible);
+
+            // Hover enters display chrome -> frame + edit cue appear immediately.
+            Point? chromeCenter = displayChrome.TranslatePoint(
+                new Point(displayChrome.Bounds.Width / 2.0, displayChrome.Bounds.Height / 2.0),
+                window);
+            Assert.NotNull(chromeCenter);
+            window.MouseMove(chromeCenter.Value);
+            PumpUi(window);
+            Assert.True(editCue.IsVisible);
+            Assert.Contains(":display-hover", sbTitle.Classes);
+
+            CaptureIfRequested(window, captureDir, "inline-rename-sandbox-hover-light.png");
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "inline-rename-sandbox-hover-dark.png");
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            PumpUi(window);
+
+            // Pointer moves away -> frame + cue vanish immediately.
+            window.MouseMove(new Point(4, 4));
+            PumpUi(window);
+            Assert.False(editCue.IsVisible);
+            Assert.DoesNotContain(":display-hover", sbTitle.Classes);
+
+            // Click enters edit mode; empty input sets :error without firing IPC; Escape cancels cleanly.
+            Assert.True(sbTitle.BeginEdit());
+            PumpUi(window);
+            Assert.True(sbTitle.IsEditing);
+
+            sbTitle.EditorText = "   ";
+            bool emptyCommit = await sbTitle.CommitEditAsync();
+            PumpUi(window);
+            Assert.False(emptyCommit);
+            Assert.True(sbTitle.IsEditing);
+            Assert.Contains(":error", sbTitle.Classes);
+            Assert.DoesNotContain(backend.SentRequests, r => r.Command == IpcCommands.RenameSandbox);
+
+            sbTitle.CancelEdit();
+            PumpUi(window);
+            Assert.False(sbTitle.IsEditing);
+            Assert.Equal("7-Zip Review Lab", sbTitle.Text);
+
+            // Re-enter edit mode: verify SelectAll contrast (SelectionForegroundBrush == InkBrush),
+            // status label hides while actions stay visible at 1160x700, and 4s polling does NOT clobber EditorText.
+            Assert.True(sbTitle.BeginEdit());
+            PumpUi(window);
+
+            TextBox? sbEditor = sbTitle.GetVisualDescendants().OfType<TextBox>().FirstOrDefault(tb => tb.Name == "PART_Editor");
+            Panel? sbStatusPanel = sandboxesView.FindControl<Panel>("SelectedSandboxHeaderStatusPanel");
+            StackPanel? sbHeaderActions = sandboxesView.FindControl<StackPanel>("SelectedSandboxHeaderActions");
+            Grid? sbHeaderGrid = sandboxesView.FindControl<Grid>("SelectedSandboxHeaderGrid");
+            Assert.NotNull(sbEditor);
+            Assert.NotNull(sbStatusPanel);
+            Assert.NotNull(sbHeaderActions);
+            Assert.NotNull(sbHeaderGrid);
+            Assert.False(sbStatusPanel.IsVisible);
+            Assert.True(sbHeaderActions.IsVisible);
+            Assert.Equal(
+                Assert.IsType<SolidColorBrush>(sbEditor.Foreground).Color,
+                Assert.IsType<SolidColorBrush>(sbEditor.SelectionForegroundBrush).Color);
+            CaptureIfRequested(window, captureDir, "inline-rename-sandbox-edit-selected-light.png");
+
+            sbTitle.EditorText = "Finance Audit Sandbox";
+            PumpUi(window);
+            Assert.Contains(":dirty", sbTitle.Classes);
+
+            CaptureIfRequested(window, captureDir, "inline-rename-sandbox-edit-light.png");
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "inline-rename-sandbox-edit-dark.png");
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            PumpUi(window);
+
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+            Assert.True(sbTitle.IsEditing);
+            Assert.Equal("Finance Audit Sandbox", sbTitle.EditorText);
+
+            // Compact 820x560 edit-mode visual check (actions temporarily step aside, zero clipping on editor + confirm button).
+            window.Width = 820;
+            window.Height = 560;
+            PumpUi(window);
+            Assert.False(sbStatusPanel.IsVisible);
+            Assert.False(sbHeaderActions.IsVisible);
+            Border? sbInputChrome = sbTitle.GetVisualDescendants().OfType<Border>().FirstOrDefault(b => b.Name == "PART_InputChrome");
+            Button? sbConfirmBtn = sbTitle.GetVisualDescendants().OfType<Button>().FirstOrDefault(b => b.Name == "PART_ConfirmButton");
+            Assert.NotNull(sbInputChrome);
+            Assert.NotNull(sbConfirmBtn);
+            Assert.True(sbInputChrome.Bounds.Width >= 120.0, $"Expected unclipped compact edit box width >= 120, got {sbInputChrome.Bounds.Width:F1}");
+            Point? confirmRight = sbConfirmBtn.TranslatePoint(new Point(sbConfirmBtn.Bounds.Width, 0), sbHeaderGrid);
+            Assert.NotNull(confirmRight);
+            Assert.True(
+                confirmRight.Value.X <= sbHeaderGrid.Bounds.Width + 0.5,
+                $"Confirm button clipped past compact header grid ({confirmRight.Value.X:F1} > {sbHeaderGrid.Bounds.Width:F1}).");
+            CaptureIfRequested(window, captureDir, "inline-rename-compact-820-edit-light.png", minWidth: 820, minHeight: 560);
+            window.Width = 1160;
+            window.Height = 700;
+            PumpUi(window);
+            Assert.True(sbHeaderActions.IsVisible);
+
+            // Commit persistent running sandbox rename -> propagates to Detail, Left Rail, Home, Inspector, and RAIL border!
+            bool sbCommitted = await sbTitle.CommitEditAsync();
+            PumpUi(window);
+            Assert.True(sbCommitted);
+            Assert.False(sbTitle.IsEditing);
+            Assert.True(sbStatusPanel.IsVisible);
+            Assert.True(sbHeaderActions.IsVisible);
+            Assert.Equal("Finance Audit Sandbox", sbTitle.Text);
+            Assert.Equal("Finance Audit Sandbox", viewModel.Sandboxes.SelectedSandboxItem!.Name);
+            Assert.Contains(viewModel.HomeSandboxes, r => r.SandboxId == ReviewSandboxId && r.Name == "Finance Audit Sandbox");
+            Assert.Contains(viewModel.ExistingSandboxes, r => r.Id == ReviewSandboxId && r.Name == "Finance Audit Sandbox");
+            Assert.Contains(viewModel.Inspector.Sandboxes, r => r.SandboxId == ReviewSandboxId && r.Name == "Finance Audit Sandbox");
+            Assert.Contains(rail.BorderColorUpdates, u => u.SandboxId == ReviewSandboxId && u.Label == "Finance Audit Sandbox");
+
+            // =========================================================================
+            // 2. Temporary Running Ephemeral Sandbox Rename
+            // =========================================================================
+            viewModel.Sandboxes.SelectSandboxById(tempSandboxId);
+            PumpUi(window);
+            Assert.True(viewModel.Sandboxes.IsSelectedSandboxTemporary);
+            Assert.True(viewModel.Sandboxes.CanRenameSelected);
+            Assert.True(sbTitle.IsEditable);
+
+            Assert.True(sbTitle.BeginEdit());
+            sbTitle.EditorText = "Installer Quick Check";
+            bool tempCommitted = await sbTitle.CommitEditAsync();
+            PumpUi(window);
+            Assert.True(tempCommitted);
+            Assert.Equal("Installer Quick Check", viewModel.Sandboxes.SelectedSandboxItem!.Name);
+            Assert.Contains(viewModel.HomeSandboxes, r => r.SandboxId == tempSandboxId && r.Name == "Installer Quick Check");
+            Assert.Contains(rail.BorderColorUpdates, u => u.SandboxId == tempSandboxId && u.Label == "Installer Quick Check");
+
+            // =========================================================================
+            // 3. Software Template Inline Rename (even while sealed & used by sandboxes)
+            // =========================================================================
+            viewModel.NavigateTemplatesCommand.Execute(null);
+            PumpUi(window);
+
+            TemplatesView templatesView = FindSingleDescendant<TemplatesView>(window);
+            List<InlineEditableTitle> templateTitles = [.. templatesView.GetVisualDescendants().OfType<InlineEditableTitle>()];
+            Assert.Equal(2, templateTitles.Count);
+            InlineEditableTitle cleanTplTitle = templateTitles[0];
+            Assert.True(cleanTplTitle.IsEditable);
+
+            Border? tplDisplay = cleanTplTitle.GetVisualDescendants().OfType<Border>().FirstOrDefault(b => b.Name == "PART_DisplayChrome");
+            Assert.NotNull(tplDisplay);
+            Point? tplCenter = tplDisplay.TranslatePoint(
+                new Point(tplDisplay.Bounds.Width / 2.0, tplDisplay.Bounds.Height / 2.0),
+                window);
+            Assert.NotNull(tplCenter);
+            viewModel.Notifications.Clear();
+            window.MouseMove(tplCenter.Value);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "inline-rename-template-hover-light.png");
+
+            Assert.True(cleanTplTitle.BeginEdit());
+            cleanTplTitle.EditorText = "Clean Office Base";
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "inline-rename-template-edit-light.png");
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "inline-rename-template-edit-dark.png");
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            PumpUi(window);
+
+            bool tplCommitted = await cleanTplTitle.CommitEditAsync();
+            PumpUi(window);
+            Assert.True(tplCommitted);
+            Assert.Equal("Clean Office Base", cleanTplTitle.Text);
+            Assert.Contains(viewModel.TemplateOptions, o => o.TemplateId == CleanTemplateId && o.DisplayName == "Clean Office Base");
+            Assert.Contains(viewModel.Settings.TemplateOptions, o => o.TemplateId == CleanTemplateId && o.DisplayName == "Clean Office Base");
+            Assert.Contains(viewModel.Sandboxes.TemplateOptions, o => o.TemplateId == CleanTemplateId && o.DisplayName == "Clean Office Base");
+
+            // ReconcileInPlace updates Name + software count/tooltip in place and converges cleanly.
+            TemplateOptionItem existingOpt = Assert.Single(viewModel.TemplateOptions, o => o.TemplateId == CleanTemplateId);
+            List<TemplateOptionItem> updatedDesired =
+            [
+                .. viewModel.TemplateOptions.Select(o => o.TemplateId == CleanTemplateId
+                    ? new TemplateOptionItem(o.TemplateId, "Clean Office Base", installedSoftwareCount: 3, softwareSummaryTooltip: "VS Code, Git, 7-Zip")
+                    : new TemplateOptionItem(o.TemplateId, o.Name, o.InstalledSoftwareCount, o.SoftwareSummaryTooltip)),
+            ];
+            Assert.True(TemplateOptionItem.ReconcileInPlace(viewModel.TemplateOptions, updatedDesired));
+            Assert.Same(existingOpt, Assert.Single(viewModel.TemplateOptions, o => o.TemplateId == CleanTemplateId));
+            Assert.Equal(3, existingOpt.InstalledSoftwareCount);
+            Assert.Equal("VS Code, Git, 7-Zip", existingOpt.TooltipText);
+            Assert.False(TemplateOptionItem.ReconcileInPlace(viewModel.TemplateOptions, updatedDesired));
+
+            // Busy template disables inline rename cleanly.
+            TemplateItemViewModel cleanTplVm = Assert.Single(viewModel.Library.Templates, t => t.Id == CleanTemplateId);
+            cleanTplVm.BusyAction = TemplateBusyAction.Cloning;
+            PumpUi(window);
+            Assert.False(cleanTplTitle.IsEditable);
+            Assert.False(cleanTplTitle.BeginEdit());
+            cleanTplVm.BusyAction = TemplateBusyAction.None;
+            PumpUi(window);
+
+            // =========================================================================
+            // 4. Base OS Image Inline Rename -> Live Propagation to Templates Subtitles
+            // =========================================================================
+            viewModel.NavigateBaseImagesCommand.Execute(null);
+            PumpUi(window);
+
+            BaseImagesView baseImagesView = FindSingleDescendant<BaseImagesView>(window);
+            InlineEditableTitle imgTitle = Assert.Single(baseImagesView.GetVisualDescendants().OfType<InlineEditableTitle>());
+            Assert.True(imgTitle.IsEditable);
+
+            viewModel.Notifications.Clear();
+            Assert.True(imgTitle.BeginEdit());
+            imgTitle.EditorText = "Windows 11 24H2 Corporate";
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "inline-rename-baseimage-edit-light.png");
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "inline-rename-baseimage-edit-dark.png");
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            PumpUi(window);
+
+            bool imgCommitted = await imgTitle.CommitEditAsync();
+            PumpUi(window);
+            Assert.True(imgCommitted);
+            Assert.Equal("Windows 11 24H2 Corporate", imgTitle.Text);
+            Assert.Equal("Windows 11 24H2 Corporate", cleanTplVm.BaseImageName);
+            Assert.Equal("Windows 11 24H2 Corporate", cleanTplVm.SubtitleText);
+            Assert.Contains(viewModel.Library.CompatibleBaseImages, b => b.Id == "base-win11" && b.Name == "Windows 11 24H2 Corporate");
+
+            // =========================================================================
+            // 5. Race & Lifecycle Regressions: Stale 4s Poll + Auto-Save, Entity Switch Mid-Save,
+            //    Faulted CommitTask, and Dispose During In-Flight Rename
+            // =========================================================================
+            viewModel.NavigateSandboxesCommand.Execute(null);
+            viewModel.Sandboxes.SelectSandboxById(ReviewSandboxId);
+            PumpUi(window);
+
+            // 5a. Stale 4s poll while debounced auto-save is pending must NOT revert a committed rename.
+            SandvisorStateDocument staleSnapshotBeforeRename = backend.CurrentState;
+            viewModel.Sandboxes.AutoSaveDebounceDelayMs = 60;
+            viewModel.Sandboxes.EditProcessorCount = 6;
+            bool secondRename = await viewModel.Sandboxes.RenameSelectedSandboxAsync("Audit Final");
+            Assert.True(secondRename);
+            viewModel.Sandboxes.UpdateFromState(staleSnapshotBeforeRename, backend.RunningSandboxes, []);
+            await viewModel.Sandboxes.WaitForPendingSaveAsync();
+            IpcRequest lastSaveSandbox = backend.SentRequests.Last(r => r.Command == IpcCommands.SaveSandbox);
+            Assert.NotNull(lastSaveSandbox.Profile);
+            Assert.Equal("Audit Final", lastSaveSandbox.Profile.Name);
+
+            // 5b. InlineEditableTitle: EntityKey change mid-save immediately resets edit/saving state,
+            //     late completion does not clobber the new entity, and faulted CommitTask reverts cleanly.
+            var midSaveTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var standaloneTitle = new InlineEditableTitle
+            {
+                EntityKey = "sbx-a",
+                Text = "Alpha",
+                IsEditable = true,
+            };
+            standaloneTitle.RenameRequested += (_, args) => args.CommitTask = midSaveTcs.Task;
+            window.Content = standaloneTitle;
+            PumpUi(window);
+
+            Assert.True(standaloneTitle.BeginEdit());
+            standaloneTitle.EditorText = "Alpha Renamed";
+            Task<bool> inFlightCommit = standaloneTitle.CommitEditAsync();
+            PumpUi(window);
+            Assert.True(standaloneTitle.IsSaving);
+            Assert.True(standaloneTitle.IsEditing);
+
+            standaloneTitle.EntityKey = "sbx-b";
+            standaloneTitle.Text = "Beta";
+            PumpUi(window);
+            Assert.False(standaloneTitle.IsSaving);
+            Assert.False(standaloneTitle.IsEditing);
+
+            Assert.True(standaloneTitle.BeginEdit());
+            standaloneTitle.EditorText = "Beta Draft";
+            midSaveTcs.SetResult(true);
+            Assert.True(await inFlightCommit);
+            PumpUi(window);
+            Assert.True(standaloneTitle.IsEditing);
+            Assert.Equal("Beta Draft", standaloneTitle.EditorText);
+
+            var faultTitle = new InlineEditableTitle
+            {
+                EntityKey = "sbx-fault",
+                Text = "Stable Name",
+                IsEditable = true,
+            };
+            faultTitle.RenameRequested += (_, args) =>
+                args.CommitTask = Task.FromException<bool>(new InvalidOperationException("Simulated pipe disconnect"));
+            window.Content = faultTitle;
+            PumpUi(window);
+            Assert.True(faultTitle.BeginEdit());
+            faultTitle.EditorText = "Will Fail";
+            Assert.False(await faultTitle.CommitEditAsync());
+            PumpUi(window);
+            Assert.False(faultTitle.IsEditing);
+            Assert.False(faultTitle.IsSaving);
+            Assert.Equal("Stable Name", faultTitle.Text);
+
+            // 5c. Disposing SandboxesViewModel while RenameSelectedSandboxAsync is in flight must not throw ObjectDisposedException.
+            var disposeGate = new TaskCompletionSource<IpcResponse?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var gatedBackend = new RecordingBackendClient(CreateSeedState(SandvisorLocalizer.EnglishLanguageCode))
+            {
+                CustomHandler = (req, _) => req.Command == IpcCommands.RenameSandbox
+                    ? disposeGate.Task
+                    : Task.FromResult<IpcResponse?>(null),
+            };
+            using var gatedRail = new RecordingRailSessionController();
+            var disposableVm = new MainViewModel(gatedBackend, gatedRail);
+            await disposableVm.RefreshStateAsync();
+            disposableVm.Sandboxes.SelectSandboxById(ReviewSandboxId);
+            Task<bool> renameDuringDispose = disposableVm.Sandboxes.RenameSelectedSandboxAsync("Disposed Mid-Flight");
+            disposableVm.Dispose();
+            disposeGate.SetResult(new IpcResponse("r-dispose", Success: true));
+            bool disposeResult = await renameDuringDispose;
+            Assert.True(disposeResult);
+        }
+        finally
+        {
             window.Close();
         }
     }

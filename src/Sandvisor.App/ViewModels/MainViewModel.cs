@@ -37,6 +37,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private HostPrerequisiteReport? _lastHostPrerequisites;
     private HostRemediationProgress? _lastHostRemediationProgress;
     private readonly HashSet<string> _notifiedUnresponsiveSandboxIds = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (string AccentHex, string Name)> _lastSyncedRailAppearance =
+        new(StringComparer.OrdinalIgnoreCase);
     private NetworkProfileConfig? _customHomeNetworkConfig;
     private Action<NetworkProfileConfig>? _customNetworkApplyCallback;
     private IReadOnlyList<string> _pendingHostInstallAdditionalPaths = [];
@@ -1677,8 +1679,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         var activeIds = new HashSet<string>(_lastRunning.Count, StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < _lastRunning.Count; i++)
         {
-            activeIds.Add(_lastRunning[i].SandboxId);
+            RunningSandboxInfo running = _lastRunning[i];
+            activeIds.Add(running.SandboxId);
+            SyncRunningRailAppearanceIfChanged(running);
         }
+
+        PruneStoppedRailAppearance(activeIds);
 
         _ = _railController.ReconcileRunningSandboxesAsync(activeIds, includeMaintenance: HasAdminAccess);
 
@@ -4759,6 +4765,52 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         OnPropertyChanged(nameof(HasTemplateOptions));
         OnPropertyChanged(nameof(HasNoTemplateOptions));
+    }
+
+    private void SyncRunningRailAppearanceIfChanged(RunningSandboxInfo running)
+    {
+        string accentHex = string.IsNullOrWhiteSpace(running.BorderAccentHex) ? "#0066CC" : running.BorderAccentHex.Trim();
+        string name = running.Name ?? string.Empty;
+
+        if (_lastSyncedRailAppearance.TryGetValue(running.SandboxId, out (string AccentHex, string Name) previous))
+        {
+            if (!string.Equals(previous.AccentHex, accentHex, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(previous.Name, name, StringComparison.Ordinal))
+            {
+                _lastSyncedRailAppearance[running.SandboxId] = (accentHex, name);
+                _railController.UpdateBorderColor(running.SandboxId, accentHex, name);
+            }
+        }
+        else
+        {
+            _lastSyncedRailAppearance[running.SandboxId] = (accentHex, name);
+        }
+    }
+
+    private void PruneStoppedRailAppearance(HashSet<string> activeIds)
+    {
+        if (_lastSyncedRailAppearance.Count == 0)
+        {
+            return;
+        }
+
+        List<string>? toRemove = null;
+        foreach (string key in _lastSyncedRailAppearance.Keys)
+        {
+            if (!activeIds.Contains(key))
+            {
+                toRemove ??= [];
+                toRemove.Add(key);
+            }
+        }
+
+        if (toRemove is not null)
+        {
+            for (int i = 0; i < toRemove.Count; i++)
+            {
+                _lastSyncedRailAppearance.Remove(toRemove[i]);
+            }
+        }
     }
 
     private void NotifyUnresponsiveGuestAgents(IReadOnlyList<RunningSandboxInfo> runningSandboxes)

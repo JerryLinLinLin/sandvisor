@@ -74,7 +74,6 @@
   "Sandboxes.StatusRestoringSnapshot": "スナップショットを復元中…",
   "Sandboxes.StatusCompacting": "ディスクを圧縮中…",
   "Sandboxes.StatusDeleting": "削除中…",
-  "Sandboxes.NameLabel": "名前",
   "Sandboxes.TemplateLabel": "テンプレート",
   "Sandboxes.BorderAccentLabel": "ウィンドウ枠",
   "Sandboxes.PinOnHome": "ホームにピン留め",
@@ -1061,5 +1060,9 @@
   "SoftwareStore.ToastCompletedSealedBody": "ソフトウェア更新が完了し、テンプレートがロックされました。",
   "SoftwareStore.ToastReadyForDesktopBody": "インストールが完了しました。クリックして編集デスクトップを開きます。",
   "SoftwareStore.ToastFailedTitleFormat": "{0} のソフトウェア更新で問題が発生しました",
-  "SoftwareStore.ToastFailedBody": "一部のパッケージをインストールできませんでした。クリックして詳細を確認してください。"
+  "SoftwareStore.ToastFailedBody": "一部のパッケージをインストールできませんでした。クリックして詳細を確認してください。",
+  "Common.RenameTooltip": "クリックして名前を変更",
+  "Common.RenameConfirmTooltip": "保存 (Enter)",
+  "Common.RenameEmptyError": "名前を入力してください",
+  "Common.RenamedStatus": "名前を {0} に変更しました"
 }

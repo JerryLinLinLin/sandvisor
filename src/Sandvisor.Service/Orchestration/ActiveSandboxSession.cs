@@ -112,6 +112,7 @@ internal sealed class ActiveSandboxSession
     private VirtualReadOnlyPlan9Server? _virtualPlan9Server;
     private string? _aggregatedMappedFilesShareAccessName;
     private string? _aggregatedMappedFilesGuestMountPoint;
+    private string _name;
     private string _borderAccentHex;
     private GuestLaunchDescriptor? _lastLaunchCommand;
 
@@ -155,7 +156,7 @@ internal sealed class ActiveSandboxSession
         SandboxId = sandboxId;
         ComputeSystemId = computeSystemId;
         RuntimeVmId = runtimeVmId;
-        Name = name;
+        _name = name;
         TemplateId = templateId;
         LifecycleMode = lifecycleMode;
         VhdxPath = vhdxPath;
@@ -216,7 +217,15 @@ internal sealed class ActiveSandboxSession
 
     public Guid RuntimeVmId { get; }
 
-    public string Name { get; }
+    public string Name
+    {
+        get => Volatile.Read(ref _name);
+        set
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(value);
+            Volatile.Write(ref _name, value.Trim());
+        }
+    }
 
     public string TemplateId { get; }
 

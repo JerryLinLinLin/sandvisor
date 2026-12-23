@@ -74,7 +74,6 @@
   "Sandboxes.StatusRestoringSnapshot": "Restoring snapshot…",
   "Sandboxes.StatusCompacting": "Compacting disk…",
   "Sandboxes.StatusDeleting": "Deleting…",
-  "Sandboxes.NameLabel": "Name",
   "Sandboxes.TemplateLabel": "Template",
   "Sandboxes.BorderAccentLabel": "Window border",
   "Sandboxes.PinOnHome": "Pin on Home",
@@ -1061,5 +1060,9 @@
   "SoftwareStore.ToastCompletedSealedBody": "All software changes finished and the template is locked and ready.",
   "SoftwareStore.ToastReadyForDesktopBody": "Software installation finished. Click to open the editor desktop.",
   "SoftwareStore.ToastFailedTitleFormat": "{0} software update finished with issues",
-  "SoftwareStore.ToastFailedBody": "One or more packages could not be installed. Click to review details."
+  "SoftwareStore.ToastFailedBody": "One or more packages could not be installed. Click to review details.",
+  "Common.RenameTooltip": "Click to rename",
+  "Common.RenameConfirmTooltip": "Save (Enter)",
+  "Common.RenameEmptyError": "Name cannot be empty",
+  "Common.RenamedStatus": "Renamed to {0}"
 }

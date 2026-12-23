@@ -8601,6 +8601,195 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waitTask.WaitAsync(TimeSpan.FromSeconds(3), ct));
     }
 
+    [Fact]
+    public async Task RenameSandboxTemplateAndBaseImagePropagatesLiveMetadataEnforcesAuthAndPreservesDisks()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await StartServiceStackAsync(ct);
+        await DisableWarmStandbyAsync(ct);
+
+        string ownerSid = PipeSecurityHelper.GetCurrentUserSid();
+        const string otherUserSid = "S-1-5-21-3623811015-3361044348-30300820-1099";
+        var standardOwnerCaller = new CallerIdentityInfo(Environment.ProcessId, ownerSid, IsElevatedAdmin: false);
+        var otherStandardCaller = new CallerIdentityInfo(Environment.ProcessId, otherUserSid, IsElevatedAdmin: false);
+        var adminCaller = new CallerIdentityInfo(Environment.ProcessId, ownerSid, IsElevatedAdmin: true);
+
+        BaseImageRecord baseImage = await SeedBaseImageAsync("base-rename-01", "Win11 Original Base", ct);
+        SoftwareTemplateRecord template = await CreateTemplateViaPipeAsync("Original Template", baseImage.Id, ct);
+        SandboxProfile sandbox = await CreatePersistentSandboxViaPipeAsync("sbx-rename-01", "Original Sandbox", template.Id, ct);
+
+        // Seed a hibernated .vmrs file and a SQLite telemetry DB so we verify both survive & sync on rename.
+        string savedStateDir = Path.Combine(_configStore.SandboxesDirectory, sandbox.Id);
+        Directory.CreateDirectory(savedStateDir);
+        string savedStatePath = Path.Combine(savedStateDir, "state.vmrs");
+        await File.WriteAllTextAsync(savedStatePath, "mock-hibernated-vmrs", ct);
+        await _configStore.UpsertSandboxAsync(sandbox with { SavedStateFilePath = savedStatePath, OwnerSid = ownerSid }, ct);
+
+        _orchestrator!.TelemetryCoordinator.MergeGuestBatch(
+            sandbox.Id,
+            sandbox.Name,
+            new GuestTelemetryBatch(
+                LastSequence: 1,
+                Processes: [new TelemetryProcessRecord(4001, 4, "notepad.exe", @"C:\Windows\notepad.exe", "notepad.exe", DateTimeOffset.UtcNow, IsAlive: true)],
+                Files: [],
+                Registry: [],
+                Network: []),
+            ownerSid: ownerSid);
+
+        // Seed outdated base image, template, and sandbox to verify outdated rename lockout.
+        BaseImageRecord outdatedBase = new(
+            Id: "base-rename-outdated",
+            Name: "Legacy Base",
+            EditionName: "Windows 11 Pro",
+            VhdxPath: Path.Combine(_configStore.BaseImagesDirectory, "legacy.vhdx"),
+            VirtualSizeBytes: 64L * 1024 * 1024 * 1024,
+            FileSizeBytes: 1024,
+            GuestUsername: "admin",
+            ProtectedPasswordBase64: string.Empty,
+            CreatedAtUtc: DateTimeOffset.UtcNow,
+            GuestEnvironmentVersion: GuestEnvironmentCompatibility.LegacyBaseImageFormatVersion);
+        await _configStore.UpsertBaseImageAsync(outdatedBase, ct);
+
+        SoftwareTemplateRecord outdatedTpl = new(
+            Id: "tpl-rename-outdated",
+            Name: "Legacy Template",
+            Description: string.Empty,
+            BaseImageId: outdatedBase.Id,
+            VhdxPath: Path.Combine(_configStore.TemplatesDirectory, "legacy.vhdx"),
+            InstalledSoftware: [],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: DateTimeOffset.UtcNow,
+            UpdatedAtUtc: DateTimeOffset.UtcNow,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.LegacyTemplateEnvironmentVersion);
+        await _configStore.UpsertTemplateAsync(outdatedTpl, ct);
+
+        SandboxProfile outdatedSandbox = sandbox with
+        {
+            Id = "sbx-rename-outdated",
+            Name = "Legacy Sandbox",
+            TemplateId = outdatedTpl.Id,
+            SavedStateFilePath = null,
+            OwnerSid = ownerSid,
+        };
+        await _configStore.UpsertSandboxAsync(outdatedSandbox, ct);
+
+        // 1. Base image rename: non-admin rejected; outdated rejected; invalid name rejected; admin succeeds even with dependent template.
+        IpcResponse nonAdminImgResp = await _orchestrator.HandleRequestAsync(
+            new IpcRequest("r-img-nonadmin", IpcCommandNames.RenameBaseImage, BaseImageId: baseImage.Id, Name: "Unauthorized Base"),
+            standardOwnerCaller,
+            ct);
+        Assert.False(nonAdminImgResp.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, nonAdminImgResp.ErrorCode);
+
+        IpcResponse outdatedImgResp = await _orchestrator.HandleRequestAsync(
+            new IpcRequest("r-img-outdated", IpcCommandNames.RenameBaseImage, BaseImageId: outdatedBase.Id, Name: "New Legacy Base"),
+            adminCaller,
+            ct);
+        Assert.False(outdatedImgResp.Success);
+        Assert.Equal(IpcErrorCodes.PreconditionFailed, outdatedImgResp.ErrorCode);
+
+        IpcResponse invalidImgResp = await _orchestrator.HandleRequestAsync(
+            new IpcRequest("r-img-invalid", IpcCommandNames.RenameBaseImage, BaseImageId: baseImage.Id, Name: "Bad\nName"),
+            adminCaller,
+            ct);
+        Assert.False(invalidImgResp.Success);
+        Assert.Equal(IpcErrorCodes.InvalidArgument, invalidImgResp.ErrorCode);
+
+        IpcResponse renameImgResp = await _orchestrator.HandleRequestAsync(
+            new IpcRequest("r-img-ok", IpcCommandNames.RenameBaseImage, BaseImageId: baseImage.Id, Name: "  Win11 24H2 Gold  "),
+            adminCaller,
+            ct);
+        Assert.True(renameImgResp.Success, renameImgResp.ErrorMessage);
+        Assert.NotNull(renameImgResp.BaseImage);
+        Assert.Equal("Win11 24H2 Gold", renameImgResp.BaseImage.Name);
+        Assert.Equal(baseImage.VhdxPath, renameImgResp.BaseImage.VhdxPath);
+
+        // 2. Template rename: non-admin rejected; outdated rejected; admin succeeds even when sealed & depended on by sandbox.
+        IpcResponse nonAdminTplResp = await _orchestrator.HandleRequestAsync(
+            new IpcRequest("r-tpl-nonadmin", IpcCommandNames.RenameTemplate, TemplateId: template.Id, Name: "Unauthorized Tpl"),
+            standardOwnerCaller,
+            ct);
+        Assert.False(nonAdminTplResp.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, nonAdminTplResp.ErrorCode);
+
+        IpcResponse outdatedTplResp = await _orchestrator.HandleRequestAsync(
+            new IpcRequest("r-tpl-outdated", IpcCommandNames.RenameTemplate, TemplateId: outdatedTpl.Id, Name: "New Legacy Tpl"),
+            adminCaller,
+            ct);
+        Assert.False(outdatedTplResp.Success);
+        Assert.Equal(IpcErrorCodes.PreconditionFailed, outdatedTplResp.ErrorCode);
+
+        IpcResponse renameTplResp = await _orchestrator.HandleRequestAsync(
+            new IpcRequest("r-tpl-ok", IpcCommandNames.RenameTemplate, TemplateId: template.Id, Name: "Office & Dev Suite"),
+            adminCaller,
+            ct);
+        Assert.True(renameTplResp.Success, renameTplResp.ErrorMessage);
+        Assert.NotNull(renameTplResp.Template);
+        Assert.Equal("Office & Dev Suite", renameTplResp.Template.Name);
+        Assert.Equal(template.VhdxPath, renameTplResp.Template.VhdxPath);
+        Assert.True(renameTplResp.Template.IsSealedReadOnly);
+
+        // 3. Sandbox rename: other non-admin rejected; outdated rejected; owner succeeds WITHOUT clearing .vmrs, AND updates telemetry DB!
+        IpcResponse otherUserSbResp = await _orchestrator.HandleRequestAsync(
+            new IpcRequest("r-sb-other", IpcCommandNames.RenameSandbox, SandboxId: sandbox.Id, Name: "Hijacked Box"),
+            otherStandardCaller,
+            ct);
+        Assert.False(otherUserSbResp.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, otherUserSbResp.ErrorCode);
+
+        IpcResponse outdatedSbResp = await _orchestrator.HandleRequestAsync(
+            new IpcRequest("r-sb-outdated", IpcCommandNames.RenameSandbox, SandboxId: outdatedSandbox.Id, Name: "Blocked Box"),
+            standardOwnerCaller,
+            ct);
+        Assert.False(outdatedSbResp.Success);
+        Assert.Equal(IpcErrorCodes.PreconditionFailed, outdatedSbResp.ErrorCode);
+
+        IpcResponse renameSbResp = await _orchestrator.HandleRequestAsync(
+            new IpcRequest("r-sb-ok", IpcCommandNames.RenameSandbox, SandboxId: sandbox.Id, Name: "Finance Review Box"),
+            standardOwnerCaller,
+            ct);
+        Assert.True(renameSbResp.Success, renameSbResp.ErrorMessage);
+        Assert.NotNull(renameSbResp.Sandbox);
+        Assert.Equal("Finance Review Box", renameSbResp.Sandbox.Name);
+        Assert.Equal(savedStatePath, renameSbResp.Sandbox.SavedStateFilePath);
+        Assert.True(File.Exists(savedStatePath));
+
+        // Verify persisted state.json and SQLite telemetry DB metadata both hold the new name.
+        SandvisorStateDocument reloaded = await _configStore.ReloadAsync(ct);
+        Assert.Equal("Win11 24H2 Gold", Assert.Single(reloaded.BaseImages, b => b.Id == baseImage.Id).Name);
+        Assert.Equal("Office & Dev Suite", Assert.Single(reloaded.Templates, t => t.Id == template.Id).Name);
+        SandboxProfile reloadedSandbox = Assert.Single(reloaded.Sandboxes, s => s.Id == sandbox.Id);
+        Assert.Equal("Finance Review Box", reloadedSandbox.Name);
+        Assert.Equal(savedStatePath, reloadedSandbox.SavedStateFilePath);
+
+        string telemetryDbPath = SandboxTelemetryDatabase.GetDatabasePath(_configStore.DataRootPath, sandbox.Id);
+        using (var reopenedDb = new SandboxTelemetryDatabase(sandbox.Id, "fallback", telemetryDbPath))
+        {
+            Assert.Equal("Finance Review Box", reopenedDb.SandboxName);
+        }
+
+        // Verify ActivityLog recorded all three rename events cleanly.
+        IReadOnlyList<ActivityLogEntry> entries = _orchestrator.ActivityLog.GetSnapshot();
+        Assert.Contains(entries, e => e.TitleKey == "Activity.BaseImageRenamed");
+        Assert.Contains(entries, e => e.TitleKey == "Activity.TemplateRenamed");
+        Assert.Contains(entries, e => e.TitleKey == "Activity.SandboxRenamed");
+
+        // 4. Atomic base-image update must NOT resurrect a deleted record, and reserved maint-* sandbox rename is rejected.
+        BaseImageRecord? missingUpdate = await _configStore.TryUpdateBaseImageAsync(
+            "base-deleted-ghost",
+            static current => current with { Name = "Ghost" },
+            ct);
+        Assert.Null(missingUpdate);
+        Assert.DoesNotContain((await _configStore.GetStateAsync(ct)).BaseImages, b => b.Id == "base-deleted-ghost");
+
+        IpcResponse reservedMaintResp = await _orchestrator.HandleRequestAsync(
+            new IpcRequest("r-sb-maint", IpcCommandNames.RenameSandbox, SandboxId: "maint-tpl-01", Name: "Sneaky"),
+            adminCaller,
+            ct);
+        Assert.False(reservedMaintResp.Success);
+        Assert.Equal(IpcErrorCodes.AccessDenied, reservedMaintResp.ErrorCode);
+    }
+
     [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "StageTemplateGuestEnvironmentToRootAsync")]
     private static extern Task<StagedTemplateGuestEnvironment> InvokeStageTemplateGuestEnvironmentToRootAsync(
         BaseImageBuilder? target,

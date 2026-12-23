@@ -69,6 +69,8 @@
           <SolidColorBrush x:Key="ToastErrorBorderBrush" Color="#61DC2626" />
           <BoxShadows x:Key="ToastShadow">0 10 28 -4 #2E0F172A, 0 2 8 0 #180F172A</BoxShadows>
           <BoxShadows x:Key="DrawerShadow">-8 0 24 -8 #1C0F172A</BoxShadows>
+          <BoxShadows x:Key="InlineTitleFocusRingShadow">0 0 0 2.5 #290066CC</BoxShadows>
+          <BoxShadows x:Key="InlineTitleErrorRingShadow">0 0 0 2.5 #26DC2626</BoxShadows>
 
           <SolidColorBrush x:Key="StepActiveBgBrush" Color="#0066CC" />
           <SolidColorBrush x:Key="StepActiveFgBrush" Color="#FFFFFF" />
@@ -142,6 +144,8 @@
           <SolidColorBrush x:Key="ToastErrorBorderBrush" Color="#61DC2626" />
           <BoxShadows x:Key="ToastShadow">0 10 28 -4 #2E0F172A, 0 2 8 0 #180F172A</BoxShadows>
           <BoxShadows x:Key="DrawerShadow">-8 0 24 -8 #1C0F172A</BoxShadows>
+          <BoxShadows x:Key="InlineTitleFocusRingShadow">0 0 0 2.5 #290066CC</BoxShadows>
+          <BoxShadows x:Key="InlineTitleErrorRingShadow">0 0 0 2.5 #26DC2626</BoxShadows>
 
           <SolidColorBrush x:Key="StepActiveBgBrush" Color="#0066CC" />
           <SolidColorBrush x:Key="StepActiveFgBrush" Color="#FFFFFF" />
@@ -216,6 +220,8 @@
           <SolidColorBrush x:Key="ToastErrorBorderBrush" Color="#85EF4444" />
           <BoxShadows x:Key="ToastShadow">0 14 34 -4 #CC000000, 0 4 12 0 #8F000000</BoxShadows>
           <BoxShadows x:Key="DrawerShadow">-10 0 28 -8 #7A000000</BoxShadows>
+          <BoxShadows x:Key="InlineTitleFocusRingShadow">0 0 0 2.5 #384B9EFF</BoxShadows>
+          <BoxShadows x:Key="InlineTitleErrorRingShadow">0 0 0 2.5 #38EF4444</BoxShadows>
 
           <SolidColorBrush x:Key="StepActiveBgBrush" Color="#4B9EFF" />
           <SolidColorBrush x:Key="StepActiveFgBrush" Color="#0F1115" />

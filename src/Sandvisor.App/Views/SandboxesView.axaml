@@ -282,57 +282,64 @@
       <!-- Selected Sandbox Detail -->
       <StackPanel IsVisible="{Binding HasSelectedSandbox}" Spacing="0">
         <!-- DETAIL HEADER -->
-        <Grid Margin="0,0,0,16" ColumnDefinitions="*,Auto">
-          <DockPanel Grid.Column="0"
-                     HorizontalAlignment="Left"
-                     ClipToBounds="True"
-                     Margin="0,0,14,0"
-                     VerticalAlignment="Center"
-                     LastChildFill="True">
-            <Panel DockPanel.Dock="Left"
-                   Width="15"
-                   Height="15"
-                   Margin="0,0,8,0"
-                   VerticalAlignment="Center">
-              <Ellipse Classes="StatusPulseRing"
-                       IsVisible="{Binding IsSelectedSandboxBusy}" />
-              <Ellipse Classes="StatusDot"
-                       Classes.On="{Binding IsSelectedDotOn}"
-                       Classes.Warn="{Binding IsSelectedDotWarn}"
-                       Classes.Blue="{Binding IsSelectedDotBlue}"
-                       Classes.Off="{Binding IsSelectedDotOff}" />
-            </Panel>
-            <Panel x:Name="SelectedSandboxHeaderStatusPanel"
-                   DockPanel.Dock="Right"
-                   Margin="8,2,0,0"
-                   VerticalAlignment="Center">
-              <TextBlock x:Name="SelectedSandboxHeaderStatusNormal"
-                         Text="{Binding SelectedStatusText}"
-                         ToolTip.Tip="{Binding SelectedStatusText}"
-                         TextTrimming="CharacterEllipsis"
-                         FontSize="12.5"
-                         Foreground="{DynamicResource InkMutedBrush}"
-                         VerticalAlignment="Center"
-                         IsVisible="{Binding ShowSelectedStatusNormal}" />
-              <TextBlock x:Name="SelectedSandboxHeaderStatusWarn"
-                         Text="{Binding SelectedStatusText}"
-                         ToolTip.Tip="{Binding SelectedStatusText}"
-                         TextTrimming="CharacterEllipsis"
-                         FontSize="12.5"
-                         FontWeight="Medium"
-                         Foreground="{DynamicResource DotWarnBrush}"
-                         VerticalAlignment="Center"
-                         IsVisible="{Binding ShowSelectedStatusWarn}" />
-            </Panel>
-            <TextBlock x:Name="SelectedSandboxHeaderTitle"
-                       Text="{Binding SelectedSandboxItem.Name}"
-                       ToolTip.Tip="{Binding SelectedSandboxItem.Name}"
-                       Opacity="{Binding SelectedNameOpacity}"
-                       FontSize="20"
-                       FontWeight="SemiBold"
-                       VerticalAlignment="Center"
-                       TextTrimming="CharacterEllipsis" />
-          </DockPanel>
+        <Grid x:Name="SelectedSandboxHeaderGrid"
+              Margin="0,0,0,16"
+              ColumnDefinitions="*,Auto">
+          <Border Grid.Column="0"
+                  HorizontalAlignment="Left"
+                  VerticalAlignment="Center"
+                  Padding="0,7,4,7"
+                  Margin="0,-7,10,-7"
+                  ClipToBounds="True">
+            <DockPanel VerticalAlignment="Center"
+                       LastChildFill="True">
+              <Panel DockPanel.Dock="Left"
+                     Width="15"
+                     Height="15"
+                     Margin="0,0,10,0"
+                     VerticalAlignment="Center">
+                <Ellipse Classes="StatusPulseRing"
+                         IsVisible="{Binding IsSelectedSandboxBusy}" />
+                <Ellipse Classes="StatusDot"
+                         Classes.On="{Binding IsSelectedDotOn}"
+                         Classes.Warn="{Binding IsSelectedDotWarn}"
+                         Classes.Blue="{Binding IsSelectedDotBlue}"
+                         Classes.Off="{Binding IsSelectedDotOff}" />
+              </Panel>
+              <Panel x:Name="SelectedSandboxHeaderStatusPanel"
+                     DockPanel.Dock="Right"
+                     Margin="8,2,0,0"
+                     VerticalAlignment="Center">
+                <TextBlock x:Name="SelectedSandboxHeaderStatusNormal"
+                           Text="{Binding SelectedStatusText}"
+                           ToolTip.Tip="{Binding SelectedStatusText}"
+                           TextTrimming="CharacterEllipsis"
+                           FontSize="12.5"
+                           Foreground="{DynamicResource InkMutedBrush}"
+                           VerticalAlignment="Center"
+                           IsVisible="{Binding ShowSelectedStatusNormal}" />
+                <TextBlock x:Name="SelectedSandboxHeaderStatusWarn"
+                           Text="{Binding SelectedStatusText}"
+                           ToolTip.Tip="{Binding SelectedStatusText}"
+                           TextTrimming="CharacterEllipsis"
+                           FontSize="12.5"
+                           FontWeight="Medium"
+                           Foreground="{DynamicResource DotWarnBrush}"
+                           VerticalAlignment="Center"
+                           IsVisible="{Binding ShowSelectedStatusWarn}" />
+              </Panel>
+              <controls:InlineEditableTitle x:Name="SelectedSandboxHeaderTitle"
+                                            Classes="Large"
+                                            EntityKey="{Binding SelectedSandboxItem.Id}"
+                                            Text="{Binding SelectedSandboxItem.Name}"
+                                            IsEditable="{Binding CanRenameSelected}"
+                                            TextOpacity="{Binding SelectedNameOpacity}"
+                                            HoverTooltip="{Binding CommonRenameTooltip, Source={x:Static loc:Loc.Instance}}"
+                                            ConfirmTooltip="{Binding CommonRenameConfirmTooltip, Source={x:Static loc:Loc.Instance}}"
+                                            EmptyErrorMessage="{Binding CommonRenameEmptyError, Source={x:Static loc:Loc.Instance}}"
+                                            RenameRequested="OnSandboxTitleRenameRequested" />
+            </DockPanel>
+          </Border>
 
           <StackPanel x:Name="SelectedSandboxHeaderActions"
                       Grid.Column="1"
@@ -729,25 +736,6 @@
 
         <!-- TAB 1: GENERAL -->
         <StackPanel IsVisible="{Binding IsTabGeneral}" Spacing="0">
-          <Border Classes="PropRow"
-                  Background="Transparent"
-                  ToolTip.Tip="{Binding TemporaryPersistentOnlyTooltip}"
-                  ToolTip.ShowOnDisabled="True">
-            <Grid ColumnDefinitions="*,Auto" Opacity="{Binding PersistentOnlyOpacity}">
-              <TextBlock Grid.Column="0"
-                         Classes="PropKey"
-                         Text="{Binding SandboxesNameLabel, Source={x:Static loc:Loc.Instance}}"
-                         VerticalAlignment="Center" />
-              <TextBox Grid.Column="1"
-                       Classes="Field"
-                       Width="225"
-                       IsEnabled="{Binding CanEditPersistentOnlyFields}"
-                       ToolTip.Tip="{Binding TemporaryPersistentOnlyTooltip}"
-                       ToolTip.ShowOnDisabled="True"
-                       Text="{Binding EditName}" />
-            </Grid>
-          </Border>
-
           <Border Classes="PropRow"
                   Background="Transparent"
                   ToolTip.Tip="{Binding TemporaryPersistentOnlyTooltip}"

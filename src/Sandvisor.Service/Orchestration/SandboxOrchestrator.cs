@@ -258,6 +258,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         _runtimeCoordinator.AttachTelemetryCopiedInFilesHook(_telemetryCoordinator.RecordCopiedInFiles);
         _runtimeCoordinator.AttachBackgroundDiskMutationHook(InvalidateVhdxSizeCache);
         _storageCoordinator.AttachTelemetryCleanup(_telemetryCoordinator.DeleteSandboxTelemetry);
+        _storageCoordinator.AttachTelemetryRename(_telemetryCoordinator.UpdateSandboxName);
         _execCoordinator = new SandboxExecCoordinator(
             _configStore,
             _guestControlClient,
@@ -486,6 +487,9 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 "DELETEBASEIMAGE" => isAdmin
                     ? await _storageCoordinator.HandleDeleteBaseImageAsync(requestId, request.BaseImageId, cancellationToken).ConfigureAwait(false)
                     : ElevationRequiredResponse(requestId),
+                "RENAMEBASEIMAGE" => isAdmin
+                    ? await _storageCoordinator.HandleRenameBaseImageAsync(requestId, request.BaseImageId, request.Name, cancellationToken).ConfigureAwait(false)
+                    : ElevationRequiredResponse(requestId),
                 "CREATETEMPLATE" => isAdmin
                     ? await _templateProvisioningService.HandleCreateTemplateAsync(requestId, request.CreateTemplate, cancellationToken).ConfigureAwait(false)
                     : ElevationRequiredResponse(requestId),
@@ -496,6 +500,9 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                     : ElevationRequiredResponse(requestId),
                 "CLONETEMPLATE" => isAdmin
                     ? await _storageCoordinator.HandleCloneTemplateAsync(requestId, request.TemplateId, request.Name, cancellationToken).ConfigureAwait(false)
+                    : ElevationRequiredResponse(requestId),
+                "RENAMETEMPLATE" => isAdmin
+                    ? await _storageCoordinator.HandleRenameTemplateAsync(requestId, request.TemplateId, request.Name, cancellationToken).ConfigureAwait(false)
                     : ElevationRequiredResponse(requestId),
                 "STARTTEMPLATEMAINTENANCE" => isAdmin
                     ? await _runtimeCoordinator.HandleStartTemplateMaintenanceAsync(requestId, request.TemplateId, request.Path, caller, cancellationToken).ConfigureAwait(false)
@@ -521,6 +528,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                     : ElevationRequiredResponse(requestId),
                 "UPSERTSANDBOX" =>
                     await _storageCoordinator.HandleUpsertSandboxAsync(requestId, request.Profile, caller, cancellationToken).ConfigureAwait(false),
+                "RENAMESANDBOX" =>
+                    await _storageCoordinator.HandleRenameSandboxAsync(requestId, request.SandboxId, request.Name, caller, cancellationToken).ConfigureAwait(false),
                 "DELETESANDBOX" =>
                     await _storageCoordinator.HandleDeleteSandboxAsync(requestId, request.SandboxId, caller, cancellationToken).ConfigureAwait(false),
                 "LAUNCHSANDBOX" =>
