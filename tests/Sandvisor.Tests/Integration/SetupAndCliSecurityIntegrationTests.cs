@@ -2074,6 +2074,136 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         Assert.Contains("bcdedit.exe", componentsItem.MissingComponents, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Fact]
+    public async Task Round2SecuritySetupDirUninstallContextMenuDiagnosticsJunctionAndDisplaySanitizationWorkEndToEnd()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // 1. F-01: Install ancestor security accepts C:\Program Files\Sandvisor (TrustedInstaller owner)
+        //    and rejects user-writable ancestors (e.g., %TEMP%\...).
+        DirectoryAclHelper.EnsureSecureInstallDirectoryAncestors(@"C:\Program Files\Sandvisor");
+        string userWritableInstallDir = Path.Combine(_tempRoot, "SvLpeTest", "Sandvisor");
+        Assert.Throws<UnauthorizedAccessException>(
+            () => DirectoryAclHelper.EnsureSecureInstallDirectoryAncestors(userWritableInstallDir));
+
+        // 2. F-04: SetupOptions rejects --dir with --uninstall / --uninstall-worker, and
+        //    InstallerEngine.ResolveAndValidateUninstallDirectory refuses arbitrary directories.
+        Assembly setupAssembly = s_setupAssembly.Value;
+        Type optionsType = setupAssembly.GetType("Sandvisor.Setup.Engine.SetupOptions", throwOnError: true)!;
+        MethodInfo parseMethod = optionsType.GetMethod("Parse", BindingFlags.Public | BindingFlags.Static)!;
+        Assert.Throws<ArgumentException>(() => InvokeUnwrapping(parseMethod, [new[] { "--uninstall", "--dir", _tempRoot }]));
+        Assert.Throws<ArgumentException>(() => InvokeUnwrapping(parseMethod, [new[] { "--uninstall-worker", _tempRoot, "--dir", _tempRoot }]));
+
+        Type installerEngineType = setupAssembly.GetType("Sandvisor.Setup.Engine.InstallerEngine", throwOnError: true)!;
+        Type installedInfoType = setupAssembly.GetType("Sandvisor.Setup.Engine.InstalledVersionInfo", throwOnError: true)!;
+        MethodInfo validateInstallDirMethod = installerEngineType.GetMethod(
+            "ValidateInstallDirectory",
+            BindingFlags.Public | BindingFlags.Static)!;
+        MethodInfo validateUninstallDirMethod = installerEngineType.GetMethod(
+            "ResolveAndValidateUninstallDirectory",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        Assert.NotNull(validateInstallDirMethod);
+        Assert.NotNull(validateUninstallDirMethod);
+
+        // ValidateInstallDirectory rejects UNC, Win32 device paths, and shared OS roots.
+        foreach (string unsafeInstallPath in new[] { @"\\attacker\share\Sandvisor", @"\\.\C:\Sandvisor", @"C:\ProgramData", @"C:\Users" })
+        {
+            Assert.Throws<ArgumentException>(() => InvokeUnwrapping(validateInstallDirMethod, [unsafeInstallPath]));
+        }
+
+        string registeredInstallDir = @"C:\Program Files\Sandvisor";
+        object registeredInstall = Activator.CreateInstance(
+            installedInfoType,
+            [true, "1.5.2", registeredInstallDir, true])!;
+        string victimDir = Path.Combine(_tempRoot, "victim-g2");
+        Directory.CreateDirectory(victimDir);
+        File.WriteAllText(Path.Combine(victimDir, "Sandvisor.App.exe"), "decoy-untrusted");
+
+        Assert.Throws<UnauthorizedAccessException>(() => InvokeUnwrapping(
+            validateUninstallDirMethod,
+            [victimDir, registeredInstall, null]));
+
+        string validatedMatch = (string)InvokeUnwrapping(
+            validateUninstallDirMethod,
+            [registeredInstallDir, registeredInstall, null])!;
+        Assert.Equal(registeredInstallDir, validatedMatch, StringComparer.OrdinalIgnoreCase);
+
+        object notInstalled = Activator.CreateInstance(
+            installedInfoType,
+            [false, null, null, false])!;
+        Assert.Throws<UnauthorizedAccessException>(() => InvokeUnwrapping(
+            validateUninstallDirMethod,
+            [victimDir, notInstalled, null]));
+        Assert.Throws<ArgumentException>(() => InvokeUnwrapping(
+            validateUninstallDirMethod,
+            [@"C:\ProgramData", notInstalled, null]));
+
+        // 3. F-18: Per-user ModernContextMenuInstalled=false must NOT flip machine-wide preference.
+        string multiUserStateDir = Path.Combine(_tempRoot, "f18-state");
+        Directory.CreateDirectory(multiUserStateDir);
+        const string UserASid = "S-1-5-21-1000000001-2000000002-3000000003-2001";
+        var multiUserState = new SandvisorStateDocument(
+            SchemaVersion: SandvisorConfigStore.CurrentSchemaVersion,
+            Settings: new SandvisorGlobalSettings(DataRootPath: multiUserStateDir, ModernContextMenuInstalled: true),
+            BaseImages: [],
+            Templates: [],
+            Sandboxes: [],
+            UserSettings: new Dictionary<string, UserSettingsOverride>(StringComparer.OrdinalIgnoreCase)
+            {
+                [UserASid] = new UserSettingsOverride(ModernContextMenuInstalled: false),
+            });
+        File.WriteAllText(
+            Path.Combine(multiUserStateDir, SandvisorConfigStore.StateFileName),
+            JsonSerializer.Serialize(multiUserState, SandvisorStateJsonContext.Default.SandvisorStateDocument));
+
+        MethodInfo readPerUserMenuMethod = installerEngineType.GetMethod(
+            "ReadPersistedContextMenuPreference",
+            BindingFlags.NonPublic | BindingFlags.Static,
+            binder: null,
+            types: [typeof(IReadOnlyList<string>), typeof(string)],
+            modifiers: null)!;
+        MethodInfo readMachineMenuMethod = installerEngineType.GetMethod(
+            "ReadMachineWideContextMenuPreference",
+            BindingFlags.NonPublic | BindingFlags.Static,
+            binder: null,
+            types: [typeof(IReadOnlyList<string>)],
+            modifiers: null)!;
+        Assert.False((bool)InvokeUnwrapping(readPerUserMenuMethod, [new[] { multiUserStateDir }, UserASid])!);
+        Assert.True((bool)InvokeUnwrapping(readMachineMenuMethod, [new[] { multiUserStateDir }])!);
+
+        // 4. F-15: Offline diagnostics bundle refuses to follow a junctioned client log directory.
+        string decoySecretDir = Path.Combine(_tempRoot, "f15-secret-logs");
+        Directory.CreateDirectory(decoySecretDir);
+        File.WriteAllText(Path.Combine(decoySecretDir, "service.log"), "TOP_SECRET_ADMIN_LOG_LINE");
+
+        string junctionLogsDir = Path.Combine(_tempRoot, "f15-client-logs-junction");
+        CreateNtfsJunction(junctionLogsDir, decoySecretDir);
+        _junctionPaths.Add(junctionLogsDir);
+
+        string bundleZipPath = Path.Combine(_tempRoot, "f15-offline-diag.zip");
+        _ = await HostDiagnosticsSnapshot.CreateOfflineDiagnosticBundleAsync(
+            bundleZipPath,
+            reason: "F-15 junction regression test",
+            callerAssembly: typeof(SetupAndCliSecurityIntegrationTests).Assembly,
+            logDirectoryOverride: junctionLogsDir,
+            cancellationToken: ct);
+
+        using (ZipArchive zip = ZipFile.OpenRead(bundleZipPath))
+        {
+            Assert.Null(zip.GetEntry("client-logs/service.log"));
+        }
+
+        // 5. F-23: Display/log sanitizer neutralizes ANSI CSI/OSC, C0/C1, and bidi while preserving CJK.
+        string hostileDisplay = "\x1b]0;PWNED\x07\x1b[31mEvil\u202Egpj.exe\x1b[0m\r\n中文テスト";
+        string sanitizedDisplay = DiagnosticExceptionFormatter.SanitizeTerminalAndDisplayText(hostileDisplay);
+        Assert.DoesNotContain("\x1b", sanitizedDisplay, StringComparison.Ordinal);
+        Assert.DoesNotContain("\x07", sanitizedDisplay, StringComparison.Ordinal);
+        Assert.DoesNotContain("\u202E", sanitizedDisplay, StringComparison.Ordinal);
+        Assert.DoesNotContain("PWNED", sanitizedDisplay, StringComparison.Ordinal);
+        Assert.Contains("Evilgpj.exe", sanitizedDisplay, StringComparison.Ordinal);
+        Assert.Contains("中文テスト", sanitizedDisplay, StringComparison.Ordinal);
+    }
+
     [LibraryImport("ole32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial int CoInitializeEx(nint pvReserved, uint dwCoInit);

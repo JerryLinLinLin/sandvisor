@@ -451,50 +451,86 @@ public sealed partial class RailSessionManager : IDisposable
         }
 
         bool manualClipboardSyncActive = false;
-        if (MSTSCLibExtensions.TryGetInterface(client, out IMsRdpExtendedSettings? extended) && extended is not null)
+        if (!MSTSCLibExtensions.TryGetInterface(client, out IMsRdpExtendedSettings? extended) || extended is null)
         {
-            // Per MS-RDPBCGR 2.2.1.3.2 (TS_UD_CS_CORE), the server ignores DesktopScaleFactor
-            // unless DeviceScaleFactor is also set to a valid discrete value (100, 140, or 180).
-            extended.SetProperty(new BinaryString("DesktopScaleFactor"), normalizedDesktopScale);
-            extended.SetProperty(new BinaryString("DeviceScaleFactor"), deviceScalePercent);
-            extended.SetProperty(new BinaryString("EnableHardwareMode"), true);
-            extended.SetProperty(new BinaryString("EnableLocationRedirection"), false);
-
-            if (effectiveRedirection.Clipboard == ClipboardMode.HostToGuestOnly)
-            {
-                manualClipboardSyncActive = TryEnableManualClipboardSyncFailClosed(
-                    client,
-                    adv,
-                    extended,
-                    diagnosticLogger);
-            }
-            else if (effectiveRedirection.Clipboard == ClipboardMode.Bidirectional)
-            {
-                try
-                {
-                    extended.SetProperty(new BinaryString("ManualClipboardSyncEnabled"), false);
-                }
-                catch (Exception ex) when (ex is COMException or InvalidCastException or NotSupportedException)
-                {
-                    diagnosticLogger?.Debug(
-                        "RailClipboard",
-                        $"ManualClipboardSyncEnabled=false reset skipped: {ex.Message}");
-                }
-            }
+            throw new InvalidOperationException(
+                "IMsRdpExtendedSettings is unavailable on mstscax; refusing to connect because RDP Server Redirection PDU processing cannot be disabled.");
         }
-        else if (effectiveRedirection.Clipboard == ClipboardMode.HostToGuestOnly)
+
+        // Fail closed against guest-initiated RDP Server Redirection PDUs (MS-RDPBCGR), which would
+        // otherwise cause the host RAIL worker to reconnect off-loopback using the host network stack.
+        DisableServerRedirectionPduProcessingFailClosed(extended, diagnosticLogger);
+
+        // Per MS-RDPBCGR 2.2.1.3.2 (TS_UD_CS_CORE), the server ignores DesktopScaleFactor
+        // unless DeviceScaleFactor is also set to a valid discrete value (100, 140, or 180).
+        extended.SetProperty(new BinaryString("DesktopScaleFactor"), normalizedDesktopScale);
+        extended.SetProperty(new BinaryString("DeviceScaleFactor"), deviceScalePercent);
+        extended.SetProperty(new BinaryString("EnableHardwareMode"), true);
+        extended.SetProperty(new BinaryString("EnableLocationRedirection"), false);
+
+        if (effectiveRedirection.Clipboard == ClipboardMode.HostToGuestOnly)
         {
-            // Fail closed: without IMsRdpExtendedSettings we cannot enforce host-side one-way
-            // clipboard sync via ManualClipboardSyncEnabled, so disable clipboard redirection.
-            adv.RedirectClipboard = false;
-            diagnosticLogger?.Warning(
-                "RailClipboard",
-                "IMsRdpExtendedSettings unavailable; disabling clipboard redirection to fail closed for HostToGuestOnly.");
+            manualClipboardSyncActive = TryEnableManualClipboardSyncFailClosed(
+                client,
+                adv,
+                extended,
+                diagnosticLogger);
+        }
+        else if (effectiveRedirection.Clipboard == ClipboardMode.Bidirectional)
+        {
+            try
+            {
+                extended.SetProperty(new BinaryString("ManualClipboardSyncEnabled"), false);
+            }
+            catch (Exception ex) when (ex is COMException or InvalidCastException or NotSupportedException)
+            {
+                diagnosticLogger?.Debug(
+                    "RailClipboard",
+                    $"ManualClipboardSyncEnabled=false reset skipped: {ex.Message}");
+            }
         }
 
         ITSRemoteProgram3 remoteProgram = client.RemoteProgram3;
         remoteProgram.RemoteProgramMode = !isFullDesktopMode;
         return manualClipboardSyncActive;
+    }
+
+    internal static void DisableServerRedirectionPduProcessingFailClosed(
+        IMsRdpExtendedSettings extended,
+        RollingDiagnosticLogger? diagnosticLogger = null)
+    {
+        ArgumentNullException.ThrowIfNull(extended);
+
+        try
+        {
+            object? corePropsObj = extended.GetProperty(new BinaryString("CoreProperties"));
+            if (corePropsObj is null
+                || !MSTSCLibExtensions.TryGetInterface(corePropsObj, out IMsRdpExtendedSettings? coreProperties)
+                || coreProperties is null)
+            {
+                throw new InvalidOperationException(
+                    "RDP CoreProperties interface is unavailable on mstscax; refusing to connect because Server Redirection PDU processing cannot be disabled.");
+            }
+
+            coreProperties.SetProperty(new BinaryString("EnableServerRedirectionPduProcessing"), false);
+            object? readback = coreProperties.GetProperty(new BinaryString("EnableServerRedirectionPduProcessing"));
+            bool stillEnabled = readback is null || Convert.ToBoolean(readback, CultureInfo.InvariantCulture);
+            if (stillEnabled)
+            {
+                throw new InvalidOperationException(
+                    "RDP CoreProperties.EnableServerRedirectionPduProcessing readback did not confirm false; refusing to connect.");
+            }
+        }
+        catch (Exception ex) when (ex is COMException or InvalidCastException or FormatException or NotSupportedException)
+        {
+            diagnosticLogger?.Error(
+                "RailSession",
+                "Failed to disable CoreProperties.EnableServerRedirectionPduProcessing on mstscax; refusing to connect.",
+                ex);
+            throw new InvalidOperationException(
+                $"Failed to disable RDP Server Redirection PDU processing on mstscax: {ex.Message}",
+                ex);
+        }
     }
 
     private static bool TryEnableManualClipboardSyncFailClosed(

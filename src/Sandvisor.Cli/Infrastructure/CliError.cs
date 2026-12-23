@@ -162,6 +162,15 @@ internal sealed class CliException : Exception
             return ElevationRequired(response.ErrorMessage, command: command);
         }
 
+        if (string.Equals(code, IpcErrorCodes.GuestElevationRequired, StringComparison.OrdinalIgnoreCase))
+        {
+            return PreconditionFailed(
+                IpcErrorCodes.GuestElevationRequired,
+                rawMessage,
+                hint: "Re-run 'sandvisor-cli gui launch' with --elevated to launch an elevated process inside the sandbox.",
+                command: command);
+        }
+
         if (string.Equals(code, IpcErrorCodes.UnauthorizedClient, StringComparison.OrdinalIgnoreCase))
         {
             string msg = string.IsNullOrWhiteSpace(response.ErrorMessage)

@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Win32.SafeHandles;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
@@ -186,9 +187,8 @@ internal sealed class SandboxExecCoordinator
                 using (var firstFrameCts = CancellationTokenSource.CreateLinkedTokenSource(execScope.Token))
                 {
                     firstFrameCts.CancelAfter(s_execHandshakeTimeout);
-                    firstFrame = await IpcFraming.ReceiveAsync(
+                    firstFrame = await ReceiveValidatedGuestExecFrameAsync(
                         guestStream,
-                        SandvisorIpcJsonContext.Default.ExecStreamFrame,
                         firstFrameCts.Token).ConfigureAwait(false);
                 }
 
@@ -205,11 +205,15 @@ internal sealed class SandboxExecCoordinator
 
                 if (string.Equals(firstFrame.Type, ExecStreamFrameTypes.Error, StringComparison.OrdinalIgnoreCase))
                 {
+                    string safeErrorCode = GuestControlClient.SanitizeGuestErrorCode(firstFrame.ErrorCode, "ExecStartFailed")!;
+                    string safeErrorMessage = firstFrame.ErrorMessage is { Length: > 512 }
+                        ? firstFrame.ErrorMessage[..512]
+                        : firstFrame.ErrorMessage ?? "Failed to start command inside sandbox.";
                     await SendHandshakeFailureAsync(
                         clientPipe,
                         requestId,
-                        firstFrame.ErrorCode ?? "ExecStartFailed",
-                        firstFrame.ErrorMessage ?? "Failed to start command inside sandbox.",
+                        safeErrorCode,
+                        safeErrorMessage,
                         cancellationToken).ConfigureAwait(false);
                     return;
                 }
@@ -410,7 +414,7 @@ internal sealed class SandboxExecCoordinator
 
             if (!guestResp.Success || guestResp.ExecJobResult is null)
             {
-                string errCode = guestResp.ErrorCode ?? IpcErrorCodes.PreconditionFailed;
+                string errCode = GuestControlClient.SanitizeGuestErrorCode(guestResp.ErrorCode, IpcErrorCodes.PreconditionFailed)!;
                 string errMsg = guestResp.ErrorMessage
                     ?? (errCode == IpcErrorCodes.NotFound
                         ? SandvisorLocalizer.Format("ServiceErr.ExecJobNotFound", jobReq.ExecutionId ?? string.Empty, session.Name)
@@ -676,7 +680,7 @@ internal sealed class SandboxExecCoordinator
                 requestId,
                 Success: false,
                 ErrorMessage: inspectResp.ErrorMessage ?? SandvisorLocalizer.Format("ServiceErr.CopyGuestPathBlocked", copyReq.DestinationPath),
-                ErrorCode: inspectResp.ErrorCode ?? IpcErrorCodes.AccessDenied);
+                ErrorCode: GuestControlClient.SanitizeGuestErrorCode(inspectResp.ErrorCode, IpcErrorCodes.AccessDenied));
         }
 
         GuestPathInspectResult guestDestInspect = inspectResp.PathInspect;
@@ -920,7 +924,8 @@ internal sealed class SandboxExecCoordinator
 
                         prepResp = await GuestControlClient.ReceiveGuestResponseAsync(
                             guestStream,
-                            prepTimeoutCts.Token).ConfigureAwait(false);
+                            prepTimeoutCts.Token,
+                            GuestControlCommands.PrepareDirectoryCopy).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
                     {
@@ -932,7 +937,7 @@ internal sealed class SandboxExecCoordinator
                     if (prepResp is null || !prepResp.Success)
                     {
                         throw new GuestControlErrorException(
-                            prepResp?.ErrorCode ?? IpcErrorCodes.PreconditionFailed,
+                            GuestControlClient.SanitizeGuestErrorCode(prepResp?.ErrorCode, IpcErrorCodes.PreconditionFailed),
                             prepResp?.ErrorMessage ?? $"Failed to prepare sandbox directory '{guestRootPath}'.");
                     }
 
@@ -1102,7 +1107,7 @@ internal sealed class SandboxExecCoordinator
                 requestId,
                 Success: false,
                 ErrorMessage: inspectResp.ErrorMessage ?? SandvisorLocalizer.Format("ServiceErr.CopyGuestPathBlocked", copyReq.SourcePath),
-                ErrorCode: inspectResp.ErrorCode ?? IpcErrorCodes.AccessDenied);
+                ErrorCode: GuestControlClient.SanitizeGuestErrorCode(inspectResp.ErrorCode, IpcErrorCodes.AccessDenied));
         }
 
         GuestPathInspectResult guestSource = inspectResp.PathInspect;
@@ -1276,6 +1281,7 @@ internal sealed class SandboxExecCoordinator
 
         string[] validatedRelPaths = new string[entries.Count];
         var seenNormalizedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var plannedRelativeDirectories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         long estimatedTotalBytes = 0;
         for (int i = 0; i < entries.Count; i++)
         {
@@ -1283,10 +1289,21 @@ internal sealed class SandboxExecCoordinator
             string safeRel = ValidateRelativeEntryPath(entry.RelativePath);
             if (!seenNormalizedPaths.Add(safeRel))
             {
-                throw new UnauthorizedAccessException($"Guest directory listing contains duplicate entry '{entry.RelativePath}'.");
+                throw new UnauthorizedAccessException($"Guest directory listing contains duplicate entry '{FormatPathForError(entry.RelativePath)}'.");
             }
 
             validatedRelPaths[i] = safeRel;
+
+            // Track every unique directory (and intermediate parent directory) this copy would create
+            // so 10,000 entries at depth 64 cannot amplify into ~640,000 host directories.
+            if (!TryRecordPlannedDirectories(safeRel, entry.IsDirectory, plannedRelativeDirectories, MaxCopyEntries))
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: $"Sandbox directory '{expectedGuestSource}' exceeds maximum created directory limit ({MaxCopyEntries} directories).",
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
+            }
 
             if (!entry.IsDirectory)
             {
@@ -1295,7 +1312,7 @@ internal sealed class SandboxExecCoordinator
                     return new IpcResponse(
                         requestId,
                         Success: false,
-                        ErrorMessage: $"Sandbox reported an invalid negative file size for '{entry.RelativePath}'.",
+                        ErrorMessage: $"Sandbox reported an invalid negative file size for '{FormatPathForError(entry.RelativePath)}'.",
                         ErrorCode: IpcErrorCodes.PreconditionFailed);
                 }
 
@@ -1386,6 +1403,13 @@ internal sealed class SandboxExecCoordinator
                         ValidateContainedHostWriteTarget);
                     ValidateContainedHostWriteTarget(createdDir);
                     totalDirsCreated += createdCount;
+                    if (totalDirsCreated > MaxCopyEntries + 1)
+                    {
+                        throw new GuestControlErrorException(
+                            IpcErrorCodes.PreconditionFailed,
+                            $"Sandbox directory '{expectedGuestSource}' exceeded maximum created directory limit ({MaxCopyEntries}).");
+                    }
+
                     continue;
                 }
 
@@ -1404,6 +1428,12 @@ internal sealed class SandboxExecCoordinator
                     ValidateContainedHostWriteTarget,
                     callerPrimaryToken);
                 totalDirsCreated += fileSession.DirectoriesCreated;
+                if (totalDirsCreated > MaxCopyEntries + 1)
+                {
+                    throw new GuestControlErrorException(
+                        IpcErrorCodes.PreconditionFailed,
+                        $"Sandbox directory '{expectedGuestSource}' exceeded maximum created directory limit ({MaxCopyEntries}).");
+                }
 
                 string guestEntryPath = Path.Combine(expectedGuestSource, safeRel);
                 (long readBytes, _) = await _guestControlClient.ReadGuestFileOverStreamWithGuardsAsync(
@@ -1830,11 +1860,19 @@ internal sealed class SandboxExecCoordinator
             : fullPath;
     }
 
+    internal const int MaxRelativeEntryPathChars = 4096;
+
     internal static string ValidateRelativeEntryPath(string relativePath)
     {
         if (string.IsNullOrWhiteSpace(relativePath))
         {
             throw new UnauthorizedAccessException("Guest directory entry path cannot be empty.");
+        }
+
+        if (relativePath.Length > MaxRelativeEntryPathChars)
+        {
+            throw new UnauthorizedAccessException(
+                $"Guest directory entry '{FormatPathForError(relativePath)}' exceeds maximum allowed path length ({MaxRelativeEntryPathChars} characters).");
         }
 
         string normalized = relativePath.Replace('/', '\\');
@@ -1844,21 +1882,66 @@ internal sealed class SandboxExecCoordinator
             || normalized.Contains(':', StringComparison.Ordinal)
             || normalized.Contains('\0', StringComparison.Ordinal))
         {
-            throw new UnauthorizedAccessException($"Guest directory entry '{relativePath}' is invalid.");
+            throw new UnauthorizedAccessException($"Guest directory entry '{FormatPathForError(relativePath)}' is invalid.");
         }
 
-        string[] parts = normalized.Split('\\', StringSplitOptions.RemoveEmptyEntries);
+        string[] parts = normalized.Split('\\', MaxCopyDepth + 2, StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length == 0 || parts.Length > MaxCopyDepth)
         {
-            throw new UnauthorizedAccessException($"Guest directory entry '{relativePath}' exceeds allowed depth ({MaxCopyDepth}).");
+            throw new UnauthorizedAccessException(
+                $"Guest directory entry '{FormatPathForError(relativePath)}' exceeds allowed depth ({MaxCopyDepth}).");
         }
 
+        string safePreview = FormatPathForError(relativePath);
         for (int i = 0; i < parts.Length; i++)
         {
-            ValidateSafeSinglePathSegment(parts[i], relativePath);
+            ValidateSafeSinglePathSegment(parts[i], safePreview);
         }
 
         return string.Join('\\', parts);
+    }
+
+    internal static bool TryRecordPlannedDirectories(
+        string normalizedRelativePath,
+        bool isDirectory,
+        HashSet<string> plannedDirectories,
+        int maxDirectories)
+    {
+        string? dirPath = isDirectory
+            ? normalizedRelativePath
+            : Path.GetDirectoryName(normalizedRelativePath);
+
+        while (!string.IsNullOrEmpty(dirPath))
+        {
+            if (!plannedDirectories.Add(dirPath))
+            {
+                // All ancestor prefixes of an already-recorded directory are already recorded.
+                break;
+            }
+
+            if (plannedDirectories.Count > maxDirectories)
+            {
+                return false;
+            }
+
+            dirPath = Path.GetDirectoryName(dirPath);
+        }
+
+        return true;
+    }
+
+    private static string FormatPathForError(string path)
+    {
+        const int MaxPreviewChars = 128;
+        if (string.IsNullOrEmpty(path))
+        {
+            return string.Empty;
+        }
+
+        string snippet = path.Length <= MaxPreviewChars
+            ? path
+            : string.Concat(path.AsSpan(0, MaxPreviewChars), "...[truncated]");
+        return DiagnosticExceptionFormatter.SanitizeInlineText(snippet);
     }
 
     internal static void ValidateSafeSinglePathSegment(string segment, string originalPathForError)
@@ -1958,6 +2041,18 @@ internal sealed class SandboxExecCoordinator
         return string.Create(CultureInfo.InvariantCulture, $"{bytes} B");
     }
 
+    private const int MaxGuestExecStreamFrameBytes = 256 * 1024;
+
+    internal static ValueTask<ExecStreamFrame?> ReceiveValidatedGuestExecFrameAsync(
+        Stream guestStream,
+        CancellationToken cancellationToken) =>
+        IpcFraming.ReceiveValidatedAsync(
+            guestStream,
+            SandvisorIpcJsonContext.Default.ExecStreamFrame,
+            maxFrameSizeBytes: MaxGuestExecStreamFrameBytes,
+            payloadValidator: static payload => GuestControlClient.ValidateGuestControlResponseJson(payload, command: null),
+            cancellationToken);
+
     private static async Task RelayGuestToClientAsync(
         Stream guestStream,
         Stream clientPipe,
@@ -1968,14 +2063,26 @@ internal sealed class SandboxExecCoordinator
         {
             while (!relayToken.IsCancellationRequested)
             {
-                ExecStreamFrame? frame = await IpcFraming.ReceiveAsync(
+                ExecStreamFrame? frame = await ReceiveValidatedGuestExecFrameAsync(
                     guestStream,
-                    SandvisorIpcJsonContext.Default.ExecStreamFrame,
                     relayToken).ConfigureAwait(false);
 
                 if (frame is null)
                 {
                     break;
+                }
+
+                if (string.Equals(frame.Type, ExecStreamFrameTypes.Error, StringComparison.OrdinalIgnoreCase))
+                {
+                    string safeCode = GuestControlClient.SanitizeGuestErrorCode(frame.ErrorCode, "ExecFailed")!;
+                    string? safeMessage = frame.ErrorMessage is { Length: > 512 }
+                        ? frame.ErrorMessage[..512]
+                        : frame.ErrorMessage;
+                    frame = frame with
+                    {
+                        ErrorCode = safeCode,
+                        ErrorMessage = safeMessage,
+                    };
                 }
 
                 await SendFrameSerializedAsync(clientPipe, clientWriteLock, frame, relayToken).ConfigureAwait(false);

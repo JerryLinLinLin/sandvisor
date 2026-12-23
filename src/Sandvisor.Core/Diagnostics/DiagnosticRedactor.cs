@@ -108,6 +108,10 @@ public sealed partial class DiagnosticRedactor
         "DEFAULT",
     };
 
+    private const int RegexTimeoutMilliseconds = 500;
+    private const int MaxSinglePassRedactionChars = 16_384;
+    private static readonly TimeSpan s_regexTimeout = TimeSpan.FromMilliseconds(RegexTimeoutMilliseconds);
+
     private readonly byte[] _hmacKey;
     private readonly string? _machineName;
     private readonly Regex? _machineNameRegex;
@@ -125,10 +129,12 @@ public sealed partial class DiagnosticRedactor
             string escaped = Regex.Escape(candidateMachine);
             _machineQualifiedUserRegex = new Regex(
                 $@"(?i)(?:(?<![A-Za-z0-9_])|(?<=(?-i:\\u(?:002[27]|003[CcEe]|000[AaDd])|\\[nrt]))){escaped}(?:(?<sep>\\\\\\\\)(?!(?-i:u(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe])))(?<user>(?:(?-i:\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{{4}}|(?:'|(?-i:\\\\?u)0027)(?=[^\s\\""',;}}\]\r\n<>=]|(?-i:\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{{4}})|[^\s\\""',;}}\]\r\n<>=])+)|(?<sep>\\\\)(?!(?-i:u(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe])))(?<user>(?:(?-i:\\u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{{4}}|(?:'|(?-i:\\u)0027)(?=[^\s\\""',;}}\]\r\n<>=]|(?-i:\\u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{{4}})|[^\s\\""',;}}\]\r\n<>=])+)|(?<sep>\\)(?!(?-i:u(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe])))(?<user>(?:'(?=[^\s\\""',;}}\]\r\n<>=])|[^\s\\""',;}}\]\r\n<>=])+))",
-                RegexOptions.CultureInvariant);
+                RegexOptions.CultureInvariant,
+                s_regexTimeout);
             _machineNameRegex = new Regex(
                 $@"(?i)(?:(?<![A-Za-z0-9_-])|(?<=(?-i:\\u(?:002[27]|003[CcEe]|000[AaDd])|\\[nrt]))){escaped}(?![A-Za-z0-9_-])",
-                RegexOptions.CultureInvariant);
+                RegexOptions.CultureInvariant,
+                s_regexTimeout);
         }
     }
 
@@ -141,50 +147,180 @@ public sealed partial class DiagnosticRedactor
             return text;
         }
 
+        if (text.Length <= MaxSinglePassRedactionChars)
+        {
+            return RedactChunk(text);
+        }
+
+        // Chunk very large single lines/payloads along natural delimiters so backtracking
+        // regex passes never spend quadratic CPU time on a guest-crafted multi-megabyte line.
+        var output = new StringBuilder(text.Length);
+        int offset = 0;
+        while (offset < text.Length)
+        {
+            int remaining = text.Length - offset;
+            int chunkLen = Math.Min(remaining, MaxSinglePassRedactionChars);
+            if (offset + chunkLen < text.Length)
+            {
+                int splitAt = FindSafeChunkSplitIndex(text, offset, chunkLen);
+                if (splitAt > offset)
+                {
+                    chunkLen = splitAt - offset;
+                }
+            }
+
+            output.Append(RedactChunk(text.Substring(offset, chunkLen)));
+            offset += chunkLen;
+        }
+
+        return output.ToString();
+    }
+
+    private static int FindSafeChunkSplitIndex(string text, int offset, int maxLen)
+    {
+        int end = offset + maxLen;
+        int minSplit = offset + (maxLen / 2);
+
+        // Pass 1: Prefer splitting strictly on a line boundary so multi-line files
+        // (state-redacted.json, event-logs.txt, environment.txt) never sever a key/value
+        // secret (e.g., "protectedPasswordBase64": "...") across chunk boundaries.
+        for (int i = end - 1; i >= minSplit; i--)
+        {
+            if (text[i] is '\n' or '\r')
+            {
+                return i + 1;
+            }
+        }
+
+        // Pass 2 (giant single line without newlines): split on delimiters while avoiding
+        // immediately splitting right after ':', '=', or auth scheme keywords.
+        for (int i = end - 1; i >= minSplit; i--)
+        {
+            char c = text[i];
+            if (c is ',' or ';')
+            {
+                return i + 1;
+            }
+
+            if (c is ' ' or '\t')
+            {
+                int prev = i - 1;
+                while (prev >= offset && text[prev] is ' ' or '\t')
+                {
+                    prev--;
+                }
+
+                if (prev >= offset && text[prev] is ':' or '=')
+                {
+                    continue;
+                }
+
+                ReadOnlySpan<char> prefixSpan = text.AsSpan(offset, Math.Max(0, prev - offset + 1));
+                if (prefixSpan.EndsWith("Bearer", StringComparison.OrdinalIgnoreCase)
+                    || prefixSpan.EndsWith("Basic", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                return i + 1;
+            }
+        }
+
+        return end;
+    }
+
+    private static string SafeRegexReplace(Regex regex, string input, MatchEvaluator evaluator)
+    {
+        try
+        {
+            return regex.Replace(input, evaluator);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return input;
+        }
+    }
+
+    private static string SafeRegexReplace(Regex regex, string input, string replacement)
+    {
+        try
+        {
+            return regex.Replace(input, replacement);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return input;
+        }
+    }
+
+    private string RedactChunk(string text)
+    {
         string result = text;
-        result = ProtectedPasswordJsonRegex().Replace(
+        result = SafeRegexReplace(
+            ProtectedPasswordJsonRegex(),
             result,
             static m => $"{m.Groups["prefix"].Value}{RedactedSecretPlaceholder}{m.Groups["end"].Value}");
-        result = EscapedProtectedPasswordJsonRegex().Replace(
+        result = SafeRegexReplace(
+            EscapedProtectedPasswordJsonRegex(),
             result,
             static m => $"{m.Groups["prefix"].Value}{RedactedSecretPlaceholder}{m.Groups["end"].Value}");
-        result = AuthorizationHeaderRegex().Replace(
+        result = SafeRegexReplace(
+            AuthorizationHeaderRegex(),
             result,
             static m => $"{m.Groups["prefix"].Value}{RedactedSecretPlaceholder}");
-        result = UrlCredentialsRegex().Replace(
+        result = SafeRegexReplace(
+            UrlCredentialsRegex(),
             result,
             static m => $"{m.Groups["scheme"].Value}{RedactedSecretPlaceholder}:{RedactedSecretPlaceholder}@");
-        result = UserProfileWithTrailingSeparatorRegex().Replace(result, ReplaceUserProfileMatch);
-        result = DoubleQuotedUserProfileAtBoundaryRegex().Replace(result, ReplaceUserProfileMatch);
-        result = SingleQuotedUserProfileAtBoundaryRegex().Replace(result, ReplaceUserProfileMatch);
-        result = EscapedQuotedUserProfileAtBoundaryRegex().Replace(result, ReplaceUserProfileMatch);
-        result = UserProfileAtBoundaryRegex().Replace(result, ReplaceUserProfileMatch);
-        result = DomainUserSidRegex().Replace(result, ReplaceSidMatch);
-        result = JsonUncPathRegex().Replace(result, ReplaceUncMatch);
-        result = UncPathRegex().Replace(result, ReplaceUncMatch);
-        result = ReplaceKeyValueUserPass(DoubleQuotedKeyValueUserRegex(), result, trimControlTail: false);
-        result = ReplaceKeyValueUserPass(EscapedKeyValueUserRegex(), result, trimControlTail: false);
-        result = ReplaceKeyValueUserPass(SingleQuotedKeyValueUserRegex(), result, trimControlTail: false);
-        result = ReplaceKeyValueUserPass(UnquotedKeyValueUserRegex(), result, trimControlTail: true);
-        result = DoubleQuotedKeyValueHostRegex().Replace(result, ReplaceKeyValueHostMatch);
-        result = EscapedKeyValueHostRegex().Replace(result, ReplaceKeyValueHostMatch);
-        result = SingleQuotedKeyValueHostRegex().Replace(result, ReplaceKeyValueHostMatch);
-        result = UnquotedKeyValueHostRegex().Replace(result, ReplaceKeyValueHostMatch);
-        result = XmlComputerElementRegex().Replace(result, ReplaceXmlComputerMatch);
-        result = EmailUpnRegex().Replace(result, ReplaceEmailMatch);
+        result = SafeRegexReplace(UserProfileWithTrailingSeparatorRegex(), result, ReplaceUserProfileMatch);
+        result = SafeRegexReplace(DoubleQuotedUserProfileAtBoundaryRegex(), result, ReplaceUserProfileMatch);
+        result = SafeRegexReplace(SingleQuotedUserProfileAtBoundaryRegex(), result, ReplaceUserProfileMatch);
+        result = SafeRegexReplace(EscapedQuotedUserProfileAtBoundaryRegex(), result, ReplaceUserProfileMatch);
+        result = SafeRegexReplace(UserProfileAtBoundaryRegex(), result, ReplaceUserProfileMatch);
+        result = SafeRegexReplace(DomainUserSidRegex(), result, ReplaceSidMatch);
+        result = SafeRegexReplace(JsonUncPathRegex(), result, ReplaceUncMatch);
+        result = SafeRegexReplace(UncPathRegex(), result, ReplaceUncMatch);
+        result = SafeReplaceKeyValueUserPass(DoubleQuotedKeyValueUserRegex(), result, trimControlTail: false);
+        result = SafeReplaceKeyValueUserPass(EscapedKeyValueUserRegex(), result, trimControlTail: false);
+        result = SafeReplaceKeyValueUserPass(SingleQuotedKeyValueUserRegex(), result, trimControlTail: false);
+        result = SafeReplaceKeyValueUserPass(UnquotedKeyValueUserRegex(), result, trimControlTail: true);
+        result = SafeRegexReplace(DoubleQuotedKeyValueHostRegex(), result, ReplaceKeyValueHostMatch);
+        result = SafeRegexReplace(EscapedKeyValueHostRegex(), result, ReplaceKeyValueHostMatch);
+        result = SafeRegexReplace(SingleQuotedKeyValueHostRegex(), result, ReplaceKeyValueHostMatch);
+        result = SafeRegexReplace(UnquotedKeyValueHostRegex(), result, ReplaceKeyValueHostMatch);
+        result = SafeRegexReplace(XmlComputerElementRegex(), result, ReplaceXmlComputerMatch);
+        result = SafeRegexReplace(EmailUpnRegex(), result, ReplaceEmailMatch);
 
         if (_machineQualifiedUserRegex is not null && _machineName is not null)
         {
-            result = ReplaceMachineQualifiedUserPass(_machineQualifiedUserRegex, result);
+            try
+            {
+                result = ReplaceMachineQualifiedUserPass(_machineQualifiedUserRegex, result);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+            }
         }
 
         if (_machineNameRegex is not null && _machineName is not null)
         {
             string hostToken = FormatToken("HOST", _machineName);
-            result = _machineNameRegex.Replace(result, hostToken);
+            result = SafeRegexReplace(_machineNameRegex, result, hostToken);
         }
 
         return result;
+    }
+
+    private string SafeReplaceKeyValueUserPass(Regex regex, string sourceText, bool trimControlTail)
+    {
+        try
+        {
+            return ReplaceKeyValueUserPass(regex, sourceText, trimControlTail);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return sourceText;
+        }
     }
 
     public async Task WriteRedactedTextEntryAsync(
@@ -945,69 +1081,69 @@ public sealed partial class DiagnosticRedactor
         return skipped;
     }
 
-    [GeneratedRegex("(?<prefix>\"protectedPasswordBase64\"[ \\t]*:[ \\t]*\")(?:\\\\.|[^\"\\\\\\r\\n])*(?<end>\")", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?<prefix>\"protectedPasswordBase64\"[ \\t]*:[ \\t]*\")(?:\\\\.|[^\"\\\\\\r\\n])*(?<end>\")", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
     private static partial Regex ProtectedPasswordJsonRegex();
 
-    [GeneratedRegex("(?<prefix>(?:\\\\u0022|\\\\\")protectedPasswordBase64(?:\\\\u0022|\\\\\")[ \\t]*:[ \\t]*(?<q>\\\\u0022|\\\\\"))(?:(?!\\k<q>)[^\\r\\n])*(?<end>\\k<q>)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?<prefix>(?:\\\\u0022|\\\\\")protectedPasswordBase64(?:\\\\u0022|\\\\\")[ \\t]*:[ \\t]*(?<q>\\\\u0022|\\\\\"))(?:(?!\\k<q>)[^\\r\\n])*(?<end>\\k<q>)", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
     private static partial Regex EscapedProtectedPasswordJsonRegex();
 
-    [GeneratedRegex("(?i)(?<prefix>\\bAuthorization[ \\t]*:[ \\t]*(?:Bearer|Basic)[ \\t]+)[^\\s\"',;}\\]\\\\]+", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?<prefix>\\bAuthorization[ \\t]*:[ \\t]*(?:Bearer|Basic)[ \\t]+)[^\\s\"',;}\\]\\\\]+", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
     private static partial Regex AuthorizationHeaderRegex();
 
-    [GeneratedRegex("(?i)\\b(?<scheme>(?:https?|ftp|rdp|socks5?)://)[^/\\s:@\"'\\\\]+:[^/\\s@\"'\\\\]+@", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)\\b(?<scheme>(?:https?|ftp|rdp|socks5?)://)[^/\\s:@\"'\\\\]+:[^/\\s@\"'\\\\]+@", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
     private static partial Regex UrlCredentialsRegex();
 
-    [GeneratedRegex("(?i)(?:(?<prefix>(?:[A-Za-z]:)?\\\\\\\\\\\\\\\\Users\\\\\\\\\\\\\\\\)(?<user>(?:(?-i:\\\\\\\\?u)(?!(?:0022|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\\\\/\"\\r\\n<>|:*?])+?)(?<suffix>\\\\\\\\\\\\\\\\)|(?<prefix>(?:[A-Za-z]:)?\\\\\\\\Users\\\\\\\\)(?<user>(?:(?-i:\\\\u)(?!(?:0022|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\\\\/\"\\r\\n<>|:*?])+?)(?<suffix>\\\\\\\\)|(?<prefix>(?:[A-Za-z]:)?/Users/)(?<user>(?:(?-i:\\\\\\\\?u)(?!(?:0022|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\\\\/\"\\r\\n<>|:*?])+?)(?<suffix>/)|(?<prefix>(?:[A-Za-z]:)?(?:\\\\|/)Users(?:\\\\|/))(?<user>[^\\\\/\"\\r\\n<>|:*?]+?)(?<suffix>\\\\|/))", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?:(?<prefix>(?:[A-Za-z]:)?\\\\\\\\\\\\\\\\Users\\\\\\\\\\\\\\\\)(?<user>(?:(?-i:\\\\\\\\?u)(?!(?:0022|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\\\\/\"\\r\\n<>|:*?])+?)(?<suffix>\\\\\\\\\\\\\\\\)|(?<prefix>(?:[A-Za-z]:)?\\\\\\\\Users\\\\\\\\)(?<user>(?:(?-i:\\\\u)(?!(?:0022|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\\\\/\"\\r\\n<>|:*?])+?)(?<suffix>\\\\\\\\)|(?<prefix>(?:[A-Za-z]:)?/Users/)(?<user>(?:(?-i:\\\\\\\\?u)(?!(?:0022|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\\\\/\"\\r\\n<>|:*?])+?)(?<suffix>/)|(?<prefix>(?:[A-Za-z]:)?(?:\\\\|/)Users(?:\\\\|/))(?<user>[^\\\\/\"\\r\\n<>|:*?]+?)(?<suffix>\\\\|/))", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
     private static partial Regex UserProfileWithTrailingSeparatorRegex();
 
-    [GeneratedRegex("(?i)(?:(?<prefix>\"(?:[A-Za-z]:)?\\\\\\\\\\\\\\\\Users\\\\\\\\\\\\\\\\)(?<user>(?:(?-i:\\\\\\\\?u)(?!(?:0022|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\\\\/\"\\r\\n<>|:*?])+?)(?<suffix>\")|(?<prefix>\"(?:[A-Za-z]:)?(?:\\\\\\\\|/)Users(?:\\\\\\\\|/))(?<user>(?:(?-i:\\\\u)(?!(?:0022|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\\\\/\"\\r\\n<>|:*?])+?)(?<suffix>\")|(?<prefix>\"(?:[A-Za-z]:)?(?:\\\\|/)Users(?:\\\\|/))(?<user>[^\\\\/\"\\r\\n<>|:*?]+?)(?<suffix>\"))", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?:(?<prefix>\"(?:[A-Za-z]:)?\\\\\\\\\\\\\\\\Users\\\\\\\\\\\\\\\\)(?<user>(?:(?-i:\\\\\\\\?u)(?!(?:0022|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\\\\/\"\\r\\n<>|:*?])+?)(?<suffix>\")|(?<prefix>\"(?:[A-Za-z]:)?(?:\\\\\\\\|/)Users(?:\\\\\\\\|/))(?<user>(?:(?-i:\\\\u)(?!(?:0022|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\\\\/\"\\r\\n<>|:*?])+?)(?<suffix>\")|(?<prefix>\"(?:[A-Za-z]:)?(?:\\\\|/)Users(?:\\\\|/))(?<user>[^\\\\/\"\\r\\n<>|:*?]+?)(?<suffix>\"))", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
     private static partial Regex DoubleQuotedUserProfileAtBoundaryRegex();
 
-    [GeneratedRegex("(?i)(?<prefix>(?<q>'|(?-i:\\\\\\\\?u)0027)(?:[A-Za-z]:)?(?:\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\|/)Users(?:\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\|/))(?<user>(?:(?!\\k<q>)(?:(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\\\\/\"'\\r\\n<>|:*?]))+?)(?<suffix>\\k<q>)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?<prefix>(?<q>'|(?-i:\\\\\\\\?u)0027)(?:[A-Za-z]:)?(?:\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\|/)Users(?:\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\|/))(?<user>(?:(?!\\k<q>)(?:(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\\\\/\"'\\r\\n<>|:*?]))+?)(?<suffix>\\k<q>)", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
     private static partial Regex SingleQuotedUserProfileAtBoundaryRegex();
 
-    [GeneratedRegex("(?i)(?<prefix>(?<q>(?-i:\\\\\\\\?u)0022|\\\\\")(?:[A-Za-z]:)?(?:\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\|/)Users(?:\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\|/))(?<user>(?:(?!\\k<q>)(?:(?-i:\\\\\\\\?u)(?!(?:0022|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\\\\/\"\\r\\n<>|:*?]))+?)(?<suffix>\\k<q>)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?<prefix>(?<q>(?-i:\\\\\\\\?u)0022|\\\\\")(?:[A-Za-z]:)?(?:\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\|/)Users(?:\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\|/))(?<user>(?:(?!\\k<q>)(?:(?-i:\\\\\\\\?u)(?!(?:0022|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\\\\/\"\\r\\n<>|:*?]))+?)(?<suffix>\\k<q>)", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
     private static partial Regex EscapedQuotedUserProfileAtBoundaryRegex();
 
-    [GeneratedRegex("(?i)(?:(?<prefix>(?:[A-Za-z]:)?\\\\\\\\\\\\\\\\Users\\\\\\\\\\\\\\\\)(?<user>(?:(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|(?:'|(?-i:\\\\\\\\?u)0027)(?=[^\\\\/\"'\\r\\n<>|:*?\\s,;\\)\\]]|(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4})|[^\\\\/\"'\\r\\n<>|:*?\\s,;\\)\\]])+)|(?<prefix>(?:[A-Za-z]:)?(?:\\\\\\\\|/)Users(?:\\\\\\\\|/))(?<user>(?:(?-i:\\\\u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|(?:'|(?-i:\\\\u)0027)(?=[^\\\\/\"'\\r\\n<>|:*?\\s,;\\)\\]]|(?-i:\\\\u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4})|[^\\\\/\"'\\r\\n<>|:*?\\s,;\\)\\]])+)|(?<prefix>(?:[A-Za-z]:)?(?:\\\\|/)Users(?:\\\\|/))(?<user>(?:'(?=[^\\\\/\"'\\r\\n<>|:*?\\s,;\\)\\]])|[^\\\\/\"'\\r\\n<>|:*?\\s,;\\)\\]])+))(?=$|[\"'\\s,;\\)\\]]|\\\\\"|(?-i:\\\\\\\\?[nrt])|(?-i:\\\\\\\\?u)(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?:(?<prefix>(?:[A-Za-z]:)?\\\\\\\\\\\\\\\\Users\\\\\\\\\\\\\\\\)(?<user>(?:(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|(?:'|(?-i:\\\\\\\\?u)0027)(?=[^\\\\/\"'\\r\\n<>|:*?\\s,;\\)\\]]|(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4})|[^\\\\/\"'\\r\\n<>|:*?\\s,;\\)\\]])+)|(?<prefix>(?:[A-Za-z]:)?(?:\\\\\\\\|/)Users(?:\\\\\\\\|/))(?<user>(?:(?-i:\\\\u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|(?:'|(?-i:\\\\u)0027)(?=[^\\\\/\"'\\r\\n<>|:*?\\s,;\\)\\]]|(?-i:\\\\u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4})|[^\\\\/\"'\\r\\n<>|:*?\\s,;\\)\\]])+)|(?<prefix>(?:[A-Za-z]:)?(?:\\\\|/)Users(?:\\\\|/))(?<user>(?:'(?=[^\\\\/\"'\\r\\n<>|:*?\\s,;\\)\\]])|[^\\\\/\"'\\r\\n<>|:*?\\s,;\\)\\]])+))(?=$|[\"'\\s,;\\)\\]]|\\\\\"|(?-i:\\\\\\\\?[nrt])|(?-i:\\\\\\\\?u)(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
     private static partial Regex UserProfileAtBoundaryRegex();
 
-    [GeneratedRegex("(?i)\\bS-1-5-21-\\d+-\\d+-\\d+(?:-\\d+)?\\b", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)\\bS-1-5-21-\\d+-\\d+-\\d+(?:-\\d+)?\\b", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
     private static partial Regex DomainUserSidRegex();
 
-    [GeneratedRegex("(?<![\\\\/:A-Za-z0-9])(?<lead>\\\\\\\\\\\\\\\\)(?<host>[A-Za-z0-9][A-Za-z0-9._-]{0,62})(?<sep>\\\\\\\\)(?<share>[^\\\\/\"'\\r\\n<>|:*?\\s,;\\)\\]]+)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?<![\\\\/:A-Za-z0-9])(?<lead>\\\\\\\\\\\\\\\\)(?<host>[A-Za-z0-9][A-Za-z0-9._-]{0,62})(?<sep>\\\\\\\\)(?<share>[^\\\\/\"'\\r\\n<>|:*?\\s,;\\)\\]]+)", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
     private static partial Regex JsonUncPathRegex();
 
-    [GeneratedRegex("(?<![\\\\/:A-Za-z0-9])(?<lead>\\\\\\\\)(?!(?-i:u[0-9A-Fa-f]{4}))(?<host>[A-Za-z0-9][A-Za-z0-9._-]{0,62})(?<sep>\\\\)(?!(?-i:u[0-9A-Fa-f]{4})|\")(?<share>[^\\\\/\"'\\r\\n<>|:*?\\s,;\\)\\]]+)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?<![\\\\/:A-Za-z0-9])(?<lead>\\\\\\\\)(?!(?-i:u[0-9A-Fa-f]{4}))(?<host>[A-Za-z0-9][A-Za-z0-9._-]{0,62})(?<sep>\\\\)(?!(?-i:u[0-9A-Fa-f]{4})|\")(?<share>[^\\\\/\"'\\r\\n<>|:*?\\s,;\\)\\]]+)", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
     private static partial Regex UncPathRegex();
 
-    [GeneratedRegex("(?i)(?<key>(?:\\b|(?<=(?-i:\\\\u(?:002[27]|000[AaDd])|\\\\[nrt])))(?:UserName|Username|TargetUserName|SubjectUserName|AccountName)\"?[ \\t]*[=:][ \\t]*\")(?<val>(?:\\\\.|[^\"\\\\\\r\\n<>])+)(?=\")", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?<key>(?:\\b|(?<=(?-i:\\\\u(?:002[27]|000[AaDd])|\\\\[nrt])))(?:UserName|Username|TargetUserName|SubjectUserName|AccountName)\"?[ \\t]*[=:][ \\t]*\")(?<val>(?:\\\\.|[^\"\\\\\\r\\n<>])+)(?=\")", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
     private static partial Regex DoubleQuotedKeyValueUserRegex();
 
-    [GeneratedRegex("(?i)(?<key>(?:(?-i:\\\\\\\\?u)0022|\\\\\"|(?<!\\w)|(?<=(?-i:\\\\u(?:002[27]|000[AaDd])|\\\\[nrt])))(?:UserName|Username|TargetUserName|SubjectUserName|AccountName)(?:(?-i:\\\\\\\\?u)0022|\\\\\")?[ \\t]*[=:][ \\t]*(?<q>(?-i:\\\\\\\\?u)0022|\\\\\"))(?<val>(?:(?!\\k<q>)[^\\r\\n<>])+)(?=\\k<q>)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?<key>(?:(?-i:\\\\\\\\?u)0022|\\\\\"|(?<!\\w)|(?<=(?-i:\\\\u(?:002[27]|000[AaDd])|\\\\[nrt])))(?:UserName|Username|TargetUserName|SubjectUserName|AccountName)(?:(?-i:\\\\\\\\?u)0022|\\\\\")?[ \\t]*[=:][ \\t]*(?<q>(?-i:\\\\\\\\?u)0022|\\\\\"))(?<val>(?:(?!\\k<q>)[^\\r\\n<>])+)(?=\\k<q>)", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
     private static partial Regex EscapedKeyValueUserRegex();
 
-    [GeneratedRegex("(?i)(?<key>(?:\\b|(?<=(?-i:\\\\u(?:002[27]|000[AaDd])|\\\\[nrt])))(?:UserName|Username|TargetUserName|SubjectUserName|AccountName)(?:'|(?-i:\\\\\\\\?u)0027)?[ \\t]*[=:][ \\t]*(?<q>'|(?-i:\\\\\\\\?u)0027))(?<val>(?:(?!\\k<q>)[^'\\r\\n<>])+)(?=\\k<q>)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?<key>(?:\\b|(?<=(?-i:\\\\u(?:002[27]|000[AaDd])|\\\\[nrt])))(?:UserName|Username|TargetUserName|SubjectUserName|AccountName)(?:'|(?-i:\\\\\\\\?u)0027)?[ \\t]*[=:][ \\t]*(?<q>'|(?-i:\\\\\\\\?u)0027))(?<val>(?:(?!\\k<q>)[^'\\r\\n<>])+)(?=\\k<q>)", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
     private static partial Regex SingleQuotedKeyValueUserRegex();
 
-    [GeneratedRegex("(?i)(?<key>(?:\\b|(?<=(?-i:\\\\u(?:002[27]|000[AaDd])|\\\\[nrt])))(?:UserName|Username|TargetUserName|SubjectUserName|AccountName)[ \\t]*[=:][ \\t]*)(?!'|(?-i:\\\\\\\\?u)0027)(?<val>(?:NT AUTHORITY(?:\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\)(?!(?-i:u(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe])))(?:(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|(?:'|(?-i:\\\\\\\\?u)0027)(?=[^\"'\\\\\\s,;}\\]\\r\\n<>=]|(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4})|[^\"'\\\\\\s,;}\\]\\r\\n<>=])+|(?:(?:(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|(?:'|(?-i:\\\\\\\\?u)0027)(?=[^\"'\\\\\\s,;}\\]\\r\\n<>=]|(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4})|[^\"'\\\\\\s,;}\\]\\r\\n<>=])+)(?:(?:\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\)(?!(?-i:u(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe])))(?:(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|(?:'|(?-i:\\\\\\\\?u)0027)(?=[^\"'\\\\\\s,;}\\]\\r\\n<>=]|(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4})|[^\"'\\\\\\s,;}\\]\\r\\n<>=])+)*))", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?<key>(?:\\b|(?<=(?-i:\\\\u(?:002[27]|000[AaDd])|\\\\[nrt])))(?:UserName|Username|TargetUserName|SubjectUserName|AccountName)[ \\t]*[=:][ \\t]*)(?!'|(?-i:\\\\\\\\?u)0027)(?<val>(?:NT AUTHORITY(?:\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\)(?!(?-i:u(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe])))(?:(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|(?:'|(?-i:\\\\\\\\?u)0027)(?=[^\"'\\\\\\s,;}\\]\\r\\n<>=]|(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4})|[^\"'\\\\\\s,;}\\]\\r\\n<>=])+|(?:(?:(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|(?:'|(?-i:\\\\\\\\?u)0027)(?=[^\"'\\\\\\s,;}\\]\\r\\n<>=]|(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4})|[^\"'\\\\\\s,;}\\]\\r\\n<>=])+)(?:(?:\\\\\\\\\\\\\\\\|\\\\\\\\|\\\\)(?!(?-i:u(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe])))(?:(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|(?:'|(?-i:\\\\\\\\?u)0027)(?=[^\"'\\\\\\s,;}\\]\\r\\n<>=]|(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4})|[^\"'\\\\\\s,;}\\]\\r\\n<>=])+)*))", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
     private static partial Regex UnquotedKeyValueUserRegex();
 
-    [GeneratedRegex("(?i)(?<key>(?:\\b|(?<=(?-i:\\\\u(?:002[27]|000[AaDd])|\\\\[nrt])))(?:ComputerName|WorkstationName|TargetDomainName|SubjectDomainName)\"?[ \\t]*[=:][ \\t]*\")(?<val>(?:\\\\.|[^\"\\\\\\r\\n<>])+)(?=\")", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?<key>(?:\\b|(?<=(?-i:\\\\u(?:002[27]|000[AaDd])|\\\\[nrt])))(?:ComputerName|WorkstationName|TargetDomainName|SubjectDomainName)\"?[ \\t]*[=:][ \\t]*\")(?<val>(?:\\\\.|[^\"\\\\\\r\\n<>])+)(?=\")", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
     private static partial Regex DoubleQuotedKeyValueHostRegex();
 
-    [GeneratedRegex("(?i)(?<key>(?:(?-i:\\\\\\\\?u)0022|\\\\\"|(?<!\\w)|(?<=(?-i:\\\\u(?:002[27]|000[AaDd])|\\\\[nrt])))(?:ComputerName|WorkstationName|TargetDomainName|SubjectDomainName)(?:(?-i:\\\\\\\\?u)0022|\\\\\")?[ \\t]*[=:][ \\t]*(?<q>(?-i:\\\\\\\\?u)0022|\\\\\"))(?<val>(?:(?!\\k<q>)[^\\r\\n<>])+)(?=\\k<q>)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?<key>(?:(?-i:\\\\\\\\?u)0022|\\\\\"|(?<!\\w)|(?<=(?-i:\\\\u(?:002[27]|000[AaDd])|\\\\[nrt])))(?:ComputerName|WorkstationName|TargetDomainName|SubjectDomainName)(?:(?-i:\\\\\\\\?u)0022|\\\\\")?[ \\t]*[=:][ \\t]*(?<q>(?-i:\\\\\\\\?u)0022|\\\\\"))(?<val>(?:(?!\\k<q>)[^\\r\\n<>])+)(?=\\k<q>)", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
     private static partial Regex EscapedKeyValueHostRegex();
 
-    [GeneratedRegex("(?i)(?<key>(?:\\b|(?<=(?-i:\\\\u(?:002[27]|000[AaDd])|\\\\[nrt])))(?:ComputerName|WorkstationName|TargetDomainName|SubjectDomainName)(?:'|(?-i:\\\\\\\\?u)0027)?[ \\t]*[=:][ \\t]*(?<q>'|(?-i:\\\\\\\\?u)0027))(?<val>(?:(?!\\k<q>)[^'\\r\\n<>])+)(?=\\k<q>)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?<key>(?:\\b|(?<=(?-i:\\\\u(?:002[27]|000[AaDd])|\\\\[nrt])))(?:ComputerName|WorkstationName|TargetDomainName|SubjectDomainName)(?:'|(?-i:\\\\\\\\?u)0027)?[ \\t]*[=:][ \\t]*(?<q>'|(?-i:\\\\\\\\?u)0027))(?<val>(?:(?!\\k<q>)[^'\\r\\n<>])+)(?=\\k<q>)", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
     private static partial Regex SingleQuotedKeyValueHostRegex();
 
-    [GeneratedRegex("(?i)(?<key>(?:\\b|(?<=(?-i:\\\\u(?:002[27]|000[AaDd])|\\\\[nrt])))(?:ComputerName|WorkstationName|TargetDomainName|SubjectDomainName)[ \\t]*[=:][ \\t]*)(?!'|(?-i:\\\\\\\\?u)0027)(?<val>(?:(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\"'\\\\\\s,;}\\]\\r\\n<>])+)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)(?<key>(?:\\b|(?<=(?-i:\\\\u(?:002[27]|000[AaDd])|\\\\[nrt])))(?:ComputerName|WorkstationName|TargetDomainName|SubjectDomainName)[ \\t]*[=:][ \\t]*)(?!'|(?-i:\\\\\\\\?u)0027)(?<val>(?:(?-i:\\\\\\\\?u)(?!(?:0022|0027|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\"'\\\\\\s,;}\\]\\r\\n<>])+)", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
     private static partial Regex UnquotedKeyValueHostRegex();
 
-    [GeneratedRegex("<Computer>(?<host>[^<\\r\\n]+)</Computer>", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("<Computer>(?<host>[^<\\r\\n]+)</Computer>", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
     private static partial Regex XmlComputerElementRegex();
 
-    [GeneratedRegex("(?i)\\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,24}\\b", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("(?i)\\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,24}\\b", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
     private static partial Regex EmailUpnRegex();
 }

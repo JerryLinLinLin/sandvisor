@@ -199,11 +199,11 @@ internal static class GuiCommand
         EmitResponse(ctx, cmdName, result, r =>
         {
             ctx.Output.Stdout.WriteLine(
-                $"Sandbox: {r.SandboxName} ({r.SandboxId}) | Session: {r.SessionState} (id={r.SessionId?.ToString(CultureInfo.InvariantCulture) ?? "none"}, type={r.SessionType}, elevated={r.ElevatedHelper}, desktop={r.DesktopName ?? "n/a"}, dpi={r.DpiScale:0.##}x)");
+                $"Sandbox: {CliTextFormatter.SanitizeDisplay(r.SandboxName)} ({CliTextFormatter.SanitizeDisplay(r.SandboxId)}) | Session: {CliTextFormatter.SanitizeDisplay(r.SessionState)} (id={r.SessionId?.ToString(CultureInfo.InvariantCulture) ?? "none"}, type={CliTextFormatter.SanitizeDisplay(r.SessionType)}, elevated={r.ElevatedHelper}, desktop={CliTextFormatter.SanitizeDisplay(r.DesktopName ?? "n/a")}, dpi={r.DpiScale:0.##}x)");
             if (r.ForegroundWindow is not null)
             {
                 ctx.Output.Stdout.WriteLine(
-                    $"Foreground: 0x{r.ForegroundWindow.Hwnd:X} [{r.ForegroundWindow.ProcessName}] \"{r.ForegroundWindow.Title}\"");
+                    $"Foreground: 0x{r.ForegroundWindow.Hwnd:X} [{CliTextFormatter.SanitizeDisplay(r.ForegroundWindow.ProcessName)}] \"{CliTextFormatter.SanitizeDisplay(r.ForegroundWindow.Title)}\"");
             }
         });
         return CliExitCodes.Success;
@@ -244,7 +244,7 @@ internal static class GuiCommand
                 string fgMark = w.Foreground ? "*" : " ";
                 string minMark = w.Minimized ? " [minimized]" : string.Empty;
                 ctx.Output.Stdout.WriteLine(
-                    $"{fgMark} 0x{w.Hwnd:X8} pid={w.Pid,-6} [{w.ProcessName}] ({w.Rect.X},{w.Rect.Y} {w.Rect.Width}x{w.Rect.Height}){minMark} \"{w.Title}\"");
+                    $"{fgMark} 0x{w.Hwnd:X8} pid={w.Pid,-6} [{CliTextFormatter.SanitizeDisplay(w.ProcessName)}] ({w.Rect.X},{w.Rect.Y} {w.Rect.Width}x{w.Rect.Height}){minMark} \"{CliTextFormatter.SanitizeDisplay(w.Title)}\"");
             }
         });
         return CliExitCodes.Success;
@@ -339,7 +339,8 @@ internal static class GuiCommand
         EmitResponse(ctx, cmdName, result, r =>
         {
             string pidStr = r.LaunchedPid.HasValue ? $" (pid={r.LaunchedPid.Value})" : string.Empty;
-            ctx.Output.Stdout.WriteLine($"Launched '{r.ResolvedGuestPath ?? exe ?? file}' in sandbox '{r.SandboxName}'{pidStr}.");
+            ctx.Output.Stdout.WriteLine(
+                $"Launched '{CliTextFormatter.SanitizeDisplay(r.ResolvedGuestPath ?? exe ?? file)}' in sandbox '{CliTextFormatter.SanitizeDisplay(r.SandboxName)}'{pidStr}.");
         });
         return CliExitCodes.Success;
     }
@@ -412,11 +413,12 @@ internal static class GuiCommand
             result,
             renderHuman: r =>
             {
-                string trunc = r.Truncated ? $" [truncated: {r.TruncateReason}]" : string.Empty;
-                ctx.Output.Stdout.WriteLine($"Snapshot {r.SnapshotId}: {r.ElementCount} elements{trunc}");
+                string trunc = r.Truncated ? $" [truncated: {CliTextFormatter.SanitizeDisplay(r.TruncateReason)}]" : string.Empty;
+                ctx.Output.Stdout.WriteLine($"Snapshot {CliTextFormatter.SanitizeDisplay(r.SnapshotId)}: {r.ElementCount} elements{trunc}");
                 if (r.Screenshot?.SavedPath is not null)
                 {
-                    ctx.Output.Stdout.WriteLine($"Screenshot saved: {r.Screenshot.SavedPath} ({r.Screenshot.ImageWidth}x{r.Screenshot.ImageHeight} {r.Screenshot.Format})");
+                    ctx.Output.Stdout.WriteLine(
+                        $"Screenshot saved: {CliTextFormatter.SanitizeDisplay(r.Screenshot.SavedPath)} ({r.Screenshot.ImageWidth}x{r.Screenshot.ImageHeight} {CliTextFormatter.SanitizeDisplay(r.Screenshot.Format)})");
                 }
 
                 if (r.Elements is not null)
@@ -428,7 +430,7 @@ internal static class GuiCommand
             {
                 if (!string.IsNullOrWhiteSpace(r.SnapshotId))
                 {
-                    ctx.Output.Stdout.WriteLine(r.SnapshotId);
+                    ctx.Output.Stdout.WriteLine(CliTextFormatter.SanitizeDisplay(r.SnapshotId));
                 }
             });
         return CliExitCodes.Success;
@@ -510,14 +512,14 @@ internal static class GuiCommand
                 if (r.Screenshot is not null)
                 {
                     ctx.Output.Stdout.WriteLine(
-                        $"Saved screenshot to {r.Screenshot.SavedPath ?? "(inline)"} ({r.Screenshot.ImageWidth}x{r.Screenshot.ImageHeight} {r.Screenshot.Format}, source {r.Screenshot.SourceWidth}x{r.Screenshot.SourceHeight} @ {r.Screenshot.DpiScale:0.##}x, {r.Screenshot.ByteLength} bytes).");
+                        $"Saved screenshot to {CliTextFormatter.SanitizeDisplay(r.Screenshot.SavedPath ?? "(inline)")} ({r.Screenshot.ImageWidth}x{r.Screenshot.ImageHeight} {CliTextFormatter.SanitizeDisplay(r.Screenshot.Format)}, source {r.Screenshot.SourceWidth}x{r.Screenshot.SourceHeight} @ {r.Screenshot.DpiScale:0.##}x, {r.Screenshot.ByteLength} bytes).");
                 }
             },
             renderQuiet: r =>
             {
                 if (r.Screenshot?.SavedPath is not null)
                 {
-                    ctx.Output.Stdout.WriteLine(r.Screenshot.SavedPath);
+                    ctx.Output.Stdout.WriteLine(CliTextFormatter.SanitizeDisplay(r.Screenshot.SavedPath));
                 }
             });
         return CliExitCodes.Success;
@@ -579,7 +581,7 @@ internal static class GuiCommand
         EmitResponse(ctx, cmdName, result, r =>
         {
             string pt = r.ResolvedPoint is GuiPoint p ? $" at ({p.X},{p.Y})" : string.Empty;
-            ctx.Output.Stdout.WriteLine($"Clicked via {r.UsedMethod ?? "input"}{pt}.");
+            ctx.Output.Stdout.WriteLine($"Clicked via {CliTextFormatter.SanitizeDisplay(r.UsedMethod ?? "input")}{pt}.");
         });
         return CliExitCodes.Success;
     }
@@ -679,7 +681,7 @@ internal static class GuiCommand
 
         EmitResponse(ctx, cmdName, result, r =>
         {
-            ctx.Output.Stdout.WriteLine($"Scrolled delta={delta} via {r.UsedMethod ?? "input"}.");
+            ctx.Output.Stdout.WriteLine($"Scrolled delta={delta} via {CliTextFormatter.SanitizeDisplay(r.UsedMethod ?? "input")}.");
         });
         return CliExitCodes.Success;
     }
@@ -749,7 +751,7 @@ internal static class GuiCommand
 
         EmitResponse(ctx, cmdName, result, r =>
         {
-            ctx.Output.Stdout.WriteLine($"Typed {text.Length} character(s) via {r.UsedMethod ?? method}.");
+            ctx.Output.Stdout.WriteLine($"Typed {text.Length} character(s) via {CliTextFormatter.SanitizeDisplay(r.UsedMethod ?? method)}.");
         });
         return CliExitCodes.Success;
     }
@@ -852,11 +854,11 @@ internal static class GuiCommand
         {
             if (r.MatchedWindow is not null)
             {
-                ctx.Output.Stdout.WriteLine($"Matched window 0x{r.MatchedWindow.Hwnd:X} \"{r.MatchedWindow.Title}\" in {r.DurationMs} ms.");
+                ctx.Output.Stdout.WriteLine($"Matched window 0x{r.MatchedWindow.Hwnd:X} \"{CliTextFormatter.SanitizeDisplay(r.MatchedWindow.Title)}\" in {r.DurationMs} ms.");
             }
             else if (r.MatchedElement is not null)
             {
-                ctx.Output.Stdout.WriteLine($"Matched element [{r.MatchedElement.ControlType}] \"{r.MatchedElement.Name}\" in {r.DurationMs} ms.");
+                ctx.Output.Stdout.WriteLine($"Matched element [{CliTextFormatter.SanitizeDisplay(r.MatchedElement.ControlType)}] \"{CliTextFormatter.SanitizeDisplay(r.MatchedElement.Name)}\" in {r.DurationMs} ms.");
             }
             else
             {
@@ -942,9 +944,9 @@ internal static class GuiCommand
         for (int i = 0; i < nodes.Count; i++)
         {
             GuiElementNode n = nodes[i];
-            string label = !string.IsNullOrEmpty(n.Name) ? $" \"{n.Name}\"" : string.Empty;
-            string autoId = !string.IsNullOrEmpty(n.AutomationId) ? $" id={n.AutomationId}" : string.Empty;
-            stdout.WriteLine($"{prefix}[{n.Ref}] {n.ControlType}{label}{autoId} ({n.Rect.X},{n.Rect.Y} {n.Rect.Width}x{n.Rect.Height})");
+            string label = !string.IsNullOrEmpty(n.Name) ? $" \"{CliTextFormatter.SanitizeDisplay(n.Name)}\"" : string.Empty;
+            string autoId = !string.IsNullOrEmpty(n.AutomationId) ? $" id={CliTextFormatter.SanitizeDisplay(n.AutomationId)}" : string.Empty;
+            stdout.WriteLine($"{prefix}[{CliTextFormatter.SanitizeDisplay(n.Ref)}] {CliTextFormatter.SanitizeDisplay(n.ControlType)}{label}{autoId} ({n.Rect.X},{n.Rect.Y} {n.Rect.Width}x{n.Rect.Height})");
             if (n.Children is { Count: > 0 })
             {
                 PrintElementTree(stdout, n.Children, indent + 1);

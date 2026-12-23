@@ -488,7 +488,7 @@ internal sealed class SandboxGuiCoordinator
                 RequestId: requestId,
                 Success: false,
                 ErrorMessage: guestResp.ErrorMessage ?? $"GUI command failed in sandbox '{session.Name}'.",
-                ErrorCode: guestResp.ErrorCode ?? IpcErrorCodes.InternalError);
+                ErrorCode: GuestControlClient.SanitizeGuestErrorCode(guestResp.ErrorCode, IpcErrorCodes.InternalError));
         }
 
         GuiCommandResponse? enriched = guestResp.GuiResult is not null

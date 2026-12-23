@@ -366,7 +366,7 @@ internal static class ExecCommand
                 }
                 else if (ctx.Output.IsQuiet)
                 {
-                    ctx.Output.Stdout.WriteLine(executionId);
+                    ctx.Output.Stdout.WriteLine(CliTextFormatter.SanitizeDisplay(executionId));
                 }
                 else
                 {

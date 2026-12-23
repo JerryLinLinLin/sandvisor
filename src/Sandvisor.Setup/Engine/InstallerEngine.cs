@@ -63,7 +63,8 @@ internal sealed record InstallRequest(
     string? PayloadDirectory,
     bool CreateDesktopShortcut = true,
     bool EnableAutoStart = true,
-    bool IsUpdate = false);
+    bool IsUpdate = false,
+    bool PersistMachineWideContextMenuOptOut = false);
 
 internal sealed record UninstallRequest(
     string InstallDirectory,
@@ -839,18 +840,39 @@ internal sealed class InstallerEngine
             throw new ArgumentException("Install location cannot be empty.");
         }
 
-        string normalized = Path.GetFullPath(rawDirectory.Trim().Trim('"')).TrimEnd('\\', '/');
+        string trimmed = rawDirectory.Trim().Trim('"');
+        if (trimmed.StartsWith(@"\\", StringComparison.Ordinal)
+            || trimmed.StartsWith("//", StringComparison.Ordinal))
+        {
+            throw new ArgumentException("Install location must be a local drive path (UNC and device paths are not allowed).");
+        }
+
+        string normalized = Path.GetFullPath(trimmed).TrimEnd('\\', '/');
         string? root = Path.GetPathRoot(normalized);
         if (string.IsNullOrWhiteSpace(root)
+            || root.Length < 3
+            || !char.IsAsciiLetter(root[0])
+            || root[1] != ':'
+            || root[2] != '\\'
             || string.Equals(normalized, root.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
         {
-            throw new ArgumentException("Install location cannot be a drive root directory.");
+            throw new ArgumentException("Install location must be a dedicated subdirectory on a local drive.");
         }
 
         string windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows).TrimEnd('\\', '/');
         string programFilesDir = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles).TrimEnd('\\', '/');
+        string programFilesX86Dir = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86).TrimEnd('\\', '/');
+        string programDataDir = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData).TrimEnd('\\', '/');
+        string userProfileParentDir = Path.GetDirectoryName(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile).TrimEnd('\\', '/'))?.TrimEnd('\\', '/') ?? string.Empty;
+        string system32Dir = Environment.GetFolderPath(Environment.SpecialFolder.System).TrimEnd('\\', '/');
+
         if (string.Equals(normalized, windowsDir, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(normalized, programFilesDir, StringComparison.OrdinalIgnoreCase))
+            || string.Equals(normalized, programFilesDir, StringComparison.OrdinalIgnoreCase)
+            || (!string.IsNullOrEmpty(programFilesX86Dir) && string.Equals(normalized, programFilesX86Dir, StringComparison.OrdinalIgnoreCase))
+            || (!string.IsNullOrEmpty(programDataDir) && string.Equals(normalized, programDataDir, StringComparison.OrdinalIgnoreCase))
+            || (!string.IsNullOrEmpty(userProfileParentDir) && string.Equals(normalized, userProfileParentDir, StringComparison.OrdinalIgnoreCase))
+            || (!string.IsNullOrEmpty(system32Dir) && string.Equals(normalized, system32Dir, StringComparison.OrdinalIgnoreCase)))
         {
             throw new ArgumentException("Please select a dedicated Sandvisor subdirectory for installation.");
         }
@@ -874,6 +896,17 @@ internal sealed class InstallerEngine
         }
 
         InstalledVersionInfo existingInstall = DetectExistingInstallation();
+        if (request.IsUpdate
+            && existingInstall.IsInstalled
+            && !string.IsNullOrWhiteSpace(existingInstall.InstallLocation)
+            && ResolveDifferentInstallLocation(existingInstall.InstallLocation, installDir) is not null)
+        {
+            throw new UnauthorizedAccessException(
+                $"Update target directory '{installDir}' must match the registered installation location '{existingInstall.InstallLocation}'.");
+        }
+
+        DirectoryAclHelper.EnsureSecureInstallDirectoryAncestors(installDir);
+
         string? previousInstallDir = existingInstall.IsInstalled
             ? ResolveDifferentInstallLocation(existingInstall.InstallLocation, installDir)
             : null;
@@ -884,9 +917,12 @@ internal sealed class InstallerEngine
         Report(progress, 5, SetupStep.ValidatingPayload);
 
         // Stage and verify payload BEFORE touching any running service or existing install.
-        // Atomically claim/harden the install root and scan any existing subtree for reparse points
-        // before backing up or deploying binaries.
-        DirectoryAclHelper.EnsureInstallReadableDirectoryRootAtomically(installDir, recurseSubtree: true);
+        // Atomically claim/harden the install root, protect any newly created parent segments,
+        // and scan any existing subtree for reparse points before backing up or deploying binaries.
+        DirectoryAclHelper.EnsureInstallReadableDirectoryRootAtomically(
+            installDir,
+            recurseSubtree: true,
+            requireProtectedAncestors: true);
         string stagingDir = Path.Combine(installDir, $".staging-{Guid.NewGuid():N}");
         string rollbackDir = Path.Combine(installDir, $".rollback-{Guid.NewGuid():N}");
 
@@ -945,7 +981,9 @@ internal sealed class InstallerEngine
             DirectoryAclHelper.HardenInstallDirectoryAcl(installDir);
             PreCreateUpdatesStagingRootBestEffort();
             WriteInstallOwnerSidToDataRoots(effectiveDataRoots);
-            if (!request.InstallContextMenu && ModernContextMenuRegistrar.IsSupportedOnCurrentOs)
+            if (!request.InstallContextMenu
+                && request.PersistMachineWideContextMenuOptOut
+                && ModernContextMenuRegistrar.IsSupportedOnCurrentOs)
             {
                 await PersistContextMenuOptOutToDataRootsAsync(effectiveDataRoots, cancellationToken)
                     .ConfigureAwait(false);
@@ -956,6 +994,20 @@ internal sealed class InstallerEngine
                 string serviceExePath = Path.Combine(installDir, "Sandvisor.Service.exe");
                 if (File.Exists(serviceExePath))
                 {
+                    if (DirectoryAclHelper.IsDirectoryReparsePoint(installDir))
+                    {
+                        throw new UnauthorizedAccessException(
+                            $"Install directory '{installDir}' cannot be a reparse point when registering the service.");
+                    }
+
+                    DirectoryAclHelper.EnsureSecureInstallDirectoryAncestors(installDir);
+                    if (PipeSecurityHelper.IsCurrentProcessElevatedAdmin()
+                        && !DirectoryAclHelper.IsOwnedByAdminOrSystem(installDir))
+                    {
+                        throw new UnauthorizedAccessException(
+                            $"Install directory '{installDir}' must be owned by Administrators or SYSTEM before starting the service.");
+                    }
+
                     Report(progress, 78, SetupStep.RegisteringService);
                     await ServiceControlManager.InstallOrUpdateServiceAsync(serviceExePath, cancellationToken)
                         .ConfigureAwait(false);
@@ -1009,10 +1061,20 @@ internal sealed class InstallerEngine
             }
             else if (existingInstall.IsInstalled && ModernContextMenuRegistrar.IsSupportedOnCurrentOs)
             {
-                // Ensure opting out during upgrade does not leave a stale pre-upgrade sparse package
-                // registered against the old root ExternalLocation (including headless/SYSTEM or multi-user upgrades).
-                await RemoveModernContextMenuAllUsersBestEffortAsync(installDir, cancellationToken)
-                    .ConfigureAwait(false);
+                if (request.PersistMachineWideContextMenuOptOut)
+                {
+                    // Machine-wide opt-out (explicit --no-context-menu, GUI uncheck, or admin global setting):
+                    // remove stale pre-upgrade sparse package registrations for all users.
+                    await RemoveModernContextMenuAllUsersBestEffortAsync(installDir, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                else
+                {
+                    // Per-user opt-out only: unregister strictly for the active desktop user so other
+                    // users' Explorer context menus on the same machine remain intact.
+                    await RunContextMenuCommandAsync(installDir, install: false, cancellationToken)
+                        .ConfigureAwait(false);
+                }
             }
 
             // Clean staging & rollback folders only after all installation steps have succeeded
@@ -1062,7 +1124,12 @@ internal sealed class InstallerEngine
     {
         ArgumentNullException.ThrowIfNull(request);
 
-        string installDir = ValidateInstallDirectory(request.InstallDirectory);
+        InstalledVersionInfo existingInstall = DetectExistingInstallation();
+        string? registeredServiceInstallDir = TryGetRegisteredServiceInstallDirectory();
+        string installDir = ResolveAndValidateUninstallDirectory(
+            request.InstallDirectory,
+            existingInstall,
+            registeredServiceInstallDir);
         ResetWorkingDirectoryIfInside(installDir);
         SetupDiagnosticLog.Info(string.Create(
             CultureInfo.InvariantCulture,
@@ -2002,8 +2069,220 @@ internal sealed class InstallerEngine
         }
     }
 
+    internal static string ResolveAndValidateUninstallDirectory(
+        string requestedInstallDir,
+        InstalledVersionInfo existingInstall,
+        string? registeredServiceInstallDir = null)
+    {
+        string normalized = ValidateInstallDirectory(requestedInstallDir);
+        DirectoryAclHelper.EnsureNoNameSurrogateReparsePointsInAncestors(normalized);
+        if (DirectoryAclHelper.IsDirectoryReparsePoint(normalized))
+        {
+            throw new UnauthorizedAccessException(
+                $"Uninstall directory '{normalized}' cannot be a reparse point or symbolic link.");
+        }
+
+        string? registeredLocation = !string.IsNullOrWhiteSpace(existingInstall.InstallLocation)
+            ? NormalizeComparableDirectory(existingInstall.InstallLocation)
+            : null;
+        string? serviceLocation = !string.IsNullOrWhiteSpace(registeredServiceInstallDir)
+            ? NormalizeComparableDirectory(registeredServiceInstallDir)
+            : null;
+
+        if (registeredLocation is not null || serviceLocation is not null)
+        {
+            bool matchesRegistered = (registeredLocation is not null
+                    && string.Equals(normalized, registeredLocation, StringComparison.OrdinalIgnoreCase))
+                || (serviceLocation is not null
+                    && string.Equals(normalized, serviceLocation, StringComparison.OrdinalIgnoreCase));
+
+            if (!matchesRegistered)
+            {
+                string expected = registeredLocation ?? serviceLocation!;
+                throw new UnauthorizedAccessException(
+                    $"Refusing to uninstall from '{normalized}' because it does not match the registered Sandvisor installation directory '{expected}'.");
+            }
+
+            return normalized;
+        }
+
+        // No HKLM uninstall registration or SCM service exists: never recursively delete an
+        // arbitrary caller-supplied directory unless it is the default Sandvisor install root
+        // or a secured admin-owned directory containing genuine Sandvisor installation binaries.
+        bool isDefaultRoot = string.Equals(
+            normalized,
+            NormalizeComparableDirectory(DefaultInstallDirectory),
+            StringComparison.OrdinalIgnoreCase);
+
+        if (isDefaultRoot)
+        {
+            return normalized;
+        }
+
+        DirectoryAclHelper.EnsureSecureInstallDirectoryAncestors(normalized);
+        if (PipeSecurityHelper.IsCurrentProcessElevatedAdmin()
+            && Directory.Exists(normalized)
+            && !DirectoryAclHelper.IsOwnedByAdminOrSystem(normalized))
+        {
+            throw new UnauthorizedAccessException(
+                $"Refusing to delete unregistered directory '{normalized}' because it is not owned by Administrators or SYSTEM.");
+        }
+
+        if (!ContainsVerifiedSandvisorInstallationMarkers(normalized))
+        {
+            throw new UnauthorizedAccessException(
+                $"Refusing to delete '{normalized}' because no registered Sandvisor installation or verified Sandvisor binaries were found there.");
+        }
+
+        return normalized;
+    }
+
+    private static bool ContainsVerifiedSandvisorInstallationMarkers(string directory)
+    {
+        if (!Directory.Exists(directory) || DirectoryAclHelper.IsDirectoryReparsePoint(directory))
+        {
+            return false;
+        }
+
+        string? currentExe = Environment.ProcessPath;
+        BinarySignatureState setupSigState = !string.IsNullOrWhiteSpace(currentExe)
+            ? AuthenticodeVerifier.GetBinarySignatureState(currentExe)
+            : BinarySignatureState.VerificationError;
+        bool requireMatchingSignature = setupSigState != BinarySignatureState.ConfirmedUnsigned;
+        string? expectedThumbprint = requireMatchingSignature && !string.IsNullOrWhiteSpace(currentExe)
+            ? AuthenticodeVerifier.TryGetSignerThumbprint(currentExe)
+            : null;
+
+        if (requireMatchingSignature && string.IsNullOrWhiteSpace(expectedThumbprint))
+        {
+            return false;
+        }
+
+        string[] markerFiles = ["Sandvisor.Service.exe", "Sandvisor.App.exe"];
+        for (int i = 0; i < markerFiles.Length; i++)
+        {
+            string candidate = Path.Combine(directory, markerFiles[i]);
+            if (!File.Exists(candidate) || (File.GetAttributes(candidate) & FileAttributes.ReparsePoint) != 0)
+            {
+                continue;
+            }
+
+            if (requireMatchingSignature)
+            {
+                string? candidateThumbprint = AuthenticodeVerifier.TryGetSignerThumbprint(candidate);
+                if (!string.Equals(candidateThumbprint, expectedThumbprint, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    internal static string? TryGetRegisteredServiceInstallDirectory()
+    {
+        if (!ServiceControlManager.TryQueryExistingServiceConfig(out _, out string? binaryPathName)
+            || string.IsNullOrWhiteSpace(binaryPathName))
+        {
+            return null;
+        }
+
+        string? exePath = ExtractServiceExecutablePath(binaryPathName);
+        if (string.IsNullOrWhiteSpace(exePath))
+        {
+            return null;
+        }
+
+        try
+        {
+            return Path.GetDirectoryName(Path.GetFullPath(exePath));
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
+    }
+
+    private static string? ExtractServiceExecutablePath(string binaryPathName)
+    {
+        ReadOnlySpan<char> trimmed = binaryPathName.AsSpan().Trim();
+        if (trimmed.IsEmpty)
+        {
+            return null;
+        }
+
+        if (trimmed[0] == '"')
+        {
+            int closingQuote = trimmed[1..].IndexOf('"');
+            return closingQuote > 0 ? trimmed.Slice(1, closingQuote).ToString() : null;
+        }
+
+        int exeIndex = trimmed.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+        if (exeIndex >= 0)
+        {
+            return trimmed[..(exeIndex + 4)].ToString();
+        }
+
+        int firstSpace = trimmed.IndexOf(' ');
+        return firstSpace > 0 ? trimmed[..firstSpace].ToString() : trimmed.ToString();
+    }
+
+    private static string NormalizeComparableDirectory(string path) =>
+        Path.GetFullPath(path.Trim().Trim('"')).TrimEnd('\\', '/');
+
     public static bool ReadPersistedContextMenuPreference() =>
         ReadPersistedContextMenuPreference(ResolveEffectiveDataRoots(), ResolveTargetUserSidForState());
+
+    public static bool ReadMachineWideContextMenuPreference() =>
+        ReadMachineWideContextMenuPreference(ResolveEffectiveDataRoots());
+
+    internal static bool ReadMachineWideContextMenuPreference(IReadOnlyList<string> dataRoots)
+    {
+        for (int i = 0; i < dataRoots.Count; i++)
+        {
+            string dataRoot = dataRoots[i];
+            if (string.IsNullOrWhiteSpace(dataRoot) || DirectoryAclHelper.IsDirectoryReparsePoint(dataRoot))
+            {
+                continue;
+            }
+
+            string stateFile = Path.Combine(dataRoot, SandvisorConfigStore.StateFileName);
+            if (!File.Exists(stateFile) || (File.GetAttributes(stateFile) & FileAttributes.ReparsePoint) != 0)
+            {
+                continue;
+            }
+
+            try
+            {
+                using var stream = new FileStream(
+                    stateFile,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete);
+                using JsonDocument doc = JsonDocument.Parse(stream);
+                if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
+
+                if (TryGetPropertyIgnoreCase(doc.RootElement, "settings", out JsonElement settingsEl)
+                    && settingsEl.ValueKind == JsonValueKind.Object
+                    && TryGetPropertyIgnoreCase(settingsEl, "modernContextMenuInstalled", out JsonElement menuEl)
+                    && menuEl.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                {
+                    return menuEl.GetBoolean();
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+            {
+            }
+        }
+
+        return true;
+    }
 
     internal static bool ReadPersistedContextMenuPreference(
         IReadOnlyList<string> dataRoots,

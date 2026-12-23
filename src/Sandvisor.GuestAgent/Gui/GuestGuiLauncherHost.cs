@@ -104,7 +104,7 @@ internal static class GuestGuiLauncherHost
             response = new GuiHelperResponse(
                 RequestId: "launch",
                 Success: false,
-                ErrorCode: IpcErrorCodes.ElevationRequired,
+                ErrorCode: IpcErrorCodes.GuestElevationRequired,
                 ErrorMessage: "Launch target requires elevation; re-run 'gui launch' with --elevated.");
         }
         catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)

@@ -180,6 +180,7 @@ internal static class DesktopAppActivator
         try
         {
             await pipe.ConnectAsync(AppActivationConnectTimeoutMs, linkedCts.Token).ConfigureAwait(false);
+            PipeSecurityHelper.VerifyServerPipeOwnedByCurrentUser(pipe, activationPipeName, currentUserSid);
             _ = ForegroundWindowHelper.TryAllowSetForegroundWindowForPipeServer(pipe.SafePipeHandle);
             await IpcFraming.SendAsync(
                 pipe,

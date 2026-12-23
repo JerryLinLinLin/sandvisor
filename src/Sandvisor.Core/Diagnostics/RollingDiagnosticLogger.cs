@@ -482,7 +482,7 @@ public sealed class RollingDiagnosticLogger : IDiagnosticSink, IDisposable
         PrunePrefixFiles(_logDirectory, _filePrefix, _maxRetainedFiles);
     }
 
-    private static bool IsLogTailSafe(string logDirectory, string? filePath)
+    internal static bool IsLogTailSafe(string logDirectory, string? filePath)
     {
         try
         {
@@ -520,7 +520,7 @@ public sealed class RollingDiagnosticLogger : IDiagnosticSink, IDisposable
         }
     }
 
-    private static string? TryResolveVerifiedLogDirectory(string logDirectory)
+    internal static string? TryResolveVerifiedLogDirectory(string logDirectory)
     {
         using SafeFileHandle dirHandle = PipeSecurityNative.CreateFileW(
             logDirectory,
@@ -558,7 +558,7 @@ public sealed class RollingDiagnosticLogger : IDiagnosticSink, IDisposable
         }
     }
 
-    private static SafeFileHandle? OpenVerifiedLogFileHandle(
+    internal static SafeFileHandle? OpenVerifiedLogFileHandle(
         string filePath,
         string resolvedLogDir,
         uint desiredAccess,

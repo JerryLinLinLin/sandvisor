@@ -132,6 +132,8 @@ public sealed partial class KernelTelemetryCollector : IDisposable
 
     public const string TraceSessionName = "SysDiagTrace";
     public const int MaxEventsPerCategory = 20_000;
+    public const int MaxDrainEventsPerCategory = 4_000;
+    public const int MaxDrainIconsPerBatch = 128;
 
     private const ulong SyntheticInstanceKeyBase = 1UL << 63;
     private const int MaxTrackedProcesses = 2000;
@@ -492,28 +494,33 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 ? []
                 : _cachedSortedProcesses;
 
-            var files = new List<TelemetryFileEvent>(_fileEvents.Count);
+            long pageWatermark = _sequence;
+            pageWatermark = ComputeCategoryPageWatermark(_fileEvents, static e => e.Sequence, afterSequence, MaxDrainEventsPerCategory, pageWatermark);
+            pageWatermark = ComputeCategoryPageWatermark(_registryEvents, static e => e.Sequence, afterSequence, MaxDrainEventsPerCategory, pageWatermark);
+            pageWatermark = ComputeCategoryPageWatermark(_networkEvents, static e => e.Sequence, afterSequence, MaxDrainEventsPerCategory, pageWatermark);
+
+            var files = new List<TelemetryFileEvent>(Math.Min(_fileEvents.Count, MaxDrainEventsPerCategory));
             foreach (TelemetryFileEvent fileEvent in _fileEvents)
             {
-                if (fileEvent.Sequence > afterSequence)
+                if (fileEvent.Sequence > afterSequence && fileEvent.Sequence <= pageWatermark)
                 {
                     files.Add(fileEvent);
                 }
             }
 
-            var registry = new List<TelemetryRegistryEvent>(_registryEvents.Count);
+            var registry = new List<TelemetryRegistryEvent>(Math.Min(_registryEvents.Count, MaxDrainEventsPerCategory));
             foreach (TelemetryRegistryEvent regEvent in _registryEvents)
             {
-                if (regEvent.Sequence > afterSequence)
+                if (regEvent.Sequence > afterSequence && regEvent.Sequence <= pageWatermark)
                 {
                     registry.Add(regEvent);
                 }
             }
 
-            var network = new List<TelemetryNetworkEvent>(_networkEvents.Count);
+            var network = new List<TelemetryNetworkEvent>(Math.Min(_networkEvents.Count, MaxDrainEventsPerCategory));
             foreach (TelemetryNetworkEvent netEvent in _networkEvents)
             {
-                if (netEvent.Sequence > afterSequence)
+                if (netEvent.Sequence > afterSequence && netEvent.Sequence <= pageWatermark)
                 {
                     network.Add(netEvent);
                 }
@@ -524,6 +531,11 @@ public sealed partial class KernelTelemetryCollector : IDisposable
             {
                 foreach (KeyValuePair<string, string> entry in _iconPngByPath)
                 {
+                    if (iconsToSend is { Count: >= MaxDrainIconsPerBatch })
+                    {
+                        break;
+                    }
+
                     if (_sentIconPaths.Add(entry.Key))
                     {
                         iconsToSend ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -533,7 +545,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
             }
 
             return new GuestTelemetryBatch(
-                LastSequence: _sequence,
+                LastSequence: pageWatermark,
                 Processes: processesToSend,
                 Files: files,
                 Registry: registry,
@@ -542,6 +554,42 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 AgentInstanceId: string.IsNullOrWhiteSpace(agentInstanceId) ? null : agentInstanceId.Trim(),
                 ProcessRevision: _processRevision);
         }
+    }
+
+    private static long ComputeCategoryPageWatermark<T>(
+        Queue<T> queue,
+        Func<T, long> getSequence,
+        long afterSequence,
+        int maxItems,
+        long currentWatermark)
+    {
+        if (queue.Count <= maxItems)
+        {
+            return currentWatermark;
+        }
+
+        int included = 0;
+        long nthSequence = currentWatermark;
+        foreach (T item in queue)
+        {
+            long seq = getSequence(item);
+            if (seq <= afterSequence)
+            {
+                continue;
+            }
+
+            included++;
+            if (included == maxItems)
+            {
+                nthSequence = seq;
+            }
+            else if (included > maxItems)
+            {
+                return Math.Min(currentWatermark, nthSequence);
+            }
+        }
+
+        return currentWatermark;
     }
 
     public void Dispose()

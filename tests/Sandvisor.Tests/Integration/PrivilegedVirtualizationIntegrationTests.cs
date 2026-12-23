@@ -775,7 +775,10 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
                 fakeEndpointId,
                 sandboxSubnetCidr: "172.29.240.0/24",
                 gatewayIpv4: "172.29.240.1",
-                config: new NetworkProfileConfig(NetworkIsolationMode.InternetOnly));
+                config: new NetworkProfileConfig(
+                    NetworkIsolationMode.InternetOnly,
+                    PortMappings: [new PortMappingRule("TCP", 8080, 18080)]),
+                vSwitchId: Guid.NewGuid());
 
             IReadOnlyList<ulong> filterIds = wfp1.GetActiveFilterIds(fakeEndpointId);
             Assert.NotEmpty(filterIds);

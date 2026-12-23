@@ -1301,10 +1301,37 @@ public static class Plan9Protocol
         return total;
     }
 
+    public static bool IsRequestMessageType(byte rawMessageType)
+    {
+        return (P9MessageType)rawMessageType is P9MessageType.Tstatfs
+            or P9MessageType.Tlopen
+            or P9MessageType.Tlcreate
+            or P9MessageType.Tgetattr
+            or P9MessageType.Tsetattr
+            or P9MessageType.Treaddir
+            or P9MessageType.Tfsync
+            or P9MessageType.Tmkdir
+            or P9MessageType.Trenameat
+            or P9MessageType.Tunlinkat
+            or P9MessageType.Tversion
+            or P9MessageType.Tattach
+            or P9MessageType.Tflush
+            or P9MessageType.Twalk
+            or P9MessageType.Tread
+            or P9MessageType.Twrite
+            or P9MessageType.Tclunk;
+    }
+
     private static RreaddirMessage DecodeRreaddir(ushort tag, ref P9SpanReader reader)
     {
         uint dataByteCount = reader.ReadUInt32();
-        ReadOnlySpan<byte> dataSpan = reader.ReadBytes(checked((int)dataByteCount));
+        if (dataByteCount > (uint)reader.Remaining)
+        {
+            throw new InvalidDataException(
+                $"9P Rreaddir payload length {dataByteCount} exceeds remaining frame bytes ({reader.Remaining}).");
+        }
+
+        ReadOnlySpan<byte> dataSpan = reader.ReadBytes((int)dataByteCount);
         var entryReader = new P9SpanReader(dataSpan);
         var entries = new List<P9DirEntry>();
 
@@ -1349,7 +1376,13 @@ public static class Plan9Protocol
     private static RreadMessage DecodeRread(ushort tag, ref P9SpanReader reader)
     {
         uint count = reader.ReadUInt32();
-        byte[] payload = count == 0 ? [] : reader.ReadBytes(checked((int)count)).ToArray();
+        if (count > (uint)reader.Remaining)
+        {
+            throw new InvalidDataException(
+                $"9P Rread payload length {count} exceeds remaining frame bytes ({reader.Remaining}).");
+        }
+
+        byte[] payload = count == 0 ? [] : reader.ReadBytes((int)count).ToArray();
         return new RreadMessage(tag, payload);
     }
 
@@ -1358,7 +1391,13 @@ public static class Plan9Protocol
         uint fid = reader.ReadUInt32();
         ulong offset = reader.ReadUInt64();
         uint count = reader.ReadUInt32();
-        byte[] payload = count == 0 ? [] : reader.ReadBytes(checked((int)count)).ToArray();
+        if (count > (uint)reader.Remaining)
+        {
+            throw new InvalidDataException(
+                $"9P Twrite payload length {count} exceeds remaining frame bytes ({reader.Remaining}).");
+        }
+
+        byte[] payload = count == 0 ? [] : reader.ReadBytes((int)count).ToArray();
         return new TwriteMessage(tag, fid, offset, payload);
     }
 }

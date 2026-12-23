@@ -304,6 +304,37 @@ public static class PipeSecurityHelper
         }
     }
 
+    /// <summary>
+    /// Verifies that a connected per-user named pipe (such as the single-instance App activation pipe)
+    /// is owned by the current user (or Administrators/SYSTEM when the same user runs elevated) before
+    /// granting foreground activation rights or sending command-line arguments.
+    /// </summary>
+    public static void VerifyServerPipeOwnedByCurrentUser(
+        NamedPipeClientStream pipe,
+        string pipeName,
+        string? expectedUserSid = null)
+    {
+        ArgumentNullException.ThrowIfNull(pipe);
+        ArgumentException.ThrowIfNullOrWhiteSpace(pipeName);
+
+        if (!pipe.IsConnected)
+        {
+            throw new InvalidOperationException("The named pipe client stream is not connected.");
+        }
+
+        string ownerSid = GetPipeObjectOwnerSid(pipe.SafePipeHandle);
+        string targetSid = string.IsNullOrWhiteSpace(expectedUserSid)
+            ? GetCurrentUserSid()
+            : expectedUserSid.Trim();
+
+        if (!string.Equals(ownerSid, targetSid, StringComparison.OrdinalIgnoreCase)
+            && !IsAdminOrSystemSidString(ownerSid))
+        {
+            throw new UnauthorizedAccessException(
+                $"Per-user named pipe '{pipeName}' is owned by unexpected SID '{ownerSid}' (expected '{targetSid}').");
+        }
+    }
+
     private static string GetPipeObjectOwnerSid(SafePipeHandle pipeHandle)
     {
         nint securityDescriptor = nint.Zero;

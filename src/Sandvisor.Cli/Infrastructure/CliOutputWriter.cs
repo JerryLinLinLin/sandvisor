@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
+using Sandvisor.Core.Diagnostics;
 
 namespace Sandvisor.Cli.Infrastructure;
 
@@ -73,10 +74,11 @@ internal sealed class CliOutputWriter
             return;
         }
 
-        _env.Stderr.WriteLine($"Error [{error.Code}]: {error.Message}");
+        _env.Stderr.WriteLine(
+            $"Error [{DiagnosticExceptionFormatter.SanitizeTerminalAndDisplayText(error.Code)}]: {DiagnosticExceptionFormatter.SanitizeTerminalAndDisplayText(error.Message)}");
         if (!string.IsNullOrWhiteSpace(error.Hint))
         {
-            _env.Stderr.WriteLine($"Hint: {error.Hint}");
+            _env.Stderr.WriteLine($"Hint: {DiagnosticExceptionFormatter.SanitizeTerminalAndDisplayText(error.Hint)}");
         }
     }
 
@@ -87,7 +89,7 @@ internal sealed class CliOutputWriter
             return;
         }
 
-        _env.Stderr.WriteLine($"Warning: {warning}");
+        _env.Stderr.WriteLine($"Warning: {DiagnosticExceptionFormatter.SanitizeTerminalAndDisplayText(warning)}");
     }
 
     public void WriteWarnings(IReadOnlyList<string>? warnings)
@@ -110,7 +112,7 @@ internal sealed class CliOutputWriter
             return;
         }
 
-        _env.Stderr.WriteLine(message);
+        _env.Stderr.WriteLine(DiagnosticExceptionFormatter.SanitizeTerminalAndDisplayText(message));
     }
 
     public void WriteProgress(string message)
@@ -120,7 +122,7 @@ internal sealed class CliOutputWriter
             return;
         }
 
-        _env.Stderr.WriteLine(message);
+        _env.Stderr.WriteLine(DiagnosticExceptionFormatter.SanitizeTerminalAndDisplayText(message));
     }
 
     public void EnsureConfirmed(

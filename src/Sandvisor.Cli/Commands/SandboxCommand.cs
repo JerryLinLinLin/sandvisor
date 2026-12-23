@@ -1584,7 +1584,7 @@ internal static class SandboxCommand
         {
             for (int i = 0; i < summaries.Count; i++)
             {
-                ctx.Output.Stdout.WriteLine(summaries[i].ExecutionId);
+                ctx.Output.Stdout.WriteLine(CliTextFormatter.SanitizeDisplay(summaries[i].ExecutionId));
             }
 
             return CliExitCodes.Success;
@@ -1738,7 +1738,7 @@ internal static class SandboxCommand
         ctx.Output.WriteWarnings(job.Warnings);
         if (ctx.Output.IsQuiet)
         {
-            ctx.Output.Stdout.WriteLine(job.Status);
+            ctx.Output.Stdout.WriteLine(CliTextFormatter.SanitizeDisplay(job.Status));
             return exitCode;
         }
 

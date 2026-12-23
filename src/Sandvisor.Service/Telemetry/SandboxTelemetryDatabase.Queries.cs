@@ -350,8 +350,11 @@ internal sealed partial class SandboxTelemetryDatabase
         }
     }
 
-    public List<string> GetExtractableArtifactPaths()
+    internal const int DefaultMaxExtractableArtifactPaths = 1_000;
+
+    public List<string> GetExtractableArtifactPaths(int maxCount = DefaultMaxExtractableArtifactPaths)
     {
+        int effectiveLimit = Math.Clamp(maxCount, 1, 10_000);
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -362,13 +365,15 @@ internal sealed partial class SandboxTelemetryDatabase
                 SELECT normalized_path
                 FROM artifacts
                 WHERE can_extract = 1
-                ORDER BY latest_sequence DESC;
+                ORDER BY latest_sequence DESC
+                LIMIT @limit;
                 """;
+            cmd.Parameters.AddWithValue("@limit", effectiveLimit);
 
             using SqliteDataReader reader = cmd.ExecuteReader();
             while (reader.Read())
             {
-                string path = reader.GetString(0);
+                string path = TruncateNonNull(reader.GetString(0), MaxPathChars);
                 if (!string.IsNullOrWhiteSpace(path))
                 {
                     paths.Add(path);
@@ -593,8 +598,11 @@ internal sealed partial class SandboxTelemetryDatabase
             List<TelemetryProcessRecord> allProcesses = ReadProcessesLocked(
                 $"""
                 SELECT {ProcessSelectColumns}
-                FROM processes;
-                """);
+                FROM processes
+                ORDER BY is_alive DESC, started_at_ticks DESC
+                LIMIT @limit;
+                """,
+                limit: MaxProcessRows);
 
             List<(TelemetryProcessRecord Process, int Depth)> treeRows = BuildIndentedProcessRows(allProcesses);
             int totalCount = treeRows.Count;
@@ -1400,7 +1408,7 @@ internal sealed partial class SandboxTelemetryDatabase
             while (reader.Read())
             {
                 int pid = reader.GetInt32(0);
-                string path = reader.GetString(1).Trim();
+                string path = TruncateNonNull(reader.GetString(1).Trim(), MaxPathChars);
                 if (!string.IsNullOrEmpty(path))
                 {
                     result[pid] = path;
@@ -1464,9 +1472,9 @@ internal sealed partial class SandboxTelemetryDatabase
             using SqliteDataReader reader = cmd.ExecuteReader();
             while (reader.Read())
             {
-                string path = reader.GetString(0);
+                string path = TruncateNonNull(reader.GetString(0), MaxPathChars);
                 byte[] pngBytes = ReadBlobBytes(reader, 1);
-                if (pngBytes.Length == 0)
+                if (!PngHeaderValidator.IsValidPng(pngBytes))
                 {
                     continue;
                 }
@@ -1522,7 +1530,7 @@ internal sealed partial class SandboxTelemetryDatabase
         using SqliteDataReader reader = cmd.ExecuteReader();
         while (reader.Read())
         {
-            string path = reader.GetString(0);
+            string path = TruncateNonNull(reader.GetString(0), MaxPathChars);
             byte[] pngBytes = ReadBlobBytes(reader, 1);
             if (!PngHeaderValidator.IsValidPng(pngBytes))
             {
@@ -1589,9 +1597,9 @@ internal sealed partial class SandboxTelemetryDatabase
             results.Add(new TelemetryProcessRecord(
                 ProcessId: reader.GetInt32(0),
                 ParentProcessId: reader.GetInt32(1),
-                ImageName: reader.GetString(2),
-                ImagePath: reader.IsDBNull(3) ? null : reader.GetString(3),
-                CommandLine: reader.IsDBNull(4) ? null : reader.GetString(4),
+                ImageName: TruncateNonNull(reader.GetString(2), MaxImageNameChars),
+                ImagePath: reader.IsDBNull(3) ? null : TruncateNullable(reader.GetString(3), MaxPathChars),
+                CommandLine: reader.IsDBNull(4) ? null : TruncateNullable(reader.GetString(4), MaxCommandLineChars),
                 StartedAtUtc: FromUtcTicks(reader.GetInt64(5)),
                 ExitedAtUtc: reader.IsDBNull(6) ? null : FromUtcTicks(reader.GetInt64(6)),
                 ExitCode: reader.IsDBNull(7) ? null : reader.GetInt32(7),
@@ -1601,7 +1609,7 @@ internal sealed partial class SandboxTelemetryDatabase
                 ProcessStartKey: unchecked((ulong)reader.GetInt64(11)),
                 ParentProcessStartKey: unchecked((ulong)reader.GetInt64(12)),
                 CreatorProcessId: reader.GetInt32(13),
-                CreationMethod: reader.IsDBNull(14) ? null : reader.GetString(14)));
+                CreationMethod: reader.IsDBNull(14) ? null : TruncateNullable(reader.GetString(14), MaxCreationMethodChars)));
         }
 
         return results;
@@ -1689,12 +1697,12 @@ internal sealed partial class SandboxTelemetryDatabase
             results.Add(new TelemetryFileEvent(
                 Sequence: reader.GetInt64(0),
                 TimestampUtc: ParseUtc(reader.GetString(1)),
-                Action: reader.GetString(2),
-                Path: reader.GetString(3),
-                ProcessName: reader.IsDBNull(4) ? null : reader.GetString(4),
+                Action: TruncateNonNull(reader.GetString(2), MaxCreationMethodChars),
+                Path: TruncateNonNull(reader.GetString(3), MaxPathChars),
+                ProcessName: reader.IsDBNull(4) ? null : TruncateNullable(reader.GetString(4), MaxImageNameChars),
                 ProcessId: reader.GetInt32(5),
                 SizeBytes: reader.GetInt64(6),
-                Sha256: reader.IsDBNull(7) ? null : reader.GetString(7),
+                Sha256: reader.IsDBNull(7) ? null : TruncateNullable(reader.GetString(7), MaxCreationMethodChars),
                 CanExtract: reader.GetInt32(8) != 0,
                 Source: (TelemetrySource)reader.GetInt32(9)));
         }
@@ -1742,11 +1750,11 @@ internal sealed partial class SandboxTelemetryDatabase
             results.Add(new TelemetryRegistryEvent(
                 Sequence: reader.GetInt64(0),
                 TimestampUtc: ParseUtc(reader.GetString(1)),
-                Action: reader.GetString(2),
-                KeyPath: reader.GetString(3),
-                ValueName: reader.IsDBNull(4) ? null : reader.GetString(4),
-                ValueData: reader.IsDBNull(5) ? null : reader.GetString(5),
-                ProcessName: reader.IsDBNull(6) ? null : reader.GetString(6),
+                Action: TruncateNonNull(reader.GetString(2), MaxCreationMethodChars),
+                KeyPath: TruncateNonNull(reader.GetString(3), MaxPathChars),
+                ValueName: reader.IsDBNull(4) ? null : TruncateNullable(reader.GetString(4), MaxImageNameChars),
+                ValueData: reader.IsDBNull(5) ? null : TruncateNullable(reader.GetString(5), MaxValueDataChars),
+                ProcessName: reader.IsDBNull(6) ? null : TruncateNullable(reader.GetString(6), MaxImageNameChars),
                 ProcessId: reader.GetInt32(7),
                 IsPersistence: reader.GetInt32(8) != 0,
                 Source: (TelemetrySource)reader.GetInt32(9)));
@@ -1795,11 +1803,11 @@ internal sealed partial class SandboxTelemetryDatabase
             results.Add(new TelemetryNetworkEvent(
                 Sequence: reader.GetInt64(0),
                 TimestampUtc: ParseUtc(reader.GetString(1)),
-                Protocol: reader.GetString(2),
-                RemoteEndpoint: reader.GetString(3),
-                DomainName: reader.IsDBNull(4) ? null : reader.GetString(4),
+                Protocol: TruncateNonNull(reader.GetString(2), MaxCreationMethodChars),
+                RemoteEndpoint: TruncateNonNull(reader.GetString(3), MaxImageNameChars),
+                DomainName: reader.IsDBNull(4) ? null : TruncateNullable(reader.GetString(4), MaxImageNameChars),
                 RemotePort: (ushort)Math.Clamp(reader.GetInt32(5), 0, ushort.MaxValue),
-                ProcessName: reader.IsDBNull(6) ? null : reader.GetString(6),
+                ProcessName: reader.IsDBNull(6) ? null : TruncateNullable(reader.GetString(6), MaxImageNameChars),
                 ProcessId: reader.GetInt32(7),
                 IsBlocked: reader.GetInt32(8) != 0,
                 BytesSent: reader.GetInt64(9),
@@ -2316,18 +2324,18 @@ internal sealed partial class SandboxTelemetryDatabase
 
     private static TelemetryArtifactRecord ReadArtifactRecord(SqliteDataReader reader)
     {
-        string normalizedPath = reader.GetString(0);
+        string normalizedPath = TruncateNonNull(reader.GetString(0), MaxPathChars);
         return new TelemetryArtifactRecord(
             ItemKey: $"artifact:{normalizedPath.ToUpperInvariant()}",
-            FileName: reader.GetString(1),
+            FileName: TruncateNonNull(reader.GetString(1), MaxImageNameChars),
             NormalizedPath: normalizedPath,
-            InitialAction: reader.GetString(2),
+            InitialAction: TruncateNonNull(reader.GetString(2), MaxCreationMethodChars),
             FirstSequence: reader.GetInt64(3),
             LatestSequence: reader.GetInt64(4),
             LastWriteUtc: ParseUtc(reader.GetString(5)),
             SizeBytes: reader.GetInt64(6),
-            Sha256: reader.IsDBNull(7) ? null : reader.GetString(7),
-            ProcessName: reader.IsDBNull(8) ? null : reader.GetString(8),
+            Sha256: reader.IsDBNull(7) ? null : TruncateNullable(reader.GetString(7), MaxCreationMethodChars),
+            ProcessName: reader.IsDBNull(8) ? null : TruncateNullable(reader.GetString(8), MaxImageNameChars),
             ProcessId: reader.GetInt32(9),
             CanExtract: reader.GetInt32(10) != 0,
             Source: (TelemetrySource)reader.GetInt32(11),
@@ -2337,7 +2345,7 @@ internal sealed partial class SandboxTelemetryDatabase
     private static byte[] ReadBlobBytes(SqliteDataReader reader, int ordinal)
     {
         long length = reader.GetBytes(ordinal, 0, null, 0, 0);
-        if (length <= 0)
+        if (length <= 0 || length > PngHeaderValidator.MaxIconBytes)
         {
             return [];
         }

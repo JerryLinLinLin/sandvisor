@@ -81,6 +81,10 @@ public sealed partial class WfpIsolationManager : IDisposable
 
     public const int MaxWhitelistRulesPerProfile = 50;
     public const int MaxExpandedWfpWhitelistFilters = 256;
+    public const int MaxWhitelistAddressPrefixChars = 4096;
+    public const int MaxWhitelistPortsChars = 2048;
+    public const int MaxWhitelistProtocolChars = 64;
+    public const int MaxWhitelistTokensPerField = MaxExpandedWfpWhitelistFilters;
     public const int MaxPortMappingsPerProfile = 50;
 
     private const uint ErrorSuccess = 0;
@@ -240,6 +244,14 @@ public sealed partial class WfpIsolationManager : IDisposable
         List<ParsedWhitelistEntry> whitelistEntries = config.Mode == NetworkIsolationMode.StandardNat
             ? ParseWhitelistRules(config.WhitelistRules)
             : [];
+
+        long totalExpandedWhitelist = CountExpandedFiltersForParsedEntries(whitelistEntries);
+        if (totalExpandedWhitelist > MaxExpandedWfpWhitelistFilters)
+        {
+            throw new ArgumentException(
+                $"NAT allowlist expands to more than {MaxExpandedWfpWhitelistFilters} kernel firewall filters.",
+                nameof(config));
+        }
 
         IReadOnlyCollection<string> hostIpsSnapshot = hostIpv4Override ?? HcnNetworkManager.DetectHostIpv4Addresses();
         List<Ipv4Cidr> blockedForwardCidrs = BuildBlockedForwardCidrs(hostIpsSnapshot);
@@ -414,8 +426,9 @@ public sealed partial class WfpIsolationManager : IDisposable
                                     rawHandle,
                                     switchGuid,
                                     name: $"Sandvisor Allow vSwitch PortMapping Reply ({mapping.Protocol.Trim().ToUpperInvariant()}:{mapping.InternalPort})",
-                                    description: $"Permit PortMapping return traffic from internal port {mapping.InternalPort} to gateway {gatewayIpv4} on vSwitch {switchGuid:D} (endpoint {endpointTag}).",
+                                    description: $"Permit PortMapping return traffic from {sandboxSubnetCidr}:{mapping.InternalPort} to gateway {gatewayIpv4} on vSwitch {switchGuid:D} (endpoint {endpointTag}).",
                                     weight: WeightAllowWhitelist,
+                                    sourceSubnet: sandboxSubnet,
                                     gatewayTarget: gatewayHost,
                                     protocol: mappingProto,
                                     sourcePort: mapping.InternalPort));
@@ -1209,6 +1222,7 @@ public sealed partial class WfpIsolationManager : IDisposable
         string name,
         string description,
         byte weight,
+        Ipv4Cidr sourceSubnet,
         Ipv4Cidr gatewayTarget,
         byte protocol,
         ushort sourcePort)
@@ -1221,13 +1235,23 @@ public sealed partial class WfpIsolationManager : IDisposable
             Data = (nint)switchIdBytes,
         };
 
+        FwpV4AddrAndMask sourceAddrMask = new()
+        {
+            Addr = sourceSubnet.Address,
+            Mask = sourceSubnet.Mask,
+        };
+
         FwpV4AddrAndMask destinationAddrMask = new()
         {
             Addr = gatewayTarget.Address,
             Mask = gatewayTarget.Mask,
         };
 
-        FwpmFilterCondition0* conditions = stackalloc FwpmFilterCondition0[5];
+        // Pin source address to sandboxSubnet so off-subnet spoofed guest packets cannot bypass
+        // both this vSwitch permit and Layer A (which filters on remoteSubnet == sandboxSubnet).
+        // Destination port is intentionally left unconstrained because WinNAT return replies
+        // target the host/client's ephemeral port, not ExternalPort.
+        FwpmFilterCondition0* conditions = stackalloc FwpmFilterCondition0[6];
         conditions[0] = new FwpmFilterCondition0
         {
             FieldKey = s_conditionVSwitchId,
@@ -1242,17 +1266,23 @@ public sealed partial class WfpIsolationManager : IDisposable
         };
         conditions[2] = new FwpmFilterCondition0
         {
+            FieldKey = s_conditionIpSourceAddress,
+            MatchType = FwpMatchEqual,
+            ConditionValue = CreatePointerValue(FwpDataTypeV4AddrMask, (nint)(&sourceAddrMask)),
+        };
+        conditions[3] = new FwpmFilterCondition0
+        {
             FieldKey = s_conditionIpDestinationAddress,
             MatchType = FwpMatchEqual,
             ConditionValue = CreatePointerValue(FwpDataTypeV4AddrMask, (nint)(&destinationAddrMask)),
         };
-        conditions[3] = new FwpmFilterCondition0
+        conditions[4] = new FwpmFilterCondition0
         {
             FieldKey = s_conditionIpProtocol,
             MatchType = FwpMatchEqual,
             ConditionValue = CreateUint8Value(protocol),
         };
-        conditions[4] = new FwpmFilterCondition0
+        conditions[5] = new FwpmFilterCondition0
         {
             FieldKey = s_conditionIpSourcePort,
             MatchType = FwpMatchEqual,
@@ -1267,7 +1297,7 @@ public sealed partial class WfpIsolationManager : IDisposable
             FwpActionPermit,
             weight,
             conditions,
-            5);
+            6);
     }
 
     private unsafe ulong AddVSwitchTransportV4Filter(
@@ -1549,12 +1579,35 @@ public sealed partial class WfpIsolationManager : IDisposable
 
     private static List<Ipv4Cidr> ParseIpv4CidrList(string rawPrefixList)
     {
-        var targets = new List<Ipv4Cidr>();
-        string[] tokens = rawPrefixList.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (string.IsNullOrWhiteSpace(rawPrefixList))
+        {
+            return [];
+        }
+
+        if (rawPrefixList.Length > MaxWhitelistAddressPrefixChars)
+        {
+            throw new ArgumentException(
+                $"Whitelist remote address prefix exceeds maximum allowed length ({MaxWhitelistAddressPrefixChars} characters).",
+                nameof(rawPrefixList));
+        }
+
+        string[] tokens = rawPrefixList.Split(
+            ',',
+            MaxWhitelistTokensPerField + 2,
+            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (tokens.Length > MaxWhitelistTokensPerField)
+        {
+            throw new ArgumentException(
+                $"Whitelist remote address prefix exceeds maximum allowed count ({MaxWhitelistTokensPerField} entries).",
+                nameof(rawPrefixList));
+        }
+
+        var targets = new List<Ipv4Cidr>(tokens.Length);
+        var seen = new HashSet<Ipv4Cidr>();
 
         foreach (string token in tokens)
         {
-            if (TryParseIpv4Cidr(token, out Ipv4Cidr cidr))
+            if (TryParseIpv4Cidr(token, out Ipv4Cidr cidr) && seen.Add(cidr))
             {
                 targets.Add(cidr);
             }
@@ -1616,18 +1669,36 @@ public sealed partial class WfpIsolationManager : IDisposable
             return ranges;
         }
 
+        if (rawPorts.Length > MaxWhitelistPortsChars)
+        {
+            throw new ArgumentException(
+                $"Whitelist port specification exceeds maximum allowed length ({MaxWhitelistPortsChars} characters).",
+                nameof(rawPorts));
+        }
+
         string trimmed = rawPorts.Trim();
         if (trimmed is "*" or "ANY" or "any")
         {
             return ranges;
         }
 
-        string[] tokens = trimmed.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        string[] tokens = trimmed.Split(
+            ',',
+            MaxWhitelistTokensPerField + 2,
+            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         if (tokens.Length == 0)
         {
             throw new ArgumentException($"Invalid empty port specification '{rawPorts}'.", nameof(rawPorts));
         }
 
+        if (tokens.Length > MaxWhitelistTokensPerField)
+        {
+            throw new ArgumentException(
+                $"Whitelist port specification exceeds maximum allowed count ({MaxWhitelistTokensPerField} entries).",
+                nameof(rawPorts));
+        }
+
+        var seen = new HashSet<PortRange>();
         foreach (string token in tokens)
         {
             int dashIndex = token.IndexOf('-', StringComparison.Ordinal);
@@ -1635,10 +1706,15 @@ public sealed partial class WfpIsolationManager : IDisposable
             {
                 if (!ushort.TryParse(token, NumberStyles.None, CultureInfo.InvariantCulture, out ushort port) || port == 0)
                 {
-                    throw new ArgumentException($"Invalid port '{token}' in whitelist specification '{rawPorts}'.", nameof(rawPorts));
+                    throw new ArgumentException($"Invalid port '{token}' in whitelist specification.", nameof(rawPorts));
                 }
 
-                ranges.Add(new PortRange(port, port));
+                var singleRange = new PortRange(port, port);
+                if (seen.Add(singleRange))
+                {
+                    ranges.Add(singleRange);
+                }
+
                 continue;
             }
 
@@ -1650,10 +1726,14 @@ public sealed partial class WfpIsolationManager : IDisposable
                 || low == 0
                 || low > high)
             {
-                throw new ArgumentException($"Invalid port range '{token}' in whitelist specification '{rawPorts}'.", nameof(rawPorts));
+                throw new ArgumentException($"Invalid port range '{token}' in whitelist specification.", nameof(rawPorts));
             }
 
-            ranges.Add(new PortRange(low, high));
+            var portRange = new PortRange(low, high);
+            if (seen.Add(portRange))
+            {
+                ranges.Add(portRange);
+            }
         }
 
         return ranges;
@@ -1672,10 +1752,37 @@ public sealed partial class WfpIsolationManager : IDisposable
             return false;
         }
 
-        string[] addressTokens = remoteAddressPrefix.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (remoteAddressPrefix.Length > MaxWhitelistAddressPrefixChars)
+        {
+            errorMessage = $"Whitelist remote address prefix exceeds maximum allowed length ({MaxWhitelistAddressPrefixChars} characters).";
+            return false;
+        }
+
+        if (protocol is { Length: > MaxWhitelistProtocolChars })
+        {
+            errorMessage = $"Whitelist protocol exceeds maximum allowed length ({MaxWhitelistProtocolChars} characters).";
+            return false;
+        }
+
+        if (remotePorts is { Length: > MaxWhitelistPortsChars })
+        {
+            errorMessage = $"Whitelist port specification exceeds maximum allowed length ({MaxWhitelistPortsChars} characters).";
+            return false;
+        }
+
+        string[] addressTokens = remoteAddressPrefix.Split(
+            ',',
+            MaxWhitelistTokensPerField + 2,
+            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         if (addressTokens.Length == 0)
         {
             errorMessage = "Whitelist remote address prefix is required (IPv4 address or CIDR).";
+            return false;
+        }
+
+        if (addressTokens.Length > MaxWhitelistTokensPerField)
+        {
+            errorMessage = $"Whitelist remote address prefix exceeds maximum allowed count ({MaxWhitelistTokensPerField} entries).";
             return false;
         }
 
@@ -1796,7 +1903,7 @@ public sealed partial class WfpIsolationManager : IDisposable
                 return false;
             }
 
-            int expandedFilterCount = 0;
+            long expandedFilterCount = 0;
             for (int i = 0; i < whitelistRules.Count; i++)
             {
                 NetworkWhitelistRule? rule = whitelistRules[i];
@@ -1811,13 +1918,15 @@ public sealed partial class WfpIsolationManager : IDisposable
                     return false;
                 }
 
-                int ruleExpanded = CountExpandedFiltersForValidRule(rule);
-                expandedFilterCount += ruleExpanded;
-                if (expandedFilterCount > MaxExpandedWfpWhitelistFilters)
+                long ruleExpanded = CountExpandedFiltersForValidRule(rule);
+                if (ruleExpanded > MaxExpandedWfpWhitelistFilters
+                    || expandedFilterCount > MaxExpandedWfpWhitelistFilters - ruleExpanded)
                 {
                     errorMessage = $"NAT allowlist expands to more than {MaxExpandedWfpWhitelistFilters} kernel firewall filters.";
                     return false;
                 }
+
+                expandedFilterCount += ruleExpanded;
             }
         }
 
@@ -1857,7 +1966,7 @@ public sealed partial class WfpIsolationManager : IDisposable
         if (config.WhitelistRules is { Count: > 0 } rawWhitelist)
         {
             List<NetworkWhitelistRule>? cleaned = null;
-            int expandedCount = 0;
+            long expandedCount = 0;
             for (int i = 0; i < rawWhitelist.Count; i++)
             {
                 NetworkWhitelistRule? rule = rawWhitelist[i];
@@ -1865,11 +1974,12 @@ public sealed partial class WfpIsolationManager : IDisposable
                     && (cleaned?.Count ?? i) < MaxWhitelistRulesPerProfile
                     && TryValidateWhitelistRule(rule.RemoteAddressPrefix, rule.Protocol, rule.RemotePorts, out _);
 
-                int ruleExpanded = 0;
+                long ruleExpanded = 0;
                 if (keep)
                 {
                     ruleExpanded = CountExpandedFiltersForValidRule(rule!);
-                    if (expandedCount + ruleExpanded > MaxExpandedWfpWhitelistFilters)
+                    if (ruleExpanded > MaxExpandedWfpWhitelistFilters
+                        || expandedCount > MaxExpandedWfpWhitelistFilters - ruleExpanded)
                     {
                         keep = false;
                     }
@@ -1948,19 +2058,59 @@ public sealed partial class WfpIsolationManager : IDisposable
         };
     }
 
-    private static int CountExpandedFiltersForValidRule(NetworkWhitelistRule rule)
+    private static long CountExpandedFiltersForValidRule(NetworkWhitelistRule rule)
     {
         List<Ipv4Cidr> targets = ParseIpv4CidrList(rule.RemoteAddressPrefix);
         List<PortRange> portRanges = ParsePortRanges(rule.RemotePorts);
         List<byte?> protocols = ParseProtocols(rule.Protocol, hasPortConstraint: portRanges.Count > 0);
-        int perTarget = 0;
+        return CountExpandedFiltersCore(targets.Count, protocols, portRanges.Count);
+    }
+
+    private static long CountExpandedFiltersForParsedEntries(List<ParsedWhitelistEntry> entries)
+    {
+        long total = 0;
+        for (int i = 0; i < entries.Count; i++)
+        {
+            ParsedWhitelistEntry entry = entries[i];
+            long entryCount = CountExpandedFiltersCore(entry.Targets.Count, entry.Protocols, entry.PortRanges.Count);
+            if (entryCount > MaxExpandedWfpWhitelistFilters
+                || total > MaxExpandedWfpWhitelistFilters - entryCount)
+            {
+                return MaxExpandedWfpWhitelistFilters + 1L;
+            }
+
+            total += entryCount;
+        }
+
+        return total;
+    }
+
+    private static long CountExpandedFiltersCore(int targetCount, IReadOnlyList<byte?> protocols, int portRangeCount)
+    {
+        if (targetCount <= 0)
+        {
+            return 0;
+        }
+
+        long perTarget = 0;
         for (int i = 0; i < protocols.Count; i++)
         {
             bool supportsPorts = protocols[i] is null or ProtocolTcp or ProtocolUdp;
-            perTarget += supportsPorts && portRanges.Count > 0 ? portRanges.Count : 1;
+            perTarget += supportsPorts && portRangeCount > 0 ? portRangeCount : 1L;
+            if (perTarget > MaxExpandedWfpWhitelistFilters)
+            {
+                return MaxExpandedWfpWhitelistFilters + 1L;
+            }
         }
 
-        return targets.Count * Math.Max(1, perTarget);
+        long effectivePerTarget = Math.Max(1L, perTarget);
+        if (targetCount > MaxExpandedWfpWhitelistFilters
+            || (long)targetCount * effectivePerTarget > MaxExpandedWfpWhitelistFilters)
+        {
+            return MaxExpandedWfpWhitelistFilters + 1L;
+        }
+
+        return (long)targetCount * effectivePerTarget;
     }
 
     internal static bool TryParseIpv4Cidr(string rawValue, out Ipv4Cidr cidr)

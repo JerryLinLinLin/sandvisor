@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -550,6 +551,94 @@ public sealed class Plan9ProtocolIntegrationTests : IAsyncDisposable
 
         await client.ClunkAsync(reportFid, ct);
         await client.ClunkAsync(rootFid, ct);
+    }
+
+    [Fact]
+    public async Task Plan9DecoderAndVirtualServerRejectOverflowCountsAndNonRequestFramesWithoutLeakingHandles()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // 1. F-14: Plan9Protocol.Decode must throw InvalidDataException (never OverflowException)
+        //    on Rread (0x75), Rreaddir (0x29), and Twrite (0x76) frames with count >= 0x80000000.
+        byte[] badRread = new byte[11];
+        BinaryPrimitives.WriteUInt32LittleEndian(badRread.AsSpan(0, 4), 11u);
+        badRread[4] = (byte)P9MessageType.Rread;
+        BinaryPrimitives.WriteUInt16LittleEndian(badRread.AsSpan(5, 2), 1);
+        BinaryPrimitives.WriteUInt32LittleEndian(badRread.AsSpan(7, 4), 0x8000_0000u);
+        Assert.Throws<InvalidDataException>(() => Plan9Protocol.Decode(badRread));
+
+        byte[] badTwrite = new byte[23];
+        BinaryPrimitives.WriteUInt32LittleEndian(badTwrite.AsSpan(0, 4), 23u);
+        badTwrite[4] = (byte)P9MessageType.Twrite;
+        BinaryPrimitives.WriteUInt16LittleEndian(badTwrite.AsSpan(5, 2), 1);
+        BinaryPrimitives.WriteUInt32LittleEndian(badTwrite.AsSpan(7, 4), 1u);
+        BinaryPrimitives.WriteUInt64LittleEndian(badTwrite.AsSpan(11, 8), 0ul);
+        BinaryPrimitives.WriteUInt32LittleEndian(badTwrite.AsSpan(19, 4), 0x8000_0000u);
+        Assert.Throws<InvalidDataException>(() => Plan9Protocol.Decode(badTwrite));
+
+        // 2. Live VirtualReadOnlyPlan9Server: malformed frames disconnect cleanly and DisposeAsync
+        //    releases pinned host handles without propagating client faults.
+        string pinnedFile = Path.Combine(_tempRoot, "f14-pinned.txt");
+        File.WriteAllText(pinnedFile, "pinned-content");
+        var pinnedInfo = new FileInfo(pinnedFile);
+        byte[] sessionKey = RandomNumberGenerator.GetBytes(HvSocketChannelAuth.SessionKeyBytes);
+
+        await using (VirtualReadOnlyPlan9Server server = VirtualReadOnlyPlan9Server.CreateForTcpLoopback(
+            () => sessionKey,
+            listenPort: 0))
+        {
+            SafeFileHandle pinnedHandle = File.OpenHandle(
+                pinnedFile,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            server.AddOrAppendFile(
+                "vmap-f14",
+                "entry-1",
+                "pinned.txt",
+                pinnedFile,
+                pinnedHandle,
+                pinnedInfo.Length,
+                pinnedInfo.CreationTimeUtc,
+                pinnedInfo.LastWriteTimeUtc,
+                pinnedInfo.LastAccessTimeUtc);
+            server.Start();
+            Assert.NotNull(server.LocalListenPort);
+            int serverPort = server.LocalListenPort.Value;
+
+            using var tcp1 = new TcpClient { NoDelay = true };
+            await tcp1.ConnectAsync(IPAddress.Loopback, serverPort, ct);
+            await using NetworkStream s1 = tcp1.GetStream();
+            await HvSocketChannelAuth.AuthenticateClientAsync(
+                s1,
+                sessionKey,
+                HvSocketAuthChannel.VirtualPlan9,
+                cancellationToken: ct);
+            await s1.WriteAsync(badRread, ct);
+            await s1.FlushAsync(ct);
+
+            byte[] probeBuf = new byte[16];
+            int n1 = await s1.ReadAsync(probeBuf, ct);
+            Assert.Equal(0, n1);
+
+            using var tcp2 = new TcpClient { NoDelay = true };
+            await tcp2.ConnectAsync(IPAddress.Loopback, serverPort, ct);
+            await using NetworkStream s2 = tcp2.GetStream();
+            await HvSocketChannelAuth.AuthenticateClientAsync(
+                s2,
+                sessionKey,
+                HvSocketAuthChannel.VirtualPlan9,
+                cancellationToken: ct);
+            await s2.WriteAsync(badTwrite, ct);
+            await s2.FlushAsync(ct);
+
+            int n2 = await s2.ReadAsync(probeBuf, ct);
+            Assert.Equal(0, n2);
+        }
+
+        // Verify pinned handle was released cleanly on DisposeAsync by deleting the file.
+        File.Delete(pinnedFile);
+        Assert.False(File.Exists(pinnedFile));
     }
 
     public ValueTask DisposeAsync()
