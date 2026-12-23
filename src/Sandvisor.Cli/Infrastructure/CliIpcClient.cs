@@ -95,8 +95,7 @@ internal sealed class CliIpcClient : IAsyncDisposable
         CancellationToken cancellationToken,
         TimeSpan? defaultTimeout = null,
         bool allowUacRetry = true,
-        bool ignoreGlobalTimeoutOverride = false,
-        TokenImpersonationLevel impersonationLevel = TokenImpersonationLevel.Impersonation)
+        bool ignoreGlobalTimeoutOverride = false)
     {
         ArgumentNullException.ThrowIfNull(request);
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -110,7 +109,6 @@ internal sealed class CliIpcClient : IAsyncDisposable
                 englishRequest,
                 effectiveTimeout,
                 commandContext,
-                impersonationLevel,
                 cancellationToken)
             .ConfigureAwait(false);
 
@@ -129,7 +127,6 @@ internal sealed class CliIpcClient : IAsyncDisposable
                         englishRequest,
                         effectiveTimeout,
                         commandContext,
-                        impersonationLevel,
                         cancellationToken)
                     .ConfigureAwait(false);
             }
@@ -433,7 +430,6 @@ internal sealed class CliIpcClient : IAsyncDisposable
         IpcRequest request,
         TimeSpan timeout,
         string commandContext,
-        TokenImpersonationLevel impersonationLevel,
         CancellationToken cancellationToken)
     {
         long startedAt = Stopwatch.GetTimestamp();
@@ -445,7 +441,7 @@ internal sealed class CliIpcClient : IAsyncDisposable
             _env.PipeName,
             PipeDirection.InOut,
             PipeOptions.Asynchronous,
-            impersonationLevel);
+            TokenImpersonationLevel.Impersonation);
 
         int connectTimeoutMs = (int)Math.Clamp(timeout.TotalMilliseconds, 500, DefaultConnectTimeoutMs);
 

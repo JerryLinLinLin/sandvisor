@@ -8,29 +8,26 @@ namespace Sandvisor.Cli.Infrastructure;
 internal static class CliElevationHelper
 {
     private const int ErrorCancelled = 1223;
+    private const string AppExecutableName = "Sandvisor.App.exe";
     private const string CliLogCategory = "Sandvisor.Cli";
 
     public static async Task<ElevationRequestResult> RequestAdminLeaseForCurrentProcessAsync(
         RollingDiagnosticLogger? logger,
         CancellationToken cancellationToken)
     {
-        string? cliPath = Environment.ProcessPath;
-        if (string.IsNullOrWhiteSpace(cliPath) || !File.Exists(cliPath))
-        {
-            string fallback = Path.Combine(AppContext.BaseDirectory, "sandvisor-cli.exe");
-            cliPath = File.Exists(fallback) ? fallback : null;
-        }
-
-        if (cliPath is null)
+        // Elevate sibling WinExe Sandvisor.App.exe rather than console sandvisor-cli.exe so
+        // ShellExecuteEx("runas") never allocates an elevated console host or flashes Windows Terminal.
+        string appPath = Path.Combine(AppContext.BaseDirectory, AppExecutableName);
+        if (!File.Exists(appPath))
         {
             return new ElevationRequestResult(
                 ElevationRequestStatus.Failed,
-                "Unable to locate sandvisor-cli.exe to request Windows UAC elevation.");
+                "Unable to locate Sandvisor.App.exe to request Windows UAC elevation.");
         }
 
         var startInfo = new ProcessStartInfo
         {
-            FileName = cliPath,
+            FileName = appPath,
             Arguments = string.Create(CultureInfo.InvariantCulture, $"--grant-admin-session {Environment.ProcessId}"),
             UseShellExecute = true,
             Verb = "runas",

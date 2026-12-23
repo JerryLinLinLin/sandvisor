@@ -38,6 +38,6 @@
 - **Standard User:** `status`, `sandbox list`, `template list|get`, `image list|get`, `host doctor|prerequisites|gpus`, `network adapters|vpn-adapters`, `settings get`, `activity list`, `update status|check`, `menu status|install|uninstall`, `skill *`, `diagnostics export --offline`.
 - **Owner or Admin:** Launching, stopping, saving state, restarting, editing, snapshotting, compacting, sharing, networking, headless `exec`, `sandbox job *`, `cp`, and inspecting telemetry for the caller's own sandboxes. Accessing another user's sandbox or `maint-*` returns `ElevationRequired` (Exit Code `5`).
 - **Admin / UAC (Service IPC Lease):** `image inspect-iso|build|delete`, `template create|build-cancel|clone|maintain|seal|delete`, `host remediate|restart`, `activity clear`, online `diagnostics export`, and machine-wide `settings set` keys (`data-root`, `warm-standby`, `log-level`, `behavior-monitoring`, `max-telemetry-mb`, `template-*`).
-  - Interactive TTY: auto-requests UAC via signed `sandvisor-cli.exe --grant-admin-session <pid>` and revokes immediately after completion (or before `--wait` polling).
+  - Interactive TTY: auto-requests UAC via signed `Sandvisor.App.exe --grant-admin-session <pid>` and revokes immediately after completion (or before `--wait` polling).
   - Non-interactive / piped / `--json`: fails fast with Exit Code `5`; re-run with `--elevate` only after user approval.
 - **Local Elevated Terminal Only:** `menu uninstall --all-users` requires the CLI process itself to run elevated (an IPC lease does not elevate local PowerShell).
