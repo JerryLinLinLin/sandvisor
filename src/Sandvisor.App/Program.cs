@@ -21,6 +21,13 @@ public static partial class Program
     {
         ProcessHardening.HardenDllSearchOrder();
 
+        // Hidden internal UAC lease bootstrapper; exit immediately before Avalonia, file logging,
+        // or single-instance mutex initialization so elevated helpers never touch user-writable paths.
+        if (AdminElevationHelper.IsGrantAdminSessionCommandLine(args))
+        {
+            return AdminElevationHelper.RunGrantAdminSession(args);
+        }
+
         if (RailWorkerHost.IsWorkerCommandLine(args))
         {
             return RailWorkerHost.Run(args);

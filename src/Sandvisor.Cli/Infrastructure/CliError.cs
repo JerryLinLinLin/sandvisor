@@ -147,8 +147,7 @@ internal sealed class CliException : Exception
     public static CliException FromIpcResponse(
         IpcResponse response,
         string fallbackMessage,
-        string? command = null,
-        bool alwaysAccessDenied = false)
+        string? command = null)
     {
         ArgumentNullException.ThrowIfNull(response);
 
@@ -189,11 +188,6 @@ internal sealed class CliException : Exception
                 ? "Access denied. You do not have permission to perform this operation."
                 : $"Access denied: {rawMessage}";
             return AccessDenied(IpcErrorCodes.AccessDenied, msg, command: command);
-        }
-
-        if (alwaysAccessDenied)
-        {
-            return AccessDenied(code ?? IpcErrorCodes.AccessDenied, rawMessage, command: command);
         }
 
         if (string.Equals(code, IpcErrorCodes.NotFound, StringComparison.OrdinalIgnoreCase))

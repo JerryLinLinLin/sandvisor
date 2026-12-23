@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using Sandvisor.Cli.Commands;
@@ -99,13 +98,6 @@ internal static class Program
     {
         ArgumentNullException.ThrowIfNull(args);
         ArgumentNullException.ThrowIfNull(env);
-
-        // Hidden internal helper used by UAC elevation bootstrapper (never shown in --help).
-        // Branch BEFORE opening any file logger so elevated UAC helpers never touch user-writable log directories.
-        if (args.Length > 0 && string.Equals(args[0], "--grant-admin-session", StringComparison.Ordinal))
-        {
-            return await HandleGrantAdminSessionAsync(args[1..], env, logger: null, cancellationToken).ConfigureAwait(false);
-        }
 
         using RollingDiagnosticLogger? logger = CreateCliLoggerOrNull(env);
 
@@ -303,68 +295,6 @@ internal static class Program
             DiagnosticLogPaths.GetUserLogsDirectory(),
             "cli",
             debugEnabled: TryReadDebugEnabledFromConfig());
-    }
-
-    private static async Task<int> HandleGrantAdminSessionAsync(
-        string[] args,
-        CliRuntimeEnvironment env,
-        RollingDiagnosticLogger? logger,
-        CancellationToken cancellationToken)
-    {
-        if (args.Length != 1
-            || !int.TryParse(args[0].Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out int targetPid)
-            || targetPid <= 0)
-        {
-            logger?.Warning(CliLogCategory, "CLI '--grant-admin-session' invoked with invalid target process ID.");
-            await env.Stderr.WriteLineAsync("Invalid target process ID for --grant-admin-session.").ConfigureAwait(false);
-            return CliExitCodes.UsageError;
-        }
-
-        var globals = new CliGlobalOptions(
-            OutputMode: CliOutputMode.Human,
-            NoColor: true,
-            ElevationPolicy: CliElevationPolicy.NoElevate,
-            NonInteractive: true,
-            HelpRequested: false,
-            VersionRequested: false,
-            TimeoutOverride: null);
-        var output = new CliOutputWriter(env, globals);
-        await using var ipc = new CliIpcClient(env, globals, output, logger);
-
-        try
-        {
-            // Use TokenImpersonationLevel.Identification so an elevated UAC helper never exposes
-            // an impersonable administrator token on the named pipe.
-            IpcResponse response = await ipc.SendAsync(
-                new IpcRequest(
-                    Guid.NewGuid().ToString("N"),
-                    IpcCommandNames.GrantAdminSession,
-                    TargetProcessId: targetPid),
-                "--grant-admin-session",
-                cancellationToken,
-                allowUacRetry: false,
-                impersonationLevel: TokenImpersonationLevel.Identification).ConfigureAwait(false);
-
-            if (!response.Success)
-            {
-                CliException failure = CliException.FromIpcResponse(
-                    response,
-                    "Failed to grant administrator session.",
-                    "--grant-admin-session",
-                    alwaysAccessDenied: true);
-                logger?.Warning(CliLogCategory, $"GrantAdminSession for PID {targetPid} failed: {failure.Error.Message}");
-                await env.Stderr.WriteLineAsync(failure.Error.Message).ConfigureAwait(false);
-                return CliExitCodes.AccessDenied;
-            }
-
-            return CliExitCodes.Success;
-        }
-        catch (CliException ex)
-        {
-            logger?.Warning(CliLogCategory, $"GrantAdminSession for PID {targetPid} failed: {ex.Error.Message}");
-            await env.Stderr.WriteLineAsync(ex.Error.Message).ConfigureAwait(false);
-            return CliExitCodes.AccessDenied;
-        }
     }
 
     private static CliException UnknownTopLevelCommand(string command)

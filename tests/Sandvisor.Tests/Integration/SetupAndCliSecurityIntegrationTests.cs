@@ -12,6 +12,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
+using Sandvisor.App.Services;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
@@ -519,10 +520,16 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
             Assert.False(string.IsNullOrWhiteSpace(statusStderr.ToString()));
         }
 
-        // 3. --grant-admin-session <pid> sends IpcCommandNames.GrantAdminSession with TargetProcessId
-        //    and downgrades pipe impersonation to Identification so a hijacked pipe cannot impersonate an elevated admin token.
+        // 3. WinExe AdminElevationHelper handles --grant-admin-session <pid>, sends IpcCommandNames.GrantAdminSession
+        //    with TargetProcessId, and downgrades pipe impersonation to Identification so a hijacked pipe cannot
+        //    impersonate an elevated admin token.
         const int TargetAppPid = 42424;
-        string grantPipeName = $"Sandvisor.CliTest.Grant.{Guid.NewGuid():N}";
+        string targetPidArg = TargetAppPid.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        Assert.True(AdminElevationHelper.IsGrantAdminSessionCommandLine([AdminElevationHelper.GrantAdminSessionFlag, targetPidArg]));
+        Assert.False(AdminElevationHelper.IsGrantAdminSessionCommandLine([]));
+        Assert.False(AdminElevationHelper.IsGrantAdminSessionCommandLine([@"C:\temp\sample.exe", AdminElevationHelper.GrantAdminSessionFlag]));
+
+        string grantPipeName = $"Sandvisor.AppTest.Grant.{Guid.NewGuid():N}";
         IpcRequest? observedGrantRequest = null;
         TokenImpersonationLevel? observedGrantImpersonationLevel = null;
 
@@ -537,24 +544,20 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
             },
             ct);
 
-        using var grantStdout = new StringWriter();
-        using var grantStderr = new StringWriter();
-        int grantExitCode = await CliProgram.RunAsync(
-            ["--grant-admin-session", TargetAppPid.ToString(System.Globalization.CultureInfo.InvariantCulture)],
+        int grantExitCode = await AdminElevationHelper.RunGrantAdminSessionAsync(
+            [AdminElevationHelper.GrantAdminSessionFlag, targetPidArg],
             pipeName: grantPipeName,
-            outputWriter: grantStdout,
-            errorWriter: grantStderr);
+            cancellationToken: ct);
         await grantServerTask;
 
-        Assert.Equal(0, grantExitCode);
+        Assert.Equal(AdminElevationHelper.ExitCodeSuccess, grantExitCode);
         Assert.NotNull(observedGrantRequest);
         Assert.Equal(IpcCommandNames.GrantAdminSession, observedGrantRequest.Command);
         Assert.Equal(TargetAppPid, observedGrantRequest.TargetProcessId);
         Assert.Equal(TokenImpersonationLevel.Identification, observedGrantImpersonationLevel);
-        Assert.True(string.IsNullOrEmpty(grantStderr.ToString()));
 
-        // 4. --grant-admin-session failure returns exit code 5 and writes to stderr.
-        string grantFailPipeName = $"Sandvisor.CliTest.GrantFail.{Guid.NewGuid():N}";
+        // 4. --grant-admin-session failure returns exit code 5.
+        string grantFailPipeName = $"Sandvisor.AppTest.GrantFail.{Guid.NewGuid():N}";
         Task grantFailServerTask = RunSingleRequestMockPipeServerAsync(
             grantFailPipeName,
             currentUserSid,
@@ -565,25 +568,41 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
                 ErrorCode: IpcErrorCodes.ElevationRequired),
             ct);
 
-        using var grantFailStderr = new StringWriter();
-        int grantFailExitCode = await CliProgram.RunAsync(
-            ["--grant-admin-session", TargetAppPid.ToString(System.Globalization.CultureInfo.InvariantCulture)],
+        int grantFailExitCode = await AdminElevationHelper.RunGrantAdminSessionAsync(
+            [AdminElevationHelper.GrantAdminSessionFlag, targetPidArg],
             pipeName: grantFailPipeName,
-            outputWriter: new StringWriter(),
-            errorWriter: grantFailStderr);
+            cancellationToken: ct);
         await grantFailServerTask;
 
-        Assert.Equal(5, grantFailExitCode);
-        Assert.False(string.IsNullOrWhiteSpace(grantFailStderr.ToString()));
+        Assert.Equal(AdminElevationHelper.ExitCodeAccessDenied, grantFailExitCode);
 
-        // 5. Invalid PID returns exit code 2 without contacting the service; --help does not expose internal flag.
-        using var invalidPidStderr = new StringWriter();
-        int invalidPidExitCode = await CliProgram.RunAsync(
-            ["--grant-admin-session", "0"],
+        // 5. Invalid PID/arity returns exit code 2 without contacting the service; sandvisor-cli rejects the old flag
+        //    and --help never exposes it.
+        int invalidPidExitCode = await AdminElevationHelper.RunGrantAdminSessionAsync(
+            [AdminElevationHelper.GrantAdminSessionFlag, "0"],
+            pipeName: grantPipeName,
+            cancellationToken: ct);
+        Assert.Equal(AdminElevationHelper.ExitCodeUsageError, invalidPidExitCode);
+
+        int missingPidExitCode = await AdminElevationHelper.RunGrantAdminSessionAsync(
+            [AdminElevationHelper.GrantAdminSessionFlag],
+            pipeName: grantPipeName,
+            cancellationToken: ct);
+        Assert.Equal(AdminElevationHelper.ExitCodeUsageError, missingPidExitCode);
+
+        int extraArgExitCode = await AdminElevationHelper.RunGrantAdminSessionAsync(
+            [AdminElevationHelper.GrantAdminSessionFlag, targetPidArg, "extra"],
+            pipeName: grantPipeName,
+            cancellationToken: ct);
+        Assert.Equal(AdminElevationHelper.ExitCodeUsageError, extraArgExitCode);
+
+        using var cliRemovedFlagStderr = new StringWriter();
+        int cliRemovedFlagExitCode = await CliProgram.RunAsync(
+            [AdminElevationHelper.GrantAdminSessionFlag, targetPidArg],
             pipeName: grantPipeName,
             outputWriter: new StringWriter(),
-            errorWriter: invalidPidStderr);
-        Assert.Equal(2, invalidPidExitCode);
+            errorWriter: cliRemovedFlagStderr);
+        Assert.Equal(2, cliRemovedFlagExitCode);
 
         using var helpStdout = new StringWriter();
         int helpExitCode = await CliProgram.RunAsync(
