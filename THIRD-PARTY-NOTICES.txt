@@ -115,3 +115,8 @@ Avalonia.Headless.XUnit
 - License: MIT License
 - Copyright: Copyright (c) The AvaloniaUI Project
 - Source: https://github.com/AvaloniaUI/Avalonia
+
+YamlDotNet
+- License: MIT License
+- Copyright: Copyright (c) Antoine Aubry and contributors
+- Source: https://github.com/aaubry/YamlDotNet

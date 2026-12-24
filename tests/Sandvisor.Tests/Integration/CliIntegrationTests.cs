@@ -1022,17 +1022,28 @@ public sealed class CliIntegrationTests : IAsyncDisposable
             currentDirectory: cwd ?? projectDir,
             getEnvironmentVariable: static _ => null);
 
-        // 1. skill list & skill show (raw Markdown + stamped version + valid agentskills.io frontmatter)
+        // 1. skill list & skill show (raw Markdown + stamped version + strict agentskills.io YAML validation)
         (int listExit, string listOut, _) = await InvokeCliAsync(["skill", "list", "--json"], (o, e) => MakeEnv(o, e));
         Assert.Equal(0, listExit);
-        Assert.Contains("\"name\": \"sandvisor\"", listOut, StringComparison.Ordinal);
+        using (JsonDocument listDoc = JsonDocument.Parse(listOut))
+        {
+            JsonElement skillEntry = listDoc.RootElement.GetProperty("data").GetProperty("skills")
+                .EnumerateArray()
+                .Single(e => e.GetProperty("name").GetString() == SkillCatalog.DefaultSkillName);
+            Assert.Contains("automate GUI applications", skillEntry.GetProperty("description").GetString(), StringComparison.Ordinal);
+            Assert.Equal(
+                "Requires Windows 11 with Sandvisor installed and sandvisor (or legacy alias sandvisor-cli) on PATH.",
+                skillEntry.GetProperty("compatibility").GetString());
+        }
 
         (int showExit, string showOut, string showErr) = await InvokeCliAsync(["skill", "show"], (o, e) => MakeEnv(o, e));
         Assert.Equal(0, showExit);
         Assert.True(string.IsNullOrWhiteSpace(showErr), showErr);
-        Assert.StartsWith("---\nname: sandvisor\n", showOut, StringComparison.Ordinal);
-        Assert.Contains("cli: sandvisor\n", showOut, StringComparison.Ordinal);
-        Assert.DoesNotContain("{{CLI_VERSION}}", showOut, StringComparison.Ordinal);
+        AgentSkillFrontmatterValidator.ValidationResult showValidation = AgentSkillFrontmatterValidator.ValidateText(
+            showOut,
+            expectedDirectoryName: SkillCatalog.DefaultSkillName);
+        Assert.True(showValidation.IsValid, string.Join("; ", showValidation.Errors));
+        Assert.Equal("sandvisor", showValidation.Frontmatter!.Metadata?["cli"]);
 
         (int refExit, string refOut, _) = await InvokeCliAsync(["skill", "show", "--ref", "commands"], (o, e) => MakeEnv(o, e));
         Assert.Equal(0, refExit);
@@ -1091,9 +1102,22 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         string explicitSkillDir = Path.Combine(customExportDir, "sandvisor");
         (int expExit, _, _) = await InvokeCliAsync(["skill", "export", "--dir", explicitSkillDir, "--json"], (o, e) => MakeEnv(o, e));
         Assert.Equal(0, expExit);
-        Assert.True(File.Exists(Path.Combine(explicitSkillDir, "SKILL.md")));
+        string exportedSkillMdPath = Path.Combine(explicitSkillDir, "SKILL.md");
+        Assert.True(File.Exists(exportedSkillMdPath));
         Assert.False(File.Exists(Path.Combine(explicitSkillDir, ".sandvisor-skill.json")));
         Assert.False(Directory.Exists(Path.Combine(explicitSkillDir, "sandvisor")));
+
+        byte[] exportedSkillBytes = await File.ReadAllBytesAsync(exportedSkillMdPath, ct);
+        AgentSkillFrontmatterValidator.ValidationResult exportValidation = AgentSkillFrontmatterValidator.ValidateBytes(
+            exportedSkillBytes,
+            expectedDirectoryName: Path.GetFileName(explicitSkillDir));
+        Assert.True(exportValidation.IsValid, string.Join("; ", exportValidation.Errors));
+        foreach (string refFilePath in Directory.EnumerateFiles(Path.Combine(explicitSkillDir, "references"), "*.md"))
+        {
+            AgentSkillFrontmatterValidator.AssertStrictUtf8NoBomLfBytes(
+                await File.ReadAllBytesAsync(refFilePath, ct),
+                Path.GetFileName(refFilePath));
+        }
 
         // 5. Project-scope CWD safety guards reject C:\Windows, C:\, and userProfile root!
         Assert.Equal(CliExitCodes.UsageError, (await InvokeCliAsync(["skill", "install", "--scope", "project"], (o, e) => MakeEnv(o, e, @"C:\Windows"))).ExitCode);
@@ -1278,6 +1302,244 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         Assert.Equal(0, (await InvokeCliAsync(["skill", "install", "--dir", dotParent, "--force"], (o, e) => MakeEnv(o, e))).ExitCode);
         Assert.True(File.Exists(Path.Combine(dotSkillDir, "SKILL.md")), "Newly installed SKILL.md must never be self-deleted by stale manifest cleanup.");
         Assert.True(File.Exists(Path.Combine(dotSkillDir, "references", "commands.md")), "Newly installed references/commands.md must remain intact.");
+    }
+
+    [Fact]
+    public async Task EmbeddedAiSkillConformsToAgentSkillsSpecCrossHarnessYamlAndRepairsPr83UpgradeAsync()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // 1. Raw embedded SKILL.md resource: strict UTF-8 without BOM; normalizes cleanly even on Windows CRLF checkouts.
+        using (Stream? rawStream = typeof(SkillCatalog).Assembly.GetManifestResourceStream(
+            "Sandvisor.Core.Skills.EmbeddedSkills.sandvisor.SKILL.md"))
+        {
+            Assert.NotNull(rawStream);
+            using var ms = new MemoryStream();
+            await rawStream.CopyToAsync(ms, ct);
+            AgentSkillFrontmatterValidator.ValidationResult rawValidation = AgentSkillFrontmatterValidator.ValidateBytes(
+                ms.ToArray(),
+                expectedDirectoryName: SkillCatalog.DefaultSkillName,
+                allowCrLf: true,
+                allowVersionPlaceholder: true);
+            Assert.True(rawValidation.IsValid, string.Join("; ", rawValidation.Errors));
+            Assert.Equal("{{CLI_VERSION}}", rawValidation.Frontmatter!.Metadata?["version"]);
+        }
+
+        // 2. Rendered skill packages across SemVer, build-metadata, and numeric-looking versions pass strict YAML 1.1/1.2,
+        //    AS001-AS010, cross-harness single-line/plain-scalar rules, SkillCatalog parity, and reference-link integrity.
+        string[] testVersions = ["1.6.0-rc.1", "1.6.0+abc123", "1.6", "2.0"];
+        for (int v = 0; v < testVersions.Length; v++)
+        {
+            string version = testVersions[v];
+            IReadOnlyList<EmbeddedSkillPackage> skills = SkillCatalog.GetAllSkills(version);
+            Assert.NotEmpty(skills);
+
+            for (int s = 0; s < skills.Count; s++)
+            {
+                EmbeddedSkillPackage skill = skills[s];
+                byte[] emittedBytes = SkillCatalog.EncodeLfUtf8(skill.SkillMarkdown);
+                AgentSkillFrontmatterValidator.ValidationResult result = AgentSkillFrontmatterValidator.ValidateBytes(
+                    emittedBytes,
+                    expectedDirectoryName: skill.Name);
+                Assert.True(result.IsValid, $"Version '{version}' failed validation: {string.Join("; ", result.Errors)}");
+
+                AgentSkillFrontmatterValidator.ParsedFrontmatter fm = result.Frontmatter!;
+                Assert.Equal(skill.Name, fm.Name);
+                Assert.Equal(skill.License, fm.License);
+                Assert.Equal(skill.Compatibility, fm.Compatibility);
+                Assert.StartsWith(skill.Description, fm.Description, StringComparison.Ordinal);
+                Assert.NotNull(fm.Metadata);
+                Assert.Equal(skill.Version, fm.Metadata["version"]);
+
+                IReadOnlySet<string> referencedPaths = AgentSkillFrontmatterValidator.ExtractReferencedRelativePaths(fm.Body);
+                var actualReferencePaths = new HashSet<string>(
+                    skill.ReferenceFiles.Select(static f => f.RelativePath),
+                    StringComparer.OrdinalIgnoreCase);
+                Assert.Equal(actualReferencePaths, referencedPaths);
+
+                for (int r = 0; r < skill.ReferenceFiles.Count; r++)
+                {
+                    EmbeddedSkillFile refFile = skill.ReferenceFiles[r];
+                    AgentSkillFrontmatterValidator.AssertStrictUtf8NoBomLfBytes(
+                        SkillCatalog.EncodeLfUtf8(refFile.Content),
+                        refFile.RelativePath);
+                }
+            }
+        }
+
+        // 3. Same-version PR #83 upgrade path: seed all 4 tracked files at the exact current CLI version with the broken
+        //    unquoted-colon SKILL.md (UTF-8 no-BOM LF) so SkillInstaller exercises per-file SHA-256 hash-drift detection.
+        string upgradeProfile = Path.Combine(_tempRoot, "pr83-upgrade-profile");
+        Directory.CreateDirectory(upgradeProfile);
+        CliRuntimeEnvironment MakeUpgradeEnv(StringWriter stdout, StringWriter stderr) => new(
+            stdout: stdout,
+            stderr: stderr,
+            isInteractiveOverride: false,
+            isElevatedOverride: false,
+            sessionIdOverride: 1,
+            userProfileDirectory: upgradeProfile,
+            currentDirectory: _tempRoot,
+            getEnvironmentVariable: static _ => null);
+
+        string currentCliVersion;
+        using (var dummyOut = new StringWriter())
+        using (var dummyErr = new StringWriter())
+        {
+            currentCliVersion = MakeUpgradeEnv(dummyOut, dummyErr).GetCliVersion();
+        }
+
+        EmbeddedSkillPackage currentSkill = SkillCatalog.GetSkill(null, currentCliVersion);
+        string agySkillDir = Path.Combine(upgradeProfile, ".gemini", "config", "skills", "sandvisor");
+        string agyRefsDir = Path.Combine(agySkillDir, "references");
+        Directory.CreateDirectory(agyRefsDir);
+
+        string brokenPr83SkillMd = $$"""
+            ---
+            name: sandvisor
+            description: >-
+              Launch and inspect Windows 11 Hyper-V sandboxes using the sandvisor CLI.
+            license: Apache-2.0
+            compatibility: Requires Windows 11 with Sandvisor installed and sandvisor on PATH (legacy alias: sandvisor-cli).
+            metadata:
+              author: Sandvisor
+              version: "{{currentCliVersion}}"
+              cli: sandvisor
+            ---
+
+            # Sandvisor CLI Skill
+
+            Legacy PR #83 content with broken frontmatter.
+            """.Replace("\r\n", "\n", StringComparison.Ordinal) + "\n";
+
+        string brokenSkillMdPath = Path.Combine(agySkillDir, "SKILL.md");
+        await File.WriteAllBytesAsync(brokenSkillMdPath, SkillCatalog.EncodeLfUtf8(brokenPr83SkillMd), ct);
+
+        var seededManifestFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["SKILL.md"] = SkillCatalog.ComputeLfSha256Hex(brokenPr83SkillMd),
+        };
+        for (int i = 0; i < currentSkill.ReferenceFiles.Count; i++)
+        {
+            EmbeddedSkillFile refFile = currentSkill.ReferenceFiles[i];
+            string refDest = Path.Combine(agySkillDir, refFile.RelativePath.Replace('/', Path.DirectorySeparatorChar));
+            await File.WriteAllBytesAsync(refDest, SkillCatalog.EncodeLfUtf8(refFile.Content), ct);
+            seededManifestFiles[refFile.RelativePath] = SkillCatalog.ComputeLfSha256Hex(refFile.Content);
+        }
+
+        var seededManifest = new SkillInstallManifest(
+            SchemaVersion: 1,
+            SkillName: currentSkill.Name,
+            CliVersion: currentCliVersion,
+            InstalledAtUtc: DateTimeOffset.UtcNow,
+            Files: seededManifestFiles);
+        string seededManifestJson = SkillCatalog.NormalizeToLf(
+            JsonSerializer.Serialize(seededManifest, SkillManifestJsonContext.Default.SkillInstallManifest)) + "\n";
+        await File.WriteAllBytesAsync(
+            Path.Combine(agySkillDir, SkillInstaller.ManifestFileName),
+            SkillCatalog.EncodeLfUtf8(seededManifestJson),
+            ct);
+
+        // Confirm seeded broken SKILL.md actually fails strict validation before upgrade.
+        AgentSkillFrontmatterValidator.ValidationResult preUpgradeValidation = AgentSkillFrontmatterValidator.ValidateBytes(
+            await File.ReadAllBytesAsync(brokenSkillMdPath, ct),
+            expectedDirectoryName: SkillCatalog.DefaultSkillName);
+        Assert.False(preUpgradeValidation.IsValid);
+
+        (int statusBeforeExit, string statusBeforeOut, _) = await InvokeCliAsync(
+            ["skill", "status", "--scope", "global", "--json"],
+            MakeUpgradeEnv);
+        Assert.Equal(0, statusBeforeExit);
+        using (JsonDocument beforeDoc = JsonDocument.Parse(statusBeforeOut))
+        {
+            JsonElement agyTarget = beforeDoc.RootElement.GetProperty("data").GetProperty("targets")
+                .EnumerateArray()
+                .Single(e => e.GetProperty("harnessId").GetString() == "antigravity");
+            Assert.Equal("outdated", agyTarget.GetProperty("status").GetString());
+        }
+
+        (int repairExit, string repairOut, string repairErr) = await InvokeCliAsync(
+            ["skill", "install", "--agent", "antigravity", "--scope", "global", "--json"],
+            MakeUpgradeEnv);
+        Assert.Equal(0, repairExit);
+        Assert.True(string.IsNullOrWhiteSpace(repairErr), repairErr);
+        using (JsonDocument repairDoc = JsonDocument.Parse(repairOut))
+        {
+            JsonElement result = repairDoc.RootElement.GetProperty("data").GetProperty("results")
+                .EnumerateArray()
+                .Single();
+            Assert.Equal("updated", result.GetProperty("action").GetString());
+        }
+
+        AgentSkillFrontmatterValidator.ValidationResult postUpgradeValidation = AgentSkillFrontmatterValidator.ValidateBytes(
+            await File.ReadAllBytesAsync(brokenSkillMdPath, ct),
+            expectedDirectoryName: SkillCatalog.DefaultSkillName);
+        Assert.True(postUpgradeValidation.IsValid, string.Join("; ", postUpgradeValidation.Errors));
+
+        (int statusAfterExit, string statusAfterOut, _) = await InvokeCliAsync(
+            ["skill", "status", "--scope", "global", "--json"],
+            MakeUpgradeEnv);
+        Assert.Equal(0, statusAfterExit);
+        using (JsonDocument afterDoc = JsonDocument.Parse(statusAfterOut))
+        {
+            JsonElement agyTarget = afterDoc.RootElement.GetProperty("data").GetProperty("targets")
+                .EnumerateArray()
+                .Single(e => e.GetProperty("harnessId").GetString() == "antigravity");
+            Assert.Equal("installed", agyTarget.GetProperty("status").GetString());
+        }
+
+        // 4. Negative regression checks proving the validator rejects each concrete cross-harness failure mode.
+        string[] invalidSkillDocuments =
+        [
+            // Unquoted colon-space in compatibility (exact PR #83 regression)
+            "---\nname: sandvisor\ndescription: Single line description.\ncompatibility: Requires sandvisor (legacy alias: sandvisor-cli).\n---\n\n# Body\n",
+            // Folded block scalar description (breaks Kiro CLI #11726 and Claude line-wise readers)
+            "---\nname: sandvisor\ndescription: >-\n  Folded multiline description.\n---\n\n# Body\n",
+            // Multi-line plain scalar description (folds newline to space but spans 2 physical lines)
+            "---\nname: sandvisor\ndescription: First physical line\n  second physical line.\n---\n\n# Body\n",
+            // Next-line scalar description (key and value on different physical lines)
+            "---\nname: sandvisor\ndescription:\n  Next line description.\n---\n\n# Body\n",
+            // Angle brackets in description (rejected by Anthropic & OpenClaw quick_validate.py)
+            "---\nname: sandvisor\ndescription: Run <sandbox> commands safely.\n---\n\n# Body\n",
+            // Unexpected top-level key
+            "---\nname: sandvisor\ndescription: Valid description.\nextra-field: disallowed\n---\n\n# Body\n",
+            // Duplicate top-level key
+            "---\nname: sandvisor\nname: sandvisor\ndescription: Valid description.\n---\n\n# Body\n",
+            // Duplicate key inside metadata
+            "---\nname: sandvisor\ndescription: Valid description.\nmetadata:\n  author: Sandvisor\n  author: Other\n---\n\n# Body\n",
+            // Tab indentation in frontmatter
+            "---\nname: sandvisor\ndescription: Valid description.\nmetadata:\n\tauthor: Sandvisor\n---\n\n# Body\n",
+            // Unquoted numeric metadata value (coerced to float in YAML parsers, violating AS008)
+            "---\nname: sandvisor\ndescription: Valid description.\nmetadata:\n  version: 1.6\n---\n\n# Body\n",
+            // Unquoted YAML 1.1 boolean literal in metadata
+            "---\nname: sandvisor\ndescription: Valid description.\nmetadata:\n  enabled: yes\n---\n\n# Body\n",
+            // Unquoted ISO date literal in metadata (coerced to date in PyYAML)
+            "---\nname: sandvisor\ndescription: Valid description.\nmetadata:\n  released: 2026-01-01\n---\n\n# Body\n",
+            // Unquoted null literal in metadata
+            "---\nname: sandvisor\ndescription: Valid description.\nmetadata:\n  owner: null\n---\n\n# Body\n",
+            // Explicit non-string YAML tag on quoted scalar
+            "---\nname: sandvisor\ndescription: Valid description.\nmetadata:\n  version: !!float \"1.6\"\n---\n\n# Body\n",
+            // Folded block scalar on name / metadata fields
+            "---\nname: >-\n  sandvisor\ndescription: Valid description.\n---\n\n# Body\n",
+            "---\nname: sandvisor\ndescription: Valid description.\nmetadata:\n  version:\n    \"1.6.0\"\n---\n\n# Body\n",
+            // YAML anchor/alias in frontmatter (unsupported by strictyaml & VS Code yaml.ts)
+            "---\nname: sandvisor\ndescription: Valid description.\nmetadata:\n  a: &a foo\n  *a: bar\n---\n\n# Body\n",
+        ];
+
+        for (int i = 0; i < invalidSkillDocuments.Length; i++)
+        {
+            AgentSkillFrontmatterValidator.ValidationResult negative = AgentSkillFrontmatterValidator.ValidateText(
+                invalidSkillDocuments[i],
+                expectedDirectoryName: SkillCatalog.DefaultSkillName);
+            Assert.False(negative.IsValid, $"Expected negative fixture #{i} to fail validation.");
+        }
+
+        // UTF-8 BOM and CRLF rejected in strict emitted-byte mode.
+        const string MinimalValid = "---\nname: sandvisor\ndescription: Valid single line description.\n---\n\n# Body\n";
+        byte[] bomBytes = [0xEF, 0xBB, 0xBF, .. Encoding.UTF8.GetBytes(MinimalValid)];
+        Assert.False(AgentSkillFrontmatterValidator.ValidateBytes(bomBytes, SkillCatalog.DefaultSkillName).IsValid);
+
+        byte[] crlfBytes = Encoding.UTF8.GetBytes(MinimalValid.Replace("\n", "\r\n", StringComparison.Ordinal));
+        Assert.False(AgentSkillFrontmatterValidator.ValidateBytes(crlfBytes, SkillCatalog.DefaultSkillName).IsValid);
     }
 
     private static async Task<(int ExitCode, string Stdout, string Stderr)> InvokeCliAsync(

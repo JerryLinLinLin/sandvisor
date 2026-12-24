@@ -20,6 +20,7 @@ using Sandvisor.App.ViewModels;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Skills;
 using Sandvisor.Core.Updates;
 using Sandvisor.Core.Versioning;
 using Sandvisor.Service.Orchestration;
@@ -619,7 +620,19 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
             CurrentVersion: "1.3.0",
             LastCheckedUtc: DateTimeOffset.UtcNow));
 
-        using var viewModel = new MainViewModel(backend, rail, updateService: fakeUpdater, ownsUpdateService: false);
+        string isolatedSkillProfile = Path.Combine(Path.GetTempPath(), $"SandvisorUpdateUiSkills_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(isolatedSkillProfile);
+        var isolatedSkillEnv = new AgentSkillEnvironment(
+            userProfileDirectory: isolatedSkillProfile,
+            getEnvironmentVariable: static _ => null,
+            skillVersion: "1.3.0");
+
+        using var viewModel = new MainViewModel(
+            backend,
+            rail,
+            updateService: fakeUpdater,
+            ownsUpdateService: false,
+            agentSkillEnvironmentFactory: () => isolatedSkillEnv);
         var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
         window.Show();
         try
@@ -796,6 +809,19 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
         {
             window.AllowExit = true;
             window.Close();
+            try
+            {
+                if (Directory.Exists(isolatedSkillProfile))
+                {
+                    Directory.Delete(isolatedSkillProfile, recursive: true);
+                }
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
         }
     }
 
