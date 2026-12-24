@@ -1475,7 +1475,7 @@ internal sealed class GuestGuiBroker : IAsyncDisposable
         return new SafeKernelHandle((nint)rawToken.Value, ownsHandle: true);
     }
 
-    private static unsafe string ExtractTokenUserSid(SafeKernelHandle tokenHandle)
+    internal static unsafe string ExtractTokenUserSid(SafeKernelHandle tokenHandle)
     {
         _ = GuestSystemNative.GetTokenInformation(tokenHandle, TokenUserClass, null, 0, out uint needed);
         if (needed == 0 || needed > 4096)

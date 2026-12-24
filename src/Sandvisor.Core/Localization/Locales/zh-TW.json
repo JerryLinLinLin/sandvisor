@@ -379,6 +379,7 @@
   "SoftwareErr.InstallerRequiresDesktop": "此安裝程式需要手動互動操作，請開啟編輯桌面手動安裝。",
   "SoftwareErr.InstallFailedGeneric": "安裝失敗，請檢視詳細記錄或在編輯桌面中手動安裝。",
   "SoftwareErr.PackageNotFound": "軟體來源中找不到該套件，請確認套件 ID 後再試。",
+  "SoftwareErr.SessionPrimeFailed": "無法初始化範本使用者工作階段。請先開啟一次編輯桌面後再重試。",
   "SoftwareErr.SourceUnavailable": "無法連線至軟體來源，請檢查網路連線後再試。",
   "SoftwareErr.TimeoutOrInteractive": "安裝逾時或正在等待使用者互動輸入，建議開啟編輯桌面手動安裝。",
   "SoftwareErr.WinGetNotReady": "無法在範本中準備 Windows 套件管理員。",

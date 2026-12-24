@@ -14,6 +14,10 @@ namespace Sandvisor.Core.Protocols;
 
 public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
 {
+    private readonly record struct AllowedProcessEntry(long CreationTicks, string? AllowedUserSid);
+
+    private readonly record struct ActiveTunnelConnection(Task RelayTask, int PeerPid);
+
     private const int RelayBufferSize = 65536;
     private const int MaxTcpTableRetries = 6;
     private const uint TcpTableHeadroomBytes = 4096;
@@ -21,12 +25,12 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
 
     private readonly Func<CancellationToken, Task<Stream>> _upstreamStreamFactory;
     private readonly Lock _policyLock = new();
-    private readonly Dictionary<int, long> _allowedProcessIds = [];
+    private readonly Dictionary<int, AllowedProcessEntry> _allowedProcessIds = [];
     private readonly string? _authorizedUserSid;
     private readonly bool _allowSameUserSid;
     private readonly Func<int, bool>? _peerProcessValidator;
     private readonly CancellationTokenSource _shutdownCts = new();
-    private readonly ConcurrentDictionary<long, Task> _activeConnections = new();
+    private readonly ConcurrentDictionary<long, ActiveTunnelConnection> _activeConnections = new();
     private readonly IDiagnosticSink? _diagnosticSink;
 
     private TcpListener? _listener;
@@ -51,9 +55,10 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
             foreach (int pid in allowedProcessIds)
             {
                 ArgumentOutOfRangeException.ThrowIfNegativeOrZero(pid, nameof(allowedProcessIds));
-                _allowedProcessIds[pid] = TryGetProcessCreationTimeUtcTicks(pid, out long creationTicks)
-                    ? creationTicks
+                long creationTicks = TryGetProcessCreationTimeUtcTicks(pid, out long ticks)
+                    ? ticks
                     : 0L;
+                _allowedProcessIds[pid] = new AllowedProcessEntry(creationTicks, AllowedUserSid: null);
             }
         }
 
@@ -82,6 +87,19 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
     public bool IsRunning => Volatile.Read(ref _started) != 0 && Volatile.Read(ref _disposed) == 0;
 
     public int ActiveConnectionCount => _activeConnections.Count;
+
+    public bool HasActiveConnectionOtherThanProcess(int excludedProcessId)
+    {
+        foreach (ActiveTunnelConnection connection in _activeConnections.Values)
+        {
+            if (connection.PeerPid != excludedProcessId && !connection.RelayTask.IsCompleted)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     public long RejectedConnectionCount => Interlocked.Read(ref _rejectedConnectionCount);
 
@@ -320,14 +338,23 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
         }
     }
 
-    public void AllowProcessId(int processId)
+    public bool AllowProcessId(int processId, string? allowedUserSid = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(processId);
+
+        string? normalizedSid = null;
+        if (!string.IsNullOrWhiteSpace(allowedUserSid))
+        {
+            normalizedSid = new SecurityIdentifier(allowedUserSid.Trim()).Value;
+        }
+
         long creationTicks = TryGetProcessCreationTimeUtcTicks(processId, out long ticks) ? ticks : 0L;
         lock (_policyLock)
         {
-            _allowedProcessIds[processId] = creationTicks;
+            _allowedProcessIds[processId] = new AllowedProcessEntry(creationTicks, normalizedSid);
         }
+
+        return creationTicks > 0L;
     }
 
     public bool RevokeProcessId(int processId)
@@ -375,29 +402,31 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
         return true;
     }
 
-    private bool IsAllowedProcessId(int callerPid)
+    private bool TryMatchAllowedProcessId(int callerPid, out string? entryAllowedSid)
     {
-        long recordedTicks;
+        entryAllowedSid = null;
+        AllowedProcessEntry recorded;
         lock (_policyLock)
         {
-            if (!_allowedProcessIds.TryGetValue(callerPid, out recordedTicks))
+            if (!_allowedProcessIds.TryGetValue(callerPid, out recorded))
             {
                 return false;
             }
         }
 
-        if (recordedTicks > 0
+        if (recorded.CreationTicks > 0
             && TryGetProcessCreationTimeUtcTicks(callerPid, out long currentTicks)
-            && currentTicks == recordedTicks)
+            && currentTicks == recorded.CreationTicks)
         {
+            entryAllowedSid = recorded.AllowedUserSid;
             return true;
         }
 
         // Prune stale/recycled PID entries (or sentinel 0L entries) and fall through to _peerProcessValidator.
         lock (_policyLock)
         {
-            if (_allowedProcessIds.TryGetValue(callerPid, out long existingTicks)
-                && existingTicks == recordedTicks)
+            if (_allowedProcessIds.TryGetValue(callerPid, out AllowedProcessEntry existing)
+                && existing == recorded)
             {
                 _allowedProcessIds.Remove(callerPid);
             }
@@ -462,8 +491,13 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
             }
         }
 
-        Task[] pendingConnections = [.. _activeConnections.Values];
-        if (pendingConnections.Length > 0)
+        var pendingConnections = new List<Task>(_activeConnections.Count);
+        foreach (ActiveTunnelConnection connection in _activeConnections.Values)
+        {
+            pendingConnections.Add(connection.RelayTask);
+        }
+
+        if (pendingConnections.Count > 0)
         {
             await Task.WhenAll(pendingConnections).ConfigureAwait(false);
         }
@@ -501,7 +535,7 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
                 continue;
             }
 
-            if (!IsAuthorizedClient(client, out string? rejectReason))
+            if (!IsAuthorizedClient(client, out int callerPid, out string? rejectReason))
             {
                 Interlocked.Increment(ref _rejectedConnectionCount);
                 _diagnosticSink?.LogWarning(
@@ -513,20 +547,15 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
 
             client.NoDelay = true;
             long connectionId = Interlocked.Increment(ref _nextConnectionId);
-            Task relayTask = RunConnectionRelayAsync(connectionId, client, cancellationToken);
-            if (!relayTask.IsCompleted)
-            {
-                _activeConnections[connectionId] = relayTask;
-                if (relayTask.IsCompleted)
-                {
-                    _activeConnections.TryRemove(connectionId, out _);
-                }
-            }
+            var completionTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _activeConnections[connectionId] = new ActiveTunnelConnection(completionTcs.Task, callerPid);
+            _ = RunConnectionRelayAsync(connectionId, client, completionTcs, cancellationToken);
         }
     }
 
-    private bool IsAuthorizedClient(TcpClient client, out string? rejectReason)
+    private bool IsAuthorizedClient(TcpClient client, out int callerPid, out string? rejectReason)
     {
+        callerPid = 0;
         rejectReason = null;
         if (client.Client.RemoteEndPoint is not IPEndPoint remoteEndPoint
             || !IPAddress.Loopback.Equals(remoteEndPoint.Address))
@@ -535,13 +564,29 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
             return false;
         }
 
-        if (!TryResolveLoopbackPeerPid(remoteEndPoint.Port, LocalPort, out int callerPid))
+        if (!TryResolveLoopbackPeerPid(remoteEndPoint.Port, LocalPort, out callerPid))
         {
             rejectReason = string.Create(CultureInfo.InvariantCulture, $"failed to resolve peer PID for port {remoteEndPoint.Port}");
             return false;
         }
 
-        // Always verify user SID before considering PIDs so a recycled PID owned by another
+        bool matchedAllowlist = TryMatchAllowedProcessId(callerPid, out string? entryAllowedSid);
+        if (matchedAllowlist && entryAllowedSid is not null)
+        {
+            // Explicit per-PID SID binding (used for service-spawned helpers across multi-admin
+            // maintenance reuse): fail closed immediately on SID mismatch without falling through.
+            if (!TryGetProcessUserSid(callerPid, out string? explicitCallerSid)
+                || explicitCallerSid is null
+                || !string.Equals(explicitCallerSid, entryAllowedSid, StringComparison.OrdinalIgnoreCase))
+            {
+                rejectReason = string.Create(CultureInfo.InvariantCulture, $"PID {callerPid} SID mismatch");
+                return false;
+            }
+
+            return true;
+        }
+
+        // Always verify user SID before considering unscoped PIDs so a recycled PID owned by another
         // account can never bypass SID isolation.
         if (_authorizedUserSid is not null)
         {
@@ -558,7 +603,7 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
                 return true;
             }
 
-            if (IsAllowedProcessId(callerPid))
+            if (matchedAllowlist)
             {
                 return true;
             }
@@ -572,7 +617,7 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
             return false;
         }
 
-        if (IsAllowedProcessId(callerPid))
+        if (matchedAllowlist)
         {
             return true;
         }
@@ -589,6 +634,7 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
     private async Task RunConnectionRelayAsync(
         long connectionId,
         TcpClient client,
+        TaskCompletionSource completionTcs,
         CancellationToken shutdownToken)
     {
         try
@@ -654,6 +700,7 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
         finally
         {
             _activeConnections.TryRemove(connectionId, out _);
+            completionTcs.TrySetResult();
         }
     }
 

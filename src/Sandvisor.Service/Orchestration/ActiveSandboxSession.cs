@@ -191,6 +191,7 @@ internal sealed class ActiveSandboxSession
         WatcherCts = new CancellationTokenSource();
         SessionLock = new SemaphoreSlim(1, 1);
         GuiActionGate = new SemaphoreSlim(1, 1);
+        RdpPrimeGate = new SemaphoreSlim(1, 1);
 
         if (initialProfileMounts is { Count: > 0 })
         {
@@ -319,6 +320,8 @@ internal sealed class ActiveSandboxSession
     public SemaphoreSlim SessionLock { get; }
 
     public SemaphoreSlim GuiActionGate { get; }
+
+    public SemaphoreSlim RdpPrimeGate { get; }
 
     public Task? WatcherTask { get; set; }
 

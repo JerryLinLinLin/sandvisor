@@ -98,6 +98,7 @@ internal sealed partial class GuestSoftwareManager
             elevated: true,
             shell: ExecShellModes.PowerShell,
             timeoutSeconds: Math.Clamp(request.TimeoutSeconds, 30, 300),
+            preferInteractiveSession: true,
             cancellationToken: cancellationToken).ConfigureAwait(false);
         AppendDiag(diag, "RegisterByFamilyName", regResult);
         cancellationToken.ThrowIfCancellationRequested();
@@ -147,6 +148,7 @@ internal sealed partial class GuestSoftwareManager
                     shell: ExecShellModes.PowerShell,
                     timeoutSeconds: Math.Clamp(request.TimeoutSeconds, 60, 300),
                     environmentVariables: appxEnv,
+                    preferInteractiveSession: true,
                     cancellationToken: cancellationToken).ConfigureAwait(false);
                 AppendDiag(diag, Path.GetFileName(pkgPath), addRes);
                 bootstrapped = true;
@@ -253,6 +255,7 @@ internal sealed partial class GuestSoftwareManager
             shell: null,
             timeoutSeconds: Math.Clamp(request.TimeoutSeconds, 60, 1800),
             maxOutputKb: 512,
+            preferInteractiveSession: true,
             cancellationToken: cancellationToken).ConfigureAwait(false);
         sw.Stop();
 
@@ -773,6 +776,7 @@ internal sealed partial class GuestSoftwareManager
                 shell: null,
                 timeoutSeconds: 20,
                 maxOutputKb: 64,
+                preferInteractiveSession: true,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             if (res.ExitCode == 0 && !res.TimedOut && !res.Canceled)
@@ -820,6 +824,7 @@ internal sealed partial class GuestSoftwareManager
                 shell: null,
                 timeoutSeconds: 30,
                 maxOutputKb: 128,
+                preferInteractiveSession: true,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             if (res.ExitCode != 0)
@@ -870,6 +875,7 @@ internal sealed partial class GuestSoftwareManager
                 shell: null,
                 timeoutSeconds: 45,
                 maxOutputKb: 512,
+                preferInteractiveSession: true,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             if (res.ExitCode != 0 || string.IsNullOrWhiteSpace(res.Stdout))

@@ -30,6 +30,12 @@ internal interface ITemplateSoftwareExecutionDriver
         bool temporaryAllowInternet,
         CancellationToken cancellationToken);
 
+    Task EnsureInteractiveSessionReadyAsync(
+        SoftwareTemplateRecord template,
+        ActiveSandboxSession? session,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken) => Task.CompletedTask;
+
     Task<GuestWinGetReadyResult> EnsureWinGetReadyAsync(
         SoftwareTemplateRecord template,
         ActiveSandboxSession? session,
@@ -955,6 +961,14 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
                 job.RestartMaintenanceForNetwork,
                 jobToken).ConfigureAwait(false);
 
+            // Ensure a real interactive WTS Session 1 exists so AppXDeploymentServer / WinGet
+            // (source2.msix, MSIX packages, Add-AppxPackage bootstrap) never fail with 0x80073D19.
+            await _driver.EnsureInteractiveSessionReadyAsync(
+                initialTemplate,
+                session,
+                caller,
+                jobToken).ConfigureAwait(false);
+
             // Phase 2: Ensure WinGet is ready in Guest elevated user session.
             SetPhase(job, TemplateSoftwareJobPhase.PreparingWinGet);
             GuestWinGetReadyResult ready = await _driver.EnsureWinGetReadyAsync(
@@ -1144,6 +1158,11 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
                         caller,
                         job.TemporaryAllowInternet,
                         jobToken).ConfigureAwait(false);
+                    await _driver.EnsureInteractiveSessionReadyAsync(
+                        initialTemplate,
+                        session,
+                        caller,
+                        jobToken).ConfigureAwait(false);
                     lock (_stateLock)
                     {
                         job.PendingReboot = false;
@@ -1174,6 +1193,11 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
                     initialTemplate,
                     caller,
                     job.TemporaryAllowInternet,
+                    jobToken).ConfigureAwait(false);
+                await _driver.EnsureInteractiveSessionReadyAsync(
+                    initialTemplate,
+                    session,
+                    caller,
                     jobToken).ConfigureAwait(false);
 
                 lock (_stateLock)
@@ -1233,7 +1257,7 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
                 titleKey: hasFailures ? "Activity.SoftwareJobCompletedWithErrors" : "Activity.SoftwareJobCompleted",
                 titleArgs: [job.TemplateName]);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (jobToken.IsCancellationRequested)
         {
             lock (_stateLock)
             {
@@ -1387,6 +1411,7 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
         private readonly SandvisorConfigStore _configStore;
         private readonly SandboxRuntimeCoordinator _runtime;
         private readonly GuestControlClient _guestControl;
+        private readonly GuestSessionPrimer _sessionPrimer;
         private readonly ILogger _logger;
 
         public LiveTemplateSoftwareExecutionDriver(
@@ -1398,6 +1423,7 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
             _configStore = configStore;
             _runtime = runtime;
             _guestControl = guestControl;
+            _sessionPrimer = new GuestSessionPrimer(runtime, guestControl, logger);
             _logger = logger;
         }
 
@@ -1426,6 +1452,29 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
                 template.Id,
                 caller,
                 temporaryAllowInternet,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        public async Task EnsureInteractiveSessionReadyAsync(
+            SoftwareTemplateRecord template,
+            ActiveSandboxSession? session,
+            CallerIdentityInfo caller,
+            CancellationToken cancellationToken)
+        {
+            if (session is null)
+            {
+                return;
+            }
+
+            string protectedPassword = await ResolveProtectedGuestPasswordAsync(
+                template,
+                session,
+                cancellationToken).ConfigureAwait(false);
+
+            await _sessionPrimer.PrimeIfNeededAsync(
+                session,
+                caller,
+                protectedPassword,
                 cancellationToken).ConfigureAwait(false);
         }
 
@@ -1593,6 +1642,22 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
                 .PingIdentityAsync(session.RuntimeVmId, cancellationToken)
                 .ConfigureAwait(false);
             return ping.Ready && _runtime.TryGetRunningSession(session.SandboxId, out _);
+        }
+
+        private async Task<string> ResolveProtectedGuestPasswordAsync(
+            SoftwareTemplateRecord template,
+            ActiveSandboxSession session,
+            CancellationToken cancellationToken)
+        {
+            if (!string.IsNullOrWhiteSpace(session.ProtectedPasswordBase64))
+            {
+                return session.ProtectedPasswordBase64;
+            }
+
+            BaseImageRecord? baseImage = await _configStore
+                .GetBaseImageAsync(template.BaseImageId, cancellationToken)
+                .ConfigureAwait(false);
+            return BaseImageBuilder.ResolveProtectedPasswordBase64(template, baseImage);
         }
 
         private async Task<(string Username, string Password)> ResolveGuestCredentialsAsync(

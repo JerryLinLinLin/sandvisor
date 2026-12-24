@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.IO.Compression;
+using System.IO.Pipes;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -10,6 +11,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
+using Sandvisor.App.Rail;
 using Sandvisor.App.Services;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
@@ -604,11 +606,20 @@ public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
         Assert.Equal(TemplateSoftwareJobItemStatus.Failed, finalJob.Items[1].Status);
         Assert.Equal(TemplateSoftwareJobItemStatus.AlreadyUpToDate, finalJob.Items[2].Status);
 
-        // CRITICAL ORDERING INVARIANT: Host Bounce MUST occur BEFORE ScanInstalledSoftware!
+        // CRITICAL ORDERING INVARIANT:
+        // 1. PrimeSession runs after EnsureSession and BEFORE EnsureWinGetReady.
+        // 2. Host Bounce (3010) triggers PrimeSession again BEFORE ScanInstalledSoftware!
+        int ensureIdx = driver.StepLog.IndexOf("EnsureSession");
+        int firstPrimeIdx = driver.StepLog.IndexOf("PrimeSession");
+        int wingetReadyIdx = driver.StepLog.IndexOf("EnsureWinGetReady");
         int bounceIdx = driver.StepLog.IndexOf("Bounce");
+        int postBouncePrimeIdx = driver.StepLog.IndexOf("PrimeSession", bounceIdx + 1);
         int scanIdx = driver.StepLog.IndexOf("Scan");
+        Assert.True(ensureIdx >= 0 && firstPrimeIdx > ensureIdx && wingetReadyIdx > firstPrimeIdx,
+            $"Expected EnsureSession -> PrimeSession -> EnsureWinGetReady, got: {string.Join(" -> ", driver.StepLog)}");
         Assert.True(bounceIdx >= 0, "Expected Host Bounce after 3010 exit code.");
-        Assert.True(scanIdx > bounceIdx, $"Expected Scan after Bounce, got order: {string.Join(" -> ", driver.StepLog)}");
+        Assert.True(postBouncePrimeIdx > bounceIdx && scanIdx > postBouncePrimeIdx,
+            $"Expected Bounce -> PrimeSession -> Scan, got order: {string.Join(" -> ", driver.StepLog)}");
 
         // 3. Passive read-only IPC GetTemplateSoftwareIcons returns guest-extracted PNG icon (both direct and over real Named Pipe!).
         IpcResponse iconsResp = await orchestrator.HandleRequestAsync(
@@ -716,6 +727,338 @@ public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
         Assert.Null(bounded[1].IconKey);
     }
 
+    [Fact]
+    public async Task SoftwareJobReprimesAfter1641RebootAndFailsCleanlyOnPrimeError()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string dataRoot = Path.Combine(_tempRoot, "service-data-prime");
+        Directory.CreateDirectory(dataRoot);
+        var currentUserSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+
+        var driver = new RecordingSoftwareExecutionDriver();
+        var configStore = new SandvisorConfigStore(dataRoot);
+        var vhdxManager = new VhdxManager();
+        var baseImageBuilder = new BaseImageBuilder(vhdxManager);
+        var hcsComputeManager = new HcsComputeManager();
+        var hcnNetworkManager = new HcnNetworkManager();
+        var warmStandbyPool = new WarmStandbyPool(configStore, hcsComputeManager, hcnNetworkManager, vhdxManager);
+
+        await using var orchestrator = new SandboxOrchestrator(
+            configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            vhdxManager,
+            baseImageBuilder,
+            warmStandbyPool,
+            templateProvisioningHook: null,
+            ownsDependencies: true,
+            hostPrerequisiteProbe: FakeHostPrerequisiteProbe.CreateReady(),
+            templateSoftwareExecutionDriver: driver);
+        await orchestrator.InitializeAsync(ct);
+
+        configStore.EnsureDirectoryStructure();
+        string baseVhdx = Path.Combine(configStore.BaseImagesDirectory, "base-prime.vhdx");
+        string templateVhdx = Path.Combine(configStore.TemplatesDirectory, "tpl-prime.vhdx");
+        vhdxManager.CreateDynamicBaseVhdx(baseVhdx, TestVhdxVirtualSizeBytes, TestVhdxBlockSizeBytes);
+        vhdxManager.SetReadOnlyLock(baseVhdx, readOnly: true);
+        vhdxManager.CreateDifferencingVhdx(templateVhdx, baseVhdx);
+        vhdxManager.SetReadOnlyLock(templateVhdx, readOnly: true);
+
+        var baseImage = new BaseImageRecord(
+            Id: "base-prime",
+            Name: "Win11 Test Base",
+            EditionName: "Windows 11 Pro",
+            VhdxPath: baseVhdx,
+            VirtualSizeBytes: (long)TestVhdxVirtualSizeBytes,
+            FileSizeBytes: (long)TestVhdxVirtualSizeBytes,
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: string.Empty,
+            CreatedAtUtc: DateTimeOffset.UtcNow,
+            GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentBaseImageFormatVersion);
+        await configStore.UpsertBaseImageAsync(baseImage, ct);
+
+        var template = new SoftwareTemplateRecord(
+            Id: "tpl-prime",
+            Name: "Prime Template",
+            Description: string.Empty,
+            BaseImageId: baseImage.Id,
+            VhdxPath: templateVhdx,
+            InstalledSoftware: [],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: DateTimeOffset.UtcNow,
+            UpdatedAtUtc: DateTimeOffset.UtcNow,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
+        await configStore.UpsertTemplateAsync(template, ct);
+
+        var adminCaller = new CallerIdentityInfo(ProcessId: Environment.ProcessId, Sid: currentUserSid.Value, IsElevatedAdmin: true);
+
+        // 1. Spontaneous 1641 reboot on Item 1 must Bounce AND re-prime Session 1 before Item 2 runs.
+        driver.ResultsByWingetId["Microsoft.VCRedist.2015+.x64"] = new GuestSoftwareOpResult(
+            "Microsoft.VCRedist.2015+.x64",
+            TemplateSoftwareOperationKind.Install,
+            Succeeded: true,
+            ExitCode: WingetExitCodes.RebootInitiated,
+            RequiresReboot: true,
+            InstalledVersion: "14.42");
+        driver.ResultsByWingetId["Microsoft.WindowsTerminal"] = new GuestSoftwareOpResult(
+            "Microsoft.WindowsTerminal",
+            TemplateSoftwareOperationKind.Install,
+            Succeeded: true,
+            ExitCode: 0,
+            InstalledVersion: "1.22");
+
+        IpcResponse start1641 = await orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                "req-start-1641",
+                IpcCommandNames.StartTemplateSoftwareJob,
+                StartTemplateSoftwareJob: new StartTemplateSoftwareJobRequest(
+                    TemplateId: template.Id,
+                    Operations:
+                    [
+                        new TemplateSoftwareOperationRequest("Microsoft.VCRedist.2015+.x64", "VC++ Redist"),
+                        new TemplateSoftwareOperationRequest("Microsoft.WindowsTerminal", "Windows Terminal"),
+                    ],
+                    AutoSeal: false)),
+            adminCaller,
+            ct);
+        Assert.True(start1641.Success, start1641.ErrorMessage);
+
+        TemplateSoftwareJobState completed1641 = await WaitForJobCompletionAsync(orchestrator, adminCaller, template.Id, ct);
+        Assert.Equal(TemplateSoftwareJobPhase.Completed, completed1641.Phase);
+
+        int op1Idx = driver.StepLog.IndexOf("Op:Install:Microsoft.VCRedist.2015+.x64");
+        int bounceIdx = driver.StepLog.IndexOf("Bounce", op1Idx + 1);
+        int rePrimeIdx = driver.StepLog.IndexOf("PrimeSession", bounceIdx + 1);
+        int op2Idx = driver.StepLog.IndexOf("Op:Install:Microsoft.WindowsTerminal", rePrimeIdx + 1);
+        Assert.True(
+            op1Idx > 0 && bounceIdx > op1Idx && rePrimeIdx > bounceIdx && op2Idx > rePrimeIdx,
+            $"Expected Op1 -> Bounce -> PrimeSession -> Op2, got: {string.Join(" -> ", driver.StepLog)}");
+
+        // 2. Session prime failure aborts cleanly BEFORE EnsureWinGetReady runs, surfacing localized error.
+        driver.StepLog.Clear();
+        driver.PrimeException = new InvalidOperationException(SandvisorLocalizer.Get("SoftwareErr.SessionPrimeFailed"));
+
+        IpcResponse startPrimeFail = await orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                "req-start-prime-fail",
+                IpcCommandNames.StartTemplateSoftwareJob,
+                StartTemplateSoftwareJob: new StartTemplateSoftwareJobRequest(
+                    TemplateId: template.Id,
+                    Operations: [new TemplateSoftwareOperationRequest("7zip.7zip", "7-Zip")],
+                    AutoSeal: false)),
+            adminCaller,
+            ct);
+        Assert.True(startPrimeFail.Success, startPrimeFail.ErrorMessage);
+
+        TemplateSoftwareJobState failedJob = await WaitForJobCompletionAsync(orchestrator, adminCaller, template.Id, ct);
+        Assert.Equal(TemplateSoftwareJobPhase.Failed, failedJob.Phase);
+        Assert.Equal(SandvisorLocalizer.Get("SoftwareErr.SessionPrimeFailed"), failedJob.ErrorMessage);
+        Assert.DoesNotContain("EnsureWinGetReady", driver.StepLog);
+    }
+
+    [Fact]
+    public async Task LoopbackHvSocketTunnelExplicitPerPidSidBindingEnforcesFailClosedAndTracksPeerPid()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string currentUserSid = LoopbackHvSocketTunnel.GetCurrentUserSid();
+        const string differentAdminSid = "S-1-5-21-111111111-222222222-333333333-1001";
+        const string mismatchedExplicitSid = "S-1-5-21-999999999-888888888-777777777-1009";
+
+        var upstreamConnectedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseUpstreamTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var tunnel = new LoopbackHvSocketTunnel(
+            upstreamStreamFactory: _ =>
+            {
+                upstreamConnectedTcs.TrySetResult();
+                return Task.FromResult<Stream>(new BlockingEchoMemoryStream(releaseUpstreamTcs.Task));
+            },
+            authorizedUserSid: differentAdminSid,
+            allowSameUserSid: false,
+            peerProcessValidator: static _ => true);
+        int port = tunnel.Start();
+
+        // 1. Before AllowProcessId, different _authorizedUserSid rejects current process even though peerProcessValidator returns true.
+        await AssertConnectionRejectedAsync(port, ct);
+
+        // 2. Explicit per-PID SID binding matching a WRONG SID must fail closed immediately (must NOT fall through to peerProcessValidator).
+        Assert.True(tunnel.AllowProcessId(Environment.ProcessId, allowedUserSid: mismatchedExplicitSid));
+        await AssertConnectionRejectedAsync(port, ct);
+        Assert.True(tunnel.RevokeProcessId(Environment.ProcessId));
+
+        // 3. Explicit per-PID SID binding matching the exact helper SID succeeds across multi-admin tunnel reuse.
+        Assert.True(tunnel.AllowProcessId(Environment.ProcessId, allowedUserSid: currentUserSid));
+        using (var client = new TcpClient())
+        {
+            await client.ConnectAsync(IPAddress.Loopback, port, ct);
+            await upstreamConnectedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            // PeerPid tracking distinguishes our helper's own connection from any concurrent Edit Desktop connection.
+            Assert.True(tunnel.ActiveConnectionCount >= 1);
+            Assert.False(tunnel.HasActiveConnectionOtherThanProcess(Environment.ProcessId));
+            Assert.True(tunnel.HasActiveConnectionOtherThanProcess(Environment.ProcessId + 1));
+
+            releaseUpstreamTcs.TrySetResult();
+        }
+
+        // 4. Revoking the PID immediately blocks subsequent connections again.
+        Assert.True(tunnel.RevokeProcessId(Environment.ProcessId));
+        await AssertConnectionRejectedAsync(port, ct);
+    }
+
+    [Fact]
+    public async Task GuestSessionPrimeHelpersValidateCliPipeServerPidWtsSessionsAndDevBinaryPath()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // 1. GuestSessionPrimeHost strict CLI & pipe-name validation.
+        string validPipe = $"{GuestSessionPrimeHost.PipeNamePrefix}0123456789abcdef0123456789abcdef";
+        Assert.True(GuestSessionPrimeHost.TryParseCommandLine(
+            [GuestSessionPrimeHost.PrimeSessionFlag, GuestSessionPrimeHost.PipeFlag, validPipe, GuestSessionPrimeHost.ParentPidFlag, "4321"],
+            out GuestSessionPrimeOptions parsed));
+        Assert.Equal(validPipe, parsed.PipeName);
+        Assert.Equal(4321, parsed.ParentProcessId);
+
+        Assert.False(GuestSessionPrimeHost.TryParseCommandLine([GuestSessionPrimeHost.PrimeSessionFlag], out _));
+        Assert.False(GuestSessionPrimeHost.TryParseCommandLine(
+            [GuestSessionPrimeHost.PrimeSessionFlag, GuestSessionPrimeHost.PipeFlag, "Other.Pipe.Name", GuestSessionPrimeHost.ParentPidFlag, "10"],
+            out _));
+        Assert.False(GuestSessionPrimeHost.TryParseCommandLine(
+            [GuestSessionPrimeHost.PrimeSessionFlag, GuestSessionPrimeHost.PipeFlag, $"{GuestSessionPrimeHost.PipeNamePrefix}..\\evil", GuestSessionPrimeHost.ParentPidFlag, "10"],
+            out _));
+        Assert.False(GuestSessionPrimeHost.TryParseCommandLine(
+            [GuestSessionPrimeHost.PrimeSessionFlag, GuestSessionPrimeHost.PipeFlag, validPipe, GuestSessionPrimeHost.ParentPidFlag, "0"],
+            out _));
+
+        // 2. GuestWtsSessionHelper filtering: ignores Session 0, empty LogonUI, SYSTEM/DWM/UMFD; prefers WTSActive over WTSDisconnected.
+        WtsSessionCandidate[] sessions =
+        [
+            new(0, IsActive: true, Username: "admin"),
+            new(1, IsActive: true, Username: string.Empty),
+            new(1, IsActive: true, Username: "SYSTEM"),
+            new(1, IsActive: true, Username: "DWM-1"),
+            new(1, IsActive: true, Username: "UMFD-1"),
+            new(2, IsActive: false, Username: "admin"),
+            new(3, IsActive: true, Username: "admin"),
+        ];
+        Assert.True(GuestWtsSessionHelper.TrySelectLoggedOnUserSession(sessions, "ADMIN", out uint selectedActive));
+        Assert.Equal(3u, selectedActive);
+
+        Assert.True(GuestWtsSessionHelper.TrySelectLoggedOnUserSession(
+            [new(1, IsActive: true, Username: string.Empty), new(2, IsActive: false, Username: "admin")],
+            "admin",
+            out uint selectedDisconnected));
+        Assert.Equal(2u, selectedDisconnected);
+
+        Assert.False(GuestWtsSessionHelper.TrySelectLoggedOnUserSession(
+            [new(0, IsActive: true, Username: "admin"), new(1, IsActive: true, Username: string.Empty), new(1, IsActive: true, Username: "DWM-1")],
+            "admin",
+            out _));
+
+        // 3. GuestSessionPrimer dev-build resolution preserves exact bin configuration subpath & fails closed on signature error.
+        string fakeRepoRoot = Path.Combine(_tempRoot, "fake-repo");
+        string serviceReleaseDir = Path.Combine(fakeRepoRoot, "src", "Sandvisor.Service", "bin", "Release", "net10.0-windows");
+        string appReleaseDir = Path.Combine(fakeRepoRoot, "src", "Sandvisor.App", "bin", "Release", "net10.0-windows");
+        string appDebugDir = Path.Combine(fakeRepoRoot, "src", "Sandvisor.App", "bin", "Debug", "net10.0-windows");
+        Directory.CreateDirectory(serviceReleaseDir);
+        Directory.CreateDirectory(appReleaseDir);
+        Directory.CreateDirectory(appDebugDir);
+        string fakeServiceExe = Path.Combine(serviceReleaseDir, "Sandvisor.Service.exe");
+        string fakeAppReleaseExe = Path.Combine(appReleaseDir, "Sandvisor.App.exe");
+        string fakeAppDebugExe = Path.Combine(appDebugDir, "Sandvisor.App.exe");
+        File.WriteAllBytes(fakeServiceExe, []);
+        File.WriteAllBytes(fakeAppReleaseExe, []);
+        File.WriteAllBytes(fakeAppDebugExe, []);
+
+        string? resolvedDev = GuestSessionPrimer.ResolveVerifiedAppExecutablePath(
+            fakeServiceExe,
+            serviceSignerThumbprint: null,
+            selfSignatureVerificationFailed: false);
+        Assert.Equal(Path.GetFullPath(fakeAppReleaseExe), resolvedDev);
+
+        Assert.Null(GuestSessionPrimer.ResolveVerifiedAppExecutablePath(
+            fakeServiceExe,
+            serviceSignerThumbprint: null,
+            selfSignatureVerificationFailed: true));
+
+        // 4. PipeSecurityHelper.VerifyServerPipeIdentity enforces explicit expectedServerProcessId over a real Named Pipe.
+        var currentSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        string verifyPipeName = $"{GuestSessionPrimeHost.PipeNamePrefix}{Guid.NewGuid():N}";
+        using NamedPipeServerStream serverPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
+            verifyPipeName,
+            allowedUserSid: currentSid,
+            maxNumberOfServerInstances: 1,
+            firstPipeInstance: true);
+        Task acceptTask = serverPipe.WaitForConnectionAsync(ct);
+
+        using var clientPipe = new NamedPipeClientStream(
+            ".",
+            verifyPipeName,
+            PipeDirection.InOut,
+            PipeOptions.Asynchronous,
+            TokenImpersonationLevel.Identification);
+        await clientPipe.ConnectAsync(5000, ct);
+        await acceptTask;
+
+        PipeSecurityHelper.VerifyServerPipeIdentity(clientPipe, verifyPipeName, expectedServerProcessId: Environment.ProcessId);
+        Assert.Throws<UnauthorizedAccessException>(() =>
+            PipeSecurityHelper.VerifyServerPipeIdentity(clientPipe, verifyPipeName, expectedServerProcessId: Environment.ProcessId + 1));
+
+        // 5. Verify GuestSessionPrimer.TryReadProcessCreationTimeTicks uses the exact same .NET UTC ticks epoch
+        //    as PipeSecurityHelper.VerifyClientCaller (prevents 1601 FILETIME vs 0001 DateTime epoch mismatch).
+        CallerIdentityInfo verifiedClient = PipeSecurityHelper.VerifyClientCaller(serverPipe, currentSid);
+        using (var currentProc = System.Diagnostics.Process.GetCurrentProcess())
+        using (var safeProcHandle = new SafeKernelHandle(currentProc.Handle, ownsHandle: false))
+        {
+            long primerTicks = GuestSessionPrimer.TryReadProcessCreationTimeTicks(safeProcHandle);
+            Assert.True(primerTicks > 0);
+            Assert.Equal(verifiedClient.ProcessCreationTimeUtcTicks, primerTicks);
+        }
+    }
+
+    private static async Task AssertConnectionRejectedAsync(int port, CancellationToken ct)
+    {
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, port, ct);
+        NetworkStream stream = client.GetStream();
+        byte[] probe = new byte[16];
+        try
+        {
+            using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            readCts.CancelAfter(TimeSpan.FromSeconds(3));
+            int read = await stream.ReadAsync(probe, readCts.Token);
+            Assert.Equal(0, read);
+        }
+        catch (IOException)
+        {
+            // Connection reset by tunnel on unauthorized client rejection is expected.
+        }
+        catch (SocketException)
+        {
+            // Connection reset by tunnel on unauthorized client rejection is expected.
+        }
+    }
+
+    private sealed class BlockingEchoMemoryStream(Task releaseTask) : Stream
+    {
+        private readonly Task _releaseTask = releaseTask;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => 0;
+        public override long Position { get => 0; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => 0;
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await _releaseTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return 0;
+        }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) { }
+    }
+
     private static async Task<TemplateSoftwareJobState> WaitForJobCompletionAsync(
         SandboxOrchestrator orchestrator,
         CallerIdentityInfo caller,
@@ -758,6 +1101,8 @@ public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
 
         private int _opCount;
 
+        public Exception? PrimeException { get; set; }
+
         public Task<ActiveSandboxSession?> EnsureHeadlessMaintenanceSessionAsync(
             SoftwareTemplateRecord template,
             CallerIdentityInfo caller,
@@ -777,6 +1122,21 @@ public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
         {
             StepLog.Add("Bounce");
             return Task.FromResult<ActiveSandboxSession?>(null);
+        }
+
+        public Task EnsureInteractiveSessionReadyAsync(
+            SoftwareTemplateRecord template,
+            ActiveSandboxSession? session,
+            CallerIdentityInfo caller,
+            CancellationToken cancellationToken)
+        {
+            StepLog.Add("PrimeSession");
+            if (PrimeException is not null)
+            {
+                return Task.FromException(PrimeException);
+            }
+
+            return Task.CompletedTask;
         }
 
         public Task<GuestWinGetReadyResult> EnsureWinGetReadyAsync(

@@ -569,7 +569,21 @@ public sealed record GuestControlResponse(
     GuestSoftwareOpResult? SoftwareOpResult = null,
     GuestInstalledSoftwareScanResult? InstalledSoftwareScan = null,
     bool? SupportsGuiAutomation = null,
-    GuiCommandResponse? GuiResult = null);
+    GuiCommandResponse? GuiResult = null,
+    bool? HasInteractiveUserSession = null);
+
+public sealed record GuestSessionPrimeRequest(
+    string SandboxId,
+    int LocalRdpTunnelPort,
+    string GuestUsername,
+    string ProtectedPasswordBase64,
+    int TimeoutMs = 60_000);
+
+public sealed record GuestSessionPrimeResult(
+    bool Success,
+    int? DisconnectReason = null,
+    int? ExtendedDisconnectReason = null,
+    string? ErrorMessage = null);
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
@@ -662,4 +676,6 @@ public sealed record GuestControlResponse(
 [JsonSerializable(typeof(GuiScreenshotInfo))]
 [JsonSerializable(typeof(GuiCommandRequest))]
 [JsonSerializable(typeof(GuiCommandResponse))]
+[JsonSerializable(typeof(GuestSessionPrimeRequest))]
+[JsonSerializable(typeof(GuestSessionPrimeResult))]
 public sealed partial class SandvisorIpcJsonContext : JsonSerializerContext;

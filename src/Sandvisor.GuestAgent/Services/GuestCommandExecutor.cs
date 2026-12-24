@@ -409,6 +409,7 @@ internal sealed class GuestCommandExecutor : IAsyncDisposable
         int timeoutSeconds = 900,
         int maxOutputKb = 512,
         IReadOnlyList<string>? environmentVariables = null,
+        bool preferInteractiveSession = false,
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -432,7 +433,7 @@ internal sealed class GuestCommandExecutor : IAsyncDisposable
             ExcludedGuestPrefixes: null);
 
         (ManagedExecJob job, OverlappedPipePair stdinPipe, OverlappedPipePair stdoutPipe, OverlappedPipePair stderrPipe) =
-            LaunchManagedProcess(start, isDetached: true);
+            LaunchManagedProcess(start, isDetached: true, preferInteractiveSession: preferInteractiveSession);
         stdinPipe.Dispose();
 
         using CancellationTokenRegistration cancelReg = cancellationToken.Register(
@@ -463,15 +464,30 @@ internal sealed class GuestCommandExecutor : IAsyncDisposable
     internal string ResolveUserProfileForSoftware(string? username, string? password)
     {
         bool isServiceRuntime = _isGuestServiceRuntime();
-        if (isServiceRuntime && !string.IsNullOrWhiteSpace(username) && !string.IsNullOrEmpty(password))
+        if (isServiceRuntime && !string.IsNullOrWhiteSpace(username))
         {
-            using GuestLogonExecutionContext ctx = _logonCache.AcquireExecutionContext(
-                username,
-                password,
-                elevated: true,
-                isGuestServiceRuntime: true,
-                defaultProfileFallback: _resolveDefaultProfilePath());
-            return ctx.ProfilePath;
+            string trimmedUser = username.Trim();
+            // Only bypass Session 0 LoadUserProfileW when an interactive WTS session is logged on,
+            // guaranteeing profsvc has already mounted HKU\<sid> for software inventory scans.
+            if (GuestWtsSessionHelper.TryFindLoggedOnUserSession(trimmedUser, out _))
+            {
+                string? registeredProfile = GuestProfileInitializer.TryGetResolvedProfilePath(trimmedUser);
+                if (!string.IsNullOrWhiteSpace(registeredProfile))
+                {
+                    return registeredProfile;
+                }
+            }
+
+            if (!string.IsNullOrEmpty(password))
+            {
+                using GuestLogonExecutionContext ctx = _logonCache.AcquireExecutionContext(
+                    trimmedUser,
+                    password,
+                    elevated: true,
+                    isGuestServiceRuntime: true,
+                    defaultProfileFallback: _resolveDefaultProfilePath());
+                return ctx.ProfilePath;
+            }
         }
 
         return _resolveDefaultProfilePath()
@@ -1198,7 +1214,7 @@ internal sealed class GuestCommandExecutor : IAsyncDisposable
     }
 
     private (ManagedExecJob Job, OverlappedPipePair StdinPipe, OverlappedPipePair StdoutPipe, OverlappedPipePair StderrPipe)
-        LaunchManagedProcess(GuestExecStartRequest start, bool isDetached)
+        LaunchManagedProcess(GuestExecStartRequest start, bool isDetached, bool preferInteractiveSession = false)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
@@ -1223,12 +1239,25 @@ internal sealed class GuestCommandExecutor : IAsyncDisposable
         }
 
         bool isServiceRuntime = _isGuestServiceRuntime();
-        using GuestLogonExecutionContext logonCtx = _logonCache.AcquireExecutionContext(
-            start.GuestUsername,
-            start.GuestPassword,
-            start.Elevated,
-            isServiceRuntime,
-            _resolveDefaultProfilePath());
+        GuestLogonExecutionContext? interactiveCtx = null;
+        if (preferInteractiveSession
+            && isServiceRuntime
+            && !string.IsNullOrWhiteSpace(start.GuestUsername))
+        {
+            _ = GuestWtsSessionHelper.TryAcquireInteractiveExecutionContext(
+                start.GuestUsername.Trim(),
+                start.Elevated,
+                _resolveDefaultProfilePath(),
+                out interactiveCtx);
+        }
+
+        using GuestLogonExecutionContext logonCtx = interactiveCtx
+            ?? _logonCache.AcquireExecutionContext(
+                start.GuestUsername,
+                start.GuestPassword,
+                start.Elevated,
+                isServiceRuntime,
+                _resolveDefaultProfilePath());
 
         string rawWorkDir = string.IsNullOrWhiteSpace(start.WorkingDirectory)
             ? logonCtx.ProfilePath
@@ -1306,7 +1335,8 @@ internal sealed class GuestCommandExecutor : IAsyncDisposable
                 mergedEnv,
                 stdinPipe.ChildHandle,
                 stdoutPipe.ChildHandle,
-                stderrPipe.ChildHandle);
+                stderrPipe.ChildHandle,
+                logonCtx.DesktopName);
 
             // Close child pipe ends immediately in parent so EOF propagates deterministically.
             stdinPipe.DisposeChildHandle();
@@ -2024,13 +2054,23 @@ internal sealed class GuestCommandExecutor : IAsyncDisposable
         Dictionary<string, string> environment,
         SafeFileHandle childStdIn,
         SafeFileHandle childStdOut,
-        SafeFileHandle childStdErr)
+        SafeFileHandle childStdErr,
+        string? desktopName)
     {
         char[] commandLineBuffer = new char[commandLine.Length + 1];
         commandLine.CopyTo(commandLineBuffer);
 
         char[] envBlock = BuildUnicodeEnvironmentBlock(environment);
-        char[] emptyDesktop = ['\0'];
+        char[] desktopBuffer;
+        if (!string.IsNullOrEmpty(desktopName))
+        {
+            desktopBuffer = new char[desktopName.Length + 1];
+            desktopName.CopyTo(desktopBuffer);
+        }
+        else
+        {
+            desktopBuffer = ['\0'];
+        }
 
         bool inRef = false;
         bool outRef = false;
@@ -2087,7 +2127,7 @@ internal sealed class GuestCommandExecutor : IAsyncDisposable
             GuestSystemNative.ProcessInformation procInfo;
             fixed (char* cmdPtr = commandLineBuffer)
             fixed (char* envPtr = envBlock)
-            fixed (char* desktopPtr = emptyDesktop)
+            fixed (char* desktopPtr = desktopBuffer)
             {
                 GuestSystemNative.StartupInfoExW startupEx = default;
                 startupEx.StartupInfo.Cb = (uint)sizeof(GuestSystemNative.StartupInfoExW);
