@@ -29,7 +29,7 @@
   </defs>
 
   <rect width="1080" height="512" fill="#FFFFFF"/>
-  <text x="40" y="38" class="f h1">图 4  零离线挂载混合 GPU-PV 架构与每虚拟机 LUN 1 驱动缓存</text>
+  <text x="40" y="38" class="f h1">图 5  零离线挂载混合 GPU-PV 架构与每虚拟机 LUN 1 驱动缓存</text>
 
   <!-- Left Zone: Host GPU Storage & HCS Orchestration -->
   <rect x="40" y="60" width="430" height="418" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>

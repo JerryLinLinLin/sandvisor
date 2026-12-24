@@ -6,8 +6,8 @@
       .zone { font-size: 11px; font-weight: 600; fill: #6E6E73; letter-spacing: 0.4px; }
       .node { font-size: 13px; font-weight: 600; fill: #1D1D1F; }
       .node-inv { font-size: 13px; font-weight: 600; fill: #FFFFFF; }
-      .meta { font-size: 11px; fill: #6E6E73; }
-      .meta-inv { font-size: 11px; fill: #A1A1A6; }
+      .meta { font-size: 10.5px; fill: #6E6E73; }
+      .meta-inv { font-size: 10.5px; fill: #A1A1A6; }
       .edge { font-size: 10.5px; font-weight: 500; fill: #6E6E73; text-anchor: middle; }
       .num { font-size: 10.5px; font-weight: 700; fill: #FFFFFF; text-anchor: middle; dominant-baseline: central; }
       .ic { fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
@@ -28,7 +28,7 @@
   </defs>
 
   <rect width="1080" height="460" fill="#FFFFFF"/>
-  <text x="40" y="38" class="f h1">Figure 3  Network-Independent Authenticated HvSocket Tunnel and RAIL Pipeline</text>
+  <text x="40" y="38" class="f h1">Figure 4  Network-Independent Authenticated HvSocket Tunnel and RAIL Pipeline</text>
 
   <!-- Left Zone: Guest VM -->
   <rect x="40" y="60" width="430" height="366" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
@@ -48,7 +48,7 @@
   <circle cx="86" cy="244" r="10" fill="#1D1D1F"/><text x="86" y="244" class="f num">2</text>
   <use href="#i-monitor" x="110" y="235" width="18" height="18" class="ic" stroke="#6E6E73"/>
   <text x="138" y="240" class="f node">Remote Desktop Service (RAIL &amp; RDPEGFX)</text>
-  <text x="138" y="258" class="f meta">Loopback TLS, UAC &amp; Native Clipboard Policy</text>
+  <text x="138" y="258" class="f meta">Loopback TLS, Interactive UAC &amp; Clipboard Policy</text>
 
   <line x1="255" y1="282" x2="255" y2="322" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)" marker-start="url(#a-blue)"/>
   <text x="325" y="306" class="f edge">Loopback Stream</text>
@@ -69,7 +69,7 @@
   <circle cx="656" cy="363" r="10" fill="#0071E3"/><text x="656" y="363" class="f num">4</text>
   <use href="#i-server" x="680" y="354" width="18" height="18" class="ic" stroke="#0071E3"/>
   <text x="708" y="359" class="f node-inv">Host Service Loopback Bridge</text>
-  <text x="708" y="377" class="f meta-inv">Signed Peer Verification &amp; SVA1 Handshake</text>
+  <text x="708" y="377" class="f meta-inv">Peer-Verified Loopback &amp; SVA1 Handshake</text>
 
   <line x1="825" y1="322" x2="825" y2="282" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)" marker-start="url(#a-blue)"/>
   <text x="895" y="306" class="f edge">Loopback Stream</text>
@@ -79,7 +79,7 @@
   <circle cx="656" cy="244" r="10" fill="#1D1D1F"/><text x="656" y="244" class="f num">5</text>
   <use href="#i-dash" x="680" y="235" width="18" height="18" class="ic" stroke="#6E6E73"/>
   <text x="708" y="240" class="f node">Isolated RAIL Window Worker</text>
-  <text x="708" y="258" class="f meta">Cloaked Win32 HWND &amp; DPAPI Auto-Sign-In</text>
+  <text x="708" y="258" class="f meta">Cloaked HWND, Paired DPI &amp; No Mouse Warp</text>
 
   <line x1="825" y1="206" x2="825" y2="174" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)" marker-start="url(#a-blue)"/>
   <text x="895" y="193" class="f edge">Native Surfaces</text>
@@ -89,7 +89,7 @@
   <circle cx="656" cy="136" r="10" fill="#0071E3"/><text x="656" y="136" class="f num">6</text>
   <use href="#i-window" x="680" y="127" width="18" height="18" class="ic" stroke="#0071E3"/>
   <text x="708" y="132" class="f node">Host Desktop Native App Windows</text>
-  <text x="708" y="150" class="f meta">Anti-Spoofing DWM Border &amp; UAC Prompts</text>
+  <text x="708" y="150" class="f meta">Color-Coded DWM Border &amp; Projected UAC</text>
 
   <!-- Center Isolation Wall & Cross-boundary HvSocket Pipe -->
   <line x1="540" y1="60" x2="540" y2="426" stroke="#1D1D1F" stroke-width="1.2" stroke-dasharray="6 5"/>

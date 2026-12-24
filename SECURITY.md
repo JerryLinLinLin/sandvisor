@@ -6,9 +6,9 @@ Security fixes are released for the latest stable version of Sandvisor. Users on
 
 | Version | Supported |
 | :--- | :--- |
-| Latest stable release (`1.3.x`) | Yes |
+| Latest stable release | Yes |
 | Pre-releases (`-rc`, `-beta`, `-alpha`) | Best-effort (fixed in the next pre-release or stable release) |
-| Older releases | No |
+| Older stable releases | No |
 
 ## Reporting a Vulnerability
 
@@ -27,10 +27,11 @@ To help triage and fix the issue quickly, please include:
 
 ### In Scope
 
-- Guest-to-host isolation escapes, including shared folder path traversal or symlink escapes, HvSocket authentication or guest-to-host protocol parsing flaws, guest-triggered host resource exhaustion, clipboard or display redirection bugs, and host-side handling of untrusted guest telemetry or extracted artifacts.
-- Host local privilege escalation from a non-elevated user account via the Sandvisor system service, installer, or data and update staging directory permissions (`C:\ProgramData\Sandvisor`, `C:\ProgramData\SandvisorUpdates`).
+- Guest-to-host isolation escapes, including shared folder or Virtual Plan 9 path traversal and symlink escapes, HvSocket authentication or guest-to-host protocol parsing flaws, headless `exec` / `cp` or GUI automation (`gui` / `gui uac`) boundary escapes, guest-triggered host resource exhaustion, clipboard or display redirection bugs, and host-side handling of untrusted guest telemetry, icons, screenshots, or extracted artifacts.
+- Host local privilege escalation from a non-elevated user account via the Sandvisor system service, Named Pipe IPC or UAC admin-session leases, installer, or data and update staging directory permissions (`C:\ProgramData\Sandvisor`, `C:\ProgramData\SandvisorUpdates`).
+- Multi-user isolation flaws allowing one standard Windows user on a shared PC to inspect, control, or modify another user's sandboxes, activity logs, or behavior telemetry.
 - Network isolation or VPN kill-switch bypasses that let sandbox traffic reach the host, local network, or unintended interfaces when restricted.
-- Integrity, downgrade, or signature verification flaws in release packaging, automatic update feeds and staging, payload verification, or bundled vendor downloads.
+- Integrity, downgrade, or signature verification flaws in release packaging, automatic update feeds and staging, Software Store catalog/icon or WinGet bootstrap verification, payload verification, or bundled vendor downloads.
 
 ### Out of Scope
 

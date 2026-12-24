@@ -2,7 +2,7 @@
 
 # Development Guide
 
-This guide covers setting up a local development environment, building Sandvisor from source, running tests, adding new UI languages, and submitting pull requests.
+This guide covers setting up a local development environment, building Sandvisor from source, running tests, packaging installers, adding new UI languages, and publishing signed releases.
 
 ## Prerequisites
 
@@ -29,7 +29,7 @@ dotnet build Sandvisor.slnx -c Release -p:TreatWarningsAsErrors=true
 
 ### Standard Regression Suite (No Admin or Hyper-V Required)
 
-Runs integration tests across storage, IPC, guest control, SQLite behavior storage, auto-update verification, host security hardening, localization catalogs, and headless Avalonia UI workflows:
+Runs integration tests across storage, IPC, guest control, CLI, headless `exec` and `cp`, GUI automation, template Software Store, SQLite behavior storage, auto-update verification, host security hardening, localization catalogs, and headless Avalonia UI workflows:
 
 ```powershell
 dotnet test tests/Sandvisor.Tests/Sandvisor.Tests.csproj -c Release --filter "Category!=PrivilegedHyperV"
@@ -73,11 +73,14 @@ Sandvisor loads UI translations from embedded JSON catalogs with automatic BCP-4
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for pull request rules, testing expectations, documentation synchronization guidelines, and the required AI Assistance Declaration.
 
-## Release Tagging & Code Signing
+## Release Tagging, Code Signing & Distribution
 
 - **Local builds stay unsigned**: `Build-Installer.ps1` only produces unsigned local installers for development and testing (its `-StageOnly` and `-PackOnly` switches are used by CI to separate build steps from signing).
-- **Pre-release builds**: Pushing a SemVer pre-release tag such as `v1.3.0-rc.1` or `v1.3.0-beta.1` triggers `.github/workflows/release.yml`, signs all staged payload PE binaries (`Sandvisor.App.exe`, `Sandvisor.Service.exe`, `sandvisor.exe`, `Sandvisor.ShellExt.dll`, `e_sqlite3.dll`, plus neutral-metadata signatures on `Sandvisor.GuestAgent.exe` and `hev-socks5-tunnel.exe`, which are verified on the host and stripped in memory via `PeAuthenticodeStripper` when injected into Guest VMs), verifies the post-sign `hev-socks5-tunnel.exe` Authenticode SHA-256 gate, dynamically packs and signs `Sandvisor.ShellExt.msix`, and signs the final installer via the protected `release-signing` GitHub Environment (keeping third-party vendor signatures intact), then publishes a GitHub **Pre-release** without replacing `Latest`.
-- **Stable releases**: Pushing a stable tag such as `v1.3.0` runs the same verified signing pipeline and publishes the release as `Latest`.
+- **Pre-release builds**: Pushing a SemVer pre-release tag such as `v1.6.0-rc.1` triggers `.github/workflows/release.yml`, signs all staged payload PE binaries (`Sandvisor.App.exe`, `Sandvisor.Service.exe`, `sandvisor.exe`, `ShellExt\Sandvisor.ShellExt.dll`, `e_sqlite3.dll`, plus neutral-metadata signatures on `Sandvisor.GuestAgent.exe` and `hev-socks5-tunnel.exe`, which are verified on the host and stripped in memory via `PeAuthenticodeStripper` when injected into Guest VMs), verifies the post-sign `hev-socks5-tunnel.exe` Authenticode SHA-256 gate, dynamically packs and signs `ShellExt\Sandvisor.ShellExt.msix`, and signs the final installer via the protected `release-signing` GitHub Environment (keeping third-party vendor signatures intact), then publishes a GitHub **Pre-release** without replacing `Latest`.
+- **Stable releases**: Pushing a stable tag such as `v1.6.0` runs the same verified signing pipeline and publishes the release as `Latest`.
 - **Automatic update feeds**: After a signed GitHub Release is published, the serialized `publish-update-manifest` job updates `updates/prerelease.json` (and `updates/stable.json` for stable tags) on `gh-pages` using SemVer 2.0.0 monotonic version guards.
-- **Cloudflare R2 stable mirror (Microsoft Store CDN)**: For published stable releases only, `release.yml` calls `.github/workflows/sync-r2-release.yml` under the protected `release-cdn` GitHub Environment to verify SHA-256 locally against `SHA256SUMS.txt`, upload only the immutable versioned installer (`v<version>/Sandvisor-Setup-<version>-win-x64.exe`) to Cloudflare R2 (`https://dl.sandvisor.app`, leaving `SHA256SUMS.txt` on GitHub Releases), and verify a direct HTTP `200 OK` response without redirects. The same workflow also supports `workflow_dispatch` to mirror an already-published stable GitHub Release tag without re-signing.
-- **Manual dispatch**: You can also run the Release workflow manually via `workflow_dispatch` on `main` to produce a signed test artifact (or an unsigned artifact with `sign=false`, which cannot be published as a GitHub Release). If `ci-gate` has already passed for the target commit, redundant regression test runs are skipped automatically.
+- **Cloudflare R2 stable mirror (Microsoft Store CDN)**: For published stable releases only, `release.yml` calls `.github/workflows/sync-r2-release.yml` under the protected `release-cdn` GitHub Environment to verify SHA-256 locally against `SHA256SUMS.txt`, upload only the immutable versioned installer (`v<version>/Sandvisor-Setup-<version>-win-x64.exe`) to Cloudflare R2 (`https://dl.sandvisor.app`, leaving `SHA256SUMS.txt` on GitHub Releases), and verify a direct HTTP `200 OK` response without redirects. The workflow also supports `workflow_dispatch` to backfill an already-published stable tag without re-signing.
+- **Automated WinGet publishing**: For published stable releases, `release.yml` calls `.github/workflows/publish-winget.yml` under the protected `winget-publish` GitHub Environment using pinned, SHA-256-verified `komac` to generate and submit updated multi-file manifests to `microsoft/winget-pkgs`. See [docs/winget/release-checklist.md](docs/winget/release-checklist.md).
+- **Automated Microsoft Store submission**: Once the R2 mirror verifies a direct `200 OK` installer for a stable release, `release.yml` calls `.github/workflows/publish-microsoft-store.yml` under the protected `store-publish` GitHub Environment using pinned, Authenticode-verified `msstore-cli` and keyless GitHub Actions OIDC to update the `x64` EXE package URL and submit to Microsoft Partner Center. See [docs/store/release-checklist.md](docs/store/release-checklist.md).
+- **Daily Software Store catalog sync**: `.github/workflows/catalog-sync.yml` runs daily (and on `workflow_dispatch`) to refresh the curated Software Store manifest and SHA-256-verified app icons under `catalog/v1/` on `gh-pages`.
+- **Manual release dispatch**: You can also run `.github/workflows/release.yml` manually via `workflow_dispatch` on `main` to produce a signed test artifact (or an unsigned artifact with `sign=false`, which cannot be published as a GitHub Release). If `ci-gate` has already passed for the target commit, redundant regression test runs are skipped automatically.

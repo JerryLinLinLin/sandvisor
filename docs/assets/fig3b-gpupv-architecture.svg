@@ -29,7 +29,7 @@
   </defs>
 
   <rect width="1080" height="512" fill="#FFFFFF"/>
-  <text x="40" y="38" class="f h1">Figure 4  Zero-Offline-Mount Hybrid GPU-PV Architecture and Per-VM LUN 1 Cache</text>
+  <text x="40" y="38" class="f h1">Figure 5  Zero-Offline-Mount Hybrid GPU-PV Architecture and Per-VM LUN 1 Cache</text>
 
   <!-- Left Zone: Host GPU Storage & HCS Orchestration -->
   <rect x="40" y="60" width="430" height="418" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>

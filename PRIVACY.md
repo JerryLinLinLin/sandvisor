@@ -1,6 +1,6 @@
 # Sandvisor Privacy Policy
 
-Effective date: April 2026
+Effective date: December 2026
 
 Sandvisor is an open-source, hardware-isolated Windows desktop sandbox application licensed under the Apache-2.0 License. Protecting your privacy is a core design principle: **Sandvisor does not collect, sell, rent, or transmit personal data, usage telemetry, crash reports, or sandbox contents.**
 
@@ -19,33 +19,40 @@ All data created or processed by Sandvisor remains exclusively on your local mac
 
 | Location | Contents | Purpose |
 | --- | --- | --- |
-| `C:\ProgramData\Sandvisor` *(or your custom storage folder)* | Virtual hard disks (`.vhdx`), saved states (`.vmrs`), configuration (`state.json`), Behavior Inspector SQLite databases, and service/installer diagnostic logs | Runs isolated sandboxes and preserves persistent sandboxes, snapshots, and local activity history. |
+| `C:\ProgramData\Sandvisor` *(or your custom storage folder)* | Virtual hard disks (`.vhdx`), saved states (`.vmrs`), configuration (`state.json`), Behavior Inspector SQLite databases, extracted template app icons (`cache\template-icons\`), and machine-wide diagnostic logs (`logs\service.log`, `setup.log`, guest snapshots) | Runs isolated sandboxes and preserves persistent sandboxes, software templates, snapshots, and local activity history. |
 | `C:\ProgramData\SandvisorUpdates` | Temporarily staged, Authenticode-verified installer downloads | Applies user-confirmed in-app updates safely. |
-| `%LOCALAPPDATA%\Sandvisor` | Desktop UI diagnostic logs, update check metadata (`Updates\updater-state.json`), and local notification icon cache (`toast-icon.png`) | Supports per-user desktop UI diagnostics, notification rendering, and update state. |
+| `%LOCALAPPDATA%\Sandvisor` | Per-user diagnostic logs (`logs\tray.log`, `ui.log`, `rail-worker-*.log`, `cli.log`, `shellext.log`), update check metadata (`Updates\updater-state.json`), notification icon cache (`toast-icon.png`), Software Store catalog and verified icon caches (`Cache\StoreCatalog\`), and the read-only WinGet community index (`Cache\WingetIndex\`) | Supports per-user desktop UI diagnostics, notification rendering, update checks, and the template Software Store. |
 
-When you click **Export diagnostics** in Settings, Sandvisor creates a local `.zip` archive on your Desktop for your own review. Sandvisor never uploads that archive anywhere; you choose whether and where to share it.
+When you click **Export diagnostics** in Settings (or run `sandvisor diagnostics export`), Sandvisor creates a local `.zip` archive on your PC with personal usernames, hostnames, emails, and SIDs replaced by ephemeral pseudonyms. Sandvisor never uploads that archive anywhere; you choose whether and where to share it.
 
 ## 3. Outbound Network Connections
 
-Sandvisor is designed to run locally. However, the following outbound connections occur as part of normal operation or optional user actions and are disclosed here in full:
+Sandvisor is designed to run locally. The following outbound connections occur only for the specific features or user-initiated actions listed below and are disclosed here in full:
 
 1. **Automatic update checks and background pre-downloads (enabled by default)**:
-   - On signed official installations, Sandvisor periodically fetches public static release manifests (`stable.json` or `prerelease.json`) from GitHub Pages (`https://jerrylinlinlin.github.io/sandvisor/updates/`) and downloads signed installers from GitHub Releases (`https://github.com/JerryLinLinLin/sandvisor/releases/`).
+   - On signed official installations, Sandvisor checks for updates on first-run onboarding and periodically thereafter by fetching public static release manifests (`stable.json` or `prerelease.json`) from GitHub Pages (`https://jerrylinlinlin.github.io/sandvisor/updates/`). When a newer version is available, it downloads the signed installer from GitHub Releases (`https://github.com/JerryLinLinLin/sandvisor/releases/`).
    - These requests are standard HTTPS `GET` requests for public static files and send no user identifiers, machine IDs, or usage telemetry. As with any HTTPS request, GitHub's infrastructure receives your IP address and standard HTTP headers subject to [GitHub's Privacy Statement](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement).
    - You can turn off automatic update checks and background pre-downloads at any time in **Settings → Software Updates**.
-2. **Fallback open-source component download during template creation**:
+2. **Template Software Store and WinGet package index (on demand)**:
+   - Only when you open **Templates → Software Store**, search WinGet packages, check for template app updates, or install software into a template does Sandvisor make read-only HTTPS requests to:
+     - GitHub Pages (`https://jerrylinlinlin.github.io/sandvisor/catalog/v1/`) for the curated catalog manifest and SHA-256-verified 64x64 application icons.
+     - Microsoft's WinGet CDN (`https://cdn.winget.microsoft.com/cache/source2.msix`, with redirects restricted to `cdn.winget.microsoft.com` and `winget.azureedge.net`) for Microsoft's Authenticode-signed public WinGet package index.
+     - Allowlisted Microsoft and GitHub release hosts (`aka.ms`, `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `cdn.winget.microsoft.com`, `download.microsoft.com`) to fetch SHA-256-pinned, Microsoft-signed WinGet bootstrap packages when preparing WinGet inside a template for the first time.
+   - When you apply software installs or upgrades to a template, WinGet runs inside the isolated maintenance VM (with WinGet telemetry disabled) and downloads your selected third-party packages directly from their upstream software publisher download URLs.
+   - Host-side catalog and index requests fetch only public package metadata and signed Microsoft packages and send no personal data or usage telemetry. Microsoft's CDN is governed by the [Microsoft Privacy Statement](https://privacy.microsoft.com/privacystatement), and third-party package downloads are governed by their respective publishers.
+3. **Fallback open-source component download during template creation**:
    - Official Sandvisor installers bundle the open-source WinFsp installer (`winfsp-2.2.26323.msi`) locally.
    - Only if the bundled installer is missing or fails SHA-256 verification when creating a software template will the local service download that exact SHA-256-pinned file from GitHub Releases (`https://github.com/winfsp/winfsp/releases/`).
-3. **Windows digital signature revocation checks (CRL / OCSP)**:
-   - When Sandvisor verifies Authenticode digital signatures on downloaded update packages or local components, Windows CryptoAPI may contact the signing Certificate Authority's CRL or OCSP responder according to your Windows system policy.
-4. **User-initiated links and sandbox traffic**:
-   - Clicking external links in Settings (such as the GitHub repository, release notes, or this Privacy Policy) opens your default web browser to that URL.
-   - Network traffic generated by programs you choose to run inside a sandbox follows the network isolation mode you select (**Offline**, **Internet only**, **Custom NAT**, **Bridged**, or **VPN tunnel**).
+4. **Windows digital signature revocation checks (CRL / OCSP)**:
+   - When Sandvisor verifies Authenticode digital signatures on downloaded update packages, Microsoft WinGet packages, or local components, Windows CryptoAPI may contact the signing Certificate Authority's CRL or OCSP responder according to your Windows system policy.
+5. **User-initiated links and sandbox traffic**:
+   - Clicking external links in onboarding or Settings (such as the official Microsoft Windows 11 ISO download page, the GitHub repository, release notes, or this Privacy Policy) opens your default web browser to that URL.
+   - Network traffic generated by programs you choose to run inside a sandbox follows the network isolation mode you select (**Offline**, **Internet only**, **VPN tunnel**, **Local network bridge**, or **Custom NAT**).
 
 ## 4. Deleting Your Data
 
-- **Uninstall**: Uninstalling Sandvisor removes application binaries, the background service, registry entries, shortcuts, and per-user cache/log files in `%LOCALAPPDATA%\Sandvisor`. If no sandboxes, templates, or base images were created, silent uninstall also removes the empty `C:\ProgramData\Sandvisor` folder automatically.
-- **Full data removal**: Select **Also delete all sandboxes, templates, and base images** in the uninstaller (or run `Sandvisor-Setup.exe --uninstall --purge-data`) to remove all local virtual disks, behavior databases, and configuration data.
+- **Uninstall**: Uninstalling Sandvisor removes application binaries, the background service, registry entries, shortcuts, and per-user cache and log files in `%LOCALAPPDATA%\Sandvisor`. If no sandboxes, templates, or base images were created, silent uninstall also removes the empty `C:\ProgramData\Sandvisor` folder automatically.
+- **Full data removal**: Select **Remove sandbox data and base images (C:\ProgramData\Sandvisor)** in the uninstaller (or run `Sandvisor-Setup.exe --uninstall --purge-data`) to remove all local virtual disks, behavior databases, and configuration data.
 
 ## 5. Contact
 

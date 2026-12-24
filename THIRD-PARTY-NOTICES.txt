@@ -74,7 +74,7 @@ WinFsp (Windows File System Proxy)
 - Copyright: WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos
 - Source: https://github.com/winfsp/winfsp
 - Note: Unmodified official winfsp-2.2.26323.msi is bundled with the Sandvisor
-  installer for offline Windows guest base-image provisioning.
+  installer for offline Windows guest software-template provisioning.
 
 Wintun
 - License: Wintun Prebuilt Binaries License (binary);
@@ -98,8 +98,13 @@ lwIP (Lightweight IP, embedded in HevSocks5Tunnel)
 - Source: https://savannah.nongnu.org/projects/lwip/
 
 ================================================================================
-3. Test-Only Dependencies (Not Distributed in Release Installers)
+3. Build & Test-Only Dependencies (Not Distributed in Release Installers)
 ================================================================================
+
+Microsoft.Windows.CsWin32 (build-time Win32 metadata source generator)
+- License: MIT License
+- Copyright: Copyright (c) Microsoft Corporation
+- Source: https://github.com/microsoft/CsWin32
 
 xUnit.net v3 (xunit.v3, xunit.runner.visualstudio)
 - License: Apache License 2.0

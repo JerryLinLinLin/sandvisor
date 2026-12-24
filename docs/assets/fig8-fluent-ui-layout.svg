@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 594" width="1080" height="594">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 612" width="1080" height="612">
   <defs>
     <style>
       .f { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif; }
@@ -40,21 +40,21 @@
     <symbol id="i-circle-up" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M16 12L12 8L8 12"/><path d="M12 16V8"/></symbol>
   </defs>
 
-  <rect width="1080" height="594" fill="#FFFFFF"/>
-  <text x="40" y="36" class="f h1">Figure 15  Windows 11 Fluent Desktop Shell (Sandvisor.UI), Status Popover, and Detached Windows</text>
+  <rect width="1080" height="612" fill="#FFFFFF"/>
+  <text x="40" y="36" class="f h1">Figure 17  Windows 11 Fluent Desktop Shell (Sandvisor.UI), Status Popover, and Detached Windows</text>
 
   <g transform="translate(0,18)">
 
   <!-- Main Window Frame (On-Demand UI Process) -->
-  <rect x="40" y="58" width="724" height="486" rx="10" fill="#FFFFFF" stroke="#D2D2D7" stroke-width="1.3"/>
+  <rect x="40" y="58" width="724" height="504" rx="10" fill="#FFFFFF" stroke="#D2D2D7" stroke-width="1.3"/>
 
   <!-- (1) Pure Collapsible Mica Left Sidebar Rail -->
-  <path d="M 50 58 L 214 58 L 214 544 L 50 544 Q 40 544 40 534 L 40 68 Q 40 58 50 58 Z" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <path d="M 50 58 L 214 58 L 214 562 L 50 562 Q 40 562 40 552 L 40 68 Q 40 58 50 58 Z" fill="#F5F5F7" stroke="#E5E5EA"/>
   <circle cx="62" cy="80" r="10" fill="#1D1D1F"/><text x="62" y="80" class="f num">1</text>
   <text x="78" y="84" class="f win-t">Sandvisor</text>
   <use href="#i-sidebar" x="188" y="72" width="15" height="15" class="ic" stroke="#6E6E73"/>
 
-  <!-- Active Home Item (Fluent 3x16 Left Accent Pill) -->
+  <!-- Active Home Item -->
   <rect x="50" y="106" width="154" height="28" rx="6" fill="#E8E8ED"/>
   <rect x="50" y="112" width="3" height="16" rx="1.5" fill="#0071E3"/>
   <use href="#i-house" x="62" y="113" width="14" height="14" class="ic" stroke="#1D1D1F"/>
@@ -64,25 +64,25 @@
   <use href="#i-box" x="62" y="144" width="14" height="14" class="ic" stroke="#6E6E73"/>
   <text x="84" y="155" class="f nav">Sandboxes</text>
 
-  <use href="#i-layers" x="62" y="172" width="14" height="14" class="ic" stroke="#6E6E73"/>
-  <text x="84" y="183" class="f nav">Templates</text>
+  <use href="#i-layers" x="62" y="172" width="14" height="14" class="ic" stroke="#0071E3"/>
+  <text x="84" y="183" class="f nav" fill="#0071E3">Templates &amp; Store</text>
 
   <use href="#i-disc" x="62" y="200" width="14" height="14" class="ic" stroke="#6E6E73"/>
   <text x="84" y="211" class="f nav">Base Images</text>
 
-  <use href="#i-search" x="62" y="228" width="14" height="14" class="ic" stroke="#0071E3"/>
-  <text x="84" y="239" class="f nav" fill="#0071E3">Behavior Inspector</text>
+  <use href="#i-search" x="62" y="228" width="14" height="14" class="ic" stroke="#6E6E73"/>
+  <text x="84" y="239" class="f nav">Behavior Inspector</text>
 
   <use href="#i-activity" x="62" y="256" width="14" height="14" class="ic" stroke="#6E6E73"/>
   <text x="84" y="267" class="f nav">Activity Log</text>
 
-  <!-- Pure Navigation Footer (Mica note + Divider + Settings) -->
-  <text x="58" y="476" class="f meta-sm">Mica Rail (Toggleable)</text>
-  <line x1="56" y1="490" x2="198" y2="490" stroke="#D2D2D7"/>
-  <use href="#i-settings" x="62" y="504" width="14" height="14" class="ic" stroke="#6E6E73"/>
-  <text x="84" y="515" class="f nav">Settings (Ctrl+F)</text>
+  <!-- Pure Navigation Footer -->
+  <text x="58" y="492" class="f meta-sm">Mica Rail (Toggleable)</text>
+  <line x1="56" y1="506" x2="198" y2="506" stroke="#D2D2D7"/>
+  <use href="#i-settings" x="62" y="520" width="14" height="14" class="ic" stroke="#6E6E73"/>
+  <text x="84" y="531" class="f nav">Settings (Ctrl+F)</text>
 
-  <!-- Main Stage Top Bar (48px) -->
+  <!-- Main Stage Top Bar -->
   <line x1="214" y1="98" x2="764" y2="98" stroke="#E5E5EA"/>
   <text x="234" y="83" class="f win-t">Home</text>
 
@@ -94,22 +94,22 @@
   <text x="692" y="82" class="f meta">─   □   ✕</text>
 
   <!-- Unified Side-by-Side Quick Launch Composer -->
-  <rect x="232" y="112" width="516" height="266" rx="10" fill="#FFFFFF" stroke="#D2D2D7" stroke-width="1.2"/>
+  <rect x="232" y="112" width="516" height="292" rx="10" fill="#FFFFFF" stroke="#D2D2D7" stroke-width="1.2"/>
 
   <!-- (3) Left: Recessed Drop Well -->
-  <rect x="240" y="120" width="228" height="250" rx="8" fill="#F5F5F7" stroke="#0071E3" stroke-width="1.4" stroke-dasharray="6 4"/>
+  <rect x="240" y="120" width="228" height="276" rx="8" fill="#F5F5F7" stroke="#0071E3" stroke-width="1.4" stroke-dasharray="6 4"/>
   <circle cx="260" cy="140" r="10" fill="#0071E3"/><text x="260" y="140" class="f num">3</text>
 
-  <use href="#i-upload" x="340" y="164" width="28" height="28" class="ic" stroke="#0071E3"/>
-  <text x="354" y="214" class="f hero">Drop a file or folder</text>
-  <text x="354" y="232" class="f meta-c">Isolated copy or Ctrl+V</text>
+  <use href="#i-upload" x="340" y="176" width="28" height="28" class="ic" stroke="#0071E3"/>
+  <text x="354" y="226" class="f hero">Drop a file or folder</text>
+  <text x="354" y="244" class="f meta-c">Copy, map, or Ctrl+V</text>
 
-  <rect x="296" y="256" width="32" height="32" rx="7" fill="#FFFFFF" stroke="#D2D2D7"/>
-  <use href="#i-file" x="304" y="264" width="16" height="16" class="ic" stroke="#6E6E73"/>
-  <rect x="338" y="256" width="32" height="32" rx="7" fill="#FFFFFF" stroke="#D2D2D7"/>
-  <use href="#i-folder" x="346" y="264" width="16" height="16" class="ic" stroke="#6E6E73"/>
-  <rect x="380" y="256" width="32" height="32" rx="7" fill="#FFFFFF" stroke="#D2D2D7"/>
-  <use href="#i-clip" x="388" y="264" width="16" height="16" class="ic" stroke="#6E6E73"/>
+  <rect x="296" y="268" width="32" height="32" rx="7" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <use href="#i-file" x="304" y="276" width="16" height="16" class="ic" stroke="#6E6E73"/>
+  <rect x="338" y="268" width="32" height="32" rx="7" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <use href="#i-folder" x="346" y="276" width="16" height="16" class="ic" stroke="#6E6E73"/>
+  <rect x="380" y="268" width="32" height="32" rx="7" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <use href="#i-clip" x="388" y="276" width="16" height="16" class="ic" stroke="#6E6E73"/>
 
   <!-- (4) Right: Compact Horizontal Key-Value Options & Paired Toggles -->
   <circle cx="488" cy="138" r="10" fill="#1D1D1F"/><text x="488" y="138" class="f num">4</text>
@@ -122,70 +122,72 @@
   <text x="606" y="167" class="f pill-w">New</text>
   <text x="692" y="167" class="f pill-d">Existing</text>
 
-  <!-- Row 2: After closing -->
-  <text x="482" y="198" class="f meta">After close</text>
-  <rect x="562" y="183" width="174" height="22" rx="5" fill="#F5F5F7"/>
-  <rect x="564" y="185" width="84" height="18" rx="4" fill="#1D1D1F"/>
-  <text x="606" y="197" class="f pill-w">Auto-clean</text>
-  <text x="692" y="197" class="f pill-d">Keep data</text>
+  <!-- Row 2: File handling -->
+  <text x="482" y="196" class="f meta">File mode</text>
+  <rect x="562" y="181" width="174" height="22" rx="5" fill="#F5F5F7" stroke="#D2D2D7"/>
+  <text x="649" y="195" class="f pill-d" fill="#1D1D1F">Auto (Copy / RO)  ▾</text>
 
-  <!-- Row 3: Network -->
-  <text x="482" y="228" class="f meta">Network</text>
-  <rect x="562" y="213" width="174" height="22" rx="5" fill="#F5F5F7"/>
-  <text x="590" y="227" class="f pill-d">Offline</text>
-  <rect x="618" y="215" width="64" height="18" rx="4" fill="#0071E3"/>
-  <text x="650" y="227" class="f pill-w">Internet</text>
-  <text x="709" y="227" class="f pill-d">Custom</text>
+  <!-- Row 3: After closing -->
+  <text x="482" y="224" class="f meta">After close</text>
+  <rect x="562" y="209" width="174" height="22" rx="5" fill="#F5F5F7"/>
+  <rect x="564" y="211" width="84" height="18" rx="4" fill="#1D1D1F"/>
+  <text x="606" y="223" class="f pill-w">Auto-clean</text>
+  <text x="692" y="223" class="f pill-d">Keep data</text>
 
-  <!-- Row 4: Template -->
-  <text x="482" y="258" class="f meta">Template</text>
-  <rect x="562" y="243" width="174" height="22" rx="5" fill="#F5F5F7" stroke="#D2D2D7"/>
-  <text x="649" y="257" class="f pill-d" fill="#1D1D1F">Clean System  ▾</text>
+  <!-- Row 4: Network -->
+  <text x="482" y="252" class="f meta">Network</text>
+  <rect x="562" y="237" width="174" height="22" rx="5" fill="#F5F5F7"/>
+  <text x="590" y="251" class="f pill-d">Offline</text>
+  <rect x="618" y="239" width="64" height="18" rx="4" fill="#0071E3"/>
+  <text x="650" y="251" class="f pill-w">Internet</text>
+  <text x="709" y="251" class="f pill-d">Custom</text>
+
+  <!-- Row 5: Template -->
+  <text x="482" y="280" class="f meta">Template</text>
+  <rect x="562" y="265" width="174" height="22" rx="5" fill="#F5F5F7" stroke="#D2D2D7"/>
+  <text x="649" y="279" class="f pill-d" fill="#1D1D1F">Clean System  ▾</text>
 
   <!-- Hairline Divider -->
-  <line x1="482" y1="278" x2="736" y2="278" stroke="#E5E5EA"/>
+  <line x1="482" y1="300" x2="736" y2="300" stroke="#E5E5EA"/>
 
-  <!-- Row 5: Clipboard -->
-  <text x="482" y="302" class="f meta">Clipboard</text>
-  <rect x="562" y="287" width="174" height="22" rx="5" fill="#F5F5F7" stroke="#D2D2D7"/>
-  <text x="649" y="301" class="f pill-d" fill="#1D1D1F">Host to sandbox  ▾</text>
+  <!-- Row 6: Clipboard -->
+  <text x="482" y="324" class="f meta">Clipboard</text>
+  <rect x="562" y="309" width="174" height="22" rx="5" fill="#F5F5F7" stroke="#D2D2D7"/>
+  <text x="649" y="323" class="f pill-d" fill="#1D1D1F">Host to sandbox  ▾</text>
 
-  <!-- Row 6: Paired Quick Toggles (Behavior | GPU) -->
-  <text x="482" y="336" class="f meta">Behavior</text>
-  <rect x="546" y="324" width="30" height="16" rx="8" fill="#0071E3"/>
-  <circle cx="568" cy="332" r="6" fill="#FFFFFF"/>
+  <!-- Row 7: Paired Quick Toggles -->
+  <text x="482" y="356" class="f meta">Behavior</text>
+  <rect x="546" y="344" width="30" height="16" rx="8" fill="#0071E3"/>
+  <circle cx="568" cy="352" r="6" fill="#FFFFFF"/>
 
-  <line x1="594" y1="324" x2="594" y2="340" stroke="#D2D2D7"/>
+  <line x1="594" y1="344" x2="594" y2="360" stroke="#D2D2D7"/>
 
-  <text x="610" y="336" class="f meta">GPU accel.</text>
-  <rect x="706" y="324" width="30" height="16" rx="8" fill="#D2D2D7"/>
-  <circle cx="714" cy="332" r="6" fill="#FFFFFF"/>
+  <text x="610" y="356" class="f meta">GPU accel.</text>
+  <rect x="706" y="344" width="30" height="16" rx="8" fill="#D2D2D7"/>
+  <circle cx="714" cy="352" r="6" fill="#FFFFFF"/>
 
-  <text x="482" y="360" class="f meta-sm">Per-launch overrides (GPU opt-in OFF by default)</text>
+  <text x="482" y="384" class="f meta-sm">Per-launch overrides &amp; Launch Options modal</text>
 
   <!-- (5) Flat Hairline Sandbox List -->
-  <rect x="232" y="392" width="516" height="136" rx="8" fill="#FFFFFF" stroke="#E5E5EA"/>
-  <circle cx="252" cy="412" r="10" fill="#1D1D1F"/><text x="252" y="412" class="f num">5</text>
-  <text x="270" y="416" class="f sec">Recent &amp; Active Sandboxes (Drop onto a row to open)</text>
+  <rect x="232" y="418" width="516" height="128" rx="8" fill="#FFFFFF" stroke="#E5E5EA"/>
+  <circle cx="252" cy="438" r="10" fill="#1D1D1F"/><text x="252" y="438" class="f num">5</text>
+  <text x="270" y="442" class="f sec">Recent &amp; Active Sandboxes (Drop or Inline Rename)</text>
 
-  <line x1="232" y1="430" x2="748" y2="430" stroke="#E5E5EA"/>
-  <circle cx="252" cy="456" r="4" fill="#0071E3"/>
-  <text x="266" y="460" class="f win-t">Dev Workspace</text>
-  <text x="514" y="460" class="f meta">2 windows  Live settings</text>
-  <text x="734" y="460" class="f meta" fill="#0071E3" text-anchor="end">Inspect</text>
+  <line x1="232" y1="456" x2="748" y2="456" stroke="#E5E5EA"/>
+  <circle cx="252" cy="480" r="4" fill="#0071E3"/>
+  <text x="266" y="484" class="f win-t">Dev Workspace</text>
+  <text x="514" y="484" class="f meta">2 windows  Live settings</text>
+  <text x="734" y="484" class="f meta" fill="#0071E3" text-anchor="end">Inspect</text>
 
-  <line x1="246" y1="480" x2="734" y2="480" stroke="#E5E5EA"/>
-  <circle cx="252" cy="504" r="4" fill="#86868B"/>
-  <text x="266" y="508" class="f win-t">Finance &amp; Banking</text>
-  <text x="514" y="508" class="f meta">Persistent  Saved state</text>
-  <text x="734" y="508" class="f meta" text-anchor="end">Launch</text>
+  <line x1="246" y1="502" x2="734" y2="502" stroke="#E5E5EA"/>
+  <circle cx="252" cy="524" r="4" fill="#86868B"/>
+  <text x="266" y="528" class="f win-t">Finance &amp; Banking</text>
+  <text x="514" y="528" class="f meta">Persistent  Saved state</text>
+  <text x="734" y="528" class="f meta" text-anchor="end">Launch</text>
 
   <!-- Right Column Connectors -->
-  <!-- Connector from Top-Bar Trigger (2) routed cleanly above window controls -->
   <path d="M 644 66 L 644 46 L 919 46 L 919 54" fill="none" stroke="#0071E3" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#a-blue)"/>
-
-  <!-- Connector from Composer to Detached RAIL Window -->
-  <line x1="764" y1="306" x2="794" y2="306" stroke="#0071E3" stroke-width="1.8" marker-end="url(#a-blue)"/>
+  <line x1="764" y1="316" x2="794" y2="316" stroke="#0071E3" stroke-width="1.8" marker-end="url(#a-blue)"/>
 
   <!-- Floating Status & Auto-Update Popover Callout -->
   <rect x="798" y="58" width="242" height="122" rx="9" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.4"/>
@@ -196,12 +198,12 @@
 
   <rect x="812" y="116" width="214" height="32" rx="6" fill="#F5F5F7" stroke="#D2D2D7"/>
   <use href="#i-circle-up" x="820" y="124" width="15" height="15" class="ic" stroke="#0071E3"/>
-  <text x="842" y="136" class="f meta" fill="#1D1D1F">Update Ready  v1.3</text>
+  <text x="842" y="136" class="f meta" fill="#1D1D1F">Update Ready  v1.6</text>
 
   <text x="814" y="168" class="f meta" fill="#0071E3">View activity log  →</text>
 
   <!-- (6) Detached Native RAIL Application Window -->
-  <rect x="798" y="198" width="242" height="242" rx="10" fill="#FFFFFF" stroke="#0071E3" stroke-width="2"/>
+  <rect x="798" y="198" width="242" height="248" rx="10" fill="#FFFFFF" stroke="#0071E3" stroke-width="2"/>
   <line x1="798" y1="234" x2="1040" y2="234" stroke="#E5E5EA"/>
   <circle cx="818" cy="216" r="10" fill="#0071E3"/><text x="818" y="216" class="f num">6</text>
   <use href="#i-window" x="836" y="208" width="16" height="16" class="ic" stroke="#0071E3"/>
@@ -216,13 +218,14 @@
   <text x="928" y="352" class="f node-c">Projected UAC Prompt</text>
   <text x="928" y="368" class="f meta-c">Matched Border &amp; Job Tracking</text>
 
-  <rect x="814" y="388" width="210" height="38" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
-  <text x="919" y="411" class="f meta-c">3-Signal Exit Auto-Clean / Save</text>
+  <rect x="814" y="390" width="210" height="40" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="919" y="414" class="f meta-c">3-Signal Exit Auto-Clean / Save</text>
 
   <!-- Thin Win32 Tray Host Card -->
-  <rect x="798" y="454" width="242" height="90" rx="10" fill="#1D1D1F"/>
-  <text x="919" y="482" class="f node-inv-c">Thin Win32 Tray Host</text>
-  <text x="919" y="502" class="f meta-inv-c">Closing window exits --ui process</text>
-  <text x="919" y="519" class="f meta-inv-c">Native Win11 WinRT Progress Toasts</text>
+  <rect x="798" y="462" width="242" height="100" rx="10" fill="#1D1D1F"/>
+  <text x="919" y="488" class="f node-inv-c">Thin Win32 Tray Host</text>
+  <text x="919" y="508" class="f meta-inv-c">Closing window exits --ui process</text>
+  <text x="919" y="525" class="f meta-inv-c">Hover / Pinned Win32 Status Flyout</text>
+  <text x="919" y="542" class="f meta-inv-c">Native Win11 WinRT Progress Toasts</text>
   </g>
 </svg>
