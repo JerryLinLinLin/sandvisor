@@ -18,6 +18,13 @@ on:
         required: false
         type: string
         default: ''
+    outputs:
+      synced:
+        description: 'Whether the release installer was verified and synced to Cloudflare R2'
+        value: ${{ jobs.sync-r2.outputs.synced }}
+      package_url:
+        description: 'Verified direct 200 OK HTTPS installer URL on Cloudflare R2'
+        value: ${{ jobs.sync-r2.outputs.package_url }}
 
 permissions: {}
 
@@ -27,6 +34,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release-cdn
+    outputs:
+      synced: ${{ steps.verify.outputs.synced }}
+      package_url: ${{ steps.verify.outputs.package_url }}
     concurrency:
       group: sync-r2-release
       cancel-in-progress: false
@@ -276,6 +286,7 @@ jobs:
           echo "Uploaded '$KEY' ($EXE_SIZE bytes, sha256=$EXE_SHA256)"
 
       - name: Verify Public Direct 200 OK URL and Write Summary
+        id: verify
         if: steps.validate.outputs.should_sync == 'true'
         shell: bash
         env:
@@ -318,6 +329,11 @@ jobs:
             fi
             sleep 3
           done
+
+          {
+            echo "synced=true"
+            echo "package_url=${EXE_URL}"
+          } >> "$GITHUB_OUTPUT"
 
           {
             echo "### Cloudflare R2 Release Mirror (\`${TAG}\`)"

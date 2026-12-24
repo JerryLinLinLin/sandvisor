@@ -8,11 +8,13 @@ using Sandvisor.App.Services;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Updates;
 
 namespace Sandvisor.App.ViewModels;
 
 public enum OnboardingStep
 {
+    UpdateCheck = -2,
     EnvironmentSetup = -1,
     SelectIso = 0,
     PickEdition = 1,
@@ -20,6 +22,14 @@ public enum OnboardingStep
     TemplateGuide = 3,
     BuildingTemplate = 4,
     Ready = 5,
+}
+
+public enum OnboardingUpdateSubState
+{
+    Checking = 0,
+    Available = 1,
+    Downloading = 2,
+    Error = 3,
 }
 
 public enum EnvSetupSubState
@@ -90,11 +100,30 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
     private readonly Action? _dismissEnvironmentStepForSession;
     private readonly Action<ModalDialogViewModel>? _showDialog;
     private readonly Action? _closeDialog;
+    private readonly Func<CancellationToken, Task<UpdateStateSnapshot>>? _refreshUpdateStatusAsync;
+    private readonly Func<bool, CancellationToken, Task<UpdateStateSnapshot>>? _checkForOnboardingUpdateAsync;
+    private readonly Func<Task<UpdateStateSnapshot>>? _downloadUpdateAsync;
+    private readonly Func<Task>? _cancelUpdateDownloadAsync;
+    private readonly Func<bool, Task<UpdateApplyLaunchResult?>>? _applyUpdateAndRestartAsync;
+    private readonly Action? _advanceFromUpdateCheck;
 
     private CancellationTokenSource? _buildPollCts;
     private CancellationTokenSource? _templateBuildPollCts;
     private CancellationTokenSource? _envRemediationPollCts;
+    private CancellationTokenSource? _updateCheckCts;
     private int _pollingGeneration;
+    private int _updateCheckGeneration;
+    private bool _isRunningInitialUpdateCheck;
+    private bool _wasJustUpdatedThisSession;
+    private bool _autoApplyWhenReady;
+    private bool _isAwaitingOnboardingDownload;
+    private bool _isApplyingOnboardingUpdate;
+    private UpdateStateSnapshot _updateSnapshot = new(
+        Phase: UpdatePhase.Idle,
+        Channel: UpdateChannel.Stable,
+        AutoCheckEnabled: true,
+        AutoDownloadEnabled: true,
+        CurrentVersion: SettingsViewModel.ResolveCurrentVersionNumber());
     private HostPrerequisiteReport? _hostPrerequisites;
     private string? _activeEnvRemediationOpId;
     private string? _handledEnvRemediationOpId;
@@ -131,7 +160,13 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         Action<string> showErrorDialog,
         Action? dismissEnvironmentStepForSession = null,
         Action<ModalDialogViewModel>? showDialog = null,
-        Action? closeDialog = null)
+        Action? closeDialog = null,
+        Func<CancellationToken, Task<UpdateStateSnapshot>>? refreshUpdateStatusAsync = null,
+        Func<bool, CancellationToken, Task<UpdateStateSnapshot>>? checkForOnboardingUpdateAsync = null,
+        Func<Task<UpdateStateSnapshot>>? downloadUpdateAsync = null,
+        Func<Task>? cancelUpdateDownloadAsync = null,
+        Func<bool, Task<UpdateApplyLaunchResult?>>? applyUpdateAndRestartAsync = null,
+        Action? advanceFromUpdateCheck = null)
     {
         _backend = backend;
         _refreshStateAsync = refreshStateAsync;
@@ -143,8 +178,16 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         _dismissEnvironmentStepForSession = dismissEnvironmentStepForSession;
         _showDialog = showDialog;
         _closeDialog = closeDialog;
+        _refreshUpdateStatusAsync = refreshUpdateStatusAsync;
+        _checkForOnboardingUpdateAsync = checkForOnboardingUpdateAsync;
+        _downloadUpdateAsync = downloadUpdateAsync;
+        _cancelUpdateDownloadAsync = cancelUpdateDownloadAsync;
+        _applyUpdateAndRestartAsync = applyUpdateAndRestartAsync;
+        _advanceFromUpdateCheck = advanceFromUpdateCheck;
 
         CurrentStep = OnboardingStep.SelectIso;
+        UpdateSubState = OnboardingUpdateSubState.Checking;
+        OnboardingUpdateErrorMessage = string.Empty;
         EnvSubState = EnvSetupSubState.AutoFix;
         EnvRemediationErrorMessage = string.Empty;
         IsoPath = string.Empty;
@@ -159,6 +202,10 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
     public TimeSpan BuildPollInterval { get; set; } = TimeSpan.FromMilliseconds(800);
 
     public TimeSpan EnvRemediationPollInterval { get; set; } = TimeSpan.FromMilliseconds(500);
+
+    public TimeSpan UpdateCheckTimeout { get; set; } = TimeSpan.FromSeconds(4);
+
+    public TimeSpan UpdateRetryCheckTimeout { get; set; } = TimeSpan.FromSeconds(10);
 
     internal Action<string>? OpenExternalUrlOverride { get; set; }
 
@@ -193,9 +240,11 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(ShowStepper))]
     public partial bool IsEnvironmentOnlyMode { get; set; }
 
-    public bool ShowStepper => !IsEnvironmentOnlyMode;
+    public bool ShowStepper => !IsEnvironmentOnlyMode && CurrentStep != OnboardingStep.UpdateCheck;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowStepper))]
+    [NotifyPropertyChangedFor(nameof(IsStepUpdateCheck))]
     [NotifyPropertyChangedFor(nameof(IsStepEnvironmentSetup))]
     [NotifyPropertyChangedFor(nameof(IsStepSelectIso))]
     [NotifyPropertyChangedFor(nameof(IsStepPickEdition))]
@@ -213,6 +262,94 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsSeg4Active))]
     [NotifyPropertyChangedFor(nameof(IsSeg4Done))]
     public partial OnboardingStep CurrentStep { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsOnboardingUpdateChecking))]
+    [NotifyPropertyChangedFor(nameof(IsOnboardingUpdateAvailable))]
+    [NotifyPropertyChangedFor(nameof(IsOnboardingUpdateDownloading))]
+    [NotifyPropertyChangedFor(nameof(IsOnboardingUpdateError))]
+    [NotifyPropertyChangedFor(nameof(ShowSkipButton))]
+    [NotifyPropertyChangedFor(nameof(CanStartOnboardingUpdate))]
+    [NotifyPropertyChangedFor(nameof(CanCancelOnboardingUpdateDownload))]
+    public partial OnboardingUpdateSubState UpdateSubState { get; set; }
+
+    [ObservableProperty]
+    public partial string OnboardingUpdateErrorMessage { get; set; }
+
+    public bool IsStepUpdateCheck => CurrentStep == OnboardingStep.UpdateCheck;
+
+    public bool IsOnboardingUpdateChecking => UpdateSubState == OnboardingUpdateSubState.Checking;
+
+    public bool IsOnboardingUpdateAvailable => UpdateSubState == OnboardingUpdateSubState.Available;
+
+    public bool IsOnboardingUpdateDownloading => UpdateSubState == OnboardingUpdateSubState.Downloading;
+
+    public bool IsOnboardingUpdateError => UpdateSubState == OnboardingUpdateSubState.Error;
+
+    public bool IsUpdateInProgress => CurrentStep == OnboardingStep.UpdateCheck
+        && (UpdateSubState == OnboardingUpdateSubState.Downloading || _isApplyingOnboardingUpdate);
+
+    public bool IsOnboardingUpdateReady => _updateSnapshot.Phase == UpdatePhase.ReadyToRestart;
+
+    public bool IsOnboardingUpdateVerifyingOrApplying =>
+        _updateSnapshot.Phase is UpdatePhase.Verifying or UpdatePhase.Applying || _isApplyingOnboardingUpdate;
+
+    public bool CanStartOnboardingUpdate =>
+        UpdateSubState == OnboardingUpdateSubState.Available && !_isApplyingOnboardingUpdate;
+
+    public bool CanCancelOnboardingUpdateDownload =>
+        UpdateSubState == OnboardingUpdateSubState.Downloading
+        && _updateSnapshot.Phase == UpdatePhase.Downloading
+        && !_isApplyingOnboardingUpdate;
+
+    public string OnboardingUpdateCurrentVersionText =>
+        string.IsNullOrWhiteSpace(_updateSnapshot.CurrentVersion)
+            ? $"v{SettingsViewModel.ResolveCurrentVersionNumber()}"
+            : $"v{_updateSnapshot.CurrentVersion}";
+
+    public string OnboardingUpdateTargetVersionText =>
+        string.IsNullOrWhiteSpace(_updateSnapshot.TargetVersion)
+            ? string.Empty
+            : $"v{_updateSnapshot.TargetVersion}";
+
+    public string OnboardingUpdateVersionTransitionText =>
+        string.IsNullOrWhiteSpace(_updateSnapshot.TargetVersion)
+            ? OnboardingUpdateCurrentVersionText
+            : $"{OnboardingUpdateCurrentVersionText} \u2192 {OnboardingUpdateTargetVersionText}";
+
+    public bool HasOnboardingUpdateSize => _updateSnapshot.FileSizeBytes > 0;
+
+    public string OnboardingUpdateSizeText => MainViewModel.FormatUpdateBytes(_updateSnapshot.FileSizeBytes);
+
+    public string OnboardingUpdatePrimaryActionLabel => IsOnboardingUpdateReady
+        ? Loc.Instance.UpdateRestartAction
+        : Loc.Instance.OnboardingUpdateNowButton;
+
+    public string OnboardingUpdateDownloadingHeading => IsOnboardingUpdateVerifyingOrApplying
+        ? Loc.Instance.OnboardingUpdatePreparingTitle
+        : Loc.Instance.OnboardingUpdateDownloadingTitle;
+
+    public double OnboardingUpdateProgressPercent => Math.Clamp(_updateSnapshot.ProgressPercent, 0, 100);
+
+    public string OnboardingUpdateProgressPercentText => $"{Math.Clamp(_updateSnapshot.ProgressPercent, 0, 100)}%";
+
+    public bool IsOnboardingUpdatePercentVisible => !IsOnboardingUpdateVerifyingOrApplying;
+
+    public bool IsOnboardingUpdateProgressIndeterminate => IsOnboardingUpdateVerifyingOrApplying;
+
+    public string OnboardingUpdateProgressStatusText
+    {
+        get
+        {
+            if (IsOnboardingUpdateVerifyingOrApplying)
+            {
+                return Loc.GetApp("Update.VerifyingStatus");
+            }
+
+            string bytesText = $"{MainViewModel.FormatUpdateBytes(_updateSnapshot.DownloadedBytes)} / {MainViewModel.FormatUpdateBytes(_updateSnapshot.FileSizeBytes)}";
+            return Loc.FormatApp("Onboarding.UpdateDownloadingStatusFormat", OnboardingUpdateTargetVersionText, bytesText);
+        }
+    }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsEnvStateAutoFix))]
@@ -273,6 +410,7 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
 
     public bool ShowSkipButton => CurrentStep switch
     {
+        OnboardingStep.UpdateCheck => UpdateSubState == OnboardingUpdateSubState.Checking,
         OnboardingStep.Ready => false,
         OnboardingStep.EnvironmentSetup => EnvSubState is EnvSetupSubState.AutoFix
             or EnvSetupSubState.ManualBios
@@ -286,7 +424,7 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         : CurrentStep is OnboardingStep.SelectIso or OnboardingStep.PickEdition;
 
     public bool IsSeg1Done => ShowEnvironmentStep
-        ? CurrentStep != OnboardingStep.EnvironmentSetup
+        ? CurrentStep > OnboardingStep.EnvironmentSetup
         : CurrentStep is OnboardingStep.Building or OnboardingStep.TemplateGuide or OnboardingStep.BuildingTemplate or OnboardingStep.Ready;
 
     public bool IsSeg2Active => ShowEnvironmentStep
@@ -605,13 +743,126 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         }
     }
 
-    public void EnterStandardOnboarding()
+    public void EnterUpdateCheck(UpdateStateSnapshot initialSnapshot)
     {
+        ArgumentNullException.ThrowIfNull(initialSnapshot);
+
+        CancelUpdateCheckCore();
+        _updateSnapshot = initialSnapshot;
+        OnboardingUpdateErrorMessage = string.Empty;
+        _autoApplyWhenReady = false;
+        _isApplyingOnboardingUpdate = false;
         IsEnvironmentOnlyMode = false;
         ShowEnvironmentStep = false;
-        if (CurrentStep == OnboardingStep.EnvironmentSetup)
+        CurrentStep = OnboardingStep.UpdateCheck;
+
+        if (initialSnapshot.Phase is UpdatePhase.Available or UpdatePhase.ReadyToRestart)
         {
-            CurrentStep = OnboardingStep.SelectIso;
+            UpdateSubState = OnboardingUpdateSubState.Available;
+            NotifyOnboardingUpdatePropertiesChanged();
+            return;
+        }
+
+        if (initialSnapshot.Phase is UpdatePhase.Downloading or UpdatePhase.Verifying or UpdatePhase.Applying)
+        {
+            UpdateSubState = OnboardingUpdateSubState.Downloading;
+            NotifyOnboardingUpdatePropertiesChanged();
+            return;
+        }
+
+        UpdateSubState = OnboardingUpdateSubState.Checking;
+        NotifyOnboardingUpdatePropertiesChanged();
+        _ = RunInitialUpdateCheckAsync();
+    }
+
+    public void ApplyUpdateSnapshot(UpdateStateSnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+
+        if (!string.IsNullOrWhiteSpace(snapshot.JustUpdatedFromVersion))
+        {
+            _wasJustUpdatedThisSession = true;
+        }
+
+        _updateSnapshot = snapshot;
+        NotifyOnboardingUpdatePropertiesChanged();
+
+        if (CurrentStep != OnboardingStep.UpdateCheck || _isRunningInitialUpdateCheck)
+        {
+            return;
+        }
+
+        if (UpdateSubState == OnboardingUpdateSubState.Downloading)
+        {
+            switch (snapshot.Phase)
+            {
+                case UpdatePhase.ReadyToRestart:
+                    if (_autoApplyWhenReady && !_isApplyingOnboardingUpdate)
+                    {
+                        _ = ApplyOnboardingUpdateCoreAsync();
+                    }
+                    else if (!_isApplyingOnboardingUpdate)
+                    {
+                        UpdateSubState = OnboardingUpdateSubState.Available;
+                    }
+
+                    break;
+
+                case UpdatePhase.Error:
+                    _autoApplyWhenReady = false;
+                    _isApplyingOnboardingUpdate = false;
+                    OnboardingUpdateErrorMessage = string.IsNullOrWhiteSpace(snapshot.ErrorMessage)
+                        ? Loc.GetApp("Update.ErrorGeneric")
+                        : snapshot.ErrorMessage;
+                    UpdateSubState = OnboardingUpdateSubState.Error;
+                    break;
+
+                case UpdatePhase.Available when !_isApplyingOnboardingUpdate && !_isAwaitingOnboardingDownload:
+                    _autoApplyWhenReady = false;
+                    UpdateSubState = OnboardingUpdateSubState.Available;
+                    break;
+
+                case UpdatePhase.UpToDate or UpdatePhase.DisabledUnsupported when !_isApplyingOnboardingUpdate:
+                    _autoApplyWhenReady = false;
+                    CompleteUpdateCheckAndAdvance();
+                    break;
+            }
+
+            return;
+        }
+
+        if (UpdateSubState == OnboardingUpdateSubState.Available)
+        {
+            if (snapshot.Phase is UpdatePhase.Downloading or UpdatePhase.Verifying or UpdatePhase.Applying)
+            {
+                UpdateSubState = OnboardingUpdateSubState.Downloading;
+            }
+            else if (snapshot.Phase is UpdatePhase.UpToDate or UpdatePhase.DisabledUnsupported)
+            {
+                CompleteUpdateCheckAndAdvance();
+            }
+
+            return;
+        }
+
+        if (UpdateSubState == OnboardingUpdateSubState.Error
+            && snapshot.Phase is UpdatePhase.Downloading or UpdatePhase.Verifying)
+        {
+            OnboardingUpdateErrorMessage = string.Empty;
+            UpdateSubState = OnboardingUpdateSubState.Downloading;
+        }
+    }
+
+    public void EnterStandardOnboarding()
+    {
+        CancelUpdateCheckCore();
+        IsEnvironmentOnlyMode = false;
+        ShowEnvironmentStep = false;
+        if (CurrentStep is OnboardingStep.UpdateCheck or OnboardingStep.EnvironmentSetup)
+        {
+            CurrentStep = !string.IsNullOrWhiteSpace(_builtBaseImageId)
+                ? OnboardingStep.TemplateGuide
+                : OnboardingStep.SelectIso;
         }
     }
 
@@ -621,6 +872,7 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         HostRemediationProgress? remediationProgress,
         bool isRemediationInProgress)
     {
+        CancelUpdateCheckCore();
         IsEnvironmentOnlyMode = isEnvironmentOnlyMode;
         ShowEnvironmentStep = !isEnvironmentOnlyMode;
         CurrentStep = OnboardingStep.EnvironmentSetup;
@@ -963,6 +1215,7 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         }
 
         NotifyHostEnvironmentRowsChanged();
+        NotifyOnboardingUpdatePropertiesChanged();
         OnPropertyChanged(nameof(EnvManualGuideTitle));
         OnPropertyChanged(nameof(EnvManualGuideSubtitle));
         OnPropertyChanged(nameof(EnvManualStep1Text));
@@ -1050,6 +1303,7 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
     public void CancelBackgroundPolling()
     {
         _pollingGeneration++;
+        CancelUpdateCheckCore();
 
         _envRemediationPollCts?.Cancel();
         _envRemediationPollCts?.Dispose();
@@ -1588,8 +1842,277 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
+    private void SkipOnboardingUpdateCheck()
+    {
+        CancelUpdateCheckCore();
+        CompleteUpdateCheckAndAdvance();
+    }
+
+    [RelayCommand]
+    private async Task StartOnboardingUpdateAsync()
+    {
+        if (CurrentStep != OnboardingStep.UpdateCheck || _isApplyingOnboardingUpdate || IsOnboardingUpdateDownloading)
+        {
+            return;
+        }
+
+        if (_updateSnapshot.Phase == UpdatePhase.ReadyToRestart)
+        {
+            await ApplyOnboardingUpdateCoreAsync();
+            return;
+        }
+
+        if (_downloadUpdateAsync is null)
+        {
+            return;
+        }
+
+        int checkGen = ++_updateCheckGeneration;
+        int pollGen = _pollingGeneration;
+        OnboardingUpdateErrorMessage = string.Empty;
+        _autoApplyWhenReady = true;
+        _isAwaitingOnboardingDownload = true;
+        UpdateSubState = OnboardingUpdateSubState.Downloading;
+        NotifyOnboardingUpdatePropertiesChanged();
+
+        try
+        {
+            UpdateStateSnapshot result = await _downloadUpdateAsync();
+            if (_disposed || checkGen != _updateCheckGeneration || pollGen != _pollingGeneration || CurrentStep != OnboardingStep.UpdateCheck)
+            {
+                return;
+            }
+
+            _updateSnapshot = result;
+            NotifyOnboardingUpdatePropertiesChanged();
+
+            if (result.Phase == UpdatePhase.ReadyToRestart)
+            {
+                if (_autoApplyWhenReady && !_isApplyingOnboardingUpdate)
+                {
+                    await ApplyOnboardingUpdateCoreAsync();
+                }
+
+                return;
+            }
+
+            if (result.Phase == UpdatePhase.Error)
+            {
+                _autoApplyWhenReady = false;
+                OnboardingUpdateErrorMessage = string.IsNullOrWhiteSpace(result.ErrorMessage)
+                    ? Loc.GetApp("Update.ErrorGeneric")
+                    : result.ErrorMessage;
+                UpdateSubState = OnboardingUpdateSubState.Error;
+                return;
+            }
+
+            if (result.Phase == UpdatePhase.Available && result.PausedForServiceOffline)
+            {
+                _autoApplyWhenReady = false;
+                OnboardingUpdateErrorMessage = Loc.GetApp("Update.PausedServiceOfflineTip");
+                UpdateSubState = OnboardingUpdateSubState.Error;
+                return;
+            }
+
+            if (result.Phase == UpdatePhase.Available)
+            {
+                _autoApplyWhenReady = false;
+                UpdateSubState = OnboardingUpdateSubState.Available;
+                return;
+            }
+
+            if (result.Phase is UpdatePhase.UpToDate or UpdatePhase.DisabledUnsupported)
+            {
+                _autoApplyWhenReady = false;
+                CompleteUpdateCheckAndAdvance();
+                return;
+            }
+
+            // Fallback (e.g. tray bridge disconnected mid-download and returned a stale Downloading snapshot).
+            _autoApplyWhenReady = false;
+            OnboardingUpdateErrorMessage = string.IsNullOrWhiteSpace(result.ErrorMessage)
+                ? Loc.GetApp("Update.ErrorGeneric")
+                : result.ErrorMessage;
+            UpdateSubState = OnboardingUpdateSubState.Error;
+        }
+        catch (OperationCanceledException)
+        {
+            _autoApplyWhenReady = false;
+            if (!_disposed && checkGen == _updateCheckGeneration && pollGen == _pollingGeneration && CurrentStep == OnboardingStep.UpdateCheck)
+            {
+                UpdateSubState = OnboardingUpdateSubState.Available;
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            _autoApplyWhenReady = false;
+            AppDiagnostics.Warning("Onboarding", "Onboarding update download failed.", ex);
+            if (!_disposed && checkGen == _updateCheckGeneration && pollGen == _pollingGeneration && CurrentStep == OnboardingStep.UpdateCheck)
+            {
+                OnboardingUpdateErrorMessage = string.IsNullOrWhiteSpace(ex.Message)
+                    ? Loc.GetApp("Update.ErrorGeneric")
+                    : ex.Message;
+                UpdateSubState = OnboardingUpdateSubState.Error;
+            }
+        }
+        finally
+        {
+            if (checkGen == _updateCheckGeneration)
+            {
+                _isAwaitingOnboardingDownload = false;
+            }
+        }
+    }
+
+    [RelayCommand]
+    private async Task CancelOnboardingUpdateDownloadAsync()
+    {
+        if (!CanCancelOnboardingUpdateDownload)
+        {
+            return;
+        }
+
+        _autoApplyWhenReady = false;
+        if (_cancelUpdateDownloadAsync is not null)
+        {
+            try
+            {
+                await _cancelUpdateDownloadAsync();
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                AppDiagnostics.Warning("Onboarding", "Canceling onboarding update download failed.", ex);
+            }
+        }
+
+        if (!_disposed
+            && CurrentStep == OnboardingStep.UpdateCheck
+            && UpdateSubState == OnboardingUpdateSubState.Downloading
+            && _updateSnapshot.Phase is not UpdatePhase.Verifying and not UpdatePhase.Applying)
+        {
+            UpdateSubState = OnboardingUpdateSubState.Available;
+        }
+    }
+
+    [RelayCommand]
+    private async Task RetryOnboardingUpdateAsync()
+    {
+        if (CurrentStep != OnboardingStep.UpdateCheck || _isApplyingOnboardingUpdate)
+        {
+            return;
+        }
+
+        OnboardingUpdateErrorMessage = string.Empty;
+
+        if (_updateSnapshot.Phase == UpdatePhase.ReadyToRestart)
+        {
+            await ApplyOnboardingUpdateCoreAsync();
+            return;
+        }
+
+        if (_updateSnapshot.Phase == UpdatePhase.Available && !string.IsNullOrWhiteSpace(_updateSnapshot.TargetVersion))
+        {
+            await StartOnboardingUpdateAsync();
+            return;
+        }
+
+        if (_checkForOnboardingUpdateAsync is null)
+        {
+            CompleteUpdateCheckAndAdvance();
+            return;
+        }
+
+        int checkGen = ++_updateCheckGeneration;
+        int pollGen = _pollingGeneration;
+        var cts = new CancellationTokenSource(UpdateRetryCheckTimeout);
+        _updateCheckCts?.Cancel();
+        _updateCheckCts?.Dispose();
+        _updateCheckCts = cts;
+        _isRunningInitialUpdateCheck = true;
+        UpdateSubState = OnboardingUpdateSubState.Checking;
+        NotifyOnboardingUpdatePropertiesChanged();
+
+        try
+        {
+            UpdateStateSnapshot checkedSnap = await _checkForOnboardingUpdateAsync(true, cts.Token);
+            if (_disposed || checkGen != _updateCheckGeneration || pollGen != _pollingGeneration || CurrentStep != OnboardingStep.UpdateCheck)
+            {
+                return;
+            }
+
+            // Ensure local coordinator timeouts (which restore snapshot without throwing) consistently surface Error.
+            cts.Token.ThrowIfCancellationRequested();
+
+            _updateSnapshot = checkedSnap;
+            _isRunningInitialUpdateCheck = false;
+            NotifyOnboardingUpdatePropertiesChanged();
+
+            if (checkedSnap.Phase == UpdatePhase.ReadyToRestart)
+            {
+                await ApplyOnboardingUpdateCoreAsync();
+                return;
+            }
+
+            if (checkedSnap.Phase == UpdatePhase.Available)
+            {
+                UpdateSubState = OnboardingUpdateSubState.Available;
+                await StartOnboardingUpdateAsync();
+                return;
+            }
+
+            if (checkedSnap.Phase is UpdatePhase.Downloading or UpdatePhase.Verifying or UpdatePhase.Applying)
+            {
+                _autoApplyWhenReady = true;
+                UpdateSubState = OnboardingUpdateSubState.Downloading;
+                return;
+            }
+
+            if (checkedSnap.Phase is UpdatePhase.UpToDate or UpdatePhase.ChannelAheadOfStable or UpdatePhase.DisabledUnsupported)
+            {
+                CompleteUpdateCheckAndAdvance();
+                return;
+            }
+
+            OnboardingUpdateErrorMessage = string.IsNullOrWhiteSpace(checkedSnap.ErrorMessage)
+                ? Loc.GetApp("Update.ErrorGeneric")
+                : checkedSnap.ErrorMessage;
+            UpdateSubState = OnboardingUpdateSubState.Error;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            if (!_disposed && checkGen == _updateCheckGeneration && pollGen == _pollingGeneration && CurrentStep == OnboardingStep.UpdateCheck)
+            {
+                OnboardingUpdateErrorMessage = ex is OperationCanceledException
+                    ? Loc.GetApp("Update.ErrorGeneric")
+                    : (string.IsNullOrWhiteSpace(ex.Message) ? Loc.GetApp("Update.ErrorGeneric") : ex.Message);
+                UpdateSubState = OnboardingUpdateSubState.Error;
+            }
+        }
+        finally
+        {
+            if (checkGen == _updateCheckGeneration)
+            {
+                _isRunningInitialUpdateCheck = false;
+            }
+
+            if (ReferenceEquals(_updateCheckCts, cts))
+            {
+                _updateCheckCts = null;
+            }
+
+            cts.Dispose();
+        }
+    }
+
+    [RelayCommand]
     private async Task SkipOnboardingAsync()
     {
+        if (CurrentStep == OnboardingStep.UpdateCheck)
+        {
+            SkipOnboardingUpdateCheck();
+            return;
+        }
+
         if (CurrentStep == OnboardingStep.EnvironmentSetup)
         {
             // Skipping Step 0 dismisses for this session only so onboarding automatically resumes after reboot.
@@ -2302,6 +2825,243 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         return report.OsBuildNumber > 0
             ? $"{editionLabel} {report.OsBuildNumber}"
             : editionLabel;
+    }
+
+    private async Task RunInitialUpdateCheckAsync()
+    {
+        int checkGen = ++_updateCheckGeneration;
+        int pollGen = _pollingGeneration;
+        var cts = new CancellationTokenSource(UpdateCheckTimeout);
+        _updateCheckCts?.Cancel();
+        _updateCheckCts?.Dispose();
+        _updateCheckCts = cts;
+        _isRunningInitialUpdateCheck = true;
+
+        try
+        {
+            if (_refreshUpdateStatusAsync is not null)
+            {
+                UpdateStateSnapshot status = await _refreshUpdateStatusAsync(cts.Token);
+                if (_disposed || checkGen != _updateCheckGeneration || pollGen != _pollingGeneration || CurrentStep != OnboardingStep.UpdateCheck)
+                {
+                    return;
+                }
+
+                _updateSnapshot = status;
+                NotifyOnboardingUpdatePropertiesChanged();
+
+                if (status.Phase is UpdatePhase.DisabledUnsupported
+                        or UpdatePhase.UpToDate
+                        or UpdatePhase.ChannelAheadOfStable
+                    || !status.AutoCheckEnabled
+                    || _wasJustUpdatedThisSession
+                    || !string.IsNullOrWhiteSpace(status.JustUpdatedFromVersion))
+                {
+                    CompleteUpdateCheckAndAdvance();
+                    return;
+                }
+
+                if (status.Phase is UpdatePhase.Available or UpdatePhase.ReadyToRestart)
+                {
+                    UpdateSubState = OnboardingUpdateSubState.Available;
+                    NotifyOnboardingUpdatePropertiesChanged();
+                    return;
+                }
+
+                if (status.Phase is UpdatePhase.Downloading or UpdatePhase.Verifying or UpdatePhase.Applying)
+                {
+                    UpdateSubState = OnboardingUpdateSubState.Downloading;
+                    NotifyOnboardingUpdatePropertiesChanged();
+                    return;
+                }
+            }
+
+            if (_wasJustUpdatedThisSession || _checkForOnboardingUpdateAsync is null)
+            {
+                CompleteUpdateCheckAndAdvance();
+                return;
+            }
+
+            UpdateStateSnapshot checkedSnap = await _checkForOnboardingUpdateAsync(false, cts.Token);
+            if (_disposed || checkGen != _updateCheckGeneration || pollGen != _pollingGeneration || CurrentStep != OnboardingStep.UpdateCheck)
+            {
+                return;
+            }
+
+            _updateSnapshot = checkedSnap;
+            NotifyOnboardingUpdatePropertiesChanged();
+
+            if (checkedSnap.Phase is UpdatePhase.Available or UpdatePhase.ReadyToRestart)
+            {
+                UpdateSubState = OnboardingUpdateSubState.Available;
+                NotifyOnboardingUpdatePropertiesChanged();
+                return;
+            }
+
+            if (checkedSnap.Phase is UpdatePhase.Downloading or UpdatePhase.Verifying or UpdatePhase.Applying)
+            {
+                UpdateSubState = OnboardingUpdateSubState.Downloading;
+                NotifyOnboardingUpdatePropertiesChanged();
+                return;
+            }
+
+            CompleteUpdateCheckAndAdvance();
+        }
+        catch (OperationCanceledException)
+        {
+            if (!_disposed && checkGen == _updateCheckGeneration && pollGen == _pollingGeneration && CurrentStep == OnboardingStep.UpdateCheck)
+            {
+                CompleteUpdateCheckAndAdvance();
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Debug("Onboarding", $"Initial onboarding update check skipped: {ex.Message}");
+            if (!_disposed && checkGen == _updateCheckGeneration && pollGen == _pollingGeneration && CurrentStep == OnboardingStep.UpdateCheck)
+            {
+                CompleteUpdateCheckAndAdvance();
+            }
+        }
+        finally
+        {
+            if (checkGen == _updateCheckGeneration)
+            {
+                _isRunningInitialUpdateCheck = false;
+            }
+
+            if (ReferenceEquals(_updateCheckCts, cts))
+            {
+                _updateCheckCts = null;
+            }
+
+            cts.Dispose();
+        }
+    }
+
+    internal Task ApplyConfirmedOnboardingUpdateAsync()
+    {
+        return ApplyOnboardingUpdateCoreAsync(skipConfirmationGate: true);
+    }
+
+    private async Task ApplyOnboardingUpdateCoreAsync(bool skipConfirmationGate = false)
+    {
+        if (_isApplyingOnboardingUpdate || _applyUpdateAndRestartAsync is null || CurrentStep != OnboardingStep.UpdateCheck)
+        {
+            return;
+        }
+
+        int checkGen = _updateCheckGeneration;
+        int pollGen = _pollingGeneration;
+        _autoApplyWhenReady = false;
+        _isApplyingOnboardingUpdate = true;
+        UpdateSubState = OnboardingUpdateSubState.Downloading;
+        NotifyOnboardingUpdatePropertiesChanged();
+
+        try
+        {
+            UpdateApplyLaunchResult? result = await _applyUpdateAndRestartAsync(skipConfirmationGate);
+            if (_disposed || checkGen != _updateCheckGeneration || pollGen != _pollingGeneration || CurrentStep != OnboardingStep.UpdateCheck)
+            {
+                return;
+            }
+
+            if (result is null)
+            {
+                // Handled interactively by Safety Gate A/B modal dialog; return calmly to Ready/Available.
+                _isApplyingOnboardingUpdate = false;
+                UpdateSubState = OnboardingUpdateSubState.Available;
+                NotifyOnboardingUpdatePropertiesChanged();
+                return;
+            }
+
+            switch (result.Status)
+            {
+                case UpdateApplyLaunchStatus.Launched:
+                    // TrayDaemonHost / Setup closes the app and relaunches after upgrading.
+                    break;
+
+                case UpdateApplyLaunchStatus.UserCancelled:
+                    _isApplyingOnboardingUpdate = false;
+                    UpdateSubState = OnboardingUpdateSubState.Available;
+                    NotifyOnboardingUpdatePropertiesChanged();
+                    _showToast(Loc.Instance.SettingsSectionUpdates, Loc.GetApp("Update.CancelledToast"));
+                    break;
+
+                case UpdateApplyLaunchStatus.StagedFileMissing:
+                    _isApplyingOnboardingUpdate = false;
+                    OnboardingUpdateErrorMessage = Loc.GetApp("Update.StagedMissingToast");
+                    UpdateSubState = OnboardingUpdateSubState.Error;
+                    NotifyOnboardingUpdatePropertiesChanged();
+                    break;
+
+                default:
+                    _isApplyingOnboardingUpdate = false;
+                    OnboardingUpdateErrorMessage = string.IsNullOrWhiteSpace(result.ErrorMessage)
+                        ? Loc.GetApp("Update.ErrorGeneric")
+                        : result.ErrorMessage;
+                    UpdateSubState = OnboardingUpdateSubState.Error;
+                    NotifyOnboardingUpdatePropertiesChanged();
+                    break;
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            _isApplyingOnboardingUpdate = false;
+            AppDiagnostics.Warning("Onboarding", "Applying onboarding update failed.", ex);
+            if (!_disposed && checkGen == _updateCheckGeneration && pollGen == _pollingGeneration && CurrentStep == OnboardingStep.UpdateCheck)
+            {
+                OnboardingUpdateErrorMessage = string.IsNullOrWhiteSpace(ex.Message)
+                    ? Loc.GetApp("Update.ErrorGeneric")
+                    : ex.Message;
+                UpdateSubState = OnboardingUpdateSubState.Error;
+                NotifyOnboardingUpdatePropertiesChanged();
+            }
+        }
+    }
+
+    private void CancelUpdateCheckCore()
+    {
+        _updateCheckGeneration++;
+        _isRunningInitialUpdateCheck = false;
+        _autoApplyWhenReady = false;
+        _isAwaitingOnboardingDownload = false;
+        _isApplyingOnboardingUpdate = false;
+        _updateCheckCts?.Cancel();
+        _updateCheckCts?.Dispose();
+        _updateCheckCts = null;
+    }
+
+    private void CompleteUpdateCheckAndAdvance()
+    {
+        if (_advanceFromUpdateCheck is not null)
+        {
+            _advanceFromUpdateCheck();
+        }
+        else
+        {
+            EnterStandardOnboarding();
+        }
+    }
+
+    private void NotifyOnboardingUpdatePropertiesChanged()
+    {
+        OnPropertyChanged(nameof(IsUpdateInProgress));
+        OnPropertyChanged(nameof(IsOnboardingUpdateReady));
+        OnPropertyChanged(nameof(IsOnboardingUpdateVerifyingOrApplying));
+        OnPropertyChanged(nameof(CanStartOnboardingUpdate));
+        OnPropertyChanged(nameof(CanCancelOnboardingUpdateDownload));
+        OnPropertyChanged(nameof(OnboardingUpdateCurrentVersionText));
+        OnPropertyChanged(nameof(OnboardingUpdateTargetVersionText));
+        OnPropertyChanged(nameof(OnboardingUpdateVersionTransitionText));
+        OnPropertyChanged(nameof(HasOnboardingUpdateSize));
+        OnPropertyChanged(nameof(OnboardingUpdateSizeText));
+        OnPropertyChanged(nameof(OnboardingUpdatePrimaryActionLabel));
+        OnPropertyChanged(nameof(OnboardingUpdateDownloadingHeading));
+        OnPropertyChanged(nameof(OnboardingUpdateProgressPercent));
+        OnPropertyChanged(nameof(OnboardingUpdateProgressPercentText));
+        OnPropertyChanged(nameof(IsOnboardingUpdatePercentVisible));
+        OnPropertyChanged(nameof(IsOnboardingUpdateProgressIndeterminate));
+        OnPropertyChanged(nameof(OnboardingUpdateProgressStatusText));
     }
 
     private static bool IsElevationRequired(IpcResponse response)

@@ -474,6 +474,17 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string OnboardingSkipButton => GetApp("Onboarding.SkipButton");
     public string OnboardingCompleteToastTitle => GetApp("Onboarding.CompleteToastTitle");
     public string OnboardingCompleteToastBody => GetApp("Onboarding.CompleteToastBody");
+    public string OnboardingUpdateCheckingTitle => GetApp("Onboarding.UpdateCheckingTitle");
+    public string OnboardingUpdateAvailableTitle => GetApp("Onboarding.UpdateAvailableTitle");
+    public string OnboardingUpdateAvailableSubtitle => GetApp("Onboarding.UpdateAvailableSubtitle");
+    public string OnboardingUpdateInstalledLabel => GetApp("Onboarding.UpdateInstalledLabel");
+    public string OnboardingUpdateLatestLabel => GetApp("Onboarding.UpdateLatestLabel");
+    public string OnboardingUpdateLaterButton => GetApp("Onboarding.UpdateLaterButton");
+    public string OnboardingUpdateNowButton => GetApp("Onboarding.UpdateNowButton");
+    public string OnboardingUpdateDownloadingTitle => GetApp("Onboarding.UpdateDownloadingTitle");
+    public string OnboardingUpdatePreparingTitle => GetApp("Onboarding.UpdatePreparingTitle");
+    public string OnboardingUpdateErrorTitle => GetApp("Onboarding.UpdateErrorTitle");
+    public string OnboardingUpdateErrorSubtitle => GetApp("Onboarding.UpdateErrorSubtitle");
 
     public string LibraryIsoNoSupportedEditions => GetApp("Library.IsoNoSupportedEditions");
 

@@ -57,6 +57,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private SandvisorGlobalSettings? _lastAppliedHomeSettings;
     private bool? _lastSyncedDefaultBehaviorMonitoring;
     private bool _onboardingDismissedThisSession;
+    private bool _onboardingUpdateCheckCompletedThisSession;
+    private bool _wasJustUpdatedThisSession;
     private bool _suppressNextInspectorSectionRefresh;
     private int _startupContextMenuCheckStarted;
     private Task _startupContextMenuCheckTask = Task.CompletedTask;
@@ -226,7 +228,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             ShowErrorDialog,
             DismissEnvironmentStepForSession,
             ShowDialog,
-            CloseDialog);
+            CloseDialog,
+            RefreshUpdateStatusForOnboardingAsync,
+            CheckForOnboardingUpdateAsync,
+            DownloadUpdateForOnboardingAsync,
+            CancelUpdateDownloadAsync,
+            ApplyOnboardingUpdateAndRestartAsync,
+            AdvanceFromOnboardingUpdateCheck);
 
         _backend.ConnectionStateChanged += OnBackendConnectionStateChanged;
         _railController.WindowCountChanged += OnRailWindowCountChanged;
@@ -1427,6 +1435,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 || IsHomeLaunching
                 || IsHostRemediationInProgress
                 || Onboarding.IsRemediatingEnvironment
+                || Onboarding.IsUpdateInProgress
                 || Library.IsBuilding
                 || Library.IsTemplateBuilding
                 || Library.HasActiveSoftwareJob
@@ -1755,6 +1764,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             bool needsOnboardingTemplate = HasAnyCompatibleBaseImage
                 && !HasAnyCompatibleSealedTemplate
                 && !HasAllTemplatesOutdated;
+            bool hasActiveOnboardingBuild = response.BuildProgress is { IsCompleted: false }
+                || response.TemplateBuildProgress is { IsCompleted: false };
 
             if (!IsOnboardingActive
                 && IsServiceConnected
@@ -1771,22 +1782,28 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     IsOnboardingActive = true;
                 }
                 else if (!state.Settings.OnboardingCompleted
-                    && !IsHostEnvironmentReady
                     && (needsOnboardingBaseImage || needsOnboardingTemplate))
                 {
-                    Onboarding.EnterEnvironmentSetup(
-                        isEnvironmentOnlyMode: false,
-                        report: _lastHostPrerequisites,
-                        remediationProgress: _lastHostRemediationProgress,
-                        isRemediationInProgress: false);
-                    IsOnboardingActive = true;
-                }
-                else if (!state.Settings.OnboardingCompleted
-                    && IsHostEnvironmentReady
-                    && (needsOnboardingBaseImage || needsOnboardingTemplate))
-                {
-                    Onboarding.EnterStandardOnboarding();
-                    IsOnboardingActive = true;
+                    if (ShouldStartOnboardingUpdateCheck(hasActiveOnboardingBuild))
+                    {
+                        _onboardingUpdateCheckCompletedThisSession = true;
+                        IsOnboardingActive = true;
+                        Onboarding.EnterUpdateCheck(_updateState);
+                    }
+                    else if (!IsHostEnvironmentReady)
+                    {
+                        Onboarding.EnterEnvironmentSetup(
+                            isEnvironmentOnlyMode: false,
+                            report: _lastHostPrerequisites,
+                            remediationProgress: _lastHostRemediationProgress,
+                            isRemediationInProgress: false);
+                        IsOnboardingActive = true;
+                    }
+                    else
+                    {
+                        Onboarding.EnterStandardOnboarding();
+                        IsOnboardingActive = true;
+                    }
                 }
             }
 
@@ -1844,6 +1861,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             _onboardingDismissedThisSession = true;
             IsOnboardingActive = false;
+            return;
+        }
+
+        if (!IsOnboardingActive && ContainsUpdateActivationFlag(args))
+        {
+            _onboardingDismissedThisSession = true;
         }
     }
 
@@ -2080,6 +2103,33 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             if (string.Equals(expandedArgs[i], "--open-updates", StringComparison.OrdinalIgnoreCase))
             {
                 await SyncInitialUpdateStatusAsync(cancellationToken);
+                if (IsOnboardingActive)
+                {
+                    if (Onboarding.CurrentStep == OnboardingStep.UpdateCheck)
+                    {
+                        return;
+                    }
+
+                    if (Onboarding.IsBuilding || Onboarding.IsCreatingTemplate || Onboarding.IsRemediatingEnvironment)
+                    {
+                        return;
+                    }
+
+                    if (!Onboarding.IsEnvironmentOnlyMode
+                        && Onboarding.CurrentStep != OnboardingStep.Ready
+                        && _updateState.Phase is UpdatePhase.Available
+                            or UpdatePhase.ReadyToRestart
+                            or UpdatePhase.Downloading
+                            or UpdatePhase.Verifying)
+                    {
+                        Onboarding.EnterUpdateCheck(_updateState);
+                        return;
+                    }
+
+                    _onboardingDismissedThisSession = true;
+                    IsOnboardingActive = false;
+                }
+
                 if (HasStatusPopoverUpdateCard)
                 {
                     IsStatusPopoverOpen = true;
@@ -2100,6 +2150,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             if (string.Equals(expandedArgs[i], "--apply-update", StringComparison.OrdinalIgnoreCase))
             {
                 await SyncInitialUpdateStatusAsync(cancellationToken);
+                if (IsOnboardingActive
+                    && Onboarding.CurrentStep == OnboardingStep.UpdateCheck
+                    && _updateState.Phase == UpdatePhase.ReadyToRestart)
+                {
+                    await Onboarding.StartOnboardingUpdateCommand.ExecuteAsync(null);
+                    return;
+                }
+
                 await RequestRestartToUpdateAsync();
                 return;
             }
@@ -4333,6 +4391,21 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             ShowToast(Loc.Instance.OnboardingCompleteToastTitle, Loc.Instance.OnboardingCompleteToastBody);
         }
+    }
+
+    private static bool ContainsUpdateActivationFlag(IReadOnlyList<string> args)
+    {
+        for (int i = 0; i < args.Count; i++)
+        {
+            string arg = args[i];
+            if (string.Equals(arg, "--open-updates", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, "--apply-update", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool ContainsSkipOnboardingActivationFlag(IReadOnlyList<string> args)

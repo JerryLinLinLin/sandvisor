@@ -52,12 +52,18 @@ Microsoft Partner Center requires a direct `200 OK` HTTPS URL without HTTP `301`
    - Secrets: `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` (scoped to `Object Read & Write` on `sandvisor-releases` only).
    - Variables: `R2_BUCKET_NAME` (`sandvisor-releases`), `R2_PUBLIC_BASE_URL` (`https://dl.sandvisor.app`).
 
-## 5. Post-First-Approval CI Automation Blueprint (`msstore` CLI)
+## 5. Automated CI Submission (`.github/workflows/publish-microsoft-store.yml`)
 
-Once the first manual Partner Center submission passes certification and the Store Product ID is active:
+After the first manual Partner Center submission passes certification, stable releases (`vX.Y.Z`) automatically submit updated Cloudflare R2 package URLs to Microsoft Partner Center via Microsoft's pinned official `msstore-cli` (`v0.4.5`) and keyless GitHub Actions OIDC (`--clientAssertion`).
 
-1. Create a Microsoft Entra ID service principal linked to Partner Center with Store Submission API access (Tenant ID, Client ID, Client Secret / federated credential, Seller ID) and store credentials in a protected GitHub Environment (`store-publish`).
-2. Add an automated `publish-microsoft-store` job to `.github/workflows/release.yml` (stable tags only, `is_prerelease != 'true'`) using Microsoft's official `msstore` CLI (`microsoft/store-cli`):
-   - `msstore reconfigure` with service principal credentials;
-   - `msstore submission update` updating the `x64` package URL, version, and release notes;
-   - `msstore submission publish` and `msstore submission poll` to track certification status automatically.
+1. **Automated Stable Release Flow (`.github/workflows/release.yml` → `publish-r2-mirror` → `publish-microsoft-store`)**:
+   - Runs strictly for published stable tags (`is_prerelease != 'true'`) after `publish-r2-mirror` verifies the direct `200 OK` R2 installer URL (`outputs.synced == 'true'`).
+   - Downloads and verifies pinned `MSStoreCLI-win-x64.zip` (`SHA-256` + Authenticode Microsoft Corporation signature check on all extracted PE binaries before first execution).
+   - Authenticates to Partner Center with short-lived GitHub Actions OIDC assertions (`audience=api://AzureADTokenExchange`, zero stored Client Secrets).
+   - Verifies no active submission is in progress, fetches the current Partner Center draft package JSON, updates only the `X64` `exe` entry's `PackageUrl` (preserving silent install switches, languages, `genericDocUrl`, and `ErrorDetails` exit-code mappings), commits/updates the draft, and calls `msstore submission publish` without blocking CI on multi-hour certification.
+2. **Protected `store-publish` GitHub Environment Configuration** (`main` branch and `v*` tags only):
+   - Secrets: `MS_STORE_TENANT_ID` (Entra Tenant GUID), `MS_STORE_CLIENT_ID` (Entra App Client GUID with `Manager (Windows)` role and GitHub OIDC Federated Credential bound to `store-publish`), `MS_STORE_SELLER_ID` (numeric Partner Center Seller ID).
+   - Variables: `MS_STORE_PRODUCT_ID` (36-character Partner Center Product GUID from `/products/<GUID>/overview`, not the `XP...` public Store ID).
+3. **Manual Verification & Recovery (`workflow_dispatch`)**:
+   - **Dry run**: Run `.github/workflows/publish-microsoft-store.yml` on `main` with `tag: v<version>` and `dry_run: true` to verify GitHub Release + R2 SHA-256, OIDC auth, Partner Center status, and candidate payload JSON without modifying or submitting the draft.
+   - **Interrupted draft recovery**: If a previous run updated the Partner Center draft to `v<version>` but failed before submission, re-run with `publish_existing_draft: true` to publish the ready draft without repeating the package update.

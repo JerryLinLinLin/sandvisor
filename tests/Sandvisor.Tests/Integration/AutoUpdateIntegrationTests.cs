@@ -163,7 +163,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
 
             // 2. Metered network pauses automatic background pre-download -> lands in Available.
             isMetered = true;
-            UpdateStateSnapshot snap = await coordinator.CheckForUpdatesAsync(isManual: false, ct);
+            UpdateStateSnapshot snap = await coordinator.CheckForUpdatesAsync(isManual: false, cancellationToken: ct);
             Assert.Equal(UpdatePhase.Available, snap.Phase);
             Assert.Equal("1.4.0-rc.1", snap.TargetVersion);
             Assert.True(snap.TargetIsPrerelease);
@@ -172,9 +172,9 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
             // 3. Skip version suppresses background check; manual check clears skip and surfaces update again.
             snap = await coordinator.SkipCurrentUpdateAsync(ct);
             Assert.Equal(UpdatePhase.UpToDate, snap.Phase);
-            snap = await coordinator.CheckForUpdatesAsync(isManual: false, ct);
+            snap = await coordinator.CheckForUpdatesAsync(isManual: false, cancellationToken: ct);
             Assert.Equal(UpdatePhase.UpToDate, snap.Phase);
-            snap = await coordinator.CheckForUpdatesAsync(isManual: true, ct);
+            snap = await coordinator.CheckForUpdatesAsync(isManual: true, cancellationToken: ct);
             Assert.Equal(UpdatePhase.Available, snap.Phase);
 
             // 4. Unmetered download + Service verified staging -> ReadyToRestart inside sibling stagingRoot.
@@ -211,13 +211,13 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
                 MinimumSupportedTemplateEnvironmentVersion: 2,
                 Asset: new UpdateAssetInfo("Sandvisor-Setup-1.3.0-win-x64.exe", payloadV130.Length, shaV130)), "\"etag-stable-130\"");
 
-            snap = await coordinator.CheckForUpdatesAsync(isManual: false, ct);
+            snap = await coordinator.CheckForUpdatesAsync(isManual: false, cancellationToken: ct);
             Assert.Equal(UpdatePhase.ReadyToRestart, snap.Phase);
             Assert.Equal("1.3.0", snap.TargetVersion);
             Assert.False(snap.TargetIsPrerelease);
 
             int before304 = server.NotModifiedCount;
-            snap = await coordinator.CheckForUpdatesAsync(isManual: false, ct);
+            snap = await coordinator.CheckForUpdatesAsync(isManual: false, cancellationToken: ct);
             Assert.Equal(UpdatePhase.ReadyToRestart, snap.Phase);
             Assert.Equal(before304 + 1, server.NotModifiedCount);
 
@@ -232,7 +232,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
                 MinimumSupportedTemplateEnvironmentVersion: 2,
                 Asset: new UpdateAssetInfo("Sandvisor-Setup-1.5.0-rc.1-win-x64.exe", 10, new string('b', 64))), "\"etag-bad-pre\"");
 
-            snap = await coordinator.CheckForUpdatesAsync(isManual: true, ct);
+            snap = await coordinator.CheckForUpdatesAsync(isManual: true, cancellationToken: ct);
             Assert.Equal(UpdatePhase.Error, snap.Phase);
 
             // 9. MinWindowsBuild gate blocks incompatible updates without downloading.
@@ -246,7 +246,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
                 MinimumSupportedTemplateEnvironmentVersion: 2,
                 Asset: new UpdateAssetInfo("Sandvisor-Setup-2.0.0-win-x64.exe", 10, new string('c', 64))), "\"etag-win30k\"");
 
-            snap = await coordinator.CheckForUpdatesAsync(isManual: true, ct);
+            snap = await coordinator.CheckForUpdatesAsync(isManual: true, cancellationToken: ct);
             Assert.Equal(UpdatePhase.UpToDate, snap.Phase);
             Assert.True(snap.BlockedByMinWindowsBuild);
         }
@@ -331,7 +331,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
                 Assert.Equal("1.3.0-rc.1", stable130.CurrentSnapshot.JustUpdatedFromVersion);
                 Assert.Equal(UpdateChannel.Prerelease, ReadPersistedState(freshPreCache).Channel);
 
-                UpdateStateSnapshot snap = await stable130.CheckForUpdatesAsync(isManual: true, ct);
+                UpdateStateSnapshot snap = await stable130.CheckForUpdatesAsync(isManual: true, cancellationToken: ct);
                 Assert.Equal(UpdatePhase.Available, snap.Phase);
                 Assert.Equal("1.4.0-rc.1", snap.TargetVersion);
                 Assert.True(snap.TargetIsPrerelease);
@@ -404,7 +404,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
             using (UpdateCoordinator stable130 = CreateCoordinator("1.3.0", optOutCache))
             {
                 Assert.Equal(UpdateChannel.Stable, stable130.CurrentSnapshot.Channel);
-                UpdateStateSnapshot snap = await stable130.CheckForUpdatesAsync(isManual: true, ct);
+                UpdateStateSnapshot snap = await stable130.CheckForUpdatesAsync(isManual: true, cancellationToken: ct);
                 Assert.Equal(UpdatePhase.UpToDate, snap.Phase);
             }
 
@@ -892,6 +892,132 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
         frame.Save(Path.Combine(outputDir, fileName), PngBitmapEncoderOptions.Default);
     }
 
+    [Fact]
+    public async Task CheckForUpdatesWithSkipAutoDownloadStopsAtAvailableWithoutToastOrErrorPollution()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"sandvisor-upd-skipdl-test-{Guid.NewGuid():N}");
+        string localCache = Path.Combine(tempRoot, "local-cache");
+        string stagingRoot = Path.Combine(tempRoot, "staging-root");
+        string dataRoot = Path.Combine(tempRoot, "data-root");
+        Directory.CreateDirectory(dataRoot);
+
+        await using var server = new LoopbackUpdateHttpServer();
+        byte[] payload = Encoding.UTF8.GetBytes("FAKE-SANDVISOR-SETUP-1.6.0-PAYLOAD");
+        string sha = Convert.ToHexStringLower(SHA256.HashData(payload));
+        server.SetAsset("/releases/download/v1.6.0/Sandvisor-Setup-1.6.0-win-x64.exe", payload);
+        server.SetChannelManifest("stable", new UpdateManifest(
+            SchemaVersion: 1,
+            Channel: "stable",
+            Version: "1.6.0",
+            PublishedAtUtc: DateTimeOffset.UtcNow,
+            MinWindowsBuild: 22000,
+            MinimumSupportedBaseImageFormatVersion: 2,
+            MinimumSupportedTemplateEnvironmentVersion: 2,
+            Asset: new UpdateAssetInfo("Sandvisor-Setup-1.6.0-win-x64.exe", payload.Length, sha)), "\"etag-stable-160\"");
+
+        var feedClient = new UpdateFeedClient(
+            feedBaseUrl: $"{server.BaseUrl}/updates/",
+            downloadBaseUrl: $"{server.BaseUrl}/releases/download/",
+            allowInsecureLoopbackForTesting: true);
+
+        int stageCalls = 0;
+        int backgroundNotificationCount = 0;
+        using var stager = new UpdateStagingCoordinator(
+            dataRoot: dataRoot,
+            stagingRoot: stagingRoot,
+            serviceExecutablePath: string.Empty,
+            currentServiceVersion: "1.5.0",
+            allowUnsignedDevOverride: true);
+
+        CallerIdentityInfo caller = new(
+            ProcessId: Environment.ProcessId,
+            Sid: PipeSecurityHelper.GetCurrentUserSid(),
+            IsElevatedAdmin: false,
+            SessionId: 1,
+            ProcessCreationTimeUtcTicks: DateTimeOffset.UtcNow.UtcTicks,
+            ProcessImagePath: Environment.ProcessPath);
+
+        using var coordinator = new UpdateCoordinator(
+            currentVersion: "1.5.0",
+            stagePackageAsync: async (req, token) =>
+            {
+                Interlocked.Increment(ref stageCalls);
+                IpcResponse resp = await stager.HandleStageVerifiedUpdatePackageAsync("req-skipdl", req, caller, token);
+                return new UpdateStageOutcome(resp.Success, resp.StagedUpdateInstallerPath, resp.ErrorMessage);
+            },
+            isServiceConnected: () => true,
+            localCacheDirectory: localCache,
+            isSupportedInstallOverride: true,
+            feedClient: feedClient,
+            isMeteredNetwork: () => false,
+            currentWindowsBuild: () => 26100,
+            freeDiskBytesProvider: _ => 4L * 1024 * 1024 * 1024,
+            enableAutoScheduling: false,
+            expectedStagingRoot: stagingRoot);
+
+        coordinator.BackgroundUpdateNotifiable += _ => Interlocked.Increment(ref backgroundNotificationCount);
+
+        try
+        {
+            Assert.True(coordinator.CurrentSnapshot.AutoDownloadEnabled);
+
+            // 1. OOBE pre-check (isManual: false, skipAutoDownload: true) stops cleanly at Available
+            //    without starting auto-download or firing a duplicate native toast.
+            UpdateStateSnapshot snap = await coordinator.CheckForUpdatesAsync(
+                isManual: false,
+                skipAutoDownload: true,
+                cancellationToken: ct);
+            Assert.Equal(UpdatePhase.Available, snap.Phase);
+            Assert.Equal("1.6.0", snap.TargetVersion);
+            Assert.False(snap.PausedForMeteredNetwork);
+            Assert.False(snap.PausedForLowDiskSpace);
+            Assert.False(snap.PausedForServiceOffline);
+            Assert.Equal(0, Volatile.Read(ref stageCalls));
+            Assert.Equal(0, Volatile.Read(ref backgroundNotificationCount));
+
+            // 2. Explicit user download afterward succeeds and stages normally.
+            UpdateStateSnapshot ready = await coordinator.DownloadCurrentUpdateAsync(isBackground: false, ct);
+            Assert.Equal(UpdatePhase.ReadyToRestart, ready.Phase);
+            Assert.Equal(1, Volatile.Read(ref stageCalls));
+
+            // 3. Offline/unreachable feed during silent OOBE check does not pollute state with UpdatePhase.Error.
+            var unreachableFeed = new UpdateFeedClient(
+                feedBaseUrl: "http://127.0.0.1:1/updates/",
+                downloadBaseUrl: "http://127.0.0.1:1/releases/download/",
+                allowInsecureLoopbackForTesting: true);
+            using var offlineCoordinator = new UpdateCoordinator(
+                currentVersion: "1.5.0",
+                stagePackageAsync: (_, _) => Task.FromResult(new UpdateStageOutcome(false, ErrorMessage: "unused")),
+                isServiceConnected: () => true,
+                localCacheDirectory: Path.Combine(tempRoot, "offline-cache"),
+                isSupportedInstallOverride: true,
+                feedClient: unreachableFeed,
+                enableAutoScheduling: false,
+                expectedStagingRoot: stagingRoot);
+
+            UpdateStateSnapshot offlineSnap = await offlineCoordinator.CheckForUpdatesAsync(
+                isManual: false,
+                skipAutoDownload: true,
+                cancellationToken: ct);
+            Assert.Equal(UpdatePhase.Idle, offlineSnap.Phase);
+
+            // 4. Explicit user Retry (isManual: true, skipAutoDownload: true) surfaces UpdatePhase.Error when offline.
+            UpdateStateSnapshot manualOfflineSnap = await offlineCoordinator.CheckForUpdatesAsync(
+                isManual: true,
+                skipAutoDownload: true,
+                cancellationToken: ct);
+            Assert.Equal(UpdatePhase.Error, manualOfflineSnap.Phase);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+        }
+    }
+
     private sealed class LoopbackUpdateHttpServer : IAsyncDisposable
     {
         private readonly TcpListener _listener;
@@ -1064,7 +1190,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
         }
 
         public Task<UpdateStateSnapshot> RefreshStatusAsync(CancellationToken cancellationToken = default) => Task.FromResult(_snapshot);
-        public Task<UpdateStateSnapshot> CheckForUpdatesAsync(CancellationToken cancellationToken = default) => Task.FromResult(_snapshot);
+        public Task<UpdateStateSnapshot> CheckForUpdatesAsync(bool isManual = true, bool skipAutoDownload = false, CancellationToken cancellationToken = default) => Task.FromResult(_snapshot);
         public Task<UpdateStateSnapshot> DownloadUpdateAsync(CancellationToken cancellationToken = default) => Task.FromResult(_snapshot);
         public Task CancelDownloadAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<UpdateStateSnapshot> SkipUpdateAsync(CancellationToken cancellationToken = default) => Task.FromResult(_snapshot);
