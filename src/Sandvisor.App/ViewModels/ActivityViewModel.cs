@@ -1,6 +1,8 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Text;
+using Avalonia;
+using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Sandvisor.App.Localization;
@@ -56,6 +58,8 @@ public sealed partial class ActivityTimelineItemViewModel : ObservableObject
 
     public DateTimeOffset TimestampUtc { get; }
 
+    public DateOnly LocalDate => DateOnly.FromDateTime(TimestampUtc.ToLocalTime().DateTime);
+
     public ActivityCategory Category { get; }
 
     public ActivitySeverity Severity { get; }
@@ -82,6 +86,15 @@ public sealed partial class ActivityTimelineItemViewModel : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowConnectorLine))]
     public partial bool IsLastItem { get; set; }
+
+    [ObservableProperty]
+    public partial bool ShowDayHeader { get; set; }
+
+    [ObservableProperty]
+    public partial string DayHeaderText { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial bool ShowTopDivider { get; set; }
 
     public bool ShowConnectorLine => !IsLastItem;
 
@@ -141,6 +154,31 @@ public sealed partial class ActivityTimelineItemViewModel : ObservableObject
 
     public bool IsDotNeutral => !IsDotBlue && !IsDotGreen && !IsDotWarn && !IsDotDanger;
 
+    public bool MatchesEntry(ActivityLogEntry entry)
+    {
+        string? normalizedTrace = string.IsNullOrWhiteSpace(entry.DiagnosticTrace) ? null : entry.DiagnosticTrace.Trim();
+        return SortKey == entry.Id
+            && TimestampUtc == entry.TimestampUtc
+            && Category == entry.Category
+            && Severity == entry.Severity
+            && IsInProgress == entry.IsInProgress
+            && string.Equals(_fallbackTitle, entry.Title, StringComparison.Ordinal)
+            && string.Equals(_fallbackDetail, entry.Detail, StringComparison.Ordinal)
+            && string.Equals(TargetId, entry.TargetId, StringComparison.Ordinal)
+            && string.Equals(_titleKey, entry.TitleKey, StringComparison.Ordinal)
+            && string.Equals(_detailKey, entry.DetailKey, StringComparison.Ordinal)
+            && AreStringListsEqual(_titleArgs, entry.TitleArgs)
+            && AreStringListsEqual(_detailArgs, entry.DetailArgs)
+            && string.Equals(DiagnosticTrace, normalizedTrace, StringComparison.Ordinal);
+    }
+
+    public void UpdateDayHeader(bool showDayHeader, string dayHeaderText, bool showTopDivider)
+    {
+        ShowDayHeader = showDayHeader;
+        DayHeaderText = dayHeaderText;
+        ShowTopDivider = showTopDivider;
+    }
+
     public void RefreshLocalizedText()
     {
         OnPropertyChanged(nameof(Title));
@@ -148,6 +186,45 @@ public sealed partial class ActivityTimelineItemViewModel : ObservableObject
         OnPropertyChanged(nameof(HasDetail));
         OnPropertyChanged(nameof(CategoryLabel));
         OnPropertyChanged(nameof(SeverityLabel));
+        if (ShowDayHeader)
+        {
+            DayHeaderText = FormatDayHeader(LocalDate, DateOnly.FromDateTime(DateTime.Now));
+        }
+    }
+
+    internal static string FormatDayHeader(DateOnly localDate, DateOnly today)
+    {
+        if (localDate == today)
+        {
+            return Loc.Instance.ActivityDayToday;
+        }
+
+        if (localDate == today.AddDays(-1))
+        {
+            return Loc.Instance.ActivityDayYesterday;
+        }
+
+        return localDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+    }
+
+    private static bool AreStringListsEqual(IReadOnlyList<string>? left, IReadOnlyList<string>? right)
+    {
+        int leftCount = left?.Count ?? 0;
+        int rightCount = right?.Count ?? 0;
+        if (leftCount != rightCount)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < leftCount; i++)
+        {
+            if (!string.Equals(left![i], right![i], StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static string ResolveLocalizedText(string? key, IReadOnlyList<string>? args, string fallback)
@@ -173,17 +250,31 @@ public sealed partial class ActivityTimelineItemViewModel : ObservableObject
 
 public sealed partial class ActivityViewModel : ObservableObject
 {
+    public const int PageSize = 100;
     private const int MaxClientEntries = 150;
-    private const int MaxServiceEntries = 400;
+    private const int MaxLoadedServiceEntries = 5_000;
+
+    private static readonly HashSet<string> s_persistedClientTitleKeys = new(StringComparer.Ordinal)
+    {
+        "AppActivity.DisplayConnectionFailed",
+        "AppActivity.SessionError",
+    };
 
     private readonly ISandvisorBackendClient _backend;
     private readonly Action<string, string> _showToast;
     private readonly List<ActivityLogEntry> _serviceEntries = [];
     private readonly List<ActivityLogEntry> _clientEntries = [];
+    private Task? _activeRefreshTask;
+    private bool _rerunRefreshAfterActive;
+
     private long _nextClientEntryId = -1;
-    private long _lastServiceEntryId;
-    private bool _hasInProgressServiceEntry;
+    private long _queryGeneration;
+    private long? _lastServiceRevision;
+    private long? _oldestCompletedTsMs;
+    private long? _oldestCompletedId;
+    private bool _forceFullRefresh = true;
     private bool _viewItemsReleased;
+    private DateOnly _lastDayHeaderLocalDate = DateOnly.FromDateTime(DateTime.Now);
 
     public ActivityViewModel(
         ISandvisorBackendClient backend,
@@ -193,6 +284,14 @@ public sealed partial class ActivityViewModel : ObservableObject
         _showToast = showToast;
         SelectedFilter = ActivityFilterMode.All;
     }
+
+    public event Action? ScrollToTopRequested;
+
+    public event Action? HeadPrependStarting;
+
+    public event Action? HeadPrependCompleted;
+
+    public event Action? PageLoaded;
 
     public ObservableCollection<ActivityTimelineItemViewModel> VisibleEntries { get; } = [];
 
@@ -208,7 +307,22 @@ public sealed partial class ActivityViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsFilterAll))]
     [NotifyPropertyChangedFor(nameof(IsFilterInProgress))]
     [NotifyPropertyChangedFor(nameof(IsFilterIssues))]
+    [NotifyPropertyChangedFor(nameof(CanLoadMoreOlder))]
     public partial ActivityFilterMode SelectedFilter { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanLoadMoreOlder))]
+    public partial bool HasMoreOlder { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanLoadMoreOlder))]
+    [NotifyPropertyChangedFor(nameof(ShowFooterBar))]
+    public partial bool IsLoadingMoreOlder { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanLoadMoreOlder))]
+    [NotifyPropertyChangedFor(nameof(ShowFooterBar))]
+    public partial bool LoadMoreFailed { get; set; }
 
     public bool IsFilterAll => SelectedFilter == ActivityFilterMode.All;
 
@@ -219,6 +333,16 @@ public sealed partial class ActivityViewModel : ObservableObject
     public bool HasEntries => VisibleEntries.Count > 0;
 
     public bool HasNoEntries => VisibleEntries.Count == 0;
+
+    public bool ShowFooterBar => IsLoadingMoreOlder || LoadMoreFailed;
+
+    public bool CanLoadMoreOlder => HasMoreOlder
+        && !IsLoadingMoreOlder
+        && !LoadMoreFailed
+        && !_viewItemsReleased
+        && SelectedFilter != ActivityFilterMode.InProgress
+        && _oldestCompletedId.HasValue
+        && _oldestCompletedTsMs.HasValue;
 
     partial void OnSelectedEntryChanged(ActivityTimelineItemViewModel? value)
     {
@@ -246,41 +370,107 @@ public sealed partial class ActivityViewModel : ObservableObject
             return;
         }
 
-        _clientEntries.Add(new ActivityLogEntry(
-            Id: Interlocked.Decrement(ref _nextClientEntryId),
-            TimestampUtc: DateTimeOffset.UtcNow,
-            Category: category,
-            Severity: severity,
-            Title: title.Trim(),
-            Detail: string.IsNullOrWhiteSpace(detail) ? null : detail.Trim(),
-            TargetId: string.IsNullOrWhiteSpace(targetId) ? null : targetId.Trim(),
-            IsInProgress: isInProgress,
-            TitleKey: titleKey,
-            TitleArgs: titleArgs,
-            DetailKey: detailKey,
-            DetailArgs: detailArgs,
-            DiagnosticTrace: string.IsNullOrWhiteSpace(diagnosticTrace) ? null : diagnosticTrace.Trim()));
+        bool shouldPersist = !isInProgress
+            && severity is ActivitySeverity.Warning or ActivitySeverity.Error
+            && category is ActivityCategory.Sandbox or ActivityCategory.Template
+            && !string.IsNullOrWhiteSpace(titleKey)
+            && s_persistedClientTitleKeys.Contains(titleKey.Trim());
 
-        if (_clientEntries.Count > MaxClientEntries)
+        if (shouldPersist)
         {
-            _clientEntries.RemoveRange(0, _clientEntries.Count - MaxClientEntries);
+            _ = PersistClientEventAsync(
+                category,
+                severity,
+                title.Trim(),
+                string.IsNullOrWhiteSpace(detail) ? null : detail.Trim(),
+                string.IsNullOrWhiteSpace(targetId) ? null : targetId.Trim(),
+                titleKey!.Trim(),
+                titleArgs,
+                detailKey,
+                detailArgs,
+                diagnosticTrace);
+            return;
         }
 
-        RebuildVisibleTimeline();
+        AddLocalClientEntry(
+            category,
+            severity,
+            title,
+            detail,
+            targetId,
+            isInProgress,
+            titleKey,
+            titleArgs,
+            detailKey,
+            detailArgs,
+            diagnosticTrace);
     }
 
     public async Task RefreshFromServiceAsync(CancellationToken cancellationToken = default)
     {
-        bool canUseIncremental = _lastServiceEntryId > 0
-            && !_hasInProgressServiceEntry
-            && _serviceEntries.Count > 0;
+        if (_activeRefreshTask is not null && !_activeRefreshTask.IsCompleted)
+        {
+            _rerunRefreshAfterActive = true;
+            await _activeRefreshTask.ConfigureAwait(true);
+            return;
+        }
 
-        IpcResponse response = await _backend.SendAsync(
-            new IpcRequest(
+        Task refreshTask = RunCoalescedRefreshAsync(cancellationToken);
+        _activeRefreshTask = refreshTask;
+        try
+        {
+            await refreshTask.ConfigureAwait(true);
+        }
+        finally
+        {
+            if (ReferenceEquals(_activeRefreshTask, refreshTask))
+            {
+                _activeRefreshTask = null;
+            }
+        }
+    }
+
+    private async Task RunCoalescedRefreshAsync(CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            _rerunRefreshAfterActive = false;
+            await RefreshFromServiceCoreAsync(cancellationToken).ConfigureAwait(true);
+            if (!_rerunRefreshAfterActive || cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+        }
+    }
+
+    private async Task RefreshFromServiceCoreAsync(CancellationToken cancellationToken)
+    {
+        long generation = _queryGeneration;
+        ActivityFilterMode filter = SelectedFilter;
+        bool isInProgressTab = filter == ActivityFilterMode.InProgress;
+        bool useRevisionDelta = !isInProgressTab
+            && !_forceFullRefresh
+            && !_viewItemsReleased
+            && _lastServiceRevision.HasValue;
+
+        IpcRequest request = useRevisionDelta
+            ? new IpcRequest(
                 Guid.NewGuid().ToString("N"),
                 IpcCommands.GetActivityLog,
-                AfterActivityId: canUseIncremental ? _lastServiceEntryId : null),
-            cancellationToken);
+                AfterActivityRevision: _lastServiceRevision,
+                ActivityLimit: PageSize,
+                ActivityFilter: filter)
+            : new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.GetActivityLog,
+                ActivityLimit: PageSize,
+                ActivityFilter: filter);
+
+        IpcResponse response = await _backend.SendAsync(request, cancellationToken).ConfigureAwait(true);
+        if (generation != _queryGeneration || filter != SelectedFilter)
+        {
+            return;
+        }
 
         if (!response.Success || response.ActivityEntries is null)
         {
@@ -288,98 +478,264 @@ public sealed partial class ActivityViewModel : ObservableObject
             {
                 RebuildVisibleTimeline();
             }
+            else
+            {
+                RefreshDayHeadersIfDateRolledOver();
+            }
 
             return;
         }
 
         IReadOnlyList<ActivityLogEntry> incoming = response.ActivityEntries;
-        if (canUseIncremental)
+        bool isDeltaResponse = useRevisionDelta
+            && !response.ActivityResetRequired
+            && response.LatestActivityRevision.HasValue;
+
+        if (isDeltaResponse)
         {
+            _lastServiceRevision = response.LatestActivityRevision;
             if (incoming.Count == 0)
             {
                 if (_viewItemsReleased)
                 {
                     RebuildVisibleTimeline();
                 }
+                else
+                {
+                    RefreshDayHeadersIfDateRolledOver();
+                }
 
                 return;
             }
 
-            // Defensively handle backends or test doubles that ignore AfterActivityId and return the full snapshot.
-            bool containsAlreadyKnownId = false;
-            for (int i = 0; i < incoming.Count; i++)
+            bool headChanged = UpsertDeltaEntries(incoming);
+            RecomputeOldestCompletedCursor();
+            if (headChanged)
             {
-                if (incoming[i].Id <= _lastServiceEntryId)
+                HeadPrependStarting?.Invoke();
+                try
                 {
-                    containsAlreadyKnownId = true;
-                    break;
+                    RebuildVisibleTimeline();
                 }
-            }
-
-            if (containsAlreadyKnownId)
-            {
-                if (AreServiceEntriesEquivalent(_serviceEntries, incoming) && !_viewItemsReleased)
+                finally
                 {
-                    return;
+                    HeadPrependCompleted?.Invoke();
                 }
-
-                _serviceEntries.Clear();
-                _serviceEntries.AddRange(incoming);
             }
             else
             {
-                _serviceEntries.AddRange(incoming);
-                if (_serviceEntries.Count > MaxServiceEntries)
-                {
-                    _serviceEntries.RemoveRange(0, _serviceEntries.Count - MaxServiceEntries);
-                }
-            }
-        }
-        else
-        {
-            if (AreServiceEntriesEquivalent(_serviceEntries, incoming) && !_viewItemsReleased)
-            {
-                return;
+                RebuildVisibleTimeline();
             }
 
+            return;
+        }
+
+        // Full page replacement (initial load, InProgress tab, ActivityResetRequired, manual refresh, or legacy mock).
+        bool wasForcedFullRefresh = _forceFullRefresh;
+        _forceFullRefresh = false;
+        LoadMoreFailed = false;
+        bool changed = _viewItemsReleased
+            || response.ActivityResetRequired
+            || !AreServiceEntriesEquivalent(_serviceEntries, incoming);
+
+        if (!isInProgressTab && (changed || wasForcedFullRefresh || response.ActivityResetRequired))
+        {
+            // Invalidate any in-flight LoadMoreOlderAsync started before this full-page replacement
+            // so stale tail pages cannot resurrect cleared rows or create permanent timeline gaps.
+            _queryGeneration++;
+            IsLoadingMoreOlder = false;
+        }
+
+        if (changed)
+        {
             _serviceEntries.Clear();
             _serviceEntries.AddRange(incoming);
         }
 
-        UpdateServiceEntryWatermarks();
-        RebuildVisibleTimeline();
+        _lastServiceRevision = response.LatestActivityRevision;
+        HasMoreOlder = !isInProgressTab && response.HasMoreActivityEntries;
+        RecomputeOldestCompletedCursor();
+
+        if (changed)
+        {
+            RebuildVisibleTimeline();
+        }
+        else
+        {
+            RefreshDayHeadersIfDateRolledOver();
+        }
+
+        if (!isInProgressTab && (wasForcedFullRefresh || response.ActivityResetRequired))
+        {
+            ScrollToTopRequested?.Invoke();
+        }
+
+        PageLoaded?.Invoke();
     }
 
+    public async Task LoadMoreOlderAsync(CancellationToken cancellationToken = default)
+    {
+        if (!CanLoadMoreOlder)
+        {
+            return;
+        }
+
+        long generation = _queryGeneration;
+        ActivityFilterMode filter = SelectedFilter;
+        long beforeTsMs = _oldestCompletedTsMs!.Value;
+        long beforeId = _oldestCompletedId!.Value;
+
+        IsLoadingMoreOlder = true;
+        LoadMoreFailed = false;
+
+        try
+        {
+            IpcResponse response = await _backend.SendAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommands.GetActivityLog,
+                    BeforeActivityId: beforeId,
+                    BeforeActivityTimestampUtcMs: beforeTsMs,
+                    ActivityLimit: PageSize,
+                    ActivityFilter: filter),
+                cancellationToken).ConfigureAwait(true);
+
+            if (generation != _queryGeneration || filter != SelectedFilter)
+            {
+                return;
+            }
+
+            if (!response.Success || response.ActivityEntries is null)
+            {
+                LoadMoreFailed = true;
+                return;
+            }
+
+            IReadOnlyList<ActivityLogEntry> incoming = response.ActivityEntries;
+            if (incoming.Count > 0)
+            {
+                var knownIds = new HashSet<long>(_serviceEntries.Count);
+                for (int i = 0; i < _serviceEntries.Count; i++)
+                {
+                    knownIds.Add(_serviceEntries[i].Id);
+                }
+
+                bool appendedAny = false;
+                for (int i = 0; i < incoming.Count; i++)
+                {
+                    if (knownIds.Add(incoming[i].Id))
+                    {
+                        _serviceEntries.Add(incoming[i]);
+                        appendedAny = true;
+                    }
+                }
+
+                RecomputeOldestCompletedCursor();
+                if (appendedAny)
+                {
+                    RebuildVisibleTimeline();
+                }
+            }
+
+            HasMoreOlder = response.HasMoreActivityEntries
+                && incoming.Count > 0
+                && _serviceEntries.Count < MaxLoadedServiceEntries;
+            PageLoaded?.Invoke();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            if (generation == _queryGeneration && filter == SelectedFilter)
+            {
+                AppDiagnostics.Warning("Activity", $"LoadMoreOlderAsync failed: {ex.Message}");
+                LoadMoreFailed = true;
+            }
+        }
+        finally
+        {
+            if (generation == _queryGeneration)
+            {
+                IsLoadingMoreOlder = false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Marks the next refresh as an atomic full-page replacement without blanking currently visible rows.
+    /// Used by manual refresh and service reconnection.
+    /// </summary>
     public void ResetServiceWatermark()
     {
-        _lastServiceEntryId = 0;
-        _hasInProgressServiceEntry = false;
+        _forceFullRefresh = true;
+        _lastServiceRevision = null;
+    }
+
+    /// <summary>
+    /// Immediately scrubs all server-sourced entries from memory and the visible list when admin privilege
+    /// status flips (e.g. hiding to tray / revoking admin lease) so privileged rows and diagnostic traces
+    /// never remain cached in UI memory.
+    /// </summary>
+    public void ClearServiceEntriesOnAccessChange()
+    {
+        _queryGeneration++;
+        _forceFullRefresh = true;
+        _lastServiceRevision = null;
+        _oldestCompletedTsMs = null;
+        _oldestCompletedId = null;
+        HasMoreOlder = false;
+        IsLoadingMoreOlder = false;
+        LoadMoreFailed = false;
+        _serviceEntries.Clear();
+
+        if (SelectedEntry is { SortKey: > 0 })
+        {
+            SelectedEntry = null;
+        }
+
+        if (!_viewItemsReleased)
+        {
+            RebuildVisibleTimeline();
+        }
+        else
+        {
+            OnPropertyChanged(nameof(CanLoadMoreOlder));
+        }
     }
 
     public void ReleaseViewItems()
     {
+        _queryGeneration++;
         _viewItemsReleased = true;
+        _forceFullRefresh = true;
+        _lastServiceRevision = null;
+        _oldestCompletedTsMs = null;
+        _oldestCompletedId = null;
+        HasMoreOlder = false;
+        IsLoadingMoreOlder = false;
+        LoadMoreFailed = false;
+
         if (VisibleEntries.Count == 0 && _serviceEntries.Count == 0)
         {
             return;
         }
 
         _serviceEntries.Clear();
-        _lastServiceEntryId = 0;
-        _hasInProgressServiceEntry = false;
         SelectedEntry = null;
         VisibleEntries.Clear();
         OnPropertyChanged(nameof(HasEntries));
         OnPropertyChanged(nameof(HasNoEntries));
+        OnPropertyChanged(nameof(CanLoadMoreOlder));
     }
 
     public string FormatTimelineForClipboard()
     {
-        var sb = new StringBuilder(VisibleEntries.Count * 96);
+        var sb = new StringBuilder(VisibleEntries.Count * 112);
         for (int i = 0; i < VisibleEntries.Count; i++)
         {
             ActivityTimelineItemViewModel item = VisibleEntries[i];
-            sb.Append('[').Append(item.LocalTimeText).Append("] [").Append(item.CategoryLabel).Append("] ");
+            sb.Append('[').Append(item.FullTimestampText).Append("] [").Append(item.CategoryLabel).Append("] ");
             sb.Append(item.Title);
             if (!string.IsNullOrWhiteSpace(item.Detail))
             {
@@ -433,6 +789,7 @@ public sealed partial class ActivityViewModel : ObservableObject
 
     public void RefreshLocalizedText()
     {
+        _lastDayHeaderLocalDate = DateOnly.FromDateTime(DateTime.Now);
         for (int i = 0; i < VisibleEntries.Count; i++)
         {
             VisibleEntries[i].RefreshLocalizedText();
@@ -476,22 +833,26 @@ public sealed partial class ActivityViewModel : ObservableObject
     [RelayCommand]
     private void SetFilterAll()
     {
-        SelectedFilter = ActivityFilterMode.All;
-        RebuildVisibleTimeline();
+        SwitchFilter(ActivityFilterMode.All);
     }
 
     [RelayCommand]
     private void SetFilterInProgress()
     {
-        SelectedFilter = ActivityFilterMode.InProgress;
-        RebuildVisibleTimeline();
+        SwitchFilter(ActivityFilterMode.InProgress);
     }
 
     [RelayCommand]
     private void SetFilterIssues()
     {
-        SelectedFilter = ActivityFilterMode.Issues;
-        RebuildVisibleTimeline();
+        SwitchFilter(ActivityFilterMode.Issues);
+    }
+
+    [RelayCommand]
+    private async Task RetryLoadMoreAsync()
+    {
+        LoadMoreFailed = false;
+        await LoadMoreOlderAsync();
     }
 
     [RelayCommand]
@@ -504,6 +865,8 @@ public sealed partial class ActivityViewModel : ObservableObject
     [RelayCommand]
     private async Task ClearAsync()
     {
+        long generation = _queryGeneration;
+        ActivityFilterMode filterAtStart = SelectedFilter;
         IpcResponse response = await _backend.SendAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.ClearActivityLog));
 
@@ -524,6 +887,32 @@ public sealed partial class ActivityViewModel : ObservableObject
         }
 
         _clientEntries.RemoveAll(static e => !e.IsInProgress);
+
+        // If the view navigated away, privilege level changed, filter switched, or another full
+        // replacement superseded this view while ClearActivityLog was in flight, never apply
+        // unfiltered admin response.ActivityEntries directly.
+        if (_viewItemsReleased || generation != _queryGeneration || filterAtStart != SelectedFilter)
+        {
+            _queryGeneration++;
+            _serviceEntries.Clear();
+            _lastServiceRevision = null;
+            _forceFullRefresh = true;
+            _oldestCompletedTsMs = null;
+            _oldestCompletedId = null;
+            HasMoreOlder = false;
+            IsLoadingMoreOlder = false;
+            LoadMoreFailed = false;
+
+            if (!_viewItemsReleased)
+            {
+                RebuildVisibleTimeline();
+                await RefreshFromServiceAsync();
+            }
+
+            return;
+        }
+
+        _queryGeneration++;
         if (response.ActivityEntries is not null)
         {
             _serviceEntries.Clear();
@@ -534,30 +923,250 @@ public sealed partial class ActivityViewModel : ObservableObject
             _serviceEntries.RemoveAll(static e => !e.IsInProgress);
         }
 
-        UpdateServiceEntryWatermarks();
+        _lastServiceRevision = response.LatestActivityRevision;
+        _forceFullRefresh = !response.LatestActivityRevision.HasValue;
+        HasMoreOlder = false;
+        IsLoadingMoreOlder = false;
+        LoadMoreFailed = false;
+        RecomputeOldestCompletedCursor();
         RebuildVisibleTimeline();
+        ScrollToTopRequested?.Invoke();
     }
 
-    private void UpdateServiceEntryWatermarks()
+    private void SwitchFilter(ActivityFilterMode nextFilter)
     {
-        long maxId = 0;
-        bool hasInProgress = false;
-        for (int i = 0; i < _serviceEntries.Count; i++)
+        if (SelectedFilter == nextFilter)
         {
-            ActivityLogEntry entry = _serviceEntries[i];
-            if (entry.Id > maxId)
-            {
-                maxId = entry.Id;
-            }
+            return;
+        }
 
-            if (entry.IsInProgress || entry.Severity == ActivitySeverity.InProgress)
+        SelectedFilter = nextFilter;
+        _queryGeneration++;
+        _forceFullRefresh = true;
+        _lastServiceRevision = null;
+        _oldestCompletedTsMs = null;
+        _oldestCompletedId = null;
+        HasMoreOlder = false;
+        IsLoadingMoreOlder = false;
+        LoadMoreFailed = false;
+        _serviceEntries.Clear();
+        RebuildVisibleTimeline();
+        ScrollToTopRequested?.Invoke();
+
+        if (!_viewItemsReleased)
+        {
+            _ = RefreshFromServiceAsync();
+        }
+    }
+
+    private async Task PersistClientEventAsync(
+        ActivityCategory category,
+        ActivitySeverity severity,
+        string title,
+        string? detail,
+        string? targetId,
+        string titleKey,
+        IReadOnlyList<string>? titleArgs,
+        string? detailKey,
+        IReadOnlyList<string>? detailArgs,
+        string? diagnosticTrace)
+    {
+        try
+        {
+            IpcResponse response = await _backend.SendAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommands.RecordClientActivity,
+                    RecordClientActivity: new RecordClientActivityRequest(
+                        Category: category,
+                        Severity: severity,
+                        Title: title,
+                        Detail: detail,
+                        TargetId: targetId,
+                        TitleKey: titleKey,
+                        TitleArgs: titleArgs,
+                        DetailKey: detailKey,
+                        DetailArgs: detailArgs)));
+
+            if (response.Success)
             {
-                hasInProgress = true;
+                if (response.ActivityEntry is ActivityLogEntry persisted)
+                {
+                    RunOnUiThread(() =>
+                    {
+                        if (_viewItemsReleased)
+                        {
+                            return;
+                        }
+
+                        // Upsert by Id ONLY while Activity is open; never advance _lastServiceRevision here
+                        // so contiguous server watermarks remain solely owned by GetActivityLog.
+                        if (UpsertSingleServiceEntry(persisted))
+                        {
+                            RecomputeOldestCompletedCursor();
+                            RebuildVisibleTimeline();
+                        }
+                    });
+                }
+
+                return;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Debug("Activity", $"RecordClientActivity IPC fallback to local buffer: {ex.Message}");
+        }
+
+        // Fallback to local buffer when service is offline or IPC fails.
+        RunOnUiThread(() => AddLocalClientEntry(
+            category,
+            severity,
+            title,
+            detail,
+            targetId,
+            isInProgress: false,
+            titleKey,
+            titleArgs,
+            detailKey,
+            detailArgs,
+            diagnosticTrace));
+    }
+
+    private void AddLocalClientEntry(
+        ActivityCategory category,
+        ActivitySeverity severity,
+        string title,
+        string? detail,
+        string? targetId,
+        bool isInProgress,
+        string? titleKey,
+        IReadOnlyList<string>? titleArgs,
+        string? detailKey,
+        IReadOnlyList<string>? detailArgs,
+        string? diagnosticTrace)
+    {
+        _clientEntries.Add(new ActivityLogEntry(
+            Id: Interlocked.Decrement(ref _nextClientEntryId),
+            TimestampUtc: DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
+            Category: category,
+            Severity: severity,
+            Title: title.Trim(),
+            Detail: string.IsNullOrWhiteSpace(detail) ? null : detail.Trim(),
+            TargetId: string.IsNullOrWhiteSpace(targetId) ? null : targetId.Trim(),
+            IsInProgress: isInProgress,
+            TitleKey: titleKey,
+            TitleArgs: titleArgs,
+            DetailKey: detailKey,
+            DetailArgs: detailArgs,
+            DiagnosticTrace: string.IsNullOrWhiteSpace(diagnosticTrace) ? null : diagnosticTrace.Trim()));
+
+        if (_clientEntries.Count > MaxClientEntries)
+        {
+            _clientEntries.RemoveRange(0, _clientEntries.Count - MaxClientEntries);
+        }
+
+        if (!_viewItemsReleased)
+        {
+            RebuildVisibleTimeline();
+        }
+    }
+
+    private bool UpsertDeltaEntries(IReadOnlyList<ActivityLogEntry> delta)
+    {
+        bool insertedNewHeadRow = false;
+        for (int i = 0; i < delta.Count; i++)
+        {
+            ActivityLogEntry entry = delta[i];
+            int existingIdx = FindServiceEntryIndex(entry.Id);
+            if (existingIdx >= 0)
+            {
+                _serviceEntries[existingIdx] = entry;
+            }
+            else
+            {
+                _serviceEntries.Add(entry);
+                insertedNewHeadRow = true;
             }
         }
 
-        _lastServiceEntryId = maxId;
-        _hasInProgressServiceEntry = hasInProgress;
+        if (_serviceEntries.Count > MaxLoadedServiceEntries)
+        {
+            _serviceEntries.Sort(CompareNewestFirst);
+            _serviceEntries.RemoveRange(MaxLoadedServiceEntries, _serviceEntries.Count - MaxLoadedServiceEntries);
+            HasMoreOlder = true;
+        }
+
+        return insertedNewHeadRow;
+    }
+
+    private bool UpsertSingleServiceEntry(ActivityLogEntry entry)
+    {
+        int existingIdx = FindServiceEntryIndex(entry.Id);
+        if (existingIdx >= 0)
+        {
+            _serviceEntries[existingIdx] = entry;
+            return true;
+        }
+
+        _serviceEntries.Add(entry);
+        return true;
+    }
+
+    private int FindServiceEntryIndex(long id)
+    {
+        for (int i = 0; i < _serviceEntries.Count; i++)
+        {
+            if (_serviceEntries[i].Id == id)
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private void RecomputeOldestCompletedCursor()
+    {
+        long? oldestTs = null;
+        long? oldestId = null;
+
+        for (int i = 0; i < _serviceEntries.Count; i++)
+        {
+            ActivityLogEntry entry = _serviceEntries[i];
+            if (entry.IsInProgress)
+            {
+                continue;
+            }
+
+            long tsMs = entry.TimestampUtc.ToUnixTimeMilliseconds();
+            if (!oldestTs.HasValue
+                || tsMs < oldestTs.Value
+                || (tsMs == oldestTs.Value && entry.Id < oldestId!.Value))
+            {
+                oldestTs = tsMs;
+                oldestId = entry.Id;
+            }
+        }
+
+        _oldestCompletedTsMs = oldestTs;
+        _oldestCompletedId = oldestId;
+        OnPropertyChanged(nameof(CanLoadMoreOlder));
+    }
+
+    private void RefreshDayHeadersIfDateRolledOver()
+    {
+        DateOnly today = DateOnly.FromDateTime(DateTime.Now);
+        if (today == _lastDayHeaderLocalDate)
+        {
+            return;
+        }
+
+        _lastDayHeaderLocalDate = today;
+        ApplyDayHeaders(today);
     }
 
     private static bool AreServiceEntriesEquivalent(
@@ -580,6 +1189,8 @@ public sealed partial class ActivityViewModel : ObservableObject
                 || a.IsInProgress != b.IsInProgress
                 || !string.Equals(a.Title, b.Title, StringComparison.Ordinal)
                 || !string.Equals(a.Detail, b.Detail, StringComparison.Ordinal)
+                || !string.Equals(a.TitleKey, b.TitleKey, StringComparison.Ordinal)
+                || !string.Equals(a.DetailKey, b.DetailKey, StringComparison.Ordinal)
                 || !string.Equals(a.DiagnosticTrace, b.DiagnosticTrace, StringComparison.Ordinal))
             {
                 return false;
@@ -589,6 +1200,23 @@ public sealed partial class ActivityViewModel : ObservableObject
         return true;
     }
 
+    private static int CompareNewestFirst(ActivityLogEntry a, ActivityLogEntry b)
+    {
+        int progressCmp = b.IsInProgress.CompareTo(a.IsInProgress);
+        if (progressCmp != 0)
+        {
+            return progressCmp;
+        }
+
+        int timeCmp = b.TimestampUtc.CompareTo(a.TimestampUtc);
+        if (timeCmp != 0)
+        {
+            return timeCmp;
+        }
+
+        return b.Id.CompareTo(a.Id);
+    }
+
     private void RebuildVisibleTimeline()
     {
         _viewItemsReleased = false;
@@ -596,23 +1224,7 @@ public sealed partial class ActivityViewModel : ObservableObject
         merged.AddRange(_serviceEntries);
         merged.AddRange(_clientEntries);
 
-        // Pin active in-progress tasks at top, then reverse-chronological timeline.
-        merged.Sort(static (a, b) =>
-        {
-            int progressCmp = b.IsInProgress.CompareTo(a.IsInProgress);
-            if (progressCmp != 0)
-            {
-                return progressCmp;
-            }
-
-            int timeCmp = b.TimestampUtc.CompareTo(a.TimestampUtc);
-            if (timeCmp != 0)
-            {
-                return timeCmp;
-            }
-
-            return b.Id.CompareTo(a.Id);
-        });
+        merged.Sort(CompareNewestFirst);
 
         List<ActivityLogEntry> filtered = [];
         for (int i = 0; i < merged.Count; i++)
@@ -632,7 +1244,6 @@ public sealed partial class ActivityViewModel : ObservableObject
         }
 
         long? selectedSortKey = SelectedEntry?.SortKey;
-        DateTimeOffset? selectedTimestamp = SelectedEntry?.TimestampUtc;
         ActivityTimelineItemViewModel? restoredSelection = null;
 
         // Reconcile VisibleEntries IN PLACE to avoid tearing down and recreating UI rows when entries are unchanged.
@@ -666,11 +1277,7 @@ public sealed partial class ActivityViewModel : ObservableObject
             }
 
             ActivityTimelineItemViewModel itemVm;
-            if (existingIdx >= 0
-                && VisibleEntries[existingIdx].TimestampUtc == entry.TimestampUtc
-                && VisibleEntries[existingIdx].Severity == entry.Severity
-                && VisibleEntries[existingIdx].IsInProgress == entry.IsInProgress
-                && string.Equals(VisibleEntries[existingIdx].DiagnosticTrace, string.IsNullOrWhiteSpace(entry.DiagnosticTrace) ? null : entry.DiagnosticTrace.Trim(), StringComparison.Ordinal))
+            if (existingIdx >= 0 && VisibleEntries[existingIdx].MatchesEntry(entry))
             {
                 itemVm = VisibleEntries[existingIdx];
                 itemVm.IsLastItem = isLast;
@@ -704,15 +1311,18 @@ public sealed partial class ActivityViewModel : ObservableObject
                 VisibleEntries.Insert(i, itemVm);
             }
 
-            bool isSelected = selectedSortKey.HasValue
-                && entry.Id == selectedSortKey.Value
-                && entry.TimestampUtc == selectedTimestamp;
+            // Match strictly by SortKey (Id) so live progress updates & completions refresh the open drawer in place.
+            bool isSelected = selectedSortKey.HasValue && entry.Id == selectedSortKey.Value;
             itemVm.IsSelected = isSelected;
             if (isSelected)
             {
                 restoredSelection = itemVm;
             }
         }
+
+        DateOnly today = DateOnly.FromDateTime(DateTime.Now);
+        _lastDayHeaderLocalDate = today;
+        ApplyDayHeaders(today);
 
         if (!ReferenceEquals(SelectedEntry, restoredSelection))
         {
@@ -721,5 +1331,38 @@ public sealed partial class ActivityViewModel : ObservableObject
 
         OnPropertyChanged(nameof(HasEntries));
         OnPropertyChanged(nameof(HasNoEntries));
+        OnPropertyChanged(nameof(CanLoadMoreOlder));
+    }
+
+    private void ApplyDayHeaders(DateOnly today)
+    {
+        DateOnly? previousDay = null;
+        for (int i = 0; i < VisibleEntries.Count; i++)
+        {
+            ActivityTimelineItemViewModel item = VisibleEntries[i];
+            if (item.IsInProgress)
+            {
+                item.UpdateDayHeader(showDayHeader: false, dayHeaderText: string.Empty, showTopDivider: i == 0);
+                continue;
+            }
+
+            DateOnly itemDay = item.LocalDate;
+            bool isNewDay = !previousDay.HasValue || previousDay.Value != itemDay;
+            previousDay = itemDay;
+            string headerText = isNewDay ? ActivityTimelineItemViewModel.FormatDayHeader(itemDay, today) : string.Empty;
+            item.UpdateDayHeader(showDayHeader: isNewDay, dayHeaderText: headerText, showTopDivider: isNewDay);
+        }
+    }
+
+    private static void RunOnUiThread(Action action)
+    {
+        if (Application.Current is null || Dispatcher.UIThread.CheckAccess())
+        {
+            action();
+        }
+        else
+        {
+            Dispatcher.UIThread.Post(action);
+        }
     }
 }

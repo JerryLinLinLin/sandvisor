@@ -126,6 +126,14 @@ public enum ActivitySeverity
     Error = 4,
 }
 
+[JsonConverter(typeof(ResilientJsonStringEnumConverter<ActivityFilterMode>))]
+public enum ActivityFilterMode
+{
+    All = 0,
+    InProgress = 1,
+    Issues = 2,
+}
+
 public sealed record ActivityLogEntry(
     long Id,
     DateTimeOffset TimestampUtc,
@@ -416,7 +424,8 @@ public sealed record SandvisorGlobalSettings(
     string HomeTargetMode = "new",
     string? HomeSelectedSandboxId = null,
     bool EnableSidebarMica = true,
-    FileDeliveryMode HomeFileDeliveryMode = FileDeliveryMode.Auto);
+    FileDeliveryMode HomeFileDeliveryMode = FileDeliveryMode.Auto,
+    int MaxActivityStorageMb = 1024);
 
 public sealed record UserSettingsOverride(
     string? DefaultTemplateId = null,

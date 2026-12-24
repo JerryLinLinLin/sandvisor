@@ -2246,7 +2246,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
     private void OnRailSessionError(string sandboxId, string message)
     {
-        if (_bridgeServer.IsUiConnected)
+        if (_bridgeServer.IsUiConnected && !_uiProcessClosing)
         {
             _ = _bridgeServer.TryPushEventAsync(
                 new TrayBridgeEvent(
@@ -2257,6 +2257,11 @@ internal sealed partial class TrayDaemonHost : IDisposable
         }
         else if (!HasBackgroundReadinessOwner(sandboxId))
         {
+            PersistTrayClientError(
+                sandboxId,
+                titleKey: "AppActivity.SessionError",
+                titleArg: sandboxId,
+                detail: message);
             ShowTrayNotification(
                 AppStrings.Get("Notify.FailedTitle"),
                 message,
@@ -2352,6 +2357,14 @@ internal sealed partial class TrayDaemonHost : IDisposable
                         AppDiagnostics.Warning(
                             "TrayHost",
                             $"Unexpected disconnect while maintenance session='{sandboxId}' still running: reason={disconnectReason} extended={extendedDisconnectReason}.");
+                        PersistTrayClientError(
+                            templateId,
+                            titleKey: "AppActivity.SessionError",
+                            titleArg: notificationTitle,
+                            detail: unexpectedMessage,
+                            detailKey: "RailErr.DisconnectedUnexpectedly",
+                            detailArgs: [disconnectReason.ToString(CultureInfo.InvariantCulture)],
+                            category: ActivityCategory.Template);
                         ShowTrayNotification(
                             notificationTitle,
                             unexpectedMessage,
@@ -2385,6 +2398,13 @@ internal sealed partial class TrayDaemonHost : IDisposable
             AppDiagnostics.Warning(
                 "TrayHost",
                 $"Unexpected disconnect while sandbox='{sandboxId}' still running: reason={disconnectReason} extended={extendedDisconnectReason}.");
+            PersistTrayClientError(
+                sandboxId,
+                titleKey: "AppActivity.SessionError",
+                titleArg: sandboxId,
+                detail: message,
+                detailKey: "RailErr.DisconnectedUnexpectedly",
+                detailArgs: [disconnectReason.ToString(CultureInfo.InvariantCulture)]);
             ShowTrayNotification(
                 runningMatch.Name,
                 message,
@@ -2398,6 +2418,51 @@ internal sealed partial class TrayDaemonHost : IDisposable
         {
             AppDiagnostics.Debug("TrayHost", $"Background disconnect check failed for '{sandboxId}': {ex.Message}");
         }
+    }
+
+    private void PersistTrayClientError(
+        string sandboxId,
+        string titleKey,
+        string titleArg,
+        string? detail,
+        string? detailKey = null,
+        IReadOnlyList<string>? detailArgs = null,
+        ActivityCategory category = ActivityCategory.Sandbox)
+    {
+        if (_disposed || _exiting)
+        {
+            return;
+        }
+
+        string title = AppStrings.Format(titleKey, titleArg);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                _ = await _backend.SendAsync(
+                    new IpcRequest(
+                        Guid.NewGuid().ToString("N"),
+                        IpcCommands.RecordClientActivity,
+                        RecordClientActivity: new RecordClientActivityRequest(
+                            Category: category,
+                            Severity: ActivitySeverity.Error,
+                            Title: title,
+                            Detail: detail,
+                            TargetId: sandboxId,
+                            TitleKey: titleKey,
+                            TitleArgs: [titleArg],
+                            DetailKey: detailKey,
+                            DetailArgs: detailArgs)),
+                    _shutdownCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                AppDiagnostics.Debug("TrayHost", $"RecordClientActivity failed for '{sandboxId}': {ex.Message}");
+            }
+        }, CancellationToken.None);
     }
 
     private void ShowTrayNotification(
@@ -2782,15 +2847,28 @@ internal sealed partial class TrayDaemonHost : IDisposable
                         launched.SandboxId,
                         shouldWaitForReady);
 
-                    await _railController.ConnectAndLaunchAsync(
-                        launched,
-                        redirection,
-                        guestExecutablePath: cmd?.ExecutablePath,
-                        guestFilePath: cmd?.FilePath,
-                        guestWorkingDirectory: cmd?.WorkingDirectory,
-                        arguments: cmd?.Arguments,
-                        gracePeriodSeconds: graceSeconds,
-                        cancellationToken: ct).ConfigureAwait(false);
+                    try
+                    {
+                        await _railController.ConnectAndLaunchAsync(
+                            launched,
+                            redirection,
+                            guestExecutablePath: cmd?.ExecutablePath,
+                            guestFilePath: cmd?.FilePath,
+                            guestWorkingDirectory: cmd?.WorkingDirectory,
+                            arguments: cmd?.Arguments,
+                            gracePeriodSeconds: graceSeconds,
+                            cancellationToken: ct).ConfigureAwait(false);
+                    }
+                    catch (Exception connectEx) when (connectEx is not OperationCanceledException and not OutOfMemoryException)
+                    {
+                        PersistTrayClientError(
+                            launched.SandboxId,
+                            titleKey: "AppActivity.DisplayConnectionFailed",
+                            titleArg: launched.Name,
+                            detail: connectEx.Message);
+                        throw;
+                    }
+
                     PushWorkerProcessIdsToUi();
 
                     readiness = await readinessScope.WaitAsync(
@@ -2805,9 +2883,19 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
                 if (readiness.Kind == RailLaunchReadinessKind.SessionFailed)
                 {
+                    string errorDetail = readiness.ErrorMessage ?? SandvisorLocalizer.Get("Common.Error");
+                    if (!(_bridgeServer.IsUiConnected && !_uiProcessClosing))
+                    {
+                        PersistTrayClientError(
+                            launched.SandboxId,
+                            titleKey: "AppActivity.DisplayConnectionFailed",
+                            titleArg: launched.Name,
+                            detail: errorDetail);
+                    }
+
                     ShowTrayNotification(
                         AppStrings.Get("Notify.FailedTitle"),
-                        readiness.ErrorMessage ?? SandvisorLocalizer.Get("Common.Error"),
+                        errorDetail,
                         NativeNotificationSeverity.Error,
                         sandboxIdToOpen: launched.SandboxId,
                         tag: toastTag,

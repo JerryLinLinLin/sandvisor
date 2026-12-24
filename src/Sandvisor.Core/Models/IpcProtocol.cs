@@ -89,6 +89,7 @@ public static class IpcCommandNames
     public const string EnumerateHostVpnAdapters = "EnumerateHostVpnAdapters";
     public const string GetActivityLog = "GetActivityLog";
     public const string ClearActivityLog = "ClearActivityLog";
+    public const string RecordClientActivity = "RecordClientActivity";
     public const string ExportDiagnostics = "ExportDiagnostics";
     public const string GetSandboxTelemetry = "GetSandboxTelemetry";
     public const string GetSandboxTelemetrySummary = "GetSandboxTelemetrySummary";
@@ -255,7 +256,26 @@ public sealed record IpcRequest(
     CopySandboxFilesRequest? CopySandboxFiles = null,
     StartTemplateSoftwareJobRequest? StartTemplateSoftwareJob = null,
     ModifyTemplateSoftwareJobRequest? ModifyTemplateSoftwareJob = null,
-    GuiCommandRequest? GuiCommand = null);
+    GuiCommandRequest? GuiCommand = null,
+    long? BeforeActivityId = null,
+    long? BeforeActivityTimestampUtcMs = null,
+    long? AfterActivityRevision = null,
+    int? ActivityLimit = null,
+    ActivityFilterMode? ActivityFilter = null,
+    ActivityCategory? ActivityCategoryFilter = null,
+    ActivitySeverity? ActivitySeverityFilter = null,
+    RecordClientActivityRequest? RecordClientActivity = null);
+
+public sealed record RecordClientActivityRequest(
+    ActivityCategory Category,
+    ActivitySeverity Severity,
+    string Title,
+    string? Detail = null,
+    string? TargetId = null,
+    string? TitleKey = null,
+    IReadOnlyList<string>? TitleArgs = null,
+    string? DetailKey = null,
+    IReadOnlyList<string>? DetailArgs = null);
 
 public sealed record ExecCommandRequest(
     string SandboxId,
@@ -463,7 +483,11 @@ public sealed record IpcResponse(
     CopySandboxFilesResponse? CopySandboxFiles = null,
     TemplateSoftwareJobState? TemplateSoftwareJob = null,
     TemplateSoftwareIconsResponse? TemplateSoftwareIcons = null,
-    GuiCommandResponse? GuiResult = null);
+    GuiCommandResponse? GuiResult = null,
+    bool HasMoreActivityEntries = false,
+    long? LatestActivityRevision = null,
+    bool ActivityResetRequired = false,
+    ActivityLogEntry? ActivityEntry = null);
 
 public sealed record BuildProgressInfo(
     string OperationId,
@@ -602,6 +626,9 @@ public sealed record GuestSessionPrimeResult(
 [JsonSerializable(typeof(IReadOnlyList<BuildStepProgress>))]
 [JsonSerializable(typeof(ActivityLogEntry))]
 [JsonSerializable(typeof(IReadOnlyList<ActivityLogEntry>))]
+[JsonSerializable(typeof(ActivityFilterMode))]
+[JsonSerializable(typeof(RecordClientActivityRequest))]
+[JsonSerializable(typeof(string[]))]
 [JsonSerializable(typeof(TelemetryProcessRecord))]
 [JsonSerializable(typeof(TelemetryArtifactRecord))]
 [JsonSerializable(typeof(TelemetryFileEvent))]

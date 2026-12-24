@@ -320,7 +320,49 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         Assert.DoesNotContain("diagnosticRedactionKey", combinedJson, StringComparison.OrdinalIgnoreCase);
 
         // 8. Activity list & host doctor / prerequisites succeed cleanly.
-        Assert.Equal(0, (await InvokeCliAsync(["activity", "list", "--limit", "5", "--json"], MakeEnv)).ExitCode);
+        (int actListExit, string actListOut, _) = await InvokeCliAsync(["activity", "list", "--limit", "5", "--json"], MakeEnv);
+        Assert.Equal(0, actListExit);
+        Assert.Contains("\"hasMore\"", actListOut, StringComparison.Ordinal);
+
+        // Verify --after 0 returns ascending IDs (forward drain, not descending newest-first).
+        (int afterZeroExit, string afterZeroOut, _) = await InvokeCliAsync(["activity", "list", "--after", "0", "--limit", "2", "--json"], MakeEnv);
+        Assert.Equal(0, afterZeroExit);
+        using (JsonDocument afterZeroDoc = JsonDocument.Parse(afterZeroOut))
+        {
+            JsonElement entries = afterZeroDoc.RootElement.GetProperty("data").GetProperty("entries");
+            Assert.Equal(2, entries.GetArrayLength());
+            Assert.True(entries[0].GetProperty("id").GetInt64() < entries[1].GetProperty("id").GetInt64());
+        }
+
+        // Verify Page 1 with pinned active operations >= --limit preserves a non-null nextBeforeId cursor and sets hasMore=true.
+        string callerSid = PipeSecurityHelper.GetCurrentUserSid();
+        long activeOp1 = fixture.Orchestrator.ActivityLog.StartOperation(ActivityCategory.Sandbox, "Active Op 1", ownerSid: callerSid);
+        long activeOp2 = fixture.Orchestrator.ActivityLog.StartOperation(ActivityCategory.Sandbox, "Active Op 2", ownerSid: callerSid);
+        try
+        {
+            (int pinnedExit, string pinnedOut, _) = await InvokeCliAsync(["activity", "list", "--limit", "2", "--json"], MakeEnv);
+            Assert.Equal(0, pinnedExit);
+            using JsonDocument pinnedDoc = JsonDocument.Parse(pinnedOut);
+            JsonElement pinnedData = pinnedDoc.RootElement.GetProperty("data");
+            Assert.True(pinnedData.GetProperty("hasMore").GetBoolean());
+            Assert.Equal(JsonValueKind.Number, pinnedData.GetProperty("nextBeforeId").ValueKind);
+            Assert.Equal(JsonValueKind.Number, pinnedData.GetProperty("nextBeforeTimestampUtcMs").ValueKind);
+        }
+        finally
+        {
+            fixture.Orchestrator.ActivityLog.CompleteOperation(activeOp1, ActivitySeverity.Success);
+            fixture.Orchestrator.ActivityLog.CompleteOperation(activeOp2, ActivitySeverity.Success);
+        }
+
+        // Reject mutually exclusive --after + --before and out-of-range --limit > 200.
+        Assert.Equal(CliExitCodes.UsageError, (await InvokeCliAsync(["activity", "list", "--after", "1", "--before", "2"], MakeEnv)).ExitCode);
+        Assert.Equal(CliExitCodes.UsageError, (await InvokeCliAsync(["activity", "list", "--limit", "201"], MakeEnv)).ExitCode);
+
+        // Settings get exposes max-activity-mb (default 1024).
+        (int maxActExit, string maxActOut, _) = await InvokeCliAsync(["settings", "get", "max-activity-mb", "--json"], MakeEnv);
+        Assert.Equal(0, maxActExit);
+        Assert.Contains("\"value\": \"1024\"", maxActOut, StringComparison.Ordinal);
+
         Assert.Equal(0, (await InvokeCliAsync(["host", "prerequisites", "--json"], MakeEnv)).ExitCode);
         Assert.Equal(0, (await InvokeCliAsync(["host", "doctor", "--json"], MakeEnv)).ExitCode);
 

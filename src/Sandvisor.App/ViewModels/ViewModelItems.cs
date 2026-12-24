@@ -2222,9 +2222,9 @@ public sealed partial class MemoryGbOptionItem : ObservableObject
     }
 }
 
-public sealed class TelemetryStorageQuotaOptionItem
+public sealed class StorageQuotaOptionItem
 {
-    public TelemetryStorageQuotaOptionItem(int valueMb)
+    public StorageQuotaOptionItem(int valueMb)
     {
         ValueMb = valueMb;
         Label = valueMb >= 1024 && valueMb % 1024 == 0

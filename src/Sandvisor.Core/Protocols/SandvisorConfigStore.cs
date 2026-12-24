@@ -19,6 +19,7 @@ public sealed class SandvisorConfigStore : IDisposable
     public const string SnapshotsDirectoryName = "snapshots";
     public const string EphemeralDirectoryName = "ephemeral";
     public const string CacheDirectoryName = "cache";
+    public const string ActivityDirectoryName = "activity";
 
     private readonly SemaphoreSlim _gate = new(1, 1);
     private SandvisorStateDocument? _cachedState;
@@ -36,6 +37,7 @@ public sealed class SandvisorConfigStore : IDisposable
         SnapshotsDirectory = Path.Combine(DataRootPath, SnapshotsDirectoryName);
         EphemeralDirectory = Path.Combine(DataRootPath, EphemeralDirectoryName);
         CacheDirectory = Path.Combine(DataRootPath, CacheDirectoryName);
+        ActivityDirectory = Path.Combine(DataRootPath, ActivityDirectoryName);
     }
 
     public string DataRootPath { get; }
@@ -53,6 +55,8 @@ public sealed class SandvisorConfigStore : IDisposable
     public string EphemeralDirectory { get; }
 
     public string CacheDirectory { get; }
+
+    public string ActivityDirectory { get; }
 
     public void EnsureDirectoryStructure(bool takeOwnershipIfExistingRealDirectory = false)
     {
@@ -84,6 +88,7 @@ public sealed class SandvisorConfigStore : IDisposable
         Directory.CreateDirectory(Path.Combine(fullRoot, SnapshotsDirectoryName));
         Directory.CreateDirectory(Path.Combine(fullRoot, EphemeralDirectoryName));
         Directory.CreateDirectory(Path.Combine(fullRoot, CacheDirectoryName));
+        Directory.CreateDirectory(Path.Combine(fullRoot, ActivityDirectoryName));
     }
 
     public async Task<SandvisorStateDocument> GetStateAsync(CancellationToken cancellationToken = default)
@@ -1250,6 +1255,9 @@ public sealed class SandvisorConfigStore : IDisposable
         int resolvedMaxTelemetryMb = settings.MaxTelemetryStorageMb <= 0
             ? 1024
             : Math.Clamp(settings.MaxTelemetryStorageMb, 64, 16384);
+        int resolvedMaxActivityMb = settings.MaxActivityStorageMb <= 0
+            ? 1024
+            : Math.Clamp(settings.MaxActivityStorageMb, 64, 16384);
         GpuMode resolvedDefaultGpuMode = settings.DefaultGpuMode == GpuMode.MirrorAll
             ? GpuMode.Default
             : settings.DefaultGpuMode;
@@ -1281,6 +1289,7 @@ public sealed class SandvisorConfigStore : IDisposable
             && resolvedTemplateCpu == settings.TemplateProcessorCount
             && resolvedTemplateMemoryMb == settings.TemplateMemoryLimitMb
             && resolvedMaxTelemetryMb == settings.MaxTelemetryStorageMb
+            && resolvedMaxActivityMb == settings.MaxActivityStorageMb
             && string.Equals(resolvedHomeTargetMode, settings.HomeTargetMode, StringComparison.Ordinal)
             && string.Equals(resolvedHomeSelectedSandboxId, settings.HomeSelectedSandboxId, StringComparison.Ordinal)
             && resolvedHomeFileDeliveryMode == settings.HomeFileDeliveryMode
@@ -1306,6 +1315,7 @@ public sealed class SandvisorConfigStore : IDisposable
             TemplateProcessorCount = resolvedTemplateCpu,
             TemplateMemoryLimitMb = resolvedTemplateMemoryMb,
             MaxTelemetryStorageMb = resolvedMaxTelemetryMb,
+            MaxActivityStorageMb = resolvedMaxActivityMb,
             HomeTargetMode = resolvedHomeTargetMode,
             HomeSelectedSandboxId = resolvedHomeSelectedSandboxId,
             HomeFileDeliveryMode = resolvedHomeFileDeliveryMode,
@@ -2395,6 +2405,12 @@ public sealed class SandvisorConfigStore : IDisposable
         if (settings.MaxTelemetryStorageMb < 64 || settings.MaxTelemetryStorageMb > 16384)
         {
             errorMessage = "Max telemetry storage must be between 64 MB and 16384 MB.";
+            return false;
+        }
+
+        if (settings.MaxActivityStorageMb < 64 || settings.MaxActivityStorageMb > 16384)
+        {
+            errorMessage = "Max activity history storage must be between 64 MB and 16384 MB.";
             return false;
         }
 

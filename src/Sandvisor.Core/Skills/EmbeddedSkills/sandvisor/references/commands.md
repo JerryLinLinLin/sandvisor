@@ -134,7 +134,7 @@ All commands use `sandvisor` (legacy compatibility alias: `sandvisor-cli`) and s
 - `sandvisor host restart --yes` `[Admin / UAC]`
 - `sandvisor settings get [key]` `[Standard User]`
 - `sandvisor settings set <key> <value> [--yes]` `[User keys: Standard User | Machine keys: Admin / UAC]`
-- `sandvisor activity list [--after <id>] [--limit <n>] [--category ...] [--severity ...]` `[Standard User]`
+- `sandvisor activity list [--after <id> | --before <id> [--before-ts <ms>]] [--limit <1..200>] [--category ...] [--severity ...]` `[Standard User]`
 - `sandvisor activity clear [--yes]` `[Admin / UAC]`
 - `sandvisor diagnostics export [output-path] [-o|--output <path>] [--offline] [--no-fallback]` *(alias: `export-diagnostics`)* `[Online: Admin / UAC | Offline: Standard User]`
 - `sandvisor update status` / `update check [--channel stable|prerelease]` `[Standard User]`

@@ -35,6 +35,7 @@ public static class IpcCommands
     public const string UpdateSettings = IpcCommandNames.UpdateSettings;
     public const string GetActivityLog = IpcCommandNames.GetActivityLog;
     public const string ClearActivityLog = IpcCommandNames.ClearActivityLog;
+    public const string RecordClientActivity = IpcCommandNames.RecordClientActivity;
     public const string ExportDiagnostics = IpcCommandNames.ExportDiagnostics;
     public const string GetSandboxTelemetry = IpcCommandNames.GetSandboxTelemetry;
     public const string GetSandboxTelemetrySummary = IpcCommandNames.GetSandboxTelemetrySummary;

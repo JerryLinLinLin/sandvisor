@@ -131,6 +131,7 @@ internal sealed class InstallerEngine
         SandvisorConfigStore.SnapshotsDirectoryName,
         SandvisorConfigStore.EphemeralDirectoryName,
         SandvisorConfigStore.CacheDirectoryName,
+        SandvisorConfigStore.ActivityDirectoryName,
         "logs",
     };
 
@@ -1403,6 +1404,7 @@ internal sealed class InstallerEngine
                     }
 
                     bool isLogsDir = string.Equals(name, "logs", StringComparison.OrdinalIgnoreCase);
+                    bool isActivityDir = string.Equals(name, SandvisorConfigStore.ActivityDirectoryName, StringComparison.OrdinalIgnoreCase);
                     foreach (string child in Directory.EnumerateFileSystemEntries(entry))
                     {
                         FileAttributes childAttrs = File.GetAttributes(child);
@@ -1411,13 +1413,18 @@ internal sealed class InstallerEngine
                             return true;
                         }
 
-                        if (!isLogsDir || (childAttrs & FileAttributes.Directory) != 0)
+                        if ((!isLogsDir && !isActivityDir) || (childAttrs & FileAttributes.Directory) != 0)
                         {
                             return true;
                         }
 
                         string childName = Path.GetFileName(child);
-                        if (!IsAllowedCleanLogFileName(childName))
+                        if (isLogsDir && !IsAllowedCleanLogFileName(childName))
+                        {
+                            return true;
+                        }
+
+                        if (isActivityDir && !IsAllowedCleanActivityFileName(childName))
                         {
                             return true;
                         }
@@ -1486,6 +1493,13 @@ internal sealed class InstallerEngine
         {
             // Preserve non-empty directory or any skipped reparse-point entries.
         }
+    }
+
+    private static bool IsAllowedCleanActivityFileName(string fileName)
+    {
+        return string.Equals(fileName, "activity.db", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(fileName, "activity.db-wal", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(fileName, "activity.db-shm", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsAllowedCleanLogFileName(string fileName)

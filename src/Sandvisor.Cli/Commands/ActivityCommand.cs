@@ -37,6 +37,8 @@ internal static class ActivityCommand
         CliOptionSpec[] specs =
         [
             new("after", ExpectsValue: true),
+            new("before", ExpectsValue: true),
+            new("before-ts", ExpectsValue: true),
             new("limit", ExpectsValue: true),
             new("category", ExpectsValue: true),
             new("severity", ExpectsValue: true),
@@ -49,7 +51,23 @@ internal static class ActivityCommand
         }
 
         long? afterId = parsed.GetLong("after", 0, long.MaxValue, "activity list");
-        int? limit = parsed.GetInt("limit", 1, 10_000, "activity list");
+        long? beforeId = parsed.GetLong("before", 1, long.MaxValue, "activity list");
+        long? beforeTsMs = parsed.GetLong("before-ts", 0, long.MaxValue, "activity list");
+        int? limit = parsed.GetInt("limit", 1, 200, "activity list");
+
+        if (afterId.HasValue && (beforeId.HasValue || beforeTsMs.HasValue))
+        {
+            throw CliException.Usage(
+                "Options '--after' and '--before'/'--before-ts' cannot be combined.",
+                command: "activity list");
+        }
+
+        if (beforeTsMs.HasValue && !beforeId.HasValue)
+        {
+            throw CliException.Usage(
+                "Option '--before-ts' requires '--before <id>'.",
+                command: "activity list");
+        }
 
         ActivityCategory? categoryFilter = null;
         string? rawCategory = parsed.GetValue("category");
@@ -83,7 +101,12 @@ internal static class ActivityCommand
             new IpcRequest(
                 Guid.NewGuid().ToString("N"),
                 IpcCommandNames.GetActivityLog,
-                AfterActivityId: afterId),
+                AfterActivityId: afterId,
+                BeforeActivityId: beforeId,
+                BeforeActivityTimestampUtcMs: beforeTsMs,
+                ActivityLimit: limit,
+                ActivityCategoryFilter: categoryFilter,
+                ActivitySeverityFilter: severityFilter),
             "activity list",
             cancellationToken).ConfigureAwait(false);
 
@@ -110,12 +133,75 @@ internal static class ActivityCommand
             filtered.Add(entry);
         }
 
+        bool hasMore = response.HasMoreActivityEntries;
         if (limit.HasValue && filtered.Count > limit.Value)
         {
-            filtered = filtered.GetRange(filtered.Count - limit.Value, limit.Value);
+            if (afterId.HasValue || beforeId.HasValue)
+            {
+                filtered = filtered.GetRange(0, limit.Value);
+                hasMore = true;
+            }
+            else
+            {
+                var active = new List<ActivityLogEntry>();
+                var completed = new List<ActivityLogEntry>();
+                for (int i = 0; i < filtered.Count; i++)
+                {
+                    if (filtered[i].IsInProgress)
+                    {
+                        active.Add(filtered[i]);
+                    }
+                    else
+                    {
+                        completed.Add(filtered[i]);
+                    }
+                }
+
+                if (completed.Count == 0)
+                {
+                    filtered = active.GetRange(0, limit.Value);
+                }
+                else
+                {
+                    // Preserve pinned active rows plus at least one completed cursor anchor so
+                    // Page 1 never silently drops completed rows or emits a dead-end hasMore=true.
+                    int completedKeep = Math.Min(completed.Count, Math.Max(1, limit.Value - active.Count));
+                    if (completedKeep < completed.Count)
+                    {
+                        hasMore = true;
+                    }
+
+                    filtered = new List<ActivityLogEntry>(active.Count + completedKeep);
+                    filtered.AddRange(active);
+                    for (int i = 0; i < completedKeep; i++)
+                    {
+                        filtered.Add(completed[i]);
+                    }
+                }
+            }
         }
 
-        var dto = new CliActivityListDto(filtered, filtered.Count);
+        long? nextBeforeId = null;
+        long? nextBeforeTsMs = null;
+        if (hasMore && !afterId.HasValue)
+        {
+            for (int i = filtered.Count - 1; i >= 0; i--)
+            {
+                if (!filtered[i].IsInProgress)
+                {
+                    nextBeforeId = filtered[i].Id;
+                    nextBeforeTsMs = filtered[i].TimestampUtc.ToUnixTimeMilliseconds();
+                    break;
+                }
+            }
+        }
+
+        var dto = new CliActivityListDto(
+            filtered,
+            filtered.Count,
+            hasMore,
+            nextBeforeId,
+            nextBeforeTsMs);
         if (ctx.Output.IsJson)
         {
             ctx.Output.WriteJsonSuccess("activity list", dto, CliJsonContext.Default.CliActivityListDto);

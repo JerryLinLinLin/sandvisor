@@ -1152,7 +1152,7 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
                 SandvisorLocalizer.FormatOrFallback(readyEntry.TitleKey, readyEntry.TitleArgs, readyEntry.Title));
         }
 
-        long cursorId = initialLogResp.ActivityEntries[^1].Id;
+        long cursorId = initialLogResp.ActivityEntries.Max(static e => e.Id);
         BaseImageRecord baseImage = await SeedBaseImageAsync("base-act-01", "Win11 Activity Base", ct);
         SoftwareTemplateRecord template = await CreateTemplateViaPipeAsync("Activity Template", baseImage.Id, ct);
 

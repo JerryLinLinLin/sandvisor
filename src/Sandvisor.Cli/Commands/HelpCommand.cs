@@ -276,7 +276,7 @@ internal static class HelpCommand
                 stdout.WriteLine("Privilege: list: [Standard User]; clear: [Admin / UAC]");
                 stdout.WriteLine();
                 stdout.WriteLine("Subcommands:");
-                stdout.WriteLine("  list [--after <id>] [--limit <n>] [--category <cat>] [--severity <sev>]");
+                stdout.WriteLine("  list [--after <id> | --before <id> [--before-ts <ms>]] [--limit <1..200>] [--category <cat>] [--severity <sev>]");
                 stdout.WriteLine("  clear [--yes]");
                 return 0;
 

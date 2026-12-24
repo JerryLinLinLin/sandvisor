@@ -1038,7 +1038,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         string CreateCleanDataRoot(string name)
         {
             string root = Path.Combine(_tempRoot, name);
-            string[] allowedDirs = ["base-images", "templates", "sandboxes", "snapshots", "ephemeral", "cache", "logs"];
+            string[] allowedDirs = ["base-images", "templates", "sandboxes", "snapshots", "ephemeral", "cache", "activity", "logs"];
             for (int i = 0; i < allowedDirs.Length; i++)
             {
                 Directory.CreateDirectory(Path.Combine(root, allowedDirs[i]));
@@ -1047,6 +1047,9 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
             File.WriteAllText(Path.Combine(root, "logs", "setup.log"), "setup ok");
             File.WriteAllText(Path.Combine(root, "logs", "service.log"), "service ok");
             File.WriteAllText(Path.Combine(root, "logs", "service-20260401.log"), "archived ok");
+            File.WriteAllText(Path.Combine(root, "activity", "activity.db"), "clean-db");
+            File.WriteAllText(Path.Combine(root, "activity", "activity.db-wal"), "clean-wal");
+            File.WriteAllText(Path.Combine(root, "activity", "activity.db-shm"), "clean-shm");
             File.WriteAllText(Path.Combine(root, SandvisorConstants.InstallOwnerSidFileName), "S-1-5-21-1-2-3-1001");
             File.WriteAllText(Path.Combine(root, SandvisorConstants.ServiceVersionFileName), "1.4.0");
             File.WriteAllText(Path.Combine(root, HostPrerequisiteEvaluator.RebootPendingMarkerFileName), "{}");
@@ -1085,6 +1088,10 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
             @"sandboxes\sb1.db",
             @"logs\unexpected.txt",
             @"logs\sub\setup.log",
+            @"activity\activity.db.bak-v1",
+            @"activity\activity.db.corrupt-20261224-010203",
+            @"activity\unexpected.db",
+            @"activity\sub\activity.db",
         ];
 
         for (int i = 0; i < protectedRelativeFiles.Length; i++)

@@ -10,7 +10,7 @@ namespace Sandvisor.App.ViewModels;
 /// </summary>
 public sealed partial class SettingsSearchFilter : ObservableObject
 {
-    private const int TotalSettingsRowCount = 32;
+    private const int TotalSettingsRowCount = 33;
 
     // Section 1: General & Appearance
     [ObservableProperty] public partial bool ShowLanguage { get; set; } = true;
@@ -57,6 +57,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
 
     // Section 6: Logging & Diagnostics
     [ObservableProperty] public partial bool ShowLogLevel { get; set; } = true;
+    [ObservableProperty] public partial bool ShowMaxActivityStorage { get; set; } = true;
     [ObservableProperty] public partial bool ShowDiagnosticsBundle { get; set; } = true;
     [ObservableProperty] public partial bool ShowSectionDiagnostics { get; set; } = true;
 
@@ -158,8 +159,9 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         // Section 6: Logging & Diagnostics
         string secDiag = $"{loc.SettingsSectionDiagnostics} logging diagnostics 日志 诊断";
         ShowLogLevel = Matches(terms, secDiag, loc.SettingsLogLevelLabel, $"{loc.SettingsLogLevelSub} {loc.SettingsLogLevelStandard} {loc.SettingsLogLevelDebug} log level debug standard 日志级别 标准 调试");
+        ShowMaxActivityStorage = Matches(terms, secDiag, loc.SettingsMaxActivityStorageLabel, $"{loc.TipSettingsMaxActivityStorage} activity history retention storage limit size quota 活动记录 历史 容量 上限 留存 保留 アクティビティ 履歴 上限");
         ShowDiagnosticsBundle = Matches(terms, secDiag, loc.SettingsDiagnosticsBundleLabel, $"{loc.SettingsDiagnosticsBundleSub} {loc.SettingsExportDiagnosticsButton} diagnostics export zip bundle 诊断日志包 打包");
-        ShowSectionDiagnostics = ShowLogLevel || ShowDiagnosticsBundle;
+        ShowSectionDiagnostics = ShowLogLevel || ShowMaxActivityStorage || ShowDiagnosticsBundle;
 
         // Section 7: Software Updates
         string secUpdates = $"{loc.SettingsSectionUpdates} software updates update 自动更新 软件更新 更新 アップデート";
@@ -220,6 +222,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         if (ShowStorageLocation) { matches++; }
         if (ShowServiceStatus) { matches++; }
         if (ShowLogLevel) { matches++; }
+        if (ShowMaxActivityStorage) { matches++; }
         if (ShowDiagnosticsBundle) { matches++; }
         if (ShowUpdateStatus) { matches++; }
         if (ShowUpdateChannel) { matches++; }
@@ -276,6 +279,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         ShowSectionSystem = true;
 
         ShowLogLevel = true;
+        ShowMaxActivityStorage = true;
         ShowDiagnosticsBundle = true;
         ShowSectionDiagnostics = true;
 
