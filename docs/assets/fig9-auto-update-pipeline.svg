@@ -28,7 +28,7 @@
   </defs>
 
   <rect width="1080" height="512" fill="#FFFFFF"/>
-  <text x="40" y="38" class="f h1">Figure 13  Dual-Channel Verified Automatic Update and Compact Installer Pipeline</text>
+  <text x="40" y="38" class="f h1">Figure 15  Dual-Channel Verified Automatic Update and Compact Installer Pipeline</text>
 
   <!-- Top Zone: Host User Space (Thin Tray Host & On-Demand UI) -->
   <rect x="40" y="60" width="1000" height="148" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
@@ -38,8 +38,8 @@
   <rect x="58" y="100" width="292" height="88" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
   <circle cx="80" cy="128" r="10" fill="#1D1D1F"/><text x="80" y="128" class="f num">1</text>
   <use href="#i-globe" x="100" y="119" width="17" height="17" class="ic" stroke="#6E6E73"/>
-  <text x="125" y="132" class="f node">Dual-Channel Feeds</text>
-  <text x="72" y="156" class="f meta">GitHub Pages Stable &amp; Pre-release</text>
+  <text x="125" y="132" class="f node">Dual-Channel Feeds &amp; OOBE</text>
+  <text x="72" y="156" class="f meta">First-Run Check + Periodic Stable / Pre-release</text>
   <text x="72" y="173" class="f meta">HTTPS Allowlist, ETag 304, SemVer 2.0</text>
 
   <line x1="350" y1="144" x2="390" y2="144" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
@@ -95,10 +95,10 @@
   <use href="#i-refresh" x="772" y="361" width="17" height="17" class="ic" stroke="#0071E3"/>
   <text x="797" y="374" class="f node-inv">Compact Setup --update</text>
   <text x="744" y="398" class="f meta-inv">Hardened DLL Paths &amp; Admin Lock File</text>
-  <text x="744" y="416" class="f meta-inv">Backup Rollback &amp; Preserved Opt-Outs</text>
+  <text x="744" y="416" class="f meta-inv">Backup Rollback &amp; Preserved HKCU Opt-Outs</text>
   <text x="744" y="434" class="f meta-inv">Fail-Closed Standard-User Relaunch</text>
 
-  <!-- Connectors rendered above zones so arrowheads remain crisp -->
+  <!-- Connectors -->
   <path d="M 540 188 L 540 228 L 204 228 L 204 338" fill="none" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
   <text x="316" y="222" class="f edge" fill="#0071E3">Signed IPC Stage Request (Impersonated)</text>
 

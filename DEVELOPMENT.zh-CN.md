@@ -2,7 +2,7 @@
 
 # 开发指南
 
-本文说明如何配置本地开发环境、从源码构建 Sandvisor、运行自动化测试、扩展多语言翻译以及提交 Pull Request。
+本文说明如何配置本地开发环境、从源码构建 Sandvisor、运行自动化测试、打包安装器、扩展多语言翻译以及发布签名版本。
 
 ## 环境要求
 
@@ -29,7 +29,7 @@ dotnet build Sandvisor.slnx -c Release -p:TreatWarningsAsErrors=true
 
 ### 常规回归测试套件（无需管理员权限或 Hyper-V）
 
-涵盖磁盘差分、IPC 通信、行为数据存储、自动更新校验、本机安全加固、多语言目录一致性校验以及 Avalonia 无头界面交互测试：
+涵盖磁盘差分、IPC 通信、沙盒控制、命令行接口、无头命令执行与双向文件复制、图形界面自动化、模板软件商店、SQLite 行为存储、自动更新校验、本机安全加固、多语言目录一致性校验以及 Avalonia 无头界面交互测试：
 
 ```powershell
 dotnet test tests/Sandvisor.Tests/Sandvisor.Tests.csproj -c Release --filter "Category!=PrivilegedHyperV"
@@ -73,11 +73,14 @@ Sandvisor 采用内嵌 JSON 语言包，并支持标准 BCP-47 匹配与 `en-US`
 
 Pull Request 规范、测试要求、文档同步原则以及必填的 AI 辅助开发声明请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
-## 发布版本与代码签名
+## 发布版本、代码签名与多渠道分发
 
 - **本地构建保持未签名**：`Build-Installer.ps1` 仅用于本地构建未签名开发安装包（其 `-StageOnly` 与 `-PackOnly` 开关供 CI 将编译与签名步骤隔离）。
-- **预发布版本（Pre-release）**：推送带连字符后缀的 SemVer 标签（如 `v1.3.0-rc.1`、`v1.3.0-beta.1`）会触发 `.github/workflows/release.yml`，通过受保护的 `release-signing` GitHub Environment 对本机侧二进制（`Sandvisor.App.exe`、`Sandvisor.Service.exe`、`sandvisor.exe`、`Sandvisor.ShellExt.dll`、`e_sqlite3.dll`）进行签名，动态打包并签名 `Sandvisor.ShellExt.msix`，再对最终安装器进行签名（保持沙盒代理组件未签名及第三方原有签名不变），随后自动发布为 GitHub **Pre-release**，不会覆盖 `Latest` 稳定版。
-- **正式版本**：推送不带后缀的正式标签（如 `v1.3.0`）会执行相同的校验与签名流程，并自动更新为 `Latest` 正式版。
+- **预发布版本（Pre-release）**：推送带连字符后缀的 SemVer 标签（如 `v1.6.0-rc.1`）会触发 `.github/workflows/release.yml`，通过受保护的 `release-signing` GitHub Environment 对全部暂存 PE 二进制进行签名（`Sandvisor.App.exe`、`Sandvisor.Service.exe`、`sandvisor.exe`、`ShellExt\Sandvisor.ShellExt.dll`、`e_sqlite3.dll`，以及对 `Sandvisor.GuestAgent.exe` 与 `hev-socks5-tunnel.exe` 施加不含产品标识的中性元数据签名，二者在主机端验签后于注入虚拟机时经 `PeAuthenticodeStripper` 在内存中剥离签名），通过 `hev-socks5-tunnel.exe` 签后 Authenticode SHA-256 校验门禁，动态打包并签名 `ShellExt\Sandvisor.ShellExt.msix`，再对最终安装器进行签名（保持第三方原有签名不变），随后自动发布为 GitHub **Pre-release**，不会覆盖 `Latest` 稳定版。
+- **正式版本**：推送不带后缀的正式标签（如 `v1.6.0`）会执行相同的校验与签名流程，并自动更新为 `Latest` 正式版。
 - **自动更新清单发布**：签名正式版或预发布版推送到 GitHub Releases 后，串行执行的 `publish-update-manifest` 任务会按 SemVer 2.0.0 单调递增校验同步更新 `gh-pages` 分支上的 `updates/prerelease.json`（正式版同时更新 `updates/stable.json`）。
 - **Cloudflare R2 正式版镜像（Microsoft Store 直链 CDN）**：仅针对已发布的正式稳定版，`release.yml` 会通过受保护的 `release-cdn` GitHub Environment 调用 `.github/workflows/sync-r2-release.yml`，本地通过 `SHA256SUMS.txt` 复验安装包 SHA-256、仅以不可变保护上传 `v<version>/Sandvisor-Setup-<version>-win-x64.exe` 至 Cloudflare R2（`https://dl.sandvisor.app`；`SHA256SUMS.txt` 保留在 GitHub Releases），并自动验证公网返回无跳转 `200 OK`。该工作流也支持通过 `workflow_dispatch` 手动补同步已发布的正式版标签（无需重新签名）。
-- **手动触发测试包**：也可以在 `main` 分支通过 `workflow_dispatch` 手动触发构建，仅上传签名测试产物供下载（或关闭 `sign` 生成未签名测试产物；未签名构建不允许发布为 GitHub Release）。若目标提交已通过 `ci-gate`，工作流会自动跳过重复的回归测试。
+- **WinGet 自动发布**：正式稳定版发布后，`release.yml` 会通过受保护的 `winget-publish` GitHub Environment 调用 `.github/workflows/publish-winget.yml`，使用版本固定且经 SHA-256 校验的 `komac` 自动生成并向 `microsoft/winget-pkgs` 提交多文件 Manifest 更新。详见 [docs/winget/release-checklist.md](docs/winget/release-checklist.md)。
+- **Microsoft Store 自动提审**：在 R2 镜像完成正式版直链 `200 OK` 校验后，`release.yml` 会通过受保护的 `store-publish` GitHub Environment 调用 `.github/workflows/publish-microsoft-store.yml`，使用经 Authenticode 校验的固定版本 `msstore-cli` 与无密钥 GitHub Actions OIDC 更新 `x64` EXE 包地址并自动提交至 Microsoft Partner Center。详见 [docs/store/release-checklist.md](docs/store/release-checklist.md)。
+- **每日软件商店目录同步**：`.github/workflows/catalog-sync.yml` 每日定时（亦支持 `workflow_dispatch` 手动触发）同步精选软件商店清单与经 SHA-256 校验的应用图标至 `gh-pages` 的 `catalog/v1/` 目录。
+- **手动触发测试包**：也可以在 `main` 分支通过 `workflow_dispatch` 手动触发 `.github/workflows/release.yml` 构建，仅上传签名测试产物供下载（或关闭 `sign` 生成未签名测试产物；未签名构建不允许发布为 GitHub Release）。若目标提交已通过 `ci-gate`，工作流会自动跳过重复的回归测试。

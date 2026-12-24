@@ -35,7 +35,7 @@
   </defs>
 
   <rect width="1080" height="540" fill="#FFFFFF"/>
-  <text x="40" y="38" class="f h1">图 7  沙盒操作系统层行为监控、防滥用边界与离线核验管线</text>
+  <text x="40" y="38" class="f h1">图 8  沙盒操作系统层行为监控、防滥用边界与离线核验管线</text>
 
   <!-- Left Zone: Isolated Sandbox VM -->
   <rect x="40" y="58" width="452" height="446" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
@@ -135,7 +135,7 @@
   <rect x="832" y="398" width="176" height="72" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
   <text x="844" y="420" class="f node-sm">顺序只读挂载比对</text>
   <text x="844" y="438" class="f meta-sm">阻断符号链接与稀疏文件</text>
-  <text x="844" y="454" class="f meta-sm">512 MiB 哈希与 45 秒上限</text>
+  <text x="844" y="454" class="f meta-sm">512 MiB 哈希与 20/30 秒上限</text>
 
   <!-- Center Isolation Wall & Cross-boundary HvSocket Pipe -->
   <line x1="528" y1="58" x2="528" y2="504" stroke="#1D1D1F" stroke-width="1.2" stroke-dasharray="6 5"/>

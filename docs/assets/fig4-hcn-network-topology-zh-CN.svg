@@ -28,7 +28,7 @@
   </defs>
 
   <rect width="1080" height="470" fill="#FFFFFF"/>
-  <text x="40" y="38" class="f h1">图 5  四种网络隔离拓扑模式（HCN 与持久内核 WFP）</text>
+  <text x="40" y="38" class="f h1">图 6  四种网络隔离拓扑模式（HCN 与持久内核 WFP）</text>
 
   <!-- Quadrant 1: Air-Gapped -->
   <rect x="40" y="60" width="488" height="178" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>

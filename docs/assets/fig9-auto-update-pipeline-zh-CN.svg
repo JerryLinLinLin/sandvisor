@@ -28,9 +28,9 @@
   </defs>
 
   <rect width="1080" height="512" fill="#FFFFFF"/>
-  <text x="40" y="38" class="f h1">图 13  双通道自动更新校验与精简原地升级管线</text>
+  <text x="40" y="38" class="f h1">图 15  双通道签名校验自动更新与精简升级安装管线</text>
 
-  <!-- Top Zone: Host User Space (Thin Tray Host & On-Demand UI) -->
+  <!-- Top Zone: Host User Space -->
   <rect x="40" y="60" width="1000" height="148" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
   <text x="58" y="84" class="f zone">本机用户空间（轻量 Win32 托盘更新协调器与按需桌面界面）</text>
 
@@ -38,45 +38,45 @@
   <rect x="58" y="100" width="292" height="88" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
   <circle cx="80" cy="128" r="10" fill="#1D1D1F"/><text x="80" y="128" class="f num">1</text>
   <use href="#i-globe" x="100" y="119" width="17" height="17" class="ic" stroke="#6E6E73"/>
-  <text x="125" y="132" class="f node">双通道更新清单</text>
-  <text x="72" y="156" class="f meta">GitHub Pages 稳定版与预览版通道</text>
+  <text x="125" y="132" class="f node">双通道源与首启检查</text>
+  <text x="72" y="156" class="f meta">OOBE 首启检查 + 定期稳定 / 预发布通道</text>
   <text x="72" y="173" class="f meta">HTTPS 域名白名单、ETag 304、SemVer 2.0</text>
 
   <line x1="350" y1="144" x2="390" y2="144" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
 
-  <!-- Step 2: Ephemeral Downloader & Metered Guard -->
+  <!-- Step 2: Ephemeral Downloader -->
   <rect x="394" y="100" width="292" height="88" rx="8" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.4"/>
   <circle cx="416" cy="128" r="10" fill="#0071E3"/><text x="416" y="128" class="f num">2</text>
   <use href="#i-download" x="436" y="119" width="17" height="17" class="ic" stroke="#0071E3"/>
-  <text x="461" y="132" class="f node">按需下载器与网络守卫</text>
-  <text x="408" y="156" class="f meta">严格推导官方下载地址并校验 SHA-256</text>
-  <text x="408" y="173" class="f meta">计费网络暂停下载与磁盘空间预检</text>
+  <text x="461" y="132" class="f node">短生命周期下载器</text>
+  <text x="408" y="156" class="f meta">按版本号推导官方下载链接与 SHA-256</text>
+  <text x="408" y="173" class="f meta">计费网络暂停下载与剩余磁盘预检</text>
 
-  <!-- Step 5: Safety Gates & UAC Launch -->
+  <!-- Step 5: Safety Gates & Restart -->
   <rect x="730" y="100" width="292" height="88" rx="8" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.4"/>
   <circle cx="752" cy="128" r="10" fill="#0071E3"/><text x="752" y="128" class="f num">5</text>
   <use href="#i-circle-up" x="772" y="119" width="17" height="17" class="ic" stroke="#0071E3"/>
-  <text x="797" y="132" class="f node">安全闸门与重启更新</text>
-  <text x="744" y="156" class="f meta">顶栏就绪触发、运行中沙盒与兼容确认</text>
-  <text x="744" y="173" class="f meta">提权前复验签名并平稳退出托盘进程</text>
+  <text x="797" y="132" class="f node">安全门禁与重启升级</text>
+  <text x="744" y="156" class="f meta">顶栏状态图标、运行中沙盒与兼容影响检查</text>
+  <text x="744" y="173" class="f meta">提权前二次验签并优雅退出托盘宿主</text>
 
   <!-- Privilege Boundary Line -->
   <line x1="40" y1="256" x2="1040" y2="256" stroke="#1D1D1F" stroke-width="1.2" stroke-dasharray="6 5"/>
-  <rect x="376" y="244" width="328" height="24" rx="12" fill="#FFFFFF" stroke="#1D1D1F"/>
-  <text x="540" y="260" class="f edge" fill="#1D1D1F">签名命名管道与管理员提权边界</text>
+  <rect x="382" y="244" width="316" height="24" rx="12" fill="#FFFFFF" stroke="#1D1D1F"/>
+  <text x="540" y="260" class="f edge" fill="#1D1D1F">签名命名管道与 UAC 提权边界</text>
 
   <!-- Bottom Zone: Privileged Service & Compact Setup -->
   <rect x="40" y="302" width="1000" height="178" rx="10" fill="#1D1D1F"/>
-  <text x="58" y="326" class="f zone" fill="#D2D2D7">特权后台服务暂存与管理员精简安装升级器</text>
+  <text x="58" y="326" class="f zone" fill="#D2D2D7">特权后台服务暂存校验与管理员精简升级窗口</text>
 
   <!-- Step 3: Handle-Locked Trust Verification -->
   <rect x="58" y="342" width="292" height="118" rx="8" fill="#2C2C2E" stroke="#0071E3" stroke-width="1.2"/>
   <circle cx="80" cy="370" r="10" fill="#0071E3"/><text x="80" y="370" class="f num">3</text>
   <use href="#i-shield" x="100" y="361" width="17" height="17" class="ic" stroke="#0071E3"/>
-  <text x="125" y="374" class="f node-inv">句柄锁定信任核验</text>
-  <text x="72" y="398" class="f meta-inv">独占写锁句柄流式校验 SHA-256</text>
-  <text x="72" y="416" class="f meta-inv">Authenticode、RFC 3161 与发布者锚定</text>
-  <text x="72" y="434" class="f meta-inv">签名 PE 版本身份核对与严格防降级</text>
+  <text x="125" y="374" class="f node-inv">锁定句柄可信校验</text>
+  <text x="72" y="398" class="f meta-inv">独占写锁句柄与流式 SHA-256 哈希校验</text>
+  <text x="72" y="416" class="f meta-inv">Authenticode、RFC 3161 与发布者固定</text>
+  <text x="72" y="434" class="f meta-inv">签名 PE 版本核对与防降级校验</text>
 
   <line x1="350" y1="401" x2="390" y2="401" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
 
@@ -84,26 +84,26 @@
   <rect x="394" y="342" width="292" height="118" rx="8" fill="#2C2C2E" stroke="#48484A"/>
   <circle cx="416" cy="370" r="10" fill="#0071E3"/><text x="416" y="370" class="f num">4</text>
   <use href="#i-lock" x="436" y="361" width="17" height="17" class="ic" stroke="#A1A1A6"/>
-  <text x="461" y="374" class="f node-inv">独立兄弟暂存目录</text>
+  <text x="461" y="374" class="f node-inv">同级隔离暂存目录</text>
   <text x="408" y="398" class="f meta-inv">C:\ProgramData\SandvisorUpdates</text>
-  <text x="408" y="416" class="f meta-inv">管理员独占 .tmp 与普通用户只读执行</text>
-  <text x="408" y="434" class="f meta-inv">双版本上限配额与升级后 60 秒延迟清理</text>
+  <text x="408" y="416" class="f meta-inv">.tmp 仅限管理员，已验目录允许普通读取</text>
+  <text x="408" y="434" class="f meta-inv">最多保留 2 个版本，升级后 60 秒清理</text>
 
   <!-- Step 6: Compact Setup Update Mode & Rollback -->
   <rect x="730" y="342" width="292" height="118" rx="8" fill="#2C2C2E" stroke="#0071E3" stroke-width="1.2"/>
   <circle cx="752" cy="370" r="10" fill="#0071E3"/><text x="752" y="370" class="f num">6</text>
   <use href="#i-refresh" x="772" y="361" width="17" height="17" class="ic" stroke="#0071E3"/>
-  <text x="797" y="374" class="f node-inv">精简原地升级模式（--update）</text>
-  <text x="744" y="398" class="f meta-inv">加固动态库搜索路径与管理员独占锁</text>
-  <text x="744" y="416" class="f meta-inv">原子备份回滚并保留右键与快捷方式偏好</text>
-  <text x="744" y="434" class="f meta-inv">故障关闭式普通用户降权拉起主程序</text>
+  <text x="797" y="374" class="f node-inv">精简安装器（--update）</text>
+  <text x="744" y="398" class="f meta-inv">加固 DLL 搜索路径与管理员独占实例锁</text>
+  <text x="744" y="416" class="f meta-inv">失败自动回滚并保留 HKCU 自启动偏好</text>
+  <text x="744" y="434" class="f meta-inv">严格按标准用户降权拉起桌面宿主</text>
 
-  <!-- Connectors rendered above zones so arrowheads remain crisp -->
+  <!-- Connectors -->
   <path d="M 540 188 L 540 228 L 204 228 L 204 338" fill="none" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
-  <text x="320" y="222" class="f edge" fill="#0071E3">签名 IPC 暂存请求（调用方身份模拟）</text>
+  <text x="316" y="222" class="f edge" fill="#0071E3">签名 IPC 暂存请求（调用方模拟）</text>
 
   <path d="M 540 342 L 540 286 L 824 286 L 824 192" fill="none" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
-  <text x="720" y="280" class="f edge" fill="#0071E3">暂存就绪（待重启）</text>
+  <text x="690" y="280" class="f edge" fill="#0071E3">校验通过并就绪待重启</text>
 
   <line x1="922" y1="188" x2="922" y2="338" stroke="#86868B" stroke-width="1.6" marker-end="url(#a-gray)"/>
   <text x="976" y="280" class="f edge">UAC --update</text>

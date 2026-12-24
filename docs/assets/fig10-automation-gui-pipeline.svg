@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 548" width="1080" height="548">
+  <defs>
+    <style>
+      .f { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif; }
+      .h1 { font-size: 17px; font-weight: 600; fill: #1D1D1F; }
+      .zone { font-size: 11px; font-weight: 600; fill: #6E6E73; letter-spacing: 0.4px; }
+      .node { font-size: 13px; font-weight: 600; fill: #1D1D1F; }
+      .node-inv { font-size: 13px; font-weight: 600; fill: #FFFFFF; }
+      .meta { font-size: 10.5px; fill: #6E6E73; }
+      .meta-inv { font-size: 10.5px; fill: #A1A1A6; }
+      .edge { font-size: 10.5px; font-weight: 500; fill: #6E6E73; text-anchor: middle; }
+      .num { font-size: 10.5px; font-weight: 700; fill: #FFFFFF; text-anchor: middle; dominant-baseline: central; }
+      .ic { fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+    <marker id="a-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#86868B"/>
+    </marker>
+    <marker id="a-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0071E3"/>
+    </marker>
+    <!-- Official Lucide Icons (ISC License) -->
+    <symbol id="i-box" viewBox="0 0 24 24"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></symbol>
+    <symbol id="i-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></symbol>
+    <symbol id="i-cable" viewBox="0 0 24 24"><path d="M17 19a1 1 0 0 1-1-1v-2a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2a1 1 0 0 1-1 1z"/><path d="M17 21v-2"/><path d="M19 14V6.5a1 1 0 0 0-7 0v11a1 1 0 0 1-7 0V10"/><path d="M21 21v-2"/><path d="M3 5V3"/><path d="M4 10a2 2 0 0 1-2-2V6a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2a2 2 0 0 1-2 2z"/><path d="M7 5V3"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></symbol>
+    <symbol id="i-click" viewBox="0 0 24 24"><path d="M14 4.1 12 6"/><path d="m5.1 8-2.9-.8"/><path d="m6 12-1.9 2"/><path d="M7.2 2.2 8 5.1"/><path d="M9.037 9.69a.498.498 0 0 1 .653-.653l11 4.5a.5.5 0 0 1-.074.949l-4.349 1.041a1 1 0 0 0-.74.739l-1.04 4.35a.5.5 0 0 1-.95.074z"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></symbol>
+    <symbol id="i-window" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M14 4v4"/><path d="M18 4v4"/><path d="M2 8h20"/></symbol>
+  </defs>
+
+  <rect width="1080" height="548" fill="#FFFFFF"/>
+  <text x="40" y="38" class="f h1">Figure 11  Headless CLI Execution, File Copy, and Multi-Sandbox GUI Automation</text>
+
+  <!-- Left Zone: Host Automation & Service Control Plane -->
+  <rect x="40" y="60" width="404" height="456" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="60" y="84" class="f zone">HOST CLI, AI AGENTS, AND CONTROL SERVICE</text>
+
+  <!-- Node 1: CLI & AI Agents -->
+  <rect x="60" y="102" width="364" height="96" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <circle cx="84" cy="134" r="10" fill="#1D1D1F"/><text x="84" y="134" class="f num">1</text>
+  <use href="#i-box" x="106" y="125" width="18" height="18" class="ic" stroke="#6E6E73"/>
+  <text x="132" y="138" class="f node">sandvisor CLI &amp; AI Agent Skills</text>
+  <text x="74" y="164" class="f meta">Structured --json Envelopes &amp; Exit Codes</text>
+  <text x="74" y="182" class="f meta">WinExe UAC Lease Relay &amp; Settings Integrations</text>
+
+  <line x1="242" y1="198" x2="242" y2="246" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
+  <text x="322" y="226" class="f edge">Signed Named Pipe</text>
+
+  <!-- Node 2: Service Routing -->
+  <rect x="60" y="250" width="364" height="122" rx="8" fill="#1D1D1F"/>
+  <circle cx="84" cy="282" r="10" fill="#0071E3"/><text x="84" y="282" class="f num">2</text>
+  <use href="#i-server" x="106" y="273" width="18" height="18" class="ic" stroke="#0071E3"/>
+  <text x="132" y="286" class="f node-inv">Privileged Service Coordinators</text>
+  <text x="74" y="314" class="f meta-inv">Per-User Ownership &amp; Clipboard Policy Guards</text>
+  <text x="74" y="334" class="f meta-inv">Caller-Impersonated No-Reparse Host Copy I/O</text>
+  <text x="74" y="354" class="f meta-inv">Concurrent Multi-Sandbox Serialization &amp; Wait</text>
+
+  <!-- Parallel Host Observer Callout -->
+  <rect x="60" y="400" width="364" height="94" rx="8" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.3"/>
+  <use href="#i-window" x="78" y="418" width="18" height="18" class="ic" stroke="#0071E3"/>
+  <text x="106" y="432" class="f node">Live RAIL Observer Windows</text>
+  <text x="78" y="458" class="f meta">Watch GUI automation live across sandboxes</text>
+  <text x="78" y="476" class="f meta">Server mouse warp blocked to protect host cursor</text>
+
+  <!-- Center Hardware Boundary -->
+  <line x1="518" y1="60" x2="518" y2="516" stroke="#1D1D1F" stroke-width="1.2" stroke-dasharray="6 5"/>
+  <rect x="468" y="198" width="100" height="44" rx="8" fill="#FFFFFF" stroke="#1D1D1F"/>
+  <text x="518" y="217" class="f edge" fill="#1D1D1F">VMBus</text>
+  <text x="518" y="232" class="f edge">HvSocket</text>
+
+  <!-- Right Zone: Isolated Guest VM -->
+  <rect x="596" y="60" width="444" height="456" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="616" y="84" class="f zone">ISOLATED VIRTUAL MACHINE (WINDOWS 11 PRO)</text>
+
+  <!-- Node 3: Guest Agent Dispatcher -->
+  <rect x="626" y="102" width="394" height="72" rx="8" fill="#1D1D1F"/>
+  <circle cx="650" cy="138" r="10" fill="#0071E3"/><text x="650" y="138" class="f num">3</text>
+  <use href="#i-cable" x="672" y="129" width="18" height="18" class="ic" stroke="#0071E3"/>
+  <text x="698" y="134" class="f node-inv">Guest Agent Dispatcher (Session 0)</text>
+  <text x="698" y="153" class="f meta-inv">Routes Headless, GUI, and Explicit UAC Requests</text>
+
+  <!-- Session 0 Dispatch Spine branching cleanly to Tracks 4, 5, and 6 -->
+  <path d="M 640 174 L 640 456" fill="none" stroke="#86868B" stroke-width="1.5"/>
+  <line x1="640" y1="242" x2="660" y2="242" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
+  <line x1="640" y1="350" x2="660" y2="350" stroke="#0071E3" stroke-width="1.5" marker-end="url(#a-blue)"/>
+  <line x1="640" y1="456" x2="660" y2="456" stroke="#0071E3" stroke-width="1.5" marker-end="url(#a-blue)"/>
+
+  <!-- Node 4: Headless Exec & Copy Track -->
+  <rect x="664" y="198" width="356" height="88" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <circle cx="688" cy="227" r="10" fill="#1D1D1F"/><text x="688" y="227" class="f num">4</text>
+  <use href="#i-folder" x="708" y="218" width="18" height="18" class="ic" stroke="#6E6E73"/>
+  <text x="734" y="231" class="f node">Headless Exec, Jobs &amp; Copy</text>
+  <text x="678" y="255" class="f meta">Non-Interactive Desktop &amp; Job Object (No GUI)</text>
+  <text x="678" y="272" class="f meta">Guest Medium / High IL (Never LocalSystem)</text>
+
+  <!-- Node 5: Interactive GUI Helper Track -->
+  <rect x="664" y="304" width="356" height="92" rx="8" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.4"/>
+  <circle cx="688" cy="333" r="10" fill="#0071E3"/><text x="688" y="333" class="f num">5</text>
+  <use href="#i-click" x="708" y="324" width="18" height="18" class="ic" stroke="#0071E3"/>
+  <text x="734" y="337" class="f node">Interactive GUI Helper</text>
+  <text x="678" y="361" class="f meta">UI Automation Tree, Screenshots &amp; Input</text>
+  <text x="678" y="378" class="f meta">Standard Token (TokenUIAccess = 0, No UAC)</text>
+
+  <!-- Node 6: One-Shot Guest UAC Worker -->
+  <rect x="664" y="414" width="356" height="84" rx="8" fill="#1D1D1F" stroke="#0071E3" stroke-width="1.2"/>
+  <circle cx="688" cy="443" r="10" fill="#0071E3"/><text x="688" y="443" class="f num">6</text>
+  <use href="#i-shield" x="708" y="434" width="18" height="18" class="ic" stroke="#0071E3"/>
+  <text x="734" y="447" class="f node-inv">One-Shot Guest UAC Worker</text>
+  <text x="678" y="471" class="f meta-inv">Privilege-Purged SYSTEM + UIAccess (consent.exe)</text>
+  <text x="678" y="487" class="f meta-inv">Default &amp; Winlogon Desktops, --hwnd Swap Guard</text>
+
+  <!-- Cross-Boundary HvSocket Connector rendered above zones so both arrowheads stay crisp -->
+  <path d="M 428 311 L 578 311 L 578 138 L 622 138" fill="none" stroke="#0071E3" stroke-width="1.8" marker-start="url(#a-blue)" marker-end="url(#a-blue)"/>
+  <rect x="454" y="280" width="128" height="22" rx="11" fill="#0071E3"/>
+  <text x="518" y="291" class="f num">SVA1 Auth (No NIC)</text>
+</svg>

@@ -68,18 +68,18 @@
     <td width="50%" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-network-isolation-dark.png">
-        <img src="docs/images/feature-network-isolation-light.png" alt="Sandvisor 單一沙盒五種網路隔離模式與連線本機 VPN 網路卡的 VPN 隧道設定">
+        <img src="docs/images/feature-network-isolation-light.png" alt="Sandvisor 單一沙盒五種網路隔離模式與連線本機 VPN 網路卡的 VPN 通道設定">
       </picture>
       <p><strong>彈性的網路、VPN 與資料隔離</strong></p>
-      <p>為每個沙盒獨立設定斷網、僅連外網、VPN 隧道、區域網路橋接或自訂 NAT。支援指定本機 VPN 虛擬網卡轉發全部流量，執行中即時切換，斷線自動封鎖；共用資料夾與臨時掛載支援執行中即時卸載，剪貼簿與監視原則皆依沙盒獨立生效。</p>
+      <p>為每個沙盒獨立設定斷網、僅外網、VPN 通道、區域網路橋接或自訂 NAT。支援指定本機 VPN 網路卡轉發全部流量，執行中即時切換，斷線自動封鎖；共用資料夾與臨時掛載支援執行中即時卸載，剪貼簿與監視原則皆依沙盒獨立生效。</p>
     </td>
     <td width="50%" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-templates-dark.png">
         <img src="docs/images/feature-templates-light.png" alt="Sandvisor 可重複使用的軟體範本與快照管理">
       </picture>
-      <p><strong>高度可自訂範本與快照保存</strong></p>
-      <p>匯入一次 Windows 11 ISO 即可共用同一基礎磁碟建立可複用軟體範本。每個沙盒的網路、裝置、共用資料夾及 CPU 與記憶體皆可獨立自訂，隨時保存快照或休眠狀態，一鍵還原或續接工作。</p>
+      <p><strong>可自訂範本、內建軟體商店與快照保存</strong></p>
+      <p>匯入一次 Windows 11 ISO 即可共用同一基礎磁碟建立可重複使用的軟體範本，並透過內建軟體商店以 WinGet 一鍵安裝、檢視與更新常用軟體。每個沙盒的網路、裝置、共用資料夾及 CPU 與記憶體皆可獨立自訂，隨時保存快照或休眠狀態，一鍵還原或接續工作。</p>
     </td>
   </tr>
 </table>
@@ -95,16 +95,16 @@
 | 用完自動清除與持久工作區雙模式 | ✅ | ⚠️⁴ | ✅ | ⚠️⁵ |
 | 右鍵選單與拖曳一鍵啟動 | ✅ | ❌ | ✅ | ❌ |
 | 帶隔離邊框的原生桌面視窗 | ✅ | ❌ | ✅ | ⚠️⁶ |
-| 輕量化系統匣快速控制與低閒置資源耗用 | ✅ | ❌ | ✅ | ❌ |
 | 隔離 GPU 硬體加速與多顯示卡選擇 | ✅ | ⚠️⁷ | ❌ | ⚠️⁸ |
 | 即時行為監視與互動式關聯圖 | ✅ | ❌ | ❌ | ❌ |
 | 關機磁碟變更複查與安全衍生物提取 | ✅ | ❌ | ⚠️⁹ | ❌ |
-| 斷網 / 僅連外網 / 區域網路橋接 / 自訂網路 | ✅ | ⚠️¹⁰ | ⚠️¹¹ | ✅ |
+| 斷網 / 僅外網 / 區域網路橋接 / 自訂網路 | ✅ | ⚠️¹⁰ | ⚠️¹¹ | ✅ |
 | 指定本機 VPN 網路卡轉發與斷線封鎖 | ✅ | ❌ | ⚠️¹² | ❌ |
 | 單一沙盒共用資料夾、剪貼簿與執行中即時調整 | ✅ | ⚠️¹³ | ⚠️¹⁴ | ⚠️¹⁵ |
 | 可重複使用軟體範本與共用基礎系統 | ✅ | ❌ | ❌ | ⚠️¹⁶ |
+| 範本內建軟體商店與一鍵應用程式更新 | ✅ | ❌ | ❌ | ❌ |
 | 磁碟快照與休眠狀態保存 | ✅ | ❌ | ❌ | ✅ |
-| 免系統管理員日常執行與多使用者隔離 | ✅ | ✅ | ✅ | ⚠️¹⁷ |
+| 腳本化 CLI、無介面執行與 AI 圖形介面自動化 | ✅ | ❌ | ⚠️¹⁷ | ⚠️¹⁸ |
 
 ¹ Windows Sandbox 執行精簡版系統映像檔，缺少 Microsoft Store 與多項系統選用元件，且關閉後所有已安裝的驅動程式與系統變更都會清除。<br>
 ² Hyper-V 僅支援 Windows 11 專業版以上版本，VMware 等第三方虛擬機則支援家用版。<br>
@@ -119,10 +119,11 @@
 ¹¹ Sandboxie-Plus 在本機現有網路上依規則過濾連線，未提供獨立的隔離網路環境。<br>
 ¹² Sandboxie-Plus 僅在個別應用程式層級繫結網路卡，繞過一般網路連線方式的程式仍可能外洩，且缺少整機層級的斷線封鎖。<br>
 ¹³ Windows Sandbox 僅支援單一臨時工作階段且剪貼簿僅能整體開關（無單向隔離）；執行中調整（僅限 Windows 11 24H2 以上）亦僅涵蓋基本共用資料夾與影音裝置，不支援即時調整網路、VPN 與監視原則。<br>
-¹⁴ Sandboxie-Plus 透過本機檔案與存取規則控制資料夾與剪貼簿，缺少完整的獨立週邊與環境隔離。<br>
+¹⁴ Sandboxie-Plus 透過本機檔案與存取規則控制資料夾與剪貼簿，缺少完整的獨立周邊與環境隔離。<br>
 ¹⁵ 傳統虛擬機支援共用資料夾與剪貼簿，但切換網路隔離、VPN 轉發或裝置權限通常需要重新設定甚至重新啟動。<br>
 ¹⁶ 傳統虛擬機支援自建範本，但需要手動維護基礎系統映像檔並逐一管理更新。<br>
-¹⁷ 傳統虛擬機管理通常需要系統管理員或特定群組權限，也缺少針對同一台電腦多帳戶的自動依使用者沙盒隔離。
+¹⁷ Sandboxie-Plus 僅提供基礎命令列啟動參數，不包含無介面虛擬機命令執行、結構化 JSON 輸出或內建圖形介面自動化。<br>
+¹⁸ 傳統虛擬機提供基礎生命週期管理命令，但無介面腳本執行、雙向檔案傳輸以及圖形介面或 AI 自動化需搭配第三方工具並手動設定。
 
 ## 系統需求
 
@@ -136,16 +137,16 @@
 
 ## 命令列與 AI Agent Skills
 
-`sandvisor`（同時相容舊命令 `sandvisor-cli`）提供 Native AOT 命令列工具，完整涵蓋沙盒、無介面命令執行（`exec`、`sandbox job`）、雙向檔案複製（`cp`）、多沙盒圖形介面檢查與互動自動化（`gui`）、快照、網路隔離、行為遙測、範本、基礎映像檔、設定與診斷匯出，支援結構化 `--json` 輸出、標準結束代碼與 Windows UAC 權限對齊：
+`sandvisor`（同時相容舊命令 `sandvisor-cli`）提供 Native AOT 命令列工具，涵蓋沙盒、無介面命令執行（`exec`、`sandbox job`）、雙向檔案複製（`cp`）、多沙盒圖形介面與沙盒內 UAC 自動化（`gui`、`gui uac`）、快照、網路隔離、行為遙測、範本、基礎映像檔、設定與診斷匯出。所有命令皆支援結構化 `--json` 輸出、標準結束代碼與 Windows UAC 權限對齊，也可以直接在桌面應用程式的 **設定 → 整合** 一鍵安裝內建 AI Agent 技能：
 
 ```powershell
 # 檢視服務狀態與執行中的沙盒
 sandvisor status --json
 
-# 在自動清理的暫時沙盒中無介面直接執行命令（無需 GUI/RDP）
+# 在自動清除的暫時沙盒中無介面直接執行命令（無需 GUI/RDP）
 sandvisor exec --ephemeral --network air-gapped --json -- whoami /groups
 
-# 在執行中的沙盒內檢查並操作圖形介面應用程式（原生 RAIL 視窗同步可見，不搶占本機鍵鼠）
+# 在執行中的沙盒內檢查並操作圖形介面應用程式（原生 RAIL 視窗同步可見，不干擾本機鍵盤與滑鼠）
 sandvisor gui snapshot Dev-Box --annotate --screenshot .\ui.png --overwrite --json
 sandvisor gui click Dev-Box --ref e12 --snapshot-id snap-1 --json
 
@@ -175,9 +176,9 @@ sandvisor skill install --detected
 
 如需私密回報安全性漏洞，請參閱 [安全性原則](SECURITY.md)。
 
-## 第三方開源授權
+## 第三方授權條款
 
-本專案使用的第三方開源元件及其授權聲明詳列於 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)。
+本專案使用的第三方開放原始碼元件及其授權聲明詳列於 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)。
 
 ## 授權條款
 

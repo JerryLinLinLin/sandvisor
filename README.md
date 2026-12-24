@@ -78,8 +78,8 @@
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-templates-dark.png">
         <img src="docs/images/feature-templates-light.png" alt="Sandvisor reusable software templates and snapshot management">
       </picture>
-      <p><strong>Customizable Templates &amp; Snapshots</strong></p>
-      <p>Import a Windows 11 ISO once to build reusable software templates sharing one base disk. Customize each sandbox's network, devices, shared folders, CPU, and memory independently. Save snapshots or hibernation states anytime to roll back changes or resume work.</p>
+      <p><strong>Customizable Templates, Software Store &amp; Snapshots</strong></p>
+      <p>Import a Windows 11 ISO once to build reusable software templates sharing one base disk. Use the built-in Software Store to install, track, and update common apps via WinGet in one click. Customize each sandbox's network, devices, shared folders, CPU, and memory independently, and save snapshots or hibernation states anytime.</p>
     </td>
   </tr>
 </table>
@@ -95,7 +95,6 @@
 | Auto-clean ephemeral & persistent modes | ✅ | ⚠️⁴ | ✅ | ⚠️⁵ |
 | One-click right-click & drag-and-drop launch | ✅ | ❌ | ✅ | ❌ |
 | Native desktop windows with isolation borders | ✅ | ❌ | ✅ | ⚠️⁶ |
-| Lightweight tray controls & low idle footprint | ✅ | ❌ | ✅ | ❌ |
 | Isolated GPU acceleration & multi-GPU selection | ✅ | ⚠️⁷ | ❌ | ⚠️⁸ |
 | Real-time behavior monitoring & interactive trace graph | ✅ | ❌ | ❌ | ❌ |
 | Post-shutdown disk change review & safe artifact extraction | ✅ | ❌ | ⚠️⁹ | ❌ |
@@ -103,8 +102,9 @@
 | Host VPN adapter routing & automatic kill switch | ✅ | ❌ | ⚠️¹² | ❌ |
 | Per-sandbox shared folders, clipboard & live controls | ✅ | ⚠️¹³ | ⚠️¹⁴ | ⚠️¹⁵ |
 | Reusable software templates & shared base OS | ✅ | ❌ | ❌ | ⚠️¹⁶ |
+| Built-in Software Store & one-click template app updates | ✅ | ❌ | ❌ | ❌ |
 | Disk snapshots & hibernation saved states | ✅ | ❌ | ❌ | ✅ |
-| Non-admin daily use & multi-user isolation | ✅ | ✅ | ✅ | ⚠️¹⁷ |
+| Scriptable CLI, headless runs & AI GUI automation | ✅ | ❌ | ⚠️¹⁷ | ⚠️¹⁸ |
 
 ¹ Windows Sandbox runs a stripped-down Windows image missing Microsoft Store and optional system components, and discards all installed drivers and OS changes once closed.<br>
 ² Hyper-V requires Windows 11 Pro or higher, while third-party hypervisors such as VMware run on Home.<br>
@@ -122,7 +122,8 @@
 ¹⁴ Sandboxie-Plus controls folder and clipboard access through rules on your host OS, without full peripheral and environment isolation.<br>
 ¹⁵ Full VMs support shared folders and clipboard, while changing network isolation, VPN routing, or device access typically requires manual reconfiguration or a restart.<br>
 ¹⁶ Full VMs support reusable templates, though base OS images must be prepared and maintained manually.<br>
-¹⁷ Full VM management typically requires administrator or specialized group permissions and lacks automatic per-user sandbox isolation across shared PC accounts.
+¹⁷ Sandboxie-Plus provides basic command-line launch flags without headless VM execution, structured JSON output, or built-in GUI automation.<br>
+¹⁸ Full VMs expose VM lifecycle commands, while headless execution, file transfer, and GUI or AI automation require third-party guest tooling and manual setup.
 
 ## System Requirements
 
@@ -136,7 +137,7 @@
 
 ## CLI & AI Agent Skills
 
-`sandvisor` (legacy alias: `sandvisor-cli`) provides scriptable, Native AOT control over sandboxes, headless command execution (`exec`, `sandbox job`), bidirectional file copy (`cp`), multi-sandbox GUI inspection and automation (`gui`), snapshots, networking, behavior telemetry, templates, base images, settings, and diagnostics with structured `--json` output, deterministic exit codes, and Windows UAC privilege alignment:
+`sandvisor` (legacy alias: `sandvisor-cli`) provides scriptable Native AOT control over sandboxes, headless execution (`exec`, `sandbox job`), bidirectional file copy (`cp`), multi-sandbox GUI and guest UAC automation (`gui`, `gui uac`), snapshots, networking, telemetry, templates, base images, settings, and diagnostics. Every command supports structured `--json` output, deterministic exit codes, and Windows UAC privilege alignment, and you can also install the built-in AI agent skill in one click from **Settings → Integrations**:
 
 ```powershell
 # Inspect service health and running sandboxes
