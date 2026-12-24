@@ -6,6 +6,16 @@
              x:Class="Sandvisor.App.Views.ActivityView"
              x:DataType="vm:ActivityViewModel">
 
+  <UserControl.Styles>
+    <Style Selector="TextBlock.ActivityDayHeader">
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="FontWeight" Value="Medium" />
+      <Setter Property="Foreground" Value="{DynamicResource InkMutedBrush}" />
+      <Setter Property="Margin" Value="8,14,0,6" />
+      <Setter Property="IsHitTestVisible" Value="False" />
+    </Style>
+  </UserControl.Styles>
+
   <Grid ColumnDefinitions="*,Auto"
         VerticalAlignment="Stretch"
         HorizontalAlignment="Stretch">
@@ -52,7 +62,7 @@
         </StackPanel>
       </Grid>
 
-      <!-- CONTENT: EMPTY STATE OR VIRTUALIZED TIMELINE -->
+      <!-- CONTENT: EMPTY STATE OR VIRTUALIZED TIMELINE + TAIL LOADER -->
       <Panel Grid.Row="1">
         <!-- EMPTY STATE -->
         <TextBlock Text="{Binding ActivityEmpty, Source={x:Static loc:Loc.Instance}}"
@@ -64,10 +74,11 @@
                    IsVisible="{Binding HasNoEntries}" />
 
         <!-- ICON-LED VIRTUALIZED ACTIVITY FEED -->
-        <Border Classes="FlatListHeader"
-                IsVisible="{Binding HasEntries}"
-                VerticalAlignment="Stretch">
+        <Grid RowDefinitions="*,Auto"
+              IsVisible="{Binding HasEntries}"
+              VerticalAlignment="Stretch">
           <ListBox x:Name="ActivityListBox"
+                   Grid.Row="0"
                    Classes="VirtualizedFlatList"
                    ItemsSource="{Binding VisibleEntries}"
                    SelectionMode="Single"
@@ -83,48 +94,105 @@
             </ListBox.ItemsPanel>
             <ListBox.ItemTemplate>
               <DataTemplate x:DataType="vm:ActivityTimelineItemViewModel">
-                <Border Classes="FlatRow ActivityRow"
-                        Classes.Selected="{Binding IsSelected}"
-                        PointerPressed="OnActivityRowPointerPressed">
-                  <Grid ColumnDefinitions="36,*,Auto">
-                    <!-- Col 0: Status-Fused Category Icon (Scheme B Orbit Ring) -->
-                    <controls:StatusIcon Grid.Column="0"
-                                         Kind="{Binding CategoryIcon}"
-                                         State="{Binding IconState}"
-                                         HorizontalAlignment="Left"
-                                         VerticalAlignment="Center"
-                                         ToolTip.Tip="{Binding CategoryLabel}" />
+                <StackPanel Spacing="0">
+                  <TextBlock Classes="ActivityDayHeader"
+                             Text="{Binding DayHeaderText}"
+                             IsVisible="{Binding ShowDayHeader}" />
 
-                    <!-- Col 1: Strictly Left-Aligned Title + Quiet Detail -->
-                    <StackPanel Grid.Column="1"
-                                Spacing="2"
-                                Margin="2,0,16,0"
-                                VerticalAlignment="Center">
-                      <TextBlock Text="{Binding Title}"
-                                 FontSize="13.5"
-                                 FontWeight="Medium"
-                                 TextWrapping="Wrap" />
+                  <Border Height="1"
+                          Background="{DynamicResource LineBrush}"
+                          IsHitTestVisible="False"
+                          IsVisible="{Binding ShowTopDivider}" />
 
-                      <TextBlock Text="{Binding Detail}"
-                                 FontSize="12"
+                  <Border Classes="FlatRow ActivityRow"
+                          Classes.Selected="{Binding IsSelected}"
+                          PointerPressed="OnActivityRowPointerPressed">
+                    <Grid ColumnDefinitions="36,*,Auto">
+                      <!-- Col 0: Status-Fused Category Icon (Scheme B Orbit Ring) -->
+                      <controls:StatusIcon Grid.Column="0"
+                                           Kind="{Binding CategoryIcon}"
+                                           State="{Binding IconState}"
+                                           HorizontalAlignment="Left"
+                                           VerticalAlignment="Center"
+                                           ToolTip.Tip="{Binding CategoryLabel}" />
+
+                      <!-- Col 1: Strictly Left-Aligned Title + Quiet Detail -->
+                      <StackPanel Grid.Column="1"
+                                  Spacing="2"
+                                  Margin="2,0,16,0"
+                                  VerticalAlignment="Center">
+                        <TextBlock Text="{Binding Title}"
+                                   FontSize="13.5"
+                                   FontWeight="Medium"
+                                   TextWrapping="Wrap" />
+
+                        <TextBlock Text="{Binding Detail}"
+                                   FontSize="12"
+                                   Foreground="{DynamicResource InkMutedBrush}"
+                                   TextWrapping="Wrap"
+                                   IsVisible="{Binding HasDetail}" />
+                      </StackPanel>
+
+                      <!-- Col 2: Right-Aligned Monospace Timestamp -->
+                      <TextBlock Grid.Column="2"
+                                 Text="{Binding LocalTimeText}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="11.5"
                                  Foreground="{DynamicResource InkMutedBrush}"
-                                 TextWrapping="Wrap"
-                                 IsVisible="{Binding HasDetail}" />
-                    </StackPanel>
-
-                    <!-- Col 2: Right-Aligned Monospace Timestamp -->
-                    <TextBlock Grid.Column="2"
-                               Text="{Binding LocalTimeText}"
-                               FontFamily="{StaticResource MonoFontFamily}"
-                               FontSize="11.5"
-                               Foreground="{DynamicResource InkMutedBrush}"
-                               VerticalAlignment="Center" />
-                  </Grid>
-                </Border>
+                                 VerticalAlignment="Center" />
+                    </Grid>
+                  </Border>
+                </StackPanel>
               </DataTemplate>
             </ListBox.ItemTemplate>
           </ListBox>
-        </Border>
+
+          <!-- QUIET AUTO-LAZY-LOAD TAIL STATUS (OUTSIDE VIRTUALIZING LIST) -->
+          <Border x:Name="ActivityLazyLoadFooter"
+                  Grid.Row="1"
+                  IsVisible="{Binding ShowFooterBar}"
+                  Padding="0,10,0,0">
+            <Panel HorizontalAlignment="Center">
+              <StackPanel Orientation="Horizontal"
+                          Spacing="8"
+                          VerticalAlignment="Center"
+                          IsVisible="{Binding IsLoadingMoreOlder}">
+                <Panel Width="13" Height="13" VerticalAlignment="Center">
+                  <Ellipse Width="13"
+                           Height="13"
+                           Stroke="{DynamicResource LineStrongBrush}"
+                           StrokeThickness="1.7" />
+                  <Arc Classes="OnboardingSpinner"
+                       Width="13"
+                       Height="13"
+                       StartAngle="0"
+                       SweepAngle="105"
+                       Stroke="{DynamicResource AccentTextBrush}"
+                       StrokeThickness="1.7"
+                       StrokeLineCap="Round" />
+                </Panel>
+                <TextBlock Text="{Binding ActivityLoadingMore, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="12"
+                           Foreground="{DynamicResource InkMutedBrush}"
+                           VerticalAlignment="Center" />
+              </StackPanel>
+
+              <StackPanel Orientation="Horizontal"
+                          Spacing="8"
+                          VerticalAlignment="Center"
+                          IsVisible="{Binding LoadMoreFailed}">
+                <TextBlock Text="{Binding ActivityLoadMoreFailed, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="12"
+                           Foreground="{DynamicResource InkMutedBrush}"
+                           VerticalAlignment="Center" />
+                <Button x:Name="ActivityLoadMoreRetryButton"
+                        Classes="BtnQuietLink"
+                        Command="{Binding RetryLoadMoreCommand}"
+                        Content="{Binding ActivityLoadMoreRetry, Source={x:Static loc:Loc.Instance}}" />
+              </StackPanel>
+            </Panel>
+          </Border>
+        </Grid>
       </Panel>
     </Grid>
 

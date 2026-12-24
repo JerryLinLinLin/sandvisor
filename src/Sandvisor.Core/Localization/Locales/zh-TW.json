@@ -257,6 +257,7 @@
   "Activity.ServiceReadyDetail": "{0} 個範本，{1} 個沙盒",
   "Activity.ServiceUpdated": "已更新至 {0}",
   "Activity.ServiceUpdatedDetail": "從 {0} 升級至 {1}",
+  "Activity.InterruptedByServiceRestart": "操作因背景服務重新啟動而中斷",
   "Activity.CommandFailed": "操作失敗（{0}）",
   "Activity.StandbyClaimed": "已啟動快速啟動（{0}）",
   "Activity.StandbyClaimedDetail": "正在背景準備下一個待命沙盒",

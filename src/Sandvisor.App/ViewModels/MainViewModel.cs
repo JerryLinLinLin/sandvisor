@@ -1419,7 +1419,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     partial void OnHasAdminAccessChanged(bool value)
     {
         Sandboxes.ShowAdminViewButton = ShowAdminViewButton;
-        Activity.ResetServiceWatermark();
+        Activity.ClearServiceEntriesOnAccessChange();
     }
 
     partial void OnHasOtherUsersResourcesChanged(bool value)
@@ -5538,7 +5538,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     message,
                     templateId,
                     titleKey: "AppActivity.SessionError",
-                    titleArgs: [templateName]);
+                    titleArgs: [templateName],
+                    detailKey: "RailErr.DisconnectedUnexpectedly",
+                    detailArgs: [disconnectReason.ToString(System.Globalization.CultureInfo.InvariantCulture)]);
                 ShowToast(templateName, message, isError: true);
                 return;
             }
@@ -5585,7 +5587,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 message,
                 sandboxId,
                 titleKey: "AppActivity.SessionError",
-                titleArgs: [sandboxId]);
+                titleArgs: [sandboxId],
+                detailKey: "RailErr.DisconnectedUnexpectedly",
+                detailArgs: [disconnectReason.ToString(System.Globalization.CultureInfo.InvariantCulture)]);
             ShowToast(sandboxId, message, isError: true);
         }
     }

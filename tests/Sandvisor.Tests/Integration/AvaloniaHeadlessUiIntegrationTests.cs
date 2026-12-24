@@ -13717,7 +13717,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.True(searchHeader.IsEffectivelyVisible);
             Assert.False(emptyState.IsEffectivelyVisible);
             Assert.False(viewModel.Settings.HasSearchQuery);
-            Assert.Equal(32, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(33, viewModel.Settings.Search.MatchCount);
 
             if (!string.IsNullOrWhiteSpace(captureDir))
             {
@@ -13823,7 +13823,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             PumpUi(window);
             Assert.False(viewModel.Settings.HasSearchQuery);
             Assert.False(emptyState.IsEffectivelyVisible);
-            Assert.Equal(32, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(33, viewModel.Settings.Search.MatchCount);
             Assert.True(viewModel.Settings.Search.IsGeneralFirstVisible);
 
             // Ctrl+F focuses the search input cleanly.
@@ -16301,7 +16301,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(32, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(33, viewModel.Settings.Search.MatchCount);
 
             // 3. Privacy Policy button opens exact Policy 10.5.1 repository PRIVACY.md URL.
             string? openedUrl = null;
@@ -18592,7 +18592,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(32, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(33, viewModel.Settings.Search.MatchCount);
 
             // 3. Direct "Update all (1)" updates outdated Antigravity in place and shows a properly formatted Status Toast.
             await viewModel.Settings.UpdateAllAgentSkillsCommand.ExecuteAsync(null);
@@ -19395,6 +19395,385 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 window.AllowExit = true;
                 window.Close();
             }
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task SettingsAndActivitySingleLineMaxActivityCapDayGroupingScrollLazyLoadAndAccessChangeScrub()
+    {
+        DateTimeOffset now = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        DateTimeOffset yesterday = now.AddDays(-1);
+        DateTimeOffset olderDay = now.AddDays(-3);
+
+        // Seed 24 paginated historical entries across Today, Yesterday, and 3 days ago + 1 pinned active op.
+        var allServerEntries = new List<ActivityLogEntry>
+        {
+            new(
+                Id: 200,
+                TimestampUtc: now,
+                Category: ActivityCategory.Sandbox,
+                Severity: ActivitySeverity.InProgress,
+                Title: "正在运行持久沙盒“ReverseLab”",
+                Detail: "已挂载实时共享目录，行为监视运行中",
+                TargetId: "sb-reverselab-04",
+                IsInProgress: true,
+                DiagnosticTrace: "vmId=8f2a91c0\nnetwork=InternetOnly"),
+            new(
+                Id: 199,
+                TimestampUtc: now.AddMinutes(-12),
+                Category: ActivityCategory.Standby,
+                Severity: ActivitySeverity.Success,
+                Title: "后台快速启动环境已就绪",
+                Detail: "模板“Windows 11 默认环境”已完成预热",
+                TargetId: "tpl-win11-default"),
+            new(
+                Id: 198,
+                TimestampUtc: now.AddMinutes(-35),
+                Category: ActivityCategory.Network,
+                Severity: ActivitySeverity.Warning,
+                Title: "VPN 隧道适配器状态变更，已自动重连",
+                Detail: "宿主机网关切换，沙盒流量未中断",
+                TargetId: "sb-reverselab-04"),
+            new(
+                Id: 197,
+                TimestampUtc: yesterday,
+                Category: ActivityCategory.Template,
+                Severity: ActivitySeverity.Success,
+                Title: "软件模板“DevTools-2026”已完成并锁定",
+                Detail: "已生成只读父磁盘",
+                TargetId: "tpl-devtools-26"),
+            new(
+                Id: 196,
+                TimestampUtc: yesterday.AddHours(-2),
+                Category: ActivityCategory.Sandbox,
+                Severity: ActivitySeverity.Error,
+                Title: "无法连接“Temp-Installer”的沙盒显示",
+                Detail: "显示通道初始化超时",
+                TargetId: "sb-temp-9102",
+                TitleKey: "AppActivity.DisplayConnectionFailed",
+                TitleArgs: ["Temp-Installer"]),
+            new(
+                Id: 195,
+                TimestampUtc: olderDay,
+                Category: ActivityCategory.System,
+                Severity: ActivitySeverity.Success,
+                Title: "已更新至 v1.7.0",
+                Detail: "从 v1.6.2 升级至 v1.7.0",
+                TargetId: "SandvisorService",
+                TitleKey: "Activity.ServiceUpdated",
+                TitleArgs: ["v1.7.0"],
+                DetailKey: "Activity.ServiceUpdatedDetail",
+                DetailArgs: ["v1.6.2", "v1.7.0"]),
+        };
+
+        for (int i = 0; i < 18; i++)
+        {
+            allServerEntries.Add(new ActivityLogEntry(
+                Id: 190 - i,
+                TimestampUtc: olderDay.AddMinutes(-(i + 1) * 5),
+                Category: ActivityCategory.Sandbox,
+                Severity: ActivitySeverity.Info,
+                Title: $"历史隔离会话 #{190 - i}",
+                Detail: "一次性沙盒退出后已自动清理",
+                TargetId: $"sb-old-{190 - i}"));
+        }
+
+        const int page1Count = 12;
+        long serverRevision = 10;
+        int tailPageRequests = 0;
+        bool activeOpUpdated = false;
+        ActivityLogEntry? updatedOpDelta = null;
+        bool forceResetResponse = false;
+        TaskCompletionSource<IpcResponse?>? pendingTailPageTcs = null;
+        TaskCompletionSource<IpcResponse?>? pendingClearTcs = null;
+
+        SandvisorStateDocument seedState = CreateSeedState(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        SandvisorStateDocument state = seedState with
+        {
+            Settings = seedState.Settings with
+            {
+                OnboardingCompleted = true,
+                MaxActivityStorageMb = 1024,
+            },
+        };
+
+        var backend = new RecordingBackendClient(state)
+        {
+            HasAdminAccess = true,
+            CustomHandler = (req, _) =>
+            {
+                if (req.Command == IpcCommands.ClearActivityLog && pendingClearTcs is not null)
+                {
+                    return pendingClearTcs.Task;
+                }
+
+                if (req.Command == IpcCommands.GetActivityLog)
+                {
+                    if (req.BeforeActivityId.HasValue && req.BeforeActivityTimestampUtcMs.HasValue)
+                    {
+                        tailPageRequests++;
+                        if (pendingTailPageTcs is not null)
+                        {
+                            return pendingTailPageTcs.Task;
+                        }
+
+                        List<ActivityLogEntry> older = allServerEntries
+                            .Where(e => !e.IsInProgress
+                                && (e.TimestampUtc.ToUnixTimeMilliseconds() < req.BeforeActivityTimestampUtcMs.Value
+                                    || (e.TimestampUtc.ToUnixTimeMilliseconds() == req.BeforeActivityTimestampUtcMs.Value
+                                        && e.Id < req.BeforeActivityId.Value)))
+                            .ToList();
+                        return Task.FromResult<IpcResponse?>(new IpcResponse(
+                            req.RequestId,
+                            Success: true,
+                            ActivityEntries: older,
+                            HasMoreActivityEntries: false,
+                            LatestActivityRevision: serverRevision));
+                    }
+
+                    if (req.AfterActivityRevision.HasValue)
+                    {
+                        if (forceResetResponse)
+                        {
+                            return Task.FromResult<IpcResponse?>(new IpcResponse(
+                                req.RequestId,
+                                Success: true,
+                                ActivityEntries: [allServerEntries[0]],
+                                HasMoreActivityEntries: false,
+                                LatestActivityRevision: serverRevision,
+                                ActivityResetRequired: true));
+                        }
+
+                        if (activeOpUpdated && req.AfterActivityRevision.Value < serverRevision && updatedOpDelta is not null)
+                        {
+                            return Task.FromResult<IpcResponse?>(new IpcResponse(
+                                req.RequestId,
+                                Success: true,
+                                ActivityEntries: [updatedOpDelta],
+                                HasMoreActivityEntries: false,
+                                LatestActivityRevision: serverRevision));
+                        }
+
+                        return Task.FromResult<IpcResponse?>(new IpcResponse(
+                            req.RequestId,
+                            Success: true,
+                            ActivityEntries: [],
+                            HasMoreActivityEntries: false,
+                            LatestActivityRevision: serverRevision));
+                    }
+
+                    List<ActivityLogEntry> page1 = allServerEntries.Take(page1Count).ToList();
+                    return Task.FromResult<IpcResponse?>(new IpcResponse(
+                        req.RequestId,
+                        Success: true,
+                        ActivityEntries: page1,
+                        HasMoreActivityEntries: allServerEntries.Count > page1Count,
+                        LatestActivityRevision: serverRevision));
+                }
+
+                return Task.FromResult<IpcResponse?>(null);
+            },
+        };
+
+        using var rail = new RecordingRailSessionController();
+        var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+
+        string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        try
+        {
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // 1. Settings -> Logging & Diagnostics: single-line Max Activity History row (default 1 GB, zero subtitle).
+            viewModel.NavigateSettingsCommand.Execute(null);
+            PumpUi(window);
+
+            SettingsView settingsView = FindSingleDescendant<SettingsView>(window);
+            ScrollViewer settingsScroll = Assert.IsType<ScrollViewer>(settingsView.FindControl<ScrollViewer>("SettingsScrollViewer"));
+            ComboBox maxActivityCombo = Assert.IsType<ComboBox>(settingsView.FindControl<ComboBox>("MaxActivityStorageComboBox"));
+
+            Assert.Equal(1024, viewModel.Settings.SelectedMaxActivityStorage?.ValueMb);
+            Assert.Equal("1 GB", viewModel.Settings.SelectedMaxActivityStorage?.Label);
+
+            // Verify zero subtitle on the MaxActivityStorage row (left column contains only the single PropKey label).
+            Grid maxActivityRowGrid = Assert.IsType<Grid>(maxActivityCombo.Parent);
+            StackPanel leftLabelPanel = Assert.IsType<StackPanel>(maxActivityRowGrid.Children[0]);
+            Assert.Single(leftLabelPanel.Children.OfType<TextBlock>());
+
+            // Settings search indexes Max Activity History cleanly across languages.
+            viewModel.Settings.SearchQuery = "活动记录";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowSectionDiagnostics);
+            Assert.True(viewModel.Settings.Search.ShowMaxActivityStorage);
+
+            viewModel.Settings.ClearSearchCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(33, viewModel.Settings.Search.MatchCount);
+
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                // Scroll directly to Logging & Diagnostics section for crisp review screenshots.
+                settingsScroll.Offset = new Vector(0, 1400);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "ui-activity-settings-zh-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "ui-activity-settings-zh-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+            }
+
+            // Selecting a new cap auto-saves MaxActivityStorageMb via UpdateSettings.
+            viewModel.Settings.SelectedMaxActivityStorage = viewModel.Settings.ActivityStorageQuotaOptions.Single(o => o.ValueMb == 512);
+            await WaitForConditionAsync(
+                () => backend.SentRequests.Any(r => r.Command == IpcCommands.UpdateSettings && r.Settings?.MaxActivityStorageMb == 512),
+                window);
+
+            // 2. Navigate to Activity: verify pinned active task has NO day header, completed rows group by day.
+            viewModel.NavigateActivityCommand.Execute(null);
+            await viewModel.Activity.RefreshFromServiceAsync();
+            PumpUi(window);
+
+            Assert.Equal(page1Count, viewModel.Activity.VisibleEntries.Count);
+            Assert.True(viewModel.Activity.HasMoreOlder);
+            Assert.False(viewModel.Activity.VisibleEntries[0].ShowDayHeader); // Pinned active op
+            Assert.True(viewModel.Activity.VisibleEntries[1].ShowDayHeader);
+            Assert.Equal(Loc.Instance.ActivityDayToday, viewModel.Activity.VisibleEntries[1].DayHeaderText);
+            Assert.Contains(viewModel.Activity.VisibleEntries, e => e.ShowDayHeader && e.DayHeaderText == Loc.Instance.ActivityDayYesterday);
+
+            // Full-date clipboard export includes yyyy-MM-dd.
+            string clipText = viewModel.Activity.FormatTimelineForClipboard();
+            Assert.Contains(now.ToLocalTime().ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture), clipText, StringComparison.Ordinal);
+
+            // Select active op (opening the 360px detail drawer) and capture Activity screenshots in Light & Dark.
+            viewModel.Activity.SelectEntryCommand.Execute(viewModel.Activity.VisibleEntries[0]);
+            PumpUi(window);
+            Assert.True(viewModel.Activity.HasSelectedEntry);
+
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                CaptureIfRequested(window, captureDir, "ui-activity-timeline-zh-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "ui-activity-timeline-zh-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                window.Width = 820;
+                window.Height = 560;
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "ui-activity-timeline-compact-light.png", minWidth: 800, minHeight: 540);
+                window.Width = 1160;
+                window.Height = 700;
+                PumpUi(window);
+            }
+
+            // 3. Scroll down near bottom of ActivityListBox -> triggers automatic scroll lazy load!
+            ActivityView activityView = FindSingleDescendant<ActivityView>(window);
+            ListBox activityListBox = Assert.IsType<ListBox>(activityView.FindControl<ListBox>("ActivityListBox"));
+            ScrollViewer activityScroll = activityListBox.Scroll as ScrollViewer
+                ?? activityListBox.GetVisualDescendants().OfType<ScrollViewer>().First();
+
+            double bottomOffset = Math.Max(0, activityScroll.Extent.Height - activityScroll.Viewport.Height);
+            Assert.True(bottomOffset > 0, "Activity list must be scrollable to test scroll-triggered lazy load.");
+            activityScroll.Offset = new Vector(0, bottomOffset);
+            await WaitForConditionAsync(
+                () => tailPageRequests >= 1 && viewModel.Activity.VisibleEntries.Count == allServerEntries.Count,
+                window);
+            Assert.False(viewModel.Activity.HasMoreOlder);
+
+            // 4. 4s revision delta updates active op in place WITHOUT discarding lazy-loaded Page 2 or closing the detail drawer!
+            serverRevision = 11;
+            activeOpUpdated = true;
+            updatedOpDelta = allServerEntries[0] with
+            {
+                TimestampUtc = now.AddSeconds(5),
+                Detail = "正在运行（已更新实时状态）",
+            };
+            await viewModel.Activity.RefreshFromServiceAsync();
+            PumpUi(window);
+
+            Assert.Equal(allServerEntries.Count, viewModel.Activity.VisibleEntries.Count);
+            Assert.True(viewModel.Activity.HasSelectedEntry);
+            Assert.Equal(200, viewModel.Activity.SelectedEntry!.SortKey);
+            Assert.Equal("正在运行（已更新实时状态）", viewModel.Activity.SelectedEntry.Detail);
+
+            // 5. In-flight LoadMoreOlderAsync is discarded when a ResetRequired full-page replacement completes first.
+            viewModel.Activity.ResetServiceWatermark();
+            await viewModel.Activity.RefreshFromServiceAsync();
+            PumpUi(window);
+            Assert.True(viewModel.Activity.HasMoreOlder);
+
+            pendingTailPageTcs = new TaskCompletionSource<IpcResponse?>();
+            Task staleLoadMoreTask = viewModel.Activity.LoadMoreOlderAsync();
+            Assert.True(viewModel.Activity.IsLoadingMoreOlder);
+
+            serverRevision = 20;
+            forceResetResponse = true;
+            await viewModel.Activity.RefreshFromServiceAsync();
+            PumpUi(window);
+            Assert.Single(viewModel.Activity.VisibleEntries);
+            Assert.False(viewModel.Activity.IsLoadingMoreOlder);
+
+            // Release the stale tail page -> must NOT resurrect pre-reset rows.
+            pendingTailPageTcs.SetResult(new IpcResponse(
+                "stale-tail",
+                Success: true,
+                ActivityEntries: allServerEntries.Skip(page1Count).ToList(),
+                HasMoreActivityEntries: true,
+                LatestActivityRevision: 10));
+            await staleLoadMoreTask;
+            PumpUi(window);
+            Assert.Single(viewModel.Activity.VisibleEntries);
+            Assert.False(viewModel.Activity.HasMoreOlder);
+            pendingTailPageTcs = null;
+            forceResetResponse = false;
+
+            // 6. ClearAsync completing after navigating away (ReleaseViewItems) does not repopulate VisibleEntries,
+            //    even when local client events or admin access changes arrive while Activity is unmounted.
+            pendingClearTcs = new TaskCompletionSource<IpcResponse?>();
+            Task clearTask = viewModel.Activity.ClearCommand.ExecuteAsync(null);
+            viewModel.Activity.ReleaseViewItems();
+            viewModel.Activity.RecordClientEvent(
+                ActivityCategory.Sandbox,
+                ActivitySeverity.Info,
+                "后台连接事件",
+                isInProgress: false);
+            viewModel.Activity.ClearServiceEntriesOnAccessChange();
+            PumpUi(window);
+            Assert.Empty(viewModel.Activity.VisibleEntries);
+
+            pendingClearTcs.SetResult(new IpcResponse(
+                "late-clear",
+                Success: true,
+                ActivityEntries: [allServerEntries[0]],
+                HasMoreActivityEntries: false,
+                LatestActivityRevision: 25));
+            await clearTask;
+            PumpUi(window);
+            Assert.Empty(viewModel.Activity.VisibleEntries);
+            pendingClearTcs = null;
+
+            // 7. Re-enter Activity, then revoking admin access immediately scrubs server rows & diagnostic traces.
+            await viewModel.Activity.RefreshFromServiceAsync();
+            PumpUi(window);
+            Assert.NotEmpty(viewModel.Activity.VisibleEntries);
+
+            viewModel.HasAdminAccess = false;
+            PumpUi(window);
+            Assert.Empty(viewModel.Activity.VisibleEntries);
+            Assert.False(viewModel.Activity.HasSelectedEntry);
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
         }
     }
 

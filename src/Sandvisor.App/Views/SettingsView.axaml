@@ -745,7 +745,7 @@
                               ItemsSource="{Binding TelemetryStorageQuotaOptions}"
                               SelectedItem="{Binding SelectedMaxTelemetryStorage}">
                       <ComboBox.ItemTemplate>
-                        <DataTemplate x:DataType="vm:TelemetryStorageQuotaOptionItem">
+                        <DataTemplate x:DataType="vm:StorageQuotaOptionItem">
                           <TextBlock Text="{Binding Label}" />
                         </DataTemplate>
                       </ComboBox.ItemTemplate>
@@ -851,6 +851,30 @@
                                 Content="{Binding SettingsLogLevelDebug, Source={x:Static loc:Loc.Instance}}" />
                       </StackPanel>
                     </Border>
+                  </Grid>
+                </Border>
+
+                <!-- Max Activity History Storage -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowMaxActivityStorage}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding SettingsMaxActivityStorageLabel, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <controls:InfoTip Tip="{Binding TipSettingsMaxActivityStorage, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                    <ComboBox x:Name="MaxActivityStorageComboBox"
+                              Grid.Column="1"
+                              Classes="SelectField"
+                              Width="210"
+                              ItemsSource="{Binding ActivityStorageQuotaOptions}"
+                              SelectedItem="{Binding SelectedMaxActivityStorage}">
+                      <ComboBox.ItemTemplate>
+                        <DataTemplate x:DataType="vm:StorageQuotaOptionItem">
+                          <TextBlock Text="{Binding Label}" />
+                        </DataTemplate>
+                      </ComboBox.ItemTemplate>
+                    </ComboBox>
                   </Grid>
                 </Border>
 

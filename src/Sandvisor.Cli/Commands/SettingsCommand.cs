@@ -17,6 +17,7 @@ internal static class SettingsCommand
         "log-level",
         "behavior-monitoring",
         "max-telemetry-mb",
+        "max-activity-mb",
         "template-cpu",
         "template-memory-mb",
         "template-network",
@@ -262,6 +263,10 @@ internal static class SettingsCommand
                 scope = "admin";
                 return current with { MaxTelemetryStorageMb = ParseIntRange(rawValue, 64, 16384, key) };
 
+            case "max-activity-mb":
+                scope = "admin";
+                return current with { MaxActivityStorageMb = ParseIntRange(rawValue, 64, 16384, key) };
+
             case "template-cpu":
                 scope = "admin";
                 return current with { TemplateProcessorCount = ParseIntRange(rawValue, 1, Environment.ProcessorCount, key) };
@@ -492,6 +497,7 @@ internal static class SettingsCommand
         new("log-level", s.LogLevel, "admin", true),
         new("behavior-monitoring", s.EnableBehaviorMonitoring ? "true" : "false", "admin", true),
         new("max-telemetry-mb", s.MaxTelemetryStorageMb.ToString(CultureInfo.InvariantCulture), "admin", true),
+        new("max-activity-mb", s.MaxActivityStorageMb.ToString(CultureInfo.InvariantCulture), "admin", true),
         new("template-cpu", s.TemplateProcessorCount.ToString(CultureInfo.InvariantCulture), "admin", true),
         new("template-memory-mb", s.TemplateMemoryLimitMb.ToString(CultureInfo.InvariantCulture), "admin", true),
         new("template-network", CliValueParsers.FormatNetworkModeCli(s.TemplateNetworkMode), "admin", true),

@@ -322,6 +322,10 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         SandvisorLocalizer.SetLanguage(state.Settings.UiLanguage);
         bool isDebug = DiagnosticLogPaths.IsDebugLogLevel(state.Settings.LogLevel);
         _activityLog.IsDebugEnabled = isDebug;
+        _activityLog.AttachPersistentDatabase(
+            _configStore.ActivityDirectory,
+            state.Settings.MaxActivityStorageMb,
+            _logger);
         _onDebugLogLevelChanged?.Invoke(isDebug);
         _runtimeCoordinator.SetDebugLoggingEnabled(isDebug);
         _runtimeCoordinator.SetDefaultBehaviorMonitoringEnabled(state.Settings.EnableBehaviorMonitoring);
@@ -456,7 +460,9 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             }
 
             bool isPassivePollCommand = IsPassiveReadOnlyCommand(command);
-            bool isAdmin = _adminLeases.IsEffectiveAdmin(caller, touchLease: !isPassivePollCommand);
+            bool isNonLeaseTouchingCommand = isPassivePollCommand
+                || string.Equals(normalizedCommand, "RECORDCLIENTACTIVITY", StringComparison.Ordinal);
+            bool isAdmin = _adminLeases.IsEffectiveAdmin(caller, touchLease: !isNonLeaseTouchingCommand);
 
             if (!IsHostEnvironmentReady && IsVirtualizationRequiredCommand(normalizedCommand))
             {
@@ -558,15 +564,12 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 "ENUMERATEHOSTVPNADAPTERS" =>
                     HandleEnumerateHostVpnAdapters(requestId),
                 "GETACTIVITYLOG" =>
-                    new IpcResponse(
-                        RequestId: requestId,
-                        Success: true,
-                        ActivityEntries: _activityLog.GetSnapshot(
-                            request.AfterActivityId,
-                            filterCallerSid: isAdmin ? null : (caller.Sid ?? string.Empty))),
+                    HandleGetActivityLog(requestId, request, caller, isAdmin),
                 "CLEARACTIVITYLOG" => isAdmin
                     ? HandleClearActivityLog(requestId)
                     : ElevationRequiredResponse(requestId),
+                "RECORDCLIENTACTIVITY" =>
+                    HandleRecordClientActivity(requestId, request.RecordClientActivity, caller),
                 "EXPORTDIAGNOSTICS" => isAdmin
                     ? await HandleExportDiagnosticsAsync(requestId, request.Path, caller, cancellationToken).ConfigureAwait(false)
                     : ElevationRequiredResponse(requestId),
@@ -600,7 +603,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                     ErrorMessage: SandvisorLocalizer.Format("ServiceErr.UnsupportedCommand", command)),
             };
 
-            if (!isPassivePollCommand && response.Success)
+            if (!isNonLeaseTouchingCommand && response.Success)
             {
                 InvalidateVhdxSizeCache();
             }
@@ -715,6 +718,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         await _warmStandbyPool.DisposeAsync().ConfigureAwait(false);
         _telemetryCoordinator.Dispose();
         _updateStagingCoordinator.Dispose();
+        _activityLog.Dispose();
 
         if (_ownsDependencies)
         {
@@ -907,13 +911,129 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             HasAdminAccess: _adminLeases.IsEffectiveAdmin(caller, touchLease: false));
     }
 
-    private IpcResponse HandleClearActivityLog(string requestId)
+    private IpcResponse HandleGetActivityLog(
+        string requestId,
+        IpcRequest request,
+        CallerIdentityInfo caller,
+        bool isAdmin)
     {
-        _activityLog.ClearCompleted();
+        bool hasAfterId = request.AfterActivityId.HasValue;
+        bool hasAfterRevision = request.AfterActivityRevision.HasValue;
+        bool hasBeforeCursor = request.BeforeActivityId.HasValue || request.BeforeActivityTimestampUtcMs.HasValue;
+
+        int cursorModeCount = (hasAfterId ? 1 : 0) + (hasAfterRevision ? 1 : 0) + (hasBeforeCursor ? 1 : 0);
+        if (cursorModeCount > 1)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: "Activity query cursors (AfterActivityId, AfterActivityRevision, BeforeActivityId) are mutually exclusive.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        if (request.BeforeActivityTimestampUtcMs.HasValue && !request.BeforeActivityId.HasValue)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: "BeforeActivityTimestampUtcMs requires BeforeActivityId.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        if (request.AfterActivityId is < 0)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: "AfterActivityId must be greater than or equal to 0.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        if (request.AfterActivityRevision is < 0)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: "AfterActivityRevision must be greater than or equal to 0.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        if (request.BeforeActivityId is <= 0)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: "BeforeActivityId must be greater than 0.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        if (request.BeforeActivityTimestampUtcMs is < 0)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: "BeforeActivityTimestampUtcMs must be greater than or equal to 0.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        ActivityQueryResult result = _activityLog.Query(new ActivityQueryParameters(
+            AfterActivityId: request.AfterActivityId,
+            AfterRevision: request.AfterActivityRevision,
+            BeforeTimestampUtcMs: request.BeforeActivityTimestampUtcMs,
+            BeforeActivityId: request.BeforeActivityId,
+            Limit: request.ActivityLimit,
+            Filter: request.ActivityFilter,
+            CategoryFilter: request.ActivityCategoryFilter,
+            SeverityFilter: request.ActivitySeverityFilter,
+            FilterCallerSid: isAdmin ? null : (caller.Sid ?? string.Empty)));
+
         return new IpcResponse(
             RequestId: requestId,
             Success: true,
-            ActivityEntries: _activityLog.GetSnapshot());
+            ActivityEntries: result.Entries,
+            HasMoreActivityEntries: result.HasMore,
+            LatestActivityRevision: result.LatestRevision,
+            ActivityResetRequired: result.ResetRequired);
+    }
+
+    private IpcResponse HandleRecordClientActivity(
+        string requestId,
+        RecordClientActivityRequest? payload,
+        CallerIdentityInfo caller)
+    {
+        if (!_activityLog.TryRecordClientActivity(
+            payload,
+            caller.Sid,
+            out ActivityLogEntry? createdEntry,
+            out string? errorCode,
+            out string? errorMessage))
+        {
+            return new IpcResponse(
+                RequestId: requestId,
+                Success: false,
+                ErrorMessage: errorMessage ?? "Invalid client activity payload.",
+                ErrorCode: errorCode ?? IpcErrorCodes.InvalidArgument);
+        }
+
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            ActivityEntry: createdEntry);
+    }
+
+    private IpcResponse HandleClearActivityLog(string requestId)
+    {
+        long latestRevision = _activityLog.ClearCompleted(out _);
+        ActivityQueryResult remaining = _activityLog.Query(new ActivityQueryParameters(
+            Limit: ActivityLogDatabase.DefaultPageSize,
+            Filter: ActivityFilterMode.All));
+
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            ActivityEntries: remaining.Entries,
+            HasMoreActivityEntries: false,
+            LatestActivityRevision: Math.Max(latestRevision, remaining.LatestRevision));
     }
 
     private async Task<IpcResponse> HandleGetStatusAsync(
@@ -1253,6 +1373,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         _runtimeCoordinator.SetDebugLoggingEnabled(isDebug);
         _runtimeCoordinator.SetDefaultBehaviorMonitoringEnabled(updated.EnableBehaviorMonitoring);
         _telemetryCoordinator.SetMaxTelemetryStorageMb(updated.MaxTelemetryStorageMb);
+        _activityLog.SetMaxStorageMb(updated.MaxActivityStorageMb);
         await _runtimeCoordinator.SyncRunningSessionsDebugLoggingAsync(isDebug, cancellationToken).ConfigureAwait(false);
 
         LogSettingsUpdated(
@@ -1261,7 +1382,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             isDebug,
             updated.EnableWarmStandby,
             updated.EnableBehaviorMonitoring,
-            updated.MaxTelemetryStorageMb);
+            updated.MaxTelemetryStorageMb,
+            updated.MaxActivityStorageMb);
 
         if (HostEnvironmentService.IsRunningElevated() || !updated.EnableWarmStandby)
         {
@@ -1276,10 +1398,10 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             "Settings updated",
             string.Create(
                 CultureInfo.InvariantCulture,
-                $"LogLevel={updated.LogLevel}, ToastPosition={updated.ToastPosition}, Animations={updated.EnableAnimations}, BehaviorMonitoring={updated.EnableBehaviorMonitoring}, MaxTelemetryMb={updated.MaxTelemetryStorageMb}"),
+                $"LogLevel={updated.LogLevel}, ToastPosition={updated.ToastPosition}, Animations={updated.EnableAnimations}, BehaviorMonitoring={updated.EnableBehaviorMonitoring}, MaxTelemetryMb={updated.MaxTelemetryStorageMb}, MaxActivityMb={updated.MaxActivityStorageMb}"),
             diagnosticTrace: string.Create(
                 CultureInfo.InvariantCulture,
-                $"scope=Machine\nlogLevel={updated.LogLevel}\ntoastPosition={updated.ToastPosition}\nenableAnimations={updated.EnableAnimations}\nenableBehaviorMonitoring={updated.EnableBehaviorMonitoring}\nmaxTelemetryStorageMb={updated.MaxTelemetryStorageMb}\nwarmStandby={updated.EnableWarmStandby}\ndefaultGpu={updated.DefaultGpuMode}\ndefaultNetwork={updated.DefaultNetworkMode}\ndefaultLifecycle={updated.DefaultLifecycleMode}\nuiLanguage={updated.UiLanguage}\nuiTheme={updated.UiTheme}"),
+                $"scope=Machine\nlogLevel={updated.LogLevel}\ntoastPosition={updated.ToastPosition}\nenableAnimations={updated.EnableAnimations}\nenableBehaviorMonitoring={updated.EnableBehaviorMonitoring}\nmaxTelemetryStorageMb={updated.MaxTelemetryStorageMb}\nmaxActivityStorageMb={updated.MaxActivityStorageMb}\nwarmStandby={updated.EnableWarmStandby}\ndefaultGpu={updated.DefaultGpuMode}\ndefaultNetwork={updated.DefaultNetworkMode}\ndefaultLifecycle={updated.DefaultLifecycleMode}\nuiLanguage={updated.UiLanguage}\nuiTheme={updated.UiTheme}"),
             ownerSid: caller.Sid);
 
         return new IpcResponse(
@@ -1319,7 +1441,10 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             isAdmin: true,
             out _);
         WarmStandbyStatus standbyStatus = await _warmStandbyPool.GetStatusAsync(cancellationToken).ConfigureAwait(false);
-        IReadOnlyList<ActivityLogEntry> activityEntries = _activityLog.GetSnapshot(filterCallerSid: null);
+        IReadOnlyList<ActivityLogEntry> activityEntries = _activityLog.GetRecentForDiagnostics(
+            maxEntries: 2_000,
+            out long totalActivityEntryCount,
+            out long activityDatabaseSizeBytes);
         SandvisorStateDocument redactedState = CreateRedactedStateDocument(state);
 
         // Best-effort snapshot of live GuestAgent diagnostics for every running sandbox before zipping logs/.
@@ -1335,6 +1460,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             runningSandboxes,
             standbyStatus,
             activityEntries.Count,
+            totalActivityEntryCount,
+            activityDatabaseSizeBytes,
             cancellationToken).ConfigureAwait(false);
         string eventLogSummary = await WindowsEventLogCollector
             .CollectSummaryAsync(cancellationToken: cancellationToken)
@@ -1474,7 +1601,9 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         SandvisorStateDocument state,
         IReadOnlyList<RunningSandboxInfo> runningSandboxes,
         WarmStandbyStatus standbyStatus,
-        int activityEntryCount,
+        int exportedActivityEntryCount,
+        long totalActivityEntryCount,
+        long activityDatabaseSizeBytes,
         CancellationToken cancellationToken)
     {
         string sandvisorVersion = HostDiagnosticsSnapshot.GetInformationalVersion(typeof(SandboxOrchestrator).Assembly);
@@ -1518,6 +1647,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"DefaultDropLocation: {state.Settings.DefaultDropLocation}"));
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"EnableBehaviorMonitoring: {state.Settings.EnableBehaviorMonitoring}"));
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"MaxTelemetryStorageMb: {state.Settings.MaxTelemetryStorageMb}"));
+        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"MaxActivityStorageMb: {state.Settings.MaxActivityStorageMb}"));
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"ModernContextMenuInstalled: {state.Settings.ModernContextMenuInstalled}"));
         sb.AppendLine();
         sb.AppendLine("Runtime State");
@@ -1526,7 +1656,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"TemplateCount: {state.Templates.Count}"));
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"SandboxProfileCount: {state.Sandboxes.Count}"));
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"RunningSandboxCount: {runningSandboxes.Count}"));
-        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"ActivityEntryCount: {activityEntryCount}"));
+        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"ActivityEntryCount: {totalActivityEntryCount} (Exported={exportedActivityEntryCount}, DbBytes={activityDatabaseSizeBytes})"));
         sb.AppendLine(string.Create(
             CultureInfo.InvariantCulture,
             $"WarmStandby: Enabled={standbyStatus.Enabled}, Ready={standbyStatus.Ready}, TemplateId={standbyStatus.TemplateId ?? "none"}, TemplateName={standbyStatus.TemplateName ?? "none"}, ComputeSystemId={standbyStatus.ComputeSystemId ?? "none"}, EstimatedMemoryMb={standbyStatus.EstimatedMemoryMb}"));
@@ -2076,6 +2206,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 incoming.LogLevel?.Trim() ?? string.Empty,
                 StringComparison.OrdinalIgnoreCase)
             || current.MaxTelemetryStorageMb != incoming.MaxTelemetryStorageMb
+            || current.MaxActivityStorageMb != incoming.MaxActivityStorageMb
             || current.EnableBehaviorMonitoring != incoming.EnableBehaviorMonitoring
             || current.TemplateProcessorCount != incoming.TemplateProcessorCount
             || current.TemplateMemoryLimitMb != incoming.TemplateMemoryLimitMb
@@ -2453,14 +2584,15 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     [LoggerMessage(
         EventId = 2040,
         Level = LogLevel.Debug,
-        Message = "Updated global settings (logLevel={LogLevel}, debugEnabled={DebugEnabled}, warmStandby={WarmStandby}, behaviorMonitoring={BehaviorMonitoring}, maxTelemetryMb={MaxTelemetryMb}).")]
+        Message = "Updated global settings (logLevel={LogLevel}, debugEnabled={DebugEnabled}, warmStandby={WarmStandby}, behaviorMonitoring={BehaviorMonitoring}, maxTelemetryMb={MaxTelemetryMb}, maxActivityMb={MaxActivityMb}).")]
     private static partial void LogSettingsUpdated(
         ILogger logger,
         string logLevel,
         bool debugEnabled,
         bool warmStandby,
         bool behaviorMonitoring,
-        int maxTelemetryMb);
+        int maxTelemetryMb,
+        int maxActivityMb);
 
     [LoggerMessage(
         EventId = 2041,

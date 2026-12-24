@@ -257,6 +257,7 @@
   "Activity.ServiceReadyDetail": "テンプレート {0} 件、サンドボックス {1} 件",
   "Activity.ServiceUpdated": "{0} に更新しました",
   "Activity.ServiceUpdatedDetail": "{0} から {1} へアップグレードしました",
+  "Activity.InterruptedByServiceRestart": "サービスの再起動により中断されました",
   "Activity.CommandFailed": "操作に失敗しました（{0}）",
   "Activity.StandbyClaimed": "クイック起動を開始（{0}）",
   "Activity.StandbyClaimedDetail": "次のウォームスタンバイをバックグラウンドで準備中",

@@ -31,13 +31,6 @@ public enum InspectorTab
     Network = 5,
 }
 
-public enum ActivityFilterMode
-{
-    All = 0,
-    InProgress = 1,
-    Issues = 2,
-}
-
 public enum HomeTargetMode
 {
     NewSandbox = 0,

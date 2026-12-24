@@ -455,7 +455,10 @@ internal sealed record CliSettingUpdateDto(
 
 internal sealed record CliActivityListDto(
     IReadOnlyList<ActivityLogEntry> Entries,
-    int Count);
+    int Count,
+    bool HasMore = false,
+    long? NextBeforeId = null,
+    long? NextBeforeTimestampUtcMs = null);
 
 internal sealed record CliActivityClearDto(
     bool Cleared,

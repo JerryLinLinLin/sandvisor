@@ -524,12 +524,19 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string ActivitySeveritySuccess => GetApp("Activity.SeveritySuccess");
     public string ActivitySeverityWarning => GetApp("Activity.SeverityWarning");
     public string ActivitySeverityError => GetApp("Activity.SeverityError");
+    public string ActivityDayToday => GetApp("Activity.DayToday");
+    public string ActivityDayYesterday => GetApp("Activity.DayYesterday");
+    public string ActivityLoadingMore => GetApp("Activity.LoadingMore");
+    public string ActivityLoadMoreFailed => GetApp("Activity.LoadMoreFailed");
+    public string ActivityLoadMoreRetry => GetApp("Activity.LoadMoreRetry");
 
     public string SettingsSectionDiagnostics => GetApp("Settings.SectionDiagnostics");
     public string SettingsLogLevelLabel => GetApp("Settings.LogLevelLabel");
     public string SettingsLogLevelSub => GetApp("Settings.LogLevelSub");
     public string SettingsLogLevelStandard => GetApp("Settings.LogLevelStandard");
     public string SettingsLogLevelDebug => GetApp("Settings.LogLevelDebug");
+    public string SettingsMaxActivityStorageLabel => GetApp("Settings.MaxActivityStorageLabel");
+    public string TipSettingsMaxActivityStorage => GetApp("Tip.SettingsMaxActivityStorage");
     public string SettingsDiagnosticsBundleLabel => GetApp("Settings.DiagnosticsBundleLabel");
     public string SettingsDiagnosticsBundleSub => GetApp("Settings.DiagnosticsBundleSub");
     public string SettingsExportDiagnosticsButton => GetApp("Settings.ExportDiagnosticsButton");

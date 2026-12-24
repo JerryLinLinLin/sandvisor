@@ -129,11 +129,21 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
         TelemetryStorageQuotaOptions =
         [
-            new TelemetryStorageQuotaOptionItem(256),
-            new TelemetryStorageQuotaOptionItem(512),
-            new TelemetryStorageQuotaOptionItem(1024),
-            new TelemetryStorageQuotaOptionItem(2048),
-            new TelemetryStorageQuotaOptionItem(4096),
+            new StorageQuotaOptionItem(256),
+            new StorageQuotaOptionItem(512),
+            new StorageQuotaOptionItem(1024),
+            new StorageQuotaOptionItem(2048),
+            new StorageQuotaOptionItem(4096),
+        ];
+
+        ActivityStorageQuotaOptions =
+        [
+            new StorageQuotaOptionItem(128),
+            new StorageQuotaOptionItem(256),
+            new StorageQuotaOptionItem(512),
+            new StorageQuotaOptionItem(1024),
+            new StorageQuotaOptionItem(2048),
+            new StorageQuotaOptionItem(4096),
         ];
 
         BorderColorSwatches = ColorSwatchItem.CreatePalette("#0066CC");
@@ -166,6 +176,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             SelectedTemplateClipboard = ClipboardOptions[2];
             EnableBehaviorMonitoring = true;
             SelectedMaxTelemetryStorage = TelemetryStorageQuotaOptions[2];
+            SelectedMaxActivityStorage = ActivityStorageQuotaOptions[3];
             IsServiceConnected = backend.IsServiceConnected;
             SelectedLanguageOption = FindLanguageOption(SandvisorLocalizer.ConfiguredLanguage);
 
@@ -216,7 +227,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     public IReadOnlyList<MemoryGbOptionItem> MemoryGbOptions { get; }
 
-    public IReadOnlyList<TelemetryStorageQuotaOptionItem> TelemetryStorageQuotaOptions { get; }
+    public IReadOnlyList<StorageQuotaOptionItem> TelemetryStorageQuotaOptions { get; }
+
+    public IReadOnlyList<StorageQuotaOptionItem> ActivityStorageQuotaOptions { get; }
 
     public IReadOnlyList<ColorSwatchItem> BorderColorSwatches { get; }
 
@@ -422,7 +435,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     public partial bool EnableBehaviorMonitoring { get; set; }
 
     [ObservableProperty]
-    public partial TelemetryStorageQuotaOptionItem? SelectedMaxTelemetryStorage { get; set; }
+    public partial StorageQuotaOptionItem? SelectedMaxTelemetryStorage { get; set; }
+
+    [ObservableProperty]
+    public partial StorageQuotaOptionItem? SelectedMaxActivityStorage { get; set; }
 
     [ObservableProperty]
     public partial string DataRootPath { get; set; }
@@ -1294,7 +1310,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         TriggerAutoSave(debounce: false);
     }
 
-    partial void OnSelectedMaxTelemetryStorageChanged(TelemetryStorageQuotaOptionItem? value)
+    partial void OnSelectedMaxTelemetryStorageChanged(StorageQuotaOptionItem? value)
     {
         if (_suppressAutoSave || value is null)
         {
@@ -1302,6 +1318,17 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
 
         MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.MaxTelemetryStorageMb));
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnSelectedMaxActivityStorageChanged(StorageQuotaOptionItem? value)
+    {
+        if (_suppressAutoSave || value is null)
+        {
+            return;
+        }
+
+        MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.MaxActivityStorageMb));
         TriggerAutoSave(debounce: false);
     }
 
@@ -1930,7 +1957,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         EnableAnimations = settings.EnableAnimations;
         EnableSidebarMica = settings.EnableSidebarMica;
         EnableBehaviorMonitoring = settings.EnableBehaviorMonitoring;
-        SelectedMaxTelemetryStorage = FindNearestTelemetryStorageOption(settings.MaxTelemetryStorageMb);
+        SelectedMaxTelemetryStorage = FindNearestStorageQuotaOption(TelemetryStorageQuotaOptions, settings.MaxTelemetryStorageMb);
+        SelectedMaxActivityStorage = FindNearestStorageQuotaOption(ActivityStorageQuotaOptions, settings.MaxActivityStorageMb);
 
         string normalizedLogLevel = NormalizeLogLevel(settings.LogLevel);
         SelectedLogLevel = normalizedLogLevel;
@@ -2046,6 +2074,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             MaxTelemetryStorageMb = editedFields.Contains(nameof(SandvisorGlobalSettings.MaxTelemetryStorageMb))
                 ? (SelectedMaxTelemetryStorage?.ValueMb ?? 1024)
                 : _loadedSettings.MaxTelemetryStorageMb,
+            MaxActivityStorageMb = editedFields.Contains(nameof(SandvisorGlobalSettings.MaxActivityStorageMb))
+                ? (SelectedMaxActivityStorage?.ValueMb ?? 1024)
+                : _loadedSettings.MaxActivityStorageMb,
             HomeTargetMode = _homeTargetMode,
             HomeSelectedSandboxId = _homeSelectedSandboxId,
             EnableSidebarMica = EnableSidebarMica,
@@ -2087,6 +2118,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             && left.TemplateClipboardMode == right.TemplateClipboardMode
             && left.EnableBehaviorMonitoring == right.EnableBehaviorMonitoring
             && left.MaxTelemetryStorageMb == right.MaxTelemetryStorageMb
+            && left.MaxActivityStorageMb == right.MaxActivityStorageMb
             && string.Equals(NormalizeHomeTargetMode(left.HomeTargetMode), NormalizeHomeTargetMode(right.HomeTargetMode), StringComparison.Ordinal)
             && string.Equals(NormalizeOptionalId(left.HomeSelectedSandboxId), NormalizeOptionalId(right.HomeSelectedSandboxId), StringComparison.OrdinalIgnoreCase)
             && left.EnableSidebarMica == right.EnableSidebarMica
@@ -2162,17 +2194,19 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         return best;
     }
 
-    private TelemetryStorageQuotaOptionItem FindNearestTelemetryStorageOption(int targetMb)
+    private static StorageQuotaOptionItem FindNearestStorageQuotaOption(
+        IReadOnlyList<StorageQuotaOptionItem> options,
+        int targetMb)
     {
         int clamped = targetMb <= 0 ? 1024 : targetMb;
-        TelemetryStorageQuotaOptionItem best = TelemetryStorageQuotaOptions[0];
+        StorageQuotaOptionItem best = options[0];
         int bestDiff = Math.Abs(best.ValueMb - clamped);
-        for (int i = 1; i < TelemetryStorageQuotaOptions.Count; i++)
+        for (int i = 1; i < options.Count; i++)
         {
-            int diff = Math.Abs(TelemetryStorageQuotaOptions[i].ValueMb - clamped);
+            int diff = Math.Abs(options[i].ValueMb - clamped);
             if (diff < bestDiff)
             {
-                best = TelemetryStorageQuotaOptions[i];
+                best = options[i];
                 bestDiff = diff;
             }
         }

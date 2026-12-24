@@ -257,6 +257,7 @@
   "Activity.ServiceReadyDetail": "{0} 个模板，{1} 个沙盒",
   "Activity.ServiceUpdated": "已更新至 {0}",
   "Activity.ServiceUpdatedDetail": "从 {0} 升级至 {1}",
+  "Activity.InterruptedByServiceRestart": "操作因后台服务重启而中断",
   "Activity.CommandFailed": "操作失败（{0}）",
   "Activity.StandbyClaimed": "已使用快速启动（{0}）",
   "Activity.StandbyClaimedDetail": "正在后台准备下一个待命环境",
