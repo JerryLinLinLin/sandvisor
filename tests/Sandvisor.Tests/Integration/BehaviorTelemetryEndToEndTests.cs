@@ -2707,6 +2707,172 @@ public sealed partial class BehaviorTelemetryEndToEndTests
         Assert.False(ct.IsCancellationRequested);
     }
 
+    [Fact]
+    public async Task Round3And4TelemetryControlCharPathsCopiedInCapAndCorruptSafeOrphanSweepWorkEndToEnd()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string workspace = Path.Combine(Path.GetTempPath(), $"SandvisorR34Tel_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+
+        try
+        {
+            // 1. R4-04: Control characters (NUL, LF, CR, TAB) in guest file paths are rejected by
+            //    SandboxTelemetryCoordinator.TryMapGuestPathIntoVolume AND by SandboxTelemetryDatabase ingestion.
+            string volumeRoot = Path.Combine(workspace, "mounted-vol");
+            Directory.CreateDirectory(volumeRoot);
+            Assert.Null(SandboxTelemetryCoordinator.TryMapGuestPathIntoVolume(volumeRoot, "C:\\Users\\admin\\evil\0.txt"));
+            Assert.Null(SandboxTelemetryCoordinator.TryMapGuestPathIntoVolume(volumeRoot, "C:\\Users\\admin\\evil\n.txt"));
+            Assert.Null(SandboxTelemetryCoordinator.TryMapGuestPathIntoVolume(volumeRoot, "C:\\Users\\admin\\evil\t.txt"));
+            Assert.Equal(
+                Path.Combine(volumeRoot, "Users", "admin", "clean.txt"),
+                SandboxTelemetryCoordinator.TryMapGuestPathIntoVolume(volumeRoot, @"C:\Users\admin\clean.txt"));
+
+            string dbPath = SandboxTelemetryDatabase.GetDatabasePath(workspace, "sbx-r404");
+            using (var db = new SandboxTelemetryDatabase("sbx-r404", "R404 Box", dbPath, NullLogger.Instance))
+            {
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+                db.MergeGuestBatch(
+                    "R404 Box",
+                    new GuestTelemetryBatch(
+                        Processes: [],
+                        Files:
+                        [
+                            new TelemetryFileEvent(1, now, "Created", "C:\\Users\\admin\\bad\0file.exe", "bad.exe", 100, 10, null, true, TelemetrySource.LiveKernel),
+                            new TelemetryFileEvent(2, now, "Created", "C:\\Users\\admin\\bad\r\nfile.exe", "bad.exe", 100, 10, null, true, TelemetrySource.LiveKernel),
+                            new TelemetryFileEvent(3, now, "Created", @"C:\Users\admin\good.exe", "good.exe", 100, 10, null, true, TelemetrySource.LiveKernel),
+                        ],
+                        Registry: [],
+                        Network: [],
+                        LastSequence: 3));
+
+                List<string> extractable = db.GetExtractableArtifactPaths();
+                string onlyPath = Assert.Single(extractable);
+                Assert.Equal(@"C:\Users\admin\good.exe", onlyPath);
+
+                // 2. R3-10: copied_in_files enforces MaxCopiedInBaselineRows (50,000) pruning oldest by recorded_at_utc ASC, rowid ASC.
+                var baselineFiles = new List<CopiedInBaselineFile>(SandboxTelemetryDatabase.MaxCopiedInBaselineRows + 50);
+                for (int i = 0; i < SandboxTelemetryDatabase.MaxCopiedInBaselineRows + 50; i++)
+                {
+                    baselineFiles.Add(new CopiedInBaselineFile(
+                        $@"C:\Users\admin\Desktop\copied-{i:D6}.bin",
+                        16,
+                        now.AddSeconds(i).UtcDateTime,
+                        new string('a', 64)));
+                }
+
+                db.RecordCopiedInFiles(baselineFiles);
+                Dictionary<string, CopiedInBaselineEntry> persistedBaseline = db.GetCopiedInBaselineFiles();
+                Assert.Equal(SandboxTelemetryDatabase.MaxCopiedInBaselineRows, persistedBaseline.Count);
+                Assert.False(persistedBaseline.ContainsKey(@"C:\Users\admin\Desktop\copied-000000.bin"));
+                Assert.True(persistedBaseline.ContainsKey($@"C:\Users\admin\Desktop\copied-{SandboxTelemetryDatabase.MaxCopiedInBaselineRows + 49:D6}.bin"));
+            }
+
+            // 3. R3-10: DeleteDatabaseFiles deletes .corrupt-* and .bak-* for exact DB prefix without touching sibling IDs.
+            string telemetryDir = Path.Combine(workspace, "telemetry");
+            Directory.CreateDirectory(telemetryDir);
+            string targetDb = Path.Combine(telemetryDir, "sbx-1.db");
+            string targetCorrupt = Path.Combine(telemetryDir, "sbx-1.db.corrupt-20260101");
+            string targetBak = Path.Combine(telemetryDir, "sbx-1.db.bak-v1");
+            string siblingDb = Path.Combine(telemetryDir, "sbx-10.db");
+            string siblingBak = Path.Combine(telemetryDir, "sbx-10.db.bak-v1");
+            await File.WriteAllTextAsync(targetDb, "a", ct);
+            await File.WriteAllTextAsync(targetCorrupt, "b", ct);
+            await File.WriteAllTextAsync(targetBak, "c", ct);
+            await File.WriteAllTextAsync(siblingDb, "d", ct);
+            await File.WriteAllTextAsync(siblingBak, "e", ct);
+
+            SandboxTelemetryDatabase.DeleteDatabaseFiles(targetDb);
+            Assert.False(File.Exists(targetDb));
+            Assert.False(File.Exists(targetCorrupt));
+            Assert.False(File.Exists(targetBak));
+            Assert.True(File.Exists(siblingDb));
+            Assert.True(File.Exists(siblingBak));
+
+            // 4. R3-10: SweepOrphanedTelemetryDatabasesBestEffortAsync sweeps eph-*/maint-* unconditionally,
+            //    sweeps persistent orphans when state is healthy (preserving known persistent DB + .bak-*),
+            //    and preserves ALL persistent DBs when state.json recovered from corruption.
+            string healthyRoot = Path.Combine(workspace, "healthy-sweep");
+            Directory.CreateDirectory(healthyRoot);
+            using var healthyStore = new SandvisorConfigStore(healthyRoot);
+            await healthyStore.UpsertSandboxAsync(new SandboxProfile(
+                Id: "sbx-known",
+                Name: "Known",
+                TemplateId: "tpl-1",
+                LifecycleMode: LifecycleMode.Persistent,
+                ActiveVhdxPath: Path.Combine(healthyRoot, "active.vhdx"),
+                SavedStateFilePath: null,
+                Resources: new ResourceQuotaSettings(),
+                Gpu: new GpuSettings(GpuMode.Disabled),
+                Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+                Redirection: new DeviceRedirectionSettings(),
+                SharedFolders: [],
+                Snapshots: [],
+                BorderAccentHex: "#0066CC",
+                PinnedOnHome: false,
+                CreatedAtUtc: DateTimeOffset.UtcNow,
+                LastUsedAtUtc: DateTimeOffset.UtcNow), ct);
+            Assert.False(healthyStore.RecoveredFromCorruptState);
+
+            string healthyTelDir = Path.Combine(healthyRoot, "telemetry");
+            Directory.CreateDirectory(healthyTelDir);
+            string knownDb = Path.Combine(healthyTelDir, "sbx-known.db");
+            string knownBak = Path.Combine(healthyTelDir, "sbx-known.db.bak-v1");
+            string orphanPersistDb = Path.Combine(healthyTelDir, "sbx-deleted.db");
+            string orphanPersistCorrupt = Path.Combine(healthyTelDir, "sbx-deleted.db.corrupt-1");
+            string orphanEphDb = Path.Combine(healthyTelDir, "eph-dead.db");
+            string orphanMaintDb = Path.Combine(healthyTelDir, "maint-tpl1.db");
+            foreach (string f in new[] { knownDb, knownBak, orphanPersistDb, orphanPersistCorrupt, orphanEphDb, orphanMaintDb })
+            {
+                await File.WriteAllTextAsync(f, "x", ct);
+            }
+
+            await HostEnvironmentService.SweepOrphanedTelemetryDatabasesBestEffortAsync(healthyStore, NullLogger.Instance, ct);
+            Assert.True(File.Exists(knownDb));
+            Assert.True(File.Exists(knownBak));
+            Assert.False(File.Exists(orphanPersistDb));
+            Assert.False(File.Exists(orphanPersistCorrupt));
+            Assert.False(File.Exists(orphanEphDb));
+            Assert.False(File.Exists(orphanMaintDb));
+
+            // Corrupt state.json recovery: MUST still sweep eph-*/maint-* while preserving persistent DBs!
+            string corruptRoot = Path.Combine(workspace, "corrupt-sweep");
+            Directory.CreateDirectory(corruptRoot);
+            await File.WriteAllTextAsync(Path.Combine(corruptRoot, SandvisorConfigStore.StateFileName), "{corrupt-json", ct);
+            using var corruptStore = new SandvisorConfigStore(corruptRoot);
+            string corruptTelDir = Path.Combine(corruptRoot, "telemetry");
+            Directory.CreateDirectory(corruptTelDir);
+            string preservedPersistDb = Path.Combine(corruptTelDir, "sbx-userbox.db");
+            string sweptEphDb = Path.Combine(corruptTelDir, "eph-crash.db");
+            string sweptMaintDb = Path.Combine(corruptTelDir, "maint-crash.db");
+            foreach (string f in new[] { preservedPersistDb, sweptEphDb, sweptMaintDb })
+            {
+                await File.WriteAllTextAsync(f, "x", ct);
+            }
+
+            await HostEnvironmentService.SweepOrphanedTelemetryDatabasesBestEffortAsync(corruptStore, NullLogger.Instance, ct);
+            Assert.True(corruptStore.RecoveredFromCorruptState);
+            Assert.True(File.Exists(preservedPersistDb), "Persistent telemetry DB must be preserved after corrupt state.json recovery.");
+            Assert.False(File.Exists(sweptEphDb));
+            Assert.False(File.Exists(sweptMaintDb));
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                try
+                {
+                    Directory.Delete(workspace, recursive: true);
+                }
+                catch (IOException)
+                {
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+    }
+
     private static int QueryParentProcessId(int processId)
     {
         using Process process = Process.GetProcessById(processId);

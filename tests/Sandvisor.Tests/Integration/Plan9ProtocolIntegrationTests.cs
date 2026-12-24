@@ -641,6 +641,74 @@ public sealed class Plan9ProtocolIntegrationTests : IAsyncDisposable
         Assert.False(File.Exists(pinnedFile));
     }
 
+    [Fact]
+    public async Task Round3Plan9WalkDecodingRejectsOversizedCountsAndVirtualServerReadHandlesEofSafely()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // 1. Twalk with nwname > MaxWalkElements (16) and nwname exceeding remaining buffer MUST throw InvalidDataException
+        //    before allocating string[] arrays.
+        byte[] hugeTwalk = new byte[7 + 4 + 4 + 2];
+        BinaryPrimitives.WriteUInt32LittleEndian(hugeTwalk.AsSpan(0, 4), (uint)hugeTwalk.Length);
+        hugeTwalk[4] = (byte)P9MessageType.Twalk;
+        BinaryPrimitives.WriteUInt16LittleEndian(hugeTwalk.AsSpan(5, 2), 1);
+        BinaryPrimitives.WriteUInt32LittleEndian(hugeTwalk.AsSpan(7, 4), 1u);
+        BinaryPrimitives.WriteUInt32LittleEndian(hugeTwalk.AsSpan(11, 4), 2u);
+        BinaryPrimitives.WriteUInt16LittleEndian(hugeTwalk.AsSpan(15, 2), 65_535);
+        Assert.Throws<InvalidDataException>(() => Plan9Protocol.Decode(hugeTwalk));
+
+        // Truncated valid count (nwname = 10, but 0 bytes remaining) also fails before allocating.
+        BinaryPrimitives.WriteUInt16LittleEndian(hugeTwalk.AsSpan(15, 2), 10);
+        Assert.Throws<InvalidDataException>(() => Plan9Protocol.Decode(hugeTwalk));
+
+        // 2. Rwalk with nwqid > MaxWalkElements or exceeding remaining buffer throws InvalidDataException before allocation.
+        byte[] hugeRwalk = new byte[7 + 2];
+        BinaryPrimitives.WriteUInt32LittleEndian(hugeRwalk.AsSpan(0, 4), (uint)hugeRwalk.Length);
+        hugeRwalk[4] = (byte)P9MessageType.Rwalk;
+        BinaryPrimitives.WriteUInt16LittleEndian(hugeRwalk.AsSpan(5, 2), 1);
+        BinaryPrimitives.WriteUInt16LittleEndian(hugeRwalk.AsSpan(7, 2), 65_535);
+        Assert.Throws<InvalidDataException>(() => Plan9Protocol.Decode(hugeRwalk));
+
+        BinaryPrimitives.WriteUInt16LittleEndian(hugeRwalk.AsSpan(7, 2), 8);
+        Assert.Throws<InvalidDataException>(() => Plan9Protocol.Decode(hugeRwalk));
+
+        // 3. VirtualReadOnlyPlan9Server.HandleRead past EOF returns empty Rread cleanly without renting large buffers.
+        string sampleFile = Path.Combine(_tempRoot, "eof-read-test.bin");
+        byte[] sampleBytes = "hello-eof"u8.ToArray();
+        await File.WriteAllBytesAsync(sampleFile, sampleBytes, ct);
+        byte[] sessionKey = HvSocketChannelAuth.CreateSessionKey();
+
+        await using VirtualReadOnlyPlan9Server server = VirtualReadOnlyPlan9Server.CreateForTcpLoopback(
+            () => sessionKey,
+            listenPort: 0);
+        SafeFileHandle pinnedHandle = File.OpenHandle(sampleFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var info = new FileInfo(sampleFile);
+        server.AddOrAppendFile("eofshare", "entry-1", "eof-read-test.bin", sampleFile, pinnedHandle, info.Length, info.CreationTimeUtc, info.LastWriteTimeUtc, info.LastAccessTimeUtc);
+        server.Start();
+
+        using var tcp = new TcpClient { NoDelay = true };
+        await tcp.ConnectAsync(IPAddress.Loopback, server.LocalListenPort!.Value, ct);
+        await using NetworkStream stream = tcp.GetStream();
+        await HvSocketChannelAuth.AuthenticateClientAsync(stream, sessionKey, HvSocketAuthChannel.VirtualPlan9, cancellationToken: ct);
+
+        await using var client = new Plan9Client(stream, leaveOpen: true);
+        _ = await client.NegotiateVersionAsync(NegotiatedMSize, Plan9Protocol.ProtocolVersion, ct);
+        uint rootFid = await client.AttachAsync("eofshare", nUname: 0, ct);
+        P9WalkResult fileWalk = await client.WalkAsync(rootFid, ["eof-read-test.bin"], ct);
+        uint fileFid = fileWalk.NewFid;
+        _ = await client.OpenAsync(fileFid, P9OpenFlags.O_RDONLY, ct);
+
+        // Read strictly at EOF and far past EOF with huge requested count (1 MiB) -> empty payload, zero error.
+        byte[] atEof = await client.ReadAsync(fileFid, (ulong)sampleBytes.Length, 1024 * 1024, ct);
+        Assert.Empty(atEof);
+        byte[] pastEof = await client.ReadAsync(fileFid, (ulong)(sampleBytes.Length + 1_000_000), 1024 * 1024, ct);
+        Assert.Empty(pastEof);
+
+        // Normal read before EOF still works identically.
+        byte[] normalRead = await client.ReadAsync(fileFid, 0, 64, ct);
+        Assert.Equal(sampleBytes, normalRead);
+    }
+
     public ValueTask DisposeAsync()
     {
         if (Directory.Exists(_tempRoot))

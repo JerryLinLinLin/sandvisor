@@ -2261,7 +2261,9 @@ internal sealed partial class TrayDaemonHost : IDisposable
                 AppStrings.Get("Notify.FailedTitle"),
                 message,
                 NativeNotificationSeverity.Error,
-                sandboxId);
+                sandboxId,
+                tag: $"rail-err-{sandboxId}",
+                group: "rail-err");
         }
     }
 

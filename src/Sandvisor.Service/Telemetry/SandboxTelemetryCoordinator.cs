@@ -539,6 +539,11 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             }
 
             bool shouldCreateDb = hasPayload || sequenceAdvanced;
+            if (!HasSufficientTelemetryDiskSpace())
+            {
+                return;
+            }
+
             bool merged = TryExecuteWithDatabase(
                 session.SandboxId,
                 session.Name,
@@ -569,6 +574,19 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         finally
         {
             pollGate.Release();
+        }
+    }
+
+    private bool HasSufficientTelemetryDiskSpace()
+    {
+        try
+        {
+            GuestControlClient.EnsureHostFreeSpaceReserve(_configStore.DataRootPath, MinHostFreeDiskReserveBytes);
+            return true;
+        }
+        catch (IOException)
+        {
+            return false;
         }
     }
 
@@ -1021,9 +1039,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             return InvalidResourceIdResponse(requestId, trimmedId);
         }
 
-        SemaphoreSlim sandboxLock = _runtime.GetSandboxLock(trimmedId);
-        await sandboxLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        using IDisposable sandboxLock = await _runtime.AcquireSandboxLockAsync(trimmedId, cancellationToken)
+            .ConfigureAwait(false);
         {
             if (_runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? runningSession)
                 && runningSession is not null)
@@ -1192,10 +1209,6 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 Telemetry: snapshot,
                 TelemetrySummary: summary);
         }
-        finally
-        {
-            sandboxLock.Release();
-        }
     }
 
     public async Task<IpcResponse> HandleExtractArtifactsAsync(
@@ -1218,9 +1231,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             return InvalidResourceIdResponse(requestId, trimmedId);
         }
 
-        SemaphoreSlim sandboxLock = _runtime.GetSandboxLock(trimmedId);
-        await sandboxLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        using IDisposable sandboxLock = await _runtime.AcquireSandboxLockAsync(trimmedId, cancellationToken)
+            .ConfigureAwait(false);
         {
             bool isRunning = _runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? runningSession)
                 && runningSession is not null;
@@ -1383,7 +1395,10 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                             or InvalidDataException
                             or TimeoutException
                             or InvalidOperationException
-                            or UnauthorizedAccessException)
+                            or UnauthorizedAccessException
+                            or ArgumentException
+                            or NotSupportedException
+                            or PathTooLongException)
                         {
                             LogArtifactExtractionSkipped(_logger, trimmedId, guestPath, ex);
                             RecordSkippedEntry($"{guestPath} ({ex.Message})");
@@ -1420,35 +1435,35 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                             continue;
                         }
 
-                        string? resolvedSourcePath = TryMapGuestPathIntoVolume(fullVolumeRoot, guestPath);
-                        if (string.IsNullOrWhiteSpace(resolvedSourcePath))
-                        {
-                            RecordSkippedEntry($"{guestPath} (Not found on offline disk)");
-                            continue;
-                        }
-
-                        string relativeTargetPath = resolvedSourcePath[fullVolumeRoot.Length..];
-                        if (VhdxOfflineDiffer.ContainsReparsePointInRelativePath(fullVolumeRoot, relativeTargetPath))
-                        {
-                            RecordSkippedEntry($"{guestPath} (Blocked reparse point)");
-                            continue;
-                        }
-
-                        if (!File.Exists(resolvedSourcePath))
-                        {
-                            RecordSkippedEntry($"{guestPath} (Not found on offline disk)");
-                            continue;
-                        }
-
-                        if (remainingBatchBytes <= 0)
-                        {
-                            RecordSkippedEntry($"{guestPath} (Exceeded artifact batch size limit)");
-                            continue;
-                        }
-
-                        string stagedFile = Path.Combine(stagingDir, $"item-{i:D4}.bin");
                         try
                         {
+                            string? resolvedSourcePath = TryMapGuestPathIntoVolume(fullVolumeRoot, guestPath);
+                            if (string.IsNullOrWhiteSpace(resolvedSourcePath))
+                            {
+                                RecordSkippedEntry($"{guestPath} (Not found on offline disk)");
+                                continue;
+                            }
+
+                            string relativeTargetPath = resolvedSourcePath[fullVolumeRoot.Length..];
+                            if (VhdxOfflineDiffer.ContainsReparsePointInRelativePath(fullVolumeRoot, relativeTargetPath))
+                            {
+                                RecordSkippedEntry($"{guestPath} (Blocked reparse point)");
+                                continue;
+                            }
+
+                            if (!File.Exists(resolvedSourcePath))
+                            {
+                                RecordSkippedEntry($"{guestPath} (Not found on offline disk)");
+                                continue;
+                            }
+
+                            if (remainingBatchBytes <= 0)
+                            {
+                                RecordSkippedEntry($"{guestPath} (Exceeded artifact batch size limit)");
+                                continue;
+                            }
+
+                            string stagedFile = Path.Combine(stagingDir, $"item-{i:D4}.bin");
                             DateTime lastWriteUtc = File.GetLastWriteTimeUtc(resolvedSourcePath);
                             long perFileLimit = Math.Min(MaxArtifactFileBytes, remainingBatchBytes);
                             await CopyFileAsync(resolvedSourcePath, stagedFile, perFileLimit, cancellationToken)
@@ -1467,7 +1482,11 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                         {
                             throw;
                         }
-                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        catch (Exception ex) when (ex is IOException
+                            or UnauthorizedAccessException
+                            or ArgumentException
+                            or NotSupportedException
+                            or PathTooLongException)
                         {
                             LogArtifactExtractionSkipped(_logger, trimmedId, guestPath, ex);
                             RecordSkippedEntry($"{guestPath} ({ex.Message})");
@@ -1582,10 +1601,6 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 RequestId: requestId,
                 Success: true,
                 ExtractedArtifactPath: outputZipPath);
-        }
-        finally
-        {
-            sandboxLock.Release();
         }
     }
 
@@ -2141,6 +2156,14 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         }
 
         string normalizedGuest = guestPath.Trim().Trim('"').Replace('/', '\\');
+        for (int i = 0; i < normalizedGuest.Length; i++)
+        {
+            if (normalizedGuest[i] < 0x20)
+            {
+                return null;
+            }
+        }
+
         if (normalizedGuest.Length >= 2 && normalizedGuest[1] == ':')
         {
             normalizedGuest = normalizedGuest[2..];

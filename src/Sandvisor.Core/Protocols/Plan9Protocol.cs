@@ -1352,6 +1352,18 @@ public static class Plan9Protocol
         uint fid = reader.ReadUInt32();
         uint newFid = reader.ReadUInt32();
         ushort count = reader.ReadUInt16();
+        if (count > MaxWalkElements)
+        {
+            throw new InvalidDataException(
+                $"9P Twalk element count {count} exceeds maximum allowed ({MaxWalkElements}).");
+        }
+
+        if (count * sizeof(ushort) > reader.Remaining)
+        {
+            throw new InvalidDataException(
+                $"9P Twalk element count {count} exceeds remaining frame bytes ({reader.Remaining}).");
+        }
+
         string[] names = count == 0 ? [] : new string[count];
         for (int i = 0; i < count; i++)
         {
@@ -1364,6 +1376,18 @@ public static class Plan9Protocol
     private static RwalkMessage DecodeRwalk(ushort tag, ref P9SpanReader reader)
     {
         ushort count = reader.ReadUInt16();
+        if (count > MaxWalkElements)
+        {
+            throw new InvalidDataException(
+                $"9P Rwalk QID count {count} exceeds maximum allowed ({MaxWalkElements}).");
+        }
+
+        if (count * QidSize > reader.Remaining)
+        {
+            throw new InvalidDataException(
+                $"9P Rwalk QID count {count} exceeds remaining frame bytes ({reader.Remaining}).");
+        }
+
         P9Qid[] qids = count == 0 ? [] : new P9Qid[count];
         for (int i = 0; i < count; i++)
         {

@@ -2415,6 +2415,208 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         Assert.Contains("[REDACTED]", boundaryRedacted, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task Round3And4RailMultiTransportLazyOverlaysAndProgramResultSanitizationWorkEndToEnd()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // 1. R4-08: Live STA NativeHiddenRailHost verifies CoreProperties.UseMultiTransports == false
+        //    and CoreProperties.DisableUDPTransport == true across both RAIL and Full-Desktop.
+        Exception? rdpStaException = null;
+        bool railMultiTransportDisabled = false;
+        bool railUdpDisabled = false;
+        bool deskMultiTransportDisabled = false;
+        bool deskUdpDisabled = false;
+
+        var rdpStaThread = new Thread(() =>
+        {
+            try
+            {
+                var testDesktopSize = new VirtualDesktopSize(1920, 1080);
+                var redir = new DeviceRedirectionSettings();
+
+                static RunningSandboxInfo MakeBox(bool fullDesktop, DeviceRedirectionSettings r) =>
+                    new(
+                        SandboxId: fullDesktop ? "sbx-r408-desk" : "sbx-r408-rail",
+                        ComputeSystemId: "vm-r408",
+                        Name: "R408 Test",
+                        LifecycleMode: LifecycleMode.Ephemeral,
+                        State: SandboxInstanceState.Running,
+                        ActiveWindowCount: 0,
+                        ActiveProcessCount: 0,
+                        LocalRdpTunnelPort: 33891,
+                        BorderAccentHex: "#0066CC",
+                        GuestUsername: "admin",
+                        ProtectedPasswordBase64: null,
+                        StartedAtUtc: DateTimeOffset.UtcNow,
+                        UseFullDesktopRdp: fullDesktop,
+                        EffectiveRedirection: r);
+
+                using (var railHost = new NativeHiddenRailHost(sandboxId: "sbx-r408-rail"))
+                {
+                    railHost.Start();
+                    IMsRdpClient10 client = railHost.Client!;
+                    _ = RailSessionManager.ConfigureClientSettings(client, MakeBox(false, redir), redir, "pw", testDesktopSize, 96u);
+                    object? coreObj = ((IMsRdpExtendedSettings)client).GetProperty(new BinaryString("CoreProperties"));
+                    Assert.NotNull(coreObj);
+                    Assert.True(MSTSCLibExtensions.TryGetInterface(coreObj, out IMsRdpExtendedSettings? coreProps) && coreProps is not null);
+                    railMultiTransportDisabled = !Convert.ToBoolean(coreProps.GetProperty(new BinaryString("UseMultiTransports")), CultureInfo.InvariantCulture);
+                    railUdpDisabled = Convert.ToBoolean(coreProps.GetProperty(new BinaryString("DisableUDPTransport")), CultureInfo.InvariantCulture);
+                }
+
+                using (var deskHost = new NativeHiddenRailHost(sandboxId: "sbx-r408-desk"))
+                {
+                    deskHost.Start();
+                    IMsRdpClient10 client = deskHost.Client!;
+                    _ = RailSessionManager.ConfigureClientSettings(client, MakeBox(true, redir), redir, "pw", testDesktopSize, 96u);
+                    object? coreObj = ((IMsRdpExtendedSettings)client).GetProperty(new BinaryString("CoreProperties"));
+                    Assert.NotNull(coreObj);
+                    Assert.True(MSTSCLibExtensions.TryGetInterface(coreObj, out IMsRdpExtendedSettings? coreProps) && coreProps is not null);
+                    deskMultiTransportDisabled = !Convert.ToBoolean(coreProps.GetProperty(new BinaryString("UseMultiTransports")), CultureInfo.InvariantCulture);
+                    deskUdpDisabled = Convert.ToBoolean(coreProps.GetProperty(new BinaryString("DisableUDPTransport")), CultureInfo.InvariantCulture);
+                }
+            }
+            catch (Exception ex)
+            {
+                rdpStaException = ex;
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "Sandvisor.R408RdpTestSta",
+        };
+        rdpStaThread.SetApartmentState(ApartmentState.STA);
+        rdpStaThread.Start();
+
+        Assert.True(await Task.Run(() => rdpStaThread.Join(TimeSpan.FromSeconds(15)), ct));
+        Assert.Null(rdpStaException);
+        Assert.True(railMultiTransportDisabled, "RAIL session must set CoreProperties.UseMultiTransports = false.");
+        Assert.True(railUdpDisabled, "RAIL session must set CoreProperties.DisableUDPTransport = true.");
+        Assert.True(deskMultiTransportDisabled, "Full-Desktop session must set CoreProperties.UseMultiTransports = false.");
+        Assert.True(deskUdpDisabled, "Full-Desktop session must set CoreProperties.DisableUDPTransport = true.");
+
+        // 2. R3-16a: Live STA SandboxBorderManager lazy overlay allocation:
+        //    - Hidden / 0x0 windows allocate 0 native overlay HWNDs.
+        //    - Flooding >512 hidden windows never starves or evicts a real visible bordered window.
+        //    - Detaching destroys the native overlay HWND cleanly (ActiveOverlayCount returns to 0).
+        Exception? lazyStaException = null;
+        int overlaysAfterHiddenFlood = -1;
+        int overlaysWithVisibleWindow = -1;
+        bool visibleStillBorderedAfterFlood = false;
+        int overlaysAfterDetach = -1;
+
+        var lazyStaThread = new Thread(() =>
+        {
+            List<nint> createdHwnds = [];
+            nint visibleHwnd = nint.Zero;
+            try
+            {
+                EnsureCloakTestWindowClassRegistered();
+                nint hInstance = GetModuleHandleW(null);
+
+                using var borderManager = new SandboxBorderManager();
+
+                // Attach 50 hidden/0x0 windows first -> 0 native overlay HWNDs allocated.
+                for (int i = 0; i < 50; i++)
+                {
+                    nint hiddenHwnd = CreateWindowExW(
+                        WsExToolWindow,
+                        CloakTestWindowClassName,
+                        $"Hidden-{i}",
+                        WsPopup, // NOT visible!
+                        0, 0, 0, 0,
+                        nint.Zero, nint.Zero, hInstance, nint.Zero);
+                    Assert.NotEqual(nint.Zero, hiddenHwnd);
+                    createdHwnds.Add(hiddenHwnd);
+                    borderManager.AttachBorder(hiddenHwnd, "sbx-lazy", "Lazy Box", "#0066CC");
+                }
+
+                PumpWin32Messages(TimeSpan.FromMilliseconds(50));
+                overlaysAfterHiddenFlood = borderManager.ActiveOverlayCount;
+
+                // Attach a real visible app window -> lazily allocates exactly 1 overlay HWND.
+                visibleHwnd = CreateWindowExW(
+                    WsExToolWindow,
+                    CloakTestWindowClassName,
+                    "Real App",
+                    WsPopup | WsVisible,
+                    120, 120, 360, 240,
+                    nint.Zero, nint.Zero, hInstance, nint.Zero);
+                Assert.NotEqual(nint.Zero, visibleHwnd);
+                borderManager.AttachBorder(visibleHwnd, "sbx-lazy", "Lazy Box", "#0066CC");
+                PumpWin32Messages(TimeSpan.FromMilliseconds(80));
+                overlaysWithVisibleWindow = borderManager.ActiveOverlayCount;
+
+                // Flood another 500 hidden windows (exceeding MaxTrackedWindowsPerSession=512) ->
+                // eviction MUST sacrifice hidden/unbordered windows and keep visibleHwnd bordered.
+                for (int i = 0; i < 500; i++)
+                {
+                    nint floodHwnd = CreateWindowExW(
+                        WsExToolWindow,
+                        CloakTestWindowClassName,
+                        $"Flood-{i}",
+                        WsPopup,
+                        0, 0, 0, 0,
+                        nint.Zero, nint.Zero, hInstance, nint.Zero);
+                    Assert.NotEqual(nint.Zero, floodHwnd);
+                    createdHwnds.Add(floodHwnd);
+                    borderManager.AttachBorder(floodHwnd, "sbx-lazy", "Lazy Box", "#0066CC");
+                }
+
+                PumpWin32Messages(TimeSpan.FromMilliseconds(80));
+                visibleStillBorderedAfterFlood = borderManager.TryGetOverlayHandle(visibleHwnd, out nint visOverlay)
+                    && visOverlay != nint.Zero
+                    && IsWindow(visOverlay);
+
+                borderManager.DetachBorder(visibleHwnd);
+                PumpWin32Messages(TimeSpan.FromMilliseconds(50));
+                overlaysAfterDetach = borderManager.ActiveOverlayCount;
+            }
+            catch (Exception ex)
+            {
+                lazyStaException = ex;
+            }
+            finally
+            {
+                if (visibleHwnd != nint.Zero && IsWindow(visibleHwnd))
+                {
+                    _ = DestroyWindow(visibleHwnd);
+                }
+
+                for (int i = 0; i < createdHwnds.Count; i++)
+                {
+                    if (IsWindow(createdHwnds[i]))
+                    {
+                        _ = DestroyWindow(createdHwnds[i]);
+                    }
+                }
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "Sandvisor.R316aLazyOverlaySta",
+        };
+        lazyStaThread.SetApartmentState(ApartmentState.STA);
+        lazyStaThread.Start();
+
+        Assert.True(await Task.Run(() => lazyStaThread.Join(TimeSpan.FromSeconds(15)), ct));
+        Assert.Null(lazyStaException);
+        Assert.Equal(0, overlaysAfterHiddenFlood);
+        Assert.Equal(1, overlaysWithVisibleWindow);
+        Assert.True(visibleStillBorderedAfterFlood, "Visible app window overlay must never be evicted by hidden-window flood.");
+        Assert.Equal(0, overlaysAfterDetach);
+
+        // 3. R4-06: SanitizeGuestProgramDisplayName strips C0/DEL control chars and caps output at 128 chars.
+        string hostileProgram = "\x00\x1b[31mEvil\r\n" + new string('A', 500) + "\x7f";
+        string sanitizedProgram = RailSessionManager.SanitizeGuestProgramDisplayName(hostileProgram);
+        Assert.Equal(128, sanitizedProgram.Length);
+        Assert.DoesNotContain('\x00', sanitizedProgram);
+        Assert.DoesNotContain('\x1b', sanitizedProgram);
+        Assert.DoesNotContain('\r', sanitizedProgram);
+        Assert.DoesNotContain('\n', sanitizedProgram);
+        Assert.DoesNotContain('\x7f', sanitizedProgram);
+    }
+
     [LibraryImport("user32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial nint GetWindow(nint hWnd, uint uCmd);

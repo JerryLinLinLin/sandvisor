@@ -1,3 +1,4 @@
+using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 
@@ -51,7 +52,9 @@ public static class PathSafetyAnalyzer
         bool hasTrailingSeparator = trimmedInput.EndsWith(Path.DirectorySeparatorChar)
             || trimmedInput.EndsWith(Path.AltDirectorySeparatorChar);
 
-        string fullPath = Path.GetFullPath(trimmedInput);
+        // Validate strict local drive-letter syntax BEFORE any filesystem call so untrusted
+        // clipboard/drop UNC or device paths (e.g. \\attacker\share\x) never trigger host DNS/SMB/NTLM probes.
+        string fullPath = PipeSecurityHelper.ValidateCallerHostPathSyntax(trimmedInput);
         string normalizedPath = Path.TrimEndingDirectorySeparator(fullPath);
 
         if (IsDirectoryTarget(normalizedPath, fullPath, hasTrailingSeparator))

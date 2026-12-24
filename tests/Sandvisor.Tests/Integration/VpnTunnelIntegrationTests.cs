@@ -1746,6 +1746,328 @@ public sealed class VpnTunnelIntegrationTests : IAsyncDisposable
         await Assert.ThrowsAsync<InvalidDataException>(() => unsignedVpnClient.PrepareVerifiedVpnTunnelPayloadAsync(ct));
     }
 
+    [Fact]
+    public async Task Round3VpnTunnelMuxHardeningEnforcesHandlerBoundsDuplicateOpenMemoryOverheadAndControlChannels()
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(25));
+        CancellationToken ct = timeoutCts.Token;
+
+        static async Task<(TcpClient Client, TcpClient Server)> CreateLoopbackPairAsync(CancellationToken token)
+        {
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var client = new TcpClient { NoDelay = true };
+            Task<TcpClient> acceptTask = listener.AcceptTcpClientAsync(token).AsTask();
+            await client.ConnectAsync(IPAddress.Loopback, port, token);
+            TcpClient server = await acceptTask;
+            server.NoDelay = true;
+            return (client, server);
+        }
+
+        // 1. Duplicate Open on a live stream ID must preserve the live stream without emitting Reset
+        //    and without tearing down the active handler.
+        {
+            (TcpClient clientTcp, TcpClient serverTcp) = await CreateLoopbackPairAsync(ct);
+            using (clientTcp)
+            using (serverTcp)
+            {
+                var echoReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                await using var serverMux = new VpnTunnelMux(
+                    serverTcp.GetStream(),
+                    incomingStreamHandler: async (incoming, token) =>
+                    {
+                        echoReady.TrySetResult();
+                        await EchoMuxStreamWithHalfCloseAsync(incoming, token);
+                    },
+                    ownsTransport: false);
+
+                NetworkStream rawClient = clientTcp.GetStream();
+                byte[] openFrame = new byte[9];
+                openFrame[0] = (byte)VpnMuxFrameType.Open;
+                BinaryPrimitives.WriteUInt32BigEndian(openFrame.AsSpan(1, 4), 10u);
+                BinaryPrimitives.WriteInt32BigEndian(openFrame.AsSpan(5, 4), 0);
+
+                // Send initial Open, read OpenAck, then send duplicate Open for stream 10.
+                await rawClient.WriteAsync(openFrame, ct);
+                byte[] ackHdr = await ReadExactBytesAsync(rawClient, 9, ct);
+                Assert.Equal((byte)VpnMuxFrameType.OpenAck, ackHdr[0]);
+                Assert.Equal(10u, BinaryPrimitives.ReadUInt32BigEndian(ackHdr.AsSpan(1, 4)));
+                await echoReady.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+                await rawClient.WriteAsync(openFrame, ct);
+
+                // Immediately send Data + Fin on stream 10 and confirm echo succeeds with zero Reset frame.
+                byte[] msg = "dup-open-survivor"u8.ToArray();
+                byte[] dataFrame = new byte[9 + msg.Length];
+                dataFrame[0] = (byte)VpnMuxFrameType.Data;
+                BinaryPrimitives.WriteUInt32BigEndian(dataFrame.AsSpan(1, 4), 10u);
+                BinaryPrimitives.WriteInt32BigEndian(dataFrame.AsSpan(5, 4), msg.Length);
+                msg.CopyTo(dataFrame.AsSpan(9));
+                await rawClient.WriteAsync(dataFrame, ct);
+
+                byte[] replyHdr = await ReadExactBytesAsync(rawClient, 9, ct);
+                while (replyHdr[0] == (byte)VpnMuxFrameType.WindowUpdate)
+                {
+                    int wLen = BinaryPrimitives.ReadInt32BigEndian(replyHdr.AsSpan(5, 4));
+                    if (wLen > 0)
+                    {
+                        _ = await ReadExactBytesAsync(rawClient, wLen, ct);
+                    }
+
+                    replyHdr = await ReadExactBytesAsync(rawClient, 9, ct);
+                }
+
+                Assert.Equal((byte)VpnMuxFrameType.Data, replyHdr[0]);
+                int replyLen = BinaryPrimitives.ReadInt32BigEndian(replyHdr.AsSpan(5, 4));
+                byte[] replyPayload = await ReadExactBytesAsync(rawClient, replyLen, ct);
+                Assert.Equal(msg, replyPayload);
+            }
+        }
+
+        // 2. Stalled handler receives immediate cancellation via linked AbortToken when peer sends Reset.
+        {
+            (TcpClient clientTcp, TcpClient serverTcp) = await CreateLoopbackPairAsync(ct);
+            using (clientTcp)
+            using (serverTcp)
+            {
+                var handlerStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var handlerCanceled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                await using var serverMux = new VpnTunnelMux(
+                    serverTcp.GetStream(),
+                    incomingStreamHandler: async (incoming, token) =>
+                    {
+                        handlerStarted.TrySetResult();
+                        try
+                        {
+                            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            handlerCanceled.TrySetResult(true);
+                        }
+                    },
+                    ownsTransport: false);
+                await using var clientMux = new VpnTunnelMux(clientTcp.GetStream(), ownsTransport: false);
+
+                VpnMuxStream stream = await clientMux.OpenStreamAsync(ct);
+                await handlerStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+                await stream.DisposeAsync();
+                Assert.True(await handlerCanceled.Task.WaitAsync(TimeSpan.FromSeconds(5), ct));
+            }
+        }
+
+        // 3. 1-byte Data frame burst trips backing-memory ChargedBytes cap and releases global budget on Reset/fault.
+        {
+            (TcpClient clientTcp, TcpClient serverTcp) = await CreateLoopbackPairAsync(ct);
+            using (clientTcp)
+            using (serverTcp)
+            {
+                var holdHandler = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                await using var serverMux = new VpnTunnelMux(
+                    serverTcp.GetStream(),
+                    incomingStreamHandler: async (_, token) =>
+                    {
+                        try
+                        {
+                            await holdHandler.Task.WaitAsync(token);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                        }
+                    },
+                    ownsTransport: false);
+
+                NetworkStream rawClient = clientTcp.GetStream();
+                byte[] openFrame = new byte[9];
+                openFrame[0] = (byte)VpnMuxFrameType.Open;
+                BinaryPrimitives.WriteUInt32BigEndian(openFrame.AsSpan(1, 4), 21u);
+                await rawClient.WriteAsync(openFrame, ct);
+                _ = await ReadExactBytesAsync(rawClient, 9, ct); // OpenAck
+
+                // Send > MaxQueuedChunksPerStream (2048) 1-byte Data frames without server reading.
+                // Each 1-byte frame is backed by a >= 16 B rented buffer + 64 B overhead and counts against chunk cap.
+                byte[] oneByteBatch = new byte[10 * 256];
+                for (int i = 0; i < 256; i++)
+                {
+                    int off = i * 10;
+                    oneByteBatch[off] = (byte)VpnMuxFrameType.Data;
+                    BinaryPrimitives.WriteUInt32BigEndian(oneByteBatch.AsSpan(off + 1, 4), 21u);
+                    BinaryPrimitives.WriteInt32BigEndian(oneByteBatch.AsSpan(off + 5, 4), 1);
+                    oneByteBatch[off + 9] = 0x41;
+                }
+
+                for (int batch = 0; batch < 10; batch++)
+                {
+                    await rawClient.WriteAsync(oneByteBatch, ct);
+                }
+
+                // Server must emit Reset for stream 21 and drain global accounting back to 0 immediately.
+                byte[] resetHdr = await ReadExactBytesAsync(rawClient, 9, ct);
+                Assert.Equal((byte)VpnMuxFrameType.Reset, resetHdr[0]);
+                Assert.Equal(21u, BinaryPrimitives.ReadUInt32BigEndian(resetHdr.AsSpan(1, 4)));
+                await WaitUntilAsync(() => serverMux.TotalQueuedReceiveBytes == 0L, TimeSpan.FromSeconds(5), ct);
+                holdHandler.TrySetResult();
+            }
+        }
+
+        // 4. Full-window MSS (1,460 B) & TLS 1.3 record (16,405 B) transfers complete with zero false resets,
+        //    and a 10,000 Ping burst stays strictly bounded without stalling data frames.
+        {
+            (TcpClient clientTcp, TcpClient serverTcp) = await CreateLoopbackPairAsync(ct);
+            using (clientTcp)
+            using (serverTcp)
+            {
+                await using var serverMux = new VpnTunnelMux(
+                    serverTcp.GetStream(),
+                    incomingStreamHandler: EchoMuxStreamWithHalfCloseAsync,
+                    ownsTransport: false);
+                await using var clientMux = new VpnTunnelMux(clientTcp.GetStream(), ownsTransport: false);
+
+                // (a) 1,460 B MSS burst (512 KiB total = > full initial 512 KiB stream window)
+                byte[] mssPayload = CreateDeterministicPayload(1460 * 360);
+                await using (VpnMuxStream mssStream = await clientMux.OpenStreamAsync(ct))
+                {
+                    Task<byte[]> readTask = ReadExactBytesAsync(mssStream, mssPayload.Length, ct);
+                    for (int off = 0; off < mssPayload.Length; off += 1460)
+                    {
+                        await mssStream.WriteAsync(mssPayload.AsMemory(off, Math.Min(1460, mssPayload.Length - off)), ct);
+                    }
+
+                    byte[] echoed = await readTask;
+                    Assert.Equal(mssPayload, echoed);
+                }
+
+                // (b) 16,405 B TLS 1.3 record burst (64 records = ~1 MiB)
+                byte[] tlsPayload = CreateDeterministicPayload(16_405 * 64);
+                await using (VpnMuxStream tlsStream = await clientMux.OpenStreamAsync(ct))
+                {
+                    Task<byte[]> readTask = ReadExactBytesAsync(tlsStream, tlsPayload.Length, ct);
+                    for (int off = 0; off < tlsPayload.Length; off += 16_405)
+                    {
+                        await tlsStream.WriteAsync(tlsPayload.AsMemory(off, Math.Min(16_405, tlsPayload.Length - off)), ct);
+                    }
+
+                    byte[] echoed = await readTask;
+                    Assert.Equal(tlsPayload, echoed);
+                }
+
+                await WaitUntilAsync(() => serverMux.TotalQueuedReceiveBytes == 0L, TimeSpan.FromSeconds(5), ct);
+            }
+        }
+
+        // 5. 10,000 Ping burst on raw peer transport never exhausts memory or stalls subsequent streams.
+        {
+            (TcpClient clientTcp, TcpClient serverTcp) = await CreateLoopbackPairAsync(ct);
+            using (clientTcp)
+            using (serverTcp)
+            {
+                await using var serverMux = new VpnTunnelMux(
+                    serverTcp.GetStream(),
+                    incomingStreamHandler: EchoMuxStreamWithHalfCloseAsync,
+                    ownsTransport: false);
+
+                NetworkStream rawClient = clientTcp.GetStream();
+                byte[] pingBurst = new byte[9 * 500];
+                for (int i = 0; i < 500; i++)
+                {
+                    pingBurst[i * 9] = (byte)VpnMuxFrameType.Ping;
+                }
+
+                for (int batch = 0; batch < 20; batch++)
+                {
+                    await rawClient.WriteAsync(pingBurst, ct);
+                }
+
+                // Follow with a normal Open + Data to prove server remains responsive & bounded.
+                byte[] open = new byte[9];
+                open[0] = (byte)VpnMuxFrameType.Open;
+                BinaryPrimitives.WriteUInt32BigEndian(open.AsSpan(1, 4), 77u);
+                await rawClient.WriteAsync(open, ct);
+
+                bool sawOpenAck = false;
+                int pongCount = 0;
+                while (!sawOpenAck)
+                {
+                    byte[] hdr = await ReadExactBytesAsync(rawClient, 9, ct);
+                    int len = BinaryPrimitives.ReadInt32BigEndian(hdr.AsSpan(5, 4));
+                    if (len > 0)
+                    {
+                        _ = await ReadExactBytesAsync(rawClient, len, ct);
+                    }
+
+                    if (hdr[0] == (byte)VpnMuxFrameType.Pong)
+                    {
+                        pongCount++;
+                    }
+                    else if (hdr[0] == (byte)VpnMuxFrameType.OpenAck
+                        && BinaryPrimitives.ReadUInt32BigEndian(hdr.AsSpan(1, 4)) == 77u)
+                    {
+                        sawOpenAck = true;
+                    }
+                }
+
+                Assert.True(sawOpenAck);
+                // Coalescing collapses the 10,000-Ping flood to strictly fewer Pongs without dropping stream control.
+                Assert.True(pongCount < 10_000, $"Expected coalesced Pong count < 10000, got {pongCount}.");
+            }
+        }
+
+        // 6. R1-A regression: unknown frame type with non-zero payload faults mux cleanly (single ArrayPool return, no double-return),
+        //    and WindowUpdate with delta = int.MaxValue clamps positively instead of wrapping negative.
+        {
+            (TcpClient clientTcp, TcpClient serverTcp) = await CreateLoopbackPairAsync(ct);
+            using (clientTcp)
+            using (serverTcp)
+            {
+                await using var serverMux = new VpnTunnelMux(
+                    serverTcp.GetStream(),
+                    incomingStreamHandler: EchoMuxStreamWithHalfCloseAsync,
+                    ownsTransport: false);
+
+                NetworkStream rawClient = clientTcp.GetStream();
+
+                // Open stream 88 and send hostile WindowUpdate(int.MaxValue), then verify server can still echo data.
+                byte[] open88 = new byte[9];
+                open88[0] = (byte)VpnMuxFrameType.Open;
+                BinaryPrimitives.WriteUInt32BigEndian(open88.AsSpan(1, 4), 88u);
+                await rawClient.WriteAsync(open88, ct);
+                _ = await ReadExactBytesAsync(rawClient, 9, ct); // OpenAck
+
+                byte[] overflowWin = new byte[13];
+                overflowWin[0] = (byte)VpnMuxFrameType.WindowUpdate;
+                BinaryPrimitives.WriteUInt32BigEndian(overflowWin.AsSpan(1, 4), 88u);
+                BinaryPrimitives.WriteInt32BigEndian(overflowWin.AsSpan(5, 4), 4);
+                BinaryPrimitives.WriteInt32BigEndian(overflowWin.AsSpan(9, 4), int.MaxValue);
+                await rawClient.WriteAsync(overflowWin, ct);
+
+                byte[] pingData = "post-overflow"u8.ToArray();
+                byte[] data88 = new byte[9 + pingData.Length];
+                data88[0] = (byte)VpnMuxFrameType.Data;
+                BinaryPrimitives.WriteUInt32BigEndian(data88.AsSpan(1, 4), 88u);
+                BinaryPrimitives.WriteInt32BigEndian(data88.AsSpan(5, 4), pingData.Length);
+                pingData.CopyTo(data88.AsSpan(9));
+                await rawClient.WriteAsync(data88, ct);
+
+                byte[] echoedHdr = await ReadExactBytesAsync(rawClient, 9, ct);
+                Assert.Equal((byte)VpnMuxFrameType.Data, echoedHdr[0]);
+                int echoedLen = BinaryPrimitives.ReadInt32BigEndian(echoedHdr.AsSpan(5, 4));
+                Assert.Equal(pingData, await ReadExactBytesAsync(rawClient, echoedLen, ct));
+
+                // Now send unknown frame type 0xFF with 16-byte payload -> mux faults cleanly without double-returning buffer.
+                byte[] unknownFrame = new byte[9 + 16];
+                unknownFrame[0] = 0xFF;
+                BinaryPrimitives.WriteUInt32BigEndian(unknownFrame.AsSpan(1, 4), 88u);
+                BinaryPrimitives.WriteInt32BigEndian(unknownFrame.AsSpan(5, 4), 16);
+                await rawClient.WriteAsync(unknownFrame, ct);
+
+                await WaitUntilAsync(() => !serverMux.IsConnected, TimeSpan.FromSeconds(5), ct);
+                await WaitUntilAsync(() => serverMux.ActiveIncomingHandlerCount == 0, TimeSpan.FromSeconds(5), ct);
+            }
+        }
+    }
+
     public ValueTask DisposeAsync()
     {
         for (int attempt = 0; attempt < 5; attempt++)

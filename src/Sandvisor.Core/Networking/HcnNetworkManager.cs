@@ -291,6 +291,7 @@ public sealed class HcnNetworkManager : IDisposable
 
         IReadOnlyList<string> hostIpv4Snapshot = DetectHostIpv4Addresses();
         IReadOnlyList<string> hostIpv6Snapshot = DetectHostIpv6Addresses();
+        IReadOnlyList<string> hostOnLinkSubnetsSnapshot = DetectHostOnLinkIpv4Subnets();
 
         IReadOnlyList<HcnEndpointPolicy> policies = networkConfig.Mode == NetworkIsolationMode.Transparent
             ? []
@@ -298,7 +299,9 @@ public sealed class HcnNetworkManager : IDisposable
                 networkConfig,
                 hostIpv4AddressesOverride: hostIpv4Snapshot,
                 gatewayAddressOverride: liveGateway,
-                hostIpv6AddressesOverride: hostIpv6Snapshot);
+                hostIpv6AddressesOverride: hostIpv6Snapshot,
+                subnetPrefixOverride: liveSubnet,
+                hostOnLinkIpv4SubnetsOverride: hostOnLinkSubnetsSnapshot);
 
         var modifyRequest = new HcnModifyEndpointPoliciesRequest(
             ResourceType: "Policy",
@@ -328,7 +331,8 @@ public sealed class HcnNetworkManager : IDisposable
                 liveGateway!,
                 networkConfig,
                 hostIpv4Override: hostIpv4Snapshot,
-                vSwitchId: liveVSwitchId);
+                vSwitchId: liveVSwitchId,
+                hostOnLinkIpv4SubnetsOverride: hostOnLinkSubnetsSnapshot);
 
             try
             {
@@ -353,7 +357,8 @@ public sealed class HcnNetworkManager : IDisposable
                             tracked.GatewayAddress,
                             previousConfig,
                             hostIpv4Override: hostIpv4Snapshot,
-                            vSwitchId: tracked.VSwitchId ?? liveVSwitchId);
+                            vSwitchId: tracked.VSwitchId ?? liveVSwitchId,
+                            hostOnLinkIpv4SubnetsOverride: hostOnLinkSubnetsSnapshot);
                     }
                     else
                     {
@@ -371,7 +376,8 @@ public sealed class HcnNetworkManager : IDisposable
                 throw;
             }
 
-            EnsureHostAddressChangeSubscribed(FormatHostIpFingerprint(hostIpv4Snapshot, hostIpv6Snapshot));
+            EnsureHostAddressChangeSubscribed(
+                FormatHostIpFingerprint(hostIpv4Snapshot, hostIpv6Snapshot, hostOnLinkSubnetsSnapshot));
             _managedEndpoints.AddOrUpdate(
                 endpointId,
                 _ => new ManagedEndpointState(Guid.Empty, liveSubnet, liveGateway, IsPerSandboxNetwork: false, networkConfig, liveVSwitchId),
@@ -466,7 +472,9 @@ public sealed class HcnNetworkManager : IDisposable
         NetworkProfileConfig networkConfig,
         IReadOnlyCollection<string>? hostIpv4AddressesOverride = null,
         string? gatewayAddressOverride = null,
-        IReadOnlyCollection<string>? hostIpv6AddressesOverride = null)
+        IReadOnlyCollection<string>? hostIpv6AddressesOverride = null,
+        string? subnetPrefixOverride = null,
+        IReadOnlyCollection<string>? hostOnLinkIpv4SubnetsOverride = null)
     {
         ArgumentNullException.ThrowIfNull(networkConfig);
 
@@ -480,10 +488,14 @@ public sealed class HcnNetworkManager : IDisposable
         string gatewayAddress = string.IsNullOrWhiteSpace(gatewayAddressOverride)
             ? NatGatewayAddress
             : gatewayAddressOverride.Trim();
+        string subnetPrefix = string.IsNullOrWhiteSpace(subnetPrefixOverride)
+            ? NatSubnetPrefix
+            : subnetPrefixOverride.Trim();
 
         var policies = new List<HcnAclPolicyDocument>();
 
-        // Priority 100: Allow guest DNS (UDP/TCP 53) and DHCP (UDP 67/68) to the Sandvisor-NAT gateway.
+        // Priority 100: Allow guest DNS (UDP/TCP 53) and DHCP (UDP 67/68) to the Sandvisor-NAT gateway,
+        // pinned to the sandbox source subnet (plus 0.0.0.0/32 for RFC 2131 broadcast DHCP DISCOVER/REQUEST).
         policies.Add(
             new HcnAclPolicyDocument(
                 Type: "ACL",
@@ -494,6 +506,7 @@ public sealed class HcnNetworkManager : IDisposable
                     RuleType: "Switch",
                     Priority: PriorityAllowGatewayServices,
                     Protocols: "6,17",
+                    LocalAddresses: subnetPrefix,
                     RemoteAddresses: $"{gatewayAddress}/32",
                     RemotePorts: "53")));
 
@@ -507,7 +520,36 @@ public sealed class HcnNetworkManager : IDisposable
                     RuleType: "Switch",
                     Priority: PriorityAllowGatewayServices,
                     Protocols: "17",
-                    RemoteAddresses: $"{gatewayAddress}/32,255.255.255.255/32",
+                    LocalAddresses: subnetPrefix,
+                    RemoteAddresses: $"{gatewayAddress}/32",
+                    RemotePorts: "67,68")));
+
+        policies.Add(
+            new HcnAclPolicyDocument(
+                Type: "ACL",
+                Settings: new HcnAclPolicySettings(
+                    Id: "sandvisor-allow-broadcast-dhcp-discover",
+                    Action: "Allow",
+                    Direction: "Out",
+                    RuleType: "Switch",
+                    Priority: PriorityAllowGatewayServices,
+                    Protocols: "17",
+                    LocalAddresses: "0.0.0.0/32",
+                    RemoteAddresses: "255.255.255.255/32",
+                    RemotePorts: "67,68")));
+
+        policies.Add(
+            new HcnAclPolicyDocument(
+                Type: "ACL",
+                Settings: new HcnAclPolicySettings(
+                    Id: "sandvisor-allow-broadcast-dhcp-rebind",
+                    Action: "Allow",
+                    Direction: "Out",
+                    RuleType: "Switch",
+                    Priority: PriorityAllowGatewayServices,
+                    Protocols: "17",
+                    LocalAddresses: subnetPrefix,
+                    RemoteAddresses: "255.255.255.255/32",
                     RemotePorts: "67,68")));
 
         // Priority 150-199: User-configured StandardNat whitelist Allow rules (higher priority than Priority 200 block).
@@ -538,13 +580,19 @@ public sealed class HcnNetworkManager : IDisposable
                             RuleType: "Switch",
                             Priority: priority,
                             Protocols: NormalizeAclProtocol(rule.Protocol, hasPortConstraint: normalizedPorts is not null),
+                            LocalAddresses: subnetPrefix,
                             RemoteAddresses: NormalizeAddressPrefix(rule.RemoteAddressPrefix),
                             RemotePorts: normalizedPorts)));
             }
         }
 
-        // Priority 200: Block outbound access to RFC1918 private networks, link-local, reserved ranges, and all detected host IPv4 addresses.
-        string blockedAddresses = BuildBlockedPrivateAndHostAddressList(hostIpv4AddressesOverride);
+        // Priority 200: Block outbound access to RFC1918 private networks, link-local, reserved ranges,
+        // detected host IPv4 addresses, and publicly addressed physical on-link host subnets.
+        string blockedAddresses = BuildBlockedPrivateAndHostAddressList(
+            hostIpv4AddressesOverride,
+            hostOnLinkIpv4SubnetsOverride,
+            subnetPrefix,
+            gatewayAddress);
         policies.Add(
             new HcnAclPolicyDocument(
                 Type: "ACL",
@@ -572,7 +620,7 @@ public sealed class HcnNetworkManager : IDisposable
                     Protocols: HcnProtocolAny,
                     RemoteAddresses: blockedIpv6Addresses)));
 
-        // Priority 1000: Allow remaining outbound public internet traffic.
+        // Priority 1000: Allow remaining outbound public internet traffic from the sandbox subnet only.
         policies.Add(
             new HcnAclPolicyDocument(
                 Type: "ACL",
@@ -583,6 +631,7 @@ public sealed class HcnNetworkManager : IDisposable
                     RuleType: "Switch",
                     Priority: PriorityAllowInternet,
                     Protocols: HcnProtocolAny,
+                    LocalAddresses: subnetPrefix,
                     RemoteAddresses: "0.0.0.0/0")));
 
         return policies;
@@ -592,7 +641,9 @@ public sealed class HcnNetworkManager : IDisposable
         NetworkProfileConfig networkConfig,
         IReadOnlyCollection<string>? hostIpv4AddressesOverride = null,
         string? gatewayAddressOverride = null,
-        IReadOnlyCollection<string>? hostIpv6AddressesOverride = null)
+        IReadOnlyCollection<string>? hostIpv6AddressesOverride = null,
+        string? subnetPrefixOverride = null,
+        IReadOnlyCollection<string>? hostOnLinkIpv4SubnetsOverride = null)
     {
         ArgumentNullException.ThrowIfNull(networkConfig);
 
@@ -609,7 +660,9 @@ public sealed class HcnNetworkManager : IDisposable
             networkConfig,
             hostIpv4AddressesOverride: hostIpv4AddressesOverride,
             gatewayAddressOverride: gatewayAddressOverride,
-            hostIpv6AddressesOverride: hostIpv6AddressesOverride);
+            hostIpv6AddressesOverride: hostIpv6AddressesOverride,
+            subnetPrefixOverride: subnetPrefixOverride,
+            hostOnLinkIpv4SubnetsOverride: hostOnLinkIpv4SubnetsOverride);
         foreach (HcnAclPolicyDocument aclPolicy in aclPolicies)
         {
             JsonElement settingsElement = JsonSerializer.SerializeToElement(
@@ -758,6 +811,146 @@ public sealed class HcnNetworkManager : IDisposable
         var sorted = new List<string>(addresses);
         sorted.Sort(StringComparer.Ordinal);
         return sorted;
+    }
+
+    public static IReadOnlyList<string> DetectHostOnLinkIpv4Subnets()
+    {
+        var subnets = new HashSet<string>(StringComparer.Ordinal);
+        Dictionary<Guid, WindowsNetworkInterfaceMetadata> ifTable = WindowsNetworkInterfaceTable.TryQueryByGuid();
+
+        try
+        {
+            NetworkInterface[] interfaces = NetworkInterface.GetAllNetworkInterfaces();
+            foreach (NetworkInterface nic in interfaces)
+            {
+                if (nic.OperationalStatus != OperationalStatus.Up
+                    || nic.NetworkInterfaceType is NetworkInterfaceType.Loopback
+                        or NetworkInterfaceType.Tunnel
+                        or NetworkInterfaceType.Ppp
+                        or NetworkInterfaceType.Unknown)
+                {
+                    continue;
+                }
+
+                string name = nic.Name ?? string.Empty;
+                string description = nic.Description ?? string.Empty;
+                if (name.StartsWith("vEthernet", StringComparison.OrdinalIgnoreCase)
+                    || IsVirtualAdapterDescription(description)
+                    || HostVpnAdapterDiscovery.IsLikelyVpnAdapter(name, description, nic.NetworkInterfaceType))
+                {
+                    continue;
+                }
+
+                if (Guid.TryParse(nic.Id, out Guid nicGuid)
+                    && ifTable.TryGetValue(nicGuid, out WindowsNetworkInterfaceMetadata metadata)
+                    && !metadata.IsPhysicalBridgeCandidate)
+                {
+                    continue;
+                }
+
+                IPInterfaceProperties ipProps;
+                try
+                {
+                    ipProps = nic.GetIPProperties();
+                }
+                catch (NetworkInformationException)
+                {
+                    continue;
+                }
+
+                foreach (UnicastIPAddressInformation unicast in ipProps.UnicastAddresses)
+                {
+                    if (unicast.Address.AddressFamily != AddressFamily.InterNetwork
+                        || IPAddress.IsLoopback(unicast.Address)
+                        || unicast.IPv4Mask is null)
+                    {
+                        continue;
+                    }
+
+                    if (!TryComputeNonPrivateOnLinkIpv4Prefix(unicast.Address, unicast.IPv4Mask, out string? prefix)
+                        || string.IsNullOrEmpty(prefix))
+                    {
+                        continue;
+                    }
+
+                    subnets.Add(prefix);
+                }
+            }
+        }
+        catch (NetworkInformationException)
+        {
+            // Return any prefixes collected before adapter enumeration changed state.
+        }
+
+        var sorted = new List<string>(subnets);
+        sorted.Sort(StringComparer.Ordinal);
+        return sorted;
+    }
+
+    internal static bool TryComputeNonPrivateOnLinkIpv4Prefix(
+        IPAddress address,
+        IPAddress mask,
+        out string? normalizedCidr)
+    {
+        normalizedCidr = null;
+        if (address.AddressFamily != AddressFamily.InterNetwork || mask.AddressFamily != AddressFamily.InterNetwork)
+        {
+            return false;
+        }
+
+        Span<byte> addrBytes = stackalloc byte[4];
+        Span<byte> maskBytes = stackalloc byte[4];
+        if (!address.TryWriteBytes(addrBytes, out int addrLen) || addrLen != 4
+            || !mask.TryWriteBytes(maskBytes, out int maskLen) || maskLen != 4)
+        {
+            return false;
+        }
+
+        uint addrVal = BinaryPrimitives.ReadUInt32BigEndian(addrBytes);
+        uint maskVal = BinaryPrimitives.ReadUInt32BigEndian(maskBytes);
+        if (!TryGetContiguousPrefixLength(maskVal, out int prefixLength) || prefixLength is < 16 or >= 32)
+        {
+            return false;
+        }
+
+        uint networkVal = addrVal & maskVal;
+
+        // Exclude RFC 2544 198.18.0.0/15 (widely used by host TUN/Fake-IP proxies such as Clash/Mihomo)
+        // and any prefix already covered by the static private/link-local/reserved blocklist.
+        const uint rfc2544Network = 0xC612_0000u;
+        const uint rfc2544Mask = 0xFFFE_0000u;
+        if ((networkVal & rfc2544Mask) == rfc2544Network && prefixLength >= 15)
+        {
+            return false;
+        }
+
+        if (WfpIsolationManager.IsIpv4CidrCoveredByPrivateOrLinkLocal(networkVal, prefixLength))
+        {
+            return false;
+        }
+
+        Span<byte> netBytes = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(netBytes, networkVal);
+        normalizedCidr = string.Create(CultureInfo.InvariantCulture, $"{new IPAddress(netBytes)}/{prefixLength}");
+        return true;
+    }
+
+    private static bool TryGetContiguousPrefixLength(uint mask, out int prefixLength)
+    {
+        prefixLength = 0;
+        if (mask == 0)
+        {
+            return true;
+        }
+
+        uint inverted = ~mask;
+        if ((inverted & (inverted + 1u)) != 0u)
+        {
+            return false;
+        }
+
+        prefixLength = System.Numerics.BitOperations.PopCount(mask);
+        return true;
     }
 
     public static IReadOnlyList<string> DetectHostIpv6Addresses()
@@ -1106,15 +1299,20 @@ public sealed class HcnNetworkManager : IDisposable
     }
 
     private static string ComputeHostIpFingerprint() =>
-        FormatHostIpFingerprint(DetectHostIpv4Addresses(), DetectHostIpv6Addresses());
+        FormatHostIpFingerprint(
+            DetectHostIpv4Addresses(),
+            DetectHostIpv6Addresses(),
+            DetectHostOnLinkIpv4Subnets());
 
-    private static string FormatHostIpFingerprint(
+    internal static string FormatHostIpFingerprint(
         IReadOnlyCollection<string> ipv4Addresses,
-        IReadOnlyCollection<string> ipv6Addresses)
+        IReadOnlyCollection<string> ipv6Addresses,
+        IReadOnlyCollection<string>? onLinkIpv4Subnets = null)
     {
         string v4 = string.Join(',', ipv4Addresses);
         string v6 = string.Join(',', ipv6Addresses);
-        return $"{v4}|{v6}";
+        string onLink = onLinkIpv4Subnets is { Count: > 0 } ? string.Join(',', onLinkIpv4Subnets) : string.Empty;
+        return $"{v4}|{v6}|{onLink}";
     }
 
     private async Task<Guid> CreateDedicatedNatNetworkAsync(
@@ -1282,12 +1480,15 @@ public sealed class HcnNetworkManager : IDisposable
 
         IReadOnlyList<string> hostIpv4Snapshot = DetectHostIpv4Addresses();
         IReadOnlyList<string> hostIpv6Snapshot = DetectHostIpv6Addresses();
+        IReadOnlyList<string> hostOnLinkSubnetsSnapshot = DetectHostOnLinkIpv4Subnets();
 
         IReadOnlyList<HcnEndpointPolicy> builtPolicies = BuildEndpointPolicies(
             networkConfig,
             hostIpv4AddressesOverride: hostIpv4Snapshot,
             gatewayAddressOverride: topology?.GatewayAddress,
-            hostIpv6AddressesOverride: hostIpv6Snapshot);
+            hostIpv6AddressesOverride: hostIpv6Snapshot,
+            subnetPrefixOverride: topology?.SubnetPrefix,
+            hostOnLinkIpv4SubnetsOverride: hostOnLinkSubnetsSnapshot);
         IReadOnlyList<HcnEndpointPolicy>? policies = builtPolicies.Count > 0 ? builtPolicies : null;
 
         var endpointDocument = new HcnEndpointDocument(
@@ -1341,8 +1542,10 @@ public sealed class HcnNetworkManager : IDisposable
                     topology.Value.GatewayAddress,
                     networkConfig,
                     hostIpv4Override: hostIpv4Snapshot,
-                    vSwitchId: resolvedVSwitchId);
-                EnsureHostAddressChangeSubscribed(FormatHostIpFingerprint(hostIpv4Snapshot, hostIpv6Snapshot));
+                    vSwitchId: resolvedVSwitchId,
+                    hostOnLinkIpv4SubnetsOverride: hostOnLinkSubnetsSnapshot);
+                EnsureHostAddressChangeSubscribed(
+                    FormatHostIpFingerprint(hostIpv4Snapshot, hostIpv6Snapshot, hostOnLinkSubnetsSnapshot));
             }
 
             _managedEndpoints[endpointId] = new ManagedEndpointState(
@@ -1802,10 +2005,13 @@ public sealed class HcnNetworkManager : IDisposable
     }
 
     private static string BuildBlockedPrivateAndHostAddressList(
-        IReadOnlyCollection<string>? hostIpv4AddressesOverride)
+        IReadOnlyCollection<string>? hostIpv4AddressesOverride,
+        IReadOnlyCollection<string>? hostOnLinkIpv4SubnetsOverride = null,
+        string? sandboxSubnetCidr = null,
+        string? gatewayAddress = null)
     {
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        var ordered = new List<string>(s_rfc1918AndLinkLocalPrefixes.Length + 4);
+        var ordered = new List<string>(s_rfc1918AndLinkLocalPrefixes.Length + 6);
 
         foreach (string prefix in s_rfc1918AndLinkLocalPrefixes)
         {
@@ -1824,6 +2030,30 @@ public sealed class HcnNetworkManager : IDisposable
             }
 
             string normalized = NormalizeAddressPrefix(rawAddress);
+            if (seen.Add(normalized))
+            {
+                ordered.Add(normalized);
+            }
+        }
+
+        IReadOnlyCollection<string> onLinkSubnets = hostOnLinkIpv4SubnetsOverride
+            ?? (hostIpv4AddressesOverride is null ? DetectHostOnLinkIpv4Subnets() : []);
+        foreach (string rawSubnet in onLinkSubnets)
+        {
+            if (string.IsNullOrWhiteSpace(rawSubnet))
+            {
+                continue;
+            }
+
+            string normalized = NormalizeAddressPrefix(rawSubnet);
+            if (!WfpIsolationManager.TryParseIpv4Cidr(normalized, out WfpIsolationManager.Ipv4Cidr parsedSubnet)
+                || WfpIsolationManager.IsIpv4CidrCoveredByPrivateOrLinkLocal(parsedSubnet.Address, parsedSubnet.PrefixLength)
+                || WfpIsolationManager.IsIpv4CidrInRfc2544BenchmarkRange(parsedSubnet.Address, parsedSubnet.PrefixLength)
+                || WfpIsolationManager.DoesIpv4CidrOverlapSandboxOrGateway(normalized, sandboxSubnetCidr, gatewayAddress))
+            {
+                continue;
+            }
+
             if (seen.Add(normalized))
             {
                 ordered.Add(normalized);

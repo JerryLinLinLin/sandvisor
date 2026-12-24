@@ -1,7 +1,9 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.IO.Pipes;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
 using Microsoft.Win32.SafeHandles;
 using Sandvisor.Core.Diagnostics;
@@ -28,7 +30,15 @@ internal sealed class SandboxExecCoordinator
     private const long HostFreeSpaceReserveBytes = 1024L * 1024 * 1024;
     private const long DirectoryFreeSpaceCheckIntervalBytes = 16L * 1024 * 1024;
 
+    private const int DefaultForegroundExecTimeoutSeconds = 120;
+    private const int MaxForegroundExecTimeoutSeconds = 86_400;
+    private const int HostExecDeadlineGraceSeconds = 15;
+    private const int MaxClientExecStreamFrameBytes = 512 * 1024;
+    private const int ClientStdinChannelCapacity = 16;
+
     private static readonly TimeSpan s_execHandshakeTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan s_clientErrorWriteTimeout = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan s_pipeDisconnectPollInterval = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan s_prepareDirectoryTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan s_directoryDownloadOverallTimeout = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan s_jobControlDefaultTimeout = TimeSpan.FromSeconds(30);
@@ -40,6 +50,8 @@ internal sealed class SandboxExecCoordinator
     private readonly SandboxTelemetryCoordinator _telemetryCoordinator;
     private readonly ILogger _logger;
     private readonly Func<CallerIdentityInfo, bool> _isEffectiveAdmin;
+
+    internal TimeSpan HostExecDeadlineGrace { get; set; } = TimeSpan.FromSeconds(HostExecDeadlineGraceSeconds);
 
     public SandboxExecCoordinator(
         SandvisorConfigStore configStore,
@@ -145,6 +157,10 @@ internal sealed class SandboxExecCoordinator
                 session.Template,
                 session.BaseImage);
 
+            int? effectiveTimeoutSeconds = execReq.Detach
+                ? execReq.TimeoutSeconds
+                : Math.Clamp(execReq.TimeoutSeconds ?? DefaultForegroundExecTimeoutSeconds, 1, MaxForegroundExecTimeoutSeconds);
+
             string executionId = $"exec-{Guid.NewGuid().ToString("N")[..12]}";
             var guestStart = new GuestExecStartRequest(
                 ExecutionId: executionId,
@@ -154,7 +170,7 @@ internal sealed class SandboxExecCoordinator
                 EnvironmentVariables: execReq.EnvironmentVariables,
                 Elevated: execReq.Elevated,
                 StdinEnabled: execReq.StdinEnabled && !execReq.Detach,
-                TimeoutSeconds: execReq.TimeoutSeconds,
+                TimeoutSeconds: effectiveTimeoutSeconds,
                 MaxOutputKb: execReq.MaxOutputKb,
                 Detach: execReq.Detach,
                 GuestUsername: session.GuestUsername,
@@ -239,10 +255,18 @@ internal sealed class SandboxExecCoordinator
                 }
 
                 // Duplex relay between Named Pipe client and HvSocket GuestAgent stream.
-                using var relayCts = CancellationTokenSource.CreateLinkedTokenSource(execScope.Token);
+                // Enforce a host-side foreground deadline (+15s grace for honest GuestAgent cleanup)
+                // and a dedicated client-disconnect token so killing the CLI wakes blocked stdin writes.
+                TimeSpan hostDeadline = TimeSpan.FromSeconds(effectiveTimeoutSeconds!.Value) + HostExecDeadlineGrace;
+                using var deadlineCts = new CancellationTokenSource(hostDeadline);
+                using var clientDisconnectCts = new CancellationTokenSource();
+                using var relayCts = CancellationTokenSource.CreateLinkedTokenSource(
+                    execScope.Token,
+                    deadlineCts.Token,
+                    clientDisconnectCts.Token);
                 CancellationToken relayToken = relayCts.Token;
 
-                Task guestToClientTask = RelayGuestToClientAsync(
+                Task<bool> guestToClientTask = RelayGuestToClientAsync(
                     guestStream,
                     clientPipe,
                     clientWriteLock,
@@ -252,19 +276,25 @@ internal sealed class SandboxExecCoordinator
                     clientPipe,
                     guestStream,
                     guestWriteLock,
+                    clientDisconnectCts,
                     relayToken);
 
+                bool terminalFrameSent = false;
                 try
                 {
                     Task firstFinished = await Task.WhenAny(guestToClientTask, clientToGuestTask).ConfigureAwait(false);
 
-                    if (ReferenceEquals(firstFinished, guestToClientTask))
+                    if (deadlineCts.IsCancellationRequested || clientDisconnectCts.IsCancellationRequested)
+                    {
+                        await relayCts.CancelAsync().ConfigureAwait(false);
+                    }
+                    else if (ReferenceEquals(firstFinished, guestToClientTask))
                     {
                         await relayCts.CancelAsync().ConfigureAwait(false);
                     }
                     else
                     {
-                        // Client disconnected or sent Cancel: allow brief window for GuestAgent Exited frame, then close.
+                        // Live client sent graceful Cancel: allow brief window for GuestAgent Exited frame, then close.
                         try
                         {
                             await guestToClientTask.WaitAsync(TimeSpan.FromSeconds(3), CancellationToken.None).ConfigureAwait(false);
@@ -294,6 +324,36 @@ internal sealed class SandboxExecCoordinator
                     catch (TimeoutException)
                     {
                     }
+
+                    if (guestToClientTask.IsCompletedSuccessfully)
+                    {
+                        terminalFrameSent = guestToClientTask.Result;
+                    }
+                }
+
+                if (deadlineCts.IsCancellationRequested
+                    && !terminalFrameSent
+                    && !execScope.Token.IsCancellationRequested
+                    && !clientDisconnectCts.IsCancellationRequested)
+                {
+                    try
+                    {
+                        using var writeTimeoutCts = new CancellationTokenSource(s_clientErrorWriteTimeout);
+                        await SendFrameSerializedAsync(
+                            clientPipe,
+                            clientWriteLock,
+                            new ExecStreamFrame(
+                                Type: ExecStreamFrameTypes.Exited,
+                                ExecutionId: executionId,
+                                TimedOut: true,
+                                Status: ExecJobStatuses.TimedOut,
+                                ErrorCode: IpcErrorCodes.Timeout,
+                                ErrorMessage: $"Command timed out after {effectiveTimeoutSeconds.Value}s."),
+                            writeTimeoutCts.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException)
+                    {
+                    }
                 }
             }
             catch (OperationCanceledException) when (execScope.Token.IsCancellationRequested)
@@ -305,6 +365,7 @@ internal sealed class SandboxExecCoordinator
                 _logger.LogWarning(ex, "Headless exec stream failed for sandbox {SandboxId}.", session.SandboxId);
                 try
                 {
+                    using var writeTimeoutCts = new CancellationTokenSource(s_clientErrorWriteTimeout);
                     if (handshakeSent)
                     {
                         await IpcFraming.SendAsync(
@@ -314,7 +375,7 @@ internal sealed class SandboxExecCoordinator
                                 ErrorCode: IpcErrorCodes.PreconditionFailed,
                                 ErrorMessage: ex.Message),
                             SandvisorIpcJsonContext.Default.ExecStreamFrame,
-                            CancellationToken.None).ConfigureAwait(false);
+                            writeTimeoutCts.Token).ConfigureAwait(false);
                     }
                     else
                     {
@@ -323,13 +384,10 @@ internal sealed class SandboxExecCoordinator
                             requestId,
                             IpcErrorCodes.PreconditionFailed,
                             ex.Message,
-                            CancellationToken.None).ConfigureAwait(false);
+                            writeTimeoutCts.Token).ConfigureAwait(false);
                     }
                 }
-                catch (IOException)
-                {
-                }
-                catch (ObjectDisposedException)
+                catch (Exception writeEx) when (writeEx is IOException or ObjectDisposedException or OperationCanceledException)
                 {
                 }
             }
@@ -2053,12 +2111,13 @@ internal sealed class SandboxExecCoordinator
             payloadValidator: static payload => GuestControlClient.ValidateGuestControlResponseJson(payload, command: null),
             cancellationToken);
 
-    private static async Task RelayGuestToClientAsync(
+    private static async Task<bool> RelayGuestToClientAsync(
         Stream guestStream,
         Stream clientPipe,
         SemaphoreSlim clientWriteLock,
         CancellationToken relayToken)
     {
+        bool terminalFrameSent = false;
         try
         {
             while (!relayToken.IsCancellationRequested)
@@ -2090,6 +2149,7 @@ internal sealed class SandboxExecCoordinator
                 if (string.Equals(frame.Type, ExecStreamFrameTypes.Exited, StringComparison.OrdinalIgnoreCase)
                     || string.Equals(frame.Type, ExecStreamFrameTypes.Error, StringComparison.OrdinalIgnoreCase))
                 {
+                    terminalFrameSent = true;
                     break;
                 }
             }
@@ -2100,36 +2160,82 @@ internal sealed class SandboxExecCoordinator
         catch (Exception ex) when (ex is IOException or EndOfStreamException or ObjectDisposedException or InvalidDataException or JsonException)
         {
         }
+
+        return terminalFrameSent;
     }
 
-    private static async Task RelayClientToGuestAsync(
+    internal static async Task RelayClientToGuestAsync(
         Stream clientPipe,
         Stream guestStream,
         SemaphoreSlim guestWriteLock,
+        CancellationTokenSource clientDisconnectCts,
         CancellationToken relayToken)
     {
+        Channel<ExecStreamFrame> outboundChannel = Channel.CreateBounded<ExecStreamFrame>(
+            new BoundedChannelOptions(ClientStdinChannelCapacity)
+            {
+                SingleReader = true,
+                SingleWriter = true,
+                FullMode = BoundedChannelFullMode.Wait,
+            });
+
+        Task writerTask = WriteClientFramesToGuestAsync(
+            outboundChannel.Reader,
+            guestStream,
+            guestWriteLock,
+            relayToken);
+
+        bool gracefulCancelReceived = false;
         try
         {
             while (!relayToken.IsCancellationRequested)
             {
-                ExecStreamFrame? frame = await IpcFraming.ReceiveAsync(
+                ExecStreamFrame? frame = await IpcFraming.ReceiveValidatedAsync(
                     clientPipe,
                     SandvisorIpcJsonContext.Default.ExecStreamFrame,
+                    maxFrameSizeBytes: MaxClientExecStreamFrameBytes,
+                    payloadValidator: null,
                     relayToken).ConfigureAwait(false);
 
                 if (frame is null)
                 {
-                    await TrySendGuestCancelBestEffortAsync(guestStream, guestWriteLock).ConfigureAwait(false);
+                    await CancelTokenSafelyAsync(clientDisconnectCts).ConfigureAwait(false);
                     break;
                 }
 
-                if (string.Equals(frame.Type, ExecStreamFrameTypes.Stdin, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(frame.Type, ExecStreamFrameTypes.StdinEof, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(frame.Type, ExecStreamFrameTypes.Cancel, StringComparison.OrdinalIgnoreCase))
+                bool isCancel = string.Equals(frame.Type, ExecStreamFrameTypes.Cancel, StringComparison.OrdinalIgnoreCase);
+                if (isCancel
+                    || string.Equals(frame.Type, ExecStreamFrameTypes.Stdin, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(frame.Type, ExecStreamFrameTypes.StdinEof, StringComparison.OrdinalIgnoreCase))
                 {
-                    await SendFrameSerializedAsync(guestStream, guestWriteLock, frame, relayToken).ConfigureAwait(false);
-                    if (string.Equals(frame.Type, ExecStreamFrameTypes.Cancel, StringComparison.OrdinalIgnoreCase))
+                    if (!outboundChannel.Writer.TryWrite(frame))
                     {
+                        if (isCancel)
+                        {
+                            // Deliver graceful Ctrl+C Cancel without blocking indefinitely on full stdin backlog.
+                            gracefulCancelReceived = true;
+                            await TrySendGuestCancelBestEffortAsync(guestStream, guestWriteLock).ConfigureAwait(false);
+                            break;
+                        }
+
+                        if (!await WaitForChannelSpaceWithPipeLivenessAsync(
+                                outboundChannel.Writer,
+                                clientPipe,
+                                clientDisconnectCts,
+                                relayToken).ConfigureAwait(false))
+                        {
+                            break;
+                        }
+
+                        if (!outboundChannel.Writer.TryWrite(frame))
+                        {
+                            await outboundChannel.Writer.WriteAsync(frame, relayToken).ConfigureAwait(false);
+                        }
+                    }
+
+                    if (isCancel)
+                    {
+                        gracefulCancelReceived = true;
                         break;
                     }
                 }
@@ -2140,7 +2246,98 @@ internal sealed class SandboxExecCoordinator
         }
         catch (Exception ex) when (ex is IOException or EndOfStreamException or ObjectDisposedException or InvalidDataException or JsonException)
         {
-            await TrySendGuestCancelBestEffortAsync(guestStream, guestWriteLock).ConfigureAwait(false);
+            await CancelTokenSafelyAsync(clientDisconnectCts).ConfigureAwait(false);
+        }
+        finally
+        {
+            outboundChannel.Writer.TryComplete();
+            try
+            {
+                if (gracefulCancelReceived)
+                {
+                    await writerTask.WaitAsync(TimeSpan.FromSeconds(1), CancellationToken.None).ConfigureAwait(false);
+                }
+                else
+                {
+                    await writerTask.ConfigureAwait(false);
+                }
+            }
+            catch (TimeoutException)
+            {
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+    }
+
+    private static async Task<bool> WaitForChannelSpaceWithPipeLivenessAsync(
+        ChannelWriter<ExecStreamFrame> writer,
+        Stream clientPipe,
+        CancellationTokenSource clientDisconnectCts,
+        CancellationToken relayToken)
+    {
+        if (clientPipe is not NamedPipeServerStream pipeServer)
+        {
+            return await writer.WaitToWriteAsync(relayToken).ConfigureAwait(false);
+        }
+
+        Task<bool> spaceTask = writer.WaitToWriteAsync(relayToken).AsTask();
+        while (!spaceTask.IsCompleted)
+        {
+            if (!PipeSecurityHelper.IsNamedPipeServerConnected(pipeServer))
+            {
+                await CancelTokenSafelyAsync(clientDisconnectCts).ConfigureAwait(false);
+                return false;
+            }
+
+            try
+            {
+                Task delayTask = Task.Delay(s_pipeDisconnectPollInterval, relayToken);
+                Task finished = await Task.WhenAny(spaceTask, delayTask).ConfigureAwait(false);
+                if (ReferenceEquals(finished, spaceTask))
+                {
+                    return await spaceTask.ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+        }
+
+        return await spaceTask.ConfigureAwait(false);
+    }
+
+    private static async Task WriteClientFramesToGuestAsync(
+        ChannelReader<ExecStreamFrame> reader,
+        Stream guestStream,
+        SemaphoreSlim guestWriteLock,
+        CancellationToken relayToken)
+    {
+        try
+        {
+            await foreach (ExecStreamFrame frame in reader.ReadAllAsync(relayToken).ConfigureAwait(false))
+            {
+                await SendFrameSerializedAsync(guestStream, guestWriteLock, frame, relayToken).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+        }
+    }
+
+    private static async Task CancelTokenSafelyAsync(CancellationTokenSource cts)
+    {
+        try
+        {
+            await cts.CancelAsync().ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
         }
     }
 

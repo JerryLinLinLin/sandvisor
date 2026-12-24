@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -103,6 +104,31 @@ public sealed partial class RailSessionManager : IDisposable
         }
 
         return true;
+    }
+
+    internal const int MaxRemoteProgramDisplayLength = 128;
+
+    internal static string SanitizeGuestProgramDisplayName(string? raw)
+    {
+        if (string.IsNullOrEmpty(raw))
+        {
+            return string.Empty;
+        }
+
+        Span<char> buffer = stackalloc char[Math.Min(raw.Length, MaxRemoteProgramDisplayLength)];
+        int written = 0;
+        for (int i = 0; i < raw.Length && written < buffer.Length; i++)
+        {
+            char ch = raw[i];
+            if (ch < 0x20 || ch == 0x7F)
+            {
+                continue;
+            }
+
+            buffer[written++] = ch;
+        }
+
+        return new string(buffer[..written]);
     }
 
     private void OnBorderVisibleWindowCountChanged(string sandboxId, int count)
@@ -667,6 +693,9 @@ public sealed partial class RailSessionManager : IDisposable
 
     private sealed class RailSessionInstance : IDisposable
     {
+        private const int MaxTrackedRailWindows = 512;
+        private static readonly TimeSpan s_remoteProgramErrorCooldown = TimeSpan.FromSeconds(2);
+
         private RunningSandboxInfo _sandbox;
         private readonly DeviceRedirectionSettings _redirection;
         private readonly string _password;
@@ -677,6 +706,7 @@ public sealed partial class RailSessionManager : IDisposable
         private readonly Action<int, int> _onDisconnected;
         private readonly TaskCompletionSource _loginCompletedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly HashSet<nint> _trackedWindows = [];
+        private long _lastRemoteProgramErrorTicks;
 
         private Window? _desktopHostWindow;
         private RdpClientView? _rdpView;
@@ -1455,8 +1485,37 @@ public sealed partial class RailSessionManager : IDisposable
                     return;
                 }
 
-                if (_trackedWindows.Add(hwnd))
+                if (!_trackedWindows.Contains(hwnd))
                 {
+                    if (_trackedWindows.Count >= MaxTrackedRailWindows)
+                    {
+                        _trackedWindows.RemoveWhere(static candidate => !SandboxBorderManager.IsWindowHandleValid(candidate));
+                    }
+
+                    if (_trackedWindows.Count >= MaxTrackedRailWindows)
+                    {
+                        nint evictCandidate = nint.Zero;
+                        foreach (nint candidate in _trackedWindows)
+                        {
+                            if (!_borderManager.TryGetOverlayHandle(candidate, out _))
+                            {
+                                evictCandidate = candidate;
+                                break;
+                            }
+                        }
+
+                        if (evictCandidate != nint.Zero)
+                        {
+                            _trackedWindows.Remove(evictCandidate);
+                            _borderManager.DetachBorder(evictCandidate);
+                        }
+                        else
+                        {
+                            return;
+                        }
+                    }
+
+                    _trackedWindows.Add(hwnd);
                     _borderManager.AttachBorder(hwnd, _sandbox.SandboxId, _sandbox.Name, _sandbox.BorderAccentHex);
                     SchedulePostAttachRefresh(hwnd);
                 }
@@ -1506,9 +1565,22 @@ public sealed partial class RailSessionManager : IDisposable
             RemoteProgramResult result,
             bool isExecutable)
         {
-            string programText = program?.ToString() ?? string.Empty;
+            string programText = SanitizeGuestProgramDisplayName(program?.ToString());
             if (result != RemoteProgramResult.remoteAppResultOk)
             {
+                long nowTicks = Stopwatch.GetTimestamp();
+                long prevTicks = Volatile.Read(ref _lastRemoteProgramErrorTicks);
+                if (prevTicks != 0
+                    && Stopwatch.GetElapsedTime(prevTicks, nowTicks) < s_remoteProgramErrorCooldown)
+                {
+                    return;
+                }
+
+                if (Interlocked.CompareExchange(ref _lastRemoteProgramErrorTicks, nowTicks, prevTicks) != prevTicks)
+                {
+                    return;
+                }
+
                 _diagnosticLogger?.Error(
                     "RailEvents",
                     $"RemoteProgramResultReceived failed sandbox='{_sandbox.SandboxId}' program='{programText}' result={result} isExecutable={isExecutable}.");

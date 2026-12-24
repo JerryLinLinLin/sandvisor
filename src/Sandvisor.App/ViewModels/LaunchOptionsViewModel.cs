@@ -159,6 +159,8 @@ public sealed partial class LaunchTargetItemViewModel : ObservableObject
         string trimmed = Path.TrimEndingDirectorySeparator(hostPath);
         string leaf = Path.GetFileName(trimmed);
         DisplayName = string.IsNullOrWhiteSpace(leaf) ? hostPath : leaf;
+        string? parentDir = Path.GetDirectoryName(trimmed);
+        ParentDirectoryDisplay = string.IsNullOrWhiteSpace(parentDir) ? hostPath : parentDir;
 
         AvailableOptions = isDirectory
             ? [
@@ -186,6 +188,8 @@ public sealed partial class LaunchTargetItemViewModel : ObservableObject
     public string HostPath { get; }
 
     public string DisplayName { get; }
+
+    public string ParentDirectoryDisplay { get; }
 
     public bool IsDirectory { get; }
 
@@ -724,7 +728,8 @@ public sealed partial class LaunchOptionsViewModel : ObservableObject, IDisposab
         for (int i = 0; i < normalizedPaths.Count; i++)
         {
             string path = normalizedPaths[i];
-            bool isDir = Directory.Exists(path);
+            PathAnalysisResult analysis = PathSafetyAnalyzer.Analyze(path);
+            bool isDir = Directory.Exists(analysis.NormalizedPath);
             if (isDir)
             {
                 folders++;
@@ -734,7 +739,6 @@ public sealed partial class LaunchOptionsViewModel : ObservableObject, IDisposab
                 files++;
             }
 
-            PathAnalysisResult analysis = PathSafetyAnalyzer.Analyze(path);
             if (firstHostInstallMessage is null && analysis.RequiresHostInstallWarning)
             {
                 firstHostInstallMessage = analysis.WarningMessage;

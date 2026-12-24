@@ -371,9 +371,12 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
     private int? _lastObservedV6IfIndex;
     private IPAddress? _lastObservedV6Ip;
 
+    internal const int MaxActiveSockets = 1024;
+
     private VpnTunnelMux? _activeMux;
     private Task? _reconnectLoopTask;
     private long _nextSocketKey;
+    private int _activeSocketCount;
     private int _activeUdpSessions;
     private int _started;
     private int _networkEventsSubscribed;
@@ -661,6 +664,7 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
         {
             if (_activeSockets.TryRemove(entry.Key, out Socket? socket))
             {
+                Interlocked.Decrement(ref _activeSocketCount);
                 CloseSocketBestEffort(socket);
             }
         }
@@ -668,21 +672,43 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
         Volatile.Read(ref _activeMux)?.ResetAllActiveStreams();
     }
 
-    private long TrackSocket(Socket socket)
+    private bool TryTrackSocket(Socket socket, out long key)
     {
-        long key = Interlocked.Increment(ref _nextSocketKey);
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            CloseSocketBestEffort(socket);
+            key = 0;
+            return false;
+        }
+
+        if (Interlocked.Increment(ref _activeSocketCount) > MaxActiveSockets)
+        {
+            Interlocked.Decrement(ref _activeSocketCount);
+            CloseSocketBestEffort(socket);
+            key = 0;
+            return false;
+        }
+
+        key = Interlocked.Increment(ref _nextSocketKey);
         _activeSockets[key] = socket;
         if (Volatile.Read(ref _disposed) != 0 && _activeSockets.TryRemove(key, out _))
         {
+            Interlocked.Decrement(ref _activeSocketCount);
             CloseSocketBestEffort(socket);
+            key = 0;
+            return false;
         }
 
-        return key;
+        return true;
     }
 
     private void UntrackSocket(long key, Socket? socket)
     {
-        _ = _activeSockets.TryRemove(key, out _);
+        if (key != 0 && _activeSockets.TryRemove(key, out _))
+        {
+            Interlocked.Decrement(ref _activeSocketCount);
+        }
+
         CloseSocketBestEffort(socket);
     }
 
@@ -926,7 +952,12 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
             NoDelay = true,
         };
 
-        long socketKey = TrackSocket(outboundSocket);
+        if (!TryTrackSocket(outboundSocket, out long socketKey))
+        {
+            await SendReplyBestEffortAsync(muxStream, VpnSocks5Protocol.ReplyGeneralFailure, bridgeToken)
+                .ConfigureAwait(false);
+            return;
+        }
         try
         {
             PinSocketToAdapter(outboundSocket, targetIp.AddressFamily, adapter, bindAlwaysForUdp: false);
@@ -1151,14 +1182,14 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
         }
         finally
         {
-            if (session.UdpV4SocketKey != 0)
+            if (session.UdpV4SocketKey != 0 && _activeSockets.TryRemove(session.UdpV4SocketKey, out _))
             {
-                _ = _activeSockets.TryRemove(session.UdpV4SocketKey, out _);
+                Interlocked.Decrement(ref _activeSocketCount);
             }
 
-            if (session.UdpV6SocketKey != 0)
+            if (session.UdpV6SocketKey != 0 && _activeSockets.TryRemove(session.UdpV6SocketKey, out _))
             {
-                _ = _activeSockets.TryRemove(session.UdpV6SocketKey, out _);
+                Interlocked.Decrement(ref _activeSocketCount);
             }
 
             ArrayPool<byte>.Shared.Return(payloadBuffer);
@@ -1195,7 +1226,10 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
                         }
 
                         PinSocketToAdapter(sock, family, adapter, bindAlwaysForUdp: true);
-                        long key = TrackSocket(sock);
+                        if (!TryTrackSocket(sock, out long key))
+                        {
+                            throw new SocketException((int)SocketError.TooManyOpenSockets);
+                        }
                         if (family == AddressFamily.InterNetworkV6)
                         {
                             session.UdpV6SocketKey = key;
@@ -1232,6 +1266,10 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
                 out _);
 
             return result;
+        }
+        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.TooManyOpenSockets)
+        {
+            return null;
         }
         catch (SocketException)
         {
@@ -1433,7 +1471,10 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
         }
 
         var udpSocket = new Socket(dnsServerIp.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
-        long socketKey = TrackSocket(udpSocket);
+        if (!TryTrackSocket(udpSocket, out long socketKey))
+        {
+            return null;
+        }
 
         try
         {

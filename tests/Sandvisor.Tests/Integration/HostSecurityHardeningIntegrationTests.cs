@@ -2592,6 +2592,277 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
         }
     }
 
+    [Fact]
+    public async Task Round3ExecStreamHardeningAndNetworkSourcePinningOnLinkBlockingWorkEndToEnd()
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(20));
+        CancellationToken ct = timeoutCts.Token;
+
+        // 1. R3-05b: FilePipeLocalInformation detects killed Named Pipe client EVEN while unread bytes sit in NPFS
+        //    AND wakes RelayClientToGuestAsync while blocked on a full stdin channel against a non-reading guest stream.
+        string pipeName = $"Sandvisor.R305b.Exec.{Guid.NewGuid():N}";
+        var currentSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        await using (NamedPipeServerStream serverPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
+            pipeName,
+            allowedUserSid: currentSid,
+            maxNumberOfServerInstances: 1,
+            firstPipeInstance: true))
+        {
+            Task acceptTask = serverPipe.WaitForConnectionAsync(ct);
+            using var clientPipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+            await clientPipe.ConnectAsync(5000, ct);
+            await acceptTask;
+
+            Assert.True(PipeSecurityHelper.IsNamedPipeServerConnected(serverPipe));
+
+            // Create a synthetic guest stream whose WriteAsync blocks indefinitely (simulating stalled guest agent).
+            await using var blockingGuestStream = new BlockingWriteMemoryStream();
+            using var guestWriteLock = new SemaphoreSlim(1, 1);
+            using var clientDisconnectCts = new CancellationTokenSource();
+            using var relayCts = CancellationTokenSource.CreateLinkedTokenSource(ct, clientDisconnectCts.Token);
+
+            Task relayTask = SandboxExecCoordinator.RelayClientToGuestAsync(
+                serverPipe,
+                blockingGuestStream,
+                guestWriteLock,
+                clientDisconnectCts,
+                relayCts.Token);
+
+            // Saturate the 16-item stdin channel + leave unread bytes buffered in NPFS.
+            var stdinFrame = new ExecStreamFrame(ExecStreamFrameTypes.Stdin, DataBase64: Convert.ToBase64String(new byte[512]));
+            for (int i = 0; i < 24; i++)
+            {
+                await IpcFraming.SendAsync(clientPipe, stdinFrame, SandvisorIpcJsonContext.Default.ExecStreamFrame, ct);
+            }
+
+            // Wait briefly for writer to block on the stalled guest write and channel to fill, then kill client pipe.
+            await Task.Delay(150, ct);
+            Assert.False(clientDisconnectCts.IsCancellationRequested);
+            clientPipe.Dispose();
+
+            // Server MUST detect pipe disconnect via NtQueryInformationFile(FilePipeLocalInformation) even with unread bytes.
+            await relayTask.WaitAsync(TimeSpan.FromSeconds(3), ct);
+            Assert.True(clientDisconnectCts.IsCancellationRequested);
+            Assert.False(PipeSecurityHelper.IsNamedPipeServerConnected(serverPipe));
+        }
+
+        // Calling IsNamedPipeServerConnected on an already-disposed pipe returns false without throwing.
+        var disposedPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
+            $"Sandvisor.R305b.Disposed.{Guid.NewGuid():N}",
+            allowedUserSid: currentSid,
+            maxNumberOfServerInstances: 1,
+            firstPipeInstance: true);
+        disposedPipe.Dispose();
+        Assert.False(PipeSecurityHelper.IsNamedPipeServerConnected(disposedPipe));
+
+        // 2. R3-05b regression check: graceful Ctrl+C Cancel frame from a live client must NOT trip clientDisconnectCts.
+        string cancelPipeName = $"Sandvisor.R305b.Cancel.{Guid.NewGuid():N}";
+        await using (NamedPipeServerStream serverPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
+            cancelPipeName,
+            allowedUserSid: currentSid,
+            maxNumberOfServerInstances: 1,
+            firstPipeInstance: true))
+        {
+            Task acceptTask = serverPipe.WaitForConnectionAsync(ct);
+            await using var clientPipe = new NamedPipeClientStream(".", cancelPipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+            await clientPipe.ConnectAsync(5000, ct);
+            await acceptTask;
+
+            using var guestSink = new MemoryStream();
+            using var guestWriteLock = new SemaphoreSlim(1, 1);
+            using var clientDisconnectCts = new CancellationTokenSource();
+
+            Task relayTask = SandboxExecCoordinator.RelayClientToGuestAsync(
+                serverPipe,
+                guestSink,
+                guestWriteLock,
+                clientDisconnectCts,
+                ct);
+
+            await IpcFraming.SendAsync(
+                clientPipe,
+                new ExecStreamFrame(ExecStreamFrameTypes.Cancel),
+                SandvisorIpcJsonContext.Default.ExecStreamFrame,
+                ct);
+
+            await relayTask.WaitAsync(TimeSpan.FromSeconds(3), ct);
+            Assert.False(clientDisconnectCts.IsCancellationRequested);
+        }
+
+        // 3. R3-05c residual: global total array-element budget rejects nested array-of-arrays amplification.
+        var nestedArrayJson = new StringBuilder("{\"requestId\":\"r-nest\",\"success\":true,\"items\":[");
+        for (int outer = 0; outer < 12; outer++)
+        {
+            if (outer > 0)
+            {
+                nestedArrayJson.Append(',');
+            }
+
+            nestedArrayJson.Append('[');
+            for (int inner = 0; inner < 100; inner++)
+            {
+                if (inner > 0)
+                {
+                    nestedArrayJson.Append(',');
+                }
+
+                nestedArrayJson.Append('1');
+            }
+
+            nestedArrayJson.Append(']');
+        }
+
+        nestedArrayJson.Append("]}");
+        Assert.Throws<InvalidDataException>(() =>
+            GuestControlClient.ValidateGuestControlResponseJson(
+                Encoding.UTF8.GetBytes(nestedArrayJson.ToString()),
+                GuestControlCommands.Ping));
+
+        // 4. R3-23 & R3-24: HCN ACL source pinning (single-CIDR LocalAddresses including 0.0.0.0/32 broadcast DHCP)
+        //    and physical non-RFC1918 on-link IPv4 subnet blocking across both HCN and WFP.
+        var natProfile = new NetworkProfileConfig(
+            Mode: NetworkIsolationMode.StandardNat,
+            WhitelistRules: [new NetworkWhitelistRule("w1", "Corp", "203.0.113.50/32", "TCP", "443")]);
+        const string TestSandboxSubnet = "172.29.40.0/24";
+        const string TestGateway = "172.29.40.1";
+        string[] hostIps = ["198.51.100.10", "10.0.0.5"];
+        string[] onLinkSubnets =
+        [
+            "198.51.100.0/24", // non-RFC1918 physical LAN -> MUST be blocked
+            "198.18.0.0/15",   // RFC 2544 Fake-IP -> MUST be ignored
+            "10.0.0.0/24",     // already covered by RFC1918 -> deduplicated/skipped
+            "172.29.40.0/24",  // overlaps sandbox subnet -> MUST be skipped
+        ];
+
+        IReadOnlyList<HcnAclPolicyDocument> acls = HcnNetworkManager.BuildAclPolicies(
+            natProfile,
+            hostIpv4AddressesOverride: hostIps,
+            gatewayAddressOverride: TestGateway,
+            hostIpv6AddressesOverride: [],
+            subnetPrefixOverride: TestSandboxSubnet,
+            hostOnLinkIpv4SubnetsOverride: onLinkSubnets);
+
+        HcnAclPolicyDocument dnsAcl = Assert.Single(acls, a => a.Settings.Id == "sandvisor-allow-gateway-dns");
+        Assert.Equal(TestSandboxSubnet, dnsAcl.Settings.LocalAddresses);
+        HcnAclPolicyDocument dhcpGwAcl = Assert.Single(acls, a => a.Settings.Id == "sandvisor-allow-gateway-dhcp");
+        Assert.Equal(TestSandboxSubnet, dhcpGwAcl.Settings.LocalAddresses);
+        HcnAclPolicyDocument dhcpBcastDiscover = Assert.Single(acls, a => a.Settings.Id == "sandvisor-allow-broadcast-dhcp-discover");
+        Assert.Equal("0.0.0.0/32", dhcpBcastDiscover.Settings.LocalAddresses);
+        Assert.Equal("255.255.255.255/32", dhcpBcastDiscover.Settings.RemoteAddresses);
+        HcnAclPolicyDocument dhcpBcastSubnet = Assert.Single(acls, a => a.Settings.Id == "sandvisor-allow-broadcast-dhcp-rebind");
+        Assert.Equal(TestSandboxSubnet, dhcpBcastSubnet.Settings.LocalAddresses);
+        HcnAclPolicyDocument internetOut = Assert.Single(acls, a => a.Settings.Id == "sandvisor-allow-internet-out");
+        Assert.Equal(TestSandboxSubnet, internetOut.Settings.LocalAddresses);
+        HcnAclPolicyDocument whitelistAcl = Assert.Single(acls, a => a.Settings.Id.StartsWith("sandvisor-whitelist-", StringComparison.Ordinal));
+        Assert.Equal(TestSandboxSubnet, whitelistAcl.Settings.LocalAddresses);
+
+        HcnAclPolicyDocument blockPrivateAcl = Assert.Single(acls, a => a.Settings.Id == "sandvisor-block-private-and-host");
+        Assert.Contains("198.51.100.0/24", blockPrivateAcl.Settings.RemoteAddresses!, StringComparison.Ordinal);
+        Assert.DoesNotContain("198.18.0.0/15", blockPrivateAcl.Settings.RemoteAddresses!, StringComparison.Ordinal);
+        Assert.DoesNotContain(TestSandboxSubnet, blockPrivateAcl.Settings.RemoteAddresses!, StringComparison.Ordinal);
+
+        // Deterministic hostIpv4AddressesOverride without hostOnLinkIpv4SubnetsOverride must NOT leak live host NICs.
+        IReadOnlyList<HcnAclPolicyDocument> emptyBaselineAcls = HcnNetworkManager.BuildAclPolicies(
+            new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
+            hostIpv4AddressesOverride: [],
+            hostOnLinkIpv4SubnetsOverride: [],
+            gatewayAddressOverride: TestGateway,
+            hostIpv6AddressesOverride: [],
+            subnetPrefixOverride: TestSandboxSubnet);
+        HcnAclPolicyDocument emptyBaselineBlock = Assert.Single(
+            emptyBaselineAcls,
+            a => a.Settings.Id == "sandvisor-block-private-and-host");
+
+        IReadOnlyList<HcnAclPolicyDocument> deterministicAcls = HcnNetworkManager.BuildAclPolicies(
+            new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
+            hostIpv4AddressesOverride: ["203.0.113.77"],
+            gatewayAddressOverride: TestGateway,
+            hostIpv6AddressesOverride: [],
+            subnetPrefixOverride: TestSandboxSubnet);
+        HcnAclPolicyDocument detBlock = Assert.Single(deterministicAcls, a => a.Settings.Id == "sandvisor-block-private-and-host");
+        string[] baselineCidrs = emptyBaselineBlock.Settings.RemoteAddresses!.Split(',', StringSplitOptions.RemoveEmptyEntries);
+        string[] deterministicCidrs = detBlock.Settings.RemoteAddresses!.Split(',', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(baselineCidrs.Length + 1, deterministicCidrs.Length);
+        Assert.Contains("203.0.113.77/32", deterministicCidrs, StringComparer.Ordinal);
+
+        // R3-08 residual: NetworkProfileConfig adapter strings and NetworkWhitelistRule metadata enforce length bounds.
+        string oversized257 = new('a', WfpIsolationManager.MaxNetworkAdapterNameChars + 1);
+        string oversizedId = new('i', WfpIsolationManager.MaxWhitelistRuleIdChars + 1);
+        string oversizedDesc = new('d', WfpIsolationManager.MaxWhitelistRuleDescriptionChars + 1);
+
+        Assert.False(WfpIsolationManager.TryValidateNetworkProfile(
+            new NetworkProfileConfig(NetworkIsolationMode.InternetOnly, ExternalAdapterName: oversized257),
+            out _));
+        Assert.False(WfpIsolationManager.TryValidateNetworkProfile(
+            new NetworkProfileConfig(NetworkIsolationMode.VpnTunnel, VpnAdapterId: oversized257),
+            out _));
+        Assert.False(WfpIsolationManager.TryValidateNetworkProfile(
+            new NetworkProfileConfig(NetworkIsolationMode.VpnTunnel, VpnAdapterName: oversized257),
+            out _));
+        Assert.False(WfpIsolationManager.TryValidateNetworkProfile(
+            new NetworkProfileConfig(
+                NetworkIsolationMode.InternetOnly,
+                WhitelistRules: [new NetworkWhitelistRule(oversizedId, "ok", "203.0.113.10/32", "TCP", "443")]),
+            out _));
+        Assert.False(WfpIsolationManager.TryValidateNetworkProfile(
+            new NetworkProfileConfig(
+                NetworkIsolationMode.InternetOnly,
+                WhitelistRules: [new NetworkWhitelistRule("r1", oversizedDesc, "203.0.113.10/32", "TCP", "443")]),
+            out _));
+
+        NetworkProfileConfig sanitizedNetwork = WfpIsolationManager.SanitizeNetworkProfileForLoad(
+            new NetworkProfileConfig(
+                NetworkIsolationMode.VpnTunnel,
+                ExternalAdapterName: oversized257,
+                WhitelistRules: [new NetworkWhitelistRule(oversizedId, oversizedDesc, "203.0.113.10/32", "TCP", "443")],
+                VpnAdapterId: oversized257,
+                VpnAdapterName: oversized257));
+        Assert.Equal(WfpIsolationManager.MaxNetworkAdapterNameChars, sanitizedNetwork.ExternalAdapterName?.Length);
+        Assert.Equal(WfpIsolationManager.MaxNetworkAdapterNameChars, sanitizedNetwork.VpnAdapterId?.Length);
+        Assert.Equal(WfpIsolationManager.MaxNetworkAdapterNameChars, sanitizedNetwork.VpnAdapterName?.Length);
+        NetworkWhitelistRule sanitizedRule = Assert.Single(sanitizedNetwork.WhitelistRules!);
+        Assert.Equal(WfpIsolationManager.MaxWhitelistRuleIdChars, sanitizedRule.Id.Length);
+        Assert.Equal(WfpIsolationManager.MaxWhitelistRuleDescriptionChars, sanitizedRule.Description.Length);
+        Assert.True(WfpIsolationManager.TryValidateNetworkProfile(sanitizedNetwork, out _));
+
+        // WFP BuildBlockedForwardCidrs applies identical on-link filtering & overlap protection.
+        Assert.True(WfpIsolationManager.TryParseIpv4Cidr(TestSandboxSubnet, out WfpIsolationManager.Ipv4Cidr sandboxCidr));
+        Assert.True(WfpIsolationManager.TryParseIpv4Cidr($"{TestGateway}/32", out WfpIsolationManager.Ipv4Cidr gatewayCidr));
+        Assert.True(WfpIsolationManager.TryParseIpv4Cidr("198.51.100.0/24", out WfpIsolationManager.Ipv4Cidr expectedOnLinkCidr));
+        Assert.True(WfpIsolationManager.TryParseIpv4Cidr("198.18.0.0/15", out WfpIsolationManager.Ipv4Cidr fakeIpCidr));
+
+        List<WfpIsolationManager.Ipv4Cidr> wfpBlocked = WfpIsolationManager.BuildBlockedForwardCidrs(
+            hostIpv4Override: hostIps,
+            hostOnLinkIpv4SubnetsOverride: onLinkSubnets,
+            sandboxSubnet: sandboxCidr,
+            gatewayHost: gatewayCidr);
+        Assert.Contains(expectedOnLinkCidr, wfpBlocked);
+        Assert.DoesNotContain(fakeIpCidr, wfpBlocked);
+        Assert.DoesNotContain(sandboxCidr, wfpBlocked);
+
+        // Host IP fingerprint includes on-link subnets so NIC route/mask changes trigger ACL refresh.
+        string fp1 = HcnNetworkManager.FormatHostIpFingerprint(hostIps, [], ["198.51.100.0/24"]);
+        string fp2 = HcnNetworkManager.FormatHostIpFingerprint(hostIps, [], ["198.51.101.0/24"]);
+        Assert.NotEqual(fp1, fp2);
+    }
+
+    private sealed class BlockingWriteMemoryStream : Stream
+    {
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => 0;
+        public override long Position { get => 0; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
+    }
+
     [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial int CreateHardLinkW(

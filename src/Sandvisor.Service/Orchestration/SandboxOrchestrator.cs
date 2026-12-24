@@ -14,6 +14,7 @@ using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Core.Shell;
 using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
 using Sandvisor.Service.Diagnostics;
@@ -293,6 +294,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     internal ActivityLogStore ActivityLog => _activityLog;
 
     internal SandboxTelemetryCoordinator TelemetryCoordinator => _telemetryCoordinator;
+
+    internal SandboxRuntimeCoordinator RuntimeCoordinator => _runtimeCoordinator;
 
     internal AdminSessionLeaseManager AdminLeases => _adminLeases;
 
@@ -1207,6 +1210,36 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 Success: true,
                 State: userState,
                 StandbyStatus: userStandby);
+        }
+
+        // Validate DataRootPath server-side strictly AFTER confirming admin privilege and ONLY when
+        // DataRootPath is actually changing (preserving legacy data roots and non-admin ElevationRequired errors).
+        string currentDataRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(currentState.Settings.DataRootPath));
+        string rawIncomingRoot = (settings.DataRootPath ?? string.Empty).Trim().Trim('"').Trim();
+        bool dataRootChanged = !string.Equals(
+            currentDataRoot,
+            Path.TrimEndingDirectorySeparator(rawIncomingRoot.Replace('/', '\\')),
+            StringComparison.OrdinalIgnoreCase);
+        if (dataRootChanged)
+        {
+            if (!HostPathMappingPolicy.TryValidateDataRootPath(
+                    settings.DataRootPath,
+                    out string validatedDataRoot,
+                    out string dataRootError,
+                    out bool isPolicyBlock))
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: dataRootError,
+                    ErrorCode: isPolicyBlock ? IpcErrorCodes.SensitivePathBlocked : IpcErrorCodes.InvalidArgument);
+            }
+
+            sanitizedSettings = sanitizedSettings with { DataRootPath = validatedDataRoot };
+        }
+        else
+        {
+            sanitizedSettings = sanitizedSettings with { DataRootPath = currentDataRoot };
         }
 
         SandvisorGlobalSettings updated = await _configStore

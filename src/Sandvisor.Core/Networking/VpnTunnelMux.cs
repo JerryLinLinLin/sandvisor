@@ -29,38 +29,65 @@ public sealed class VpnTunnelMux : IAsyncDisposable
     public const int WindowUpdateThresholdBytes = 128 * 1024;
     public const int MaxConcurrentStreams = 512;
     public const long MaxTotalQueuedReceiveBytes = 32L * 1024 * 1024;
+    internal const int PerChunkOverheadBytes = 64;
+    internal const int MaxQueuedChunksPerStream = 2048;
+    internal const int MaxStreamQueuedPayloadBytes = InitialStreamWindowBytes + MaxFramePayloadBytes * 2;
+    internal const int MaxStreamQueuedChargedBytes = (InitialStreamWindowBytes * 2) + (MaxFramePayloadBytes * 4);
+    private const int MaxPendingResetFrames = MaxConcurrentStreams * 2;
 
     private static readonly TimeSpan s_openAckTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan s_defaultTransportWriteTimeout = TimeSpan.FromSeconds(30);
 
     private readonly Stream _transport;
     private readonly bool _ownsTransport;
     private readonly Func<VpnMuxStream, CancellationToken, Task>? _incomingStreamHandler;
+    private readonly TimeSpan _transportWriteTimeout;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly ConcurrentDictionary<uint, VpnMuxStream> _streams = new();
     private readonly CancellationTokenSource _disposeCts = new();
+    private readonly Lock _controlLock = new();
+    private readonly LinkedList<VpnMuxStream> _pendingWindowUpdates = new();
+    private readonly Queue<uint> _pendingResets = new();
+    private readonly Channel<byte> _controlWakeup = Channel.CreateBounded<byte>(new BoundedChannelOptions(1)
+    {
+        FullMode = BoundedChannelFullMode.DropWrite,
+        SingleReader = true,
+        SingleWriter = false,
+    });
+    private readonly Task _controlSendLoopTask;
     private readonly Task _readLoopTask;
 
     private uint _nextStreamId;
     private long _totalQueuedReceiveBytes;
+    private int _activeIncomingHandlers;
+    private int _transportDisposed;
     private int _disposed;
+    private bool _pongPending;
     private Exception? _fatalFault;
 
     public VpnTunnelMux(
         Stream transport,
         Func<VpnMuxStream, CancellationToken, Task>? incomingStreamHandler = null,
-        bool ownsTransport = true)
+        bool ownsTransport = true,
+        TimeSpan? transportWriteTimeout = null)
     {
         ArgumentNullException.ThrowIfNull(transport);
 
         _transport = transport;
         _ownsTransport = ownsTransport;
         _incomingStreamHandler = incomingStreamHandler;
+        _transportWriteTimeout = transportWriteTimeout is { Ticks: > 0 } customTimeout
+            ? customTimeout
+            : s_defaultTransportWriteTimeout;
+        _controlSendLoopTask = Task.Run(ControlSendLoopAsync);
         _readLoopTask = Task.Run(ReadLoopAsync);
     }
 
     public bool IsConnected => Volatile.Read(ref _disposed) == 0 && !_readLoopTask.IsCompleted;
 
     public int ActiveStreamCount => _streams.Count;
+
+    internal int ActiveIncomingHandlerCount => Volatile.Read(ref _activeIncomingHandlers);
 
     public long TotalQueuedReceiveBytes => Volatile.Read(ref _totalQueuedReceiveBytes);
 
@@ -119,7 +146,7 @@ public sealed class VpnTunnelMux : IAsyncDisposable
         var stream = new VpnMuxStream(this, streamId, isLocallyOpened: true);
         if (!_streams.TryAdd(streamId, stream))
         {
-            stream.Dispose();
+            stream.DisposeUnregistered();
             throw new IOException($"Duplicate VPN mux stream ID {streamId}.");
         }
 
@@ -135,7 +162,7 @@ public sealed class VpnTunnelMux : IAsyncDisposable
         }
         catch
         {
-            RemoveStream(streamId);
+            RemoveStream(streamId, stream);
             stream.FailFromMux(new IOException("VPN mux stream open failed."));
             stream.Dispose();
             throw;
@@ -152,10 +179,10 @@ public sealed class VpnTunnelMux : IAsyncDisposable
     {
         foreach (KeyValuePair<uint, VpnMuxStream> entry in _streams)
         {
-            if (_streams.TryRemove(entry.Key, out VpnMuxStream? stream))
+            if (_streams.TryRemove(entry))
             {
-                stream.FailFromMux(new IOException("VPN tunnel stream reset."));
-                _ = SendFrameBestEffortAsync(VpnMuxFrameType.Reset, entry.Key, ReadOnlyMemory<byte>.Empty);
+                entry.Value.FailFromMux(new IOException("VPN tunnel stream reset."));
+                EnqueueResetBestEffort(entry.Key);
             }
         }
     }
@@ -183,62 +210,248 @@ public sealed class VpnTunnelMux : IAsyncDisposable
             BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(1, 4), streamId);
             BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(5, 4), payload.Length);
 
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
-            await _writeLock.WaitAsync(linkedCts.Token).ConfigureAwait(false);
-            lockTaken = true;
-
-            await _transport.WriteAsync(header.AsMemory(0, FrameHeaderSize), linkedCts.Token).ConfigureAwait(false);
-            if (!payload.IsEmpty)
+            using (var waitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token))
             {
-                await _transport.WriteAsync(payload, linkedCts.Token).ConfigureAwait(false);
+                await _writeLock.WaitAsync(waitCts.Token).ConfigureAwait(false);
+            }
+
+            lockTaken = true;
+            cancellationToken.ThrowIfCancellationRequested();
+            ThrowIfUnavailable();
+
+            // Once bytes enter the shared multiplexed transport, NEVER cancel with a per-stream token
+            // (which would abort mid-frame and desynchronize all other streams). Enforce a bounded
+            // transport-only write timeout and fault the mux if a write fails or stalls.
+            using var writeTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
+            writeTimeoutCts.CancelAfter(_transportWriteTimeout);
+            try
+            {
+                await _transport.WriteAsync(header.AsMemory(0, FrameHeaderSize), writeTimeoutCts.Token)
+                    .ConfigureAwait(false);
+                if (!payload.IsEmpty)
+                {
+                    await _transport.WriteAsync(payload, writeTimeoutCts.Token).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) when (!_disposeCts.IsCancellationRequested)
+            {
+                var timeoutEx = new IOException(
+                    $"VPN tunnel multiplexer transport write timed out after {_transportWriteTimeout.TotalSeconds:F0}s.");
+                FaultMux(timeoutEx);
+                throw timeoutEx;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                if (!_disposeCts.IsCancellationRequested)
+                {
+                    FaultMux(ex);
+                }
+
+                throw;
             }
         }
         finally
         {
+            ArrayPool<byte>.Shared.Return(header);
             if (lockTaken)
             {
                 _writeLock.Release();
             }
-
-            ArrayPool<byte>.Shared.Return(header);
         }
     }
 
-    internal Task SendWindowUpdateBestEffortAsync(uint streamId, int incrementBytes)
+    internal void EnqueueWindowUpdateBestEffort(VpnMuxStream stream, int incrementBytes)
     {
-        if (incrementBytes <= 0 || Volatile.Read(ref _disposed) != 0)
-        {
-            return Task.CompletedTask;
-        }
-
-        byte[] payload = new byte[4];
-        BinaryPrimitives.WriteInt32BigEndian(payload, incrementBytes);
-        return SendFrameBestEffortAsync(VpnMuxFrameType.WindowUpdate, streamId, payload);
-    }
-
-    internal async Task SendFrameBestEffortAsync(
-        VpnMuxFrameType type,
-        uint streamId,
-        ReadOnlyMemory<byte> payload)
-    {
-        if (Volatile.Read(ref _disposed) != 0)
+        if (incrementBytes <= 0 || Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _fatalFault) is not null)
         {
             return;
         }
 
-        try
+        bool signal = false;
+        lock (_controlLock)
         {
-            await SendFrameAsync(type, streamId, payload, _disposeCts.Token).ConfigureAwait(false);
+            if (Volatile.Read(ref _disposed) != 0 || stream.IsTerminated)
+            {
+                return;
+            }
+
+            stream.AddPendingWindowUpdateLocked(incrementBytes);
+            if (stream.WindowUpdateNode is null)
+            {
+                stream.WindowUpdateNode = _pendingWindowUpdates.AddLast(stream);
+                signal = true;
+            }
         }
-        catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException)
+
+        if (signal)
         {
-            // Transport already closing or closed.
+            _controlWakeup.Writer.TryWrite(0);
         }
     }
 
-    internal void RemoveStream(uint streamId)
+    internal void DetachPendingWindowUpdate(VpnMuxStream stream)
     {
-        _streams.TryRemove(streamId, out _);
+        lock (_controlLock)
+        {
+            stream.ClearPendingWindowUpdateLocked();
+            if (stream.WindowUpdateNode is LinkedListNode<VpnMuxStream> node)
+            {
+                _pendingWindowUpdates.Remove(node);
+                stream.WindowUpdateNode = null;
+            }
+        }
+    }
+
+    internal void EnqueuePongBestEffort()
+    {
+        if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _fatalFault) is not null)
+        {
+            return;
+        }
+
+        bool signal = false;
+        lock (_controlLock)
+        {
+            if (!_pongPending)
+            {
+                _pongPending = true;
+                signal = true;
+            }
+        }
+
+        if (signal)
+        {
+            _controlWakeup.Writer.TryWrite(0);
+        }
+    }
+
+    internal void EnqueueResetBestEffort(uint streamId)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _fatalFault) is not null)
+        {
+            return;
+        }
+
+        bool signal = false;
+        lock (_controlLock)
+        {
+            if (_pendingResets.Count < MaxPendingResetFrames)
+            {
+                _pendingResets.Enqueue(streamId);
+                signal = true;
+            }
+        }
+
+        if (signal)
+        {
+            _controlWakeup.Writer.TryWrite(0);
+        }
+    }
+
+    internal void RemoveStream(uint streamId, VpnMuxStream expected)
+    {
+        _streams.TryRemove(KeyValuePair.Create(streamId, expected));
+    }
+
+    private void FaultMux(Exception fault)
+    {
+        Interlocked.CompareExchange(ref _fatalFault, fault, null);
+        try
+        {
+            _disposeCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already disposed.
+        }
+
+        if (_ownsTransport && Interlocked.Exchange(ref _transportDisposed, 1) == 0)
+        {
+            try
+            {
+                _transport.Dispose();
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+            {
+                // Best-effort transport teardown on fatal fault.
+            }
+        }
+    }
+
+    private async Task ControlSendLoopAsync()
+    {
+        CancellationToken token = _disposeCts.Token;
+        byte[] windowPayload = new byte[4];
+
+        try
+        {
+            while (await _controlWakeup.Reader.WaitToReadAsync(token).ConfigureAwait(false))
+            {
+                while (_controlWakeup.Reader.TryRead(out _))
+                {
+                }
+
+                while (!token.IsCancellationRequested)
+                {
+                    bool sendPong = false;
+                    uint resetStreamId = 0;
+                    bool sendReset = false;
+                    uint windowStreamId = 0;
+                    int windowDelta = 0;
+
+                    lock (_controlLock)
+                    {
+                        if (_pendingWindowUpdates.First is LinkedListNode<VpnMuxStream> node)
+                        {
+                            VpnMuxStream target = node.Value;
+                            _pendingWindowUpdates.RemoveFirst();
+                            target.WindowUpdateNode = null;
+                            windowDelta = target.TakePendingWindowUpdateLocked();
+                            windowStreamId = target.StreamId;
+                            if (windowDelta <= 0 || target.IsTerminated)
+                            {
+                                continue;
+                            }
+                        }
+                        else if (_pendingResets.Count > 0)
+                        {
+                            resetStreamId = _pendingResets.Dequeue();
+                            sendReset = true;
+                        }
+                        else if (_pongPending)
+                        {
+                            _pongPending = false;
+                            sendPong = true;
+                        }
+                        else
+                        {
+                            break;
+                        }
+                    }
+
+                    if (windowDelta > 0)
+                    {
+                        BinaryPrimitives.WriteInt32BigEndian(windowPayload, windowDelta);
+                        await SendFrameAsync(VpnMuxFrameType.WindowUpdate, windowStreamId, windowPayload, token)
+                            .ConfigureAwait(false);
+                    }
+                    else if (sendReset)
+                    {
+                        await SendFrameAsync(VpnMuxFrameType.Reset, resetStreamId, ReadOnlyMemory<byte>.Empty, token)
+                            .ConfigureAwait(false);
+                    }
+                    else if (sendPong)
+                    {
+                        await SendFrameAsync(VpnMuxFrameType.Pong, 0u, ReadOnlyMemory<byte>.Empty, token)
+                            .ConfigureAwait(false);
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException)
+        {
+            // Transport closing or faulted.
+        }
     }
 
     private void ThrowIfUnavailable()
@@ -277,22 +490,23 @@ public sealed class VpnTunnelMux : IAsyncDisposable
                 }
 
                 byte[]? rentedPayload = null;
-                if (payloadLength > 0)
-                {
-                    rentedPayload = ArrayPool<byte>.Shared.Rent(payloadLength);
-                    bool payloadRead = await TryReadExactAsync(_transport, rentedPayload, payloadLength, token)
-                        .ConfigureAwait(false);
-                    if (!payloadRead)
-                    {
-                        ArrayPool<byte>.Shared.Return(rentedPayload);
-                        break;
-                    }
-                }
-
                 try
                 {
-                    HandleFrame(frameType, streamId, rentedPayload, payloadLength);
-                    rentedPayload = null; // Ownership transferred to HandleFrame / stream queue when Data.
+                    if (payloadLength > 0)
+                    {
+                        rentedPayload = ArrayPool<byte>.Shared.Rent(payloadLength);
+                        bool payloadRead = await TryReadExactAsync(_transport, rentedPayload, payloadLength, token)
+                            .ConfigureAwait(false);
+                        if (!payloadRead)
+                        {
+                            break;
+                        }
+                    }
+
+                    if (HandleFrame(frameType, streamId, rentedPayload, payloadLength))
+                    {
+                        rentedPayload = null; // Ownership transferred to target stream receive queue.
+                    }
                 }
                 finally
                 {
@@ -325,92 +539,79 @@ public sealed class VpnTunnelMux : IAsyncDisposable
         }
     }
 
-    private void HandleFrame(VpnMuxFrameType type, uint streamId, byte[]? rentedPayload, int payloadLength)
+    private bool HandleFrame(VpnMuxFrameType type, uint streamId, byte[]? rentedPayload, int payloadLength)
     {
-        bool returnPayload = true;
-        try
+        switch (type)
         {
-            switch (type)
-            {
-                case VpnMuxFrameType.Open:
-                    HandleIncomingOpen(streamId);
-                    break;
+            case VpnMuxFrameType.Open:
+                HandleIncomingOpen(streamId);
+                return false;
 
-                case VpnMuxFrameType.OpenAck:
-                    if (_streams.TryGetValue(streamId, out VpnMuxStream? pending))
+            case VpnMuxFrameType.OpenAck:
+                if (_streams.TryGetValue(streamId, out VpnMuxStream? pending))
+                {
+                    pending.CompleteOpenAck();
+                }
+
+                return false;
+
+            case VpnMuxFrameType.Data:
+                if (payloadLength > 0 && rentedPayload is not null)
+                {
+                    if (_streams.TryGetValue(streamId, out VpnMuxStream? target))
                     {
-                        pending.CompleteOpenAck();
-                    }
-
-                    break;
-
-                case VpnMuxFrameType.Data:
-                    if (payloadLength > 0 && rentedPayload is not null)
-                    {
-                        if (_streams.TryGetValue(streamId, out VpnMuxStream? target))
+                        if (target.TryEnqueueIncomingData(rentedPayload, payloadLength))
                         {
-                            if (target.TryEnqueueIncomingData(rentedPayload, payloadLength))
-                            {
-                                returnPayload = false;
-                            }
-                            else
-                            {
-                                // Peer violated flow-control window or stream already closed; reset stream.
-                                RemoveStream(streamId);
-                                target.FailFromMux(new IOException("VPN mux stream receive buffer exceeded."));
-                                _ = SendFrameBestEffortAsync(VpnMuxFrameType.Reset, streamId, ReadOnlyMemory<byte>.Empty);
-                            }
+                            return true;
                         }
+
+                        // Peer violated flow-control window or stream already closed; reset stream.
+                        RemoveStream(streamId, target);
+                        target.FailFromMux(new IOException("VPN mux stream receive buffer exceeded."));
+                        EnqueueResetBestEffort(streamId);
                     }
+                }
 
-                    break;
+                return false;
 
-                case VpnMuxFrameType.HalfClose:
-                    if (_streams.TryGetValue(streamId, out VpnMuxStream? halfClosed))
+            case VpnMuxFrameType.HalfClose:
+                if (_streams.TryGetValue(streamId, out VpnMuxStream? halfClosed))
+                {
+                    halfClosed.CompleteRemoteWrite();
+                }
+
+                return false;
+
+            case VpnMuxFrameType.Reset:
+                if (_streams.TryRemove(streamId, out VpnMuxStream? resetTarget))
+                {
+                    resetTarget.FailFromMux(new IOException("VPN mux stream reset by peer."));
+                }
+
+                return false;
+
+            case VpnMuxFrameType.WindowUpdate:
+                if (payloadLength >= 4 && rentedPayload is not null
+                    && _streams.TryGetValue(streamId, out VpnMuxStream? windowTarget))
+                {
+                    int delta = BinaryPrimitives.ReadInt32BigEndian(rentedPayload.AsSpan(0, 4));
+                    if (delta > 0)
                     {
-                        halfClosed.CompleteRemoteWrite();
+                        windowTarget.AddSendWindow(delta);
                     }
+                }
 
-                    break;
+                return false;
 
-                case VpnMuxFrameType.Reset:
-                    if (_streams.TryRemove(streamId, out VpnMuxStream? resetTarget))
-                    {
-                        resetTarget.FailFromMux(new IOException("VPN mux stream reset by peer."));
-                    }
+            case VpnMuxFrameType.Ping:
+                EnqueuePongBestEffort();
+                return false;
 
-                    break;
+            case VpnMuxFrameType.Pong:
+                return false;
 
-                case VpnMuxFrameType.WindowUpdate:
-                    if (payloadLength >= 4 && rentedPayload is not null
-                        && _streams.TryGetValue(streamId, out VpnMuxStream? windowTarget))
-                    {
-                        int delta = BinaryPrimitives.ReadInt32BigEndian(rentedPayload.AsSpan(0, 4));
-                        if (delta > 0)
-                        {
-                            windowTarget.AddSendWindow(delta);
-                        }
-                    }
-
-                    break;
-
-                case VpnMuxFrameType.Ping:
-                    _ = SendFrameBestEffortAsync(VpnMuxFrameType.Pong, 0u, ReadOnlyMemory<byte>.Empty);
-                    break;
-
-                case VpnMuxFrameType.Pong:
-                    break;
-
-                default:
-                    throw new InvalidDataException($"Unknown VPN mux frame type {(byte)type}.");
-            }
-        }
-        finally
-        {
-            if (returnPayload && rentedPayload is not null)
-            {
-                ArrayPool<byte>.Shared.Return(rentedPayload);
-            }
+            default:
+                throw new InvalidDataException($"Unknown VPN mux frame type {(byte)type}.");
         }
     }
 
@@ -418,15 +619,23 @@ public sealed class VpnTunnelMux : IAsyncDisposable
     {
         if (streamId == 0 || _incomingStreamHandler is null || _streams.Count >= MaxConcurrentStreams)
         {
-            _ = SendFrameBestEffortAsync(VpnMuxFrameType.Reset, streamId, ReadOnlyMemory<byte>.Empty);
+            EnqueueResetBestEffort(streamId);
+            return;
+        }
+
+        if (Interlocked.Increment(ref _activeIncomingHandlers) > MaxConcurrentStreams)
+        {
+            Interlocked.Decrement(ref _activeIncomingHandlers);
+            EnqueueResetBestEffort(streamId);
             return;
         }
 
         var stream = new VpnMuxStream(this, streamId, isLocallyOpened: false);
         if (!_streams.TryAdd(streamId, stream))
         {
-            stream.Dispose();
-            _ = SendFrameBestEffortAsync(VpnMuxFrameType.Reset, streamId, ReadOnlyMemory<byte>.Empty);
+            stream.DisposeUnregistered();
+            Interlocked.Decrement(ref _activeIncomingHandlers);
+            // Ignore duplicate Open without evicting or resetting the already-live stream.
             return;
         }
 
@@ -434,9 +643,15 @@ public sealed class VpnTunnelMux : IAsyncDisposable
         {
             try
             {
-                await SendFrameAsync(VpnMuxFrameType.OpenAck, streamId, ReadOnlyMemory<byte>.Empty, _disposeCts.Token)
+                using var streamCts = CancellationTokenSource.CreateLinkedTokenSource(
+                    _disposeCts.Token,
+                    stream.AbortToken);
+                CancellationToken streamToken = streamCts.Token;
+                streamToken.ThrowIfCancellationRequested();
+
+                await SendFrameAsync(VpnMuxFrameType.OpenAck, streamId, ReadOnlyMemory<byte>.Empty, streamToken)
                     .ConfigureAwait(false);
-                await _incomingStreamHandler(stream, _disposeCts.Token).ConfigureAwait(false);
+                await _incomingStreamHandler(stream, streamToken).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException)
             {
@@ -448,7 +663,14 @@ public sealed class VpnTunnelMux : IAsyncDisposable
             }
             finally
             {
-                await stream.DisposeAsync().ConfigureAwait(false);
+                try
+                {
+                    await stream.DisposeAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _activeIncomingHandlers);
+                }
             }
         });
     }
@@ -491,7 +713,9 @@ public sealed class VpnTunnelMux : IAsyncDisposable
             // Already disposed.
         }
 
-        if (_ownsTransport)
+        _controlWakeup.Writer.TryComplete();
+
+        if (_ownsTransport && Interlocked.Exchange(ref _transportDisposed, 1) == 0)
         {
             try
             {
@@ -512,22 +736,46 @@ public sealed class VpnTunnelMux : IAsyncDisposable
             // Expected on shutdown.
         }
 
+        try
+        {
+            await _controlSendLoopTask.ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException)
+        {
+            // Expected on shutdown.
+        }
+
         foreach (KeyValuePair<uint, VpnMuxStream> entry in _streams)
         {
-            if (_streams.TryRemove(entry.Key, out VpnMuxStream? stream))
+            if (_streams.TryRemove(entry))
             {
-                stream.FailFromMux(new ObjectDisposedException(nameof(VpnTunnelMux)));
+                entry.Value.FailFromMux(new ObjectDisposedException(nameof(VpnTunnelMux)));
             }
         }
 
-        _writeLock.Dispose();
+        lock (_controlLock)
+        {
+            while (_pendingWindowUpdates.First is LinkedListNode<VpnMuxStream> node)
+            {
+                VpnMuxStream pending = node.Value;
+                _pendingWindowUpdates.RemoveFirst();
+                pending.WindowUpdateNode = null;
+                pending.ClearPendingWindowUpdateLocked();
+            }
+
+            _pendingResets.Clear();
+            _pongPending = false;
+        }
+
+        // Do not dispose _writeLock here: active stream handlers may still be unwinding SendFrameAsync's
+        // finally block; because AvailableWaitHandle is never accessed, SemaphoreSlim owns no OS handle.
         _disposeCts.Dispose();
     }
 }
 
 public sealed class VpnMuxStream : Stream
 {
-    private readonly record struct IncomingChunk(byte[] Buffer, int Length);
+    private readonly record struct IncomingChunk(byte[] Buffer, int Length, int ChargedBytes);
 
     private readonly VpnTunnelMux _mux;
     private readonly uint _streamId;
@@ -539,14 +787,40 @@ public sealed class VpnMuxStream : Stream
 
     private TaskCompletionSource _sendWindowAvailable = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int _sendWindowBytes = VpnTunnelMux.InitialStreamWindowBytes;
-    private int _queuedReceiveBytes;
+    private int _queuedPayloadBytes;
+    private int _queuedChargedBytes;
+    private int _queuedChunkCount;
     private int _unreportedConsumedBytes;
+    private int _pendingWindowUpdateBytes;
     private IncomingChunk? _currentChunk;
     private int _currentChunkOffset;
     private int _writeClosed;
     private int _remoteClosed;
     private int _disposed;
     private Exception? _fault;
+
+    internal LinkedListNode<VpnMuxStream>? WindowUpdateNode { get; set; }
+
+    internal CancellationToken AbortToken => _abortCts.Token;
+
+    internal bool IsTerminated => Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _fault) is not null;
+
+    internal void AddPendingWindowUpdateLocked(int incrementBytes)
+    {
+        _pendingWindowUpdateBytes = (int)Math.Min(int.MaxValue / 2L, (long)_pendingWindowUpdateBytes + incrementBytes);
+    }
+
+    internal int TakePendingWindowUpdateLocked()
+    {
+        int value = _pendingWindowUpdateBytes;
+        _pendingWindowUpdateBytes = 0;
+        return value;
+    }
+
+    internal void ClearPendingWindowUpdateLocked()
+    {
+        _pendingWindowUpdateBytes = 0;
+    }
 
     internal VpnMuxStream(VpnTunnelMux mux, uint streamId, bool isLocallyOpened)
     {
@@ -587,6 +861,7 @@ public sealed class VpnMuxStream : Stream
 
     internal bool TryEnqueueIncomingData(byte[] rentedBuffer, int length)
     {
+        int chargedBytes = rentedBuffer.Length + VpnTunnelMux.PerChunkOverheadBytes;
         lock (_receiveQueueLock)
         {
             if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _remoteClosed) != 0)
@@ -594,27 +869,28 @@ public sealed class VpnMuxStream : Stream
                 return false;
             }
 
-            // Enforce both per-stream and global per-VM memory budgets to prevent multi-stream amplification.
-            if (!_mux.TryReserveReceiveBytes(length))
+            if (_queuedChunkCount >= VpnTunnelMux.MaxQueuedChunksPerStream
+                || _queuedPayloadBytes + length > VpnTunnelMux.MaxStreamQueuedPayloadBytes
+                || _queuedChargedBytes + chargedBytes > VpnTunnelMux.MaxStreamQueuedChargedBytes)
             {
                 return false;
             }
 
-            int newQueued = Interlocked.Add(ref _queuedReceiveBytes, length);
-            if (newQueued > VpnTunnelMux.InitialStreamWindowBytes + VpnTunnelMux.MaxFramePayloadBytes * 2)
+            // Enforce global per-VM memory budget using backing-buffer + chunk overhead bytes.
+            if (!_mux.TryReserveReceiveBytes(chargedBytes))
             {
-                Interlocked.Add(ref _queuedReceiveBytes, -length);
-                _mux.ReleaseReceiveBytes(length);
                 return false;
             }
 
-            if (!_receiveQueue.Writer.TryWrite(new IncomingChunk(rentedBuffer, length)))
+            if (!_receiveQueue.Writer.TryWrite(new IncomingChunk(rentedBuffer, length, chargedBytes)))
             {
-                Interlocked.Add(ref _queuedReceiveBytes, -length);
-                _mux.ReleaseReceiveBytes(length);
+                _mux.ReleaseReceiveBytes(chargedBytes);
                 return false;
             }
 
+            _queuedPayloadBytes += length;
+            _queuedChargedBytes += chargedBytes;
+            _queuedChunkCount++;
             return true;
         }
     }
@@ -635,9 +911,11 @@ public sealed class VpnMuxStream : Stream
         Interlocked.CompareExchange(ref _fault, error, null);
         _openAckTcs.TrySetException(error);
         Interlocked.Exchange(ref _remoteClosed, 1);
+        _mux.DetachPendingWindowUpdate(this);
         lock (_receiveQueueLock)
         {
             _receiveQueue.Writer.TryComplete(error);
+            DrainPendingReceiveChunksLocked();
         }
 
         lock (_sendWindowLock)
@@ -655,11 +933,42 @@ public sealed class VpnMuxStream : Stream
         }
     }
 
+    internal void DisposeUnregistered()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        lock (_receiveQueueLock)
+        {
+            _receiveQueue.Writer.TryComplete();
+            DrainPendingReceiveChunksLocked();
+        }
+
+        _openAckTcs.TrySetCanceled();
+        lock (_sendWindowLock)
+        {
+            _sendWindowAvailable.TrySetCanceled();
+        }
+
+        try
+        {
+            _abortCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already disposed.
+        }
+
+        _abortCts.Dispose();
+    }
+
     internal void AddSendWindow(int delta)
     {
         lock (_sendWindowLock)
         {
-            _sendWindowBytes = Math.Min(int.MaxValue / 2, _sendWindowBytes + delta);
+            _sendWindowBytes = (int)Math.Min(int.MaxValue / 2L, (long)_sendWindowBytes + delta);
             if (_sendWindowBytes > 0)
             {
                 _sendWindowAvailable.TrySetResult();
@@ -676,7 +985,8 @@ public sealed class VpnMuxStream : Stream
 
         try
         {
-            await _mux.SendFrameAsync(VpnMuxFrameType.HalfClose, _streamId, ReadOnlyMemory<byte>.Empty, cancellationToken)
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _abortCts.Token);
+            await _mux.SendFrameAsync(VpnMuxFrameType.HalfClose, _streamId, ReadOnlyMemory<byte>.Empty, linkedCts.Token)
                 .ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException)
@@ -710,18 +1020,20 @@ public sealed class VpnMuxStream : Stream
                     int toCopy = Math.Min(remaining, buffer.Length);
                     active.Buffer.AsSpan(_currentChunkOffset, toCopy).CopyTo(buffer.Span);
                     _currentChunkOffset += toCopy;
+                    _queuedPayloadBytes = Math.Max(0, _queuedPayloadBytes - toCopy);
 
                     if (_currentChunkOffset >= active.Length)
                     {
                         ArrayPool<byte>.Shared.Return(active.Buffer);
                         _currentChunk = null;
                         _currentChunkOffset = 0;
-                    }
-
-                    int released = ConsumeQueuedReceiveBytes(toCopy);
-                    if (released > 0)
-                    {
-                        _mux.ReleaseReceiveBytes(released);
+                        int releasedCharged = Math.Min(_queuedChargedBytes, active.ChargedBytes);
+                        _queuedChargedBytes -= releasedCharged;
+                        _queuedChunkCount = Math.Max(0, _queuedChunkCount - 1);
+                        if (releasedCharged > 0)
+                        {
+                            _mux.ReleaseReceiveBytes(releasedCharged);
+                        }
                     }
 
                     copied = toCopy;
@@ -777,16 +1089,19 @@ public sealed class VpnMuxStream : Stream
             throw new IOException("VPN mux stream write half is closed.");
         }
 
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _abortCts.Token);
+        CancellationToken writeToken = linkedCts.Token;
+
         int offset = 0;
         while (offset < buffer.Length)
         {
             int maxChunk = Math.Min(VpnTunnelMux.MaxFramePayloadBytes, buffer.Length - offset);
-            int allowed = await ReserveSendWindowAsync(maxChunk, cancellationToken).ConfigureAwait(false);
+            int allowed = await ReserveSendWindowAsync(maxChunk, writeToken).ConfigureAwait(false);
             await _mux.SendFrameAsync(
                 VpnMuxFrameType.Data,
                 _streamId,
                 buffer.Slice(offset, allowed),
-                cancellationToken).ConfigureAwait(false);
+                writeToken).ConfigureAwait(false);
             offset += allowed;
         }
     }
@@ -850,35 +1165,12 @@ public sealed class VpnMuxStream : Stream
             int toSend = Interlocked.Exchange(ref _unreportedConsumedBytes, 0);
             if (toSend > 0)
             {
-                _ = _mux.SendWindowUpdateBestEffortAsync(_streamId, toSend);
+                _mux.EnqueueWindowUpdateBestEffort(this, toSend);
             }
         }
     }
 
-    private int ConsumeQueuedReceiveBytes(int requested)
-    {
-        if (requested <= 0)
-        {
-            return 0;
-        }
-
-        while (true)
-        {
-            int current = Volatile.Read(ref _queuedReceiveBytes);
-            if (current <= 0)
-            {
-                return 0;
-            }
-
-            int actual = Math.Min(current, requested);
-            if (Interlocked.CompareExchange(ref _queuedReceiveBytes, current - actual, current) == current)
-            {
-                return actual;
-            }
-        }
-    }
-
-    private void DrainPendingReceiveChunks()
+    private void DrainPendingReceiveChunksLocked()
     {
         if (_currentChunk is IncomingChunk active)
         {
@@ -892,10 +1184,13 @@ public sealed class VpnMuxStream : Stream
             ArrayPool<byte>.Shared.Return(queued.Buffer);
         }
 
-        int remaining = ConsumeQueuedReceiveBytes(int.MaxValue);
-        if (remaining > 0)
+        _queuedPayloadBytes = 0;
+        _queuedChunkCount = 0;
+        int remainingCharged = _queuedChargedBytes;
+        _queuedChargedBytes = 0;
+        if (remainingCharged > 0)
         {
-            _mux.ReleaseReceiveBytes(remaining);
+            _mux.ReleaseReceiveBytes(remainingCharged);
         }
     }
 
@@ -906,18 +1201,18 @@ public sealed class VpnMuxStream : Stream
             return;
         }
 
-        _mux.RemoveStream(_streamId);
+        _mux.RemoveStream(_streamId, this);
+        _mux.DetachPendingWindowUpdate(this);
         bool cleanHalfClose = Volatile.Read(ref _remoteClosed) != 0 && Volatile.Read(ref _writeClosed) != 0;
         if (!cleanHalfClose && Volatile.Read(ref _fault) is null)
         {
-            await _mux.SendFrameBestEffortAsync(VpnMuxFrameType.Reset, _streamId, ReadOnlyMemory<byte>.Empty)
-                .ConfigureAwait(false);
+            _mux.EnqueueResetBestEffort(_streamId);
         }
 
         lock (_receiveQueueLock)
         {
             _receiveQueue.Writer.TryComplete();
-            DrainPendingReceiveChunks();
+            DrainPendingReceiveChunksLocked();
         }
         _openAckTcs.TrySetCanceled();
         lock (_sendWindowLock)
@@ -943,17 +1238,18 @@ public sealed class VpnMuxStream : Stream
     {
         if (disposing && Interlocked.Exchange(ref _disposed, 1) == 0)
         {
-            _mux.RemoveStream(_streamId);
+            _mux.RemoveStream(_streamId, this);
+            _mux.DetachPendingWindowUpdate(this);
             bool cleanHalfClose = Volatile.Read(ref _remoteClosed) != 0 && Volatile.Read(ref _writeClosed) != 0;
             if (!cleanHalfClose && Volatile.Read(ref _fault) is null)
             {
-                _ = _mux.SendFrameBestEffortAsync(VpnMuxFrameType.Reset, _streamId, ReadOnlyMemory<byte>.Empty);
+                _mux.EnqueueResetBestEffort(_streamId);
             }
 
             lock (_receiveQueueLock)
             {
                 _receiveQueue.Writer.TryComplete();
-                DrainPendingReceiveChunks();
+                DrainPendingReceiveChunksLocked();
             }
 
             _openAckTcs.TrySetCanceled();

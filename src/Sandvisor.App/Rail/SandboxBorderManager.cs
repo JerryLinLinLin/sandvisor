@@ -70,6 +70,8 @@ public sealed partial class SandboxBorderManager : IDisposable
     private const int MinBadgeLogicalHeightDip = 120;
     private const int MinActivatableStripHeightDip = 32;
     private const int HiddenCreateCoordinate = -32000;
+    internal const int MaxTrackedWindowsPerSession = 512;
+    internal const int MaxActiveOverlaysPerSession = 128;
 
     private const int BaseBorderWidth = 3;
     private const int BaseBadgeHeight = 20;
@@ -88,6 +90,10 @@ public sealed partial class SandboxBorderManager : IDisposable
     private readonly RollingDiagnosticLogger? _diagnosticLogger;
     private readonly ConcurrentDictionary<nint, TrackedWindowState> _ownedWindows = new();
     private readonly ConcurrentDictionary<nint, string> _loggedEvaluationReasons = new();
+    private int _activeOverlayCount;
+
+    internal int ActiveOverlayCount => Volatile.Read(ref _activeOverlayCount);
+    private int _overlayCapWarningLogged;
     private nint _foregroundEventHook;
     private nint _reorderEventHook;
     private nint _objectEventHook;
@@ -496,6 +502,8 @@ public sealed partial class SandboxBorderManager : IDisposable
         return true;
     }
 
+    internal static bool IsWindowHandleValid(nint hwnd) => hwnd != nint.Zero && IsWindow(hwnd);
+
     public void AttachBorder(nint targetHwnd, string sandboxId, string sandboxLabel, string accentColorHex)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -514,8 +522,75 @@ public sealed partial class SandboxBorderManager : IDisposable
             return;
         }
 
+        if (_ownedWindows.Count >= MaxTrackedWindowsPerSession && !TryEvictNonVisibleTrackedWindow())
+        {
+            return;
+        }
+
+        // Track lazily without allocating a native Win32 overlay HWND until the target window is
+        // actually visible and trackable in SyncOverlayGeometry, preventing hidden/0x0 guest
+        // windows from exhausting the host process USER handle quota.
+        var state = new TrackedWindowState(this, targetHwnd, sandboxId, sandboxLabel, colorRef);
+        _ownedWindows[targetHwnd] = state;
+        s_trackedWindows[targetHwnd] = state;
+
+        SyncOverlayGeometry(state);
+    }
+
+    private bool TryEvictNonVisibleTrackedWindow()
+    {
+        nint nonBorderedCandidate = nint.Zero;
+        foreach (KeyValuePair<nint, TrackedWindowState> entry in _ownedWindows)
+        {
+            if (!IsWindow(entry.Key))
+            {
+                DetachBorder(entry.Key);
+                return true;
+            }
+
+            if (nonBorderedCandidate == nint.Zero && entry.Value.OverlayHwnd == nint.Zero)
+            {
+                nonBorderedCandidate = entry.Key;
+            }
+        }
+
+        if (nonBorderedCandidate != nint.Zero)
+        {
+            DetachBorder(nonBorderedCandidate);
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool TryEnsureOverlayWindow(TrackedWindowState state)
+    {
+        if (state.OverlayHwnd != nint.Zero)
+        {
+            return true;
+        }
+
+        if (_disposed)
+        {
+            return false;
+        }
+
+        if (Volatile.Read(ref _activeOverlayCount) >= MaxActiveOverlaysPerSession)
+        {
+            if (Interlocked.Exchange(ref _overlayCapWarningLogged, 1) == 0)
+            {
+                _diagnosticLogger?.Warning(
+                    "RailBorder",
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Active border overlay cap ({MaxActiveOverlaysPerSession}) reached for sandbox='{state.SandboxId}'; skipping extra overlays."));
+            }
+
+            return false;
+        }
+
         // Deliberately omit WS_EX_TOPMOST and WS_VISIBLE and create offscreen at (-32000, -32000, 1, 1)
-        // so the overlay stays hidden until mstscax finishes showing/positioning a real app window.
+        // so the overlay stays hidden until positioned over the verified trackable window bounds.
         nint overlayHwnd = CreateWindowExW(
             WsExLayered | WsExTransparent | WsExToolWindow | WsExNoActivate,
             s_windowClassName,
@@ -537,26 +612,52 @@ public sealed partial class SandboxBorderManager : IDisposable
                 "RailBorder",
                 string.Create(
                     CultureInfo.InvariantCulture,
-                    $"CreateWindowExW failed for border overlay targeting hwnd=0x{targetHwnd:X} sandbox='{sandboxId}' win32Error={err}."));
-            return;
+                    $"CreateWindowExW failed for border overlay targeting hwnd=0x{state.TargetHwnd:X} sandbox='{state.SandboxId}' win32Error={err}."));
+            return false;
         }
 
         SetLayeredWindowAttributes(overlayHwnd, TransparentKeyColorRef, 255, LwaColorKey);
 
-        var state = new TrackedWindowState(targetHwnd, overlayHwnd, sandboxId, sandboxLabel, colorRef);
-        _ownedWindows[targetHwnd] = state;
-        s_trackedWindows[targetHwnd] = state;
+        state.OverlayHwnd = overlayHwnd;
         s_trackedByOverlay[overlayHwnd] = state;
         s_instancesByOverlay[overlayHwnd] = this;
+        Interlocked.Increment(ref _activeOverlayCount);
 
         if (_diagnosticLogger?.IsEnabled(DiagnosticLogSeverity.Debug) == true)
         {
             _diagnosticLogger.Debug(
                 "RailBorder",
-                DescribeWindow("AttachBorder", targetHwnd, sandboxId, "CreatedOverlay", overlayHwnd));
+                DescribeWindow("AttachBorder", state.TargetHwnd, state.SandboxId, "CreatedOverlay", overlayHwnd));
         }
 
-        SyncOverlayGeometry(state);
+        return true;
+    }
+
+    private void DestroyOverlay(TrackedWindowState state)
+    {
+        nint overlayHwnd = state.OverlayHwnd;
+        if (overlayHwnd == nint.Zero)
+        {
+            return;
+        }
+
+        state.OverlayHwnd = nint.Zero;
+        state.HasGeometry = false;
+        state.LastIsTopmost = false;
+        state.LastInsertAfter = nint.Zero;
+        state.LastPaintedWidth = 0;
+        state.LastPaintedHeight = 0;
+
+        s_trackedByOverlay.TryRemove(overlayHwnd, out _);
+        if (s_instancesByOverlay.TryRemove(overlayHwnd, out _))
+        {
+            Interlocked.Decrement(ref _activeOverlayCount);
+        }
+
+        if (IsWindow(overlayHwnd))
+        {
+            DestroyWindow(overlayHwnd);
+        }
     }
 
     public void RefreshWindow(nint targetHwnd)
@@ -578,22 +679,17 @@ public sealed partial class SandboxBorderManager : IDisposable
         if (_ownedWindows.TryRemove(targetHwnd, out TrackedWindowState? state))
         {
             bool wasCounted = state.IsOverlayVisible && state.CountsAsAppWindow;
+            nint prevOverlay = state.OverlayHwnd;
             state.IsOverlayVisible = false;
             state.CountsAsAppWindow = false;
-            state.HasGeometry = false;
-            s_trackedWindows.TryRemove(targetHwnd, out _);
-            s_trackedByOverlay.TryRemove(state.OverlayHwnd, out _);
-            s_instancesByOverlay.TryRemove(state.OverlayHwnd, out _);
-            if (state.OverlayHwnd != nint.Zero && IsWindow(state.OverlayHwnd))
-            {
-                DestroyWindow(state.OverlayHwnd);
-            }
+            s_trackedWindows.TryRemove(KeyValuePair.Create(targetHwnd, state));
+            DestroyOverlay(state);
 
             _diagnosticLogger?.Debug(
                 "RailBorder",
                 string.Create(
                     CultureInfo.InvariantCulture,
-                    $"DetachBorder hwnd=0x{targetHwnd:X} overlay=0x{state.OverlayHwnd:X} sandbox='{state.SandboxId}' wasCounted={wasCounted}."));
+                    $"DetachBorder hwnd=0x{targetHwnd:X} overlay=0x{prevOverlay:X} sandbox='{state.SandboxId}' wasCounted={wasCounted}."));
 
             if (wasCounted)
             {
@@ -630,7 +726,7 @@ public sealed partial class SandboxBorderManager : IDisposable
                 state.AccentColorRef = colorRef;
                 state.Label = updatedLabel;
 
-                if (appearanceChanged && state.IsOverlayVisible)
+                if (appearanceChanged && state.IsOverlayVisible && state.OverlayHwnd != nint.Zero)
                 {
                     InvalidateRect(state.OverlayHwnd, nint.Zero, true);
                 }
@@ -879,21 +975,19 @@ public sealed partial class SandboxBorderManager : IDisposable
             return;
         }
 
-        if (s_instancesByOverlay.TryGetValue(state.OverlayHwnd, out SandboxBorderManager? owner))
+        SandboxBorderManager owner = state.Owner;
+        if (visibilityChanged && !isVisible && owner._diagnosticLogger?.IsEnabled(DiagnosticLogSeverity.Debug) == true)
         {
-            if (visibilityChanged && !isVisible && owner._diagnosticLogger?.IsEnabled(DiagnosticLogSeverity.Debug) == true)
-            {
-                owner._diagnosticLogger.Debug(
-                    "RailBorder",
-                    string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"OverlayHidden hwnd=0x{state.TargetHwnd:X} overlay=0x{state.OverlayHwnd:X} sandbox='{state.SandboxId}'."));
-            }
+            owner._diagnosticLogger.Debug(
+                "RailBorder",
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"OverlayHidden hwnd=0x{state.TargetHwnd:X} overlay=0x{state.OverlayHwnd:X} sandbox='{state.SandboxId}'."));
+        }
 
-            if (wasCounted != nowCounted)
-            {
-                owner.NotifyVisibleWindowCountChanged(state.SandboxId);
-            }
+        if (wasCounted != nowCounted)
+        {
+            owner.NotifyVisibleWindowCountChanged(state.SandboxId);
         }
     }
 
@@ -927,10 +1021,10 @@ public sealed partial class SandboxBorderManager : IDisposable
 
     private static void SyncOverlayGeometry(TrackedWindowState state)
     {
-        _ = s_instancesByOverlay.TryGetValue(state.OverlayHwnd, out SandboxBorderManager? owner);
+        SandboxBorderManager owner = state.Owner;
         if (!IsWindow(state.TargetHwnd))
         {
-            owner?.DetachBorder(state.TargetHwnd);
+            owner.DetachBorder(state.TargetHwnd);
             return;
         }
 
@@ -942,14 +1036,22 @@ public sealed partial class SandboxBorderManager : IDisposable
                 out string rejectionReason,
                 out uint exStyle))
         {
-            owner?.LogWindowEvaluationOnce(state.TargetHwnd, rejectionReason, state.SandboxId, state.OverlayHwnd);
+            owner.LogWindowEvaluationOnce(state.TargetHwnd, rejectionReason, state.SandboxId, state.OverlayHwnd);
             if (state.IsOverlayVisible)
             {
-                ShowWindow(state.OverlayHwnd, SwHide);
-                state.HasGeometry = false;
                 SetOverlayVisibility(state, isVisible: false, countsAsAppWindow: false);
             }
 
+            if (state.OverlayHwnd != nint.Zero)
+            {
+                owner.DestroyOverlay(state);
+            }
+
+            return;
+        }
+
+        if (!owner.TryEnsureOverlayWindow(state))
+        {
             return;
         }
 
@@ -1059,7 +1161,7 @@ public sealed partial class SandboxBorderManager : IDisposable
             InvalidateRect(state.OverlayHwnd, nint.Zero, true);
         }
 
-        if (!wasVisible && owner is not null)
+        if (!wasVisible)
         {
             owner._loggedEvaluationReasons.TryRemove(state.TargetHwnd, out _);
             if (owner._diagnosticLogger?.IsEnabled(DiagnosticLogSeverity.Debug) == true)
@@ -1182,7 +1284,10 @@ public sealed partial class SandboxBorderManager : IDisposable
 
             foreach (TrackedWindowState tracked in s_trackedWindows.Values)
             {
-                SyncOverlayGeometry(tracked);
+                if (tracked.OverlayHwnd != nint.Zero)
+                {
+                    SyncOverlayGeometry(tracked);
+                }
             }
 
             return;
@@ -1230,11 +1335,7 @@ public sealed partial class SandboxBorderManager : IDisposable
 
         if (eventType == EventObjectDestroy)
         {
-            if (s_instancesByOverlay.TryGetValue(state.OverlayHwnd, out SandboxBorderManager? owner))
-            {
-                owner.DetachBorder(hwnd);
-            }
-
+            state.Owner.DetachBorder(hwnd);
             return;
         }
 
@@ -1395,14 +1496,15 @@ public sealed partial class SandboxBorderManager : IDisposable
         string AccentColorHex);
 
     private sealed class TrackedWindowState(
+        SandboxBorderManager owner,
         nint targetHwnd,
-        nint overlayHwnd,
         string sandboxId,
         string label,
         uint accentColorRef)
     {
+        public SandboxBorderManager Owner { get; } = owner;
         public nint TargetHwnd { get; } = targetHwnd;
-        public nint OverlayHwnd { get; } = overlayHwnd;
+        public nint OverlayHwnd { get; set; }
         public string SandboxId { get; } = sandboxId;
         public string Label { get; set; } = label;
         public uint AccentColorRef { get; set; } = accentColorRef;

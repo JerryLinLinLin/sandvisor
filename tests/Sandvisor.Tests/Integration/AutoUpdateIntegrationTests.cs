@@ -1018,6 +1018,104 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task Round3AuthenticodeVerifierEnforcesRootThumbprintPinningAndOfflinePhase1BeforeOnlineRevocation()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"SandvisorR3Auth_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+
+        try
+        {
+            // 1. R3-06: IsMatchingPublisher accepts exact leaf thumbprint OR matching Subject + IssuerOrg + non-empty RootSha256Thumbprint,
+            //    and REJECTS different leaf cert with missing or mismatched RootSha256Thumbprint.
+            const string LeafA = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+            const string LeafB = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+            const string RootCertum = "1111111111111111111111111111111111111111111111111111111111111111";
+            const string RootRogue = "2222222222222222222222222222222222222222222222222222222222222222";
+
+            var refSigner = new SignerIdentity(
+                Sha256Thumbprint: LeafA,
+                NormalizedSubject: "CN=Open Source Developer, O=Open Source Developer, C=US",
+                IssuerOrganization: "Certum",
+                RootSha256Thumbprint: RootCertum);
+
+            // Same leaf thumbprint matches directly.
+            Assert.True(AuthenticodeVerifier.IsMatchingPublisher(refSigner, refSigner));
+
+            // Annual leaf cert renewal under the SAME Root CA thumbprint + Subject + IssuerOrg matches.
+            var renewedSameRoot = refSigner with { Sha256Thumbprint = LeafB };
+            Assert.True(AuthenticodeVerifier.IsMatchingPublisher(refSigner, renewedSameRoot));
+
+            // Different Root CA thumbprint with identical Subject + IssuerOrg MUST be rejected.
+            var forgedOtherRoot = refSigner with { Sha256Thumbprint = LeafB, RootSha256Thumbprint = RootRogue };
+            Assert.False(AuthenticodeVerifier.IsMatchingPublisher(refSigner, forgedOtherRoot));
+
+            // Missing RootSha256Thumbprint on either side MUST fail closed for fallback matching.
+            var missingCandidateRoot = refSigner with { Sha256Thumbprint = LeafB, RootSha256Thumbprint = null };
+            Assert.False(AuthenticodeVerifier.IsMatchingPublisher(refSigner, missingCandidateRoot));
+            var missingRefRoot = refSigner with { RootSha256Thumbprint = null };
+            Assert.False(AuthenticodeVerifier.IsMatchingPublisher(missingRefRoot, renewedSameRoot));
+
+            // Real Windows signed PE extracts a non-empty 64-hex RootSha256Thumbprint from its verified trust chain.
+            string realSignedPe = Sandvisor.Tests.Helpers.PeTestHelper.ResolveEmbeddedSignedWindowsPePath();
+            SignerIdentity? realIdentity = AuthenticodeVerifier.TryGetVerifiedSignerIdentity(realSignedPe);
+            Assert.NotNull(realIdentity);
+            Assert.False(string.IsNullOrWhiteSpace(realIdentity.RootSha256Thumbprint));
+            Assert.Equal(64, realIdentity.RootSha256Thumbprint!.Length);
+
+            // 2. R3-07c: VerifyUpdatePackageFile executes Phase 1 offline verification (trust + publisher + PE identity)
+            //    and rejects unsigned or mismatched binaries immediately without needing online revocation.
+            string unsignedCopy = Path.Combine(tempRoot, "Sandvisor-Setup-9.9.9-win-x64.exe");
+            byte[] strippedBytes = PeAuthenticodeStripper.StripToBytes(await File.ReadAllBytesAsync(realSignedPe, ct));
+            await File.WriteAllBytesAsync(unsignedCopy, strippedBytes, ct);
+            string unsignedSha = Convert.ToHexStringLower(SHA256.HashData(strippedBytes));
+
+            UpdatePackageVerificationResult unsignedResult = AuthenticodeVerifier.VerifyUpdatePackageFile(
+                stagedFilePath: unsignedCopy,
+                referenceSignedBinaryPath: realSignedPe,
+                expectedSha256: unsignedSha,
+                expectedVersion: "9.9.9",
+                currentInstalledVersion: "1.5.0",
+                requestedChannel: UpdateChannel.Stable,
+                checkOnlineRevocation: true,
+                allowUnsignedDevOverride: false);
+            Assert.False(unsignedResult.IsValid);
+            Assert.Equal("InvalidSignature", unsignedResult.FailureCode);
+
+            // A validly signed non-Sandvisor Windows binary (matching realSignedPe publisher) must fail on
+            // PE identity check in Phase 1 (before any Phase 2 online revocation call).
+            string wrongPeCopy = Path.Combine(tempRoot, "wrong-pe-9.9.9.exe");
+            File.Copy(realSignedPe, wrongPeCopy, overwrite: true);
+            string wrongPeSha = Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(wrongPeCopy, ct)));
+
+            UpdatePackageVerificationResult wrongPeResult = AuthenticodeVerifier.VerifyUpdatePackageFile(
+                stagedFilePath: wrongPeCopy,
+                referenceSignedBinaryPath: realSignedPe,
+                expectedSha256: wrongPeSha,
+                expectedVersion: "9.9.9",
+                currentInstalledVersion: "1.5.0",
+                requestedChannel: UpdateChannel.Stable,
+                checkOnlineRevocation: true,
+                allowUnsignedDevOverride: false);
+            Assert.False(wrongPeResult.IsValid);
+            Assert.Equal("UnexpectedProduct", wrongPeResult.FailureCode);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                try
+                {
+                    Directory.Delete(tempRoot, recursive: true);
+                }
+                catch (IOException)
+                {
+                }
+            }
+        }
+    }
+
     private sealed class LoopbackUpdateHttpServer : IAsyncDisposable
     {
         private readonly TcpListener _listener;

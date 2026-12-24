@@ -256,6 +256,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         }
     }
 
+    internal const int MaxCopiedInBaselineRows = 50_000;
+
     internal static void DeleteDatabaseFiles(string dbPath)
     {
         if (string.IsNullOrWhiteSpace(dbPath))
@@ -267,6 +269,28 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         TryDeleteFileWithRetry(fullPath);
         TryDeleteFileWithRetry(fullPath + "-wal");
         TryDeleteFileWithRetry(fullPath + "-shm");
+
+        string? parentDir = Path.GetDirectoryName(fullPath);
+        string dbFileName = Path.GetFileName(fullPath);
+        if (!string.IsNullOrWhiteSpace(parentDir)
+            && !string.IsNullOrWhiteSpace(dbFileName)
+            && Directory.Exists(parentDir))
+        {
+            string[] patterns = [$"{dbFileName}.corrupt-*", $"{dbFileName}.bak-*"];
+            for (int p = 0; p < patterns.Length; p++)
+            {
+                try
+                {
+                    foreach (string sibling in Directory.EnumerateFiles(parentDir, patterns[p], SearchOption.TopDirectoryOnly))
+                    {
+                        TryDeleteFileWithRetry(sibling);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+        }
     }
 
     internal static string QuarantineDatabaseFiles(string dbPath)
@@ -318,6 +342,11 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         for (int i = 3; i < candidate.Length; i++)
         {
             char c = candidate[i];
+            if (c < 0x20)
+            {
+                return false;
+            }
+
             if (c == '\\')
             {
                 if (!previousSlash)
@@ -544,8 +573,73 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 cmd.ExecuteNonQuery();
             }
 
+            TrimCopiedInFilesToCapLocked(tx, MaxCopiedInBaselineRows);
             tx.Commit();
         }
+    }
+
+    private int TrimCopiedInFilesToCapLocked(SqliteTransaction tx, int maxRows)
+    {
+        long count;
+        using (SqliteCommand countCmd = _connection.CreateCommand())
+        {
+            countCmd.Transaction = tx;
+            countCmd.CommandText = "SELECT COUNT(*) FROM copied_in_files;";
+            object? scalar = countCmd.ExecuteScalar();
+            count = scalar is null or DBNull ? 0L : Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+        }
+
+        long excess = count - maxRows;
+        if (excess <= 0)
+        {
+            return 0;
+        }
+
+        using SqliteCommand deleteCmd = _connection.CreateCommand();
+        deleteCmd.Transaction = tx;
+        deleteCmd.CommandText = """
+            DELETE FROM copied_in_files
+            WHERE rowid IN (
+                SELECT rowid
+                FROM copied_in_files
+                ORDER BY recorded_at_utc ASC, rowid ASC
+                LIMIT @dropCount
+            );
+            """;
+        deleteCmd.Parameters.AddWithValue("@dropCount", excess);
+        return deleteCmd.ExecuteNonQuery();
+    }
+
+    private int DeleteOldestCopiedInFilesFractionLocked(SqliteTransaction tx)
+    {
+        long count;
+        using (SqliteCommand countCmd = _connection.CreateCommand())
+        {
+            countCmd.Transaction = tx;
+            countCmd.CommandText = "SELECT COUNT(*) FROM copied_in_files;";
+            object? scalar = countCmd.ExecuteScalar();
+            count = scalar is null or DBNull ? 0L : Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+        }
+
+        if (count <= 0)
+        {
+            return 0;
+        }
+
+        long dropCount = Math.Max(1L, (long)Math.Ceiling(count * QuotaPruneFraction));
+        using SqliteCommand deleteCmd = _connection.CreateCommand();
+        deleteCmd.Transaction = tx;
+        deleteCmd.CommandText = """
+            DELETE FROM copied_in_files
+            WHERE rowid IN (
+                SELECT rowid
+                FROM copied_in_files
+                ORDER BY recorded_at_utc ASC, rowid ASC
+                LIMIT @dropCount
+            );
+            """;
+        deleteCmd.Parameters.AddWithValue("@dropCount", dropCount);
+        return deleteCmd.ExecuteNonQuery();
     }
 
     public Dictionary<string, CopiedInBaselineEntry> GetCopiedInBaselineFiles()
@@ -2374,6 +2468,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 {
                     passDeleted += DeleteOldestByRowIdFractionLocked(tx, "artifacts");
                     passDeleted += DeleteOldestByRowIdFractionLocked(tx, "process_icons");
+                    passDeleted += DeleteOldestCopiedInFilesFractionLocked(tx);
                     passDeleted += DeleteOldestProcessesWithFloorLocked(tx);
                 }
 

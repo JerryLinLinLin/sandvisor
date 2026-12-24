@@ -59,7 +59,7 @@ public sealed partial class HomeView : UserControl
         IStorageItem[]? clipboardFiles = await topLevel.Clipboard.TryGetFilesAsync();
         if (clipboardFiles is not null)
         {
-            for (int i = 0; i < clipboardFiles.Length; i++)
+            for (int i = 0; i < clipboardFiles.Length && filePaths.Count < MainViewModel.MaxIntakePathCount; i++)
             {
                 string? localPath = clipboardFiles[i].TryGetLocalPath();
                 if (!string.IsNullOrWhiteSpace(localPath))
@@ -253,11 +253,11 @@ public sealed partial class HomeView : UserControl
             return;
         }
 
-        List<string> droppedPaths = ExtractLocalPaths(e.DataTransfer);
+        (List<string> droppedPaths, bool isFromText) = ExtractLocalPaths(e.DataTransfer);
         if (droppedPaths.Count > 0)
         {
             (TopLevel.GetTopLevel(this) as Window)?.Activate();
-            await vm.HandleDroppedPathsAsync(droppedPaths);
+            await vm.HandleDroppedPathsAsync(droppedPaths, requireConfirmationDialog: isFromText);
         }
     }
 
@@ -340,11 +340,11 @@ public sealed partial class HomeView : UserControl
             return;
         }
 
-        List<string> droppedPaths = ExtractLocalPaths(e.DataTransfer);
+        (List<string> droppedPaths, bool isFromText) = ExtractLocalPaths(e.DataTransfer);
         if (droppedPaths.Count > 0)
         {
             (TopLevel.GetTopLevel(this) as Window)?.Activate();
-            await vm.HandleDroppedPathsAsync(droppedPaths, rowVm.SandboxId);
+            await vm.HandleDroppedPathsAsync(droppedPaths, rowVm.SandboxId, requireConfirmationDialog: isFromText);
         }
     }
 
@@ -387,7 +387,7 @@ public sealed partial class HomeView : UserControl
         return dataTransfer.Contains(DataFormat.File) || dataTransfer.Contains(DataFormat.Text);
     }
 
-    private static List<string> ExtractLocalPaths(IDataTransfer dataTransfer)
+    private static (List<string> Paths, bool IsFromText) ExtractLocalPaths(IDataTransfer dataTransfer)
     {
         List<string> results = [];
         HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
@@ -395,7 +395,7 @@ public sealed partial class HomeView : UserControl
         IStorageItem[]? files = dataTransfer.TryGetFiles();
         if (files is not null)
         {
-            for (int i = 0; i < files.Length; i++)
+            for (int i = 0; i < files.Length && results.Count < MainViewModel.MaxIntakePathCount; i++)
             {
                 string? localPath = files[i].TryGetLocalPath();
                 if (!string.IsNullOrWhiteSpace(localPath) && seen.Add(localPath))
@@ -407,23 +407,15 @@ public sealed partial class HomeView : UserControl
 
         if (results.Count > 0)
         {
-            return results;
+            return (results, false);
         }
 
         string? text = dataTransfer.TryGetText();
         if (!string.IsNullOrWhiteSpace(text))
         {
-            string[] lines = text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
-            for (int i = 0; i < lines.Length; i++)
-            {
-                string candidate = lines[i].Trim().Trim('"');
-                if (!string.IsNullOrWhiteSpace(candidate) && seen.Add(candidate))
-                {
-                    results.Add(candidate);
-                }
-            }
+            MainViewModel.ParseBoundedPathLines(text, results, seen);
         }
 
-        return results;
+        return (results, results.Count > 0);
     }
 }

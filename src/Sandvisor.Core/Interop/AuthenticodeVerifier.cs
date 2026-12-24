@@ -20,7 +20,8 @@ public enum BinarySignatureState
 public sealed record SignerIdentity(
     string Sha256Thumbprint,
     string NormalizedSubject,
-    string? IssuerOrganization);
+    string? IssuerOrganization,
+    string? RootSha256Thumbprint = null);
 
 public sealed record UpdatePackageVerificationResult(
     bool IsValid,
@@ -321,18 +322,15 @@ public static class AuthenticodeVerifier
                 "Failed to verify the Authenticode signature of the installed Sandvisor binary.");
         }
 
-        // Verify Authenticode chain directly against the locked handle (+ required non-null file path).
-        // Online mode queries CRL/OCSP -> falls back to CachedOnly -> falls back to None only on offline revocation errors.
-        // Offline mode checks local CRL cache first so locally-known revoked certs are still hard-rejected.
-        RevocationCheckMode initialMode = checkOnlineRevocation
-            ? RevocationCheckMode.Online
-            : RevocationCheckMode.CachedOnly;
-
+        // Phase 1 (strictly offline / WTD_CACHE_ONLY_URL_RETRIEVAL — zero network I/O):
+        // Verify signature integrity, trusted chain, EKU, RFC 3161 timestamp, publisher + Root CA pin,
+        // and PE product/version identity BEFORE ever allowing LocalSystem to issue online CRL/OCSP
+        // or AIA fetches on an untrusted caller-supplied binary.
         (int trustStatus, SignerIdentity? packageSigner, bool hasValidTimestamp, bool hasCodeSigningEku) =
             VerifyTrustAndExtractChainOnHandle(
                 handle,
                 fullStagedPath,
-                revocationMode: initialMode,
+                revocationMode: RevocationCheckMode.CachedOnly,
                 requireTimestampCounterSigner: true);
 
         if (trustStatus == AuthenticodeNative.CERT_E_REVOKED)
@@ -343,24 +341,7 @@ public static class AuthenticodeVerifier
                 "Update installer signing certificate has been revoked.");
         }
 
-        if (initialMode == RevocationCheckMode.Online && IsRevocationUnavailableError(trustStatus))
-        {
-            (trustStatus, packageSigner, hasValidTimestamp, hasCodeSigningEku) =
-                VerifyTrustAndExtractChainOnHandle(
-                    handle,
-                    fullStagedPath,
-                    revocationMode: RevocationCheckMode.CachedOnly,
-                    requireTimestampCounterSigner: true);
-
-            if (trustStatus == AuthenticodeNative.CERT_E_REVOKED)
-            {
-                return new UpdatePackageVerificationResult(
-                    false,
-                    "CertificateRevoked",
-                    "Update installer signing certificate has been revoked.");
-            }
-        }
-
+        bool cachedRevocationSucceeded = trustStatus == 0;
         if (IsRevocationUnavailableError(trustStatus))
         {
             (trustStatus, packageSigner, hasValidTimestamp, hasCodeSigningEku) =
@@ -462,6 +443,33 @@ public static class AuthenticodeVerifier
                 $"Pre-release installer '{peSemVer}' cannot be staged on the Stable channel.");
         }
 
+        // Phase 2 (online revocation ONLY after publisher, Root CA, and PE identity are verified,
+        // and only when CachedOnly did not already confirm an unexpired local CRL/OCSP response):
+        if (checkOnlineRevocation && !cachedRevocationSucceeded)
+        {
+            (int onlineStatus, _, _, _) = VerifyTrustAndExtractChainOnHandle(
+                handle,
+                fullStagedPath,
+                revocationMode: RevocationCheckMode.Online,
+                requireTimestampCounterSigner: true);
+
+            if (onlineStatus == AuthenticodeNative.CERT_E_REVOKED)
+            {
+                return new UpdatePackageVerificationResult(
+                    false,
+                    "CertificateRevoked",
+                    "Update installer signing certificate has been revoked.");
+            }
+
+            if (onlineStatus != 0 && !IsRevocationUnavailableError(onlineStatus))
+            {
+                return new UpdatePackageVerificationResult(
+                    false,
+                    "InvalidSignature",
+                    $"Update installer online Authenticode verification failed (status 0x{onlineStatus:X8}).");
+            }
+        }
+
         return new UpdatePackageVerificationResult(
             IsValid: true,
             VerifiedVersion: peSemVer.NormalizedString,
@@ -481,8 +489,11 @@ public static class AuthenticodeVerifier
 
         return !string.IsNullOrWhiteSpace(referenceSigner.NormalizedSubject)
             && !string.IsNullOrWhiteSpace(referenceSigner.IssuerOrganization)
+            && !string.IsNullOrWhiteSpace(referenceSigner.RootSha256Thumbprint)
+            && !string.IsNullOrWhiteSpace(candidateSigner.RootSha256Thumbprint)
             && string.Equals(referenceSigner.NormalizedSubject, candidateSigner.NormalizedSubject, StringComparison.OrdinalIgnoreCase)
-            && string.Equals(referenceSigner.IssuerOrganization, candidateSigner.IssuerOrganization, StringComparison.OrdinalIgnoreCase);
+            && string.Equals(referenceSigner.IssuerOrganization, candidateSigner.IssuerOrganization, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(referenceSigner.RootSha256Thumbprint, candidateSigner.RootSha256Thumbprint, StringComparison.OrdinalIgnoreCase);
     }
 
     public static (bool Allowed, string Reason) EvaluateClientAccess(
@@ -789,7 +800,25 @@ public static class AuthenticodeVerifier
                                 CRYPT_PROVIDER_CERT* leafCert = AuthenticodeNative.WTHelperGetProvCertFromChain(signer, 0);
                                 if (leafCert is not null && leafCert->pCert != nint.Zero)
                                 {
-                                    identity = ExtractSignerIdentityFromCertContext(leafCert->pCert, out hasCodeSigningEku);
+                                    string? rootThumbprint = null;
+                                    if (signer->csCertChain > 0)
+                                    {
+                                        CRYPT_PROVIDER_CERT* rootCert = AuthenticodeNative.WTHelperGetProvCertFromChain(
+                                            signer,
+                                            signer->csCertChain - 1);
+                                        if (rootCert is not null
+                                            && rootCert->pCert != nint.Zero
+                                            && rootCert->fTrustedRoot != 0
+                                            && rootCert->dwError == 0)
+                                        {
+                                            rootThumbprint = ExtractSha256ThumbprintFromCertContext(rootCert->pCert);
+                                        }
+                                    }
+
+                                    identity = ExtractSignerIdentityFromCertContext(
+                                        leafCert->pCert,
+                                        rootThumbprint,
+                                        out hasCodeSigningEku);
                                 }
 
                                 if (requireTimestampCounterSigner)
@@ -866,6 +895,7 @@ public static class AuthenticodeVerifier
 
     private static unsafe SignerIdentity? ExtractSignerIdentityFromCertContext(
         nint certContext,
+        string? rootSha256Thumbprint,
         out bool hasCodeSigningEku)
     {
         hasCodeSigningEku = false;
@@ -881,7 +911,7 @@ public static class AuthenticodeVerifier
             hasCodeSigningEku = CertificateHasEku(cert, CodeSigningEkuOid);
             string normalizedSubject = NormalizeDistinguishedName(cert.SubjectName.Name);
             string? issuerOrg = ExtractDistinguishedNameAttribute(cert.IssuerName.Name, "O");
-            return new SignerIdentity(sha256, normalizedSubject, issuerOrg);
+            return new SignerIdentity(sha256, normalizedSubject, issuerOrg, rootSha256Thumbprint);
         }
         catch (CryptographicException)
         {
