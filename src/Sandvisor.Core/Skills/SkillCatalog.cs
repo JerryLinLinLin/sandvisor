@@ -79,9 +79,9 @@ public static class SkillCatalog
         return new EmbeddedSkillPackage(
             Name: DefaultSkillName,
             Version: normalizedVersion,
-            Description: "Launch, execute commands in, transfer files with, manage, and inspect Windows 11 hardware-isolated Hyper-V sandboxes using the sandvisor CLI.",
+            Description: "Launch, execute commands in, automate GUI applications in, transfer files with, manage, and inspect Windows 11 hardware-isolated Hyper-V sandboxes using the sandvisor CLI.",
             License: "Apache-2.0",
-            Compatibility: "Requires Windows 11 with Sandvisor installed and sandvisor on PATH (legacy alias: sandvisor-cli).",
+            Compatibility: "Requires Windows 11 with Sandvisor installed and sandvisor (or legacy alias sandvisor-cli) on PATH.",
             SkillMarkdown: skillMarkdown,
             ReferenceFiles: references);
     }
