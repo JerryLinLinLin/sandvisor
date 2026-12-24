@@ -10,6 +10,7 @@ using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
+using Sandvisor.GuestAgent;
 using Sandvisor.GuestAgent.Gui;
 using Sandvisor.GuestAgent.Services;
 using Sandvisor.Service.Ipc;
@@ -628,6 +629,350 @@ public sealed class GuiAutomationIntegrationTests : IAsyncDisposable
             ct);
         Assert.Equal(CliExitCodes.PreconditionFailed, corruptCode);
         Assert.False(File.Exists(corruptPath));
+    }
+
+    [Fact]
+    public async Task GuestUacClassificationAndEndToEndCliToGuestFlowEnforceSafetyBoundaries()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // 1. Pure UAC classification invariants grounded in real Windows 11 CredUX.Frame / RegularPromptUserControl
+        // (Windows.UI.Cred.pri XBF #4/#8/#16/#29) and classic #32770 TaskDialogs.
+        var consentRect = new GuiRect(100, 100, 120, 32);
+
+        // Real Windows 11 UAC Yes/No consent prompt: OkButton ("是"/"Yes") + CancelButton ("否"/"No") + RegularPromptUserControl markers.
+        UacClassificationResult win11Consent = GuestGuiUacWorkerHost.ClassifyUacDialog(
+            windowTitle: "用户帐户控制\0",
+            textNodes:
+            [
+                ("UACTitle", "你要允许此应用对你的设备进行更改吗?"),
+                ("ProgramName", "Example Installer"),
+                ("PublisherNameLine", "已验证的发布者: Example Corp"),
+            ],
+            buttons:
+            [
+                // Title-bar CloseButton appears earlier in tree order; CancelButton ("否") MUST win for Deny.
+                new UacButtonCandidate("CloseButton", "关闭", 0, Enabled: true, consentRect, nint.Zero),
+                new UacButtonCandidate("OkButton", "是", 0, Enabled: true, consentRect, nint.Zero),
+                new UacButtonCandidate("CancelButton", "否", 0, Enabled: true, consentRect, nint.Zero),
+            ],
+            hasCredentialInput: false);
+
+        Assert.Equal(GuiUacPromptKinds.Consent, win11Consent.PromptKind);
+        Assert.True(win11Consent.CanApprove);
+        Assert.True(win11Consent.CanDeny);
+        Assert.False(win11Consent.RequiresCredentials);
+        Assert.Equal("你要允许此应用对你的设备进行更改吗?", win11Consent.Title);
+        Assert.Equal("Example Installer", win11Consent.ProgramName);
+        Assert.Equal("已验证的发布者: Example Corp", win11Consent.Publisher);
+        Assert.Contains("Example Installer", win11Consent.Message, StringComparison.Ordinal);
+        Assert.Equal("OkButton", win11Consent.ApproveButton?.AutomationId);
+        Assert.Equal("CancelButton", win11Consent.DenyButton?.AutomationId);
+
+        // Classic #32770 TaskDialog (CommandButton_6/7, IDYES=6/IDNO=7) also classifies as Consent.
+        UacClassificationResult classicConsent = GuestGuiUacWorkerHost.ClassifyUacDialog(
+            windowTitle: "User Account Control",
+            textNodes: [("MainInstruction", "Do you want to allow this app?")],
+            buttons:
+            [
+                new UacButtonCandidate("CommandButton_6", "Yes", 6, Enabled: true, consentRect, nint.Zero),
+                new UacButtonCandidate("CommandButton_7", "No", 7, Enabled: true, consentRect, nint.Zero),
+            ],
+            hasCredentialInput: false);
+
+        Assert.Equal(GuiUacPromptKinds.Consent, classicConsent.PromptKind);
+        Assert.True(classicConsent.CanApprove);
+        Assert.True(classicConsent.CanDeny);
+        Assert.Equal("CommandButton_6", classicConsent.ApproveButton?.AutomationId);
+        Assert.Equal("CommandButton_7", classicConsent.DenyButton?.AutomationId);
+
+        // Windows Hello / SmartCard / Biometric prompt (OkButton + CancelButton + BioFeedback/CredentialsList, no Edit box)
+        // MUST fail closed even if UACTitle/ProgramName also appear.
+        UacClassificationResult helloPrompt = GuestGuiUacWorkerHost.ClassifyUacDialog(
+            windowTitle: "User Account Control",
+            textNodes:
+            [
+                ("UACTitle", "Do you want to allow this app to make changes to your device?"),
+                ("ProgramName", "Setup.exe"),
+                ("BioFeedbackText", "Insert your security key"),
+            ],
+            buttons:
+            [
+                new UacButtonCandidate("OkButton", "Yes", 0, Enabled: true, consentRect, nint.Zero),
+                new UacButtonCandidate("CancelButton", "No", 0, Enabled: true, consentRect, nint.Zero),
+            ],
+            hasCredentialInput: false);
+
+        Assert.Equal(GuiUacPromptKinds.Credentials, helloPrompt.PromptKind);
+        Assert.False(helloPrompt.CanApprove);
+        Assert.True(helloPrompt.CanDeny);
+        Assert.True(helloPrompt.RequiresCredentials);
+        Assert.Null(helloPrompt.ApproveButton);
+
+        // Generic OkButton + CancelButton dialog WITHOUT positive UAC consent markers MUST NEVER set CanApprove=true.
+        UacClassificationResult genericOkCancel = GuestGuiUacWorkerHost.ClassifyUacDialog(
+            windowTitle: "Windows Security",
+            textNodes: [("MainInstruction", "Select a credential")],
+            buttons:
+            [
+                new UacButtonCandidate("OkButton", "OK", 1, Enabled: true, consentRect, nint.Zero),
+                new UacButtonCandidate("CancelButton", "Cancel", 2, Enabled: true, consentRect, nint.Zero),
+            ],
+            hasCredentialInput: false);
+
+        Assert.Equal(GuiUacPromptKinds.Credentials, genericOkCancel.PromptKind);
+        Assert.False(genericOkCancel.CanApprove);
+        Assert.True(genericOkCancel.RequiresCredentials);
+
+        // Password/Edit credential prompt MUST block approval even with UAC consent markers present.
+        UacClassificationResult credPrompt = GuestGuiUacWorkerHost.ClassifyUacDialog(
+            windowTitle: "User Account Control",
+            textNodes:
+            [
+                ("UACTitle", "Enter administrator password"),
+                ("ProgramName", "Setup.exe"),
+            ],
+            buttons:
+            [
+                new UacButtonCandidate("OkButton", "Yes", 0, Enabled: true, consentRect, nint.Zero),
+                new UacButtonCandidate("CancelButton", "No", 0, Enabled: true, consentRect, nint.Zero),
+            ],
+            hasCredentialInput: true);
+
+        Assert.Equal(GuiUacPromptKinds.Credentials, credPrompt.PromptKind);
+        Assert.False(credPrompt.CanApprove);
+        Assert.True(credPrompt.RequiresCredentials);
+
+        // Admin-blocked UAC prompt (CancelButton only, no enabled OkButton) cannot be approved.
+        UacClassificationResult blockedPrompt = GuestGuiUacWorkerHost.ClassifyUacDialog(
+            windowTitle: "User Account Control",
+            textNodes: [("UACTitle", "This app has been blocked for your protection")],
+            buttons:
+            [
+                new UacButtonCandidate("OkButton", "Yes", 0, Enabled: false, consentRect, nint.Zero),
+                new UacButtonCandidate("CancelButton", "Close", 0, Enabled: true, consentRect, nint.Zero),
+            ],
+            hasCredentialInput: false);
+
+        Assert.Equal(GuiUacPromptKinds.Unknown, blockedPrompt.PromptKind);
+        Assert.False(blockedPrompt.CanApprove);
+        Assert.True(blockedPrompt.CanDeny);
+        Assert.False(blockedPrompt.RequiresCredentials);
+
+        // Verify --gui-uac command-line parsing in GuestAgent.
+        GuestAgentOptions uacOpts = GuestAgentOptions.Parse(["--gui-uac", "--pipe", "msipc.guiuac.test", "--parent-pid", "4242"]);
+        Assert.NotNull(uacOpts.GuiUacWorker);
+        Assert.Equal("msipc.guiuac.test", uacOpts.GuiUacWorker.PipeName);
+        Assert.Equal(4242, uacOpts.GuiUacWorker.ParentProcessId);
+
+        // 2. End-to-end CLI -> Service -> HvSocket -> GuestGuiBroker UAC pipeline.
+        string dataRoot = Path.Combine(_tempRoot, "uac-data-root");
+        Directory.CreateDirectory(dataRoot);
+        string pipeName = $"Sandvisor.UacTest.{Guid.NewGuid():N}";
+        Guid vmId = Guid.NewGuid();
+
+        IReadOnlyList<int> activeConsentPids = [];
+        int helperDispatches = 0;
+        bool simulateDesktopLocked = false;
+        long? observedApproveHwnd = null;
+
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        var keyStore = new GuestSessionKeyStore("TestUacSvc", false, true);
+
+        await using GuestControlServer guest = GuestControlServer.CreateForGuiAutomationTests(
+            listener,
+            sessionDiscoveryOverride: () => new ActiveInteractiveSessionInfo(2u, GuiSessionTypes.Rail),
+            helperDispatchOverride: (req, _) =>
+            {
+                Interlocked.Increment(ref helperDispatches);
+                if (req.Command.Action == GuiActions.Uac)
+                {
+                    string op = req.Command.UacOperation ?? string.Empty;
+                    if (op == GuiUacOperations.Approve)
+                    {
+                        observedApproveHwnd = req.Command.Hwnd;
+                    }
+
+                    bool isMutation = op is GuiUacOperations.Approve or GuiUacOperations.Deny;
+                    return Task.FromResult(new GuiHelperResponse(
+                        req.RequestId,
+                        Success: true,
+                        Result: new GuiCommandResponse(
+                            SandboxId: req.Command.SandboxId,
+                            SandboxName: string.Empty,
+                            Action: GuiActions.Uac,
+                            SessionState: "active",
+                            SessionId: req.SessionId,
+                            SessionType: req.SessionType,
+                            ElevatedHelper: true,
+                            DesktopName: "Default",
+                            UsedMethod: isMutation ? "uia-invoke" : "uia",
+                            UacPromptActive: !isMutation,
+                            UacPrompt: new GuiUacPromptInfo(
+                                Active: true,
+                                DesktopName: "Default",
+                                Hwnd: 0x2468,
+                                Pid: 7777,
+                                Title: "User Account Control",
+                                PromptKind: GuiUacPromptKinds.Consent,
+                                Message: "Allow Setup.exe to make changes?",
+                                ProgramName: "Setup.exe",
+                                Publisher: "Verified Vendor",
+                                ApproveButtonLabel: "Yes",
+                                DenyButtonLabel: "No",
+                                CanApprove: true,
+                                CanDeny: true,
+                                RequiresCredentials: false,
+                                Dismissed: isMutation ? true : null))));
+                }
+
+                if (simulateDesktopLocked && req.Command.Action == GuiActions.Click)
+                {
+                    return Task.FromResult(new GuiHelperResponse(
+                        req.RequestId,
+                        Success: false,
+                        ErrorCode: IpcErrorCodes.DesktopLocked,
+                        ErrorMessage: "Interactive input desktop is 'Winlogon'."));
+                }
+
+                return Task.FromResult(new GuiHelperResponse(
+                    req.RequestId,
+                    Success: true,
+                    Result: new GuiCommandResponse(
+                        SandboxId: req.Command.SandboxId,
+                        SandboxName: string.Empty,
+                        Action: req.Command.Action,
+                        SessionState: "active",
+                        SessionId: req.SessionId,
+                        SessionType: req.SessionType,
+                        ElevatedHelper: true,
+                        DesktopName: "Default")));
+            },
+            sessionKeyStore: keyStore,
+            consentPidDiscoveryOverride: _ => activeConsentPids);
+
+        guest.Start();
+        int port = guest.LocalListenPort!.Value;
+
+        var guestControlClient = new GuestControlClient(
+            logger: null,
+            customStreamConnector: async (_, token) =>
+            {
+                var tcp = new TcpClient { NoDelay = true };
+                await tcp.ConnectAsync(IPAddress.Loopback, port, token).ConfigureAwait(false);
+                return tcp.GetStream();
+            });
+
+        var configStore = new SandvisorConfigStore(dataRoot);
+        var vhdxManager = new VhdxManager();
+        var baseImageBuilder = new BaseImageBuilder(vhdxManager);
+        var hcsComputeManager = new HcsComputeManager();
+        var hcnNetworkManager = new HcnNetworkManager();
+        var warmStandbyPool = new WarmStandbyPool(configStore, hcsComputeManager, hcnNetworkManager, vhdxManager);
+
+        await using var orchestrator = new SandboxOrchestrator(
+            configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            vhdxManager,
+            baseImageBuilder,
+            warmStandbyPool,
+            templateProvisioningHook: null,
+            ownsDependencies: true,
+            hostPrerequisiteProbe: FakeHostPrerequisiteProbe.CreateReady(),
+            guestControlClient: guestControlClient);
+        await orchestrator.InitializeAsync(ct);
+
+        string ownerSid = PipeSecurityHelper.GetCurrentUserSid();
+        await using var rdp = new LoopbackHvSocketTunnel(static _ => Task.FromResult<Stream>(new MemoryStream()), authorizedUserSid: ownerSid);
+        var session = new ActiveSandboxSession(
+            sandboxId: "sbx-uac-1",
+            computeSystemId: "cs-uac",
+            runtimeVmId: vmId,
+            name: "UAC-Box",
+            templateId: "tpl-1",
+            lifecycleMode: LifecycleMode.Persistent,
+            vhdxPath: Path.Combine(_tempRoot, "uac.vhdx"),
+            vmgsPath: Path.Combine(_tempRoot, "uac.vmgs"),
+            systemHandle: new SafeHcsSystemHandle(),
+            rdpTunnel: rdp,
+            networkEndpoint: null,
+            effectiveNetwork: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            borderAccentHex: "#0078D4",
+            guestUsername: "sandbox",
+            protectedPasswordBase64: string.Empty,
+            ownerSid: ownerSid,
+            isTemplateMaintenance: false,
+            maintenanceTemplateId: null,
+            hasPlan9Device: false,
+            canSaveVmState: false,
+            initialProfileMounts: null,
+            initialExtraShares: null,
+            initialState: SandboxInstanceState.Running,
+            startedAtUtc: DateTimeOffset.UtcNow);
+        orchestrator.RegisterRunningSessionForTesting(session);
+
+        await using var ipcServer = new NamedPipeIpcServer(orchestrator, pipeName, new SecurityIdentifier(ownerSid));
+        ipcServer.Start();
+
+        // Fast-path when NO consent.exe exists: zero worker dispatch!
+        (int noUacStatusCode, string noUacStatusOut, _) = await RunCliAsync(pipeName, ["gui", "uac", "status", "sbx-uac-1", "--json"], ct);
+        Assert.Equal(0, noUacStatusCode);
+        Assert.Equal(0, helperDispatches);
+        using (JsonDocument doc = JsonDocument.Parse(noUacStatusOut))
+        {
+            JsonElement data = doc.RootElement.GetProperty("data");
+            Assert.False(data.GetProperty("uacPromptActive").GetBoolean());
+            Assert.False(data.GetProperty("uacPrompt").GetProperty("active").GetBoolean());
+        }
+
+        (int noUacApproveCode, _, string noUacApproveErr) = await RunCliAsync(pipeName, ["gui", "uac", "approve", "sbx-uac-1", "--json"], ct);
+        Assert.Equal(CliExitCodes.NotFound, noUacApproveCode);
+        Assert.Contains(IpcErrorCodes.NotFound, noUacApproveErr, StringComparison.Ordinal);
+        Assert.Equal(0, helperDispatches);
+
+        // Invalid UAC sub-operation rejected at CLI layer with UsageError.
+        (int invalidOpCode, _, _) = await RunCliAsync(pipeName, ["gui", "uac", "bogus", "sbx-uac-1", "--json"], ct);
+        Assert.Equal(CliExitCodes.UsageError, invalidOpCode);
+
+        // Active verified consent.exe: gui status reports uacPromptActive=true, and DesktopLocked hints gui uac.
+        activeConsentPids = [7777];
+        (int guiStatusCode, string guiStatusOut, _) = await RunCliAsync(pipeName, ["gui", "status", "sbx-uac-1", "--json"], ct);
+        Assert.Equal(0, guiStatusCode);
+        using (JsonDocument doc = JsonDocument.Parse(guiStatusOut))
+        {
+            Assert.True(doc.RootElement.GetProperty("data").GetProperty("uacPromptActive").GetBoolean());
+        }
+
+        simulateDesktopLocked = true;
+        (int lockedCode, _, string lockedErr) = await RunCliAsync(pipeName, ["gui", "click", "sbx-uac-1", "--x", "10", "--y", "10", "--json"], ct);
+        Assert.Equal(CliExitCodes.PreconditionFailed, lockedCode);
+        Assert.Contains(IpcErrorCodes.DesktopLocked, lockedErr, StringComparison.Ordinal);
+        Assert.Contains("gui uac status", lockedErr, StringComparison.Ordinal);
+
+        // Inspect UAC status, then approve with matching --hwnd 0x2468, then deny.
+        (int uacStatusCode, string uacStatusOut, _) = await RunCliAsync(pipeName, ["gui", "uac", "status", "sbx-uac-1", "--json"], ct);
+        Assert.Equal(0, uacStatusCode);
+        using (JsonDocument doc = JsonDocument.Parse(uacStatusOut))
+        {
+            JsonElement prompt = doc.RootElement.GetProperty("data").GetProperty("uacPrompt");
+            Assert.True(prompt.GetProperty("active").GetBoolean());
+            Assert.Equal(0x2468, prompt.GetProperty("hwnd").GetInt64());
+            Assert.Equal("Setup.exe", prompt.GetProperty("programName").GetString());
+            Assert.True(prompt.GetProperty("canApprove").GetBoolean());
+        }
+
+        (int approveCode, string approveOut, _) = await RunCliAsync(pipeName, ["gui", "uac", "approve", "sbx-uac-1", "--hwnd", "0x2468", "--json"], ct);
+        Assert.Equal(0, approveCode);
+        Assert.Equal(0x2468L, observedApproveHwnd);
+        using (JsonDocument doc = JsonDocument.Parse(approveOut))
+        {
+            JsonElement prompt = doc.RootElement.GetProperty("data").GetProperty("uacPrompt");
+            Assert.True(prompt.GetProperty("dismissed").GetBoolean());
+        }
+
+        (int denyCode, _, _) = await RunCliAsync(pipeName, ["gui", "uac", "deny", "sbx-uac-1", "--json"], ct);
+        Assert.Equal(0, denyCode);
     }
 
     private static GuiHelperResponse BuildTestHelperResponse(

@@ -95,6 +95,7 @@ GetWindowThreadProcessId
 GetCurrentThreadId
 GetWindowLongW
 GetWindow
+GetDlgCtrlID
 PostMessageW
 SendMessageTimeoutW
 GetSystemMetrics

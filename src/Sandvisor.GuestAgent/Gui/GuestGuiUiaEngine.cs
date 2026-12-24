@@ -136,10 +136,11 @@ internal sealed unsafe class GuestGuiUiaEngine : IDisposable
         string text,
         bool clear,
         string method,
+        bool needFocus = false,
         CancellationToken cancellationToken = default)
     {
         return InvokeOnSta(
-            () => ExecuteElementTypeOnSta(snapshotId, elementRef, text, clear, method),
+            () => ExecuteElementTypeOnSta(snapshotId, elementRef, text, clear, method, needFocus),
             cancellationToken);
     }
 
@@ -930,7 +931,8 @@ internal sealed unsafe class GuestGuiUiaEngine : IDisposable
         string elementRef,
         string text,
         bool clear,
-        string method)
+        string method,
+        bool needFocus)
     {
         if (!TryResolveAndVerifyEntry(snapshotId, elementRef, out CachedElementEntry? entry, out GuiRect liveRect, out string? errCode, out string? errMsg)
             || entry is null)
@@ -946,7 +948,11 @@ internal sealed unsafe class GuestGuiUiaEngine : IDisposable
 
         if (wantUia && TrySetValuePattern(entry.Element, text, clear, strictUia: string.Equals(method, GuiInputMethods.Uia, StringComparison.OrdinalIgnoreCase)))
         {
-            TrySetFocus(entry.Element);
+            if (needFocus)
+            {
+                TrySetFocus(entry.Element);
+            }
+
             return new UiaActionOutcome(true, UsedMethod: "uia-value", ResolvedPoint: center, RootHwnd: entry.RootHwnd);
         }
 

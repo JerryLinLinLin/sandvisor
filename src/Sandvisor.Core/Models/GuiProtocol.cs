@@ -15,6 +15,21 @@ public static class GuiActions
     public const string Key = "key";
     public const string Wait = "wait";
     public const string WaitProbe = "wait-probe";
+    public const string Uac = "uac";
+}
+
+public static class GuiUacOperations
+{
+    public const string Status = "status";
+    public const string Approve = "approve";
+    public const string Deny = "deny";
+}
+
+public static class GuiUacPromptKinds
+{
+    public const string Consent = "consent";
+    public const string Credentials = "credentials";
+    public const string Unknown = "unknown";
 }
 
 public static class GuiWindowOperations
@@ -112,6 +127,23 @@ public sealed record GuiScreenshotInfo(
     string? CaptureMethod = null,
     GuiRect? CaptureRect = null);
 
+public sealed record GuiUacPromptInfo(
+    bool Active,
+    string? DesktopName = null,
+    long Hwnd = 0,
+    int Pid = 0,
+    string? Title = null,
+    string? PromptKind = null,
+    string? Message = null,
+    string? ProgramName = null,
+    string? Publisher = null,
+    string? ApproveButtonLabel = null,
+    string? DenyButtonLabel = null,
+    bool CanApprove = false,
+    bool CanDeny = false,
+    bool RequiresCredentials = false,
+    bool? Dismissed = null);
+
 public sealed record GuiCommandRequest(
     string SandboxId,
     string Action,
@@ -158,7 +190,8 @@ public sealed record GuiCommandRequest(
     int? LeaseTtlSeconds = null,
     ClipboardMode? EffectiveClipboardMode = null,
     IReadOnlyList<string>? ExcludedGuestPrefixes = null,
-    string? GuestProfilePath = null);
+    string? GuestProfilePath = null,
+    string? UacOperation = null);
 
 public sealed record GuiCommandResponse(
     string SandboxId,
@@ -187,4 +220,6 @@ public sealed record GuiCommandResponse(
     string? UsedMethod = null,
     GuiPoint? ResolvedPoint = null,
     long DurationMs = 0,
-    IReadOnlyList<string>? Warnings = null);
+    IReadOnlyList<string>? Warnings = null,
+    bool? UacPromptActive = null,
+    GuiUacPromptInfo? UacPrompt = null);

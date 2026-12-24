@@ -690,6 +690,7 @@ internal static class GuestGuiHelperHost
                 cmd.Text,
                 cmd.Clear,
                 method,
+                needFocus: cmd.PressEnter,
                 cancellationToken);
 
             if (!outcome.Success)

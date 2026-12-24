@@ -51,6 +51,7 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         bool RedirectDynamicDevices,
         bool RedirectDynamicDrives,
         bool EnableLocationRedirection,
+        bool IgnoreServerGeneratedMouseMoves,
         uint DesktopScaleFactor,
         uint DeviceScaleFactor,
         int ContainerHandledFullScreen,
@@ -260,6 +261,7 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         Assert.False(railSnapshot.RedirectDynamicDevices);
         Assert.False(railSnapshot.RedirectDynamicDrives);
         Assert.False(railSnapshot.EnableLocationRedirection);
+        Assert.True(railSnapshot.IgnoreServerGeneratedMouseMoves);
         Assert.Equal(150u, railSnapshot.DesktopScaleFactor);
         Assert.Equal(140u, railSnapshot.DeviceScaleFactor);
         Assert.Equal(0xFFFF, railSnapshot.ContainerHandledFullScreen);
@@ -291,6 +293,7 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         Assert.False(desktopSnapshot.RedirectDynamicDevices);
         Assert.False(desktopSnapshot.RedirectDynamicDrives);
         Assert.False(desktopSnapshot.EnableLocationRedirection);
+        Assert.True(desktopSnapshot.IgnoreServerGeneratedMouseMoves);
         Assert.Equal(100u, desktopSnapshot.DesktopScaleFactor);
         Assert.Equal(100u, desktopSnapshot.DeviceScaleFactor);
         Assert.Equal(0, desktopSnapshot.ContainerHandledFullScreen);
@@ -1564,6 +1567,7 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
                 Assert.NotNull(extended);
 
                 object? locationProp = extended.GetProperty(new BinaryString("EnableLocationRedirection"));
+                object? ignoreServerMouseProp = extended.GetProperty(new BinaryString("IgnoreServerGeneratedMouseMoves"));
                 object? scaleProp = extended.GetProperty(new BinaryString("DesktopScaleFactor"));
                 object? deviceScaleProp = extended.GetProperty(new BinaryString("DeviceScaleFactor"));
 
@@ -1587,6 +1591,7 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
                     RedirectDynamicDevices: nonScriptable5.RedirectDynamicDevices,
                     RedirectDynamicDrives: nonScriptable5.RedirectDynamicDrives,
                     EnableLocationRedirection: Convert.ToBoolean(locationProp, CultureInfo.InvariantCulture),
+                    IgnoreServerGeneratedMouseMoves: Convert.ToBoolean(ignoreServerMouseProp, CultureInfo.InvariantCulture),
                     DesktopScaleFactor: Convert.ToUInt32(scaleProp, CultureInfo.InvariantCulture),
                     DeviceScaleFactor: Convert.ToUInt32(deviceScaleProp, CultureInfo.InvariantCulture),
                     ContainerHandledFullScreen: adv.ContainerHandledFullScreen & 0xFFFF,

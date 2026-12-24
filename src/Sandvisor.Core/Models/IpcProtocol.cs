@@ -674,6 +674,7 @@ public sealed record GuestSessionPrimeResult(
 [JsonSerializable(typeof(GuiElementNode))]
 [JsonSerializable(typeof(IReadOnlyList<GuiElementNode>))]
 [JsonSerializable(typeof(GuiScreenshotInfo))]
+[JsonSerializable(typeof(GuiUacPromptInfo))]
 [JsonSerializable(typeof(GuiCommandRequest))]
 [JsonSerializable(typeof(GuiCommandResponse))]
 [JsonSerializable(typeof(GuestSessionPrimeRequest))]

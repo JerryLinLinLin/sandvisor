@@ -124,6 +124,7 @@ internal static class HelpCommand
                 stdout.WriteLine("  type <sandbox> (<text> | --text <text>) [--ref <eN> [--snapshot-id <id>]] [--hwnd <id>] [--clear] [--enter] [--method auto|uia|unicode|paste] [--allow-clipboard-sync]");
                 stdout.WriteLine("  key <sandbox> (<combo> | --key <combo>) [--hwnd <id>]");
                 stdout.WriteLine("  wait <sandbox> [--window-title <substr>] [--name <substr>] [--automation-id <id>] [--hwnd <id>] [--timeout 1..300]");
+                stdout.WriteLine("  uac <status|approve|deny> <sandbox> [--hwnd <id>]");
                 stdout.WriteLine();
                 stdout.WriteLine("Examples:");
                 stdout.WriteLine("  sandvisor gui status Dev-Box --json");
@@ -131,6 +132,8 @@ internal static class HelpCommand
                 stdout.WriteLine("  sandvisor gui click Dev-Box --ref e12 --snapshot-id snap-1 --json");
                 stdout.WriteLine("  sandvisor gui type Dev-Box --ref e14 --clear --enter --text \"hello\" --json");
                 stdout.WriteLine("  sandvisor gui wait Dev-Box --window-title \"Save As\" --timeout 20 --json");
+                stdout.WriteLine("  sandvisor gui uac status Dev-Box --json");
+                stdout.WriteLine("  sandvisor gui uac approve Dev-Box --hwnd 0x1234 --json");
                 return 0;
 
             case "choose":

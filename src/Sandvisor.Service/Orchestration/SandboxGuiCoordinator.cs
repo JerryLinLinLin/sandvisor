@@ -71,6 +71,20 @@ internal sealed class SandboxGuiCoordinator
                 ErrorCode: IpcErrorCodes.InvalidArgument);
         }
 
+        string? normalizedUacOp = null;
+        if (action == GuiActions.Uac)
+        {
+            normalizedUacOp = guiReq.UacOperation?.Trim().ToLowerInvariant();
+            if (normalizedUacOp is not (GuiUacOperations.Status or GuiUacOperations.Approve or GuiUacOperations.Deny))
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: "GuiCommand.UacOperation must be 'status', 'approve', or 'deny'.",
+                    ErrorCode: IpcErrorCodes.InvalidArgument);
+            }
+        }
+
         (ActiveSandboxSession? session, IpcResponse? sessionErr) = await TryResolveAuthorizedRunningSessionAsync(
             requestId,
             guiReq.SandboxId.Trim(),
@@ -134,6 +148,7 @@ internal sealed class SandboxGuiCoordinator
             {
                 SandboxId = session.SandboxId,
                 Action = action,
+                UacOperation = normalizedUacOp ?? guiReq.UacOperation,
                 EffectiveClipboardMode = effectiveClipboard,
                 ExcludedGuestPrefixes = excludedPrefixes,
                 GuestProfilePath = session.GuestUserProfilePath,
@@ -149,7 +164,7 @@ internal sealed class SandboxGuiCoordinator
                     cancellationToken).ConfigureAwait(false);
             }
 
-            bool requiresActionGate = IsMutatingGuiAction(action);
+            bool requiresActionGate = IsMutatingGuiAction(action, normalizedUacOp);
             bool gateAcquired = false;
 
             try
@@ -505,8 +520,13 @@ internal sealed class SandboxGuiCoordinator
             GuiResult: enriched);
     }
 
-    private static bool IsMutatingGuiAction(string action)
+    private static bool IsMutatingGuiAction(string action, string? uacOperation)
     {
+        if (action == GuiActions.Uac)
+        {
+            return uacOperation is GuiUacOperations.Approve or GuiUacOperations.Deny;
+        }
+
         return action is GuiActions.Window
             or GuiActions.Launch
             or GuiActions.Click

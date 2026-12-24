@@ -236,12 +236,23 @@ internal static unsafe partial class GuestSystemNative
     internal const uint Logon32LogonInteractive = 2u;
     internal const uint Logon32ProviderDefault = 0u;
     internal const uint PiNoUi = 0x00000001u;
+    internal const int TokenPrivilegesClass = 3;
+    internal const int TokenSessionIdClass = 12;
     internal const int TokenElevationTypeClass = 18;
     internal const int TokenLinkedTokenClass = 19;
     internal const int TokenElevationClass = 20;
+    internal const int TokenUIAccessClass = 26;
     internal const uint TokenElevationTypeDefault = 1u;
     internal const uint TokenElevationTypeFull = 2u;
     internal const uint TokenElevationTypeLimited = 3u;
+    internal const uint TokenAssignPrimary = 0x0001u;
+    internal const uint TokenDuplicate = 0x0002u;
+    internal const uint TokenQuery = 0x0008u;
+    internal const uint TokenAdjustPrivileges = 0x0020u;
+    internal const uint TokenAdjustDefault = 0x0080u;
+    internal const uint TokenAdjustSessionId = 0x0100u;
+    internal const uint SePrivilegeEnabled = 0x00000002u;
+    internal const uint SePrivilegeRemoved = 0x00000004u;
     internal const uint MaximumAllowed = 0x02000000u;
     internal const int SecurityImpersonation = 2;
     internal const int TokenPrimary = 1;
@@ -641,6 +652,15 @@ internal static unsafe partial class GuestSystemNative
         uint tokenInformationLength,
         out uint returnLength);
 
+    [LibraryImport("advapi32.dll", EntryPoint = "SetTokenInformation", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool SetTokenInformation(
+        SafeKernelHandle tokenHandle,
+        int tokenInformationClass,
+        void* tokenInformation,
+        uint tokenInformationLength);
+
     [LibraryImport("advapi32.dll", EntryPoint = "DuplicateTokenEx", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -812,6 +832,14 @@ internal static unsafe partial class GuestSystemNative
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static partial bool OpenProcessToken(
         nint processHandle,
+        uint desiredAccess,
+        out SafeKernelHandle tokenHandle);
+
+    [LibraryImport("advapi32.dll", EntryPoint = "OpenProcessToken", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool OpenProcessToken(
+        SafeKernelHandle processHandle,
         uint desiredAccess,
         out SafeKernelHandle tokenHandle);
 

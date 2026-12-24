@@ -36,6 +36,11 @@ internal static class Program
             return await GuestGuiLauncherHost.RunAsync(options.GuiLaunch).ConfigureAwait(false);
         }
 
+        if (options.GuiUacWorker is not null)
+        {
+            return await GuestGuiUacWorkerHost.RunAsync(options.GuiUacWorker).ConfigureAwait(false);
+        }
+
         if (options.InitPolicy)
         {
             GuestBackgroundHardening.RunOneShotTemplateBaselineBestEffort(
@@ -231,7 +236,8 @@ internal sealed record GuestAgentOptions(
     string? VpnAdapterName = null,
     bool InitPolicy = false,
     GuiHelperOptions? GuiHelper = null,
-    GuiLaunchOptions? GuiLaunch = null)
+    GuiLaunchOptions? GuiLaunch = null,
+    GuiUacWorkerOptions? GuiUacWorker = null)
 {
     public static GuestAgentOptions Parse(string[] args)
     {
@@ -240,6 +246,7 @@ internal sealed record GuestAgentOptions(
         bool railExecMode = false;
         bool guiHelperMode = false;
         bool guiLaunchMode = false;
+        bool guiUacMode = false;
         bool guiLaunchElevated = false;
         bool initPolicyMode = false;
         int? controlListenPort = null;
@@ -358,6 +365,9 @@ internal sealed record GuestAgentOptions(
                 case "--gui-launch":
                     guiLaunchMode = true;
                     break;
+                case "--gui-uac":
+                    guiUacMode = true;
+                    break;
                 case "--elevated":
                     guiLaunchElevated = true;
                     break;
@@ -411,6 +421,12 @@ internal sealed record GuestAgentOptions(
                 Elevated: guiLaunchElevated)
             : null;
 
+        GuiUacWorkerOptions? guiUacWorker = guiUacMode
+            ? new GuiUacWorkerOptions(
+                PipeName: railTrackerPipeName ?? string.Empty,
+                ParentProcessId: parentProcessId)
+            : null;
+
         return new GuestAgentOptions(
             ConsoleMode: consoleMode,
             ShowHelp: showHelp,
@@ -425,7 +441,8 @@ internal sealed record GuestAgentOptions(
             VpnAdapterName: vpnAdapterName,
             InitPolicy: initPolicyMode,
             GuiHelper: guiHelper,
-            GuiLaunch: guiLaunch);
+            GuiLaunch: guiLaunch,
+            GuiUacWorker: guiUacWorker);
     }
 
     private static bool TryConsumeOptionValue(

@@ -144,6 +144,12 @@ internal static class GuiCommand
         new("lease-ttl", ExpectsValue: true),
     ];
 
+    private static readonly CliOptionSpec[] s_uacOptions =
+    [
+        new("hwnd", ExpectsValue: true),
+        new("lease-ttl", ExpectsValue: true),
+    ];
+
     public static async Task<int> ExecuteAsync(
         string[] args,
         CliContext ctx,
@@ -173,6 +179,7 @@ internal static class GuiCommand
             "type" => await HandleTypeAsync(rest, ctx, fullCmd, cancellationToken).ConfigureAwait(false),
             "key" => await HandleKeyAsync(rest, ctx, fullCmd, cancellationToken).ConfigureAwait(false),
             "wait" => await HandleWaitAsync(rest, ctx, fullCmd, cancellationToken).ConfigureAwait(false),
+            "uac" => await HandleUacAsync(rest, ctx, fullCmd, cancellationToken).ConfigureAwait(false),
             _ => throw CliException.Usage(
                 $"Unknown subcommand '{commandName} {args[0]}'.",
                 hint: "Run 'sandvisor gui --help' to see available GUI automation subcommands.",
@@ -198,8 +205,9 @@ internal static class GuiCommand
 
         EmitResponse(ctx, cmdName, result, r =>
         {
+            string uacSuffix = r.UacPromptActive == true ? ", uacPromptActive=true" : string.Empty;
             ctx.Output.Stdout.WriteLine(
-                $"Sandbox: {CliTextFormatter.SanitizeDisplay(r.SandboxName)} ({CliTextFormatter.SanitizeDisplay(r.SandboxId)}) | Session: {CliTextFormatter.SanitizeDisplay(r.SessionState)} (id={r.SessionId?.ToString(CultureInfo.InvariantCulture) ?? "none"}, type={CliTextFormatter.SanitizeDisplay(r.SessionType)}, elevated={r.ElevatedHelper}, desktop={CliTextFormatter.SanitizeDisplay(r.DesktopName ?? "n/a")}, dpi={r.DpiScale:0.##}x)");
+                $"Sandbox: {CliTextFormatter.SanitizeDisplay(r.SandboxName)} ({CliTextFormatter.SanitizeDisplay(r.SandboxId)}) | Session: {CliTextFormatter.SanitizeDisplay(r.SessionState)} (id={r.SessionId?.ToString(CultureInfo.InvariantCulture) ?? "none"}, type={CliTextFormatter.SanitizeDisplay(r.SessionType)}, elevated={r.ElevatedHelper}, desktop={CliTextFormatter.SanitizeDisplay(r.DesktopName ?? "n/a")}, dpi={r.DpiScale:0.##}x{uacSuffix})");
             if (r.ForegroundWindow is not null)
             {
                 ctx.Output.Stdout.WriteLine(
@@ -865,6 +873,98 @@ internal static class GuiCommand
                 ctx.Output.Stdout.WriteLine($"GUI wait condition matched in {r.DurationMs} ms.");
             }
         });
+        return CliExitCodes.Success;
+    }
+
+    private static async Task<int> HandleUacAsync(
+        string[] args,
+        CliContext ctx,
+        string cmdName,
+        CancellationToken cancellationToken)
+    {
+        if (args.Length == 0)
+        {
+            throw CliException.Usage(
+                "Usage: sandvisor gui uac <status|approve|deny> <sandbox-id-or-name> [--hwnd <hex-or-dec>] [--lease-ttl <30..3600>]",
+                command: cmdName);
+        }
+
+        string op = args[0].Trim().ToLowerInvariant();
+        if (op is not (GuiUacOperations.Status or GuiUacOperations.Approve or GuiUacOperations.Deny))
+        {
+            throw CliException.Usage(
+                $"Unknown UAC operation '{args[0]}'. Expected: status, approve, or deny.",
+                command: cmdName);
+        }
+
+        string fullCmd = $"{cmdName} {op}";
+        ParsedCommandArgs parsed = CliArgumentParser.Parse(args.AsSpan(1), s_uacOptions, fullCmd);
+        string sandboxId = await ResolveSingleSandboxPositionalAsync(parsed, ctx, fullCmd, cancellationToken).ConfigureAwait(false);
+        long? hwnd = ParseOptionalHwnd(parsed.GetValue("hwnd"), fullCmd);
+        int? leaseTtl = parsed.GetInt("lease-ttl", 30, 3600, fullCmd);
+
+        GuiCommandResponse result = await SendGuiCommandAsync(
+            ctx,
+            new GuiCommandRequest(
+                sandboxId,
+                GuiActions.Uac,
+                Hwnd: hwnd,
+                UacOperation: op,
+                LeaseTtlSeconds: leaseTtl),
+            fullCmd,
+            cancellationToken).ConfigureAwait(false);
+
+        EmitResponse(
+            ctx,
+            fullCmd,
+            result,
+            renderHuman: r =>
+            {
+                GuiUacPromptInfo? prompt = r.UacPrompt;
+                if (prompt is null || !prompt.Active)
+                {
+                    ctx.Output.Stdout.WriteLine($"No active UAC prompt in sandbox '{CliTextFormatter.SanitizeDisplay(r.SandboxName)}'.");
+                    return;
+                }
+
+                if (op == GuiUacOperations.Status)
+                {
+                    ctx.Output.Stdout.WriteLine(
+                        $"Active UAC prompt in '{CliTextFormatter.SanitizeDisplay(r.SandboxName)}': hwnd=0x{prompt.Hwnd:X} pid={prompt.Pid} kind={CliTextFormatter.SanitizeDisplay(prompt.PromptKind ?? GuiUacPromptKinds.Unknown)} desktop={CliTextFormatter.SanitizeDisplay(prompt.DesktopName ?? "n/a")} canApprove={prompt.CanApprove} canDeny={prompt.CanDeny} requiresCredentials={prompt.RequiresCredentials}");
+                    if (!string.IsNullOrWhiteSpace(prompt.Title))
+                    {
+                        ctx.Output.Stdout.WriteLine($"  Title: {CliTextFormatter.SanitizeDisplay(prompt.Title)}");
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(prompt.ProgramName))
+                    {
+                        ctx.Output.Stdout.WriteLine($"  Program: {CliTextFormatter.SanitizeDisplay(prompt.ProgramName)}");
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(prompt.Publisher))
+                    {
+                        ctx.Output.Stdout.WriteLine($"  Publisher: {CliTextFormatter.SanitizeDisplay(prompt.Publisher)}");
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(prompt.Message))
+                    {
+                        ctx.Output.Stdout.WriteLine($"  Message: {CliTextFormatter.SanitizeDisplay(prompt.Message)}");
+                    }
+                }
+                else
+                {
+                    string statusText = prompt.Dismissed == true ? "dismissed" : "still open";
+                    ctx.Output.Stdout.WriteLine(
+                        $"UAC '{op}' executed via {CliTextFormatter.SanitizeDisplay(r.UsedMethod ?? "uia")} on hwnd=0x{prompt.Hwnd:X} ({statusText}).");
+                }
+            },
+            renderQuiet: r =>
+            {
+                if (r.UacPrompt is { Active: true } p)
+                {
+                    ctx.Output.Stdout.WriteLine($"0x{p.Hwnd:X}");
+                }
+            });
         return CliExitCodes.Success;
     }
 

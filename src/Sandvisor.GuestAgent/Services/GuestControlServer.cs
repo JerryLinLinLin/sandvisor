@@ -297,7 +297,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         Func<ActiveInteractiveSessionInfo?>? guiSessionDiscoveryOverride = null,
         Func<GuiHelperRequest, CancellationToken, Task<GuiHelperResponse>>? guiHelperDispatchOverride = null,
         TimeSpan? guiLeaseTtlOverride = null,
-        Func<bool?>? interactiveSessionProbeOverride = null)
+        Func<bool?>? interactiveSessionProbeOverride = null,
+        Func<uint, IReadOnlyList<int>>? guiConsentPidDiscoveryOverride = null)
     {
         _mountManager = mountManager ?? new Plan9MountManager();
         _ownsMountManager = mountManager is null || ownsMountManager;
@@ -352,7 +353,8 @@ public sealed class GuestControlServer : IAsyncDisposable
             guiSessionDiscoveryOverride,
             guiHelperDispatchOverride,
             guiLeaseTtlOverride,
-            OnGuiAutomationLeaseRefreshed);
+            OnGuiAutomationLeaseRefreshed,
+            guiConsentPidDiscoveryOverride);
     }
 
     internal static GuestControlServer CreateForGuiAutomationTests(
@@ -363,7 +365,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         GuestSessionKeyStore? sessionKeyStore = null,
         string? railTrackerPipeName = null,
         string? allowedUpgradeDirectory = null,
-        Action<string>? scheduleServiceRestartAction = null)
+        Action<string>? scheduleServiceRestartAction = null,
+        Func<uint, IReadOnlyList<int>>? consentPidDiscoveryOverride = null)
     {
         ArgumentNullException.ThrowIfNull(tcpListener);
         var server = new GuestControlServer(
@@ -390,7 +393,8 @@ public sealed class GuestControlServer : IAsyncDisposable
             serviceName: null,
             guiSessionDiscoveryOverride: sessionDiscoveryOverride,
             guiHelperDispatchOverride: helperDispatchOverride,
-            guiLeaseTtlOverride: leaseTtlOverride);
+            guiLeaseTtlOverride: leaseTtlOverride,
+            guiConsentPidDiscoveryOverride: consentPidDiscoveryOverride);
         server._tcpListener = tcpListener;
         server._ownsTcpListener = true;
         return server;
