@@ -59,7 +59,12 @@ public sealed record TelemetryFileEvent(
     long SizeBytes = 0,
     string? Sha256 = null,
     bool CanExtract = false,
-    TelemetrySource Source = TelemetrySource.LiveKernel);
+    TelemetrySource Source = TelemetrySource.LiveKernel,
+    string? OldPath = null,
+    ulong ProcessStartKey = 0)
+{
+    public const string ReadRequestAction = "ReadRequested";
+}
 
 public sealed record TelemetryRegistryEvent(
     long Sequence,
@@ -71,7 +76,8 @@ public sealed record TelemetryRegistryEvent(
     string? ProcessName,
     int ProcessId,
     bool IsPersistence = false,
-    TelemetrySource Source = TelemetrySource.LiveKernel);
+    TelemetrySource Source = TelemetrySource.LiveKernel,
+    ulong ProcessStartKey = 0);
 
 public sealed record TelemetryNetworkEvent(
     long Sequence,
@@ -84,7 +90,8 @@ public sealed record TelemetryNetworkEvent(
     int ProcessId,
     bool IsBlocked = false,
     long BytesSent = 0,
-    TelemetrySource Source = TelemetrySource.LiveKernel);
+    TelemetrySource Source = TelemetrySource.LiveKernel,
+    ulong ProcessStartKey = 0);
 
 public sealed record SandboxTelemetrySnapshot(
     string SandboxId,
@@ -126,7 +133,8 @@ public sealed record TelemetrySummaryResponse(
     IReadOnlyList<TelemetryNetworkEvent> GraphNetwork,
     IReadOnlyDictionary<int, string>? GraphProcessImagePathsByPid = null,
     IReadOnlyDictionary<string, string>? ProcessIconsBase64 = null,
-    GuestAgentHealth AgentHealth = GuestAgentHealth.Healthy);
+    GuestAgentHealth AgentHealth = GuestAgentHealth.Healthy,
+    BehaviorRuleSummary? BehaviorRules = null);
 
 public sealed record TelemetryPageQueryRequest(
     string SandboxId,

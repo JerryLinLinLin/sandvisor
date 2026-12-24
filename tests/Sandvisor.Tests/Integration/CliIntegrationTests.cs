@@ -279,6 +279,10 @@ public sealed class CliIntegrationTests : IAsyncDisposable
             Assert.False(data.TryGetProperty("processIconsBase64", out _), "Icons must be omitted unless --include-icons.");
         }
 
+        (int textExit, string textSummary, _) = await InvokeCliAsync(["telemetry", "summary", "Work"], MakeEnv);
+        Assert.Equal(0, textExit);
+        Assert.Contains("Behavior Rules", textSummary, StringComparison.Ordinal);
+
         // Split(':', 3) preserves Windows drive colons in values, and sort aliases 'ppid' / 'key' work.
         (int qProcExit, string qProcOut, string qProcErr) = await InvokeCliAsync(
             ["telemetry", "query", "Work", "--tab", "processes", "--filter", @"path:contains:C:\Tools\sample.exe", "--sort", "ppid", "--json"],

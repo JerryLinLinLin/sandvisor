@@ -1,0 +1,343 @@
+{
+  "version": 2,
+  "lists": {
+    "documents": [
+      "docx",
+      "xlsx",
+      "pdf",
+      "pptx",
+      "odt",
+      "rtf"
+    ]
+  },
+  "rules": [
+    {
+      "id": "Behmon.C.sysmoncheck.reference",
+      "group": "Behmon.C.sysmoncheck",
+      "groupTitle": "Behmon.C.sysmoncheck — Sysmon monitoring reference",
+      "title": "Sysmon channel named at launch",
+      "description": "Records a launch that mentions the Sysmon operational channel without assuming the application inspected it.",
+      "severity": "info",
+      "event": "process.start",
+      "where": {
+        "commandLine|contains": "Microsoft-Windows-Sysmon/Operational"
+      },
+      "enabled": true
+    },
+    {
+      "id": "Behmon.C.sysmoncheck.read",
+      "group": "Behmon.C.sysmoncheck",
+      "groupTitle": "Behmon.C.sysmoncheck — Sysmon monitoring reference",
+      "title": "Sysmon log read requested",
+      "description": "Records a request to read the Sysmon operational log file without assuming that any content was returned.",
+      "severity": "info",
+      "event": "file.read",
+      "where": {
+        "path|windowsPath": "?:\\Windows\\System32\\winevt\\Logs\\Microsoft-Windows-Sysmon%4Operational.evtx"
+      },
+      "enabled": true
+    },
+    {
+      "id": "Behmon.C.sysmonlog.remove",
+      "group": "Behmon.C.sysmonlog",
+      "groupTitle": "Behmon.C.sysmonlog — Sysmon log deletion activity",
+      "title": "Sysmon log deletion observed",
+      "description": "Flags deletion activity involving the Sysmon operational log file for review of possible evidence loss.",
+      "severity": "suspicious",
+      "event": "file.delete",
+      "where": {
+        "path|windowsPath": "?:\\Windows\\System32\\winevt\\Logs\\Microsoft-Windows-Sysmon%4Operational.evtx"
+      },
+      "enabled": true
+    },
+    {
+      "id": "Behmon.C.sysmonsettings.write",
+      "group": "Behmon.C.sysmonsettings",
+      "groupTitle": "Behmon.C.sysmonsettings — Sysmon channel settings changed",
+      "title": "Sysmon channel settings write",
+      "description": "Tracks a value written to the Sysmon operational channel configuration.",
+      "severity": "info",
+      "event": "registry.set",
+      "where": {
+        "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Sysmon/Operational"
+      },
+      "enabled": true
+    },
+    {
+      "id": "Behmon.C.sysmonsettings.setting-removed",
+      "group": "Behmon.C.sysmonsettings",
+      "groupTitle": "Behmon.C.sysmonsettings — Sysmon channel settings changed",
+      "title": "Sysmon channel setting removed",
+      "description": "Tracks removal of a value from the Sysmon operational channel configuration.",
+      "severity": "info",
+      "event": "registry.delete",
+      "where": {
+        "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Sysmon/Operational"
+      },
+      "enabled": true
+    },
+    {
+      "id": "Behmon.C.sysmonsettings.key-removed",
+      "group": "Behmon.C.sysmonsettings",
+      "groupTitle": "Behmon.C.sysmonsettings — Sysmon channel settings changed",
+      "title": "Sysmon channel registration removed",
+      "description": "Flags deletion of the Sysmon operational channel registration for review of possible monitoring disruption.",
+      "severity": "suspicious",
+      "event": "registry.deleteKey",
+      "where": {
+        "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Sysmon/Operational"
+      },
+      "enabled": true
+    },
+    {
+      "id": "Behmon.C.sysmonchange.sequence",
+      "group": "Behmon.C.sysmonchange",
+      "groupTitle": "Behmon.C.sysmonchange — Sysmon reference followed by a settings write",
+      "title": "Sysmon channel named at launch and settings written by the same process",
+      "description": "Flags a process that names the Sysmon operational channel at launch and writes to its settings within two minutes.",
+      "severity": "info",
+      "event": "registry.set",
+      "where": {
+        "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Sysmon/Operational"
+      },
+      "after": {
+        "event": "process.start",
+        "where": {
+          "commandLine|contains": "Microsoft-Windows-Sysmon/Operational"
+        }
+      },
+      "withinSeconds": 120,
+      "enabled": true
+    },
+    {
+      "id": "Behmon.C.etwcheck.reference",
+      "group": "Behmon.C.etwcheck",
+      "groupTitle": "Behmon.C.etwcheck — ETW diagnostics monitoring reference",
+      "title": "ETW diagnostics channel named at launch",
+      "description": "Records a launch that mentions the ETW diagnostics channel without assuming the application inspected it.",
+      "severity": "info",
+      "event": "process.start",
+      "where": {
+        "commandLine|contains": "Microsoft-Windows-Kernel-EventTracing/Admin"
+      },
+      "enabled": true
+    },
+    {
+      "id": "Behmon.C.etwcheck.read",
+      "group": "Behmon.C.etwcheck",
+      "groupTitle": "Behmon.C.etwcheck — ETW diagnostics monitoring reference",
+      "title": "ETW diagnostics log read requested",
+      "description": "Records a request to read the ETW diagnostics log file without assuming that any content was returned.",
+      "severity": "info",
+      "event": "file.read",
+      "where": {
+        "path|windowsPath": "?:\\Windows\\System32\\winevt\\Logs\\Microsoft-Windows-Kernel-EventTracing%4Admin.evtx"
+      },
+      "enabled": true
+    },
+    {
+      "id": "Behmon.C.etwlog.remove",
+      "group": "Behmon.C.etwlog",
+      "groupTitle": "Behmon.C.etwlog — ETW diagnostics log deletion activity",
+      "title": "ETW diagnostics log deletion observed",
+      "description": "Flags deletion activity involving the ETW diagnostics log file for review of possible evidence loss.",
+      "severity": "suspicious",
+      "event": "file.delete",
+      "where": {
+        "path|windowsPath": "?:\\Windows\\System32\\winevt\\Logs\\Microsoft-Windows-Kernel-EventTracing%4Admin.evtx"
+      },
+      "enabled": true
+    },
+    {
+      "id": "Behmon.C.etwsettings.write",
+      "group": "Behmon.C.etwsettings",
+      "groupTitle": "Behmon.C.etwsettings — ETW diagnostics channel settings changed",
+      "title": "ETW diagnostics channel settings write",
+      "description": "Tracks a value written to the ETW diagnostics channel configuration.",
+      "severity": "info",
+      "event": "registry.set",
+      "where": {
+        "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Kernel-EventTracing/Admin"
+      },
+      "enabled": true
+    },
+    {
+      "id": "Behmon.C.etwsettings.setting-removed",
+      "group": "Behmon.C.etwsettings",
+      "groupTitle": "Behmon.C.etwsettings — ETW diagnostics channel settings changed",
+      "title": "ETW diagnostics channel setting removed",
+      "description": "Tracks removal of a value from the ETW diagnostics channel configuration.",
+      "severity": "info",
+      "event": "registry.delete",
+      "where": {
+        "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Kernel-EventTracing/Admin"
+      },
+      "enabled": true
+    },
+    {
+      "id": "Behmon.C.etwsettings.key-removed",
+      "group": "Behmon.C.etwsettings",
+      "groupTitle": "Behmon.C.etwsettings — ETW diagnostics channel settings changed",
+      "title": "ETW diagnostics channel registration removed",
+      "description": "Flags deletion of the ETW diagnostics channel registration for review of possible monitoring disruption.",
+      "severity": "suspicious",
+      "event": "registry.deleteKey",
+      "where": {
+        "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Kernel-EventTracing/Admin"
+      },
+      "enabled": true
+    },
+    {
+      "id": "Behmon.C.etwchange.sequence",
+      "group": "Behmon.C.etwchange",
+      "groupTitle": "Behmon.C.etwchange — ETW diagnostics reference followed by a settings write",
+      "title": "ETW diagnostics channel named at launch and settings written by the same process",
+      "description": "Flags a process that names the ETW diagnostics channel at launch and writes to its settings within two minutes.",
+      "severity": "info",
+      "event": "registry.set",
+      "where": {
+        "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Kernel-EventTracing/Admin"
+      },
+      "after": {
+        "event": "process.start",
+        "where": {
+          "commandLine|contains": "Microsoft-Windows-Kernel-EventTracing/Admin"
+        }
+      },
+      "withinSeconds": 120,
+      "enabled": true
+    },
+    {
+      "id": "Behmon.C.taskfiles.create",
+      "title": "Scheduled task file creation",
+      "description": "Reports a creation event under the default Windows task directory. The file event alone cannot establish task registration or execution.",
+      "group": "Behmon.C.taskfiles",
+      "groupTitle": "Behmon.C.taskfiles — Scheduled task files changed",
+      "severity": "info",
+      "enabled": true,
+      "event": "file.create",
+      "where": {
+        "path|windowsPath": "?:\\Windows\\System32\\Tasks\\**\\*"
+      }
+    },
+    {
+      "id": "Behmon.C.taskfiles.write",
+      "title": "Scheduled task file write",
+      "description": "Reports a write event under the default Windows task directory. The file event alone cannot establish task registration or execution.",
+      "group": "Behmon.C.taskfiles",
+      "groupTitle": "Behmon.C.taskfiles — Scheduled task files changed",
+      "severity": "info",
+      "enabled": true,
+      "event": "file.write",
+      "where": {
+        "path|windowsPath": "?:\\Windows\\System32\\Tasks\\**\\*"
+      }
+    },
+    {
+      "id": "Behmon.C.taskfiles.delete",
+      "title": "Scheduled task file deletion",
+      "description": "Reports a deletion event under the default Windows task directory. The file event alone cannot establish task registration or execution.",
+      "group": "Behmon.C.taskfiles",
+      "groupTitle": "Behmon.C.taskfiles — Scheduled task files changed",
+      "severity": "info",
+      "enabled": true,
+      "event": "file.delete",
+      "where": {
+        "path|windowsPath": "?:\\Windows\\System32\\Tasks\\**\\*"
+      }
+    },
+    {
+      "id": "Behmon.C.renameburst.documents",
+      "title": "Several document renames by one process",
+      "description": "Reports 12 rename events with document source names within 30 seconds. The same file may be counted more than once. This does not establish encryption.",
+      "group": "Behmon.C.renameburst",
+      "groupTitle": "Behmon.C.renameburst — Rapid document renames",
+      "severity": "info",
+      "enabled": true,
+      "event": "file.rename",
+      "where": {
+        "oldPath|endsWith": [
+          ".docx",
+          ".xlsx",
+          ".pdf",
+          ".pptx",
+          ".odt",
+          ".rtf"
+        ]
+      },
+      "count": 12,
+      "withinSeconds": 30
+    },
+    {
+      "id": "Behmon.C.sysmonsettings.disable",
+      "group": "Behmon.C.sysmonsettings",
+      "groupTitle": "Behmon.C.sysmonsettings — Sysmon channel settings changed",
+      "title": "Sysmon operational channel disable setting written",
+      "description": "The Enabled value for the Sysmon operational channel had an exact zero preview. Check for authorized maintenance and verify logging independently. The write alone cannot establish the channel state.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Sysmon/Operational",
+        "value": "Enabled",
+        "data": "0x00000000 (0)"
+      }
+    },
+    {
+      "id": "Behmon.C.etwsettings.disable",
+      "group": "Behmon.C.etwsettings",
+      "groupTitle": "Behmon.C.etwsettings — ETW diagnostics channel settings changed",
+      "title": "ETW diagnostics channel disable setting written",
+      "description": "The Enabled value for the ETW diagnostics channel had an exact zero preview. Check for authorized maintenance and verify logging independently. The write alone cannot establish the channel state.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Kernel-EventTracing/Admin",
+        "value": "Enabled",
+        "data": "0x00000000 (0)"
+      }
+    },
+    {
+      "id": "Behmon.C.renameburst.distinct",
+      "group": "Behmon.C.renameburst",
+      "groupTitle": "Behmon.C.renameburst — Rapid document renames",
+      "title": "Multiple document paths renamed to double extensions",
+      "description": "One process renamed eight distinct document paths to names with an extra suffix within 30 seconds. Common backup, temporary and incomplete download suffixes are excluded. Batch naming tools can do this without changing file contents.",
+      "severity": "info",
+      "enabled": true,
+      "event": "file.rename",
+      "where": {
+        "all": [
+          {
+            "field": "oldExtension",
+            "op": "equals",
+            "list": "documents"
+          },
+          {
+            "fileName|regex": "\\.(?:docx|xlsx|pdf|pptx|odt|rtf)\\.[a-z0-9_-]{2,16}\\z"
+          }
+        ]
+      },
+      "except": {
+        "extension": [
+          "bak",
+          "backup",
+          "old",
+          "tmp",
+          "temp",
+          "crdownload",
+          "partial",
+          "part",
+          "copy",
+          "zip",
+          "gz",
+          "7z"
+        ]
+      },
+      "count": 8,
+      "distinctBy": "oldPath",
+      "withinSeconds": 30
+    }
+  ]
+}

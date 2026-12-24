@@ -347,7 +347,34 @@ internal sealed record CliTelemetrySummaryDto(
     IReadOnlyList<TelemetryFileEvent>? GraphFiles = null,
     IReadOnlyList<TelemetryRegistryEvent>? GraphRegistry = null,
     IReadOnlyList<TelemetryNetworkEvent>? GraphNetwork = null,
-    IReadOnlyDictionary<string, string>? ProcessIconsBase64 = null);
+    IReadOnlyDictionary<string, string>? ProcessIconsBase64 = null,
+    BehaviorRuleSummary? BehaviorRules = null)
+{
+    internal static CliTelemetrySummaryDto From(TelemetrySummaryResponse s, bool includeGraph, bool includeIcons) =>
+        new(
+            SandboxId: s.SandboxId,
+            SandboxName: s.SandboxName,
+            IsRunning: s.IsRunning,
+            IsMonitoringEnabled: s.IsMonitoringEnabled,
+            CanOfflineScan: s.CanOfflineScan,
+            HasOfflineScan: s.HasOfflineScan,
+            LastOfflineScanUtc: s.LastOfflineScanUtc,
+            LastSequence: s.LastSequence,
+            DatabaseSizeBytes: s.DatabaseSizeBytes,
+            ProcessCount: s.ProcessCount,
+            ArtifactCount: s.ArtifactCount,
+            FileCount: s.FileCount,
+            RegistryCount: s.RegistryCount,
+            NetworkCount: s.NetworkCount,
+            HasExtractableArtifacts: s.HasExtractableArtifacts,
+            AgentHealth: s.AgentHealth,
+            GraphProcesses: includeGraph ? s.GraphProcesses : null,
+            GraphFiles: includeGraph ? s.GraphFiles : null,
+            GraphRegistry: includeGraph ? s.GraphRegistry : null,
+            GraphNetwork: includeGraph ? s.GraphNetwork : null,
+            ProcessIconsBase64: includeIcons ? s.ProcessIconsBase64 : null,
+            BehaviorRules: s.BehaviorRules);
+}
 
 internal sealed record CliTelemetryEventsDto(
     string SandboxId,

@@ -272,6 +272,8 @@ Table 4: File delivery, folder sharing, and peripheral redirection policies
 
 ## 6. OS-level behavior monitoring and offline artifact verification
 
+The host can evaluate monitored events against editable local rules. The [behavior detection handoff](behavior-detection.md) explains how the service stores findings, how the Inspector can open supporting events and how to test a new pack.
+
 Containment alone protects the host workstation, yet security analysts and developers also need to observe what an untrusted program actually did. Sandvisor records process creation, file writes, registry persistence edits, and DNS-resolved network connections directly inside the sandbox at the operating system level, then supplements live telemetry with offline disk verification after shutdown.
 
 Two design problems shape reliable behavior monitoring on Windows. First, short-lived helper processes exit quickly and Windows reuses numeric process IDs (PIDs), which can distort parent-child trees in naive monitors. Sandvisor anchors monitoring scope to the sandbox Job Object and identifies every process instance using its monotonic 64-bit Process Start Key[^processstartkey], preventing PID reuse confusion completely. Second, storing live telemetry on the host must stay fast without letting a noisy sandbox exhaust disk space or block UI queries. Each sandbox therefore writes into its own SQLite WAL[^sqlitewal] database with a 2 MB page cache, 90-second idle handle eviction for stopped sandboxes, automatic oldest-row trimming at 95 percent of its rolling quota, allowlisted column filtering, and strict per-user ownership checks.

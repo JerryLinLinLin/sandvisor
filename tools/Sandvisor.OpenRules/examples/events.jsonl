@@ -1,0 +1,7 @@
+{"event":"registry.delete","sequence":1,"timestampUtc":"2026-01-01T12:00:01Z","processId":41,"processStartKey":101,"fields":{"process":"DemoEditor.exe","key":"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run","value":"DemoEditor"}}
+{"event":"registry.set","sequence":2,"timestampUtc":"2026-01-01T12:00:02Z","processId":41,"processStartKey":101,"fields":{"process":"DemoEditor.exe","key":"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run","value":"ExcludedDemo"}}
+{"event":"registry.set","sequence":3,"timestampUtc":"2026-01-01T12:00:03Z","processId":41,"processStartKey":101,"fields":{"process":"DemoEditor.exe","key":"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run","value":"DemoEditor"}}
+{"event":"file.write","sequence":4,"timestampUtc":"2026-01-01T12:00:04Z","processId":41,"processStartKey":101,"fields":{"process":"DemoEditor.exe","path":"C:\\Examples\\draft.txt"}}
+{"event":"file.rename","sequence":5,"timestampUtc":"2026-01-01T12:00:05Z","processId":42,"processStartKey":102,"fields":{"process":"DemoEditor.exe","oldPath":"C:\\Examples\\draft.txt","path":"C:\\Examples\\reviewed.txt"}}
+{"event":"file.rename","sequence":6,"timestampUtc":"2026-01-01T12:00:06Z","processId":41,"processStartKey":101,"fields":{"process":"DemoEditor.exe","oldPath":"C:\\Examples\\draft.txt","path":"C:\\Examples\\reviewed.txt"}}
+{"event":"file.create","sequence":7,"timestampUtc":"2026-01-01T12:00:07Z","processId":42,"processStartKey":102,"fields":{"process":"DemoEditor.exe","path":"C:\\Examples\\Start Menu\\Programs\\Startup\\DemoEditor.lnk"}}

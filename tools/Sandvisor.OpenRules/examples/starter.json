@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "id": "demo.run",
+      "group": "demo.startup",
+      "groupTitle": "Demo startup change",
+      "title": "Demo startup value set",
+      "severity": "suspicious",
+      "event": "registry.set",
+      "where": {
+        "process": "DemoEditor.exe",
+        "key|endsWith": "\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+      },
+      "except": {
+        "value": "ExcludedDemo"
+      }
+    },
+    {
+      "id": "demo.shortcut",
+      "group": "demo.startup",
+      "groupTitle": "Demo startup change",
+      "title": "Demo startup shortcut created",
+      "severity": "suspicious",
+      "event": "file.create",
+      "where": {
+        "process": "DemoEditor.exe",
+        "path|endsWith": "\\Start Menu\\Programs\\Startup\\DemoEditor.lnk"
+      }
+    },
+    {
+      "id": "demo.document",
+      "title": "Demo document renamed after a write",
+      "event": "file.rename",
+      "where": {
+        "oldPath": "C:\\Examples\\draft.txt",
+        "path": "C:\\Examples\\reviewed.txt"
+      },
+      "after": {
+        "event": "file.write",
+        "where": {
+          "path": "C:\\Examples\\draft.txt"
+        }
+      },
+      "withinSeconds": 60
+    }
+  ]
+}

@@ -298,7 +298,6 @@ public sealed partial class KernelTelemetryCollector
             imagePath,
             commandLine,
             isTrackedRoot: true,
-            overrideParentPid: 0,
             creatorProcessId: 0,
             creationMethod: null,
             packageFullName: null,
@@ -345,11 +344,57 @@ public sealed partial class KernelTelemetryCollector
             imagePath: null,
             commandLine: null,
             isTrackedRoot: false,
-            overrideParentPid: 0,
             creatorProcessId: 0,
             creationMethod: null,
             packageFullName: null,
             isHeadlessExec: isHeadlessExec);
+    }
+
+    // An exec job can finish before ETW delivers its start and I/O. Allow two
+    // one-second trace flushes for a verified lifetime, without retaining an OS
+    // handle or delaying the command response. Expire on poll, prune or reuse.
+    private readonly record struct PendingExecExit(DateTimeOffset Created, DateTimeOffset Exited, int? ExitCode, long Since);
+
+    private static readonly TimeSpan s_execDrainLimit = TimeSpan.FromSeconds(2);
+    private const int MaxPendingExecExits = 2 * GuestCommandExecutor.MaxConcurrentActiveJobs;
+    private readonly Dictionary<int, PendingExecExit> _pendingExecExits = [];
+    // One entry per provisional job/launcher record, evicted with that record.
+    // Only an OS creation FILETIME may corroborate a late kernel generation.
+    private readonly Dictionary<int, long> _provisionalCreationTimes = [];
+
+    internal bool TryDeferExecExit(int pid, int? exitCode, DateTimeOffset created, DateTimeOffset exited)
+    {
+        lock (_stateLock)
+        {
+            ExpireExecExitsLocked();
+            if (!IsTelemetryEnabled || created == default || exited < created
+                || _pendingExecExits.Count >= MaxPendingExecExits || !_headlessExecTrackedPids.Contains(pid)
+                || !_activeInstanceKeyByPid.TryGetValue(pid, out ulong key)
+                || !_processesByInstanceKey.TryGetValue(key, out TelemetryProcessRecord? process)
+                || !process.IsTrackedRoot || process.StartedAtUtc < created || process.StartedAtUtc > exited)
+            {
+                return false;
+            }
+
+            return _pendingExecExits.TryAdd(pid, new(created, exited, exitCode, Stopwatch.GetTimestamp()));
+        }
+    }
+
+    private void ExpireExecExitsLocked(bool all = false)
+    {
+        foreach ((int pid, PendingExecExit pending) in _pendingExecExits)
+        {
+            if (all || Stopwatch.GetElapsedTime(pending.Since) >= s_execDrainLimit)
+            {
+                FinishExecExitLocked(pid, pending);
+            }
+        }
+    }
+
+    private void FinishExecExitLocked(int pid, PendingExecExit pending)
+    {
+        _pendingExecExits.Remove(pid);
+        RecordProcessStop(pid, pending.ExitCode, pending.Exited);
     }
 
     internal void MarkHeadlessExecProcessExited(int processId, int? exitCode)
@@ -418,7 +463,6 @@ public sealed partial class KernelTelemetryCollector
             imagePath,
             commandLine,
             isTrackedRoot,
-            overrideParentPid: 0,
             creatorProcessId: 0,
             creationMethod: null,
             packageFullName: null);
@@ -429,18 +473,29 @@ public sealed partial class KernelTelemetryCollector
         string? imagePath,
         string? commandLine,
         bool isTrackedRoot,
-        int overrideParentPid,
         int creatorProcessId,
         string? creationMethod,
         string? packageFullName = null,
-        bool isHeadlessExec = false)
+        bool isHeadlessExec = false,
+        (ulong StartKey, long CreationFileTime)? expectedTarget = null)
     {
         if (processId <= 0 || IsExcludedProcessId(processId) || Volatile.Read(ref _disposed) != 0)
         {
             return;
         }
 
-        string? rawLiveImagePath = TryQueryLiveProcessImagePath(processId);
+        // All enrichment must describe the same process, even across PID reuse.
+        using SafeKernelHandle handle = GuestSystemNative.OpenProcess(
+            GuestSystemNative.ProcessQueryLimitedInformation, inheritHandle: false, (uint)processId);
+        long created = !handle.IsInvalid && GuestSystemNative.GetProcessTimes(handle, out var time, out _, out _, out _)
+            ? time.ToInt64() : 0;
+        if (expectedTarget is { } target && !handle.IsInvalid && (created <= 0 || created != target.CreationFileTime))
+        {
+            // ETW may still describe the previous occupant. Verify the kernel
+            // creation time before reading any live image or command line.
+            return;
+        }
+        string? rawLiveImagePath = handle.IsInvalid ? null : TryQueryLiveProcessImagePath(handle);
         string? normalizedLivePath = !string.IsNullOrWhiteSpace(rawLiveImagePath)
             ? NormalizeWatchPath(rawLiveImagePath)
             : null;
@@ -458,15 +513,28 @@ public sealed partial class KernelTelemetryCollector
         }
 
         bool callerIsExecutable = IsDirectExecutableImagePath(callerNormalizedPath);
-        bool isAliveNow = IsProcessAlive(processId);
+        bool isAliveNow = !handle.IsInvalid && GuestSystemNative.GetExitCodeProcess(handle, out uint code)
+            && code == GuestSystemNative.StillActiveExitCode;
         string? liveCommandLine = string.IsNullOrWhiteSpace(commandLine) && isAliveNow
-            ? GuestSystemNative.TryQueryProcessCommandLine(processId)
+            ? GuestSystemNative.TryQueryProcessCommandLine(handle)
             : null;
 
         lock (_stateLock)
         {
+            if (isTrackedRoot && _pendingExecExits.TryGetValue(processId, out PendingExecExit pending))
+            {
+                FinishExecExitLocked(processId, pending);
+            }
             ulong syntheticKey = GetSyntheticInstanceKey(processId);
             bool hasActiveInstance = _activeInstanceKeyByPid.TryGetValue(processId, out ulong existingInstanceKey);
+            if (expectedTarget is { } expected && (hasActiveInstance || !IsTelemetryEnabled
+                || !_knownUntrackedMetadata.TryGetValue(processId, out UntrackedProcessSnapshot? observed)
+                || observed.ProcessStartKey != expected.StartKey || observed.CreationFileTime != expected.CreationFileTime
+                || observed.ExitedAtUtc is not null))
+            {
+                // The process may have exited or changed between the observation and enrichment.
+                return;
+            }
 
             // If this PID previously exited as a synthetic (non-StartKey) test/pre-ETW record and is
             // now alive again, purge the stale synthetic state so reused PIDs start completely clean.
@@ -500,12 +568,10 @@ public sealed partial class KernelTelemetryCollector
                 targetKey = priorSnapshot.ProcessStartKey;
             }
 
-            int knownParentPid = overrideParentPid > 0
-                ? overrideParentPid
-                : (existing?.ParentProcessId > 0
-                    ? existing.ParentProcessId
-                    : (priorSnapshot?.ParentProcessId
-                        ?? (_allKnownParents.TryGetValue(processId, out int cachedParent) ? cachedParent : 0)));
+            int knownParentPid = existing?.ParentProcessId > 0
+                ? existing.ParentProcessId
+                : (priorSnapshot?.ParentProcessId
+                    ?? (_allKnownParents.TryGetValue(processId, out int cachedParent) ? cachedParent : 0));
 
             ulong effectiveStartKey = existing?.ProcessStartKey is > 0
                 ? existing.ProcessStartKey
@@ -523,11 +589,7 @@ public sealed partial class KernelTelemetryCollector
                     ? creationMethod
                     : priorSnapshot?.CreationMethod);
 
-            if (overrideParentPid > 0)
-            {
-                RecordKnownParentLocked(processId, overrideParentPid, effectiveCreatorPid);
-            }
-            else if (effectiveCreatorPid > 4 && effectiveCreatorPid != knownParentPid && !IsExcludedProcessId(effectiveCreatorPid))
+            if (effectiveCreatorPid > 4 && effectiveCreatorPid != knownParentPid && !IsExcludedProcessId(effectiveCreatorPid))
             {
                 RecordKnownParentLocked(processId, knownParentPid, effectiveCreatorPid);
             }
@@ -621,6 +683,15 @@ public sealed partial class KernelTelemetryCollector
             {
                 EvictOldestProcessIfNeededLocked(targetKey);
                 DateTimeOffset startedAt = priorSnapshot?.StartedAtUtc ?? now;
+                if (targetKey == syntheticKey)
+                {
+                    _provisionalCreationTimes.Remove(processId);
+                    if (priorSnapshot is null && created is > 0 and <= MaxValidFileTimeTicks)
+                    {
+                        _provisionalCreationTimes[processId] = created;
+                        startedAt = DateTimeOffset.FromFileTime(created).ToUniversalTime();
+                    }
+                }
                 DateTimeOffset? exitedAt = alive ? null : priorSnapshot?.ExitedAtUtc ?? now;
 
                 _processesByInstanceKey[targetKey] = new TelemetryProcessRecord(
@@ -789,7 +860,8 @@ public sealed partial class KernelTelemetryCollector
         int processId,
         int? exitCode,
         DateTimeOffset? exitedAtUtc = null,
-        ulong processStartKey = 0)
+        ulong processStartKey = 0,
+        long? creationFileTime = null)
     {
         if (processId <= 0 || IsExcludedProcessId(processId) || !IsTelemetryEnabled)
         {
@@ -801,12 +873,51 @@ public sealed partial class KernelTelemetryCollector
 
         lock (_stateLock)
         {
-            _ = _packageByPid.Remove(processId);
-            _ = _pendingBreakawayHints.Remove(processId);
+            if (_pendingExecExits.TryGetValue(processId, out PendingExecExit pending) && timestamp < pending.Created)
+            {
+                return;
+            }
 
             ulong syntheticKey = GetSyntheticInstanceKey(processId);
             bool hasActive = _activeInstanceKeyByPid.TryGetValue(processId, out ulong activeInstanceKey);
             ulong activeStartKey = _activeStartKeyByPid.TryGetValue(processId, out ulong k) ? k : 0ul;
+
+            if (processStartKey != 0 && creationFileTime.HasValue
+                && hasActive && activeInstanceKey == syntheticKey
+                && !_provisionalCreationTimes.ContainsKey(processId))
+            {
+                // No independent lifetime anchor. PID alone cannot verify this stop.
+                return;
+            }
+
+            if (processStartKey != 0 && creationFileTime.HasValue
+                && (!hasActive || activeInstanceKey == syntheticKey)
+                && _provisionalCreationTimes.TryGetValue(processId, out long created))
+            {
+                if (created != creationFileTime || timestamp < DateTimeOffset.FromFileTime(created))
+                {
+                    if (hasActive)
+                    {
+                        return;
+                    }
+                }
+                else if (!_processesByInstanceKey.ContainsKey(processStartKey)
+                    && _processesByInstanceKey.Remove(syntheticKey, out var provisional))
+                {
+                    // ProcessStart may have been lost. A matching stop confirms the
+                    // process identity, but carries no parent relationship.
+                    _processesByInstanceKey.Add(processStartKey, provisional);
+                    _provisionalCreationTimes.Remove(processId);
+                    if (hasActive)
+                    {
+                        activeInstanceKey = activeStartKey = processStartKey;
+                    }
+                    else
+                    {
+                        BindExitedStartKeyLocked(processId, processStartKey);
+                    }
+                }
+            }
 
             ulong targetInstanceKey;
             bool isCurrentActiveInstance;
@@ -831,6 +942,7 @@ public sealed partial class KernelTelemetryCollector
 
             if (isCurrentActiveInstance)
             {
+                _pendingExecExits.Remove(processId);
                 _ = _processNameCache.TryRemove(processId, out _);
                 _ = _aliveTrackedPids.Remove(processId);
                 bool wasHeadlessExec = _headlessExecTrackedPids.Remove(processId);
@@ -854,6 +966,12 @@ public sealed partial class KernelTelemetryCollector
                 {
                     signaledZero = true;
                 }
+            }
+
+            if (isCurrentActiveInstance || !hasActive)
+            {
+                _ = _packageByPid.Remove(processId);
+                _ = _pendingBreakawayHints.Remove(processId);
             }
 
             if (_processesByInstanceKey.TryGetValue(targetInstanceKey, out TelemetryProcessRecord? existing))
@@ -886,6 +1004,41 @@ public sealed partial class KernelTelemetryCollector
         }
     }
 
+    private static (string? ImagePath, string? CommandLine) QueryEtwStartDetails(
+        int processId, long creationFileTime, string? image)
+    {
+        // A delayed start may refer to a prior occupant of this PID. Bind both
+        // queries to one process handle corroborated by the event's CreateTime.
+        if (creationFileTime <= 0)
+        {
+            return default;
+        }
+
+        using SafeKernelHandle handle = GuestSystemNative.OpenProcess(
+            GuestSystemNative.ProcessQueryLimitedInformation,
+            inheritHandle: false,
+            (uint)processId);
+        if (handle.IsInvalid
+            || !GuestSystemNative.GetProcessTimes(handle, out var created, out _, out _, out _)
+            || created.ToInt64() != creationFileTime)
+        {
+            return default;
+        }
+
+        // A leaf alone is insufficient for a file-to-process path comparison.
+        // Preserve any path supplied by ETW, including an ambiguous relative one.
+        string? recoveredPath = null;
+        if (image.AsSpan().IndexOfAny('\\', '/', ':') < 0
+            && TryQueryLiveProcessImagePath(handle) is { } live
+            && Path.IsPathFullyQualified(live)
+            && (string.IsNullOrEmpty(image) || string.Equals(Path.GetFileName(live), image, StringComparison.OrdinalIgnoreCase)))
+        {
+            recoveredPath = live;
+        }
+
+        return (recoveredPath, GuestSystemNative.TryQueryProcessCommandLine(handle));
+    }
+
     private void RecordEtwProcessStart(
         int processId,
         int parentProcessId,
@@ -895,6 +1048,7 @@ public sealed partial class KernelTelemetryCollector
         ulong processStartKey,
         ulong parentProcessStartKey,
         int creatorProcessId,
+        long creationFileTime,
         long rawTimestamp)
     {
         _ = sessionId;
@@ -913,42 +1067,51 @@ public sealed partial class KernelTelemetryCollector
             || (parentProcessId > 4 && _trackedPidSet.ContainsKey(parentProcessId))
             || (creatorProcessId > 4 && !IsExcludedProcessId(creatorProcessId) && _trackedPidSet.ContainsKey(creatorProcessId));
 
-        string? commandLine = null;
-        if (parentOrCreatorTracked
-            || (!isNoisyProcess && Volatile.Read(ref _hasCommandLineWatchTargets) != 0))
-        {
-            commandLine = GuestSystemNative.TryQueryProcessCommandLine(processId);
-        }
+        bool queryUpfront = parentOrCreatorTracked
+            || (!isNoisyProcess && Volatile.Read(ref _hasCommandLineWatchTargets) != 0);
+        var details = queryUpfront ? QueryEtwStartDetails(processId, creationFileTime, rawImagePath) : default;
 
         DateTimeOffset startedAt = ConvertFileTimeTimestamp(rawTimestamp);
         bool tracked = RecordProcessStartCore(
             processId,
             parentProcessId,
-            rawImagePath,
-            commandLine,
+            details.ImagePath ?? rawImagePath,
+            details.CommandLine,
             startedAt,
             packageFullName,
             processStartKey,
             parentProcessStartKey,
             creatorProcessId,
             creationMethod: null,
-            out ulong trackedInstanceKey);
+            out ulong trackedInstanceKey,
+            creationFileTime);
 
-        // If promoted via non-CommandLine path (e.g. watched executable, explorer child, or 10s exited parent)
-        // and we skipped CommandLine upfront, query CommandLine now once for the tracked record only.
-        if (tracked && string.IsNullOrEmpty(commandLine))
+        // A watch path or recently exited parent can admit a process after the fast check.
+        if (tracked && !queryUpfront)
         {
-            string? queriedCmd = GuestSystemNative.TryQueryProcessCommandLine(processId);
-            if (!string.IsNullOrWhiteSpace(queriedCmd))
+            details = QueryEtwStartDetails(processId, creationFileTime, rawImagePath);
+            if (details.ImagePath is not null || !string.IsNullOrWhiteSpace(details.CommandLine))
             {
                 lock (_stateLock)
                 {
                     if (_processesByInstanceKey.TryGetValue(trackedInstanceKey, out TelemetryProcessRecord? rec)
-                        && string.IsNullOrWhiteSpace(rec.CommandLine))
+                        && rec.ProcessId == processId && rec.ProcessStartKey == processStartKey)
                     {
-                        _processesByInstanceKey[trackedInstanceKey] = rec with { CommandLine = queriedCmd };
+                        string name = Path.GetFileName(details.ImagePath) ?? rec.ImageName;
+                        string? commandLine = rec.CommandLine;
+                        if (string.IsNullOrWhiteSpace(commandLine) && !string.IsNullOrWhiteSpace(details.CommandLine))
+                        {
+                            commandLine = details.CommandLine;
+                            TryRecordSchtasksCommandLineLocked(processId, name, commandLine);
+                        }
+                        _processesByInstanceKey[trackedInstanceKey] = rec with
+                        {
+                            ImagePath = details.ImagePath ?? rec.ImagePath,
+                            ImageName = name,
+                            CommandLine = commandLine,
+                        };
                         _processesDirty = true;
-                        TryRecordSchtasksCommandLineLocked(processId, rec.ImageName, queriedCmd);
+                        TrackPendingIconPathLocked(details.ImagePath);
                     }
                 }
             }
@@ -966,7 +1129,8 @@ public sealed partial class KernelTelemetryCollector
         ulong parentProcessStartKey,
         int creatorProcessId,
         string? creationMethod,
-        out ulong trackedInstanceKey)
+        out ulong trackedInstanceKey,
+        long? creationFileTime = null)
     {
         trackedInstanceKey = 0ul;
         if (processId <= 0 || IsExcludedProcessId(processId) || !IsTelemetryEnabled)
@@ -999,6 +1163,70 @@ public sealed partial class KernelTelemetryCollector
 
         lock (_stateLock)
         {
+            // A duplicate or reordered kernel start cannot reopen an exited lifetime.
+            if (processStartKey != 0 && _processesByInstanceKey.TryGetValue(processStartKey, out var known)
+                && (!known.IsAlive || known.ProcessId != processId))
+            {
+                return false;
+            }
+
+            if (_pendingExecExits.TryGetValue(processId, out PendingExecExit pending))
+            {
+                if (timestamp < pending.Created)
+                {
+                    return false;
+                }
+                if (timestamp > pending.Exited || Stopwatch.GetElapsedTime(pending.Since) >= s_execDrainLimit)
+                {
+                    FinishExecExitLocked(processId, pending);
+                }
+            }
+
+            if (creationFileTime.HasValue && processStartKey != 0
+                && _provisionalCreationTimes.TryGetValue(processId, out long created))
+            {
+                if (creationFileTime < created)
+                {
+                    // A delayed start for a prior generation cannot claim a new job member.
+                    return false;
+                }
+                if (creationFileTime > created)
+                {
+                    // The PID has since been reused. Keep the old observation separate.
+                    if (_activeInstanceKeyByPid.ContainsKey(processId))
+                    {
+                        RecordProcessStop(processId, exitCode: null, timestamp);
+                    }
+                    _provisionalCreationTimes.Remove(processId);
+                }
+                else if (!_activeInstanceKeyByPid.ContainsKey(processId)
+                    && _processesByInstanceKey.TryGetValue(GetSyntheticInstanceKey(processId), out var provisional)
+                    && provisional is { ProcessStartKey: 0, IsAlive: false })
+                {
+                    // Polling may have observed exit first. Enrich only the historical
+                    // record. Never make this PID eligible for new events again.
+                    if (timestamp > provisional.ExitedAtUtc)
+                    {
+                        return false;
+                    }
+                    _processesByInstanceKey.Remove(GetSyntheticInstanceKey(processId));
+                    _provisionalCreationTimes.Remove(processId);
+                    _processesByInstanceKey.Add(processStartKey, provisional with
+                    {
+                        ProcessStartKey = processStartKey,
+                        ParentProcessId = parentProcessId,
+                        ParentProcessStartKey = parentProcessStartKey,
+                        CreatorProcessId = creatorProcessId > 0 ? creatorProcessId : provisional.CreatorProcessId,
+                        ImageName = string.IsNullOrEmpty(normalizedPath) ? provisional.ImageName : imageName,
+                        ImagePath = provisional.ImagePath ?? (string.IsNullOrEmpty(normalizedPath) ? null : normalizedPath),
+                        CommandLine = commandLine ?? provisional.CommandLine,
+                    });
+                    BindExitedStartKeyLocked(processId, processStartKey);
+                    _processesDirty = true;
+                    return false;
+                }
+            }
+
             if (string.IsNullOrWhiteSpace(packageFullName)
                 && _packageByPid.TryGetValue(processId, out string? mappedPackage))
             {
@@ -1031,9 +1259,14 @@ public sealed partial class KernelTelemetryCollector
                 if (processStartKey != 0 && previousActiveKey >= SyntheticInstanceKeyBase)
                 {
                     // Migrate early pre-ETW promoted record (created with synthetic key) to real StartKey.
+                    _provisionalCreationTimes.Remove(processId);
                     if (_processesByInstanceKey.Remove(previousActiveKey, out TelemetryProcessRecord? earlyRec))
                     {
-                        _processesByInstanceKey[instanceKey] = earlyRec with { ProcessStartKey = processStartKey };
+                        _processesByInstanceKey[instanceKey] = earlyRec with
+                        {
+                            ProcessStartKey = processStartKey,
+                            StartedAtUtc = timestamp,
+                        };
                         _processesDirty = true;
                     }
 
@@ -1213,6 +1446,7 @@ public sealed partial class KernelTelemetryCollector
                     ImagePath: string.IsNullOrEmpty(normalizedPath) ? null : normalizedPath,
                     CommandLine: commandLine,
                     StartedAtUtc: timestamp,
+                    CreationFileTime: creationFileTime.GetValueOrDefault(),
                     ExitedAtUtc: null,
                     ExitCode: null,
                     ProcessStartKey: processStartKey,
@@ -1262,7 +1496,8 @@ public sealed partial class KernelTelemetryCollector
                     ExitCode = null,
                     IsTrackedRoot = existing.IsTrackedRoot || isTrackedRoot,
                     ProcessStartKey = processStartKey != 0 ? processStartKey : existing.ProcessStartKey,
-                    ParentProcessStartKey = parentProcessStartKey != 0 ? parentProcessStartKey : existing.ParentProcessStartKey,
+                    ParentProcessStartKey = parentProcessStartKey != 0 || (parentProcessId > 0
+                        && parentProcessId != existing.ParentProcessId) ? parentProcessStartKey : existing.ParentProcessStartKey,
                     CreatorProcessId = existing.CreatorProcessId > 0 ? existing.CreatorProcessId : effectiveCreatorPid,
                     CreationMethod = !string.IsNullOrWhiteSpace(existing.CreationMethod)
                         ? existing.CreationMethod
@@ -1298,7 +1533,7 @@ public sealed partial class KernelTelemetryCollector
         }
     }
 
-    private void HandleRemoteThreadStart(int headerPid, int targetPid)
+    private void HandleRemoteThreadStart(int headerPid, int targetPid, DateTimeOffset timestamp)
     {
         if (targetPid <= 4
             || headerPid <= 4
@@ -1315,12 +1550,22 @@ public sealed partial class KernelTelemetryCollector
             return;
         }
 
+        (ulong StartKey, long CreationFileTime) expectedTarget;
         lock (_stateLock)
         {
-            if (_trackedPids.Contains(targetPid))
+            // An interaction can admit a known target to monitoring. It does not establish
+            // who created it. Never synthesize a launch from the interaction timestamp.
+            if (_trackedPids.Contains(targetPid)
+                || !TryGetEventActorLocked(headerPid, timestamp, out _, out ulong sourceStartKey)
+                || sourceStartKey == 0
+                || !_knownUntrackedMetadata.TryGetValue(targetPid, out UntrackedProcessSnapshot? target)
+                || target.ProcessStartKey == 0 || target.StartedAtUtc > timestamp || target.ExitedAtUtc is not null
+                || IsExcludedInfraProcessName(target.ImageName))
             {
                 return;
             }
+
+            expectedTarget = (target.ProcessStartKey, target.CreationFileTime);
 
             // Suppress the initial thread created by CreateProcess on a direct child within 500ms.
             if (_allKnownParents.TryGetValue(targetPid, out int knownParent)
@@ -1332,20 +1577,14 @@ public sealed partial class KernelTelemetryCollector
             }
         }
 
-        string? targetImage = ResolveProcessName(targetPid);
-        if (IsExcludedInfraProcessName(targetImage))
-        {
-            return;
-        }
-
         PromotePidToTracked(
             targetPid,
             imagePath: null,
             commandLine: null,
             isTrackedRoot: false,
-            overrideParentPid: headerPid,
-            creatorProcessId: headerPid,
-            creationMethod: "RemoteThread");
+            creatorProcessId: 0,
+            creationMethod: null,
+            expectedTarget: expectedTarget);
     }
 
     private void RecordWmiCreatedProcess(int clientPid, int createdPid, string? commandLine)
@@ -1383,7 +1622,6 @@ public sealed partial class KernelTelemetryCollector
             imagePath: null,
             commandLine: string.IsNullOrWhiteSpace(commandLine) ? null : commandLine.Trim(),
             isTrackedRoot: false,
-            overrideParentPid: 0,
             creatorProcessId: clientPid,
             creationMethod: "Wmi");
     }
@@ -1483,7 +1721,6 @@ public sealed partial class KernelTelemetryCollector
             imagePath: string.IsNullOrWhiteSpace(imageName) ? null : imageName.Trim().Trim('"'),
             commandLine: null,
             isTrackedRoot: false,
-            overrideParentPid: 0,
             creatorProcessId: clientPid,
             creationMethod: "Service");
     }
@@ -1559,7 +1796,6 @@ public sealed partial class KernelTelemetryCollector
             imagePath: string.IsNullOrWhiteSpace(actionPath) ? null : actionPath.Trim().Trim('"'),
             commandLine: null,
             isTrackedRoot: false,
-            overrideParentPid: 0,
             creatorProcessId: creatorPid,
             creationMethod: "ScheduledTask");
     }
@@ -1614,7 +1850,6 @@ public sealed partial class KernelTelemetryCollector
             imagePath: null,
             commandLine: trimmedCommand,
             isTrackedRoot: creatorPid == 0,
-            overrideParentPid: 0,
             creatorProcessId: creatorPid,
             creationMethod: null);
     }
@@ -1684,7 +1919,6 @@ public sealed partial class KernelTelemetryCollector
                 imagePath: string.IsNullOrWhiteSpace(imageName) ? null : imageName.Trim().Trim('"'),
                 commandLine: null,
                 isTrackedRoot: isTrackedRoot,
-                overrideParentPid: 0,
                 creatorProcessId: 0,
                 creationMethod: null,
                 packageFullName: trimmedPackage);
@@ -2055,6 +2289,7 @@ public sealed partial class KernelTelemetryCollector
 
     private void PruneExitedTrackedProcessesLocked()
     {
+        ExpireExecExitsLocked();
         bool etwActive = IsEtwSessionActive;
         if (etwActive
             && _lastPruneTimestamp != 0
@@ -2124,7 +2359,7 @@ public sealed partial class KernelTelemetryCollector
         List<int>? exited = null;
         foreach (int pid in _aliveTrackedPids)
         {
-            if (!IsProcessAlive(pid))
+            if (!_pendingExecExits.ContainsKey(pid) && !IsProcessAlive(pid))
             {
                 exited ??= [];
                 exited.Add(pid);
@@ -2416,10 +2651,19 @@ public sealed partial class KernelTelemetryCollector
         return false;
     }
 
-    private void RecordRecentlyExitedTrackedParentLocked(int processId, ulong processStartKey)
+    private void BindExitedStartKeyLocked(int processId, ulong processStartKey)
     {
-        long nowStamp = Stopwatch.GetTimestamp();
-        if (_recentlyExitedTrackedPids.Count >= MaxTrackedProcesses)
+        if (_recentlyExitedTrackedPids.TryGetValue(processId, out var prior) && prior.ProcessStartKey == 0)
+        {
+            // Do not extend the parent grace period on a delayed observation.
+            RecordRecentlyExitedTrackedParentLocked(processId, processStartKey, prior.ExitedTimestamp);
+        }
+    }
+
+    private void RecordRecentlyExitedTrackedParentLocked(int processId, ulong processStartKey, long? exitedStamp = null)
+    {
+        long nowStamp = exitedStamp ?? Stopwatch.GetTimestamp();
+        if (_recentlyExitedTrackedPids.Count >= MaxTrackedProcesses && !_recentlyExitedTrackedPids.ContainsKey(processId))
         {
             _recentlyExitedTrackedPids.Clear();
             _recentlyExitedHeadlessExecPids.Clear();
@@ -2467,6 +2711,7 @@ public sealed partial class KernelTelemetryCollector
     private void RemoveSyntheticPidStateLocked(int pid)
     {
         ulong syntheticKey = GetSyntheticInstanceKey(pid);
+        _provisionalCreationTimes.Remove(pid);
         if (_processesByInstanceKey.Remove(syntheticKey))
         {
             _processesDirty = true;
@@ -2493,6 +2738,10 @@ public sealed partial class KernelTelemetryCollector
 
     private void RemovePidInstanceTrackingStateLocked(ulong instanceKey, int pid)
     {
+        if (instanceKey == GetSyntheticInstanceKey(pid))
+        {
+            _provisionalCreationTimes.Remove(pid);
+        }
         if (_processesByInstanceKey.Remove(instanceKey))
         {
             _processesDirty = true;

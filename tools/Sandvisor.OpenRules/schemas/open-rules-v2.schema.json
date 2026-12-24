@@ -1,0 +1,501 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Sandvisor open rules v2",
+  "description": "Structural editor checks. Use the rule importer before enabling a pack. It also validates event and field combinations, duplicate keys and identifiers, group consistency, Unicode and byte limits, and the file budget. It resolves lists and checks pattern support, numeric ranges, expression depth, graph topology and artifact joins.",
+  "type": "object",
+  "required": ["version", "rules"],
+  "additionalProperties": false,
+  "properties": {
+    "version": {"const": 2},
+    "lists": {"$ref": "#/$defs/lists"},
+    "rules": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 512,
+      "items": {"$ref": "#/$defs/rule"},
+      "contains": {"anyOf": [{"required": ["graph"]}, {"required": ["activityGraph"]}], "properties": {"enabled": {"const": true}}},
+      "minContains": 0,
+      "maxContains": 128
+    }
+  },
+  "if": {"properties": {"rules": {"contains": {"required": ["fileRate"]}}}},
+  "then": {"required": ["lists"]},
+  "$defs": {
+    "identifier": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+    "literal": {"type": "string", "minLength": 1, "maxLength": 1024, "not": {"pattern": "\\u0000"}},
+    "choice": {
+      "oneOf": [
+        {"$ref": "#/$defs/literal"},
+        {"type": "array", "minItems": 1, "maxItems": 16, "items": {"$ref": "#/$defs/literal"}}
+      ]
+    },
+    "event": {
+      "enum": [
+        "process.start",
+        "file.read",
+        "file.write",
+        "file.create",
+        "file.delete",
+        "file.rename",
+        "registry.set",
+        "registry.delete",
+        "registry.createKey",
+        "registry.deleteKey",
+        "network.observe",
+        "object.create",
+        "object.observed",
+        "module.load",
+        "script.observe"
+      ]
+    },
+    "field": {
+      "enum": [
+        "process",
+        "imagePath",
+        "commandLine",
+        "path",
+        "oldPath",
+        "key",
+        "value",
+        "data",
+        "protocol",
+        "endpoint",
+        "port",
+        "domain",
+        "name",
+        "kind",
+        "creationMethod",
+        "originalFileName",
+        "signer",
+        "signatureStatus",
+        "companyName",
+        "productName",
+        "imageSha256",
+        "integrityLevel",
+        "fileDescription",
+        "managed",
+        "imageFolder",
+        "role",
+        "fileKind",
+        "internalName",
+        "productVersion",
+        "fileVersion",
+        "sizeBytes",
+        "sha256",
+        "blocked",
+        "bytesSent",
+        "interpreter",
+        "content",
+        "fileName",
+        "stem",
+        "directory",
+        "extension",
+        "nameLength",
+        "stream",
+        "oldFileName",
+        "oldStem",
+        "oldDirectory",
+        "oldExtension",
+        "oldNameLength",
+        "oldStream",
+        "commandLength",
+        "arguments",
+        "registryNumber",
+        "registryType",
+        "dataBytes",
+        "signatureType",
+        "signatureValid",
+        "removableVolume",
+        "systemAccount",
+        "administrator"
+      ]
+    },
+    "lists": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 64,
+      "propertyNames": {"$ref": "#/$defs/identifier"},
+      "additionalProperties": {"type": "array", "minItems": 1, "maxItems": 256, "items": {"$ref": "#/$defs/literal"}}
+    },
+    "patternChoice": {
+      "oneOf": [
+        {"type": "string", "minLength": 1, "maxLength": 256, "not": {"pattern": "\\u0000"}},
+        {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {"type": "string", "minLength": 1, "maxLength": 256, "not": {"pattern": "\\u0000"}}
+        }
+      ]
+    },
+    "numberChoice": {
+      "oneOf": [
+        {"type": "string", "pattern": "^[0-9]+$", "maxLength": 1024},
+        {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": {"type": "string", "pattern": "^[0-9]+$", "maxLength": 1024}
+        }
+      ]
+    },
+    "termChoice": {
+      "oneOf": [
+        {"type": "string", "pattern": "^[A-Za-z](?:[A-Za-z0-9_.-]{0,62}[A-Za-z0-9])?$"},
+        {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {"type": "string", "pattern": "^[A-Za-z](?:[A-Za-z0-9_.-]{0,62}[A-Za-z0-9])?$"}
+        }
+      ]
+    },
+    "map": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 16,
+      "propertyNames": {
+        "anyOf": [
+          {
+            "pattern": "^(?:process|imagePath|commandLine|path|oldPath|key|value|data|protocol|endpoint|port|domain|name|kind|creationMethod|originalFileName|signer|signatureStatus|companyName|productName|imageSha256|integrityLevel|fileDescription|managed|imageFolder|role|fileKind|internalName|productVersion|fileVersion|sizeBytes|sha256|blocked|bytesSent|interpreter|content|fileName|stem|directory|extension|nameLength|stream|oldFileName|oldStem|oldDirectory|oldExtension|oldNameLength|oldStream|commandLength|arguments|registryNumber|registryType|dataBytes|signatureType|signatureValid|removableVolume|systemAccount|administrator)(?:\\|(?:equals|startsWith|endsWith|contains|regex|glob))?$"
+          },
+          {"pattern": "^(?:port|bytesSent|sizeBytes|nameLength|oldNameLength|commandLength|integrityLevel|imageFolder|registryNumber|registryType|dataBytes)\\|(?:lt|lte|gt|gte)$"},
+          {"pattern": "^(?:path|imagePath|oldPath)\\|windowsPath$"},
+          {"pattern": "^commandLine\\|command(?:Switch|Term)$"}
+        ]
+      },
+      "additionalProperties": {"$ref": "#/$defs/choice"},
+      "patternProperties": {
+        "\\|(?:regex|glob|windowsPath)$": {"$ref": "#/$defs/patternChoice"},
+        "\\|(?:lt|lte|gt|gte)$": {"$ref": "#/$defs/numberChoice"},
+        "\\|command(?:Term|Switch)$": {"$ref": "#/$defs/termChoice"}
+      }
+    },
+    "predicate": {
+      "type": "object",
+      "required": ["field", "op"],
+      "additionalProperties": false,
+      "properties": {
+        "field": {"$ref": "#/$defs/field"},
+        "op": {
+          "enum": [
+            "equals",
+            "startsWith",
+            "endsWith",
+            "contains",
+            "regex",
+            "glob",
+            "windowsPath",
+            "lt",
+            "lte",
+            "gt",
+            "gte",
+            "commandTerm",
+            "commandSwitch"
+          ]
+        },
+        "value": {"$ref": "#/$defs/choice"},
+        "list": {"$ref": "#/$defs/identifier"},
+        "caseSensitive": {"type": "boolean"}
+      },
+      "oneOf": [{"required": ["value"]}, {"required": ["list"]}],
+      "allOf": [
+        {
+          "if": {"properties": {"op": {"const": "windowsPath"}}},
+          "then": {"properties": {"field": {"enum": ["path", "oldPath", "imagePath"]}, "value": {"$ref": "#/$defs/patternChoice"}}}
+        },
+        {
+          "if": {"properties": {"op": {"enum": ["regex", "glob"]}}},
+          "then": {"properties": {"value": {"$ref": "#/$defs/patternChoice"}}}
+        },
+        {
+          "if": {"properties": {"op": {"enum": ["lt", "lte", "gt", "gte"]}}},
+          "then": {"properties": {"value": {"$ref": "#/$defs/numberChoice"}, "field": {"enum": ["port", "bytesSent", "sizeBytes", "nameLength", "oldNameLength", "commandLength", "integrityLevel", "imageFolder", "registryNumber", "registryType", "dataBytes"]}, "caseSensitive": false}}
+        },
+        {
+          "if": {"properties": {"op": {"enum": ["commandTerm", "commandSwitch"]}}},
+          "then": {"properties": {"value": {"$ref": "#/$defs/termChoice"}, "field": {"const": "commandLine"}}}
+        }
+      ]
+    },
+    "exclusion": {
+      "allOf": [{"$ref": "#/$defs/expression"}, {"$ref": "#/$defs/noCommandTerms"}]
+    },
+    "noCommandTerms": {
+      "propertyNames": {"not": {"pattern": "\\|command(?:Term|Switch)$"}},
+      "properties": {
+        "op": {"not": {"enum": ["commandTerm", "commandSwitch"]}},
+        "not": {"$ref": "#/$defs/noCommandTerms"},
+        "all": {"items": {"$ref": "#/$defs/noCommandTerms"}},
+        "any": {"items": {"$ref": "#/$defs/noCommandTerms"}}
+      }
+    },
+    "expression": {
+      "description": "Missing evidence stays unknown through negation. Maps are conjunctions. Arrays of values are alternatives.",
+      "oneOf": [
+        {"$ref": "#/$defs/map"},
+        {"$ref": "#/$defs/predicate"},
+        {
+          "type": "object",
+          "required": ["all"],
+          "additionalProperties": false,
+          "properties": {"all": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"$ref": "#/$defs/expression"}}}
+        },
+        {
+          "type": "object",
+          "required": ["any"],
+          "additionalProperties": false,
+          "properties": {"any": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"$ref": "#/$defs/expression"}}}
+        },
+        {
+          "type": "object",
+          "required": ["not"],
+          "additionalProperties": false,
+          "properties": {"not": {"$ref": "#/$defs/exclusion"}}
+        }
+      ]
+    },
+    "after": {
+      "type": "object",
+      "required": ["event", "where"],
+      "additionalProperties": false,
+      "properties": {"event": {"$ref": "#/$defs/event"}, "where": {"$ref": "#/$defs/expression"}}
+    },
+    "step": {
+      "type": "object",
+      "required": ["event", "where"],
+      "additionalProperties": false,
+      "properties": {
+        "event": {"$ref": "#/$defs/event"},
+        "where": {"$ref": "#/$defs/expression"},
+        "except": {"$ref": "#/$defs/exclusion"},
+        "relation": {"enum": ["sameProcess", "child", "descendant", "parent", "ancestor", "anyProcess"]},
+        "sameArtifact": {"type": "boolean"}
+      },
+      "allOf": [
+        {
+          "if": {"required": ["relation"], "properties": {"relation": {"const": "anyProcess"}}},
+          "then": {"required": ["sameArtifact"], "properties": {"sameArtifact": {"const": true}}}
+        },
+        {
+          "if": {"required": ["sameArtifact"], "properties": {"sameArtifact": {"const": true}}},
+          "then": {
+            "properties": {
+              "event": {
+                "enum": [
+                  "file.read",
+                  "file.write",
+                  "file.create",
+                  "file.delete",
+                  "file.rename",
+                  "process.start",
+                  "module.load",
+                  "script.observe"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "sequence": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 8,
+      "items": {"$ref": "#/$defs/step"},
+      "prefixItems": [{"$ref": "#/$defs/step", "properties": {"relation": false, "sameArtifact": false}}]
+    },
+    "edge": {
+      "type": "object",
+      "required": ["parent", "child", "relation"],
+      "additionalProperties": false,
+      "properties": {
+        "parent": {"type": "integer", "minimum": 0, "maximum": 7},
+        "child": {"type": "integer", "minimum": 0, "maximum": 7},
+        "relation": {"enum": ["child", "descendant"]},
+        "distance": {"type": "integer", "minimum": 1, "maximum": 8}
+      },
+      "if": {"required": ["distance"]},
+      "then": {"properties": {"relation": {"const": "descendant"}}}
+    },
+    "graph": {
+      "type": "object",
+      "required": ["nodes", "edges"],
+      "additionalProperties": false,
+      "properties": {
+        "nodes": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "required": ["where"],
+            "additionalProperties": false,
+            "properties": {"where": {"$ref": "#/$defs/expression"}, "except": {"$ref": "#/$defs/exclusion"}}
+          }
+        },
+        "edges": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 16,
+          "items": {"$ref": "#/$defs/edge"},
+          "uniqueItems": true
+        },
+        "distinctOnly": {"type": "boolean"}
+      },
+      "if": {"required": ["distinctOnly"], "properties": {"distinctOnly": {"const": true}}},
+      "else": {"properties": {"edges": {"minItems": 1}}}
+    },
+    "activityGraph": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["identity", "actions"],
+      "properties": {
+        "identity": {"enum": ["path", "version"]},
+        "edges": {"type": "array", "maxItems": 16, "uniqueItems": true, "items": {"$ref": "#/$defs/edge"}},
+        "actions": {
+          "type": "array", "minItems": 2, "maxItems": 16,
+          "prefixItems": [{"$ref": "#/$defs/action", "properties": {"after": false}}],
+          "items": {"$ref": "#/$defs/action"}
+        }
+      }
+    },
+    "action": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event", "actor", "artifact", "where"],
+      "properties": {
+        "event": {"enum": ["process.start", "file.create", "file.read", "file.write", "file.rename",
+          "file.delete", "module.load", "script.observe"]},
+        "actor": {"type": "integer", "minimum": 0, "maximum": 7},
+        "artifact": {"type": "integer", "minimum": 0, "maximum": 7},
+        "where": {"$ref": "#/$defs/expression"},
+        "except": {"$ref": "#/$defs/exclusion"},
+        "after": {"type": "array", "minItems": 1, "maxItems": 15, "uniqueItems": true,
+          "items": {"type": "integer", "minimum": 0, "maximum": 14}}
+      }
+    },
+    "fileRate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["activity", "extensions", "tier", "count", "withinMilliseconds"],
+      "properties": {
+        "activity": {"enum": ["create", "write", "rename", "innerExtension", "suffixAppended"]},
+        "extensions": {"$ref": "#/$defs/identifier"},
+        "tier": {"type": "integer", "minimum": 0, "maximum": 255},
+        "count": {"type": "integer", "minimum": 1, "maximum": 1000000},
+        "withinMilliseconds": {"type": "integer", "minimum": 1, "maximum": 86400000}
+      }
+    },
+    "rule": {
+      "type": "object",
+      "required": ["id", "title"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"$ref": "#/$defs/identifier"},
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "pattern": "\\S",
+          "not": {"pattern": "[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]"}
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "pattern": "\\S",
+          "not": {"pattern": "[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]"}
+        },
+        "group": {"$ref": "#/$defs/identifier"},
+        "groupTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "pattern": "\\S",
+          "not": {"pattern": "[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]"}
+        },
+        "severity": {"enum": ["info", "suspicious", "malicious"], "default": "info"},
+        "enabled": {"type": "boolean", "default": true},
+        "event": {"$ref": "#/$defs/event"},
+        "where": {"$ref": "#/$defs/expression"},
+        "except": {"$ref": "#/$defs/exclusion"},
+        "after": {"$ref": "#/$defs/after"},
+        "count": {"type": "integer", "minimum": 2, "maximum": 256},
+        "withinSeconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+        "distinctBy": {"$ref": "#/$defs/field"},
+        "sequence": {"$ref": "#/$defs/sequence"},
+        "graph": {"$ref": "#/$defs/graph"},
+        "activityGraph": {"$ref": "#/$defs/activityGraph"},
+        "fileRate": {"$ref": "#/$defs/fileRate"}
+      },
+      "if": {"required": ["activityGraph"]},
+      "then": {"properties": {"event": false, "sequence": false, "graph": false, "fileRate": false}},
+      "dependentRequired": {"group": ["groupTitle"], "groupTitle": ["group"]},
+      "oneOf": [
+        {
+          "required": ["activityGraph", "withinSeconds"],
+          "properties": {
+            "fileRate": false, "event": false, "where": false, "except": false, "count": false,
+            "after": false, "distinctBy": false, "sequence": false, "graph": false
+          },
+          "if": {"properties": {"activityGraph": {"properties": {"identity": {"const": "path"}}}}},
+          "then": {"properties": {"severity": {"enum": ["info", "suspicious"]}}}
+        },
+        {
+          "required": ["fileRate"],
+          "properties": {
+            "event": false, "where": false, "except": false, "count": false, "after": false,
+            "distinctBy": false, "sequence": false, "graph": false, "withinSeconds": false
+          }
+        },
+        {
+          "required": ["event", "where"],
+          "properties": {
+            "fileRate": false,
+            "count": false,
+            "after": false,
+            "withinSeconds": false,
+            "distinctBy": false,
+            "sequence": false,
+            "graph": false
+          }
+        },
+        {
+          "required": ["event", "where", "count", "withinSeconds"],
+          "properties": {"fileRate": false, "after": false, "sequence": false, "graph": false}
+        },
+        {
+          "required": ["event", "where", "after", "withinSeconds"],
+          "properties": {"fileRate": false, "count": false, "distinctBy": false, "sequence": false, "graph": false}
+        },
+        {
+          "required": ["sequence", "withinSeconds"],
+          "properties": {
+            "fileRate": false,
+            "event": false,
+            "where": false,
+            "except": false,
+            "count": false,
+            "after": false,
+            "distinctBy": false,
+            "graph": false
+          }
+        },
+        {
+          "required": ["graph", "withinSeconds"],
+          "properties": {
+            "fileRate": false,
+            "event": false,
+            "where": false,
+            "except": false,
+            "count": false,
+            "after": false,
+            "distinctBy": false,
+            "sequence": false
+          }
+        }
+      ]
+    }
+  }
+}

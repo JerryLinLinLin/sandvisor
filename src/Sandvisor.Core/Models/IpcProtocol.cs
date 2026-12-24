@@ -556,7 +556,9 @@ public sealed record GuestControlRequest(
     GuestWinGetBootstrapRequest? WinGetBootstrap = null,
     GuestSoftwareOpRequest? SoftwareOp = null,
     GuestSoftwareScanRequest? SoftwareScan = null,
-    GuiCommandRequest? GuiCommand = null);
+    GuiCommandRequest? GuiCommand = null,
+    bool? CaptureFileReads = null,
+    bool? ObserveEventLogAccess = null);
 
 public sealed record GuestControlResponse(
     string RequestId,

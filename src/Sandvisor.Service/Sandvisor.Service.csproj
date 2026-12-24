@@ -7,6 +7,13 @@
     <RootNamespace>Sandvisor.Service</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Include="Detection\Rules\Sandvisor.Community.json;Detection\Rules\Sandvisor.System.json;Detection\Rules\Sandvisor.Monitoring.json"
+                      LogicalName="%(Filename)%(Extension)" />
+    <None Update="Detection\Rules\Sandvisor.Community.json;Detection\Rules\Sandvisor.System.json;Detection\Rules\Sandvisor.Monitoring.json;Detection\Rules\Sandvisor.OpenRules.md"
+          TargetPath="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Sandvisor.Matcher\Sandvisor.Matcher.csproj" />
     <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="5" />
   </ItemGroup>
   <ItemGroup>

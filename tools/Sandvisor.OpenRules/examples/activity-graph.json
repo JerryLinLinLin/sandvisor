@@ -1,0 +1,35 @@
+{
+  "version": 2,
+  "rules": [
+    {
+      "id": "example.reports",
+      "title": "Two generated reports read by a child viewer",
+      "description": "The viewer read both recorded file versions after its parent wrote them.",
+      "withinSeconds": 60,
+      "activityGraph": {
+        "identity": "version",
+        "actions": [
+          { "event": "file.write", "actor": 0, "artifact": 0, "where": { "fileName": "one.txt" } },
+          { "event": "file.write", "actor": 0, "artifact": 1, "where": { "fileName": "two.txt" } },
+          { "event": "file.read", "actor": 1, "artifact": 0, "where": { "process": "Viewer.exe" }, "after": [0] },
+          { "event": "file.read", "actor": 1, "artifact": 1, "where": { "process": "Viewer.exe" }, "after": [1, 2] }
+        ],
+        "edges": [{ "parent": 0, "child": 1, "relation": "child" }]
+      }
+    },
+    {
+      "id": "example.launch",
+      "title": "Child image path matches a file creation",
+      "description": "The parent created a file at the path of a later child image. File contents could have changed.",
+      "withinSeconds": 30,
+      "activityGraph": {
+        "identity": "path",
+        "actions": [
+          { "event": "file.create", "actor": 0, "artifact": 0, "where": { "extension": "exe" } },
+          { "event": "process.start", "actor": 1, "artifact": 0, "where": { "process": "Viewer.exe" }, "after": [0] }
+        ],
+        "edges": [{ "parent": 0, "child": 1, "relation": "child" }]
+      }
+    }
+  ]
+}

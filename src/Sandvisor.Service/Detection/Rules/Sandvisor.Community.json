@@ -1,0 +1,1570 @@
+{
+  "version": 2,
+  "lists": {
+    "scriptHosts": [
+      "wscript.exe",
+      "cscript.exe",
+      "mshta.exe"
+    ],
+    "shells": [
+      "powershell.exe",
+      "pwsh.exe",
+      "cmd.exe"
+    ]
+  },
+  "rules": [
+    {
+      "id": "Behmon.A.settingshandler.delegate",
+      "title": "Per-user settings command handler changed",
+      "description": "Flags a per-user settings handler write that may redirect a subsequent launch.",
+      "group": "Behmon.A.settingshandler",
+      "groupTitle": "Behmon.A.settingshandler — Per-user settings command handler changed",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKCU\\Software\\Classes\\ms-settings\\shell\\open\\command",
+        "value": "DelegateExecute"
+      }
+    },
+    {
+      "id": "Behmon.A.accounthive.write",
+      "title": "System account hive write requested",
+      "description": "Flags a write request at a standard Windows account database path. The drive may hold another installation.",
+      "group": "Behmon.A.accounthive",
+      "groupTitle": "Behmon.A.accounthive — System account hive write requested",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "file.write",
+      "where": {
+        "path|windowsPath": "?:\\Windows\\System32\\config\\SAM"
+      }
+    },
+    {
+      "id": "Behmon.A.moduleinjection.launch",
+      "title": "Application virtualization utility with injection arguments",
+      "description": "Flags a virtualization utility launch with module or injection arguments, which alone cannot confirm code execution.",
+      "group": "Behmon.A.moduleinjection",
+      "groupTitle": "Behmon.A.moduleinjection — Application virtualization utility with injection arguments",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process": "mavinject.exe",
+        "commandLine|contains": [
+          " /injectrunning",
+          " /hmodule"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.attachments.policy",
+      "title": "Attachment handling policy",
+      "description": "Tracks writes to the policy that controls whether downloaded attachments retain zone information.",
+      "group": "Behmon.A.attachments",
+      "groupTitle": "Behmon.A.attachments — Attachment handling policy",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": "\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Attachments",
+        "value|equals": "SaveZoneInformation"
+      }
+    },
+    {
+      "id": "Behmon.A.attachments.redirected",
+      "title": "Attachment handling policy",
+      "description": "Tracks writes to the policy that controls whether downloaded attachments retain zone information.",
+      "group": "Behmon.A.attachments",
+      "groupTitle": "Behmon.A.attachments — Attachment handling policy",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": "\\Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Policies\\Attachments",
+        "value|equals": "SaveZoneInformation"
+      }
+    },
+    {
+      "id": "Behmon.A.softwarepolicy.create",
+      "title": "Software restriction policy",
+      "description": "Tracks creation of a registry subkey under software restriction paths.",
+      "group": "Behmon.A.softwarepolicy",
+      "groupTitle": "Behmon.A.softwarepolicy — Software restriction policy",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.createKey",
+      "where": {
+        "key|contains": "\\Policies\\Microsoft\\Windows\\Safer\\CodeIdentifiers\\0\\Paths\\"
+      }
+    },
+    {
+      "id": "Behmon.A.softwarepolicy.subkey",
+      "title": "Software restriction policy",
+      "description": "Tracks a value written to a subkey under software restriction paths.",
+      "group": "Behmon.A.softwarepolicy",
+      "groupTitle": "Behmon.A.softwarepolicy — Software restriction policy",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|contains": "\\Policies\\Microsoft\\Windows\\Safer\\CodeIdentifiers\\0\\Paths\\"
+      }
+    },
+    {
+      "id": "Behmon.A.softwarepolicy.root",
+      "title": "Software restriction policy",
+      "description": "Tracks a value written directly to the registry key for software restriction paths.",
+      "group": "Behmon.A.softwarepolicy",
+      "groupTitle": "Behmon.A.softwarepolicy — Software restriction policy",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": "\\Policies\\Microsoft\\Windows\\Safer\\CodeIdentifiers\\0\\Paths"
+      }
+    },
+    {
+      "id": "Behmon.A.browserhelper.create",
+      "title": "Browser helper registration",
+      "description": "Tracks creation of a registry subkey under browser helper registrations.",
+      "group": "Behmon.A.browserhelper",
+      "groupTitle": "Behmon.A.browserhelper — Browser helper registration",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.createKey",
+      "where": {
+        "key|contains": [
+          "\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects\\",
+          "\\SOFTWARE\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects\\"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.browserhelper.subkey",
+      "title": "Browser helper registration",
+      "description": "Tracks a value written to a subkey under browser helper registrations.",
+      "group": "Behmon.A.browserhelper",
+      "groupTitle": "Behmon.A.browserhelper — Browser helper registration",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|contains": [
+          "\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects\\",
+          "\\SOFTWARE\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects\\"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.browserhelper.root",
+      "title": "Browser helper registration",
+      "description": "Tracks a value written directly to the registry key for browser helper registrations.",
+      "group": "Behmon.A.browserhelper",
+      "groupTitle": "Behmon.A.browserhelper — Browser helper registration",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": [
+          "\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects",
+          "\\SOFTWARE\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.commandurl.mention",
+      "title": "URL in a command",
+      "description": "Records an HTTP or HTTPS reference in a shell, installer or script command line without assuming a connection.",
+      "group": "Behmon.A.commandurl",
+      "groupTitle": "Behmon.A.commandurl — URL in a command",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process": [
+          "cmd.exe",
+          "cscript.exe",
+          "mshta.exe",
+          "powershell.exe",
+          "wscript.exe",
+          "msiexec.exe"
+        ],
+        "commandLine|contains": [
+          "http://",
+          "https://"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.reversedurl.mention",
+      "title": "Reversed URL fragment",
+      "description": "Identifies a reversed web address prefix in shell, installer or script arguments.",
+      "group": "Behmon.A.reversedurl",
+      "groupTitle": "Behmon.A.reversedurl — Reversed URL fragment",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process": [
+          "cmd.exe",
+          "cscript.exe",
+          "mshta.exe",
+          "powershell.exe",
+          "wscript.exe",
+          "msiexec.exe"
+        ],
+        "commandLine|contains": [
+          "//:ptth",
+          "//:sptth"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.identity.query",
+      "title": "Current user query",
+      "description": "Records the launch of a utility that reports the current user and security context.",
+      "group": "Behmon.A.identity",
+      "groupTitle": "Behmon.A.identity — Current user query",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process": [
+          "whoami.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.accounts.command",
+      "title": "Account management command",
+      "description": "Records an account management command that mentions a user or group.",
+      "group": "Behmon.A.accounts",
+      "groupTitle": "Behmon.A.accounts — Account management command",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process": "net.exe",
+        "commandLine|contains": [
+          " localgroup",
+          " group",
+          " user"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.networkdiscovery.utility",
+      "title": "Network discovery utility",
+      "description": "A network configuration or routing utility was launched. Its arguments may describe an ordinary connectivity check.",
+      "group": "Behmon.A.networkdiscovery",
+      "groupTitle": "Behmon.A.networkdiscovery — Network discovery utility",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process": [
+          "ipconfig.exe",
+          "route.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.networkdiscovery.wireless",
+      "title": "Network discovery utility",
+      "description": "Records a command to list wireless networks or profiles.",
+      "group": "Behmon.A.networkdiscovery",
+      "groupTitle": "Behmon.A.networkdiscovery — Network discovery utility",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process": "netsh.exe",
+        "commandLine|contains": [
+          " wlan show networks",
+          " wlan show profile"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.networkdiscovery.shares",
+      "title": "Network discovery utility",
+      "description": "Records a request to view network computers or shares.",
+      "group": "Behmon.A.networkdiscovery",
+      "groupTitle": "Behmon.A.networkdiscovery — Network discovery utility",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process": "net.exe",
+        "commandLine|contains": " view"
+      }
+    },
+    {
+      "id": "Behmon.A.systeminfo.shell",
+      "title": "Shell system query",
+      "description": "Identifies a shell command that mentions a computer or host information query.",
+      "group": "Behmon.A.systeminfo",
+      "groupTitle": "Behmon.A.systeminfo — Shell system query",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "commandLine|contains": [
+          "Get-Host",
+          "Get-ComputerInfo"
+        ],
+        "process": [
+          "powershell.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.ipconfig.shell",
+      "title": "Shell network query",
+      "description": "Identifies a shell command that mentions an IP configuration or address query.",
+      "group": "Behmon.A.ipconfig",
+      "groupTitle": "Behmon.A.ipconfig — Shell network query",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "commandLine|contains": [
+          "Get-NetIPConfiguration",
+          "Get-NetIPAddress"
+        ],
+        "process": [
+          "powershell.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.sessions.query",
+      "title": "Logged-in user query",
+      "description": "Records the launch of a utility that lists logged-in user sessions.",
+      "group": "Behmon.A.sessions",
+      "groupTitle": "Behmon.A.sessions — Logged-in user query",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process": [
+          "quser.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.vault.list",
+      "title": "Vault listing command",
+      "description": "Identifies a command to list credential vaults or their entries without inferring access to secrets.",
+      "group": "Behmon.A.vault",
+      "groupTitle": "Behmon.A.vault — Vault listing command",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process": "vaultcmd.exe",
+        "commandLine|contains": " /list"
+      }
+    },
+    {
+      "id": "Behmon.A.credentialstore.read",
+      "title": "Credential store file path",
+      "description": "Records a request to read the local account database or a standard backup copy.",
+      "group": "Behmon.A.credentialstore",
+      "groupTitle": "Behmon.A.credentialstore — Credential store file path",
+      "severity": "info",
+      "enabled": true,
+      "event": "file.read",
+      "where": {
+        "path|windowsPath": [
+          "?:\\Windows\\repair\\SAM",
+          "?:\\Windows\\System32\\config\\RegBack\\SAM",
+          "?:\\Windows\\System32\\config\\SAM"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.credentialstore.write",
+      "title": "Credential store file path",
+      "description": "A process requested a write to a standard backup copy of the local account database.",
+      "group": "Behmon.A.credentialstore",
+      "groupTitle": "Behmon.A.credentialstore — Credential store file path",
+      "severity": "info",
+      "enabled": true,
+      "event": "file.write",
+      "where": {
+        "path|windowsPath": [
+          "?:\\Windows\\repair\\SAM",
+          "?:\\Windows\\System32\\config\\RegBack\\SAM"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.backup.disk",
+      "title": "Backup settings",
+      "description": "Tracks a backup policy write affecting disk destinations without assuming the new setting disabled it.",
+      "group": "Behmon.A.backup",
+      "groupTitle": "Behmon.A.backup — Backup settings",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": "\\Software\\Policies\\Microsoft\\Windows\\Backup\\Client",
+        "value|equals": "DisableBackupToDisk"
+      }
+    },
+    {
+      "id": "Behmon.A.backup.network",
+      "title": "Backup settings",
+      "description": "Tracks a backup policy write affecting network destinations without assuming the new setting disabled it.",
+      "group": "Behmon.A.backup",
+      "groupTitle": "Behmon.A.backup — Backup settings",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": "\\Software\\Policies\\Microsoft\\Windows\\Backup\\Client",
+        "value|equals": "DisableBackupToNetwork"
+      }
+    },
+    {
+      "id": "Behmon.A.backup.optical",
+      "title": "Backup settings",
+      "description": "Tracks a backup policy write affecting optical destinations without assuming the new setting disabled it.",
+      "group": "Behmon.A.backup",
+      "groupTitle": "Behmon.A.backup — Backup settings",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": "\\Software\\Policies\\Microsoft\\Windows\\Backup\\Client",
+        "value|equals": "DisableBackupToOptical"
+      }
+    },
+    {
+      "id": "Behmon.A.backup.launcher",
+      "title": "Backup settings",
+      "description": "Tracks a backup policy write affecting the backup launcher without assuming the new setting disabled it.",
+      "group": "Behmon.A.backup",
+      "groupTitle": "Behmon.A.backup — Backup settings",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": "\\Software\\Policies\\Microsoft\\Windows\\Backup\\Client",
+        "value|equals": "DisableBackupLauncher"
+      }
+    },
+    {
+      "id": "Behmon.A.backup.restore-ui",
+      "title": "Backup settings",
+      "description": "Tracks a backup policy write affecting the restore interface without assuming the new setting disabled it.",
+      "group": "Behmon.A.backup",
+      "groupTitle": "Behmon.A.backup — Backup settings",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": "\\Software\\Policies\\Microsoft\\Windows\\Backup\\Client",
+        "value|equals": "DisableRestoreUI"
+      }
+    },
+    {
+      "id": "Behmon.A.backup.backup-ui",
+      "title": "Backup settings",
+      "description": "Tracks a backup policy write affecting the backup interface without assuming the new setting disabled it.",
+      "group": "Behmon.A.backup",
+      "groupTitle": "Behmon.A.backup — Backup settings",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": "\\Software\\Policies\\Microsoft\\Windows\\Backup\\Client",
+        "value|equals": "DisableBackupUI"
+      }
+    },
+    {
+      "id": "Behmon.A.backup.system-ui",
+      "title": "Backup settings",
+      "description": "Tracks a backup policy write affecting the system image interface without assuming the new setting disabled it.",
+      "group": "Behmon.A.backup",
+      "groupTitle": "Behmon.A.backup — Backup settings",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": "\\Software\\Policies\\Microsoft\\Windows\\Backup\\Client",
+        "value|equals": "DisableSystemBackupUI"
+      }
+    },
+    {
+      "id": "Behmon.A.backup.disk-policy",
+      "title": "Backup settings",
+      "description": "Tracks a backup policy write affecting disk backups without assuming the new setting disabled it.",
+      "group": "Behmon.A.backup",
+      "groupTitle": "Behmon.A.backup — Backup settings",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": "\\Software\\Policies\\Microsoft\\Windows\\Backup\\Client",
+        "value|equals": "NoBackupToDisk"
+      }
+    },
+    {
+      "id": "Behmon.A.backup.network-policy",
+      "title": "Backup settings",
+      "description": "Tracks a backup policy write affecting network backups without assuming the new setting disabled it.",
+      "group": "Behmon.A.backup",
+      "groupTitle": "Behmon.A.backup — Backup settings",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": "\\Software\\Policies\\Microsoft\\Windows\\Backup\\Client",
+        "value|equals": "NoBackupToNetwork"
+      }
+    },
+    {
+      "id": "Behmon.A.backup.optical-policy",
+      "title": "Backup settings",
+      "description": "Tracks a backup policy write affecting optical backups without assuming the new setting disabled it.",
+      "group": "Behmon.A.backup",
+      "groupTitle": "Behmon.A.backup — Backup settings",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": "\\Software\\Policies\\Microsoft\\Windows\\Backup\\Client",
+        "value|equals": "NoBackupToOptical"
+      }
+    },
+    {
+      "id": "Behmon.A.backup.run-now",
+      "title": "Backup settings",
+      "description": "Tracks a backup policy write affecting on-demand backups without assuming the new setting disabled it.",
+      "group": "Behmon.A.backup",
+      "groupTitle": "Behmon.A.backup — Backup settings",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": "\\Software\\Policies\\Microsoft\\Windows\\Backup\\Client",
+        "value|equals": "NoRunNowBackup"
+      }
+    },
+    {
+      "id": "Behmon.A.recovery.setup",
+      "title": "Recovery settings",
+      "description": "Tracks a value write affecting setup of the operating system recovery environment.",
+      "group": "Behmon.A.recovery",
+      "groupTitle": "Behmon.A.recovery — Recovery settings",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\WinRE",
+        "value|equals": "DisableSetup"
+      }
+    },
+    {
+      "id": "Behmon.A.archivelibrary.launch",
+      "title": "Library command with archive path",
+      "description": "Records a library utility launch whose arguments mention a path under an archive or disk image.",
+      "group": "Behmon.A.archivelibrary",
+      "groupTitle": "Behmon.A.archivelibrary — Library command with archive path",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "commandLine|contains": [
+          ".iso\\",
+          ".img\\",
+          ".zip\\"
+        ],
+        "process": [
+          "rundll32.exe",
+          "regsvr32.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.archivescript.launch",
+      "title": "Script command with archive path",
+      "description": "Records a script host launch whose arguments mention a path under an archive or disk image.",
+      "group": "Behmon.A.archivescript",
+      "groupTitle": "Behmon.A.archivescript — Script command with archive path",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "commandLine|contains": [
+          ".iso\\",
+          ".img\\",
+          ".zip\\"
+        ],
+        "process": [
+          "wscript.exe",
+          "cscript.exe",
+          "mshta.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.devicecredentials.mention",
+      "title": "Device credential utility text",
+      "description": "Identifies a shell command that mentions the device credential deployment utility.",
+      "group": "Behmon.A.devicecredentials",
+      "groupTitle": "Behmon.A.devicecredentials — Device credential utility text",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "commandLine|contains": "devicecredentialdeployment",
+        "process": [
+          "cmd.exe",
+          "powershell.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.console.command",
+      "title": "Console child command",
+      "description": "Records console host arguments that mention another interpreter or client without assuming it started.",
+      "group": "Behmon.A.console",
+      "groupTitle": "Behmon.A.console — Console child command",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "commandLine|contains": [
+          "cmd /c",
+          "powershell",
+          "script",
+          "mshta",
+          "curl"
+        ],
+        "process": [
+          "conhost.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.compatibility.launch",
+      "title": "Compatibility assistant command",
+      "description": "Identifies an application launch argument in a compatibility assistant command.",
+      "group": "Behmon.A.compatibility",
+      "groupTitle": "Behmon.A.compatibility — Compatibility assistant command",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "commandLine|contains": "-a",
+        "process": [
+          "pcalua.exe"
+        ]
+      },
+      "except": {
+        "commandLine|contains": [
+          "-d"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.securitycenter.shell",
+      "title": "Security center settings",
+      "description": "Tracks a write to the shell service object entry associated with security notifications.",
+      "group": "Behmon.A.securitycenter",
+      "groupTitle": "Behmon.A.securitycenter — Security center settings",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": "\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\explorer\\ShellServiceObjects",
+        "value|equals": "{FD6905CE-952F-41F1-9A6F-135D9C6622CC}"
+      }
+    },
+    {
+      "id": "Behmon.A.securitycenter.redirected",
+      "title": "Security center settings",
+      "description": "Tracks a write to the shell service object entry associated with security notifications.",
+      "group": "Behmon.A.securitycenter",
+      "groupTitle": "Behmon.A.securitycenter — Security center settings",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": "\\SOFTWARE\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\explorer\\ShellServiceObjects",
+        "value|equals": "{FD6905CE-952F-41F1-9A6F-135D9C6622CC}"
+      }
+    },
+    {
+      "id": "Behmon.A.consent.admin",
+      "title": "UAC prompt preferences",
+      "description": "Tracks a write to the elevation policy for administrator consent prompts.",
+      "group": "Behmon.A.consent",
+      "groupTitle": "Behmon.A.consent — UAC prompt preferences",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": "\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+        "value|equals": "ConsentPromptBehaviorAdmin"
+      }
+    },
+    {
+      "id": "Behmon.A.consent.admin-redirected",
+      "title": "UAC prompt preferences",
+      "description": "Tracks a write to the elevation policy for administrator consent prompts.",
+      "group": "Behmon.A.consent",
+      "groupTitle": "Behmon.A.consent — UAC prompt preferences",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": "\\SOFTWARE\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+        "value|equals": "ConsentPromptBehaviorAdmin"
+      }
+    },
+    {
+      "id": "Behmon.A.consent.user",
+      "title": "UAC prompt preferences",
+      "description": "Tracks a write to the elevation policy for standard user consent prompts.",
+      "group": "Behmon.A.consent",
+      "groupTitle": "Behmon.A.consent — UAC prompt preferences",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": "\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+        "value|equals": "ConsentPromptBehaviorUser"
+      }
+    },
+    {
+      "id": "Behmon.A.consent.user-redirected",
+      "title": "UAC prompt preferences",
+      "description": "Tracks a write to the elevation policy for standard user consent prompts.",
+      "group": "Behmon.A.consent",
+      "groupTitle": "Behmon.A.consent — UAC prompt preferences",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": "\\SOFTWARE\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+        "value|equals": "ConsentPromptBehaviorUser"
+      }
+    },
+    {
+      "id": "Behmon.A.consent.desktop",
+      "title": "UAC prompt preferences",
+      "description": "Tracks a write to the elevation policy for secure desktop prompts.",
+      "group": "Behmon.A.consent",
+      "groupTitle": "Behmon.A.consent — UAC prompt preferences",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": "\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+        "value|equals": "PromptOnSecureDesktop"
+      }
+    },
+    {
+      "id": "Behmon.A.consent.desktop-redirected",
+      "title": "UAC prompt preferences",
+      "description": "Tracks a write to the elevation policy for secure desktop prompts.",
+      "group": "Behmon.A.consent",
+      "groupTitle": "Behmon.A.consent — UAC prompt preferences",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": "\\SOFTWARE\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+        "value|equals": "PromptOnSecureDesktop"
+      }
+    },
+    {
+      "id": "Behmon.A.safemode.write",
+      "title": "Safe mode service key",
+      "description": "Tracks a value written under safe mode service configuration.",
+      "group": "Behmon.A.safemode",
+      "groupTitle": "Behmon.A.safemode — Safe mode service key",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|startsWith": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Minimal\\",
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Network\\",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\SafeBoot\\Minimal\\",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\SafeBoot\\Network\\",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\SafeBoot\\Minimal\\",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\SafeBoot\\Network\\"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.safemode.create",
+      "title": "Safe mode service key",
+      "description": "Tracks creation of a key under safe mode service configuration.",
+      "group": "Behmon.A.safemode",
+      "groupTitle": "Behmon.A.safemode — Safe mode service key",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.createKey",
+      "where": {
+        "key|startsWith": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Minimal\\",
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Network\\",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\SafeBoot\\Minimal\\",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\SafeBoot\\Network\\",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\SafeBoot\\Minimal\\",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\SafeBoot\\Network\\"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.imagedebugger.write",
+      "title": "Executable debugger setting written",
+      "description": "Identifies a debugger setting written for a particular executable.",
+      "group": "Behmon.A.imagedebugger",
+      "groupTitle": "Behmon.A.imagedebugger — Executable debugger setting written",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|startsWith": [
+          "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\",
+          "HKLM\\SOFTWARE\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\"
+        ],
+        "key|endsWith": ".exe",
+        "value": "Debugger"
+      }
+    },
+    {
+      "id": "Behmon.A.exitmonitor.write",
+      "title": "Silent process exit monitor setting written",
+      "description": "Identifies a setting that names a monitoring process for an executable exit.",
+      "group": "Behmon.A.exitmonitor",
+      "groupTitle": "Behmon.A.exitmonitor — Silent process exit monitor setting written",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|startsWith": [
+          "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\SilentProcessExit\\",
+          "HKLM\\SOFTWARE\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\SilentProcessExit\\"
+        ],
+        "key|endsWith": ".exe",
+        "value": "MonitorProcess"
+      }
+    },
+    {
+      "id": "Behmon.A.remotedesktop.session",
+      "title": "Remote desktop settings",
+      "description": "Tracks a remote desktop registry write affecting session limits per user.",
+      "group": "Behmon.A.remotedesktop",
+      "groupTitle": "Behmon.A.remotedesktop — Remote desktop settings",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": "\\Control\\Terminal Server",
+        "value|equals": "fSingleSessionPerUser"
+      }
+    },
+    {
+      "id": "Behmon.A.remotedesktop.connections",
+      "title": "Remote desktop settings",
+      "description": "Tracks a remote desktop registry write affecting connection policy.",
+      "group": "Behmon.A.remotedesktop",
+      "groupTitle": "Behmon.A.remotedesktop — Remote desktop settings",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": "\\Control\\Terminal Server",
+        "value|equals": "fDenyTSConnections"
+      }
+    },
+    {
+      "id": "Behmon.A.remotedesktop.assistance",
+      "title": "Remote desktop settings",
+      "description": "Tracks a remote desktop registry write affecting remote assistance.",
+      "group": "Behmon.A.remotedesktop",
+      "groupTitle": "Behmon.A.remotedesktop — Remote desktop settings",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": "\\Control\\Terminal Server",
+        "value|equals": "fAllowToGetHelp"
+      }
+    },
+    {
+      "id": "Behmon.A.shellhistory.mention",
+      "title": "Shell history preference command",
+      "description": "Records a shell command that mentions how command history is saved.",
+      "group": "Behmon.A.shellhistory",
+      "groupTitle": "Behmon.A.shellhistory — Shell history preference command",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "commandLine|contains": "historysavestyle",
+        "process": [
+          "powershell.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.safemoderemoval.key",
+      "title": "Safe mode service key deletion",
+      "description": "Tracks deletion of a registry key under safe mode service configuration.",
+      "group": "Behmon.A.safemoderemoval",
+      "groupTitle": "Behmon.A.safemoderemoval — Safe mode service key deletion",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.deleteKey",
+      "where": {
+        "key|startsWith": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Minimal\\",
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Network\\",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\SafeBoot\\Minimal\\",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\SafeBoot\\Network\\",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\SafeBoot\\Minimal\\",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\SafeBoot\\Network\\"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.processlist.shell",
+      "title": "Process list command",
+      "description": "Identifies a shell command that mentions listing processes.",
+      "group": "Behmon.A.processlist",
+      "groupTitle": "Behmon.A.processlist — Process list command",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process": [
+          "powershell.exe"
+        ],
+        "commandLine|contains": "get-process"
+      }
+    },
+    {
+      "id": "Behmon.A.processlist.utility",
+      "title": "Process list command",
+      "description": "Records the launch of a utility that lists running processes.",
+      "group": "Behmon.A.processlist",
+      "groupTitle": "Behmon.A.processlist — Process list command",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process": "tasklist.exe"
+      }
+    },
+    {
+      "id": "Behmon.A.management.system",
+      "title": "System management query",
+      "description": "Identifies a management command that mentions system, hardware, process or security information.",
+      "group": "Behmon.A.management",
+      "groupTitle": "Behmon.A.management — System management query",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "commandLine|contains": [
+          "antivirusproduct",
+          "baseboard",
+          "bios",
+          "computersystem",
+          "datafile",
+          "diskdrive",
+          "group",
+          "fsdir",
+          "logicaldisk",
+          "memcache",
+          "memorychip",
+          "nicconfig",
+          "nteventlog",
+          "onboarddevice",
+          "os get",
+          "process"
+        ],
+        "process": [
+          "wmic.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.management.software",
+      "title": "System management query",
+      "description": "Identifies a management command that mentions software, updates, services, drivers, startup entries or accounts.",
+      "group": "Behmon.A.management",
+      "groupTitle": "Behmon.A.management — System management query",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "commandLine|contains": [
+          " product",
+          "qfe",
+          "service",
+          "startup",
+          "sysdriver",
+          "useraccount"
+        ],
+        "process": [
+          "wmic.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.certificates.arguments",
+      "title": "Certificate utility arguments",
+      "description": "Identifies certificate utility arguments for URL caching, encoding, decoding or store changes.",
+      "group": "Behmon.A.certificates",
+      "groupTitle": "Behmon.A.certificates — Certificate utility arguments",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process": "certutil.exe",
+        "commandLine|contains": [
+          " -urlcache",
+          " -encode",
+          " -decode",
+          " -addstore"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.webadmin.launch",
+      "title": "Web server administration command",
+      "description": "Records the launch of a web server configuration utility.",
+      "group": "Behmon.A.webadmin",
+      "groupTitle": "Behmon.A.webadmin — Web server administration command",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process": [
+          "appcmd.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.fileencryption.utility",
+      "title": "File encryption utility command",
+      "description": "Records the launch of a file encryption utility without assuming encryption occurred.",
+      "group": "Behmon.A.fileencryption",
+      "groupTitle": "Behmon.A.fileencryption — File encryption utility command",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process": [
+          "cipher.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.directoryexport.launch",
+      "title": "Directory export utility",
+      "description": "Records the launch of a directory import or export utility.",
+      "group": "Behmon.A.directoryexport",
+      "groupTitle": "Behmon.A.directoryexport — Directory export utility",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process": [
+          "csvde.exe",
+          "ldifde.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.directoryquery.launch",
+      "title": "Directory service query",
+      "description": "Records the launch of a tool for querying directory service objects.",
+      "group": "Behmon.A.directoryquery",
+      "groupTitle": "Behmon.A.directoryquery — Directory service query",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process": [
+          "dsquery.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.databasetool.launch",
+      "title": "Database maintenance command",
+      "description": "Records the launch of a database maintenance utility.",
+      "group": "Behmon.A.databasetool",
+      "groupTitle": "Behmon.A.databasetool — Database maintenance command",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process": [
+          "esentutl.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.userlookup.launch",
+      "title": "User lookup utility",
+      "description": "Records the launch of a user information lookup utility.",
+      "group": "Behmon.A.userlookup",
+      "groupTitle": "Behmon.A.userlookup — User lookup utility",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process": [
+          "finger.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.domaindiagnostics.launch",
+      "title": "Domain diagnostic tool",
+      "description": "Records the launch of a domain diagnostic tool.",
+      "group": "Behmon.A.domaindiagnostics",
+      "groupTitle": "Behmon.A.domaindiagnostics — Domain diagnostic tool",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process": [
+          "nltest.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.directorydatabase.launch",
+      "title": "Directory database utility",
+      "description": "Records the launch of a directory database administration tool.",
+      "group": "Behmon.A.directorydatabase",
+      "groupTitle": "Behmon.A.directorydatabase — Directory database utility",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process": [
+          "ntdsutil.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.wmihost.launch",
+      "title": "WMI script host text",
+      "description": "Records the launch of a management script consumer host without assuming that a particular script ran.",
+      "group": "Behmon.A.wmihost",
+      "groupTitle": "Behmon.A.wmihost — WMI script host text",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process": [
+          "scrcons.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.remoteclient.launch",
+      "title": "Remote desktop process",
+      "description": "Records the launch of a remote desktop client or session utility.",
+      "group": "Behmon.A.remoteclient",
+      "groupTitle": "Behmon.A.remoteclient — Remote desktop process",
+      "severity": "info",
+      "enabled": false,
+      "event": "process.start",
+      "where": {
+        "process": [
+          "tscon.exe",
+          "mstsc.exe",
+          "qwinsta.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.webroot.write",
+      "title": "Web server file",
+      "description": "Tracks a write request in a web server content or service directory.",
+      "group": "Behmon.A.webroot",
+      "groupTitle": "Behmon.A.webroot — Web server file",
+      "severity": "info",
+      "enabled": false,
+      "event": "file.write",
+      "where": {
+        "path|windowsPath": [
+          "?:\\inetpub\\wwwroot\\**\\*",
+          "?:\\Windows\\System32\\inetsrv\\**\\*"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.webapplication.write",
+      "title": "Web application file extension",
+      "description": "Tracks a write request to a file with a server-side web application extension.",
+      "group": "Behmon.A.webapplication",
+      "groupTitle": "Behmon.A.webapplication — Web application file extension",
+      "severity": "info",
+      "enabled": false,
+      "event": "file.write",
+      "where": {
+        "path|endsWith": [
+          ".ashx",
+          ".aspx",
+          ".jsp",
+          ".jspx",
+          ".php"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.interpreter.launch",
+      "title": "Script interpreter command",
+      "description": "Records the launch of a shell or script interpreter.",
+      "group": "Behmon.A.interpreter",
+      "groupTitle": "Behmon.A.interpreter — Script interpreter command",
+      "severity": "info",
+      "enabled": false,
+      "event": "process.start",
+      "where": {
+        "process": [
+          "cscript.exe",
+          "powershell.exe",
+          "wscript.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.compiler.launch",
+      "title": "C sharp compiler invocation",
+      "description": "Records the launch of a C# compiler without assuming compilation succeeded.",
+      "group": "Behmon.A.compiler",
+      "groupTitle": "Behmon.A.compiler — C sharp compiler invocation",
+      "severity": "info",
+      "enabled": false,
+      "event": "process.start",
+      "where": {
+        "process": [
+          "csc.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.deployment.launch",
+      "title": "Application deployment tool",
+      "description": "Records the launch of an application deployment helper.",
+      "group": "Behmon.A.deployment",
+      "groupTitle": "Behmon.A.deployment — Application deployment tool",
+      "severity": "info",
+      "enabled": false,
+      "event": "process.start",
+      "where": {
+        "process": [
+          "dfsvc.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.httpclient.launch",
+      "title": "Command-line HTTP client",
+      "description": "Records the launch of a command-line transfer client without assuming any traffic.",
+      "group": "Behmon.A.httpclient",
+      "groupTitle": "Behmon.A.httpclient — Command-line HTTP client",
+      "severity": "info",
+      "enabled": false,
+      "event": "process.start",
+      "where": {
+        "process": [
+          "curl.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.consolemode.command",
+      "title": "Console mode setting",
+      "description": "Identifies a command that mentions console or device port configuration.",
+      "group": "Behmon.A.consolemode",
+      "groupTitle": "Behmon.A.consolemode — Console mode setting",
+      "severity": "info",
+      "enabled": false,
+      "event": "process.start",
+      "where": {
+        "process": "mode.com",
+        "commandLine|contains": [
+          " con ",
+          " lpt",
+          " com"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.filecopy.launch",
+      "title": "File copy utility",
+      "description": "Records the launch of a file copy utility.",
+      "group": "Behmon.A.filecopy",
+      "groupTitle": "Behmon.A.filecopy — File copy utility",
+      "severity": "info",
+      "enabled": false,
+      "event": "process.start",
+      "where": {
+        "process": [
+          "xcopy.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.environment.launch",
+      "title": "Environment variable utility",
+      "description": "Records the launch of a utility for setting persistent environment variables.",
+      "group": "Behmon.A.environment",
+      "groupTitle": "Behmon.A.environment — Environment variable utility",
+      "severity": "info",
+      "enabled": false,
+      "event": "process.start",
+      "where": {
+        "process": [
+          "setx.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.credentialcache.preview",
+      "title": "Credential caching value set to one",
+      "description": "Identifies a registry preview consistent with enabling legacy credential caching.",
+      "group": "Behmon.A.credentialcache",
+      "groupTitle": "Behmon.A.credentialcache — Credential caching value set to one",
+      "severity": "info",
+      "enabled": false,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\WDigest",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\SecurityProviders\\WDigest",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\SecurityProviders\\WDigest"
+        ],
+        "value": "UseLogonCredential",
+        "data": "0x00000001 (1)"
+      }
+    },
+    {
+      "id": "Behmon.A.systemrestore.preview",
+      "title": "System restore disable value set to one",
+      "description": "Identifies a registry preview consistent with disabling system restore.",
+      "group": "Behmon.A.systemrestore",
+      "groupTitle": "Behmon.A.systemrestore — System restore disable value set to one",
+      "severity": "info",
+      "enabled": false,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\SystemRestore"
+        ],
+        "value": "DisableSR",
+        "data": "0x00000001 (1)"
+      }
+    },
+    {
+      "id": "Behmon.A.elevation.preview",
+      "title": "UAC enable value set to zero",
+      "description": "Identifies a registry preview consistent with disabling user account control.",
+      "group": "Behmon.A.elevation",
+      "groupTitle": "Behmon.A.elevation — UAC enable value set to zero",
+      "severity": "info",
+      "enabled": false,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"
+        ],
+        "value": "EnableLUA",
+        "data": "0x00000000 (0)"
+      }
+    },
+    {
+      "id": "Behmon.A.scriptlogging.preview",
+      "title": "Script block logging enable value set to zero",
+      "description": "Identifies a registry preview consistent with disabling script block logging.",
+      "group": "Behmon.A.scriptlogging",
+      "groupTitle": "Behmon.A.scriptlogging — Script block logging enable value set to zero",
+      "severity": "info",
+      "enabled": false,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\Software\\Policies\\Microsoft\\Windows\\PowerShell\\ScriptBlockLogging"
+        ],
+        "value": "EnableScriptBlockLogging",
+        "data": "0x00000000 (0)"
+      }
+    },
+    {
+      "id": "Behmon.A.discovery.inventory",
+      "group": "Behmon.A.discovery",
+      "groupTitle": "Behmon.A.discovery — Identity and process inventory",
+      "title": "One interpreter launched both inventory tools",
+      "description": "A shell or script host and its direct children whoami.exe and tasklist.exe started within 30 seconds. System inventory scripts can produce this pattern.",
+      "severity": "info",
+      "enabled": true,
+      "graph": {
+        "nodes": [
+          {
+            "where": {
+              "any": [
+                {
+                  "field": "process",
+                  "op": "equals",
+                  "list": "scriptHosts"
+                },
+                {
+                  "field": "process",
+                  "op": "equals",
+                  "list": "shells"
+                }
+              ]
+            }
+          },
+          {
+            "where": {
+              "process": "whoami.exe"
+            }
+          },
+          {
+            "where": {
+              "process": "tasklist.exe"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "parent": 0,
+            "child": 1,
+            "relation": "child"
+          },
+          {
+            "parent": 0,
+            "child": 2,
+            "relation": "child"
+          }
+        ]
+      },
+      "withinSeconds": 30
+    },
+    {
+      "id": "Behmon.A.archivechild.temp",
+      "group": "Behmon.A.archivechild",
+      "groupTitle": "Behmon.A.archivechild — Archive path followed by a shell write",
+      "title": "Script host launched a shell that wrote to a temporary folder",
+      "description": "A script command named an archive path. Its child shell reported a positive-size write to a script or program in a user temporary folder. PowerShell policy test scripts are excluded. Check the file contents separately.",
+      "severity": "suspicious",
+      "enabled": true,
+      "sequence": [
+        {
+          "event": "process.start",
+          "where": {
+            "all": [
+              {
+                "field": "process",
+                "op": "equals",
+                "list": "scriptHosts"
+              },
+              {
+                "commandLine|contains": [
+                  ".zip\\",
+                  ".img\\",
+                  ".iso\\"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "event": "process.start",
+          "relation": "child",
+          "where": {
+            "field": "process",
+            "op": "equals",
+            "list": "shells"
+          }
+        },
+        {
+          "event": "file.write",
+          "where": {
+            "path|windowsPath": "?:\\Users\\*\\AppData\\Local\\Temp\\**\\*",
+            "extension": [
+              "exe",
+              "ps1",
+              "cmd",
+              "js",
+              "vbs"
+            ],
+            "sizeBytes|gt": "0"
+          },
+          "except": {
+            "fileName|startsWith": "__PSScriptPolicyTest_",
+            "extension": "ps1"
+          }
+        }
+      ],
+      "withinSeconds": 60
+    },
+    {
+      "id": "Behmon.A.staging.url",
+      "group": "Behmon.A.staging",
+      "groupTitle": "Behmon.A.staging — URL followed by a temporary executable write",
+      "title": "Interpreter mentioned a URL and wrote an executable path",
+      "description": "A script interpreter launched with a web address and reported a positive-size write to a temporary .exe path within two minutes. An installer can do this. The source of the bytes is unknown.",
+      "severity": "info",
+      "enabled": true,
+      "sequence": [
+        {
+          "event": "process.start",
+          "where": {
+            "all": [
+              {
+                "any": [
+                  {
+                    "field": "process",
+                    "op": "equals",
+                    "list": "scriptHosts"
+                  },
+                  {
+                    "field": "process",
+                    "op": "equals",
+                    "list": "shells"
+                  }
+                ]
+              },
+              {
+                "commandLine|contains": [
+                  "http://",
+                  "https://"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "event": "file.write",
+          "where": {
+            "path|windowsPath": "?:\\Users\\*\\AppData\\Local\\Temp\\**\\*",
+            "extension": "exe",
+            "sizeBytes|gt": "0"
+          }
+        }
+      ],
+      "withinSeconds": 120
+    }
+  ]
+}

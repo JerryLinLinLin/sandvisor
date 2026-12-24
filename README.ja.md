@@ -160,6 +160,7 @@ sandvisor skill install --detected
 
 ## ドキュメント
 
+- [オープンな動作ルール](src/Sandvisor.Service/Detection/Rules/Sandvisor.OpenRules.md) | [JSON 形式](tools/Sandvisor.OpenRules/FORMAT.md) | [繰り返しの検出を整理する方法](docs/behavior-noise-control.md)（英語）
 - [アーキテクチャ仕様（英語）](docs/architecture.md)：システム設計、仮想化隔離、ストレージ階層化、画面ストリーミング、動作監視の内部構造。
 - [機能一覧（英語）](docs/feature-list.md)：全機能カタログとエンドツーエンドの利用ワークフロー。
 - [開発・ビルドガイド（英語）](DEVELOPMENT.md)：ローカル環境構築、ソースからのビルド、テスト実行、インストーラー作成、UI 言語の追加方法。

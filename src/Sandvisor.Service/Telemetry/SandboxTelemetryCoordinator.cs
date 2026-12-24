@@ -84,6 +84,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
     private static readonly UTF8Encoding s_utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private readonly SandvisorConfigStore _configStore;
+    private readonly Detection.DetectionProfile _rules;
     private readonly GuestControlClient _guestControlClient;
     private readonly SandboxRuntimeCoordinator _runtime;
     private readonly VhdxOfflineDiffer _offlineDiffer;
@@ -121,6 +122,9 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         ArgumentNullException.ThrowIfNull(runtime);
 
         _configStore = configStore;
+        _rules = Detection.DetectionProfile.Load(configStore.DataRootPath);
+        guestControlClient.ObserveRuleFileReads = _rules.CaptureFileReads && _rules.Sources.Any(static s => s.Rules.UsesFileReads);
+        guestControlClient.ObserveRuleLogAccess = _rules.Sources.Any(static s => s.Rules.UsesDirectLogAccess);
         _guestControlClient = guestControlClient;
         _runtime = runtime;
         _offlineDiffer = offlineDiffer ?? new VhdxOfflineDiffer();
@@ -904,7 +908,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 GraphFiles: [],
                 GraphRegistry: [],
                 GraphNetwork: [],
-                AgentHealth: agentHealth);
+                AgentHealth: agentHealth,
+                BehaviorRules: _rules.EmptySummary());
         }
 
         return new IpcResponse(
@@ -1186,7 +1191,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     GraphProcesses: [],
                     GraphFiles: [],
                     GraphRegistry: [],
-                    GraphNetwork: []);
+                    GraphNetwork: [],
+                    BehaviorRules: _rules.EmptySummary());
 
             _activityLog?.Record(
                 ActivityCategory.Sandbox,
@@ -1895,7 +1901,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     string quarantinedPath = SandboxTelemetryDatabase.QuarantineDatabaseFiles(dbPath);
                     RecordTelemetryDatabaseQuarantined(trimmedId, fallbackName ?? trimmedId, dbPath, quarantinedPath, ex, knownOwnerSid);
 
-                    slot.Database = new SandboxTelemetryDatabase(trimmedId, fallbackName ?? trimmedId, dbPath, _logger);
+                    slot.Database = new SandboxTelemetryDatabase(trimmedId, fallbackName ?? trimmedId, dbPath, _logger, _rules);
                     result = action(slot.Database);
                     Volatile.Write(ref slot.LastAccessedTimestamp, Stopwatch.GetTimestamp());
                     if (!_runtime.IsRunning(trimmedId))
@@ -1917,13 +1923,13 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
     {
         try
         {
-            return new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath, _logger);
+            return new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath, _logger, _rules);
         }
         catch (SqliteException ex)
         {
             string quarantinedPath = SandboxTelemetryDatabase.QuarantineDatabaseFiles(dbPath);
             RecordTelemetryDatabaseQuarantined(sandboxId, sandboxName, dbPath, quarantinedPath, ex, ownerSid);
-            return new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath, _logger);
+            return new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath, _logger, _rules);
         }
     }
 

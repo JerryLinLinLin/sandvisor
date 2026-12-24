@@ -1,0 +1,2363 @@
+{
+  "version": 2,
+  "lists": {
+    "startupScripts": [
+      "bat",
+      "cmd",
+      "hta",
+      "js",
+      "jse",
+      "ps1",
+      "vbs",
+      "vbe",
+      "wsf",
+      "wsh"
+    ],
+    "userStartup": [
+      "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+      "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce"
+    ]
+  },
+  "rules": [
+    {
+      "id": "Behmon.B.autostart.run",
+      "group": "Behmon.B.autostart",
+      "groupTitle": "Behmon.B.autostart — Automatic startup changes",
+      "title": "Logon startup entry written",
+      "description": "A Run or RunOnce entry can start a program at logon, including during a legitimate installation.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+          "HKCU\\Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Run",
+          "HKCU\\Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+          "HKLM\\Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Run",
+          "HKLM\\Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\RunOnce"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.autostart.remove",
+      "group": "Behmon.B.autostart",
+      "groupTitle": "Behmon.B.autostart — Automatic startup changes",
+      "title": "Logon startup entry removed",
+      "description": "Removing a Run or RunOnce value changes an existing logon entry and may reflect normal cleanup.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.delete",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+          "HKCU\\Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Run",
+          "HKCU\\Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+          "HKLM\\Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Run",
+          "HKLM\\Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\RunOnce"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.autostart.extended",
+      "group": "Behmon.B.autostart",
+      "groupTitle": "Behmon.B.autostart — Automatic startup changes",
+      "title": "Extended startup entry written",
+      "description": "A process wrote to an extended or legacy startup key.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\RunEx",
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnceEx",
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\RunServices",
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\RunServicesOnce",
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\RunServicesEx",
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\RunServicesOnceEx",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\RunEx",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnceEx",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\RunServices",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\RunServicesOnce",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\RunServicesEx",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\RunServicesOnceEx"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.autostart.runonce-step",
+      "group": "Behmon.B.autostart",
+      "groupTitle": "Behmon.B.autostart — Automatic startup changes",
+      "title": "Startup sequence step written",
+      "description": "A value beneath RunOnceEx can register an additional installation or startup step.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|startsWith": [
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnceEx\\",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnceEx\\"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.autostart.policy",
+      "group": "Behmon.B.autostart",
+      "groupTitle": "Behmon.B.autostart — Automatic startup changes",
+      "title": "File manager startup policy written",
+      "description": "File manager policy can register a command that runs when a user signs in.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer\\Run",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer\\Run"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.autostart.command",
+      "group": "Behmon.B.autostart",
+      "groupTitle": "Behmon.B.autostart — Automatic startup changes",
+      "title": "Command processor startup value written",
+      "description": "The command processor can run an additional command when a shell starts.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Microsoft\\Command Processor",
+          "HKLM\\Software\\Microsoft\\Command Processor"
+        ],
+        "value": "AutoRun"
+      }
+    },
+    {
+      "id": "Behmon.B.autostart.legacy",
+      "group": "Behmon.B.autostart",
+      "groupTitle": "Behmon.B.autostart — Automatic startup changes",
+      "title": "Legacy startup value written",
+      "description": "Legacy Windows load and run settings may launch an application when a user signs in.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows",
+          "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows"
+        ],
+        "value": [
+          "Load",
+          "Run"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.autostart.terminal",
+      "group": "Behmon.B.autostart",
+      "groupTitle": "Behmon.B.autostart — Automatic startup changes",
+      "title": "Terminal Services startup entry written",
+      "description": "The write targets a startup entry under the Terminal Services install branch.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Terminal Server\\Install\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+          "HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Terminal Server\\Install\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+          "HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Terminal Server\\Install\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnceEx",
+          "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Terminal Server\\Install\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+          "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Terminal Server\\Install\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+          "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Terminal Server\\Install\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnceEx"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.autostart.active-setup",
+      "group": "Behmon.B.autostart",
+      "groupTitle": "Behmon.B.autostart — Automatic startup changes",
+      "title": "Per-user setup command written",
+      "description": "An Active Setup component can register a command to run while configuring a user profile.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|startsWith": [
+          "HKLM\\Software\\Microsoft\\Active Setup\\Installed Components\\",
+          "HKLM\\Software\\Wow6432Node\\Microsoft\\Active Setup\\Installed Components\\"
+        ],
+        "value": "StubPath"
+      }
+    },
+    {
+      "id": "Behmon.B.autostart.scripts",
+      "group": "Behmon.B.autostart",
+      "groupTitle": "Behmon.B.autostart — Automatic startup changes",
+      "title": "Group Policy startup or shutdown script written",
+      "description": "A script entry was written under a startup or shutdown policy branch.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|startsWith": [
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Group Policy\\Scripts\\Startup\\",
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Group Policy\\Scripts\\Shutdown\\",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Group Policy\\Scripts\\Startup\\",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Group Policy\\Scripts\\Shutdown\\",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Group Policy\\State\\Machine\\Scripts\\Startup\\",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Group Policy\\State\\Machine\\Scripts\\Shutdown\\"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.autostart.folder-create",
+      "group": "Behmon.B.autostart",
+      "groupTitle": "Behmon.B.autostart — Automatic startup changes",
+      "title": "User profile startup item creation requested",
+      "description": "The destination is directly inside a standard Startup folder. The extension suggests a shortcut, program or script.",
+      "severity": "info",
+      "enabled": true,
+      "event": "file.create",
+      "where": {
+        "path|windowsPath": "?:\\Users\\*\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\*",
+        "path|endsWith": [
+          ".lnk",
+          ".url",
+          ".exe",
+          ".com",
+          ".cmd",
+          ".bat",
+          ".vbs",
+          ".vbe",
+          ".js",
+          ".jse",
+          ".wsf",
+          ".wsh",
+          ".ps1",
+          ".hta",
+          ".scr",
+          ".pif"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.autostart.folder-write",
+      "group": "Behmon.B.autostart",
+      "groupTitle": "Behmon.B.autostart — Automatic startup changes",
+      "title": "User profile startup item write requested",
+      "description": "The destination is directly inside a standard Startup folder. The extension suggests a shortcut, program or script.",
+      "severity": "info",
+      "enabled": true,
+      "event": "file.write",
+      "where": {
+        "path|windowsPath": "?:\\Users\\*\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\*",
+        "path|endsWith": [
+          ".lnk",
+          ".url",
+          ".exe",
+          ".com",
+          ".cmd",
+          ".bat",
+          ".vbs",
+          ".vbe",
+          ".js",
+          ".jse",
+          ".wsf",
+          ".wsh",
+          ".ps1",
+          ".hta",
+          ".scr",
+          ".pif"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.autostart.folder-rename",
+      "group": "Behmon.B.autostart",
+      "groupTitle": "Behmon.B.autostart — Automatic startup changes",
+      "title": "User profile rename targets a startup folder",
+      "description": "The destination is directly inside a standard Startup folder. The extension suggests a shortcut, program or script.",
+      "severity": "info",
+      "enabled": true,
+      "event": "file.rename",
+      "where": {
+        "path|windowsPath": "?:\\Users\\*\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\*",
+        "path|endsWith": [
+          ".lnk",
+          ".url",
+          ".exe",
+          ".com",
+          ".cmd",
+          ".bat",
+          ".vbs",
+          ".vbe",
+          ".js",
+          ".jse",
+          ".wsf",
+          ".wsh",
+          ".ps1",
+          ".hta",
+          ".scr",
+          ".pif"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.autostart.shared-create",
+      "group": "Behmon.B.autostart",
+      "groupTitle": "Behmon.B.autostart — Automatic startup changes",
+      "title": "Shared startup item creation requested",
+      "description": "The destination is directly inside a standard Startup folder. The extension suggests a shortcut, program or script.",
+      "severity": "info",
+      "enabled": true,
+      "event": "file.create",
+      "where": {
+        "path|windowsPath": "?:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\*",
+        "path|endsWith": [
+          ".lnk",
+          ".url",
+          ".exe",
+          ".com",
+          ".cmd",
+          ".bat",
+          ".vbs",
+          ".vbe",
+          ".js",
+          ".jse",
+          ".wsf",
+          ".wsh",
+          ".ps1",
+          ".hta",
+          ".scr",
+          ".pif"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.autostart.shared-write",
+      "group": "Behmon.B.autostart",
+      "groupTitle": "Behmon.B.autostart — Automatic startup changes",
+      "title": "Shared startup item write requested",
+      "description": "The destination is directly inside a standard Startup folder. The extension suggests a shortcut, program or script.",
+      "severity": "info",
+      "enabled": true,
+      "event": "file.write",
+      "where": {
+        "path|windowsPath": "?:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\*",
+        "path|endsWith": [
+          ".lnk",
+          ".url",
+          ".exe",
+          ".com",
+          ".cmd",
+          ".bat",
+          ".vbs",
+          ".vbe",
+          ".js",
+          ".jse",
+          ".wsf",
+          ".wsh",
+          ".ps1",
+          ".hta",
+          ".scr",
+          ".pif"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.autostart.shared-rename",
+      "group": "Behmon.B.autostart",
+      "groupTitle": "Behmon.B.autostart — Automatic startup changes",
+      "title": "Shared rename targets a startup folder",
+      "description": "The destination is directly inside a standard Startup folder. The extension suggests a shortcut, program or script.",
+      "severity": "info",
+      "enabled": true,
+      "event": "file.rename",
+      "where": {
+        "path|windowsPath": "?:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\*",
+        "path|endsWith": [
+          ".lnk",
+          ".url",
+          ".exe",
+          ".com",
+          ".cmd",
+          ".bat",
+          ".vbs",
+          ".vbe",
+          ".js",
+          ".jse",
+          ".wsf",
+          ".wsh",
+          ".ps1",
+          ".hta",
+          ".scr",
+          ".pif"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.jokeware.taskmgr",
+      "group": "Behmon.B.jokeware",
+      "groupTitle": "Behmon.B.jokeware — Desktop and tool restrictions",
+      "title": "Task Manager policy written",
+      "description": "A process wrote the Task Manager restriction policy, which may enable or remove a restriction.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"
+        ],
+        "value": "DisableTaskMgr"
+      }
+    },
+    {
+      "id": "Behmon.B.jokeware.taskmgr-restrict",
+      "group": "Behmon.B.jokeware",
+      "groupTitle": "Behmon.B.jokeware — Desktop and tool restrictions",
+      "title": "Task Manager restriction indicated",
+      "description": "The recorded Task Manager policy preview is consistent with restricting access to Task Manager.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+        "value": "DisableTaskMgr",
+        "data": "0x00000001 (1)"
+      }
+    },
+    {
+      "id": "Behmon.B.jokeware.regedit",
+      "group": "Behmon.B.jokeware",
+      "groupTitle": "Behmon.B.jokeware — Desktop and tool restrictions",
+      "title": "Registry editor policy written",
+      "description": "A process modified a policy governing access to registry editing tools.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer"
+        ],
+        "value": "DisableRegistryTools"
+      }
+    },
+    {
+      "id": "Behmon.B.jokeware.regedit-restrict",
+      "group": "Behmon.B.jokeware",
+      "groupTitle": "Behmon.B.jokeware — Desktop and tool restrictions",
+      "title": "Registry editor restriction indicated",
+      "description": "The policy preview is consistent with limiting access to registry editing tools.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+        "value": "DisableRegistryTools",
+        "data": [
+          "0x00000001 (1)",
+          "0x00000002 (2)"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.jokeware.shell",
+      "group": "Behmon.B.jokeware",
+      "groupTitle": "Behmon.B.jokeware — Desktop and tool restrictions",
+      "title": "Command prompt policy written",
+      "description": "A process changed a policy governing command prompt access.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Policies\\Microsoft\\Windows\\System",
+          "HKLM\\Software\\Policies\\Microsoft\\Windows\\System"
+        ],
+        "value": "DisableCMD"
+      }
+    },
+    {
+      "id": "Behmon.B.jokeware.shell-restrict",
+      "group": "Behmon.B.jokeware",
+      "groupTitle": "Behmon.B.jokeware — Desktop and tool restrictions",
+      "title": "Command prompt restriction indicated",
+      "description": "The recorded policy preview is consistent with restricting use of the command prompt.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKCU\\Software\\Policies\\Microsoft\\Windows\\System",
+        "value": "DisableCMD",
+        "data": [
+          "0x00000001 (1)",
+          "0x00000002 (2)"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.jokeware.desktop",
+      "group": "Behmon.B.jokeware",
+      "groupTitle": "Behmon.B.jokeware — Desktop and tool restrictions",
+      "title": "File manager interface policy written",
+      "description": "A process touched a file manager policy governing desktop access, search, commands or keyboard shortcuts.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer"
+        ],
+        "value": [
+          "NoRun",
+          "NoDesktop",
+          "NoClose",
+          "NoFind",
+          "NoShellSearchButton",
+          "NoFolderOptions",
+          "NoWinKeys"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.jokeware.desktop-restrict",
+      "group": "Behmon.B.jokeware",
+      "groupTitle": "Behmon.B.jokeware — Desktop and tool restrictions",
+      "title": "File manager restriction indicated",
+      "description": "The policy preview indicates a restriction affecting a desktop control, search or keyboard shortcut.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer",
+        "value": [
+          "NoRun",
+          "NoDesktop",
+          "NoClose",
+          "NoFind",
+          "NoShellSearchButton",
+          "NoFolderOptions",
+          "NoWinKeys"
+        ],
+        "data": "0x00000001 (1)"
+      }
+    },
+    {
+      "id": "Behmon.B.jokeware.drives",
+      "group": "Behmon.B.jokeware",
+      "groupTitle": "Behmon.B.jokeware — Desktop and tool restrictions",
+      "title": "Drive visibility policy written",
+      "description": "File manager drive visibility settings can hide drive icons without removing the drives.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer"
+        ],
+        "value": "NoDrives"
+      }
+    },
+    {
+      "id": "Behmon.B.jokeware.pages",
+      "group": "Behmon.B.jokeware",
+      "groupTitle": "Behmon.B.jokeware — Desktop and tool restrictions",
+      "title": "Control Panel policy written",
+      "description": "A process wrote a policy governing access to display or system settings.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"
+        ],
+        "value": [
+          "NoDispCPL",
+          "NoSecCPL",
+          "NoPwdPage",
+          "NoDevMgrPage",
+          "NoConfigPage"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.jokeware.pages-restrict",
+      "group": "Behmon.B.jokeware",
+      "groupTitle": "Behmon.B.jokeware — Desktop and tool restrictions",
+      "title": "Control Panel restriction indicated",
+      "description": "The recorded policy preview is consistent with restricting access to a Control Panel page.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+        "value": [
+          "NoDispCPL",
+          "NoSecCPL",
+          "NoPwdPage",
+          "NoDevMgrPage",
+          "NoConfigPage"
+        ],
+        "data": "0x00000001 (1)"
+      }
+    },
+    {
+      "id": "Behmon.B.jokeware.hide",
+      "group": "Behmon.B.jokeware",
+      "groupTitle": "Behmon.B.jokeware — Desktop and tool restrictions",
+      "title": "Hidden file display options written",
+      "description": "A change to the file manager hidden file controls may affect what a user can see.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\\Folder\\Hidden\\SHOWALL",
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\\Folder\\SuperHidden",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\\Folder\\Hidden\\SHOWALL",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\\Folder\\SuperHidden"
+        ],
+        "value": "CheckedValue"
+      }
+    },
+    {
+      "id": "Behmon.B.jokeware.wallpaper",
+      "group": "Behmon.B.jokeware",
+      "groupTitle": "Behmon.B.jokeware — Desktop and tool restrictions",
+      "title": "Desktop wallpaper preference written",
+      "description": "A process wrote the desktop wallpaper preference. Personalization utilities can make this change.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKCU\\Control Panel\\Desktop",
+        "value": "Wallpaper"
+      }
+    },
+    {
+      "id": "Behmon.B.jokeware.lockscreen",
+      "group": "Behmon.B.jokeware",
+      "groupTitle": "Behmon.B.jokeware — Desktop and tool restrictions",
+      "title": "Managed lock screen image written",
+      "description": "A policy setting for the lock screen image was written. An administrator may set a standard image.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKLM\\Software\\Policies\\Microsoft\\Windows\\Personalization",
+        "value": "LockScreenImage"
+      }
+    },
+    {
+      "id": "Behmon.B.logon.shell",
+      "group": "Behmon.B.logon",
+      "groupTitle": "Behmon.B.logon — Sign-in and shell settings",
+      "title": "Logon shell configuration written",
+      "description": "The configured Windows shell or user initialization program can run during sign-in.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",
+          "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon"
+        ],
+        "value": [
+          "Shell",
+          "Userinit"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.logon.shell-policy",
+      "group": "Behmon.B.logon",
+      "groupTitle": "Behmon.B.logon — Sign-in and shell settings",
+      "title": "Shell policy written",
+      "description": "A policy setting can replace the shell used at sign-in.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"
+        ],
+        "value": "Shell"
+      }
+    },
+    {
+      "id": "Behmon.B.logon.extensions",
+      "group": "Behmon.B.logon",
+      "groupTitle": "Behmon.B.logon — Sign-in and shell settings",
+      "title": "Logon extension value written",
+      "description": "A process wrote a legacy Windows logon extension or setup setting.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",
+        "value": [
+          "GinaDLL",
+          "Taskman",
+          "System",
+          "UIHost",
+          "AppSetup",
+          "SaveDumpStart",
+          "VmApplet"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.logon.notify",
+      "group": "Behmon.B.logon",
+      "groupTitle": "Behmon.B.logon — Sign-in and shell settings",
+      "title": "Logon notification library written",
+      "description": "The write specifies a library for a legacy Windows logon notification package.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|startsWith": "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\\Notify\\",
+        "value": "DllName"
+      }
+    },
+    {
+      "id": "Behmon.B.logon.screensaver",
+      "group": "Behmon.B.logon",
+      "groupTitle": "Behmon.B.logon — Sign-in and shell settings",
+      "title": "Screen saver selection written",
+      "description": "A screen saver setting can select a program that runs after an idle period.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Control Panel\\Desktop",
+          "HKCU\\Software\\Policies\\Microsoft\\Windows\\Control Panel\\Desktop"
+        ],
+        "value": "SCRNSAVE.EXE"
+      }
+    },
+    {
+      "id": "Behmon.B.logon.accessibility",
+      "group": "Behmon.B.logon",
+      "groupTitle": "Behmon.B.logon — Sign-in and shell settings",
+      "title": "Accessibility startup settings written",
+      "description": "The accessibility configuration can affect which assistive tools start during sign-in.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Accessibility",
+          "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Accessibility"
+        ],
+        "value": "Configuration"
+      }
+    },
+    {
+      "id": "Behmon.B.logon.terminal",
+      "group": "Behmon.B.logon",
+      "groupTitle": "Behmon.B.logon — Sign-in and shell settings",
+      "title": "Remote session startup programs written",
+      "description": "The write targets the list of programs associated with remote session startup.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\Wds\\rdpwd",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\Terminal Server\\Wds\\rdpwd",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\Terminal Server\\Wds\\rdpwd"
+        ],
+        "value": "StartupPrograms"
+      }
+    },
+    {
+      "id": "Behmon.B.boot.session",
+      "group": "Behmon.B.boot",
+      "groupTitle": "Behmon.B.boot — Boot and recovery configuration",
+      "title": "Boot command configuration written",
+      "description": "An early Windows session command list was modified, which can also happen during maintenance.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\Session Manager",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\Session Manager"
+        ],
+        "value": [
+          "BootExecute",
+          "SetupExecute",
+          "Execute",
+          "S0InitialCommand"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.boot.subsystem",
+      "group": "Behmon.B.boot",
+      "groupTitle": "Behmon.B.boot — Boot and recovery configuration",
+      "title": "Windows subsystem setting written",
+      "description": "The Windows subsystem startup configuration was modified.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\SubSystems",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\Session Manager\\SubSystems",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\Session Manager\\SubSystems"
+        ],
+        "value": "Windows"
+      }
+    },
+    {
+      "id": "Behmon.B.boot.verification",
+      "group": "Behmon.B.boot",
+      "groupTitle": "Behmon.B.boot — Boot and recovery configuration",
+      "title": "Boot verification program written",
+      "description": "The configured boot verification program path was modified.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\BootVerificationProgram",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\BootVerificationProgram",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\BootVerificationProgram"
+        ],
+        "value": "ImagePath"
+      }
+    },
+    {
+      "id": "Behmon.B.boot.safe-shell",
+      "group": "Behmon.B.boot",
+      "groupTitle": "Behmon.B.boot — Boot and recovery configuration",
+      "title": "Safe mode shell written",
+      "description": "The setting for the alternate command shell in safe mode was modified.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SafeBoot",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\SafeBoot",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\SafeBoot"
+        ],
+        "value": "AlternateShell"
+      }
+    },
+    {
+      "id": "Behmon.B.boot.safe-option",
+      "group": "Behmon.B.boot",
+      "groupTitle": "Behmon.B.boot — Boot and recovery configuration",
+      "title": "Safe mode startup option written",
+      "description": "A process wrote a value in the safe mode options key.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Option",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\SafeBoot\\Option",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\SafeBoot\\Option"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.boot.bcd",
+      "group": "Behmon.B.boot",
+      "groupTitle": "Behmon.B.boot — Boot and recovery configuration",
+      "title": "Boot configuration element written",
+      "description": "A process wrote an element value under the Windows boot configuration store.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|startsWith": "HKLM\\BCD00000000\\Objects\\",
+        "value": "Element",
+        "key|contains": "\\Elements\\"
+      }
+    },
+    {
+      "id": "Behmon.B.boot.pagefile",
+      "group": "Behmon.B.boot",
+      "groupTitle": "Behmon.B.boot — Boot and recovery configuration",
+      "title": "Paging file cleanup setting written",
+      "description": "A shutdown preference for clearing the paging file was written. The observation cannot establish the configured value.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\Session Manager\\Memory Management",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\Session Manager\\Memory Management"
+        ],
+        "value": "ClearPageFileAtShutdown"
+      }
+    },
+    {
+      "id": "Behmon.B.authentication.packages",
+      "group": "Behmon.B.authentication",
+      "groupTitle": "Behmon.B.authentication — Authentication and security providers",
+      "title": "Authentication package list written",
+      "description": "The system list of authentication, notification or security packages was modified.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\Lsa",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\Lsa"
+        ],
+        "value": [
+          "Authentication Packages",
+          "Notification Packages",
+          "Security Packages"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.authentication.providers",
+      "group": "Behmon.B.authentication",
+      "groupTitle": "Behmon.B.authentication — Authentication and security providers",
+      "title": "Security provider list written",
+      "description": "A process wrote the system list of security provider libraries.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SecurityProviders",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\SecurityProviders",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\SecurityProviders"
+        ],
+        "value": "SecurityProviders"
+      }
+    },
+    {
+      "id": "Behmon.B.authentication.extensions",
+      "group": "Behmon.B.authentication",
+      "groupTitle": "Behmon.B.authentication — Authentication and security providers",
+      "title": "Security authority extension list written",
+      "description": "The write affects extensions associated with the local security authority service.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\LsaExtensionConfig\\LsaSrv",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\LsaExtensionConfig\\LsaSrv",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\LsaExtensionConfig\\LsaSrv"
+        ],
+        "value": "Extensions"
+      }
+    },
+    {
+      "id": "Behmon.B.authentication.registration",
+      "group": "Behmon.B.authentication",
+      "groupTitle": "Behmon.B.authentication — Authentication and security providers",
+      "title": "Credential provider registration created",
+      "description": "A new registry key appeared under a credential provider or filter registration branch.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.createKey",
+      "where": {
+        "key|startsWith": [
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Providers\\",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Provider Filters\\",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Authentication\\PLAP Providers\\"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.authentication.setting",
+      "group": "Behmon.B.authentication",
+      "groupTitle": "Behmon.B.authentication — Authentication and security providers",
+      "title": "Credential provider setting written",
+      "description": "A process wrote a setting for a sign-in provider or its filter.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|startsWith": [
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Providers\\",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Provider Filters\\",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Authentication\\PLAP Providers\\"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.authentication.order",
+      "group": "Behmon.B.authentication",
+      "groupTitle": "Behmon.B.authentication — Authentication and security providers",
+      "title": "Network provider order written",
+      "description": "The provider list can affect the order in which Windows contacts network providers.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\NetworkProvider\\Order",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\NetworkProvider\\Order",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\NetworkProvider\\Order"
+        ],
+        "value": "ProviderOrder"
+      }
+    },
+    {
+      "id": "Behmon.B.services.image",
+      "group": "Behmon.B.services",
+      "groupTitle": "Behmon.B.services — Service and print configuration",
+      "title": "Service tree image path written",
+      "description": "An image path was written under the services tree, which can happen during service or driver installation.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|startsWith": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Services\\",
+          "HKLM\\SYSTEM\\ControlSet001\\Services\\",
+          "HKLM\\SYSTEM\\ControlSet002\\Services\\"
+        ],
+        "value": "ImagePath"
+      }
+    },
+    {
+      "id": "Behmon.B.services.start",
+      "group": "Behmon.B.services",
+      "groupTitle": "Behmon.B.services — Service and print configuration",
+      "title": "Service tree startup setting written",
+      "description": "A startup mode value was written under the services tree.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|startsWith": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Services\\",
+          "HKLM\\SYSTEM\\ControlSet001\\Services\\",
+          "HKLM\\SYSTEM\\ControlSet002\\Services\\"
+        ],
+        "value": "Start"
+      }
+    },
+    {
+      "id": "Behmon.B.services.groups",
+      "group": "Behmon.B.services",
+      "groupTitle": "Behmon.B.services — Service and print configuration",
+      "title": "Service group order written",
+      "description": "The ordering of members within a service loading group may have changed.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\GroupOrderList",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\GroupOrderList",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\GroupOrderList"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.services.monitors",
+      "group": "Behmon.B.services",
+      "groupTitle": "Behmon.B.services — Service and print configuration",
+      "title": "Print monitor driver written",
+      "description": "A library reference was written under the print monitor registration branch.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|startsWith": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Monitors\\",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\Print\\Monitors\\",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\Print\\Monitors\\"
+        ],
+        "value": "Driver"
+      }
+    },
+    {
+      "id": "Behmon.B.services.processors",
+      "group": "Behmon.B.services",
+      "groupTitle": "Behmon.B.services — Service and print configuration",
+      "title": "Print processor driver written",
+      "description": "A print processor library reference was written for a print environment.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|startsWith": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Environments\\",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\Print\\Environments\\",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\Print\\Environments\\"
+        ],
+        "value": "Driver",
+        "key|contains": "\\Print Processors\\"
+      }
+    },
+    {
+      "id": "Behmon.B.execution.association",
+      "group": "Behmon.B.execution",
+      "groupTitle": "Behmon.B.execution — Program and library launch settings",
+      "title": "Executable file association written",
+      "description": "Changing executable associations can affect which handler opens a program.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Classes\\.exe",
+          "HKCU\\Software\\Classes\\exefile\\shell\\open\\command",
+          "HKCU\\Software\\Classes\\exefile\\shell\\runas\\command",
+          "HKLM\\Software\\Classes\\.exe",
+          "HKLM\\Software\\Classes\\exefile\\shell\\open\\command",
+          "HKLM\\Software\\Classes\\exefile\\shell\\runas\\command"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.execution.protocol",
+      "group": "Behmon.B.execution",
+      "groupTitle": "Behmon.B.execution — Program and library launch settings",
+      "title": "Web protocol handler command written",
+      "description": "The registered command for opening a web or file transfer link was modified.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Classes\\http\\shell\\open\\command",
+          "HKCU\\Software\\Classes\\https\\shell\\open\\command",
+          "HKCU\\Software\\Classes\\ftp\\shell\\open\\command",
+          "HKLM\\Software\\Classes\\http\\shell\\open\\command",
+          "HKLM\\Software\\Classes\\https\\shell\\open\\command",
+          "HKLM\\Software\\Classes\\ftp\\shell\\open\\command"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.execution.server",
+      "group": "Behmon.B.execution",
+      "groupTitle": "Behmon.B.execution — Program and library launch settings",
+      "title": "Local application server registration written",
+      "description": "The write affects a local server registration used for component activation.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|startsWith": [
+          "HKCU\\Software\\Classes\\CLSID\\",
+          "HKLM\\Software\\Classes\\CLSID\\"
+        ],
+        "key|endsWith": "\\LocalServer32"
+      }
+    },
+    {
+      "id": "Behmon.B.execution.appinit",
+      "group": "Behmon.B.execution",
+      "groupTitle": "Behmon.B.execution — Program and library launch settings",
+      "title": "Application initialization libraries written",
+      "description": "The application initialization library list was written, without proving any library loaded.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows",
+        "value": "AppInit_DLLs"
+      }
+    },
+    {
+      "id": "Behmon.B.execution.libraries",
+      "group": "Behmon.B.execution",
+      "groupTitle": "Behmon.B.execution — Program and library launch settings",
+      "title": "Known system library mapping written",
+      "description": "A process wrote a mapping in the known system library key.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\KnownDlls",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\Session Manager\\KnownDlls",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\Session Manager\\KnownDlls"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.execution.verifier",
+      "group": "Behmon.B.execution",
+      "groupTitle": "Behmon.B.execution — Program and library launch settings",
+      "title": "Per-image verifier libraries written",
+      "description": "A verifier library setting was written under a per-image execution configuration.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|startsWith": "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\",
+        "value": "VerifierDlls"
+      }
+    },
+    {
+      "id": "Behmon.B.execution.mitigation",
+      "group": "Behmon.B.execution",
+      "groupTitle": "Behmon.B.execution — Program and library launch settings",
+      "title": "Service host mitigations written",
+      "description": "A process wrote an exploit mitigation or audit setting for the Windows service host.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\svchost.exe",
+        "value": [
+          "MitigationOptions",
+          "MitigationAuditOptions"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.execution.debugger",
+      "group": "Behmon.B.execution",
+      "groupTitle": "Behmon.B.execution — Program and library launch settings",
+      "title": "Failure debugger configuration written",
+      "description": "A debugger command or automatic launch setting changed for application failures.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug",
+        "value": [
+          "Auto",
+          "Debugger"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.execution.drivers",
+      "group": "Behmon.B.execution",
+      "groupTitle": "Behmon.B.execution — Program and library launch settings",
+      "title": "Multimedia driver registration written",
+      "description": "A process wrote a multimedia driver mapping in the Windows driver registration key.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Drivers32"
+      }
+    },
+    {
+      "id": "Behmon.B.execution.bits",
+      "group": "Behmon.B.execution",
+      "groupTitle": "Behmon.B.execution — Program and library launch settings",
+      "title": "Transfer service library setting written",
+      "description": "The library configured for transfer service device discovery may have changed.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\BITS",
+        "value": "IGDSearcherDLL"
+      }
+    },
+    {
+      "id": "Behmon.B.execution.cert-library",
+      "group": "Behmon.B.execution",
+      "groupTitle": "Behmon.B.execution — Program and library launch settings",
+      "title": "Process creation library registration written",
+      "description": "A process wrote a system library registration consulted during program creation. Check which software owns the registration.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\AppCertDlls",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\Session Manager\\AppCertDlls",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\Session Manager\\AppCertDlls"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.security.integrity",
+      "group": "Behmon.B.security",
+      "groupTitle": "Behmon.B.security — Security controls and logging",
+      "title": "Memory integrity setting written",
+      "description": "A process changed a code integrity setting associated with memory integrity.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity"
+        ],
+        "value": [
+          "Enable",
+          "Enabled"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.security.integrity-off",
+      "group": "Behmon.B.security",
+      "groupTitle": "Behmon.B.security — Security controls and logging",
+      "title": "Memory integrity disable setting indicated",
+      "description": "The recorded preview is consistent with requesting that memory integrity be disabled.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity"
+        ],
+        "value": "Enabled",
+        "data": "0x00000000 (0)"
+      }
+    },
+    {
+      "id": "Behmon.B.security.blocklist",
+      "group": "Behmon.B.security",
+      "groupTitle": "Behmon.B.security — Security controls and logging",
+      "title": "Driver blocklist setting written",
+      "description": "The registry setting governing the vulnerable driver blocklist was modified.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\CI\\Config",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\CI\\Config",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\CI\\Config"
+        ],
+        "value": "VulnerableDriverBlocklistEnable"
+      }
+    },
+    {
+      "id": "Behmon.B.security.blocklist-off",
+      "group": "Behmon.B.security",
+      "groupTitle": "Behmon.B.security — Security controls and logging",
+      "title": "Driver blocklist disable setting indicated",
+      "description": "The recorded preview is consistent with a request to disable the vulnerable driver blocklist.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\CI\\Config",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\CI\\Config",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\CI\\Config"
+        ],
+        "value": "VulnerableDriverBlocklistEnable",
+        "data": "0x00000000 (0)"
+      }
+    },
+    {
+      "id": "Behmon.B.security.logging",
+      "group": "Behmon.B.security",
+      "groupTitle": "Behmon.B.security — Security controls and logging",
+      "title": "Script logging policy written",
+      "description": "A process wrote a policy governing script block or invocation logging.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Policies\\Microsoft\\Windows\\PowerShell\\ScriptBlockLogging",
+          "HKLM\\Software\\Policies\\Microsoft\\Windows\\PowerShell\\ScriptBlockLogging"
+        ],
+        "value": [
+          "EnableScriptBlockLogging",
+          "EnableScriptBlockInvocationLogging"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.security.logging-off",
+      "group": "Behmon.B.security",
+      "groupTitle": "Behmon.B.security — Security controls and logging",
+      "title": "Script logging restriction indicated",
+      "description": "The recorded policy preview is consistent with limiting script block or invocation logging.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Policies\\Microsoft\\Windows\\PowerShell\\ScriptBlockLogging",
+          "HKLM\\Software\\Policies\\Microsoft\\Windows\\PowerShell\\ScriptBlockLogging"
+        ],
+        "value": [
+          "EnableScriptBlockLogging",
+          "EnableScriptBlockInvocationLogging"
+        ],
+        "data": "0x00000000 (0)"
+      }
+    },
+    {
+      "id": "Behmon.B.security.notifications",
+      "group": "Behmon.B.security",
+      "groupTitle": "Behmon.B.security — Security controls and logging",
+      "title": "Security notification preference written",
+      "description": "A change to the security center configuration may affect security notifications or overrides.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKLM\\Software\\Microsoft\\Security Center",
+        "value": [
+          "AntiVirusDisableNotify",
+          "FirewallDisableNotify",
+          "AntiVirusOverride",
+          "FirewallOverride"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.shell.startup-folder",
+      "group": "Behmon.B.shell",
+      "groupTitle": "Behmon.B.shell — File manager extensions and folders",
+      "title": "Startup folder location written",
+      "description": "Changing a shell folder location can redirect where Windows looks for startup items.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders",
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders"
+        ],
+        "value": [
+          "Startup",
+          "Common Startup"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.shell.hooks",
+      "group": "Behmon.B.shell",
+      "groupTitle": "Behmon.B.shell — File manager extensions and folders",
+      "title": "File manager extension registration written",
+      "description": "A process changed a delayed shell object, shared task or shell execution hook registration.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\ShellServiceObjectDelayLoad",
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SharedTaskScheduler",
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\ShellExecuteHooks",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\ShellServiceObjectDelayLoad",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SharedTaskScheduler",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\ShellExecuteHooks"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.shell.approval",
+      "group": "Behmon.B.shell",
+      "groupTitle": "Behmon.B.shell — File manager extensions and folders",
+      "title": "Shell extension approval entry written",
+      "description": "A process wrote to the approved shell extensions list.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Approved"
+      }
+    },
+    {
+      "id": "Behmon.B.shell.overlay",
+      "group": "Behmon.B.shell",
+      "groupTitle": "Behmon.B.shell — File manager extensions and folders",
+      "title": "Shell icon overlay registration written",
+      "description": "An icon overlay handler entry was written under file manager settings.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|startsWith": [
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\ShellIconOverlayIdentifiers\\",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\ShellIconOverlayIdentifiers\\"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.shell.autoplay",
+      "group": "Behmon.B.shell",
+      "groupTitle": "Behmon.B.shell — File manager extensions and folders",
+      "title": "AutoPlay handler command written",
+      "description": "An AutoPlay handler command or launch target was written.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|startsWith": "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\AutoplayHandlers\\Handlers\\",
+        "value": [
+          "InvokeProgID",
+          "InvokeVerb",
+          "InvokeClass",
+          "InitCmdLine"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.shell.folders",
+      "group": "Behmon.B.shell",
+      "groupTitle": "Behmon.B.shell — File manager extensions and folders",
+      "title": "Desktop or Start menu location written",
+      "description": "A process wrote a Windows shell folder location for the desktop or Start menu.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders",
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders"
+        ],
+        "value": [
+          "Desktop",
+          "Common Desktop",
+          "Start Menu",
+          "Common Start Menu"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.shell.handlers",
+      "group": "Behmon.B.shell",
+      "groupTitle": "Behmon.B.shell — File manager extensions and folders",
+      "title": "Shell context menu handler written",
+      "description": "The write targets the registration of a file manager menu handler.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|startsWith": [
+          "HKCU\\Software\\Classes\\Directory\\Background\\ShellEx\\ContextMenuHandlers\\",
+          "HKCU\\Software\\Classes\\Directory\\ShellEx\\ContextMenuHandlers\\",
+          "HKCU\\Software\\Classes\\Folder\\ShellEx\\ContextMenuHandlers\\",
+          "HKLM\\Software\\Classes\\Directory\\Background\\ShellEx\\ContextMenuHandlers\\",
+          "HKLM\\Software\\Classes\\Directory\\ShellEx\\ContextMenuHandlers\\",
+          "HKLM\\Software\\Classes\\Folder\\ShellEx\\ContextMenuHandlers\\"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.shell.visibility",
+      "group": "Behmon.B.shell",
+      "groupTitle": "Behmon.B.shell — File manager extensions and folders",
+      "title": "File visibility preference written",
+      "description": "A process wrote a preference for file extensions or hidden items in the file manager.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+        "value": [
+          "Hidden",
+          "ShowSuperHidden",
+          "HideFileExt"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.browser.proxy",
+      "group": "Behmon.B.browser",
+      "groupTitle": "Behmon.B.browser — Browser and proxy settings",
+      "title": "Proxy configuration URL written",
+      "description": "The browser proxy configuration URL can influence which proxy handles web requests.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
+        ],
+        "value": "AutoConfigURL"
+      }
+    },
+    {
+      "id": "Behmon.B.hosts.create",
+      "group": "Behmon.B.hosts",
+      "groupTitle": "Behmon.B.hosts — Local host name mappings",
+      "title": "Hosts file creation requested",
+      "description": "The operation targets a standard Windows hosts file path. Changes to the active hosts file can affect local name resolution.",
+      "severity": "info",
+      "enabled": true,
+      "event": "file.create",
+      "where": {
+        "path|windowsPath": "?:\\Windows\\System32\\drivers\\etc\\hosts"
+      }
+    },
+    {
+      "id": "Behmon.B.hosts.write",
+      "group": "Behmon.B.hosts",
+      "groupTitle": "Behmon.B.hosts — Local host name mappings",
+      "title": "Hosts file write requested",
+      "description": "The operation targets a standard Windows hosts file path. Changes to the active hosts file can affect local name resolution.",
+      "severity": "info",
+      "enabled": true,
+      "event": "file.write",
+      "where": {
+        "path|windowsPath": "?:\\Windows\\System32\\drivers\\etc\\hosts"
+      }
+    },
+    {
+      "id": "Behmon.B.hosts.rename",
+      "group": "Behmon.B.hosts",
+      "groupTitle": "Behmon.B.hosts — Local host name mappings",
+      "title": "Rename targets the hosts file",
+      "description": "The operation targets a standard Windows hosts file path. Changes to the active hosts file can affect local name resolution.",
+      "severity": "info",
+      "enabled": true,
+      "event": "file.rename",
+      "where": {
+        "path|windowsPath": "?:\\Windows\\System32\\drivers\\etc\\hosts"
+      }
+    },
+    {
+      "id": "Behmon.B.hosts.delete",
+      "group": "Behmon.B.hosts",
+      "groupTitle": "Behmon.B.hosts — Local host name mappings",
+      "title": "Hosts file deletion observed",
+      "description": "The operation targets a standard Windows hosts file path. Changes to the active hosts file can affect local name resolution.",
+      "severity": "info",
+      "enabled": true,
+      "event": "file.delete",
+      "where": {
+        "path|windowsPath": "?:\\Windows\\System32\\drivers\\etc\\hosts"
+      }
+    },
+    {
+      "id": "Behmon.B.sandbox.launch",
+      "group": "Behmon.B.sandbox",
+      "groupTitle": "Behmon.B.sandbox — Windows Sandbox launch",
+      "title": "Windows Sandbox process observed",
+      "description": "A process started at the standard Windows Sandbox path, without proving a nested sandbox was created.",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "imagePath|windowsPath": "?:\\Windows\\System32\\WindowsSandbox.exe"
+      }
+    },
+    {
+      "id": "Behmon.B.scripts.local",
+      "group": "Behmon.B.scripts",
+      "groupTitle": "Behmon.B.scripts — Script execution configuration",
+      "title": "Local script policy written",
+      "description": "A local shell execution preference was written. The setting may become more or less restrictive.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Microsoft\\PowerShell\\1\\ShellIds\\Microsoft.PowerShell",
+          "HKLM\\Software\\Microsoft\\PowerShell\\1\\ShellIds\\Microsoft.PowerShell"
+        ],
+        "value": "ExecutionPolicy"
+      }
+    },
+    {
+      "id": "Behmon.B.scripts.policy",
+      "group": "Behmon.B.scripts",
+      "groupTitle": "Behmon.B.scripts — Script execution configuration",
+      "title": "Managed script policy written",
+      "description": "A policy entry controls script execution. A policy refresh can write the same setting again.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Policies\\Microsoft\\Windows\\PowerShell",
+          "HKLM\\Software\\Policies\\Microsoft\\Windows\\PowerShell"
+        ],
+        "value": "ExecutionPolicy"
+      }
+    },
+    {
+      "id": "Behmon.B.scripts.path",
+      "group": "Behmon.B.scripts",
+      "groupTitle": "Behmon.B.scripts — Script execution configuration",
+      "title": "Registered shell path written",
+      "description": "The executable path in the script shell registration was written. Check the invoking process and any subsequent launch.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Microsoft\\PowerShell\\1\\ShellIds\\Microsoft.PowerShell",
+          "HKLM\\Software\\Microsoft\\PowerShell\\1\\ShellIds\\Microsoft.PowerShell"
+        ],
+        "value": "Path"
+      }
+    },
+    {
+      "id": "Behmon.B.audit.command",
+      "group": "Behmon.B.audit",
+      "groupTitle": "Behmon.B.audit — Audit and script logging policy",
+      "title": "Process audit preference written",
+      "description": "A change to the process creation audit preference can alter which command lines appear in the security log.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\\Audit",
+        "value": "ProcessCreationIncludeCmdLine_Enabled"
+      }
+    },
+    {
+      "id": "Behmon.B.audit.modules",
+      "group": "Behmon.B.audit",
+      "groupTitle": "Behmon.B.audit — Audit and script logging policy",
+      "title": "Module logging preference written",
+      "description": "A script module logging preference was written. The recorded name alone cannot show the new logging state.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Policies\\Microsoft\\Windows\\PowerShell\\ModuleLogging",
+          "HKLM\\Software\\Policies\\Microsoft\\Windows\\PowerShell\\ModuleLogging"
+        ],
+        "value": "EnableModuleLogging"
+      }
+    },
+    {
+      "id": "Behmon.B.audit.transcript",
+      "group": "Behmon.B.audit",
+      "groupTitle": "Behmon.B.audit — Audit and script logging policy",
+      "title": "Script transcript policy written",
+      "description": "A process wrote a policy governing script transcripts or their headers. Administrative policy refreshes can do this.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Policies\\Microsoft\\Windows\\PowerShell\\Transcription",
+          "HKLM\\Software\\Policies\\Microsoft\\Windows\\PowerShell\\Transcription"
+        ],
+        "value": [
+          "EnableTranscripting",
+          "EnableInvocationHeader"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.audit.security",
+      "group": "Behmon.B.audit",
+      "groupTitle": "Behmon.B.audit — Audit and script logging policy",
+      "title": "Security log settings written",
+      "description": "A process wrote the configuration for the local security log. Retention and capacity changes can also be routine.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Services\\EventLog\\Security",
+          "HKLM\\SYSTEM\\ControlSet001\\Services\\EventLog\\Security",
+          "HKLM\\SYSTEM\\ControlSet002\\Services\\EventLog\\Security"
+        ],
+        "value": [
+          "File",
+          "MaxSize",
+          "Retention",
+          "AutoBackupLogFiles"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.diagnostic.reporting",
+      "group": "Behmon.B.diagnostic",
+      "groupTitle": "Behmon.B.diagnostic — Crash diagnostics and reporting",
+      "title": "Error reporting preference written",
+      "description": "A process wrote a preference governing automatic error reports. The new state is unknown.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKCU\\Software\\Microsoft\\Windows\\Windows Error Reporting",
+          "HKLM\\Software\\Microsoft\\Windows\\Windows Error Reporting"
+        ],
+        "value": "Disabled"
+      }
+    },
+    {
+      "id": "Behmon.B.diagnostic.folder",
+      "group": "Behmon.B.diagnostic",
+      "groupTitle": "Behmon.B.diagnostic — Crash diagnostics and reporting",
+      "title": "Crash dump directory setting written",
+      "description": "A process wrote the default location for local application crash dumps. Developer tools can configure this.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKLM\\Software\\Microsoft\\Windows\\Windows Error Reporting\\LocalDumps",
+        "value": "DumpFolder"
+      }
+    },
+    {
+      "id": "Behmon.B.diagnostic.dedicated",
+      "group": "Behmon.B.diagnostic",
+      "groupTitle": "Behmon.B.diagnostic — Crash diagnostics and reporting",
+      "title": "Dedicated crash dump setting written",
+      "description": "The system crash dump location was configured. This observation does not establish the chosen destination.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\CrashControl",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\CrashControl",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\CrashControl"
+        ],
+        "value": "DedicatedDumpFile"
+      }
+    },
+    {
+      "id": "Behmon.B.updates.source",
+      "group": "Behmon.B.updates",
+      "groupTitle": "Behmon.B.updates — Update source and restart policy",
+      "title": "Managed update source written",
+      "description": "A process wrote the address setting for the managed update service. A managed device may receive this preference routinely.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKLM\\Software\\Policies\\Microsoft\\Windows\\WindowsUpdate",
+        "value": "WUServer"
+      }
+    },
+    {
+      "id": "Behmon.B.updates.reboot",
+      "group": "Behmon.B.updates",
+      "groupTitle": "Behmon.B.updates — Update source and restart policy",
+      "title": "Update restart policy written",
+      "description": "A process wrote an automatic restart preference for updates. The new restart behavior is unknown.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKLM\\Software\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU",
+        "value": [
+          "NoAutoRebootWithLoggedOnUsers",
+          "AlwaysAutoRebootAtScheduledTime"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.updates.automatic",
+      "group": "Behmon.B.updates",
+      "groupTitle": "Behmon.B.updates — Update source and restart policy",
+      "title": "Automatic update policy written",
+      "description": "A process wrote the automatic update control. The name alone does not indicate whether updates were enabled.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKLM\\Software\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU",
+        "value": "NoAutoUpdate"
+      }
+    },
+    {
+      "id": "Behmon.B.remote.authentication",
+      "group": "Behmon.B.remote",
+      "groupTitle": "Behmon.B.remote — Remote access settings",
+      "title": "Remote session authentication policy written",
+      "description": "A setting that controls authentication before remote logon was written. The direction of the change is unknown.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\Terminal Server\\WinStations\\RDP-Tcp",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\Terminal Server\\WinStations\\RDP-Tcp",
+          "HKLM\\Software\\Policies\\Microsoft\\Windows NT\\Terminal Services"
+        ],
+        "value": "UserAuthentication"
+      }
+    },
+    {
+      "id": "Behmon.B.remote.port",
+      "group": "Behmon.B.remote",
+      "groupTitle": "Behmon.B.remote — Remote access settings",
+      "title": "Remote session port setting written",
+      "description": "A process wrote the port setting for a remote desktop listener. The observation does not confirm a listening socket.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\Terminal Server\\WinStations\\RDP-Tcp",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\Terminal Server\\WinStations\\RDP-Tcp",
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\Wds\\rdpwd\\Tds\\tcp",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\Terminal Server\\Wds\\rdpwd\\Tds\\tcp",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\Terminal Server\\Wds\\rdpwd\\Tds\\tcp"
+        ],
+        "value": "PortNumber"
+      }
+    },
+    {
+      "id": "Behmon.B.remote.history",
+      "group": "Behmon.B.remote",
+      "groupTitle": "Behmon.B.remote — Remote access settings",
+      "title": "Saved sign-in hint deletion observed",
+      "description": "A process targeted a saved remote desktop username hint for deletion. Profile cleanup can account for this.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.delete",
+      "where": {
+        "key|startsWith": "HKCU\\Software\\Microsoft\\Terminal Server Client\\Servers\\",
+        "value": "UsernameHint"
+      }
+    },
+    {
+      "id": "Behmon.B.remote.token",
+      "group": "Behmon.B.remote",
+      "groupTitle": "Behmon.B.remote — Remote access settings",
+      "title": "Remote administrative token policy written",
+      "description": "A setting that affects local account privileges during remote administration was written.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+        "value": "LocalAccountTokenFilterPolicy"
+      }
+    },
+    {
+      "id": "Behmon.B.remote.restriction",
+      "group": "Behmon.B.remote",
+      "groupTitle": "Behmon.B.remote — Remote access settings",
+      "title": "Restricted administration setting written",
+      "description": "A process wrote the restricted administration policy for remote desktop sessions.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\Lsa",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\Lsa"
+        ],
+        "value": "DisableRestrictedAdmin"
+      }
+    },
+    {
+      "id": "Behmon.B.remote.delegation",
+      "group": "Behmon.B.remote",
+      "groupTitle": "Behmon.B.remote — Remote access settings",
+      "title": "Credential delegation policy written",
+      "description": "A process wrote the compatibility policy for credential delegation. Compatibility fixes can change this setting.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\\CredSSP\\Parameters",
+        "value": "AllowEncryptionOracle"
+      }
+    },
+    {
+      "id": "Behmon.B.accounts.list",
+      "group": "Behmon.B.accounts",
+      "groupTitle": "Behmon.B.accounts — Account access and sign-in policy",
+      "title": "Sign-in account list written",
+      "description": "A process wrote an entry governing account visibility on the sign-in screen. The account may have been shown or hidden.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\\SpecialAccounts\\UserList"
+      }
+    },
+    {
+      "id": "Behmon.B.accounts.notice",
+      "group": "Behmon.B.accounts",
+      "groupTitle": "Behmon.B.accounts — Account access and sign-in policy",
+      "title": "Sign-in notice written",
+      "description": "A process wrote the title or text of the notice displayed before sign-in. Managed devices often show a standard notice.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+        "value": [
+          "LegalNoticeCaption",
+          "LegalNoticeText"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.accounts.elevation",
+      "group": "Behmon.B.accounts",
+      "groupTitle": "Behmon.B.accounts — Account access and sign-in policy",
+      "title": "Elevation policy written",
+      "description": "A process wrote the system preference for administrative elevation prompts. A write alone cannot establish the resulting policy.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+        "value": "EnableLUA"
+      }
+    },
+    {
+      "id": "Behmon.B.accounts.cache",
+      "group": "Behmon.B.accounts",
+      "groupTitle": "Behmon.B.accounts — Account access and sign-in policy",
+      "title": "Credential caching policy written",
+      "description": "A process wrote an authentication provider setting that affects credential retention. The resulting state is unknown.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\WDigest",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\SecurityProviders\\WDigest",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\SecurityProviders\\WDigest"
+        ],
+        "value": "UseLogonCredential"
+      }
+    },
+    {
+      "id": "Behmon.B.environment.search",
+      "group": "Behmon.B.environment",
+      "groupTitle": "Behmon.B.environment — Process environment settings",
+      "title": "System program search path written",
+      "description": "A process wrote the system search path. Installers and developer tools commonly add their own directories.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\Session Manager\\Environment",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\Session Manager\\Environment"
+        ],
+        "value": "Path"
+      }
+    },
+    {
+      "id": "Behmon.B.environment.profiler",
+      "group": "Behmon.B.environment",
+      "groupTitle": "Behmon.B.environment — Process environment settings",
+      "title": "User runtime profiler setting written",
+      "description": "A process wrote a user environment setting for runtime profiling. Profilers used by developers can also register here.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKCU\\Environment",
+        "value": [
+          "COR_ENABLE_PROFILING",
+          "COR_PROFILER",
+          "COR_PROFILER_PATH"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.environment.system",
+      "group": "Behmon.B.environment",
+      "groupTitle": "Behmon.B.environment — Process environment settings",
+      "title": "User override of system directory written",
+      "description": "A process wrote a user-specific override for the operating system directory. Review processes that rely on this path.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": "HKCU\\Environment",
+        "value": "windir"
+      }
+    },
+    {
+      "id": "Behmon.B.isolation.platform",
+      "group": "Behmon.B.isolation",
+      "groupTitle": "Behmon.B.isolation — Virtualization and credential isolation",
+      "title": "Virtualization security policy written",
+      "description": "A process wrote a platform security preference. The running state of virtualization protection is unknown.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\DeviceGuard",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\DeviceGuard",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\DeviceGuard"
+        ],
+        "value": [
+          "EnableVirtualizationBasedSecurity",
+          "RequirePlatformSecurityFeatures"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.isolation.credentials",
+      "group": "Behmon.B.isolation",
+      "groupTitle": "Behmon.B.isolation — Virtualization and credential isolation",
+      "title": "Credential isolation policy written",
+      "description": "A change to this setting can affect credential isolation on a later boot.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\Lsa",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\Lsa"
+        ],
+        "value": "LsaCfgFlags"
+      }
+    },
+    {
+      "id": "Behmon.B.isolation.scenario",
+      "group": "Behmon.B.isolation",
+      "groupTitle": "Behmon.B.isolation — Virtualization and credential isolation",
+      "title": "Isolation feature setting written",
+      "description": "A process wrote a credential or system isolation feature setting. The recorded operation does not establish feature state.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\CredentialGuard",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\DeviceGuard\\Scenarios\\CredentialGuard",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\DeviceGuard\\Scenarios\\CredentialGuard",
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\SystemGuard",
+          "HKLM\\SYSTEM\\ControlSet001\\Control\\DeviceGuard\\Scenarios\\SystemGuard",
+          "HKLM\\SYSTEM\\ControlSet002\\Control\\DeviceGuard\\Scenarios\\SystemGuard"
+        ],
+        "value": "Enabled"
+      }
+    },
+    {
+      "id": "Behmon.B.firewall.profile",
+      "group": "Behmon.B.firewall",
+      "groupTitle": "Behmon.B.firewall — Firewall and port forwarding configuration",
+      "title": "Firewall profile setting written",
+      "description": "A process wrote a firewall profile setting for filtering or exceptions. This event provides no resulting policy state.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\DomainProfile",
+          "HKLM\\SYSTEM\\ControlSet001\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\DomainProfile",
+          "HKLM\\SYSTEM\\ControlSet002\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\DomainProfile",
+          "HKLM\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\StandardProfile",
+          "HKLM\\SYSTEM\\ControlSet001\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\StandardProfile",
+          "HKLM\\SYSTEM\\ControlSet002\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\StandardProfile",
+          "HKLM\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\PublicProfile",
+          "HKLM\\SYSTEM\\ControlSet001\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\PublicProfile",
+          "HKLM\\SYSTEM\\ControlSet002\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\PublicProfile",
+          "HKLM\\Software\\Policies\\Microsoft\\WindowsFirewall\\DomainProfile",
+          "HKLM\\Software\\Policies\\Microsoft\\WindowsFirewall\\StandardProfile",
+          "HKLM\\Software\\Policies\\Microsoft\\WindowsFirewall\\PublicProfile"
+        ],
+        "value": [
+          "EnableFirewall",
+          "DoNotAllowExceptions"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.firewall.rule",
+      "group": "Behmon.B.firewall",
+      "groupTitle": "Behmon.B.firewall — Firewall and port forwarding configuration",
+      "title": "Firewall rule entry written",
+      "description": "A firewall rule entry was written. Installers can register applications here. The rule direction and action are unknown.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules",
+          "HKLM\\SYSTEM\\ControlSet001\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules",
+          "HKLM\\SYSTEM\\ControlSet002\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.firewall.forward",
+      "group": "Behmon.B.firewall",
+      "groupTitle": "Behmon.B.firewall — Firewall and port forwarding configuration",
+      "title": "Port forwarding configuration written",
+      "description": "A process wrote an operating system forwarding rule. Local virtual machines and development environments may use forwarded ports.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Services\\PortProxy\\v4tov4\\tcp",
+          "HKLM\\SYSTEM\\ControlSet001\\Services\\PortProxy\\v4tov4\\tcp",
+          "HKLM\\SYSTEM\\ControlSet002\\Services\\PortProxy\\v4tov4\\tcp",
+          "HKLM\\SYSTEM\\CurrentControlSet\\Services\\PortProxy\\v4tov6\\tcp",
+          "HKLM\\SYSTEM\\ControlSet001\\Services\\PortProxy\\v4tov6\\tcp",
+          "HKLM\\SYSTEM\\ControlSet002\\Services\\PortProxy\\v4tov6\\tcp",
+          "HKLM\\SYSTEM\\CurrentControlSet\\Services\\PortProxy\\v6tov4\\tcp",
+          "HKLM\\SYSTEM\\ControlSet001\\Services\\PortProxy\\v6tov4\\tcp",
+          "HKLM\\SYSTEM\\ControlSet002\\Services\\PortProxy\\v6tov4\\tcp",
+          "HKLM\\SYSTEM\\CurrentControlSet\\Services\\PortProxy\\v6tov6\\tcp",
+          "HKLM\\SYSTEM\\ControlSet001\\Services\\PortProxy\\v6tov6\\tcp",
+          "HKLM\\SYSTEM\\ControlSet002\\Services\\PortProxy\\v6tov6\\tcp"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.trust.root",
+      "group": "Behmon.B.trust",
+      "groupTitle": "Behmon.B.trust — Certificate and document trust",
+      "title": "Root certificate store entry written",
+      "description": "A process wrote a certificate record under a root trust store. Certificate provisioning and operating system updates may do this.",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|startsWith": [
+          "HKCU\\Software\\Microsoft\\SystemCertificates\\ROOT\\Certificates\\",
+          "HKLM\\Software\\Microsoft\\SystemCertificates\\ROOT\\Certificates\\"
+        ],
+        "value": "Blob"
+      }
+    },
+    {
+      "id": "Behmon.B.startupscript.staged",
+      "group": "Behmon.B.startupscript",
+      "groupTitle": "Behmon.B.startupscript — Scripts and automatic startup",
+      "title": "Temporary script write followed by a logon entry",
+      "description": "One process reported a positive-size script write in a user temporary folder and wrote a Run or RunOnce entry within 90 seconds. PowerShell policy test scripts are excluded. Check the entry to determine which file it names.",
+      "severity": "info",
+      "enabled": true,
+      "sequence": [
+        {
+          "event": "file.write",
+          "where": {
+            "all": [
+              {
+                "path|windowsPath": "?:\\Users\\*\\AppData\\Local\\Temp\\**\\*",
+                "sizeBytes|gt": "0"
+              },
+              {
+                "field": "extension",
+                "op": "equals",
+                "list": "startupScripts"
+              }
+            ]
+          },
+          "except": {
+            "fileName|startsWith": "__PSScriptPolicyTest_",
+            "extension": "ps1"
+          }
+        },
+        {
+          "event": "registry.set",
+          "where": {
+            "field": "key",
+            "op": "equals",
+            "list": "userStartup"
+          }
+        }
+      ],
+      "withinSeconds": 90
+    },
+    {
+      "id": "Behmon.B.startupscript.renamed",
+      "group": "Behmon.B.startupscript",
+      "groupTitle": "Behmon.B.startupscript — Scripts and automatic startup",
+      "title": "Document or image renamed to a startup script",
+      "description": "A rename replaced a document or image extension with a script extension directly in a standard Startup folder. A filename alone cannot establish execution.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "file.rename",
+      "where": {
+        "all": [
+          {
+            "oldExtension": [
+              "docx",
+              "xlsx",
+              "pdf",
+              "pptx",
+              "odt",
+              "rtf",
+              "txt",
+              "jpg",
+              "jpeg",
+              "png"
+            ]
+          },
+          {
+            "field": "extension",
+            "op": "equals",
+            "list": "startupScripts"
+          },
+          {
+            "path|windowsPath": [
+              "?:\\Users\\*\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\*",
+              "?:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\*"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "Behmon.B.restrictions.paired",
+      "group": "Behmon.B.restrictions",
+      "groupTitle": "Behmon.B.restrictions — Multiple administrative tools restricted",
+      "title": "One process wrote both tool restrictions",
+      "description": "Task Manager and Registry Editor policy previews both indicated restrictive values for the current user within 30 seconds. Managed devices may apply these settings intentionally.",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "all": [
+          {
+            "key": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"
+          },
+          {
+            "any": [
+              {
+                "value": "DisableTaskMgr",
+                "data": "0x00000001 (1)"
+              },
+              {
+                "value": "DisableRegistryTools",
+                "data": [
+                  "0x00000001 (1)",
+                  "0x00000002 (2)"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "distinctBy": "value",
+      "count": 2,
+      "withinSeconds": 30
+    }
+  ]
+}

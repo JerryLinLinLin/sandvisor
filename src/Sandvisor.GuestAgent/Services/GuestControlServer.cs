@@ -2701,9 +2701,10 @@ public sealed class GuestControlServer : IAsyncDisposable
             _telemetryCollector.SetTrackInteractiveShellChildren(request.TrackInteractiveShellChildren.Value);
         }
 
-        if (request.TelemetryEnabled.HasValue)
+        if (request.TelemetryEnabled.HasValue || request.CaptureFileReads.HasValue || request.ObserveEventLogAccess.HasValue)
         {
-            _telemetryCollector.SetTelemetryEnabled(request.TelemetryEnabled.Value);
+            _telemetryCollector.ConfigureTelemetry(
+                request.TelemetryEnabled, request.CaptureFileReads, request.ObserveEventLogAccess);
         }
 
         if (request.DebugLoggingEnabled is bool debugLoggingEnabled)

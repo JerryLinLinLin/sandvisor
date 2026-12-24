@@ -1,0 +1,282 @@
+using Sandvisor.Matcher.Matching;
+
+namespace Sandvisor.Matcher.OpenRules;
+
+internal sealed record OpenStep(string Event, OpenExpression Where, OpenExpression? Except,
+    string Relation, bool SameArtifact)
+{
+    internal int Cost => Where.Cost + (Except?.Cost ?? 0) + (Relation switch
+    {
+        "sameProcess" => 1,
+        "ancestor" or "descendant" => OpenSequenceState.HopBudget,
+        _ => OpenSequenceState.MaxPrefixes,
+    });
+}
+
+/// <summary>
+/// One epoch of ordered, positive evidence. Keep only the last actor and any file version
+/// needed by the next edge. No path, command or other guest text survives the observation.
+/// </summary>
+internal sealed class OpenSequenceState
+{
+    private readonly record struct Prefix(int Next, int Pid, ulong Key, ulong Artifact, ulong Version);
+    private readonly record struct Window(long First, long Last, long Order);
+    private long _nextOrder;
+
+    internal const int MaxPrefixes = 64;
+    internal const int HopBudget = MaxPrefixes * 32;
+    private const int MaxStarts = 4_096;
+    private readonly Dictionary<int, Dictionary<Prefix, Window>> _pending = [];
+    private readonly Dictionary<ulong, ProcessLifetime> _starts = [];
+    private bool _missing;
+
+    internal IReadOnlyDictionary<ulong, ProcessLifetime> Starts => _starts;
+    internal bool Partial => HasGap || _missing;
+    internal bool HasGap { get; private set; }
+
+    internal void Gap()
+    {
+        HasGap = true;
+        _pending.Clear();
+        // Keep known lifetimes so later records cannot reopen a closed generation.
+    }
+
+    // Also ingest intervening generations that are not themselves a step of any rule.
+    internal bool Track(OpenEvent item)
+    {
+        if (item.Event != "process.start")
+        {
+            return false;
+        }
+        bool lateParent = false;
+        ulong key = item.ProcessStartKey;
+        var start = new ProcessLifetime(item.ProcessId, key, item.TimestampUtc.UtcTicks, item.ParentProcessId,
+            item.ParentProcessStartKey, item.ProcessExitTicks);
+        if (_starts.TryGetValue(key, out ProcessLifetime prior))
+        {
+            if (prior.Pid != start.Pid || prior.Started != start.Started ||
+                (prior.ParentPid != 0 && start.ParentPid != 0 && prior.ParentPid != start.ParentPid) ||
+                (prior.ParentKey != 0 && start.ParentKey != 0 && prior.ParentKey != start.ParentKey) ||
+                start.Exited > prior.Exited)
+            {
+                // A generation with competing identities cannot be a trustworthy intermediate link.
+                _starts[key] = default;
+                HasGap = true;
+                _pending.Clear();
+                return false;
+            }
+            // Accept a complete parent from one snapshot. Never stitch a PID from one
+            // snapshot to a generation from another.
+            lateParent = (prior.ParentPid == 0 || prior.ParentKey == 0) && start.ParentPid > 0 && start.ParentKey != 0;
+            long? exit = start.Exited ?? prior.Exited;
+            start = start.ParentPid > 0 && start.ParentKey != 0
+                ? start with { Exited = exit } : prior with { Exited = exit };
+        }
+        else if (_starts.Count >= MaxStarts)
+        {
+            HasGap = true;
+            return false;
+        }
+        _starts[key] = start;
+        return lateParent;
+    }
+
+    internal bool Observe(int index, OpenStep[] steps, int withinSeconds, OpenEvent item)
+    {
+        _pending.TryGetValue(index, out Dictionary<Prefix, Window>? paths);
+        long now = item.TimestampUtc.UtcTicks;
+        long earliest = now - withinSeconds * TimeSpan.TicksPerSecond;
+        bool hit = false;
+
+        // Visit later steps first so one record can never advance its own prefix.
+        for (int i = steps.Length - 1; i >= 0; i--)
+        {
+            OpenStep step = steps[i];
+            if (item.Event != step.Event || (i > 0 && paths is null) || !Matches(step, item))
+            {
+                continue;
+            }
+            if (!ValidActor(item.ProcessId, item.ProcessStartKey, now))
+            {
+                return false;
+            }
+            long first = now;
+            if (i > 0 && !TryAdvance(paths!, i, step, item, earliest, out first))
+            {
+                continue;
+            }
+            if (i == steps.Length - 1)
+            {
+                hit = true;
+                continue;
+            }
+            OpenStep next = steps[i + 1];
+            if (next.SameArtifact && !HasVersion(item))
+            {
+                continue;
+            }
+            if (paths is null)
+            {
+                paths = [];
+                _pending.Add(index, paths);
+            }
+            Save(paths, Key(i + 1, next, item), new(first, now, ++_nextOrder), earliest);
+        }
+        return hit;
+    }
+
+    private bool Matches(OpenStep step, OpenEvent item)
+    {
+        bool? included = step.Where.Match(item);
+        if (included == false)
+        {
+            return false;
+        }
+        bool? excluded = step.Except is null ? false : step.Except.Match(item);
+        if (excluded == true)
+        {
+            return false;
+        }
+        _missing |= included is null || excluded is null;
+        return included == true && excluded == false;
+    }
+
+    private bool ValidActor(int pid, ulong key, long ticks)
+    {
+        if (pid <= 0 || key is 0 or > long.MaxValue)
+        {
+            _missing = true;
+            return false;
+        }
+        if (_starts.TryGetValue(key, out ProcessLifetime start) &&
+            (pid != start.Pid || ticks < start.Started || ticks > start.Exited))
+        {
+            HasGap = true;
+            return false;
+        }
+        return true;
+    }
+
+    private bool HasVersion(OpenEvent item)
+    {
+        bool known = item.ArtifactId > 0 && item.ArtifactVersion > 0;
+        _missing |= !known;
+        return known;
+    }
+
+    private static Prefix Key(int next, OpenStep step, OpenEvent item) => new(next, item.ProcessId,
+        item.ProcessStartKey, step.SameArtifact ? item.ArtifactId : 0, step.SameArtifact ? item.ArtifactVersion : 0);
+
+    private bool TryAdvance(Dictionary<Prefix, Window> paths, int position, OpenStep step, OpenEvent item,
+        long earliest, out long first)
+    {
+        first = 0;
+        if (step.SameArtifact && !HasVersion(item))
+        {
+            return false;
+        }
+        Prefix target = Key(position, step, item);
+        long now = item.TimestampUtc.UtcTicks;
+        if (step.Relation == "sameProcess")
+        {
+            if (!paths.TryGetValue(target, out Window prior))
+            {
+                return false;
+            }
+            if (!Eligible(target, prior, earliest, now))
+            {
+                paths.Remove(target);
+                return false;
+            }
+            first = prior.First;
+            return true;
+        }
+
+        // Several ancestors or children can establish the same next step. With adjacent
+        // joins and a whole-sequence deadline, the latest first witness dominates the others.
+        int budget = HopBudget;
+        foreach ((Prefix source, Window prior) in paths)
+        {
+            if (source.Next != position || prior.First <= first ||
+                (step.Relation != "anyProcess" && source.Key == target.Key) || source.Artifact != target.Artifact ||
+                source.Version != target.Version || !Eligible(source, prior, earliest, now))
+            {
+                continue;
+            }
+            if (source.Key == target.Key && source.Pid != target.Pid)
+            {
+                HasGap = true;
+                continue;
+            }
+            if (step.Relation != "anyProcess")
+            {
+                if (!_starts.TryGetValue(source.Key, out ProcessLifetime previous) ||
+                    !_starts.TryGetValue(target.Key, out ProcessLifetime current))
+                {
+                    _missing = true;
+                    continue;
+                }
+                bool? related = step.Relation switch
+                {
+                    "child" => ProcessLineage.IsAncestor(previous, current, false, _starts, ref budget),
+                    "descendant" => ProcessLineage.IsAncestor(previous, current, true, _starts, ref budget),
+                    "parent" => ProcessLineage.IsAncestor(current, previous, false, _starts, ref budget),
+                    "ancestor" => ProcessLineage.IsAncestor(current, previous, true, _starts, ref budget),
+                    _ => null,
+                };
+                if (related is null && budget < 0)
+                {
+                    HasGap = true;
+                    break;
+                }
+                _missing |= related is null;
+                if (related != true)
+                {
+                    continue;
+                }
+            }
+            first = prior.First;
+        }
+        return first != 0;
+    }
+
+    private bool Eligible(Prefix source, Window prior, long earliest, long now)
+    {
+        if (prior.Last > now)
+        {
+            HasGap = true;
+            return false;
+        }
+        return prior.First >= earliest && ValidActor(source.Pid, source.Key, prior.Last);
+    }
+
+    private void Save(Dictionary<Prefix, Window> paths, Prefix key, Window incoming, long earliest)
+    {
+        if (paths.TryGetValue(key, out Window saved))
+        {
+            HasGap |= incoming.Last < saved.Last;
+            if (saved.First >= incoming.First)
+            {
+                return;
+            }
+        }
+        else if (paths.Count == MaxPrefixes)
+        {
+            Prefix victim = default;
+            long oldest = long.MaxValue;
+            long order = long.MaxValue;
+            foreach ((Prefix candidate, Window window) in paths)
+            {
+                if (window.First < oldest || (window.First == oldest && window.Order < order))
+                {
+                    victim = candidate;
+                    order = window.Order;
+                    oldest = window.First;
+                }
+            }
+            paths.Remove(victim);
+            HasGap |= oldest >= earliest;
+        }
+        paths[key] = incoming;
+    }
+}

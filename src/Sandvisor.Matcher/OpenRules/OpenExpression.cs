@@ -1,0 +1,289 @@
+using System.Globalization;
+using System.Text.RegularExpressions;
+using Sandvisor.Matcher.Matching;
+using static Sandvisor.Matcher.OpenRules.OpenRuleSet;
+
+namespace Sandvisor.Matcher.OpenRules;
+
+/// <summary>
+/// A compiled, immutable predicate. All inputs remain scoped to the current event.
+/// Unknown values survive negation, including when a predicate is used as an exception.
+/// </summary>
+internal sealed partial class OpenExpression
+{
+    private enum Form { Leaf, Map, All, Any, Not }
+
+    private const int PatternCost = 64;
+    private readonly Form _form;
+    private readonly OpenExpression[] _children = [];
+    private readonly Condition? _term;
+    private readonly string? _list;
+    private readonly bool? _caseSensitive;
+    private readonly StringComparison _comparison;
+    private readonly Regex[]? _patterns;
+    private readonly WindowsPathPattern[]? _paths;
+    private readonly ulong? _number;
+
+    private OpenExpression(Form form, OpenExpression[] children, bool legacy = false)
+    {
+        _form = form;
+        _children = children;
+        HasCommandTerm = children.Any(static child => child.HasCommandTerm);
+        TargetsLog = children.Any(static child => child.TargetsLog);
+        UsesOptionalInput = children.Any(static child => child.UsesOptionalInput);
+        Cost = legacy ? 1 : children.Sum(static child => child.Cost);
+        if (legacy)
+        {
+            LegacyTerms = Array.ConvertAll(children, static child => child._term!);
+        }
+    }
+
+    private OpenExpression(string name, Condition term, string? list = null, bool? caseSensitive = null,
+        bool legacy = false)
+    {
+        _form = Form.Leaf;
+        _term = term;
+        _list = list;
+        _caseSensitive = caseSensitive;
+        bool exact = caseSensitive ?? (term.Operator == "equals" && term.ExactCase);
+        _comparison = exact ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        Cost = Charge(term.Operator, term.Choices.Length);
+        HasCommandTerm = term.Operator is "commandTerm" or "commandSwitch";
+        TargetsLog = TargetsEventLog(name, term, legacy);
+        UsesOptionalInput = name is "object.create" or ObservedObject or "file.read" || TargetsLog ||
+            term.Field == "data" || (!Allows(name, term.Field) && AllowsInput(name, term.Field));
+        if (term.Operator is "regex" or "glob")
+        {
+            _patterns = Array.ConvertAll(term.Choices, choice => CompilePattern(choice, term.Operator == "glob", exact));
+        }
+        else if (term.Operator == "windowsPath")
+        {
+            _paths = Array.ConvertAll(term.Choices, choice => new WindowsPathPattern(choice, exact));
+        }
+        else if (term.Operator is "lt" or "lte" or "gt" or "gte")
+        {
+            _number = TryNumber(term.Choices[0], out ulong n) ? n :
+                throw new InvalidDataException("Expected unsigned decimal text.");
+        }
+    }
+
+    internal bool UsesOptionalInput { get; }
+    internal bool TargetsLog { get; }
+    internal bool HasCommandTerm { get; }
+    internal int Cost { get; }
+    internal Condition[]? LegacyTerms { get; }
+
+    internal static OpenExpression FromLegacy(Condition[] terms, string eventName) =>
+        new(Form.Map, Array.ConvertAll(terms, term => new OpenExpression(eventName, term, legacy: true)), legacy: true);
+
+    internal static string? ReadField(OpenEvent item, string field)
+    {
+        if (item.Fields.TryGetValue(field, out string? observed))
+        {
+            return observed;
+        }
+        if (field == "commandLength")
+        {
+            return item.Fields.GetValueOrDefault("commandLine") is { Length: > 0 } command
+                ? command.Length.ToString(CultureInfo.InvariantCulture) : null;
+        }
+        if (AllowsInput(item.Event, field))
+        {
+            return null;
+        }
+
+        // Replay input accepts only original fields. Derive the same value for
+        // comparison and distinct counts, without consulting the host file system.
+        const int MaxFieldChars = 32_768;
+        PathFields parts = item.Event == "process.start"
+            ? PathFields.Image(item.Fields.GetValueOrDefault("imagePath"), item.Fields.GetValueOrDefault("process"), MaxFieldChars)
+            : PathFields.File(item.Fields.GetValueOrDefault(field.StartsWith("old", StringComparison.Ordinal)
+                ? "oldPath" : "path"), MaxFieldChars);
+        return field switch
+        {
+            "arguments" when item.Event == "process.start" => CommandBoundary.ArgumentTail(
+                item.Fields.GetValueOrDefault("commandLine"), parts.FullPath, parts.FileName, MaxFieldChars),
+            "fileName" or "oldFileName" => parts.FileName,
+            "stem" or "oldStem" => parts.Stem,
+            "nameLength" or "oldNameLength" => parts.NameLength,
+            "directory" or "oldDirectory" => parts.Directory,
+            "extension" or "oldExtension" => parts.Extension,
+            "stream" or "oldStream" => parts.Stream,
+            _ => null,
+        };
+    }
+
+    internal bool? Match(OpenEvent item)
+    {
+        if (_form == Form.Not)
+        {
+            return !_children[0].Match(item);
+        }
+        if (_term is not { } term)
+        {
+            return EvidenceLogic.Evaluate(_children, item, _form == Form.Any, static (child, current) => child.Match(current));
+        }
+        string? value = ReadField(item, term.Field);
+        // Source fields can be absent or blank. For derived parts an empty
+        // string instead means the observed file has no such suffix or stream.
+        if (value is null || value.Length == 0 && AllowsInput(item.Event, term.Field))
+        {
+            return null;
+        }
+        if (_patterns != null)
+        {
+            return MatchesPattern(value);
+        }
+        if (_paths is not null)
+        {
+            // Validate the entire observation before a non-match can be inverted.
+            if (GuestDrivePath.Normalize(value) is not { } guestPath)
+            {
+                return null;
+            }
+            foreach (var path in _paths)
+            {
+                if (path.Match(guestPath))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (_number is { } limit)
+        {
+            return MatchesNumber(term.Operator, value, limit);
+        }
+        foreach (string choice in term.Choices)
+        {
+            if (term.Operator switch
+            {
+                "equals" => value.Equals(choice, _comparison),
+                "startsWith" => value.StartsWith(choice, _comparison),
+                "endsWith" => value.EndsWith(choice, _comparison),
+                "contains" => value.Contains(choice, _comparison),
+                "commandTerm" or "commandSwitch" => HasTerm(value, choice, term.Operator == "commandSwitch"),
+                _ => throw new InvalidOperationException("Invalid compiled predicate."),
+            })
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool TargetsEventLog(string name, Condition term, bool legacy)
+    {
+        if (name is not ("file.read" or "file.delete"))
+        {
+            return false;
+        }
+        if (legacy)
+        {
+            return term.Field == "path" &&
+                term.Choices.Any(static path => path.EndsWith(".evtx", StringComparison.OrdinalIgnoreCase));
+        }
+        if (term.Field == "extension")
+        {
+            return term.Choices.Any(static value => value.Equals("evtx", StringComparison.OrdinalIgnoreCase));
+        }
+        return term.Field is "path" or "directory" or "fileName" && term.Choices.Any(static value =>
+            value.Contains(".evtx", StringComparison.OrdinalIgnoreCase) ||
+            value.Contains(@"Winevt\Logs", StringComparison.OrdinalIgnoreCase) ||
+            value.Contains(@"Winevt\\Logs", StringComparison.OrdinalIgnoreCase) ||
+            value.Contains("Winevt/Logs", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static int Charge(string op, int count) => op switch
+    {
+        "regex" or "glob" => PatternCost * count,
+        "windowsPath" => 8 * count,
+        _ => count,
+    };
+
+    private static bool TryNumber(string text, out ulong result) =>
+        ulong.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out result);
+
+    private static bool? MatchesNumber(string op, string value, ulong limit)
+    {
+        if (!TryNumber(value, out ulong actual))
+        {
+            return null;
+        }
+        return op switch
+        {
+            "lt" => actual < limit,
+            "lte" => actual <= limit,
+            "gt" => actual > limit,
+            "gte" => actual >= limit,
+            _ => throw new InvalidOperationException("Invalid compiled comparison."),
+        };
+    }
+
+    private bool HasTerm(string text, string term, bool option)
+    {
+        for (int offset = 0; offset <= text.Length - term.Length;)
+        {
+            int start = text.IndexOf(term, offset, _comparison);
+            if (start < 0)
+            {
+                return false;
+            }
+            if (CommandBoundary.IsTerm(text, option, start, start + term.Length))
+            {
+                return true;
+            }
+            offset = start + 1;
+        }
+        return false;
+    }
+
+    private static Regex CompilePattern(string text, bool glob, bool exact)
+    {
+        RegexOptions options = RegexOptions.NonBacktracking | RegexOptions.CultureInvariant;
+        if (!exact)
+        {
+            options |= RegexOptions.IgnoreCase;
+        }
+        if (glob)
+        {
+            // Match the whole field. A backslash in a Windows path is always literal.
+            options |= RegexOptions.Singleline;
+            text = @"\A" + Regex.Escape(text).Replace(@"\*", ".*", StringComparison.Ordinal)
+                .Replace(@"\?", ".", StringComparison.Ordinal) + @"\z";
+        }
+        else
+        {
+            ValidatePattern(text);
+        }
+        try
+        {
+            return new Regex(text, options, TimeSpan.FromMilliseconds(100));
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException)
+        {
+            // Pattern parser exceptions may include authored values.
+            throw new InvalidDataException("Invalid or unsupported pattern.");
+        }
+    }
+
+    private bool? MatchesPattern(string value)
+    {
+        bool? result = false;
+        foreach (Regex pattern in _patterns!)
+        {
+            try
+            {
+                if (pattern.IsMatch(value))
+                {
+                    return true;
+                }
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                result = null;
+            }
+        }
+        return result;
+    }
+}

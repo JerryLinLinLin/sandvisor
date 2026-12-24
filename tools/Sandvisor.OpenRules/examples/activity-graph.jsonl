@@ -1,0 +1,7 @@
+{"event":"process.start","sequence":0,"timestampUtc":"2026-01-01T12:00:00Z","processId":70,"processStartKey":101,"fields":{"process":"ExampleEditor.exe"}}
+{"event":"file.create","sequence":1,"timestampUtc":"2026-01-01T12:00:01Z","processId":70,"processStartKey":101,"fields":{"path":"C:\\Example\\Viewer.exe"}}
+{"event":"file.write","sequence":2,"timestampUtc":"2026-01-01T12:00:02Z","processId":70,"processStartKey":101,"artifactId":20,"artifactVersion":2,"fields":{"path":"C:\\Example\\two.txt","sizeBytes":"72"}}
+{"event":"file.write","sequence":3,"timestampUtc":"2026-01-01T12:00:03Z","processId":70,"processStartKey":101,"artifactId":10,"artifactVersion":1,"fields":{"path":"C:\\Example\\one.txt","sizeBytes":"46"}}
+{"event":"process.start","sequence":0,"timestampUtc":"2026-01-01T12:00:04Z","processId":71,"processStartKey":102,"parentProcessId":70,"parentProcessStartKey":101,"fields":{"process":"Viewer.exe","imagePath":"C:\\Example\\Viewer.exe"}}
+{"event":"file.read","sequence":4,"timestampUtc":"2026-01-01T12:00:05Z","processId":71,"processStartKey":102,"artifactId":10,"artifactVersion":1,"fields":{"process":"Viewer.exe","path":"C:\\Example\\one.txt"}}
+{"event":"file.read","sequence":5,"timestampUtc":"2026-01-01T12:00:06Z","processId":71,"processStartKey":102,"artifactId":20,"artifactVersion":2,"fields":{"process":"Viewer.exe","path":"C:\\Example\\two.txt"}}

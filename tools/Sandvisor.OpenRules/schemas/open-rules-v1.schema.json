@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Sandvisor open rules v1",
+  "description": "Structural editor checks. Use the rule importer before enabling a pack. It also validates event and field combinations, duplicate keys and identifiers, group consistency, Unicode and byte limits, and the file budget.",
+  "type": "object",
+  "required": ["version", "rules"],
+  "additionalProperties": false,
+  "properties": {
+    "version": {"const": 1},
+    "rules": {"type": "array", "minItems": 1, "maxItems": 512, "items": {"$ref": "#/$defs/rule"}}
+  },
+  "$defs": {
+    "identifier": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+    "literal": {"type": "string", "minLength": 1, "maxLength": 1024, "not": {"pattern": "\\u0000"}},
+    "choice": {
+      "oneOf": [
+        {"$ref": "#/$defs/literal"},
+        {"type": "array", "minItems": 1, "maxItems": 16, "items": {"$ref": "#/$defs/literal"}}
+      ]
+    },
+    "event": {
+      "enum": [
+        "process.start",
+        "file.read",
+        "file.write",
+        "file.create",
+        "file.delete",
+        "file.rename",
+        "registry.set",
+        "registry.delete",
+        "registry.createKey",
+        "registry.deleteKey",
+        "network.observe",
+        "object.create",
+        "object.observed"
+      ]
+    },
+    "expression": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 16,
+      "propertyNames": {
+        "pattern": "^(?:process|imagePath|commandLine|path|oldPath|key|value|data|protocol|endpoint|port|domain|name|kind)(?:\\|(?:equals|startsWith|endsWith|contains))?$"
+      },
+      "additionalProperties": {"$ref": "#/$defs/choice"}
+    },
+    "after": {
+      "type": "object",
+      "required": ["event", "where"],
+      "additionalProperties": false,
+      "properties": {"event": {"$ref": "#/$defs/event"}, "where": {"$ref": "#/$defs/expression"}}
+    },
+    "rule": {
+      "type": "object",
+      "required": ["id", "title"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"$ref": "#/$defs/identifier"},
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "pattern": "\\S",
+          "not": {"pattern": "[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]"}
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "pattern": "\\S",
+          "not": {"pattern": "[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]"}
+        },
+        "group": {"$ref": "#/$defs/identifier"},
+        "groupTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "pattern": "\\S",
+          "not": {"pattern": "[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]"}
+        },
+        "severity": {"enum": ["info", "suspicious", "malicious"], "default": "info"},
+        "enabled": {"type": "boolean", "default": true},
+        "event": {"$ref": "#/$defs/event"},
+        "where": {"$ref": "#/$defs/expression"},
+        "except": {"$ref": "#/$defs/expression"},
+        "after": {"$ref": "#/$defs/after"},
+        "count": {"type": "integer", "minimum": 2, "maximum": 256},
+        "withinSeconds": {"type": "integer", "minimum": 1, "maximum": 86400}
+      },
+      "dependentRequired": {"group": ["groupTitle"], "groupTitle": ["group"]},
+      "oneOf": [
+        {
+          "required": ["event", "where"],
+          "properties": {"count": false, "after": false, "withinSeconds": false}
+        },
+        {"required": ["event", "where", "count", "withinSeconds"], "properties": {"after": false}},
+        {"required": ["event", "where", "after", "withinSeconds"], "properties": {"count": false}}
+      ]
+    }
+  }
+}

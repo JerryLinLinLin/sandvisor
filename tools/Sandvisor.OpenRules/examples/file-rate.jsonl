@@ -1,0 +1,5 @@
+{"event":"process.start","sequence":0,"timestampUtc":"2026-01-01T12:00:00Z","processId":90,"processStartKey":101,"fields":{"process":"DemoEditor.exe","imagePath":"C:\\Demo Tools\\DemoEditor.exe","commandLine":"\"C:\\Demo Tools\\DemoEditor.exe\" /preview report.txt"}}
+{"event":"file.write","sequence":1,"timestampUtc":"2026-01-01T12:00:01Z","processId":90,"processStartKey":101,"fields":{"path":"C:\\Demo\\report.txt","sizeBytes":"123"}}
+{"event":"file.write","sequence":2,"timestampUtc":"2026-01-01T12:00:02Z","processId":90,"processStartKey":101,"fields":{"path":"C:\\Demo\\index.md","sizeBytes":"64"}}
+{"event":"file.write","sequence":3,"timestampUtc":"2026-01-01T12:00:03Z","processId":91,"processStartKey":102,"fields":{"path":"C:\\Demo\\index.md","sizeBytes":"32"}}
+{"event":"file.write","sequence":4,"timestampUtc":"2026-01-01T12:00:05Z","processId":91,"processStartKey":102,"fields":{"path":"C:\\Demo\\index.md","sizeBytes":"16"}}

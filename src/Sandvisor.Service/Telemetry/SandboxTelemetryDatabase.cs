@@ -104,8 +104,10 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         string sandboxId,
         string sandboxName,
         string dbPath,
-        ILogger? logger = null)
+        ILogger? logger = null,
+        Detection.DetectionProfile? rules = null)
     {
+        _rules = rules;
         ArgumentException.ThrowIfNullOrWhiteSpace(sandboxId);
         ArgumentException.ThrowIfNullOrWhiteSpace(dbPath);
 
@@ -774,12 +776,17 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 long previousGuestSequence = _lastGuestSequence;
                 long maxMergedSequence = previousGuestSequence;
 
+                // The tables use host sequence numbers. Only keep a translation
+                // for this transaction so the Inspector can open the actual witness.
+                Dictionary<long, long>? ruleEvidence = _rules is { Sources.Count: > 0 }
+                    && !_rulesUnavailable && (hasFiles || hasRegistry || hasNetwork) ? [] : null;
                 if (hasFiles)
                 {
                     insertedEvents += MergeFileEventsLocked(
                         tx,
                         batch.Files!,
                         previousGuestSequence,
+                        ruleEvidence,
                         ref maxMergedSequence,
                         ref estimatedBatchBytes);
                 }
@@ -790,6 +797,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                         tx,
                         batch.Registry!,
                         previousGuestSequence,
+                        ruleEvidence,
                         ref maxMergedSequence,
                         ref estimatedBatchBytes);
                 }
@@ -800,6 +808,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                         tx,
                         batch.Network!,
                         previousGuestSequence,
+                        ruleEvidence,
                         ref maxMergedSequence,
                         ref estimatedBatchBytes);
                 }
@@ -833,7 +842,17 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                     }
                 }
 
-                tx.Commit();
+                MatchOpenRulesLocked(tx, batch, previousGuestSequence, ruleEvidence);
+                try
+                {
+                    tx.Commit();
+                }
+                catch
+                {
+                    _ruleRun = null;
+                    _clearedRuleCheckpoint = false;
+                    throw;
+                }
             }
 
             int totalRowsWritten = insertedEvents + processesChanged + iconsChanged;
@@ -1625,7 +1644,11 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 process_id = excluded.process_id,
                 parent_process_id = CASE WHEN excluded.parent_process_id > 0 THEN excluded.parent_process_id ELSE processes.parent_process_id END,
                 process_start_key = CASE WHEN excluded.process_start_key <> 0 THEN excluded.process_start_key ELSE processes.process_start_key END,
-                parent_process_start_key = CASE WHEN excluded.parent_process_start_key <> 0 THEN excluded.parent_process_start_key ELSE processes.parent_process_start_key END,
+                parent_process_start_key = CASE
+                    WHEN excluded.parent_process_id <= 0 THEN processes.parent_process_start_key
+                    WHEN excluded.parent_process_id <> processes.parent_process_id THEN excluded.parent_process_start_key
+                    WHEN excluded.parent_process_start_key <> 0 THEN excluded.parent_process_start_key
+                    ELSE processes.parent_process_start_key END,
                 creator_process_id = CASE WHEN excluded.creator_process_id > 0 THEN excluded.creator_process_id ELSE processes.creator_process_id END,
                 creation_method = CASE WHEN excluded.creation_method IS NOT NULL AND length(trim(excluded.creation_method)) > 0 THEN excluded.creation_method ELSE processes.creation_method END,
                 image_name = CASE WHEN length(trim(excluded.image_name)) > 0 THEN excluded.image_name ELSE processes.image_name END,
@@ -1641,7 +1664,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 processes.process_id IS NOT excluded.process_id
                 OR (excluded.parent_process_id > 0 AND processes.parent_process_id IS NOT excluded.parent_process_id)
                 OR (excluded.process_start_key <> 0 AND processes.process_start_key IS NOT excluded.process_start_key)
-                OR (excluded.parent_process_start_key <> 0 AND processes.parent_process_start_key IS NOT excluded.parent_process_start_key)
+                OR (excluded.parent_process_id > 0 AND excluded.parent_process_start_key <> 0 AND processes.parent_process_start_key IS NOT excluded.parent_process_start_key)
                 OR (excluded.creator_process_id > 0 AND processes.creator_process_id IS NOT excluded.creator_process_id)
                 OR (excluded.creation_method IS NOT NULL AND length(trim(excluded.creation_method)) > 0 AND processes.creation_method IS NOT excluded.creation_method)
                 OR (length(trim(excluded.image_name)) > 0 AND processes.image_name IS NOT excluded.image_name)
@@ -1903,6 +1926,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         SqliteTransaction tx,
         IReadOnlyList<TelemetryFileEvent> files,
         long previousGuestSequence,
+        Dictionary<long, long>? ruleEvidence,
         ref long maxMergedSequence,
         ref long estimatedBatchBytes)
     {
@@ -1939,6 +1963,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             }
 
             long globalSeq = ++_globalSequence;
+            ruleEvidence?.TryAdd(ev.Sequence, globalSeq);
             if (ev.Sequence > maxMergedSequence)
             {
                 maxMergedSequence = ev.Sequence;
@@ -1967,7 +1992,10 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             pSource.Value = (int)ev.Source;
             cmd.ExecuteNonQuery();
 
-            UpsertOrRemoveLiveArtifactLocked(tx, sanitizedEv, globalSeq);
+            if (action != TelemetryFileEvent.ReadRequestAction)
+            {
+                UpsertOrRemoveLiveArtifactLocked(tx, sanitizedEv, globalSeq);
+            }
             inserted++;
             estimatedBatchBytes += 128L + action.Length + path.Length + (procName?.Length ?? 0) + (sha256?.Length ?? 0);
         }
@@ -1979,6 +2007,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         SqliteTransaction tx,
         IReadOnlyList<TelemetryRegistryEvent> registry,
         long previousGuestSequence,
+        Dictionary<long, long>? ruleEvidence,
         ref long maxMergedSequence,
         ref long estimatedBatchBytes)
     {
@@ -2015,6 +2044,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             }
 
             long globalSeq = ++_globalSequence;
+            ruleEvidence?.TryAdd(ev.Sequence, globalSeq);
             if (ev.Sequence > maxMergedSequence)
             {
                 maxMergedSequence = ev.Sequence;
@@ -2054,6 +2084,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         SqliteTransaction tx,
         IReadOnlyList<TelemetryNetworkEvent> network,
         long previousGuestSequence,
+        Dictionary<long, long>? ruleEvidence,
         ref long maxMergedSequence,
         ref long estimatedBatchBytes)
     {
@@ -2091,6 +2122,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             }
 
             long globalSeq = ++_globalSequence;
+            ruleEvidence?.TryAdd(ev.Sequence, globalSeq);
             if (ev.Sequence > maxMergedSequence)
             {
                 maxMergedSequence = ev.Sequence;

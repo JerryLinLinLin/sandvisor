@@ -170,28 +170,7 @@ internal static class TelemetryCommand
         bool includeGraph = parsed.HasFlag("include-graph");
         bool includeIcons = parsed.HasFlag("include-icons");
 
-        var dto = new CliTelemetrySummaryDto(
-            SandboxId: s.SandboxId,
-            SandboxName: s.SandboxName,
-            IsRunning: s.IsRunning,
-            IsMonitoringEnabled: s.IsMonitoringEnabled,
-            CanOfflineScan: s.CanOfflineScan,
-            HasOfflineScan: s.HasOfflineScan,
-            LastOfflineScanUtc: s.LastOfflineScanUtc,
-            LastSequence: s.LastSequence,
-            DatabaseSizeBytes: s.DatabaseSizeBytes,
-            ProcessCount: s.ProcessCount,
-            ArtifactCount: s.ArtifactCount,
-            FileCount: s.FileCount,
-            RegistryCount: s.RegistryCount,
-            NetworkCount: s.NetworkCount,
-            HasExtractableArtifacts: s.HasExtractableArtifacts,
-            AgentHealth: s.AgentHealth,
-            GraphProcesses: includeGraph ? s.GraphProcesses : null,
-            GraphFiles: includeGraph ? s.GraphFiles : null,
-            GraphRegistry: includeGraph ? s.GraphRegistry : null,
-            GraphNetwork: includeGraph ? s.GraphNetwork : null,
-            ProcessIconsBase64: includeIcons ? s.ProcessIconsBase64 : null);
+        var dto = CliTelemetrySummaryDto.From(s, includeGraph, includeIcons);
 
         if (ctx.Output.IsJson)
         {
@@ -210,6 +189,10 @@ internal static class TelemetryCommand
             ("Sandbox", $"{s.SandboxName} ({s.SandboxId})"),
             ("Running", s.IsRunning ? "yes" : "no"),
             ("Monitoring", s.IsMonitoringEnabled ? "enabled" : "disabled"),
+            ("Behavior Rules", s.BehaviorRules is { } rules
+                ? string.Create(CultureInfo.InvariantCulture,
+                    $"{rules.Status}, {rules.Findings.Length} groups{(rules.Partial ? ", partial" : "")}{(rules.Truncated ? ", truncated" : "")}")
+                : "unavailable"),
             ("Agent Health", s.AgentHealth.ToString()),
             ("Last Sequence", s.LastSequence.ToString(CultureInfo.InvariantCulture)),
             ("Processes", s.ProcessCount.ToString(CultureInfo.InvariantCulture)),

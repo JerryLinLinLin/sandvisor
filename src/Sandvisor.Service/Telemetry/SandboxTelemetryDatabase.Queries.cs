@@ -152,7 +152,8 @@ internal sealed partial class SandboxTelemetryDatabase
                 GraphNetwork: graphNetwork,
                 GraphProcessImagePathsByPid: pathsByPid,
                 ProcessIconsBase64: iconsByPath,
-                AgentHealth: agentHealth);
+                AgentHealth: agentHealth,
+                BehaviorRules: ReadOpenRulesLocked());
         }
     }
 

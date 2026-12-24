@@ -1451,7 +1451,14 @@ internal sealed class GuestCommandExecutor : IAsyncDisposable
     {
         job.MarkCompleted(exitCode, timedOut, canceled, completedAtUtc);
 
-        _telemetryCollector.MarkHeadlessExecProcessExited(job.GuestPid, exitCode);
+        if (!_telemetryCollector.IsEtwSessionActive
+            || !GuestSystemNative.GetProcessTimes(job.ProcessHandle, out var created, out var exited, out _, out _)
+            || created.ToInt64() <= 0 || exited.ToInt64() <= 0
+            || !_telemetryCollector.TryDeferExecExit(job.GuestPid, exitCode,
+                DateTimeOffset.FromFileTime(created.ToInt64()), DateTimeOffset.FromFileTime(exited.ToInt64())))
+        {
+            _telemetryCollector.MarkHeadlessExecProcessExited(job.GuestPid, exitCode);
+        }
 
         ExecJobInfo completedInfo = job.ToJobInfo(includeOutput: job.RetainOutputBuffers);
         bool becameZero = false;

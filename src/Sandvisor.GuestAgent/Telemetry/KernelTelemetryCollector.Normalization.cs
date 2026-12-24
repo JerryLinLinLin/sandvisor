@@ -486,16 +486,15 @@ public sealed partial class KernelTelemetryCollector
         cache.Set(key, path);
     }
 
-    private bool ShouldEmitFileAction(int pid, string action, string path, long fileTimeOrUtcTicks)
+    private bool ShouldEmitFileAction(FileActionThrottleKey key, long utcTicks)
     {
-        var key = (pid, action, path);
         if (_recentFileWriteTicks.TryGetValue(key, out long lastTicks)
-            && fileTimeOrUtcTicks - lastTicks < TimeSpan.TicksPerSecond * 2)
+            && utcTicks - lastTicks is >= 0 and < TimeSpan.TicksPerSecond * 2)
         {
             return false;
         }
 
-        _recentFileWriteTicks.Set(key, fileTimeOrUtcTicks);
+        _recentFileWriteTicks.Set(key, utcTicks);
         return true;
     }
 
@@ -513,7 +512,9 @@ public sealed partial class KernelTelemetryCollector
         }
 
         string normalized = NormalizeDevicePath(cleaned).Replace('/', '\\');
-        if (normalized.Length >= 2 && char.IsAsciiLetter(normalized[0]) && normalized[1] == ':')
+        // Resolving a drive-relative image against the collector's working directory
+        // can manufacture a false connection to an earlier write in that directory.
+        if (normalized.Length >= 3 && char.IsAsciiLetter(normalized[0]) && normalized[1] == ':' && normalized[2] == '\\')
         {
             try
             {
@@ -577,7 +578,7 @@ public sealed partial class KernelTelemetryCollector
             && exitCode == GuestSystemNative.StillActiveExitCode;
     }
 
-    private static unsafe string? TryQueryLiveProcessImagePath(int pid)
+    private static string? TryQueryLiveProcessImagePath(int pid)
     {
         if (pid <= 0)
         {
@@ -589,11 +590,11 @@ public sealed partial class KernelTelemetryCollector
             inheritHandle: false,
             (uint)pid);
 
-        if (handle.IsInvalid)
-        {
-            return null;
-        }
+        return handle.IsInvalid ? null : TryQueryLiveProcessImagePath(handle);
+    }
 
+    private static unsafe string? TryQueryLiveProcessImagePath(SafeKernelHandle handle)
+    {
         const uint BufferChars = 512;
         char* pathBuffer = stackalloc char[(int)BufferChars];
         uint size = BufferChars;
@@ -886,7 +887,7 @@ public sealed partial class KernelTelemetryCollector
                 return TruncatePreview(builder.ToString());
             }
 
-            case RegTypeDword when data.Length >= sizeof(uint):
+            case RegTypeDword when data.Length == sizeof(uint):
             {
                 uint value = BinaryPrimitives.ReadUInt32LittleEndian(data);
                 return string.Create(CultureInfo.InvariantCulture, $"0x{value:X8} ({value})");
