@@ -8,10 +8,91 @@
              HorizontalAlignment="Stretch"
              VerticalAlignment="Center">
 
+  <UserControl.Resources>
+    <DataTemplate x:Key="AgentSkillHarnessRowTemplate" x:DataType="vm:AgentSkillHarnessItemViewModel">
+      <Border Classes="AgentSkillHarnessRow"
+              Classes.SharedHighlight="{Binding IsSharedHighlighted}"
+              Classes.DisabledRow="{Binding !CanToggle}"
+              ToolTip.Tip="{Binding PathTooltipText}"
+              Focusable="{Binding CanToggle}"
+              PointerPressed="OnHarnessRowPointerPressed"
+              KeyDown="OnHarnessRowKeyDown">
+        <Grid ColumnDefinitions="Auto,Auto,*,Auto" ColumnSpacing="10">
+          <CheckBox Grid.Column="0"
+                    IsChecked="{Binding IsSelected, Mode=OneWay}"
+                    IsEnabled="{Binding CanToggle}"
+                    IsHitTestVisible="False"
+                    Focusable="False"
+                    VerticalAlignment="Center" />
+          <controls:AgentHarnessIcon Grid.Column="1"
+                                     HarnessId="{Binding HarnessId}"
+                                     BoxSize="24"
+                                     IconSize="15"
+                                     BoxCornerRadius="6"
+                                     VerticalAlignment="Center" />
+          <Grid Grid.Column="2"
+                ColumnDefinitions="*,Auto,Auto"
+                HorizontalAlignment="Left"
+                VerticalAlignment="Center">
+            <TextBlock Grid.Column="0"
+                       Text="{Binding DisplayName}"
+                       FontSize="13"
+                       FontWeight="Medium"
+                       TextTrimming="CharacterEllipsis"
+                       VerticalAlignment="Center" />
+            <controls:InfoTip Grid.Column="1"
+                              Margin="6,0,0,0"
+                              IsVisible="{Binding HasInfoTip}"
+                              Tip="{Binding InfoTipText}"
+                              PointerPressed="OnInfoTipPointerPressed" />
+            <TextBlock Grid.Column="2"
+                       Margin="6,0,0,0"
+                       Text="{Binding AgentSkillSharedAgentsBadge, Source={x:Static loc:Loc.Instance}}"
+                       IsVisible="{Binding ShowSharedAgentsBadge}"
+                       FontSize="11.5"
+                       Foreground="{DynamicResource InkMutedBrush}"
+                       VerticalAlignment="Center" />
+          </Grid>
+          <Panel Grid.Column="3" VerticalAlignment="Center">
+            <StackPanel Orientation="Horizontal"
+                        Spacing="6"
+                        IsVisible="{Binding ShowStatusIndicator}"
+                        VerticalAlignment="Center">
+              <Ellipse Classes="StatusDot"
+                       Classes.On="{Binding IsDotOn}"
+                       Classes.Warn="{Binding IsDotWarn}"
+                       Classes.Danger="{Binding IsDotDanger}"
+                       IsVisible="{Binding HasStatusDot}"
+                       VerticalAlignment="Center" />
+              <TextBlock Classes="AgentSkillStatusText"
+                         Classes.Installed="{Binding IsInstalledStatusText}"
+                         Classes.Warn="{Binding IsWarningStatusText}"
+                         Classes.Danger="{Binding IsDangerStatusText}"
+                         Text="{Binding StatusText}"
+                         VerticalAlignment="Center" />
+            </StackPanel>
+            <Border Classes="AgentSkillPendingPill"
+                    Classes.Install="{Binding IsPendingInstall}"
+                    Classes.Remove="{Binding IsPendingRemove}"
+                    Classes.Overwrite="{Binding IsPendingOverwrite}"
+                    IsVisible="{Binding ShowPendingTag}">
+              <TextBlock Classes="AgentSkillPendingPillText"
+                         Classes.Install="{Binding IsPendingInstall}"
+                         Classes.Remove="{Binding IsPendingRemove}"
+                         Classes.Overwrite="{Binding IsPendingOverwrite}"
+                         Text="{Binding PendingTagText}" />
+            </Border>
+          </Panel>
+        </Grid>
+      </Border>
+    </DataTemplate>
+  </UserControl.Resources>
+
   <UserControl.Styles>
     <!-- Strictly view-scoped styles (never mutates shared Sandvisor.UI themes) -->
     <Style Selector="Border.AgentSkillHarnessRow">
-      <Setter Property="Padding" Value="9,7" />
+      <Setter Property="MinHeight" Value="36" />
+      <Setter Property="Padding" Value="9,6" />
       <Setter Property="CornerRadius" Value="8" />
       <Setter Property="Background" Value="Transparent" />
       <Setter Property="BorderThickness" Value="1" />
@@ -58,6 +139,43 @@
       <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
     </Style>
     <Style Selector="TextBlock.AgentSkillStatusText.Warn">
+      <Setter Property="Foreground" Value="{DynamicResource DotWarnBrush}" />
+    </Style>
+    <Style Selector="TextBlock.AgentSkillStatusText.Danger">
+      <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+    </Style>
+    <Style Selector="Border.AgentSkillPendingPill">
+      <Setter Property="CornerRadius" Value="5" />
+      <Setter Property="Padding" Value="7,2" />
+      <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+    <Style Selector="Border.AgentSkillPendingPill.Install">
+      <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+    </Style>
+    <Style Selector="Border.AgentSkillHarnessRow.SharedHighlight Border.AgentSkillPendingPill.Install">
+      <Setter Property="Background" Value="{DynamicResource MainBgBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource ToastBorderBrush}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="Padding" Value="6,1" />
+    </Style>
+    <Style Selector="Border.AgentSkillPendingPill.Remove">
+      <Setter Property="Background" Value="{DynamicResource DangerSoftBrush}" />
+    </Style>
+    <Style Selector="Border.AgentSkillPendingPill.Overwrite">
+      <Setter Property="Background" Value="{DynamicResource WarnSoftBrush}" />
+    </Style>
+    <Style Selector="TextBlock.AgentSkillPendingPillText">
+      <Setter Property="FontSize" Value="11.5" />
+      <Setter Property="FontWeight" Value="Medium" />
+      <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+    <Style Selector="TextBlock.AgentSkillPendingPillText.Install">
+      <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+    </Style>
+    <Style Selector="TextBlock.AgentSkillPendingPillText.Remove">
+      <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+    </Style>
+    <Style Selector="TextBlock.AgentSkillPendingPillText.Overwrite">
       <Setter Property="Foreground" Value="{DynamicResource DotWarnBrush}" />
     </Style>
   </UserControl.Styles>
@@ -226,66 +344,8 @@
                          Foreground="{DynamicResource InkMutedBrush}"
                          Margin="10,2,0,4" />
               <ItemsControl x:Name="AgentSkillDetectedList"
-                            ItemsSource="{Binding DetectedItems}">
-                <ItemsControl.ItemTemplate>
-                  <DataTemplate x:DataType="vm:AgentSkillHarnessItemViewModel">
-                    <Border Classes="AgentSkillHarnessRow"
-                            Classes.SharedHighlight="{Binding IsSharedHighlighted}"
-                            Classes.DisabledRow="{Binding !CanToggle}"
-                            Focusable="{Binding CanToggle}"
-                            PointerPressed="OnHarnessRowPointerPressed"
-                            KeyDown="OnHarnessRowKeyDown">
-                      <Grid ColumnDefinitions="Auto,Auto,*,Auto" ColumnSpacing="10">
-                        <CheckBox Grid.Column="0"
-                                  IsChecked="{Binding IsSelected, Mode=OneWay}"
-                                  IsEnabled="{Binding CanToggle}"
-                                  IsHitTestVisible="False"
-                                  Focusable="False"
-                                  VerticalAlignment="Center" />
-                        <controls:AgentHarnessIcon Grid.Column="1"
-                                                   HarnessId="{Binding HarnessId}"
-                                                   BoxSize="28"
-                                                   IconSize="17"
-                                                   BoxCornerRadius="7"
-                                                   VerticalAlignment="Center" />
-                        <StackPanel Grid.Column="2" Spacing="1" VerticalAlignment="Center">
-                          <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                            <TextBlock Text="{Binding DisplayName}"
-                                       FontSize="13"
-                                       FontWeight="Medium"
-                                       TextTrimming="CharacterEllipsis"
-                                       VerticalAlignment="Center" />
-                            <controls:InfoTip IsVisible="{Binding HasInfoTip}"
-                                              Tip="{Binding InfoTipText}"
-                                              PointerPressed="OnInfoTipPointerPressed" />
-                          </StackPanel>
-                          <TextBlock Text="{Binding DisplayPath}"
-                                     FontFamily="{StaticResource MonoFontFamily}"
-                                     FontSize="11.5"
-                                     Foreground="{DynamicResource InkMutedBrush}"
-                                     TextTrimming="CharacterEllipsis" />
-                        </StackPanel>
-                        <StackPanel Grid.Column="3"
-                                    Orientation="Horizontal"
-                                    Spacing="6"
-                                    VerticalAlignment="Center">
-                          <Ellipse Classes="StatusDot"
-                                   Classes.On="{Binding IsDotOn}"
-                                   Classes.Warn="{Binding IsDotWarn}"
-                                   Classes.Danger="{Binding IsDotDanger}"
-                                   IsVisible="{Binding HasStatusDot}"
-                                   VerticalAlignment="Center" />
-                          <TextBlock Classes="AgentSkillStatusText"
-                                     Classes.Installed="{Binding IsInstalled}"
-                                     Classes.Warn="{Binding IsWarningStatusText}"
-                                     Text="{Binding StatusText}"
-                                     VerticalAlignment="Center" />
-                        </StackPanel>
-                      </Grid>
-                    </Border>
-                  </DataTemplate>
-                </ItemsControl.ItemTemplate>
-              </ItemsControl>
+                            ItemsSource="{Binding DetectedItems}"
+                            ItemTemplate="{StaticResource AgentSkillHarnessRowTemplate}" />
             </StackPanel>
 
             <!-- Group 2: Other / Undetected -->
@@ -326,66 +386,8 @@
 
               <ItemsControl x:Name="AgentSkillOtherList"
                             IsVisible="{Binding IsOtherListVisible}"
-                            ItemsSource="{Binding OtherItems}">
-                <ItemsControl.ItemTemplate>
-                  <DataTemplate x:DataType="vm:AgentSkillHarnessItemViewModel">
-                    <Border Classes="AgentSkillHarnessRow"
-                            Classes.SharedHighlight="{Binding IsSharedHighlighted}"
-                            Classes.DisabledRow="{Binding !CanToggle}"
-                            Focusable="{Binding CanToggle}"
-                            PointerPressed="OnHarnessRowPointerPressed"
-                            KeyDown="OnHarnessRowKeyDown">
-                      <Grid ColumnDefinitions="Auto,Auto,*,Auto" ColumnSpacing="10">
-                        <CheckBox Grid.Column="0"
-                                  IsChecked="{Binding IsSelected, Mode=OneWay}"
-                                  IsEnabled="{Binding CanToggle}"
-                                  IsHitTestVisible="False"
-                                  Focusable="False"
-                                  VerticalAlignment="Center" />
-                        <controls:AgentHarnessIcon Grid.Column="1"
-                                                   HarnessId="{Binding HarnessId}"
-                                                   BoxSize="28"
-                                                   IconSize="17"
-                                                   BoxCornerRadius="7"
-                                                   VerticalAlignment="Center" />
-                        <StackPanel Grid.Column="2" Spacing="1" VerticalAlignment="Center">
-                          <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                            <TextBlock Text="{Binding DisplayName}"
-                                       FontSize="13"
-                                       FontWeight="Medium"
-                                       TextTrimming="CharacterEllipsis"
-                                       VerticalAlignment="Center" />
-                            <controls:InfoTip IsVisible="{Binding HasInfoTip}"
-                                              Tip="{Binding InfoTipText}"
-                                              PointerPressed="OnInfoTipPointerPressed" />
-                          </StackPanel>
-                          <TextBlock Text="{Binding DisplayPath}"
-                                     FontFamily="{StaticResource MonoFontFamily}"
-                                     FontSize="11.5"
-                                     Foreground="{DynamicResource InkMutedBrush}"
-                                     TextTrimming="CharacterEllipsis" />
-                        </StackPanel>
-                        <StackPanel Grid.Column="3"
-                                    Orientation="Horizontal"
-                                    Spacing="6"
-                                    VerticalAlignment="Center">
-                          <Ellipse Classes="StatusDot"
-                                   Classes.On="{Binding IsDotOn}"
-                                   Classes.Warn="{Binding IsDotWarn}"
-                                   Classes.Danger="{Binding IsDotDanger}"
-                                   IsVisible="{Binding HasStatusDot}"
-                                   VerticalAlignment="Center" />
-                          <TextBlock Classes="AgentSkillStatusText"
-                                     Classes.Installed="{Binding IsInstalled}"
-                                     Classes.Warn="{Binding IsWarningStatusText}"
-                                     Text="{Binding StatusText}"
-                                     VerticalAlignment="Center" />
-                        </StackPanel>
-                      </Grid>
-                    </Border>
-                  </DataTemplate>
-                </ItemsControl.ItemTemplate>
-              </ItemsControl>
+                            ItemsSource="{Binding OtherItems}"
+                            ItemTemplate="{StaticResource AgentSkillHarnessRowTemplate}" />
             </StackPanel>
 
             <!-- Empty Search State -->

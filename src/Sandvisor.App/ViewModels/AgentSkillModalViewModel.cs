@@ -8,9 +8,57 @@ using Sandvisor.Core.Skills;
 
 namespace Sandvisor.App.ViewModels;
 
-public sealed record InstalledHarnessBadgeItem(
-    string HarnessId,
-    string DisplayName);
+public sealed partial class InstalledHarnessBadgeItem : ObservableObject
+{
+    public InstalledHarnessBadgeItem(
+        string harnessId,
+        string displayName,
+        string status,
+        string? installedVersion,
+        string currentVersion)
+    {
+        HarnessId = harnessId;
+        DisplayName = displayName;
+        Status = status;
+        InstalledVersion = installedVersion;
+        CurrentVersion = currentVersion;
+        HasAttention = string.Equals(status, "outdated", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(status, "modified", StringComparison.OrdinalIgnoreCase);
+        RefreshLocalization();
+    }
+
+    public string HarnessId { get; }
+
+    public string DisplayName { get; }
+
+    public string Status { get; }
+
+    public string? InstalledVersion { get; }
+
+    public string CurrentVersion { get; }
+
+    public bool HasAttention { get; }
+
+    [ObservableProperty]
+    public partial string TooltipText { get; set; } = string.Empty;
+
+    public void RefreshLocalization()
+    {
+        if (string.Equals(Status, "outdated", StringComparison.OrdinalIgnoreCase))
+        {
+            TooltipText = $"{DisplayName} (v{InstalledVersion ?? "?"} \u2192 v{CurrentVersion})";
+            return;
+        }
+
+        if (string.Equals(Status, "modified", StringComparison.OrdinalIgnoreCase))
+        {
+            TooltipText = $"{DisplayName} ({Loc.Instance.AgentSkillStatusModified})";
+            return;
+        }
+
+        TooltipText = $"{DisplayName} (v{InstalledVersion ?? CurrentVersion})";
+    }
+}
 
 public sealed partial class AgentSkillHarnessItemViewModel : ObservableObject
 {
@@ -68,36 +116,76 @@ public sealed partial class AgentSkillHarnessItemViewModel : ObservableObject
 
     public bool IsNotInstalled => string.Equals(Status, "not-installed", StringComparison.OrdinalIgnoreCase);
 
-    public bool HasStatusDot => !IsNotInstalled;
-
-    public bool IsDotOn => IsInstalled;
-
-    public bool IsDotWarn => IsOutdated || IsModified || IsUnmanaged;
-
-    public bool IsDotDanger => IsInaccessible;
-
-    public bool IsWarningStatusText => IsOutdated || IsModified || IsUnmanaged || IsInaccessible;
-
     public bool CanToggle => !IsInaccessible;
 
     public bool HasInfoTip => !string.IsNullOrEmpty(InfoTipText);
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsSharedHighlighted))]
+    [NotifyPropertyChangedFor(nameof(ShowSharedAgentsBadge))]
     public partial bool IsSelected { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsSharedHighlighted))]
+    [NotifyPropertyChangedFor(nameof(ShowSharedAgentsBadge))]
     public partial bool IsProjectScope { get; set; }
 
     [ObservableProperty]
+    public partial bool IsForceOverwriteArmed { get; set; }
+
+    [ObservableProperty]
+    public partial bool ShowStatusIndicator { get; set; }
+
+    [ObservableProperty]
+    public partial bool HasStatusDot { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsDotOn { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsDotWarn { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsDotDanger { get; set; }
+
+    [ObservableProperty]
     public partial string StatusText { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial bool IsInstalledStatusText { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsWarningStatusText { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsDangerStatusText { get; set; }
+
+    [ObservableProperty]
+    public partial bool ShowPendingTag { get; set; }
+
+    [ObservableProperty]
+    public partial string PendingTagText { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial bool IsPendingInstall { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsPendingRemove { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsPendingOverwrite { get; set; }
+
+    [ObservableProperty]
+    public partial string PathTooltipText { get; set; } = string.Empty;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasInfoTip))]
     public partial string? InfoTipText { get; set; }
 
     public bool IsSharedHighlighted => IsProjectScope && HasSharedTarget && IsSelected;
+
+    public bool ShowSharedAgentsBadge => IsSharedHighlighted
+        && !string.Equals(HarnessId, HarnessRegistry.UniversalHarnessId, StringComparison.OrdinalIgnoreCase);
 
     public bool MatchesQuery(string query)
     {
@@ -135,22 +223,110 @@ public sealed partial class AgentSkillHarnessItemViewModel : ObservableObject
     public void RefreshLocalizedFields()
     {
         Loc loc = Loc.Instance;
-        StatusText = Status switch
-        {
-            "installed" => $"v{InstalledVersion ?? CurrentVersion}",
-            "outdated" => $"v{InstalledVersion ?? "?"} \u2192 v{CurrentVersion}",
-            "modified" => loc.AgentSkillStatusModified,
-            "unmanaged" => loc.AgentSkillStatusUnmanaged,
-            "inaccessible" => loc.AgentSkillStatusInaccessible,
-            _ => loc.AgentSkillStatusNotInstalled,
-        };
-
+        PathTooltipText = Loc.FormatApp("AgentSkill.RowPathTooltipFormat", DisplayPath);
         InfoTipText = HarnessId switch
         {
             HarnessRegistry.DevinHarnessId => loc.AgentSkillDevinTip,
             HarnessRegistry.UniversalHarnessId => loc.AgentSkillUniversalTip,
             _ => null,
         };
+        UpdateStatusPresentation();
+    }
+
+    partial void OnIsSelectedChanged(bool value)
+    {
+        UpdateStatusPresentation();
+    }
+
+    partial void OnIsForceOverwriteArmedChanged(bool value)
+    {
+        UpdateStatusPresentation();
+    }
+
+    private void UpdateStatusPresentation()
+    {
+        Loc loc = Loc.Instance;
+
+        ShowStatusIndicator = false;
+        HasStatusDot = false;
+        IsDotOn = false;
+        IsDotWarn = false;
+        IsDotDanger = false;
+        StatusText = string.Empty;
+        IsInstalledStatusText = false;
+        IsWarningStatusText = false;
+        IsDangerStatusText = false;
+
+        ShowPendingTag = false;
+        PendingTagText = string.Empty;
+        IsPendingInstall = false;
+        IsPendingRemove = false;
+        IsPendingOverwrite = false;
+
+        if (IsInaccessible)
+        {
+            ShowStatusIndicator = true;
+            HasStatusDot = true;
+            IsDotDanger = true;
+            IsDangerStatusText = true;
+            StatusText = loc.AgentSkillStatusInaccessible;
+            return;
+        }
+
+        if (IsNotInstalled)
+        {
+            if (IsSelected)
+            {
+                ShowPendingTag = true;
+                IsPendingInstall = true;
+                PendingTagText = loc.AgentSkillPendingInstallTag;
+            }
+
+            return;
+        }
+
+        if (IsInstalledLike && !IsSelected)
+        {
+            ShowPendingTag = true;
+            IsPendingRemove = true;
+            PendingTagText = loc.AgentSkillPendingRemoveTag;
+            return;
+        }
+
+        if ((IsModified || IsUnmanaged) && IsSelected && IsForceOverwriteArmed)
+        {
+            ShowPendingTag = true;
+            IsPendingOverwrite = true;
+            PendingTagText = loc.AgentSkillPendingOverwriteTag;
+            return;
+        }
+
+        ShowStatusIndicator = true;
+        HasStatusDot = true;
+        if (IsInstalled)
+        {
+            IsDotOn = true;
+            IsInstalledStatusText = true;
+            StatusText = $"v{InstalledVersion ?? CurrentVersion}";
+        }
+        else if (IsOutdated)
+        {
+            IsDotWarn = true;
+            IsWarningStatusText = true;
+            StatusText = $"v{InstalledVersion ?? "?"} \u2192 v{CurrentVersion}";
+        }
+        else if (IsModified)
+        {
+            IsDotWarn = true;
+            IsWarningStatusText = true;
+            StatusText = loc.AgentSkillStatusModified;
+        }
+        else if (IsUnmanaged)
+        {
+            IsDotWarn = true;
+            IsWarningStatusText = true;
+            StatusText = loc.AgentSkillStatusUnmanaged;
+        }
     }
 }
 
@@ -587,7 +763,17 @@ public sealed partial class AgentSkillModalViewModel : ObservableObject
 
     partial void OnForceOverwriteModifiedChanged(bool value)
     {
+        SyncForceOverwriteToItems();
         RecomputeDelta();
+    }
+
+    private void SyncForceOverwriteToItems()
+    {
+        bool armed = ForceOverwriteModified;
+        for (int i = 0; i < _allItems.Count; i++)
+        {
+            _allItems[i].IsForceOverwriteArmed = armed;
+        }
     }
 
     private async Task InspectTargetsAsync()
@@ -666,6 +852,7 @@ public sealed partial class AgentSkillModalViewModel : ObservableObject
                 var item = new AgentSkillHarnessItemViewModel(st, initiallySelected)
                 {
                     IsProjectScope = scope == SkillInstallScope.Project,
+                    IsForceOverwriteArmed = ForceOverwriteModified,
                 };
                 if (item.IsDetected)
                 {

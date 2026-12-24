@@ -11,6 +11,23 @@
     <conv:HexColorToBrushConverter x:Key="HexToBrush" />
   </UserControl.Resources>
 
+  <UserControl.Styles>
+    <Style Selector="Button.AgentSkillBadgeCluster">
+      <Setter Property="Height" Value="30" />
+      <Setter Property="Padding" Value="5,0" />
+      <Setter Property="CornerRadius" Value="7" />
+      <Setter Property="Background" Value="{DynamicResource ClearBgBrush}" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+    <Style Selector="Button.AgentSkillBadgeCluster:pointerover">
+      <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+    </Style>
+    <Style Selector="Button.AgentSkillBadgeCluster:pressed">
+      <Setter Property="Background" Value="{DynamicResource PressedBgBrush}" />
+    </Style>
+  </UserControl.Styles>
+
   <Grid RowDefinitions="Auto,*">
     <!-- STICKY SEARCH BAR -->
     <Border x:Name="SettingsSearchHeader"
@@ -233,64 +250,72 @@
             <Border Classes="FlatListHeader"
                     IsVisible="{Binding Search.ShowSectionIntegrations}">
               <StackPanel Spacing="0">
-                <!-- AI Agent Skill Integration (Compact Row + Mini Installed Badges + Install to… Modal) -->
+                <!-- AI Agent Skill Integration (Single-Line Row + Clickable Installed Badges + Adaptive Action Button) -->
                 <Border x:Name="AgentSkillSettingsRow"
                         Classes="PropRow"
                         IsVisible="{Binding Search.ShowAgentSkills}">
                   <Grid ColumnDefinitions="*,Auto">
-                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center" Margin="0,0,12,0">
-                      <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                        <TextBlock Classes="PropKey"
-                                   Text="{Binding SettingsAgentSkillLabel, Source={x:Static loc:Loc.Instance}}"
-                                   VerticalAlignment="Center" />
-                        <Ellipse Classes="StatusDot"
-                                 Classes.On="{Binding IsAgentSkillDotOn}"
-                                 Classes.Warn="{Binding IsAgentSkillDotWarn}"
-                                 Classes.Off="{Binding IsAgentSkillDotOff}"
-                                 VerticalAlignment="Center" />
-                      </StackPanel>
-                      <TextBlock x:Name="AgentSkillSummaryTextBlock"
-                                 Classes="PropSub"
-                                 Text="{Binding AgentSkillSummaryText}"
-                                 TextWrapping="Wrap" />
-                    </StackPanel>
+                    <TextBlock Grid.Column="0"
+                               Classes="PropKey"
+                               Text="{Binding SettingsAgentSkillLabel, Source={x:Static loc:Loc.Instance}}"
+                               VerticalAlignment="Center"
+                               Margin="0,0,12,0" />
 
                     <StackPanel Grid.Column="1"
                                 Orientation="Horizontal"
                                 Spacing="8"
                                 VerticalAlignment="Center">
-                      <!-- Mini LobeHub Color Badges for Installed Harnesses (up to 4 + "+N") -->
-                      <StackPanel Orientation="Horizontal"
-                                  Spacing="4"
-                                  IsVisible="{Binding HasInstalledAgentBadges}"
-                                  VerticalAlignment="Center">
-                        <ItemsControl x:Name="AgentSkillMiniBadgesControl"
-                                      ItemsSource="{Binding InstalledAgentBadges}">
-                          <ItemsControl.ItemsPanel>
-                            <ItemsPanelTemplate>
-                              <StackPanel Orientation="Horizontal" Spacing="4" />
-                            </ItemsPanelTemplate>
-                          </ItemsControl.ItemsPanel>
-                          <ItemsControl.ItemTemplate>
-                            <DataTemplate x:DataType="vm:InstalledHarnessBadgeItem">
-                              <Border Background="Transparent"
-                                      ToolTip.Tip="{Binding DisplayName}">
-                                <controls:AgentHarnessIcon HarnessId="{Binding HarnessId}"
-                                                           BoxSize="20"
-                                                           IconSize="13"
-                                                           BoxCornerRadius="5" />
-                              </Border>
-                            </DataTemplate>
-                          </ItemsControl.ItemTemplate>
-                        </ItemsControl>
-                        <TextBlock x:Name="AgentSkillExtraBadgesText"
-                                   IsVisible="{Binding HasExtraInstalledAgentBadges}"
-                                   Text="{Binding ExtraInstalledAgentBadgesText}"
-                                   FontFamily="{StaticResource MonoFontFamily}"
-                                   FontSize="11"
-                                   Foreground="{DynamicResource InkMutedBrush}"
-                                   VerticalAlignment="Center" />
-                      </StackPanel>
+                      <!-- Clickable Mini LobeHub Color Badges for Installed Harnesses (up to 4 + "+N") -->
+                      <Button x:Name="AgentSkillMiniBadgesButton"
+                              Classes="AgentSkillBadgeCluster"
+                              IsVisible="{Binding HasInstalledAgentBadges}"
+                              IsEnabled="{Binding CanOperateAgentSkills}"
+                              Command="{Binding OpenAgentSkillModalCommand}"
+                              ToolTip.Tip="{Binding AgentSkillBadgeClusterTooltip}">
+                        <StackPanel Orientation="Horizontal"
+                                    Spacing="5"
+                                    VerticalAlignment="Center">
+                          <ItemsControl x:Name="AgentSkillMiniBadgesControl"
+                                        ItemsSource="{Binding InstalledAgentBadges}">
+                            <ItemsControl.ItemsPanel>
+                              <ItemsPanelTemplate>
+                                <StackPanel Orientation="Horizontal" Spacing="3" />
+                              </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                              <DataTemplate x:DataType="vm:InstalledHarnessBadgeItem">
+                                <Border Background="Transparent"
+                                        ToolTip.Tip="{Binding TooltipText}">
+                                  <Panel Width="24" Height="24">
+                                    <controls:AgentHarnessIcon HarnessId="{Binding HarnessId}"
+                                                               BoxSize="22"
+                                                               IconSize="14"
+                                                               BoxCornerRadius="5.5"
+                                                               HorizontalAlignment="Center"
+                                                               VerticalAlignment="Center" />
+                                    <Ellipse Width="7"
+                                             Height="7"
+                                             Fill="{DynamicResource DotWarnBrush}"
+                                             Stroke="{DynamicResource MainBgBrush}"
+                                             StrokeThickness="1.25"
+                                             IsVisible="{Binding HasAttention}"
+                                             HorizontalAlignment="Right"
+                                             VerticalAlignment="Top"
+                                             IsHitTestVisible="False" />
+                                  </Panel>
+                                </Border>
+                              </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                          </ItemsControl>
+                          <TextBlock x:Name="AgentSkillExtraBadgesText"
+                                     IsVisible="{Binding HasExtraInstalledAgentBadges}"
+                                     Text="{Binding ExtraInstalledAgentBadgesText}"
+                                     FontFamily="{StaticResource MonoFontFamily}"
+                                     FontSize="11.5"
+                                     Foreground="{DynamicResource InkMutedBrush}"
+                                     VerticalAlignment="Center" />
+                        </StackPanel>
+                      </Button>
 
                       <Button x:Name="UpdateAllAgentSkillsButton"
                               Classes="BtnQuietLink"
@@ -304,8 +329,17 @@
                               IsEnabled="{Binding CanOperateAgentSkills}"
                               Command="{Binding OpenAgentSkillModalCommand}">
                         <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                          <controls:SvgIcon Kind="Download" IconSize="14" VerticalAlignment="Center" />
-                          <TextBlock Text="{Binding SettingsAgentSkillInstallTo, Source={x:Static loc:Loc.Instance}}"
+                          <Panel Width="14" Height="14" VerticalAlignment="Center">
+                            <controls:SvgIcon Kind="Download"
+                                              IconSize="14"
+                                              IsVisible="{Binding !HasInstalledAgentBadges}"
+                                              VerticalAlignment="Center" />
+                            <controls:SvgIcon Kind="Sliders"
+                                              IconSize="14"
+                                              IsVisible="{Binding HasInstalledAgentBadges}"
+                                              VerticalAlignment="Center" />
+                          </Panel>
+                          <TextBlock Text="{Binding AgentSkillActionButtonText}"
                                      VerticalAlignment="Center" />
                         </StackPanel>
                       </Button>

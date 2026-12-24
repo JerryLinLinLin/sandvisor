@@ -1603,8 +1603,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             ContextMenuSubtitle,
             DataRootPath,
             AppVersionDisplay,
-            SettingsUpdatePrimaryTitle,
-            AgentSkillSummaryText);
+            SettingsUpdatePrimaryTitle);
     }
 
     internal static AppThemeMode ParseThemeMode(string? value)

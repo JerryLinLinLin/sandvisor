@@ -17,13 +17,13 @@ public sealed partial class SettingsViewModel
     private int _agentSkillRefreshGeneration;
     private int _agentSkillInstalledCount;
     private int _agentSkillOutdatedCount;
-    private int _agentSkillModifiedCount;
 
     public event Action? RequestOpenAgentSkillModal;
 
     public ObservableCollection<InstalledHarnessBadgeItem> InstalledAgentBadges { get; } = [];
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(AgentSkillActionButtonText))]
     public partial bool HasInstalledAgentBadges { get; set; }
 
     [ObservableProperty]
@@ -36,15 +36,6 @@ public sealed partial class SettingsViewModel
     public string ExtraInstalledAgentBadgesText => $"+{ExtraInstalledAgentBadgeCount}";
 
     [ObservableProperty]
-    public partial bool IsAgentSkillDotOn { get; set; }
-
-    [ObservableProperty]
-    public partial bool IsAgentSkillDotWarn { get; set; }
-
-    [ObservableProperty]
-    public partial bool IsAgentSkillDotOff { get; set; } = true;
-
-    [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanOperateAgentSkills))]
     public partial bool IsUpdatingAgentSkills { get; set; }
 
@@ -54,10 +45,13 @@ public sealed partial class SettingsViewModel
 
     public string AgentSkillUpdateAllText => Loc.FormatApp("Settings.AgentSkillUpdateAllFormat", _agentSkillOutdatedCount);
 
-    public string AgentSkillSummaryText => FormatAgentSkillSummary(
-        _agentSkillInstalledCount,
-        _agentSkillOutdatedCount,
-        _agentSkillModifiedCount);
+    public string AgentSkillActionButtonText => HasInstalledAgentBadges
+        ? Loc.Instance.SettingsAgentSkillManage
+        : Loc.Instance.SettingsAgentSkillInstallTo;
+
+    public string AgentSkillBadgeClusterTooltip => _agentSkillInstalledCount == 1
+        ? Loc.Instance.SettingsAgentSkillSummaryInstalledOne
+        : Loc.FormatApp("Settings.AgentSkillSummaryInstalledFormat", _agentSkillInstalledCount);
 
     internal void SetAgentSkillEnvironmentFactory(Func<AgentSkillEnvironment>? factory)
     {
@@ -102,10 +96,10 @@ public sealed partial class SettingsViewModel
                 return;
             }
 
-            var badges = new List<InstalledHarnessBadgeItem>();
+            var attentionBadges = new List<InstalledHarnessBadgeItem>();
+            var regularBadges = new List<InstalledHarnessBadgeItem>();
             int installed = 0;
             int outdated = 0;
-            int modified = 0;
 
             for (int i = 0; i < statuses.Count; i++)
             {
@@ -113,34 +107,45 @@ public sealed partial class SettingsViewModel
                 if (st.Status is "installed" or "outdated" or "modified")
                 {
                     installed++;
-                    badges.Add(new InstalledHarnessBadgeItem(st.Harness.Id, st.Harness.DisplayName));
+                    var badge = new InstalledHarnessBadgeItem(
+                        st.Harness.Id,
+                        st.Harness.DisplayName,
+                        st.Status,
+                        st.InstalledVersion,
+                        st.CurrentVersion);
+                    if (badge.HasAttention)
+                    {
+                        attentionBadges.Add(badge);
+                    }
+                    else
+                    {
+                        regularBadges.Add(badge);
+                    }
+
                     if (string.Equals(st.Status, "outdated", StringComparison.OrdinalIgnoreCase))
                     {
                         outdated++;
-                    }
-                    else if (string.Equals(st.Status, "modified", StringComparison.OrdinalIgnoreCase))
-                    {
-                        modified++;
                     }
                 }
             }
 
             _agentSkillInstalledCount = installed;
             _agentSkillOutdatedCount = outdated;
-            _agentSkillModifiedCount = modified;
 
+            // Prioritize attention badges (outdated/modified) so warning dots never hide behind "+N".
             InstalledAgentBadges.Clear();
-            int visibleCount = Math.Min(badges.Count, MaxVisibleInstalledAgentBadges);
-            for (int i = 0; i < visibleCount; i++)
+            for (int i = 0; i < attentionBadges.Count && InstalledAgentBadges.Count < MaxVisibleInstalledAgentBadges; i++)
             {
-                InstalledAgentBadges.Add(badges[i]);
+                InstalledAgentBadges.Add(attentionBadges[i]);
             }
 
-            HasInstalledAgentBadges = visibleCount > 0;
-            ExtraInstalledAgentBadgeCount = Math.Max(0, badges.Count - MaxVisibleInstalledAgentBadges);
-            IsAgentSkillDotWarn = outdated > 0 || modified > 0;
-            IsAgentSkillDotOn = installed > 0 && !IsAgentSkillDotWarn;
-            IsAgentSkillDotOff = installed == 0;
+            for (int i = 0; i < regularBadges.Count && InstalledAgentBadges.Count < MaxVisibleInstalledAgentBadges; i++)
+            {
+                InstalledAgentBadges.Add(regularBadges[i]);
+            }
+
+            HasInstalledAgentBadges = InstalledAgentBadges.Count > 0;
+            ExtraInstalledAgentBadgeCount = Math.Max(0, installed - MaxVisibleInstalledAgentBadges);
 
             NotifyAgentSkillLocalizedProperties();
             if (HasSearchQuery)
@@ -161,6 +166,11 @@ public sealed partial class SettingsViewModel
 
     internal void RefreshAgentSkillLocalizedText()
     {
+        for (int i = 0; i < InstalledAgentBadges.Count; i++)
+        {
+            InstalledAgentBadges[i].RefreshLocalization();
+        }
+
         NotifyAgentSkillLocalizedProperties();
     }
 
@@ -276,35 +286,7 @@ public sealed partial class SettingsViewModel
     {
         OnPropertyChanged(nameof(HasOutdatedAgentSkills));
         OnPropertyChanged(nameof(AgentSkillUpdateAllText));
-        OnPropertyChanged(nameof(AgentSkillSummaryText));
-    }
-
-    private static string FormatAgentSkillSummary(int installed, int outdated, int modified)
-    {
-        if (installed <= 0)
-        {
-            return Loc.Instance.SettingsAgentSkillSummaryNone;
-        }
-
-        var parts = new List<string>(3)
-        {
-            installed == 1
-                ? Loc.Instance.SettingsAgentSkillSummaryInstalledOne
-                : Loc.FormatApp("Settings.AgentSkillSummaryInstalledFormat", installed),
-        };
-
-        if (outdated > 0)
-        {
-            parts.Add(outdated == 1
-                ? Loc.Instance.SettingsAgentSkillSummaryUpdateOne
-                : Loc.FormatApp("Settings.AgentSkillSummaryUpdatesFormat", outdated));
-        }
-
-        if (modified > 0)
-        {
-            parts.Add(Loc.FormatApp("Settings.AgentSkillSummaryModifiedFormat", modified));
-        }
-
-        return string.Join(Loc.Instance.SettingsAgentSkillSummarySeparator, parts);
+        OnPropertyChanged(nameof(AgentSkillActionButtonText));
+        OnPropertyChanged(nameof(AgentSkillBadgeClusterTooltip));
     }
 }

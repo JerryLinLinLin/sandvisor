@@ -18364,17 +18364,44 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
             SettingsView settingsView = FindSingleDescendant<SettingsView>(window);
             Border agentSkillRow = Assert.IsType<Border>(settingsView.FindControl<Border>("AgentSkillSettingsRow"));
+            Button badgeClusterButton = Assert.IsType<Button>(settingsView.FindControl<Button>("AgentSkillMiniBadgesButton"));
             ToggleButton explorerToggle = Assert.IsType<ToggleButton>(settingsView.FindControl<ToggleButton>("ExplorerContextMenuToggle"));
             Assert.True(agentSkillRow.IsEffectivelyVisible);
+            Assert.True(badgeClusterButton.IsEffectivelyVisible);
             Assert.True(explorerToggle.IsEffectivelyVisible);
+            // Single-line Settings row: no redundant status dot or subtitle beside the title.
+            Assert.Null(settingsView.FindControl<TextBlock>("AgentSkillSummaryTextBlock"));
+            Assert.DoesNotContain(
+                agentSkillRow.GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Ellipse>(),
+                el => el.Classes.Contains("StatusDot"));
 
             Assert.Equal(4, viewModel.Settings.InstalledAgentBadges.Count);
             Assert.True(viewModel.Settings.HasInstalledAgentBadges);
             Assert.False(viewModel.Settings.HasExtraInstalledAgentBadges);
             Assert.True(viewModel.Settings.HasOutdatedAgentSkills);
-            Assert.True(viewModel.Settings.IsAgentSkillDotWarn);
-            Assert.False(viewModel.Settings.IsAgentSkillDotOn);
-            Assert.Contains("4", viewModel.Settings.AgentSkillSummaryText, StringComparison.Ordinal);
+            Assert.Equal(Loc.Instance.SettingsAgentSkillManage, viewModel.Settings.AgentSkillActionButtonText);
+            Assert.Contains("4", viewModel.Settings.AgentSkillBadgeClusterTooltip, StringComparison.Ordinal);
+
+            InstalledHarnessBadgeItem antigravityBadge = viewModel.Settings.InstalledAgentBadges.Single(b => b.HarnessId == "antigravity");
+            InstalledHarnessBadgeItem openClawBadge = viewModel.Settings.InstalledAgentBadges.Single(b => b.HarnessId == "openclaw");
+            InstalledHarnessBadgeItem claudeBadge = viewModel.Settings.InstalledAgentBadges.Single(b => b.HarnessId == "claude");
+            Assert.True(antigravityBadge.HasAttention);
+            Assert.Contains("1.4.0", antigravityBadge.TooltipText, StringComparison.Ordinal);
+            Assert.Contains("1.5.0", antigravityBadge.TooltipText, StringComparison.Ordinal);
+            Assert.True(openClawBadge.HasAttention);
+            Assert.Contains(Loc.Instance.AgentSkillStatusModified, openClawBadge.TooltipText, StringComparison.Ordinal);
+            Assert.False(claudeBadge.HasAttention);
+            Assert.Contains("1.5.0", claudeBadge.TooltipText, StringComparison.Ordinal);
+
+            // Live language switch refreshes badge tooltips, cluster tooltip, and action button label without restarting.
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            PumpUi(window);
+            Assert.Equal("Manage\u2026", viewModel.Settings.AgentSkillActionButtonText);
+            Assert.Contains("Modified", openClawBadge.TooltipText, StringComparison.Ordinal);
+            Assert.Contains("4 tools", viewModel.Settings.AgentSkillBadgeClusterTooltip, StringComparison.Ordinal);
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            PumpUi(window);
+            Assert.Equal(Loc.Instance.SettingsAgentSkillManage, viewModel.Settings.AgentSkillActionButtonText);
 
             if (!string.IsNullOrWhiteSpace(captureDir))
             {
@@ -18432,8 +18459,9 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             viewModel.Notifications.Clear();
             PumpUi(window);
 
-            // 4. Open "Install to…" modal and verify detected/undetected groups, search, overwrite guard, and apply.
-            viewModel.Settings.OpenAgentSkillModalCommand.Execute(null);
+            // 4. Click installed badge cluster button to open modal; verify single-line rows, hidden uninstalled text, path tooltips, and pending tags.
+            Assert.NotNull(badgeClusterButton.Command);
+            badgeClusterButton.Command.Execute(null);
             await viewModel.AgentSkillModal.OpenAsync();
             PumpUi(window);
 
@@ -18445,6 +18473,22 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.False(viewModel.AgentSkillModal.IsOtherListVisible);
             Assert.True(viewModel.AgentSkillModal.ShowForceOverwriteOption);
             Assert.False(viewModel.AgentSkillModal.ForceOverwriteModified);
+
+            // Uninstalled unchecked row hides status text (no repetitive "Not installed") and exposes install path only via ToolTip.
+            AgentSkillHarnessItemViewModel codexInitial = viewModel.AgentSkillModal.DetectedItems.Single(i => i.HarnessId == "codex");
+            Assert.False(codexInitial.ShowStatusIndicator);
+            Assert.False(codexInitial.ShowPendingTag);
+            Assert.Contains(".codex/skills/sandvisor", codexInitial.PathTooltipText, StringComparison.Ordinal);
+
+            Border codexInitialBorder = modalView.GetVisualDescendants()
+                .OfType<Border>()
+                .First(b => b.Classes.Contains("AgentSkillHarnessRow")
+                    && b.DataContext is AgentSkillHarnessItemViewModel h
+                    && h.HarnessId == "codex");
+            Assert.Equal(codexInitial.PathTooltipText, ToolTip.GetTip(codexInitialBorder));
+            Assert.DoesNotContain(
+                codexInitialBorder.GetVisualDescendants().OfType<TextBlock>(),
+                tb => string.Equals(tb.Text, codexInitial.DisplayPath, StringComparison.Ordinal));
 
             if (!string.IsNullOrWhiteSpace(captureDir))
             {
@@ -18511,26 +18555,51 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 Key = Key.Space,
             });
             Assert.True(codexItem.IsSelected);
+            Assert.True(codexItem.ShowPendingTag);
+            Assert.True(codexItem.IsPendingInstall);
+            Assert.False(codexItem.ShowStatusIndicator);
+            Assert.Equal(Loc.Instance.AgentSkillPendingInstallTag, codexItem.PendingTagText);
 
             // Re-invoking OpenAgentSkillModal while already open must NOT wipe unsaved selections.
             viewModel.Settings.OpenAgentSkillModalCommand.Execute(null);
             PumpUi(window);
             Assert.True(codexItem.IsSelected);
 
-            // Unchecking the only modified harness hides the overwrite guard and automatically disarms ForceOverwriteModified.
+            // Unchecking the only modified harness shows "Will remove", hides the overwrite guard, and disarms ForceOverwriteModified.
             viewModel.AgentSkillModal.ForceOverwriteModified = true;
+            Assert.True(openClawItem.ShowPendingTag);
+            Assert.True(openClawItem.IsPendingOverwrite);
+            Assert.Equal(Loc.Instance.AgentSkillPendingOverwriteTag, openClawItem.PendingTagText);
+
             viewModel.AgentSkillModal.ToggleHarnessCommand.Execute(openClawItem);
             PumpUi(window);
+            Assert.True(openClawItem.ShowPendingTag);
+            Assert.True(openClawItem.IsPendingRemove);
+            Assert.Equal(Loc.Instance.AgentSkillPendingRemoveTag, openClawItem.PendingTagText);
             Assert.False(viewModel.AgentSkillModal.ShowForceOverwriteOption);
             Assert.False(viewModel.AgentSkillModal.ForceOverwriteModified);
+
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                CaptureIfRequested(window, captureDir, "agent-skill-02b-modal-pending-tags-zh-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "agent-skill-02b-modal-pending-tags-zh-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+            }
+
             viewModel.AgentSkillModal.ToggleHarnessCommand.Execute(openClawItem);
             PumpUi(window);
             Assert.True(viewModel.AgentSkillModal.ShowForceOverwriteOption);
             Assert.False(viewModel.AgentSkillModal.ForceOverwriteModified);
+            Assert.True(openClawItem.ShowStatusIndicator);
+            Assert.False(openClawItem.ShowPendingTag);
 
             viewModel.AgentSkillModal.ToggleHarnessCommand.Execute(devinItem);
             viewModel.AgentSkillModal.ForceOverwriteModified = true;
             PumpUi(window);
+            Assert.True(openClawItem.IsPendingOverwrite);
             Assert.True(viewModel.AgentSkillModal.CanApply);
 
             await viewModel.AgentSkillModal.ApplyCommand.ExecuteAsync(null);
@@ -18541,12 +18610,12 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.True(File.Exists(Path.Combine(appData, "devin", "skills", "sandvisor", "SKILL.md")));
             Assert.DoesNotContain("local user tweak", await File.ReadAllTextAsync(openClawSkillMd), StringComparison.Ordinal);
 
-            // Settings row now reflects 6 installed tools: 4 mini badges + "+2" overflow + green On status dot + Status Toast.
+            // Settings row now reflects 6 installed tools: 4 clickable mini badges + "+2" overflow + zero attention dots + Manage… label.
             Assert.Equal(4, viewModel.Settings.InstalledAgentBadges.Count);
+            Assert.All(viewModel.Settings.InstalledAgentBadges, b => Assert.False(b.HasAttention));
             Assert.True(viewModel.Settings.HasExtraInstalledAgentBadges);
             Assert.Equal("+2", viewModel.Settings.ExtraInstalledAgentBadgesText);
-            Assert.True(viewModel.Settings.IsAgentSkillDotOn);
-            Assert.False(viewModel.Settings.IsAgentSkillDotWarn);
+            Assert.Equal(Loc.Instance.SettingsAgentSkillManage, viewModel.Settings.AgentSkillActionButtonText);
             Assert.Single(viewModel.Notifications);
             Assert.Contains("OpenAI Codex", viewModel.Notifications[0].Body, StringComparison.Ordinal);
             Assert.Contains("Devin", viewModel.Notifications[0].Body, StringComparison.Ordinal);
@@ -18561,6 +18630,15 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
                 PumpUi(window);
             }
+
+            // When >4 harnesses are installed and a 5th+ harness (OpenClaw) is modified, it is prioritized into the visible 4 badges.
+            await File.AppendAllTextAsync(openClawSkillMd, "\n# post-apply tweak\n");
+            await viewModel.Settings.RefreshAgentSkillSummaryAsync();
+            PumpUi(window);
+            Assert.Equal(4, viewModel.Settings.InstalledAgentBadges.Count);
+            Assert.Equal("openclaw", viewModel.Settings.InstalledAgentBadges[0].HarnessId);
+            Assert.True(viewModel.Settings.InstalledAgentBadges[0].HasAttention);
+            Assert.Equal("+2", viewModel.Settings.ExtraInstalledAgentBadgesText);
 
             // 5. Re-open modal in Project scope: verify non-sticky ShowUndetected on scope switch, hover InfoTip, invalid path rejection, shared-path sync & deduped write.
             viewModel.Notifications.Clear();
@@ -18615,6 +18693,11 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.True(projCodex.IsSharedHighlighted);
             Assert.True(projOpenClaw.IsSharedHighlighted);
             Assert.True(projUniversal.IsSharedHighlighted);
+            Assert.True(projAgy.ShowSharedAgentsBadge);
+            Assert.True(projCodex.ShowSharedAgentsBadge);
+            Assert.True(projOpenClaw.ShowSharedAgentsBadge);
+            Assert.False(projUniversal.ShowSharedAgentsBadge);
+            Assert.True(projAgy.IsPendingInstall);
             Assert.Contains("1", viewModel.AgentSkillModal.DeltaSummaryText, StringComparison.Ordinal);
 
             if (!string.IsNullOrWhiteSpace(captureDir))
