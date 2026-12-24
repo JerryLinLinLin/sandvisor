@@ -90,8 +90,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         string contextMenuSubtitle,
         string dataRootPath,
         string versionDisplay,
-        string? updateStatusTitle = null,
-        string? agentSkillSummary = null)
+        string? updateStatusTitle = null)
     {
         string trimmed = query?.Trim() ?? string.Empty;
         if (trimmed.Length == 0)
@@ -118,8 +117,8 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         ShowAgentSkills = Matches(
             terms,
             secIntegrations,
-            $"{loc.SettingsAgentSkillLabel} {loc.SettingsAgentSkillInstallTo}",
-            $"{agentSkillSummary} ai agent skill skills harness claude cursor codex copilot antigravity gemini opencode devin windsurf openclaw cline kilocode kiro trae agents 技能 代理 エージェント スキル");
+            $"{loc.SettingsAgentSkillLabel} {loc.SettingsAgentSkillInstallTo} {loc.SettingsAgentSkillManage}",
+            "ai agent skill skills manage harness claude cursor codex copilot antigravity gemini opencode devin windsurf openclaw cline kilocode kiro trae agents 技能 代理 管理 エージェント スキル");
         ShowExplorerMenu = Matches(terms, secIntegrations, loc.SettingsExplorerMenuLabel, $"{contextMenuSubtitle} explorer context menu right click shell 资源管理器 右键菜单 檔案總管 右鍵選單 エクスプローラー");
         ShowSectionIntegrations = ShowAgentSkills || ShowExplorerMenu;
 

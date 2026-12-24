@@ -1062,9 +1062,8 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string SettingsSectionIntegrations => GetApp("Settings.SectionIntegrations");
     public string SettingsAgentSkillLabel => GetApp("Settings.AgentSkillLabel");
     public string SettingsAgentSkillInstallTo => GetApp("Settings.AgentSkillInstallTo");
-    public string SettingsAgentSkillSummaryNone => GetApp("Settings.AgentSkillSummaryNone");
+    public string SettingsAgentSkillManage => GetApp("Settings.AgentSkillManage");
     public string SettingsAgentSkillSummaryInstalledOne => GetApp("Settings.AgentSkillSummaryInstalledOne");
-    public string SettingsAgentSkillSummaryUpdateOne => GetApp("Settings.AgentSkillSummaryUpdateOne");
     public string SettingsAgentSkillSummarySeparator => GetApp("Settings.AgentSkillSummarySeparator");
     public string AgentSkillModalTitle => GetApp("AgentSkill.ModalTitle");
     public string AgentSkillScopeGlobal => GetApp("AgentSkill.ScopeGlobal");
@@ -1079,7 +1078,10 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string AgentSkillNoneDetectedTip => GetApp("AgentSkill.NoneDetectedTip");
     public string AgentSkillDevinTip => GetApp("AgentSkill.DevinTip");
     public string AgentSkillUniversalTip => GetApp("AgentSkill.UniversalTip");
-    public string AgentSkillStatusNotInstalled => GetApp("AgentSkill.StatusNotInstalled");
+    public string AgentSkillPendingInstallTag => GetApp("AgentSkill.PendingInstallTag");
+    public string AgentSkillPendingRemoveTag => GetApp("AgentSkill.PendingRemoveTag");
+    public string AgentSkillPendingOverwriteTag => GetApp("AgentSkill.PendingOverwriteTag");
+    public string AgentSkillSharedAgentsBadge => GetApp("AgentSkill.SharedAgentsBadge");
     public string AgentSkillStatusModified => GetApp("AgentSkill.StatusModified");
     public string AgentSkillStatusUnmanaged => GetApp("AgentSkill.StatusUnmanaged");
     public string AgentSkillStatusInaccessible => GetApp("AgentSkill.StatusInaccessible");
