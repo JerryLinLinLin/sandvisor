@@ -160,6 +160,7 @@
   "Network.PolicyAppliedStatus": "已更新网络设置：{0}",
   "Library.TabTemplates": "软件模板",
   "Library.TabBaseImages": "系统镜像",
+  "Library.TemplatesHeaderDesc": "可复用的预装软件环境，新建沙盒时可直接使用",
   "Library.BaseImagesHeaderDesc": "由官方 Windows 11 ISO 构建的干净只读系统镜像",
   "Library.ColName": "名称",
   "Library.ColStatus": "状态",

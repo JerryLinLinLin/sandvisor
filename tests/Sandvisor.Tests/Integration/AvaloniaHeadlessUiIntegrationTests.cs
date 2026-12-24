@@ -7022,11 +7022,14 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Equal(ClipboardMode.Disabled, viewModel.NewSandboxWizard.SelectedClipboard?.Value);
             viewModel.NewSandboxWizard.CancelCommand.Execute(null);
 
-            // 3. Templates omits redundant explanatory header prose; Base Images retains its header description.
+            // 3. Templates & Base Images header descriptions replace duplicated page titles.
             viewModel.NavigateTemplatesCommand.Execute(null);
             PumpUi(window);
             TemplatesView templatesView = FindSingleDescendant<TemplatesView>(window);
             Assert.NotNull(templatesView.FindControl<Button>("NewTemplateButton"));
+            Assert.Contains(
+                templatesView.GetVisualDescendants().OfType<TextBlock>(),
+                tb => string.Equals(tb.Text, Loc.Instance.LibraryTemplatesHeaderDesc, StringComparison.Ordinal));
             CaptureIfRequested(window, screenshotDir, "r2-templates-light.png");
 
             viewModel.NavigateBaseImagesCommand.Execute(null);
@@ -17970,6 +17973,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             // Verify --open-software-job toast activation opens directly to Finished summary when job is completed!
             viewModel.CloseTemplateSoftwareModal();
             PumpUi(window);
+            CaptureIfRequested(window, captureDir, "templates-compact-820x560-light.png", minWidth: 800, minHeight: 540);
             var failedCompletedJob = new TemplateSoftwareJobState(
                 OperationId: "swjob-ui-toast-fail",
                 TemplateId: editableTemplate.Id,

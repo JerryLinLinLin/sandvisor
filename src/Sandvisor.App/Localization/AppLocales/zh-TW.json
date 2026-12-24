@@ -160,6 +160,7 @@
   "Network.PolicyAppliedStatus": "已更新 {0} 的網路設定",
   "Library.TabTemplates": "軟體範本",
   "Library.TabBaseImages": "系統映像",
+  "Library.TemplatesHeaderDesc": "可重複使用的預裝軟體環境，供多個新沙盒共用",
   "Library.BaseImagesHeaderDesc": "由官方 Windows 11 ISO 建置的乾淨唯讀系統映像",
   "Library.ColName": "名稱",
   "Library.ColStatus": "狀態",
