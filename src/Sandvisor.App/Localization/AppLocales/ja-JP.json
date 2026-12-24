@@ -160,6 +160,7 @@
   "Network.PolicyAppliedStatus": "{0} のネットワーク設定を更新しました",
   "Library.TabTemplates": "ソフトウェアテンプレート",
   "Library.TabBaseImages": "ベースイメージ",
+  "Library.TemplatesHeaderDesc": "新しいサンドボックス間で共有できる、アプリ構成済みの再利用可能な環境です",
   "Library.BaseImagesHeaderDesc": "公式 ISO から構築されたクリーンな読み取り専用の Windows 11 システムイメージです",
   "Library.ColName": "名前",
   "Library.ColStatus": "状態",

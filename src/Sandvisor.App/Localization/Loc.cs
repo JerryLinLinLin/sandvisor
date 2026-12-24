@@ -260,6 +260,7 @@ public sealed partial class Loc : INotifyPropertyChanged
 
     public string LibraryTabTemplates => GetApp("Library.TabTemplates");
     public string LibraryTabBaseImages => GetApp("Library.TabBaseImages");
+    public string LibraryTemplatesHeaderDesc => GetApp("Library.TemplatesHeaderDesc");
     public string LibraryBaseImagesHeaderDesc => GetApp("Library.BaseImagesHeaderDesc");
     public string LibraryColName => GetApp("Library.ColName");
     public string LibraryColStatus => GetApp("Library.ColStatus");
