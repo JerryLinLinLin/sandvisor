@@ -1001,26 +1001,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
             return;
         }
 
-        int depCount = 0;
-        for (int i = 0; i < state.Sandboxes.Count; i++)
-        {
-            if (string.Equals(state.Sandboxes[i].TemplateId, updated.Id, StringComparison.OrdinalIgnoreCase))
-            {
-                depCount++;
-            }
-        }
-
-        bool maintOpen = false;
-        string maintId = $"maint-{updated.Id}";
-        for (int i = 0; i < runningSandboxes.Count; i++)
-        {
-            if (string.Equals(runningSandboxes[i].SandboxId, maintId, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(runningSandboxes[i].MaintenanceTemplateId, updated.Id, StringComparison.OrdinalIgnoreCase))
-            {
-                maintOpen = true;
-                break;
-            }
-        }
+        (int depCount, bool maintOpen) = ResolveTemplateRuntimeUsage(state, runningSandboxes, updated.Id);
 
         bool inventoryChanged = updated.SoftwareInventoryScannedAtUtc != _template.SoftwareInventoryScannedAtUtc
             || (updated.SoftwareInventory?.Count ?? 0) != (_template.SoftwareInventory?.Count ?? 0);
@@ -2848,17 +2829,63 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
 
     private bool IsAlreadyInstalled(string wingetId) => FindInstalledEntry(wingetId) is not null;
 
-    private int CountUserInstalledApps()
+    private int CountUserInstalledApps() => CountUserInstalledApps(_template);
+
+    internal static (int DependentSandboxCount, bool IsMaintenanceOpen) ResolveTemplateRuntimeUsage(
+        SandvisorStateDocument state,
+        IReadOnlyList<RunningSandboxInfo> runningSandboxes,
+        string templateId)
     {
-        if (_template?.SoftwareInventory is null)
+        int dependentSandboxCount = 0;
+        HashSet<string> persistedSandboxIds = new(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < state.Sandboxes.Count; i++)
         {
-            return _template?.InstalledSoftware?.Count ?? 0;
+            SandboxProfile sb = state.Sandboxes[i];
+            persistedSandboxIds.Add(sb.Id);
+            if (string.Equals(sb.TemplateId, templateId, StringComparison.OrdinalIgnoreCase))
+            {
+                dependentSandboxCount++;
+            }
+        }
+
+        bool isMaintenanceOpen = false;
+        string maintId = $"maint-{templateId}";
+        for (int i = 0; i < runningSandboxes.Count; i++)
+        {
+            RunningSandboxInfo running = runningSandboxes[i];
+            if (running.State == SandboxInstanceState.Maintenance
+                || string.Equals(running.SandboxId, maintId, StringComparison.OrdinalIgnoreCase))
+            {
+                if (string.Equals(running.SandboxId, maintId, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(running.MaintenanceTemplateId, templateId, StringComparison.OrdinalIgnoreCase))
+                {
+                    isMaintenanceOpen = true;
+                }
+
+                continue;
+            }
+
+            if (!persistedSandboxIds.Contains(running.SandboxId)
+                && string.Equals(running.TemplateId, templateId, StringComparison.OrdinalIgnoreCase))
+            {
+                dependentSandboxCount++;
+            }
+        }
+
+        return (dependentSandboxCount, isMaintenanceOpen);
+    }
+
+    internal static int CountUserInstalledApps(SoftwareTemplateRecord? template)
+    {
+        if (template?.SoftwareInventory is null)
+        {
+            return template?.InstalledSoftware?.Count ?? 0;
         }
 
         int count = 0;
-        for (int i = 0; i < _template.SoftwareInventory.Count; i++)
+        for (int i = 0; i < template.SoftwareInventory.Count; i++)
         {
-            if (!string.Equals(_template.SoftwareInventory[i].Category, "builtin", StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(template.SoftwareInventory[i].Category, "builtin", StringComparison.OrdinalIgnoreCase))
             {
                 count++;
             }

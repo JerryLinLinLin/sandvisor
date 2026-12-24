@@ -176,7 +176,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             ShowToast,
             ShowErrorDialog,
             CloseTemplateSoftwareModal);
-        Library.AttachSoftwareStoreHooks(SoftwareCatalog, (id, preferInv) => OpenTemplateSoftwareModal(id, preferInv));
+        TemplateEditPathModal = new TemplateEditPathModalViewModel(
+            templateId => OpenTemplateSoftwareModal(templateId, preferInventoryTab: false),
+            templateId => Library.StartMaintenanceByIdAsync(templateId),
+            CloseTemplateEditPathModal);
+        Library.AttachSoftwareStoreHooks(SoftwareCatalog, (id, preferInv) => OpenTemplateEditEntry(id, preferInv));
 
         Func<AgentSkillEnvironment> resolvedSkillEnvFactory = agentSkillEnvironmentFactory
             ?? (static () => AgentSkillEnvironment.CreateDefault(SettingsViewModel.ResolveCurrentVersionNumber()));
@@ -279,6 +283,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     public partial bool IsTemplateSoftwareModalOpen { get; set; }
+
+    public TemplateEditPathModalViewModel TemplateEditPathModal { get; }
+
+    [ObservableProperty]
+    public partial bool IsTemplateEditPathModalOpen { get; set; }
 
     private TemplateSoftwareJobState? _lastTemplateSoftwareJob;
 
@@ -1505,57 +1514,68 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    partial void OnIsTemplateEditPathModalOpenChanged(bool value)
+    {
+        if (value)
+        {
+            IsStatusPopoverOpen = false;
+        }
+        else
+        {
+            TemplateEditPathModal.OnModalClosed();
+        }
+    }
+
+    public void OpenTemplateEditEntry(string templateId, bool preferInventoryTab = false)
+    {
+        if (!TryResolveTemplateLiveStatus(
+            templateId,
+            out SoftwareTemplateRecord? template,
+            out int depCount,
+            out bool maintOpen,
+            out bool editorDesktopOpen))
+        {
+            return;
+        }
+
+        bool hasRunningJobForThis = _lastTemplateSoftwareJob is { IsRunning: true }
+            && string.Equals(_lastTemplateSoftwareJob.TemplateId, template!.Id, StringComparison.OrdinalIgnoreCase);
+
+        if (preferInventoryTab || depCount > 0 || hasRunningJobForThis)
+        {
+            OpenTemplateSoftwareModal(template!.Id, preferInventoryTab || depCount > 0);
+            return;
+        }
+
+        IsTemplateSoftwareModalOpen = false;
+        TemplateEditPathModal.OpenForTemplate(template!, maintOpen, editorDesktopOpen);
+        IsTemplateEditPathModalOpen = true;
+    }
+
+    public void CloseTemplateEditPathModal()
+    {
+        IsTemplateEditPathModalOpen = false;
+    }
+
     public void OpenTemplateSoftwareModal(
         string templateId,
         bool preferInventoryTab = false,
         bool showCompletedJobSummary = false)
     {
-        if (_lastState is null || string.IsNullOrWhiteSpace(templateId))
+        if (!TryResolveTemplateLiveStatus(
+            templateId,
+            out SoftwareTemplateRecord? template,
+            out int depCount,
+            out bool maintOpen,
+            out bool editorDesktopOpen))
         {
             return;
         }
 
-        SoftwareTemplateRecord? template = null;
-        for (int i = 0; i < _lastState.Templates.Count; i++)
-        {
-            if (string.Equals(_lastState.Templates[i].Id, templateId, StringComparison.OrdinalIgnoreCase))
-            {
-                template = _lastState.Templates[i];
-                break;
-            }
-        }
-
-        if (template is null || GuestEnvironmentCompatibility.IsTemplateOutdated(_lastState, template))
-        {
-            return;
-        }
-
-        int depCount = 0;
-        for (int i = 0; i < _lastState.Sandboxes.Count; i++)
-        {
-            if (string.Equals(_lastState.Sandboxes[i].TemplateId, template.Id, StringComparison.OrdinalIgnoreCase))
-            {
-                depCount++;
-            }
-        }
-
-        bool maintOpen = false;
-        string maintId = $"maint-{template.Id}";
-        for (int i = 0; i < _lastRunning.Count; i++)
-        {
-            if (string.Equals(_lastRunning[i].SandboxId, maintId, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(_lastRunning[i].MaintenanceTemplateId, template.Id, StringComparison.OrdinalIgnoreCase))
-            {
-                maintOpen = true;
-                break;
-            }
-        }
-
-        bool editorDesktopOpen = maintOpen && _railController.GetTrackedWindowCount(maintId) > 0;
-
+        IsTemplateEditPathModalOpen = false;
         TemplateSoftwareModal.OpenForTemplate(
-            template,
-            _lastState.Settings,
+            template!,
+            _lastState!.Settings,
             depCount,
             maintOpen,
             _lastTemplateSoftwareJob,
@@ -1568,6 +1588,46 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public void CloseTemplateSoftwareModal()
     {
         IsTemplateSoftwareModalOpen = false;
+    }
+
+    private bool TryResolveTemplateLiveStatus(
+        string templateId,
+        out SoftwareTemplateRecord? template,
+        out int dependentSandboxCount,
+        out bool isMaintenanceOpen,
+        out bool isEditorDesktopOpen)
+    {
+        template = null;
+        dependentSandboxCount = 0;
+        isMaintenanceOpen = false;
+        isEditorDesktopOpen = false;
+
+        if (_lastState is null || string.IsNullOrWhiteSpace(templateId))
+        {
+            return false;
+        }
+
+        for (int i = 0; i < _lastState.Templates.Count; i++)
+        {
+            if (string.Equals(_lastState.Templates[i].Id, templateId, StringComparison.OrdinalIgnoreCase))
+            {
+                template = _lastState.Templates[i];
+                break;
+            }
+        }
+
+        if (template is null || GuestEnvironmentCompatibility.IsTemplateOutdated(_lastState, template))
+        {
+            template = null;
+            return false;
+        }
+
+        (dependentSandboxCount, isMaintenanceOpen) = TemplateSoftwareModalViewModel.ResolveTemplateRuntimeUsage(
+            _lastState,
+            _lastRunning,
+            template.Id);
+        isEditorDesktopOpen = isMaintenanceOpen && _railController.GetTrackedWindowCount($"maint-{template.Id}") > 0;
+        return true;
     }
 
     partial void OnIsCustomNetworkDialogOpenChanged(bool value)
@@ -1829,6 +1889,17 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     bool editorDesktopOpen = TemplateSoftwareModal.CurrentTemplateId is string openTemplateId
                         && _railController.GetTrackedWindowCount($"maint-{openTemplateId}") > 0;
                     TemplateSoftwareModal.SyncFromState(
+                        state,
+                        _lastRunning,
+                        response.TemplateSoftwareJob,
+                        isEditorDesktopOpen: editorDesktopOpen);
+                }
+
+                if (IsTemplateEditPathModalOpen)
+                {
+                    bool editorDesktopOpen = TemplateEditPathModal.CurrentTemplateId is string editPathTemplateId
+                        && _railController.GetTrackedWindowCount($"maint-{editPathTemplateId}") > 0;
+                    TemplateEditPathModal.SyncFromState(
                         state,
                         _lastRunning,
                         response.TemplateSoftwareJob,
@@ -5435,6 +5506,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 bool isOpen = count > 0;
                 Library.UpdateTemplateEditorDesktopOpen(templateId, isOpen);
                 TemplateSoftwareModal.UpdateEditorDesktopOpen(templateId, isOpen);
+                TemplateEditPathModal.UpdateEditorDesktopOpen(templateId, isOpen);
                 return;
             }
 
@@ -5508,6 +5580,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             string templateId = sandboxId[maintPrefix.Length..];
             Library.UpdateTemplateEditorDesktopOpen(templateId, isEditorDesktopOpen: false);
             TemplateSoftwareModal.UpdateEditorDesktopOpen(templateId, isEditorDesktopOpen: false);
+            TemplateEditPathModal.UpdateEditorDesktopOpen(templateId, isEditorDesktopOpen: false);
 
             string templateName = templateId;
             if (_lastState is not null)
@@ -5714,6 +5787,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             Inspector.RefreshLocalizedText();
             Library.RefreshLocalizedText();
             TemplateSoftwareModal.RefreshLocalizedText();
+            TemplateEditPathModal.RefreshLocalizedText();
             Activity.RefreshLocalizedText();
             Settings.RefreshLocalizedText();
             AgentSkillModal.RefreshLocalization();

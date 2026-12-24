@@ -1,0 +1,218 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Class="Sandvisor.App.Views.TemplateEditPathModalView"
+             x:DataType="vm:TemplateEditPathModalViewModel"
+             HorizontalAlignment="Stretch"
+             VerticalAlignment="Center">
+
+  <UserControl.Styles>
+    <!-- Strictly view-scoped equal-peer path selection cards (never mutates shared Sandvisor.UI themes) -->
+    <Style Selector="Button.EditPathCard">
+      <Setter Property="Background" Value="{DynamicResource MainBgBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="10" />
+      <Setter Property="Padding" Value="18,17,18,15" />
+      <Setter Property="MinHeight" Value="172" />
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="VerticalAlignment" Value="Stretch" />
+      <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+      <Setter Property="VerticalContentAlignment" Value="Stretch" />
+      <Setter Property="Cursor" Value="Hand" />
+    </Style>
+    <Style Selector="Button.EditPathCard:pointerover">
+      <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource AccentTextBrush}" />
+    </Style>
+    <Style Selector="Button.EditPathCard:pressed">
+      <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource AccentTextBrush}" />
+    </Style>
+    <Style Selector="Button.EditPathCard controls|SvgIcon.EditPathIcon">
+      <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+    </Style>
+    <Style Selector="Button.EditPathCard:pointerover controls|SvgIcon.EditPathIcon">
+      <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+    </Style>
+    <Style Selector="Button.EditPathCard controls|SvgIcon.EditPathArrow">
+      <Setter Property="Foreground" Value="{DynamicResource InkMutedBrush}" />
+    </Style>
+    <Style Selector="Button.EditPathCard:pointerover controls|SvgIcon.EditPathArrow">
+      <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+    </Style>
+  </UserControl.Styles>
+
+  <Border x:Name="TemplateEditPathModalCard"
+          Classes="ModalCard"
+          HorizontalAlignment="Stretch"
+          VerticalAlignment="Center"
+          CornerRadius="12"
+          Background="{DynamicResource MainBgBrush}"
+          BorderBrush="{DynamicResource PopBorderBrush}"
+          BorderThickness="1"
+          BoxShadow="0 16 40 -8 #380F172A"
+          Padding="22,20,22,22">
+    <StackPanel Spacing="16">
+      <!-- Header: Status Dot + Template Name + Subtitle + Close -->
+      <Grid ColumnDefinitions="*,Auto">
+        <StackPanel Grid.Column="0" Spacing="3" Margin="0,0,12,0" VerticalAlignment="Center">
+          <Grid ColumnDefinitions="Auto,*">
+            <Panel Grid.Column="0" Width="15" Height="15" Margin="-4,0,6,0" VerticalAlignment="Center">
+              <Ellipse Classes="StatusPulseRing"
+                       IsVisible="{Binding IsPulsing}" />
+              <Ellipse Classes="StatusDot"
+                       Classes.On="{Binding IsDotOn}"
+                       Classes.Warn="{Binding IsDotWarn}"
+                       Classes.Blue="{Binding IsDotBlue}" />
+            </Panel>
+            <TextBlock x:Name="EditPathModalTemplateNameText"
+                       Grid.Column="1"
+                       Text="{Binding TemplateName}"
+                       FontSize="15"
+                       FontWeight="SemiBold"
+                       TextTrimming="CharacterEllipsis"
+                       VerticalAlignment="Center" />
+          </Grid>
+
+          <TextBlock Text="{Binding TemplateEditPathSubtitle, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="12.5"
+                     Foreground="{DynamicResource InkSecondaryBrush}"
+                     TextWrapping="Wrap" />
+        </StackPanel>
+
+        <Button x:Name="CloseTemplateEditPathModalButton"
+                Grid.Column="1"
+                Classes="IconBtn"
+                Width="30"
+                Height="30"
+                VerticalAlignment="Top"
+                Margin="0,-2,-4,0"
+                Command="{Binding CloseCommand}"
+                ToolTip.Tip="{Binding CommonClose, Source={x:Static loc:Loc.Instance}}">
+          <controls:SvgIcon Kind="Close" IconSize="15" />
+        </Button>
+      </Grid>
+
+      <!-- Strictly Equal 50/50 Peer Path Cards -->
+      <Grid ColumnDefinitions="*,12,*">
+        <!-- Left Card: Software Store -->
+        <Button x:Name="EditPathStoreCard"
+                Grid.Column="0"
+                Classes="EditPathCard"
+                Command="{Binding ChooseSoftwareStoreCommand}">
+          <Grid RowDefinitions="Auto,*,Auto">
+            <Grid Grid.Row="0" ColumnDefinitions="Auto,*,Auto" Margin="0,0,0,13">
+              <controls:SvgIcon Grid.Column="0"
+                                Classes="EditPathIcon"
+                                Kind="Package"
+                                IconSize="22"
+                                StrokeThickness="1.65"
+                                VerticalAlignment="Center" />
+              <controls:SvgIcon Grid.Column="2"
+                                Classes="EditPathArrow"
+                                Kind="ChevronRight"
+                                IconSize="15"
+                                StrokeThickness="1.75"
+                                VerticalAlignment="Center" />
+            </Grid>
+
+            <StackPanel Grid.Row="1" Spacing="5" Margin="0,0,0,14" VerticalAlignment="Top">
+              <TextBlock Text="{Binding TemplateEditPathStoreTitle, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="14.5"
+                         FontWeight="SemiBold"
+                         TextTrimming="CharacterEllipsis" />
+              <TextBlock Text="{Binding TemplateEditPathStoreDesc, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12.5"
+                         LineHeight="19"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         TextWrapping="Wrap" />
+            </StackPanel>
+
+            <Border Grid.Row="2"
+                    BorderBrush="{DynamicResource LineBrush}"
+                    BorderThickness="0,1,0,0"
+                    Padding="0,11,0,0">
+              <TextBlock x:Name="EditPathStoreMetaText"
+                         Text="{Binding StoreMetaText}"
+                         FontSize="12"
+                         Foreground="{DynamicResource InkMutedBrush}"
+                         TextTrimming="CharacterEllipsis"
+                         VerticalAlignment="Center" />
+            </Border>
+          </Grid>
+        </Button>
+
+        <!-- Right Card: Editor Desktop -->
+        <Button x:Name="EditPathDesktopCard"
+                Grid.Column="2"
+                Classes="EditPathCard"
+                Command="{Binding ChooseEditorDesktopCommand}">
+          <Grid RowDefinitions="Auto,*,Auto">
+            <Grid Grid.Row="0" ColumnDefinitions="Auto,*,Auto" Margin="0,0,0,13">
+              <controls:SvgIcon Grid.Column="0"
+                                Classes="EditPathIcon"
+                                Kind="Monitor"
+                                IconSize="22"
+                                StrokeThickness="1.65"
+                                VerticalAlignment="Center" />
+              <controls:SvgIcon Grid.Column="2"
+                                Classes="EditPathArrow"
+                                Kind="ExternalLink"
+                                IconSize="14"
+                                StrokeThickness="1.75"
+                                VerticalAlignment="Center" />
+            </Grid>
+
+            <StackPanel Grid.Row="1" Spacing="5" Margin="0,0,0,14" VerticalAlignment="Top">
+              <TextBlock Text="{Binding TemplateEditPathDesktopTitle, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="14.5"
+                         FontWeight="SemiBold"
+                         TextTrimming="CharacterEllipsis" />
+              <TextBlock Text="{Binding TemplateEditPathDesktopDesc, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12.5"
+                         LineHeight="19"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         TextWrapping="Wrap" />
+            </StackPanel>
+
+            <Border Grid.Row="2"
+                    BorderBrush="{DynamicResource LineBrush}"
+                    BorderThickness="0,1,0,0"
+                    Padding="0,11,0,0">
+              <Panel VerticalAlignment="Center">
+                <TextBlock x:Name="EditPathDesktopIdleMetaText"
+                           IsVisible="{Binding ShowDesktopIdleMeta}"
+                           Text="{Binding DesktopMetaText}"
+                           FontSize="12"
+                           Foreground="{DynamicResource InkMutedBrush}"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+                <Grid x:Name="EditPathDesktopRunningMetaRow"
+                      IsVisible="{Binding ShowDesktopRunningMeta}"
+                      ColumnDefinitions="Auto,*"
+                      VerticalAlignment="Center">
+                  <Ellipse Grid.Column="0"
+                           Width="6"
+                           Height="6"
+                           Fill="{DynamicResource AccentTextBrush}"
+                           Margin="0,0,6,0"
+                           VerticalAlignment="Center" />
+                  <TextBlock Grid.Column="1"
+                             Text="{Binding DesktopMetaText}"
+                             FontSize="12"
+                             FontWeight="Medium"
+                             Foreground="{DynamicResource AccentTextBrush}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                </Grid>
+              </Panel>
+            </Border>
+          </Grid>
+        </Button>
+      </Grid>
+    </StackPanel>
+  </Border>
+</UserControl>

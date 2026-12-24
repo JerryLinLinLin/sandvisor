@@ -1042,6 +1042,20 @@
       </Border>
     </Border>
 
+    <!-- OVERLAY 2C-A: TEMPLATE EDIT PATH SELECTOR MODAL (EQUAL-PEER TWIN CARDS) -->
+    <Border x:Name="TemplateEditPathModalBackdrop"
+            Classes="ModalBackdrop"
+            Background="{DynamicResource MaskBgBrush}"
+            IsVisible="{Binding IsTemplateEditPathModalOpen}"
+            ZIndex="84"
+            Padding="20"
+            PointerPressed="OnTemplateEditPathModalBackdropPointerPressed">
+      <ContentControl x:Name="TemplateEditPathModalHost"
+                      HorizontalAlignment="Stretch"
+                      MaxWidth="544"
+                      VerticalAlignment="Center" />
+    </Border>
+
     <!-- OVERLAY 2C-B: TEMPLATE SOFTWARE STORE & INVENTORY LAUNCHPAD MODAL (FIXED-HEIGHT FRAME) -->
     <Border x:Name="TemplateSoftwareModalBackdrop"
             Classes="ModalBackdrop"
