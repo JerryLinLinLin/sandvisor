@@ -9,14 +9,6 @@
   <StackPanel Spacing="14">
     <!-- TOP HEADER ACTION -->
     <Grid ColumnDefinitions="*,Auto">
-      <TextBlock Grid.Column="0"
-                 FontSize="13"
-                 Foreground="{DynamicResource InkSecondaryBrush}"
-                 Text="{Binding LibraryTemplatesHeaderDesc, Source={x:Static loc:Loc.Instance}}"
-                 TextWrapping="Wrap"
-                 Margin="0,0,16,0"
-                 VerticalAlignment="Center" />
-
       <Button x:Name="NewTemplateButton"
               Grid.Column="1"
               Classes.BtnPrimary="{Binding IsNewTemplatePrimaryCta}"

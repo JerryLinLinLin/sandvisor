@@ -260,7 +260,6 @@ public sealed partial class Loc : INotifyPropertyChanged
 
     public string LibraryTabTemplates => GetApp("Library.TabTemplates");
     public string LibraryTabBaseImages => GetApp("Library.TabBaseImages");
-    public string LibraryTemplatesHeaderDesc => GetApp("Library.TemplatesHeaderDesc");
     public string LibraryBaseImagesHeaderDesc => GetApp("Library.BaseImagesHeaderDesc");
     public string LibraryColName => GetApp("Library.ColName");
     public string LibraryColStatus => GetApp("Library.ColStatus");
@@ -1001,11 +1000,8 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string SoftwareStoreRefreshListAction => GetApp("SoftwareStore.RefreshListAction");
     public string SoftwareStoreSearchPlaceholder => GetApp("SoftwareStore.SearchPlaceholder");
     public string SoftwareStoreInstalledBadge => GetApp("SoftwareStore.InstalledBadge");
-    public string SoftwareStoreQuickInstallTooltip => GetApp("SoftwareStore.QuickInstallTooltip");
     public string SoftwareStoreDirectIdHint => GetApp("SoftwareStore.DirectIdHint");
-    public string SoftwareStoreAddPackageAction => GetApp("SoftwareStore.AddPackageAction");
     public string SoftwareStoreCommunityHeader => GetApp("SoftwareStore.CommunityHeader");
-    public string SoftwareStoreSelectAction => GetApp("SoftwareStore.SelectAction");
     public string SoftwareStoreSelectedBadge => GetApp("SoftwareStore.SelectedBadge");
     public string SoftwareStoreEmptySearch => GetApp("SoftwareStore.EmptySearch");
     public string SoftwareStoreFilterAll => GetApp("SoftwareStore.FilterAll");
@@ -1029,7 +1025,6 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string SoftwareStoreOpInstall => GetApp("SoftwareStore.OpInstall");
     public string SoftwareStoreOpUpgrade => GetApp("SoftwareStore.OpUpgrade");
     public string SoftwareStoreOpUninstall => GetApp("SoftwareStore.OpUninstall");
-    public string SoftwareStoreItemQueued => GetApp("SoftwareStore.ItemQueued");
     public string SoftwareStoreRemoveQueuedTooltip => GetApp("SoftwareStore.RemoveQueuedTooltip");
     public string SoftwareStoreRetryAction => GetApp("SoftwareStore.RetryAction");
     public string SoftwareStoreDetailsLogLabel => GetApp("SoftwareStore.DetailsLogLabel");
@@ -1037,7 +1032,6 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string SoftwareStoreFinishedPartialTitle => GetApp("SoftwareStore.FinishedPartialTitle");
     public string SoftwareStoreFinishedFailedTitle => GetApp("SoftwareStore.FinishedFailedTitle");
     public string SoftwareStoreFinishedCanceledTitle => GetApp("SoftwareStore.FinishedCanceledTitle");
-    public string SoftwareStoreSelectHint => GetApp("SoftwareStore.SelectHint");
     public string SoftwareStoreClearSelection => GetApp("SoftwareStore.ClearSelection");
     public string SoftwareStoreAutoSealLabel => GetApp("SoftwareStore.AutoSealLabel");
     public string SoftwareStoreCancelRemainingAction => GetApp("SoftwareStore.CancelRemainingAction");
