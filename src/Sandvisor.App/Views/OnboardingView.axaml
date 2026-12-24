@@ -117,6 +117,239 @@
             MaxWidth="660"
             Margin="32,16,32,24">
 
+        <!-- PRE-STEP: FIRST-RUN UPDATE CHECK (OPTION B — STEPPER HIDDEN) -->
+        <Panel x:Name="UpdateCheckStage" IsVisible="{Binding IsStepUpdateCheck}">
+
+          <!-- CHECKING STATE (CENTERED MINIMAL BRAND + INDETERMINATE PROGRESS BAR) -->
+          <StackPanel x:Name="OnboardingUpdateCheckingPanel"
+                      IsVisible="{Binding IsOnboardingUpdateChecking}"
+                      HorizontalAlignment="Stretch"
+                      MaxWidth="360"
+                      Spacing="0">
+            <controls:BrandLogo Width="40"
+                                Height="40"
+                                HorizontalAlignment="Center"
+                                Margin="0,0,0,16" />
+            <TextBlock Text="{Binding OnboardingUpdateCheckingTitle, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="17"
+                       FontWeight="SemiBold"
+                       HorizontalAlignment="Center"
+                       TextAlignment="Center"
+                       Margin="0,0,0,4" />
+            <TextBlock Text="{Binding OnboardingUpdateCurrentVersionText}"
+                       FontFamily="{StaticResource MonoFontFamily}"
+                       FontSize="12"
+                       Foreground="{DynamicResource InkMutedBrush}"
+                       HorizontalAlignment="Center"
+                       Margin="0,0,0,18" />
+            <ProgressBar Classes="FlatProgress"
+                         Height="4"
+                         MinHeight="4"
+                         CornerRadius="2"
+                         MaxWidth="224"
+                         HorizontalAlignment="Stretch"
+                         IsIndeterminate="True" />
+          </StackPanel>
+
+          <!-- AVAILABLE / READY STATE (FLAT HAIRLINE VERSION TABLE MATCHING ENV SETUP) -->
+          <StackPanel x:Name="OnboardingUpdateAvailablePanel"
+                      IsVisible="{Binding IsOnboardingUpdateAvailable}"
+                      HorizontalAlignment="Stretch"
+                      MaxWidth="480"
+                      Spacing="0">
+            <TextBlock Text="{Binding OnboardingUpdateAvailableTitle, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="24"
+                       FontWeight="SemiBold"
+                       Margin="0,0,0,8" />
+            <TextBlock Text="{Binding OnboardingUpdateAvailableSubtitle, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="13.5"
+                       LineHeight="22"
+                       Foreground="{DynamicResource InkSecondaryBrush}"
+                       TextWrapping="Wrap"
+                       Margin="0,0,0,22" />
+
+            <Border Classes="FlatListHeader" Margin="0,0,0,24">
+              <StackPanel Spacing="0">
+                <Border BorderBrush="{DynamicResource LineBrush}"
+                        BorderThickness="0,0,0,1"
+                        Padding="4,13">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0"
+                               Text="{Binding OnboardingUpdateInstalledLabel, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="13.5"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding OnboardingUpdateCurrentVersionText}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="13"
+                               FontWeight="Medium"
+                               VerticalAlignment="Center" />
+                  </Grid>
+                </Border>
+
+                <Border BorderBrush="{DynamicResource LineBrush}"
+                        BorderThickness="0,0,0,1"
+                        Padding="4,13">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0"
+                               Text="{Binding OnboardingUpdateLatestLabel, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="13.5"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               VerticalAlignment="Center" />
+                    <StackPanel Grid.Column="1"
+                                Orientation="Horizontal"
+                                Spacing="8"
+                                VerticalAlignment="Center">
+                      <Ellipse Classes="StatusDot Blue"
+                               VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding OnboardingUpdateTargetVersionText}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="13"
+                                 FontWeight="SemiBold"
+                                 VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding OnboardingUpdateSizeText}"
+                                 IsVisible="{Binding HasOnboardingUpdateSize}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="12"
+                                 Foreground="{DynamicResource InkMutedBrush}"
+                                 VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Grid>
+                </Border>
+              </StackPanel>
+            </Border>
+
+            <StackPanel Orientation="Horizontal"
+                        HorizontalAlignment="Right"
+                        Spacing="10">
+              <Button x:Name="OnboardingUpdateLaterButton"
+                      Classes="BtnSecondary"
+                      Height="36"
+                      Padding="18,0"
+                      Command="{Binding SkipOnboardingUpdateCheckCommand}"
+                      Content="{Binding OnboardingUpdateLaterButton, Source={x:Static loc:Loc.Instance}}" />
+              <Button x:Name="OnboardingUpdateNowButton"
+                      Classes="BtnPrimary"
+                      Height="36"
+                      Padding="20,0"
+                      IsEnabled="{Binding CanStartOnboardingUpdate}"
+                      Command="{Binding StartOnboardingUpdateCommand}"
+                      Content="{Binding OnboardingUpdatePrimaryActionLabel}" />
+            </StackPanel>
+          </StackPanel>
+
+          <!-- DOWNLOADING / VERIFYING STATE -->
+          <StackPanel x:Name="OnboardingUpdateDownloadingPanel"
+                      IsVisible="{Binding IsOnboardingUpdateDownloading}"
+                      HorizontalAlignment="Stretch"
+                      MaxWidth="460"
+                      Spacing="0">
+            <Grid ColumnDefinitions="*,Auto" Margin="0,0,0,16">
+              <StackPanel Grid.Column="0" Spacing="4" VerticalAlignment="Center">
+                <TextBlock Text="{Binding OnboardingUpdateDownloadingHeading}"
+                           FontSize="20"
+                           FontWeight="SemiBold" />
+                <TextBlock Text="{Binding OnboardingUpdateVersionTransitionText}"
+                           FontFamily="{StaticResource MonoFontFamily}"
+                           FontSize="12.5"
+                           Foreground="{DynamicResource InkMutedBrush}" />
+              </StackPanel>
+              <TextBlock Grid.Column="1"
+                         Text="{Binding OnboardingUpdateProgressPercentText}"
+                         IsVisible="{Binding IsOnboardingUpdatePercentVisible}"
+                         FontFamily="{StaticResource MonoFontFamily}"
+                         FontSize="13.5"
+                         FontWeight="SemiBold"
+                         Foreground="{DynamicResource AccentTextBrush}"
+                         VerticalAlignment="Center" />
+            </Grid>
+
+            <ProgressBar Classes="FlatProgress"
+                         Height="5"
+                         MinHeight="5"
+                         CornerRadius="2.5"
+                         Minimum="0"
+                         Maximum="100"
+                         IsIndeterminate="{Binding IsOnboardingUpdateProgressIndeterminate}"
+                         Value="{Binding OnboardingUpdateProgressPercent}"
+                         Margin="0,0,0,12" />
+
+            <Grid ColumnDefinitions="*,Auto">
+              <TextBlock Grid.Column="0"
+                         Text="{Binding OnboardingUpdateProgressStatusText}"
+                         FontSize="12.5"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         TextTrimming="CharacterEllipsis"
+                         VerticalAlignment="Center"
+                         Margin="0,0,12,0" />
+              <Button x:Name="OnboardingUpdateCancelButton"
+                      Grid.Column="1"
+                      Classes="BtnQuiet Compact"
+                      Margin="0,0,-10,0"
+                      IsVisible="{Binding CanCancelOnboardingUpdateDownload}"
+                      Command="{Binding CancelOnboardingUpdateDownloadCommand}"
+                      Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
+            </Grid>
+          </StackPanel>
+
+          <!-- ERROR STATE (SHOWN ONLY AFTER USER INITIATED UPDATE AND DOWNLOAD/APPLY FAILED) -->
+          <StackPanel x:Name="OnboardingUpdateErrorPanel"
+                      IsVisible="{Binding IsOnboardingUpdateError}"
+                      HorizontalAlignment="Stretch"
+                      MaxWidth="480"
+                      Spacing="0">
+            <TextBlock Text="{Binding OnboardingUpdateErrorTitle, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="24"
+                       FontWeight="SemiBold"
+                       Margin="0,0,0,8" />
+            <TextBlock Text="{Binding OnboardingUpdateErrorSubtitle, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="13.5"
+                       LineHeight="22"
+                       Foreground="{DynamicResource InkSecondaryBrush}"
+                       TextWrapping="Wrap"
+                       Margin="0,0,0,20" />
+
+            <Border Background="{DynamicResource SubtleBgBrush}"
+                    BorderBrush="{DynamicResource LineStrongBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="14,11"
+                    Margin="0,0,0,22">
+              <Grid ColumnDefinitions="Auto,10,*">
+                <Ellipse Grid.Column="0"
+                         Classes="StatusDot Danger"
+                         VerticalAlignment="Top"
+                         Margin="0,6,0,0" />
+                <TextBlock Grid.Column="2"
+                           Text="{Binding OnboardingUpdateErrorMessage}"
+                           FontSize="12.5"
+                           LineHeight="19"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           TextWrapping="Wrap" />
+              </Grid>
+            </Border>
+
+            <StackPanel Orientation="Horizontal"
+                        HorizontalAlignment="Right"
+                        Spacing="10">
+              <Button x:Name="OnboardingUpdateErrorLaterButton"
+                      Classes="BtnSecondary"
+                      Height="36"
+                      Padding="18,0"
+                      Command="{Binding SkipOnboardingUpdateCheckCommand}"
+                      Content="{Binding OnboardingUpdateLaterButton, Source={x:Static loc:Loc.Instance}}" />
+              <Button x:Name="OnboardingUpdateRetryButton"
+                      Classes="BtnPrimary"
+                      Height="36"
+                      Padding="20,0"
+                      Command="{Binding RetryOnboardingUpdateCommand}"
+                      Content="{Binding UpdateRetryAction, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+          </StackPanel>
+
+        </Panel>
+
         <!-- STEP 0: HOST VIRTUALIZATION ENVIRONMENT SETUP (SHOWN ONLY WHEN HOST IS NOT READY) -->
         <Panel x:Name="EnvSetupStage" IsVisible="{Binding IsStepEnvironmentSetup}">
 

@@ -13,7 +13,10 @@ public interface IUpdateClientService : IDisposable
 
     Task<UpdateStateSnapshot> RefreshStatusAsync(CancellationToken cancellationToken = default);
 
-    Task<UpdateStateSnapshot> CheckForUpdatesAsync(CancellationToken cancellationToken = default);
+    Task<UpdateStateSnapshot> CheckForUpdatesAsync(
+        bool isManual = true,
+        bool skipAutoDownload = false,
+        CancellationToken cancellationToken = default);
 
     Task<UpdateStateSnapshot> DownloadUpdateAsync(CancellationToken cancellationToken = default);
 
@@ -80,10 +83,17 @@ internal sealed class TrayBridgeUpdateClientService : IUpdateClientService
         return ApplySnapshotFromResponse(resp);
     }
 
-    public async Task<UpdateStateSnapshot> CheckForUpdatesAsync(CancellationToken cancellationToken = default)
+    public async Task<UpdateStateSnapshot> CheckForUpdatesAsync(
+        bool isManual = true,
+        bool skipAutoDownload = false,
+        CancellationToken cancellationToken = default)
     {
         TrayBridgeResponse resp = await _bridgeClient.SendRequestAsync(
-            new TrayBridgeRequest(Guid.NewGuid().ToString("N"), TrayBridgeCommands.CheckForUpdates),
+            new TrayBridgeRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: TrayBridgeCommands.CheckForUpdates,
+                IsManualCheck: isManual ? null : false,
+                SkipAutoDownload: skipAutoDownload ? true : null),
             cancellationToken).ConfigureAwait(false);
         return ApplySnapshotFromResponse(resp);
     }
@@ -252,8 +262,14 @@ public sealed class LocalUpdateClientService : IUpdateClientService
     public Task<UpdateStateSnapshot> RefreshStatusAsync(CancellationToken cancellationToken = default) =>
         Task.FromResult(_coordinator.CurrentSnapshot);
 
-    public Task<UpdateStateSnapshot> CheckForUpdatesAsync(CancellationToken cancellationToken = default) =>
-        _coordinator.CheckForUpdatesAsync(isManual: true, cancellationToken);
+    public Task<UpdateStateSnapshot> CheckForUpdatesAsync(
+        bool isManual = true,
+        bool skipAutoDownload = false,
+        CancellationToken cancellationToken = default) =>
+        _coordinator.CheckForUpdatesAsync(
+            isManual: isManual,
+            skipAutoDownload: skipAutoDownload,
+            cancellationToken: cancellationToken);
 
     public Task<UpdateStateSnapshot> DownloadUpdateAsync(CancellationToken cancellationToken = default) =>
         _coordinator.DownloadCurrentUpdateAsync(isBackground: false, cancellationToken);

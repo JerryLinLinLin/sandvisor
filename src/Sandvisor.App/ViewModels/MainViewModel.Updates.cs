@@ -98,7 +98,13 @@ public sealed partial class MainViewModel
     private void ApplyUpdateSnapshot(UpdateStateSnapshot snapshot)
     {
         _updateState = snapshot;
+        if (!string.IsNullOrWhiteSpace(snapshot.JustUpdatedFromVersion))
+        {
+            _wasJustUpdatedThisSession = true;
+        }
+
         Settings.ApplyUpdateSnapshot(snapshot, HasUpdateTierBImpact);
+        Onboarding.ApplyUpdateSnapshot(snapshot);
         NotifyUpdatePropertiesChanged();
 
         if (!_shownPostUpdateToast && !string.IsNullOrWhiteSpace(snapshot.JustUpdatedFromVersion))
@@ -110,6 +116,176 @@ public sealed partial class MainViewModel
                 Loc.FormatApp("Update.ToastUpdatedTitleFormat", verDisplay),
                 Loc.GetApp("Update.ToastUpdatedBody"));
         }
+    }
+
+    private bool ShouldStartOnboardingUpdateCheck(bool hasActiveOnboardingBuild)
+    {
+        if (_onboardingUpdateCheckCompletedThisSession
+            || _wasJustUpdatedThisSession
+            || hasActiveOnboardingBuild
+            || _updateService is null)
+        {
+            return false;
+        }
+
+        if (_updateState.Phase is UpdatePhase.DisabledUnsupported
+            or UpdatePhase.UpToDate
+            or UpdatePhase.ChannelAheadOfStable)
+        {
+            return false;
+        }
+
+        return _updateState.AutoCheckEnabled;
+    }
+
+    private void AdvanceFromOnboardingUpdateCheck()
+    {
+        _onboardingUpdateCheckCompletedThisSession = true;
+        if (!IsOnboardingActive || Onboarding.CurrentStep != OnboardingStep.UpdateCheck)
+        {
+            return;
+        }
+
+        bool isEnvOnly = (_lastState?.Settings.OnboardingCompleted == true) || HasAnyCompatibleSealedTemplate;
+        if (!IsHostEnvironmentReady
+            || (IsHostRemediationInProgress && _lastHostRemediationProgress is not { IsCompleted: true }))
+        {
+            Onboarding.EnterEnvironmentSetup(
+                isEnvironmentOnlyMode: isEnvOnly,
+                report: _lastHostPrerequisites,
+                remediationProgress: _lastHostRemediationProgress,
+                isRemediationInProgress: IsHostRemediationInProgress);
+        }
+        else if (isEnvOnly)
+        {
+            _onboardingDismissedThisSession = true;
+            IsOnboardingActive = false;
+        }
+        else
+        {
+            Onboarding.EnterStandardOnboarding();
+        }
+    }
+
+    private async Task<UpdateStateSnapshot> RefreshUpdateStatusForOnboardingAsync(CancellationToken cancellationToken)
+    {
+        if (_updateService is null)
+        {
+            return _updateState;
+        }
+
+        UpdateStateSnapshot snap = await _updateService.RefreshStatusAsync(cancellationToken);
+        RunOnUiThread(() => ApplyUpdateSnapshot(snap));
+        return snap;
+    }
+
+    private async Task<UpdateStateSnapshot> CheckForOnboardingUpdateAsync(
+        bool isManual,
+        CancellationToken cancellationToken)
+    {
+        if (_updateService is null)
+        {
+            return _updateState;
+        }
+
+        UpdateStateSnapshot snap = await _updateService.CheckForUpdatesAsync(
+            isManual: isManual,
+            skipAutoDownload: true,
+            cancellationToken: cancellationToken);
+        RunOnUiThread(() => ApplyUpdateSnapshot(snap));
+        return snap;
+    }
+
+    private async Task<UpdateStateSnapshot> DownloadUpdateForOnboardingAsync()
+    {
+        if (_updateService is null)
+        {
+            return _updateState;
+        }
+
+        UpdateStateSnapshot snap = await _updateService.DownloadUpdateAsync();
+        RunOnUiThread(() => ApplyUpdateSnapshot(snap));
+        return snap;
+    }
+
+    private async Task<UpdateApplyLaunchResult?> ApplyOnboardingUpdateAndRestartAsync(bool skipConfirmationGate)
+    {
+        if (_updateService is null)
+        {
+            return new UpdateApplyLaunchResult(UpdateApplyLaunchStatus.Failed, Loc.GetApp("Update.ErrorGeneric"));
+        }
+
+        if (IsUpdateBlockedByActiveWork())
+        {
+            ShowDialog(new ModalDialogViewModel(
+                kind: ModalDialogKind.Alert,
+                title: Loc.GetApp("Update.BlockedByBuildTitle"),
+                message: Loc.GetApp("Update.BlockedByBuildMessage"),
+                primaryLabel: Loc.Instance.CommonClose,
+                close: CloseDialog,
+                isPrimaryDanger: false));
+            return null;
+        }
+
+        if (!skipConfirmationGate
+            && TryBuildUpdateConfirmationDialog(
+                onConfirmAsync: () => Onboarding.ApplyConfirmedOnboardingUpdateAsync(),
+                out ModalDialogViewModel? confirmDialog))
+        {
+            ShowDialog(confirmDialog!);
+            return null;
+        }
+
+        string theme = SettingsViewModel.SerializeThemeMode(Settings.SelectedThemeMode);
+        string lang = SandvisorLocalizer.ConfiguredLanguage;
+        return await _updateService.ApplyStagedUpdateAndRestartAsync(lang, theme);
+    }
+
+    private bool IsUpdateBlockedByActiveWork()
+    {
+        return Library.IsBuilding
+            || Library.IsTemplateBuilding
+            || Library.HasActiveSoftwareJob
+            || Onboarding.IsBuilding
+            || Onboarding.IsCreatingTemplate
+            || IsHostRemediationInProgress
+            || Onboarding.IsRemediatingEnvironment;
+    }
+
+    private bool TryBuildUpdateConfirmationDialog(
+        Func<Task> onConfirmAsync,
+        out ModalDialogViewModel? dialog)
+    {
+        List<RunningSandboxInfo> ownRunning = CollectVisibleRunningUserSandboxes();
+        bool hasAnyRunning = ownRunning.Count > 0 || _hasOtherUsersRunningSandboxes || _hasActiveTemplateMaintenance;
+        bool isOffline = !IsServiceConnected;
+        bool hasTierB = HasUpdateTierBImpact;
+
+        if (!hasAnyRunning && !isOffline && !hasTierB)
+        {
+            dialog = null;
+            return false;
+        }
+
+        string versionDisplay = PopoverUpdateVersionText;
+        string title = hasAnyRunning
+            ? Loc.GetApp("Update.ConfirmTitle")
+            : Loc.GetApp("Update.ConfirmRestartTitle");
+        string primaryLabel = hasAnyRunning
+            ? Loc.GetApp("Update.ConfirmActionCloseAndUpdate")
+            : Loc.GetApp("Update.ConfirmActionContinue");
+        string message = BuildUpdateConfirmationMessage(versionDisplay, ownRunning, isOffline, hasTierB);
+
+        dialog = new ModalDialogViewModel(
+            kind: ModalDialogKind.Confirm,
+            title: title,
+            message: message,
+            primaryLabel: primaryLabel,
+            close: CloseDialog,
+            isPrimaryDanger: false,
+            cancelLabel: Loc.Instance.CommonCancel,
+            onPrimaryAsync: onConfirmAsync);
+        return true;
     }
 
     // ---------- Top-Bar Trigger Priority Helpers (P1 Offline > P2 Busy > P3 Warn > P4 Manual DL > P5 Ready > P6 Available > P7 Idle) ----------
@@ -318,13 +494,7 @@ public sealed partial class MainViewModel
         }
 
         // Safety Gate A: Block while a base image build, template build, template software job, or host environment remediation is actively running.
-        if (Library.IsBuilding
-            || Library.IsTemplateBuilding
-            || Library.HasActiveSoftwareJob
-            || Onboarding.IsBuilding
-            || Onboarding.IsCreatingTemplate
-            || IsHostRemediationInProgress
-            || Onboarding.IsRemediatingEnvironment)
+        if (IsUpdateBlockedByActiveWork())
         {
             ShowDialog(new ModalDialogViewModel(
                 kind: ModalDialogKind.Alert,
@@ -338,31 +508,9 @@ public sealed partial class MainViewModel
 
         // Safety Gate B: Confirm if any sandboxes (own or other users), maintenance sessions,
         // offline service unknown state, or Tier B template impact apply.
-        List<RunningSandboxInfo> ownRunning = CollectVisibleRunningUserSandboxes();
-        bool hasAnyRunning = ownRunning.Count > 0 || _hasOtherUsersRunningSandboxes || _hasActiveTemplateMaintenance;
-        bool isOffline = !IsServiceConnected;
-        bool hasTierB = HasUpdateTierBImpact;
-
-        if (hasAnyRunning || isOffline || hasTierB)
+        if (TryBuildUpdateConfirmationDialog(ExecuteApplyUpdateAsync, out ModalDialogViewModel? confirmDialog))
         {
-            string versionDisplay = PopoverUpdateVersionText;
-            string title = hasAnyRunning
-                ? Loc.GetApp("Update.ConfirmTitle")
-                : Loc.GetApp("Update.ConfirmRestartTitle");
-            string primaryLabel = hasAnyRunning
-                ? Loc.GetApp("Update.ConfirmActionCloseAndUpdate")
-                : Loc.GetApp("Update.ConfirmActionContinue");
-            string message = BuildUpdateConfirmationMessage(versionDisplay, ownRunning, isOffline, hasTierB);
-
-            ShowDialog(new ModalDialogViewModel(
-                kind: ModalDialogKind.Confirm,
-                title: title,
-                message: message,
-                primaryLabel: primaryLabel,
-                close: CloseDialog,
-                isPrimaryDanger: false,
-                cancelLabel: Loc.Instance.CommonCancel,
-                onPrimaryAsync: ExecuteApplyUpdateAsync));
+            ShowDialog(confirmDialog!);
             return;
         }
 

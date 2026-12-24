@@ -40,6 +40,7 @@ using Sandvisor.Core.Software;
 using Sandvisor.Core.Shell;
 using Sandvisor.Core.Skills;
 using Sandvisor.Core.Storage;
+using Sandvisor.Core.Updates;
 using Sandvisor.GuestAgent.Services;
 using Sandvisor.Tests.Helpers;
 using Sandvisor.UI.Controls;
@@ -119,6 +120,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         public bool HasAdminAccess { get; set; }
 
         public bool HasOtherUsersResources { get; set; }
+
+        public bool HasOtherUsersRunningSandboxes { get; set; }
 
         public bool IsHostEnvironmentReady { get; set; } = true;
 
@@ -497,6 +500,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 ActiveLaunchPhase: ActiveLaunchPhase,
                 HasAdminAccess: HasAdminAccess,
                 HasOtherUsersResources: HasOtherUsersResources,
+                HasOtherUsersRunningSandboxes: HasOtherUsersRunningSandboxes,
                 ActiveCopyOperations: ActiveCopyOperations,
                 IsHostEnvironmentReady: IsHostEnvironmentReady,
                 IsHostOsSupported: IsHostOsSupported,
@@ -18662,6 +18666,595 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             {
             }
         }
+    }
+
+    [AvaloniaFact]
+    public async Task FirstRunOnboardingUpdateCheckSupportsCheckingAvailableDownloadRetryAndSilentFallback()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        SandvisorStateDocument freshState = new(
+            SchemaVersion: 1,
+            Settings: new SandvisorGlobalSettings(
+                DataRootPath: SandvisorConstants.DefaultDataRoot,
+                UiLanguage: "en-US",
+                UiTheme: "light",
+                OnboardingCompleted: false),
+            BaseImages: [],
+            Templates: [],
+            Sandboxes: []);
+
+        const long UpdateSizeBytes = 50_541_363; // ~48.2 MB
+        UpdateStateSnapshot idleSnap = new(
+            Phase: UpdatePhase.Idle,
+            Channel: UpdateChannel.Stable,
+            AutoCheckEnabled: true,
+            AutoDownloadEnabled: true,
+            CurrentVersion: "1.5.0");
+        UpdateStateSnapshot availableSnap = idleSnap with
+        {
+            Phase = UpdatePhase.Available,
+            TargetVersion = "1.6.0",
+            FileSizeBytes = UpdateSizeBytes,
+        };
+        UpdateStateSnapshot downloadingSnap = availableSnap with
+        {
+            Phase = UpdatePhase.Downloading,
+            DownloadedBytes = 32_346_472,
+            ProgressPercent = 64,
+        };
+        UpdateStateSnapshot verifyingSnap = availableSnap with
+        {
+            Phase = UpdatePhase.Verifying,
+            DownloadedBytes = UpdateSizeBytes,
+            ProgressPercent = 100,
+        };
+        UpdateStateSnapshot readySnap = availableSnap with
+        {
+            Phase = UpdatePhase.ReadyToRestart,
+            DownloadedBytes = UpdateSizeBytes,
+            ProgressPercent = 100,
+            StagedInstallerPath = @"C:\ProgramData\SandvisorUpdates\Sandvisor-Setup-1.6.0-win-x64.exe",
+            StagedSha256 = new string('a', 64),
+        };
+
+        // Flow A: Checking -> Available -> Cancel/Re-click race -> Downloading/Verifying -> UAC Cancel -> StagedMissing Error -> Retry offline -> Later -> Step 1.
+        {
+            var checkGate = new TaskCompletionSource<UpdateStateSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var downloadGate = new TaskCompletionSource<UpdateStateSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+            bool? observedInitialIsManual = null;
+            bool? observedSkipAutoDownload = null;
+            bool? observedRetryIsManual = null;
+            int checkCallCount = 0;
+            int applyCalls = 0;
+            int skipVersionCalls = 0;
+            UpdateApplyLaunchResult nextApplyResult = new(UpdateApplyLaunchStatus.UserCancelled);
+
+            StubOnboardingUpdateClientService? updateServiceRef = null;
+            using var updateService = new StubOnboardingUpdateClientService(
+                initialSnapshot: idleSnap,
+                checkHandler: (isManual, skipAutoDownload, _) =>
+                {
+                    checkCallCount++;
+                    if (checkCallCount == 1)
+                    {
+                        observedInitialIsManual = isManual;
+                        observedSkipAutoDownload = skipAutoDownload;
+                        return checkGate.Task;
+                    }
+
+                    observedRetryIsManual = isManual;
+                    return Task.FromResult(idleSnap with
+                    {
+                        Phase = UpdatePhase.Error,
+                        ErrorCode = "CheckFailed",
+                        ErrorMessage = "Network offline",
+                    });
+                },
+                downloadHandler: _ => downloadGate.Task,
+                applyHandler: (_, _, _) =>
+                {
+                    applyCalls++;
+                    if (nextApplyResult.Status == UpdateApplyLaunchStatus.StagedFileMissing)
+                    {
+                        // Match real UpdateCoordinator ordering: emit UpToDate BEFORE returning StagedFileMissing.
+                        updateServiceRef?.Push(idleSnap with { Phase = UpdatePhase.UpToDate });
+                    }
+
+                    return Task.FromResult(nextApplyResult);
+                },
+                onSkipUpdate: () => skipVersionCalls++);
+            updateServiceRef = updateService;
+
+            var backend = new RecordingBackendClient(freshState);
+            using var rail = new RecordingRailSessionController();
+            var viewModel = new MainViewModel(backend, rail, updateService: updateService);
+            viewModel.Onboarding.UpdateCheckTimeout = TimeSpan.FromSeconds(5);
+            var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+
+            try
+            {
+                window.Show();
+                await viewModel.RefreshStateAsync();
+                PumpUi(window);
+
+                Assert.True(viewModel.IsOnboardingActive);
+                Assert.Equal(OnboardingStep.UpdateCheck, viewModel.Onboarding.CurrentStep);
+                Assert.Equal(OnboardingUpdateSubState.Checking, viewModel.Onboarding.UpdateSubState);
+                Assert.False(viewModel.Onboarding.ShowStepper);
+                Assert.True(viewModel.Onboarding.ShowSkipButton);
+
+                OnboardingView onboardingView = FindSingleDescendant<OnboardingView>(window);
+                StackPanel? checkingPanel = onboardingView.FindControl<StackPanel>("OnboardingUpdateCheckingPanel");
+                StackPanel? availablePanel = onboardingView.FindControl<StackPanel>("OnboardingUpdateAvailablePanel");
+                StackPanel? downloadingPanel = onboardingView.FindControl<StackPanel>("OnboardingUpdateDownloadingPanel");
+                StackPanel? errorPanel = onboardingView.FindControl<StackPanel>("OnboardingUpdateErrorPanel");
+                Assert.NotNull(checkingPanel);
+                Assert.NotNull(availablePanel);
+                Assert.NotNull(downloadingPanel);
+                Assert.NotNull(errorPanel);
+                Assert.True(checkingPanel.IsVisible);
+                Assert.False(availablePanel.IsVisible);
+
+                string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+                if (!string.IsNullOrWhiteSpace(captureDir))
+                {
+                    CaptureIfRequested(window, captureDir, "oobe-update-01-checking-en-light.png");
+                    viewModel.Onboarding.ToggleThemeCommand.Execute(null);
+                    PumpUi(window);
+                    CaptureIfRequested(window, captureDir, "oobe-update-01-checking-en-dark.png");
+                    viewModel.Onboarding.ToggleThemeCommand.Execute(null);
+                    PumpUi(window);
+                }
+
+                // Resolve check -> Available (must have passed skipAutoDownload: true).
+                updateService.SetSnapshot(availableSnap);
+                checkGate.TrySetResult(availableSnap);
+                await WaitForConditionAsync(
+                    () => viewModel.Onboarding.UpdateSubState == OnboardingUpdateSubState.Available,
+                    window);
+
+                Assert.Equal(false, observedInitialIsManual);
+                Assert.Equal(true, observedSkipAutoDownload);
+                Assert.False(viewModel.Onboarding.ShowStepper);
+                Assert.False(viewModel.Onboarding.ShowSkipButton);
+                Assert.True(availablePanel.IsVisible);
+                Assert.Equal("v1.5.0", viewModel.Onboarding.OnboardingUpdateCurrentVersionText);
+                Assert.Equal("v1.6.0", viewModel.Onboarding.OnboardingUpdateTargetVersionText);
+                Assert.Equal(Loc.Instance.OnboardingUpdateNowButton, viewModel.Onboarding.OnboardingUpdatePrimaryActionLabel);
+
+                if (!string.IsNullOrWhiteSpace(captureDir))
+                {
+                    CaptureIfRequested(window, captureDir, "oobe-update-02-available-en-light.png");
+                    viewModel.Onboarding.ToggleThemeCommand.Execute(null);
+                    PumpUi(window);
+                    CaptureIfRequested(window, captureDir, "oobe-update-02-available-en-dark.png");
+                    viewModel.Onboarding.ToggleThemeCommand.Execute(null);
+                    SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+                    PumpUi(window);
+                    CaptureIfRequested(window, captureDir, "oobe-update-02-available-zh-light.png");
+                    SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+                    PumpUi(window);
+                }
+
+                // Click Update now -> stale Available from prior canceled attempt must NOT clear _autoApplyWhenReady.
+                Task startUpdateTask = viewModel.Onboarding.StartOnboardingUpdateCommand.ExecuteAsync(null);
+                PumpUi(window);
+
+                Assert.Equal(OnboardingUpdateSubState.Downloading, viewModel.Onboarding.UpdateSubState);
+                Assert.True(downloadingPanel.IsVisible);
+
+                // Simulate queued Downloading progress tick + late Available from prior canceled attempt
+                // arriving while Download #2 is awaiting; must NOT clear _autoApplyWhenReady.
+                updateService.Push(downloadingSnap);
+                updateService.Push(availableSnap);
+                PumpUi(window);
+                Assert.Equal(OnboardingUpdateSubState.Downloading, viewModel.Onboarding.UpdateSubState);
+
+                updateService.Push(downloadingSnap);
+                PumpUi(window);
+                Assert.Equal("64%", viewModel.Onboarding.OnboardingUpdateProgressPercentText);
+                Assert.True(viewModel.Onboarding.CanCancelOnboardingUpdateDownload);
+
+                if (!string.IsNullOrWhiteSpace(captureDir))
+                {
+                    CaptureIfRequested(window, captureDir, "oobe-update-03-downloading-en-light.png");
+                    viewModel.Onboarding.ToggleThemeCommand.Execute(null);
+                    PumpUi(window);
+                    CaptureIfRequested(window, captureDir, "oobe-update-03-downloading-en-dark.png");
+                    viewModel.Onboarding.ToggleThemeCommand.Execute(null);
+                    PumpUi(window);
+                }
+
+                updateService.Push(verifyingSnap);
+                PumpUi(window);
+                Assert.True(viewModel.Onboarding.IsOnboardingUpdateProgressIndeterminate);
+                Assert.False(viewModel.Onboarding.CanCancelOnboardingUpdateDownload);
+
+                // Complete download with ReadyToRestart -> auto-triggers Apply, UAC cancelled returns calmly to Available ("Restart to update").
+                updateService.SetSnapshot(readySnap);
+                downloadGate.TrySetResult(readySnap);
+                await startUpdateTask;
+                await WaitForConditionAsync(
+                    () => applyCalls == 1 && viewModel.Onboarding.UpdateSubState == OnboardingUpdateSubState.Available,
+                    window);
+
+                Assert.True(viewModel.Onboarding.IsOnboardingUpdateReady);
+                Assert.Equal(Loc.Instance.UpdateRestartAction, viewModel.Onboarding.OnboardingUpdatePrimaryActionLabel);
+
+                // Next apply fails with StagedFileMissing (coordinator emits UpToDate BEFORE returning StagedFileMissing).
+                nextApplyResult = new UpdateApplyLaunchResult(UpdateApplyLaunchStatus.StagedFileMissing);
+                await viewModel.Onboarding.StartOnboardingUpdateCommand.ExecuteAsync(null);
+                PumpUi(window);
+
+                Assert.Equal(2, applyCalls);
+                Assert.Equal(OnboardingUpdateSubState.Error, viewModel.Onboarding.UpdateSubState);
+                Assert.True(errorPanel.IsVisible);
+                Assert.False(string.IsNullOrWhiteSpace(viewModel.Onboarding.OnboardingUpdateErrorMessage));
+
+                // Explicit Retry while offline must use isManual=true and keep the Error view open (not dismiss to Step 1).
+                await viewModel.Onboarding.RetryOnboardingUpdateCommand.ExecuteAsync(null);
+                PumpUi(window);
+                Assert.Equal(true, observedRetryIsManual);
+                Assert.Equal(OnboardingStep.UpdateCheck, viewModel.Onboarding.CurrentStep);
+                Assert.Equal(OnboardingUpdateSubState.Error, viewModel.Onboarding.UpdateSubState);
+                Assert.Equal("Network offline", viewModel.Onboarding.OnboardingUpdateErrorMessage);
+
+                if (!string.IsNullOrWhiteSpace(captureDir))
+                {
+                    CaptureIfRequested(window, captureDir, "oobe-update-04-error-en-light.png");
+                    viewModel.Onboarding.ToggleThemeCommand.Execute(null);
+                    PumpUi(window);
+                    CaptureIfRequested(window, captureDir, "oobe-update-04-error-en-dark.png");
+                    viewModel.Onboarding.ToggleThemeCommand.Execute(null);
+                    PumpUi(window);
+                }
+
+                // Clicking Later advances cleanly to Step 1 (SelectIso) without marking onboarding complete or skipping the version.
+                viewModel.Onboarding.SkipOnboardingUpdateCheckCommand.Execute(null);
+                PumpUi(window);
+
+                Assert.True(viewModel.IsOnboardingActive);
+                Assert.Equal(OnboardingStep.SelectIso, viewModel.Onboarding.CurrentStep);
+                Assert.True(viewModel.Onboarding.ShowStepper);
+                Assert.Equal(0, skipVersionCalls);
+                Assert.False(backend.CurrentState.Settings.OnboardingCompleted);
+                Assert.DoesNotContain(
+                    backend.SentRequests,
+                    r => r.Command == IpcCommands.UpdateSettings && r.Settings?.OnboardingCompleted == true);
+            }
+            finally
+            {
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                window.AllowExit = true;
+                window.Close();
+            }
+        }
+
+        // Flow B: Timeout during Checking silently advances to EnvironmentSetup when host is not ready.
+        {
+            using var updateService = new StubOnboardingUpdateClientService(
+                initialSnapshot: idleSnap,
+                checkHandler: async (_, _, token) =>
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(10), token);
+                    return availableSnap;
+                });
+
+            HostPrerequisiteReport notReadyReport = HostPrerequisiteEvaluator.Evaluate(
+                probe: FakeHostPrerequisiteProbe.CreateWin11HomeNoVmp());
+
+            var backend = new RecordingBackendClient(freshState)
+            {
+                IsHostEnvironmentReady = false,
+                IsHostOsSupported = true,
+                IsHostRebootPending = false,
+                HostPrerequisites = notReadyReport,
+            };
+            using var rail = new RecordingRailSessionController();
+            var viewModel = new MainViewModel(backend, rail, updateService: updateService);
+            viewModel.Onboarding.UpdateCheckTimeout = TimeSpan.FromMilliseconds(350);
+            var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+
+            try
+            {
+                window.Show();
+                await viewModel.RefreshStateAsync();
+                PumpUi(window);
+
+                Assert.Equal(OnboardingStep.UpdateCheck, viewModel.Onboarding.CurrentStep);
+
+                await WaitForConditionAsync(
+                    () => viewModel.Onboarding.CurrentStep == OnboardingStep.EnvironmentSetup,
+                    window);
+
+                Assert.True(viewModel.IsOnboardingActive);
+                Assert.Equal(OnboardingStep.EnvironmentSetup, viewModel.Onboarding.CurrentStep);
+                Assert.True(viewModel.Onboarding.ShowStepper);
+                Assert.True(viewModel.Onboarding.ShowEnvironmentStep);
+            }
+            finally
+            {
+                window.AllowExit = true;
+                window.Close();
+            }
+        }
+
+        // Flow C: Clicking footer Skip during Checking cancels the check and advances to Step 1 without exiting onboarding.
+        {
+            bool checkCanceled = false;
+            using var updateService = new StubOnboardingUpdateClientService(
+                initialSnapshot: idleSnap,
+                checkHandler: async (_, _, token) =>
+                {
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(10), token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        checkCanceled = true;
+                        throw;
+                    }
+
+                    return availableSnap;
+                });
+
+            var backend = new RecordingBackendClient(freshState);
+            using var rail = new RecordingRailSessionController();
+            var viewModel = new MainViewModel(backend, rail, updateService: updateService);
+            viewModel.Onboarding.UpdateCheckTimeout = TimeSpan.FromSeconds(5);
+            var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+
+            try
+            {
+                window.Show();
+                await viewModel.RefreshStateAsync();
+                PumpUi(window);
+
+                Assert.Equal(OnboardingStep.UpdateCheck, viewModel.Onboarding.CurrentStep);
+                Assert.True(viewModel.Onboarding.ShowSkipButton);
+
+                await viewModel.Onboarding.SkipOnboardingCommand.ExecuteAsync(null);
+                PumpUi(window);
+
+                Assert.True(viewModel.IsOnboardingActive);
+                Assert.Equal(OnboardingStep.SelectIso, viewModel.Onboarding.CurrentStep);
+                Assert.True(viewModel.Onboarding.ShowStepper);
+                Assert.True(checkCanceled);
+                Assert.False(backend.CurrentState.Settings.OnboardingCompleted);
+                Assert.DoesNotContain(
+                    backend.SentRequests,
+                    r => r.Command == IpcCommands.UpdateSettings && r.Settings?.OnboardingCompleted == true);
+            }
+            finally
+            {
+                window.AllowExit = true;
+                window.Close();
+            }
+        }
+
+        // Flow D: Synchronous UpToDate completion during EnterUpdateCheck advances immediately to Step 1 (no deadlock).
+        {
+            UpdateStateSnapshot upToDateSnap = idleSnap with { Phase = UpdatePhase.UpToDate };
+            using var updateService = new StubOnboardingUpdateClientService(
+                initialSnapshot: idleSnap,
+                checkHandler: (_, _, _) => Task.FromResult(upToDateSnap));
+
+            var backend = new RecordingBackendClient(freshState);
+            using var rail = new RecordingRailSessionController();
+            var viewModel = new MainViewModel(backend, rail, updateService: updateService);
+            var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+
+            try
+            {
+                window.Show();
+                await viewModel.RefreshStateAsync();
+                PumpUi(window);
+
+                Assert.True(viewModel.IsOnboardingActive);
+                Assert.Equal(OnboardingStep.SelectIso, viewModel.Onboarding.CurrentStep);
+                Assert.True(viewModel.Onboarding.ShowStepper);
+            }
+            finally
+            {
+                window.AllowExit = true;
+                window.Close();
+            }
+        }
+
+        // Flow E: Bridge disconnect mid-download (returning stale Downloading snapshot) surfaces Error instead of hanging.
+        {
+            using var updateService = new StubOnboardingUpdateClientService(
+                initialSnapshot: availableSnap,
+                checkHandler: (_, _, _) => Task.FromResult(availableSnap),
+                downloadHandler: _ => Task.FromResult(downloadingSnap));
+
+            var backend = new RecordingBackendClient(freshState);
+            using var rail = new RecordingRailSessionController();
+            var viewModel = new MainViewModel(backend, rail, updateService: updateService);
+            var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+
+            try
+            {
+                window.Show();
+                await viewModel.RefreshStateAsync();
+                PumpUi(window);
+
+                Assert.Equal(OnboardingStep.UpdateCheck, viewModel.Onboarding.CurrentStep);
+                Assert.Equal(OnboardingUpdateSubState.Available, viewModel.Onboarding.UpdateSubState);
+
+                await viewModel.Onboarding.StartOnboardingUpdateCommand.ExecuteAsync(null);
+                PumpUi(window);
+
+                Assert.Equal(OnboardingUpdateSubState.Error, viewModel.Onboarding.UpdateSubState);
+                Assert.False(string.IsNullOrWhiteSpace(viewModel.Onboarding.OnboardingUpdateErrorMessage));
+            }
+            finally
+            {
+                window.AllowExit = true;
+                window.Close();
+            }
+        }
+
+        // Flow F: Safety Gate B confirmation triggers over OOBE when other Windows users have running sandboxes,
+        // and --open-updates in IsEnvironmentOnlyMode exits overlay to workspace without hijacking into OOBE.
+        {
+            int applyCalls = 0;
+            using var updateService = new StubOnboardingUpdateClientService(
+                initialSnapshot: readySnap,
+                checkHandler: (_, _, _) => Task.FromResult(readySnap),
+                applyHandler: (_, _, _) =>
+                {
+                    applyCalls++;
+                    return Task.FromResult(new UpdateApplyLaunchResult(UpdateApplyLaunchStatus.Launched));
+                });
+
+            var backend = new RecordingBackendClient(freshState)
+            {
+                HasOtherUsersRunningSandboxes = true,
+            };
+            using var rail = new RecordingRailSessionController();
+            var viewModel = new MainViewModel(backend, rail, updateService: updateService);
+            var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+
+            try
+            {
+                window.Show();
+                await viewModel.RefreshStateAsync();
+                PumpUi(window);
+
+                Assert.Equal(OnboardingStep.UpdateCheck, viewModel.Onboarding.CurrentStep);
+                Assert.Equal(OnboardingUpdateSubState.Available, viewModel.Onboarding.UpdateSubState);
+
+                // Clicking Restart to update must enforce Safety Gate B confirmation modal instead of applying immediately.
+                await viewModel.Onboarding.StartOnboardingUpdateCommand.ExecuteAsync(null);
+                PumpUi(window);
+
+                Assert.Equal(0, applyCalls);
+                Assert.True(viewModel.HasActiveDialog);
+                Assert.NotNull(viewModel.ActiveDialog);
+                Assert.Equal(ModalDialogKind.Confirm, viewModel.ActiveDialog.Kind);
+
+                // Confirming the dialog executes the apply cleanly.
+                await viewModel.ActiveDialog.ExecutePrimaryCommand.ExecuteAsync(null);
+                PumpUi(window);
+                Assert.Equal(1, applyCalls);
+                Assert.False(viewModel.HasActiveDialog);
+
+                // Existing onboarded user in IsEnvironmentOnlyMode receiving --open-updates must exit overlay cleanly.
+                backend.UpdateState(s => s with
+                {
+                    Settings = s.Settings with { OnboardingCompleted = true },
+                });
+                viewModel.Onboarding.EnterEnvironmentSetup(
+                    isEnvironmentOnlyMode: true,
+                    report: HostPrerequisiteEvaluator.Evaluate(probe: FakeHostPrerequisiteProbe.CreateWin11HomeNoVmp()),
+                    remediationProgress: null,
+                    isRemediationInProgress: false);
+                viewModel.IsOnboardingActive = true;
+                PumpUi(window);
+
+                await viewModel.HandleStartupArgumentsAsync(["--open-updates"]);
+                PumpUi(window);
+
+                Assert.False(viewModel.IsOnboardingActive);
+                Assert.True(viewModel.IsStatusPopoverOpen);
+            }
+            finally
+            {
+                window.AllowExit = true;
+                window.Close();
+            }
+        }
+    }
+
+    private static async Task WaitForConditionAsync(Func<bool> predicate, Window window, int timeoutMs = 3000)
+    {
+        DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        while (!predicate() && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(15);
+            PumpUi(window);
+        }
+
+        PumpUi(window);
+        Assert.True(predicate(), "Timed out waiting for expected UI state transition.");
+    }
+
+    private sealed class StubOnboardingUpdateClientService : IUpdateClientService
+    {
+        private UpdateStateSnapshot _snapshot;
+        private readonly Func<bool, bool, CancellationToken, Task<UpdateStateSnapshot>> _checkHandler;
+        private readonly Func<CancellationToken, Task<UpdateStateSnapshot>>? _downloadHandler;
+        private readonly Func<string?, string?, CancellationToken, Task<UpdateApplyLaunchResult>>? _applyHandler;
+        private readonly Action? _onSkipUpdate;
+
+        public event Action<UpdateStateSnapshot>? StateChanged;
+
+        public StubOnboardingUpdateClientService(
+            UpdateStateSnapshot initialSnapshot,
+            Func<bool, bool, CancellationToken, Task<UpdateStateSnapshot>> checkHandler,
+            Func<CancellationToken, Task<UpdateStateSnapshot>>? downloadHandler = null,
+            Func<string?, string?, CancellationToken, Task<UpdateApplyLaunchResult>>? applyHandler = null,
+            Action? onSkipUpdate = null)
+        {
+            _snapshot = initialSnapshot;
+            _checkHandler = checkHandler;
+            _downloadHandler = downloadHandler;
+            _applyHandler = applyHandler;
+            _onSkipUpdate = onSkipUpdate;
+        }
+
+        public UpdateStateSnapshot CurrentSnapshot => _snapshot;
+
+        public void SetSnapshot(UpdateStateSnapshot next) => _snapshot = next;
+
+        public void Push(UpdateStateSnapshot next)
+        {
+            _snapshot = next;
+            StateChanged?.Invoke(next);
+        }
+
+        public Task<UpdateStateSnapshot> RefreshStatusAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(_snapshot);
+
+        public Task<UpdateStateSnapshot> CheckForUpdatesAsync(
+            bool isManual = true,
+            bool skipAutoDownload = false,
+            CancellationToken cancellationToken = default) =>
+            _checkHandler(isManual, skipAutoDownload, cancellationToken);
+
+        public Task<UpdateStateSnapshot> DownloadUpdateAsync(CancellationToken cancellationToken = default) =>
+            _downloadHandler is not null ? _downloadHandler(cancellationToken) : Task.FromResult(_snapshot);
+
+        public Task CancelDownloadAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public Task<UpdateStateSnapshot> SkipUpdateAsync(CancellationToken cancellationToken = default)
+        {
+            _onSkipUpdate?.Invoke();
+            return Task.FromResult(_snapshot);
+        }
+
+        public Task<UpdateStateSnapshot> UpdatePreferencesAsync(
+            UpdateChannel? channel = null,
+            bool? autoCheckEnabled = null,
+            bool? autoDownloadEnabled = null,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult(_snapshot);
+
+        public Task<UpdateApplyLaunchResult> ApplyStagedUpdateAndRestartAsync(
+            string? language,
+            string? theme,
+            CancellationToken cancellationToken = default) =>
+            _applyHandler is not null
+                ? _applyHandler(language, theme, cancellationToken)
+                : Task.FromResult(new UpdateApplyLaunchResult(UpdateApplyLaunchStatus.Launched));
+
+        public void ClearJustUpdatedFlag() { }
+
+        public void Dispose() { }
     }
 
     private static List<RunningSandboxInfo> CreateSeedRunning()

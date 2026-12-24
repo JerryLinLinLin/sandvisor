@@ -332,7 +332,7 @@ public sealed class UpdateCoordinator : IDisposable
         DateTimeOffset? lastChecked = _persistedState.LastCheckedUtc;
         if (!lastChecked.HasValue || (DateTimeOffset.UtcNow - lastChecked.Value) >= _checkInterval)
         {
-            RunDetachedSafe(() => CheckForUpdatesAsync(isManual: false, _disposeCts.Token));
+            RunDetachedSafe(() => CheckForUpdatesAsync(isManual: false, skipAutoDownload: false, _disposeCts.Token));
         }
         else if (CurrentSnapshot is { Phase: UpdatePhase.Available, PausedForServiceOffline: true }
             && _persistedState.AutoDownloadEnabled)
@@ -428,7 +428,7 @@ public sealed class UpdateCoordinator : IDisposable
 
         if (channelChanged)
         {
-            return await CheckForUpdatesAsync(isManual: true, cancellationToken).ConfigureAwait(false);
+            return await CheckForUpdatesAsync(isManual: true, skipAutoDownload: false, cancellationToken).ConfigureAwait(false);
         }
 
         if (autoDownloadEnabled == true
@@ -443,6 +443,7 @@ public sealed class UpdateCoordinator : IDisposable
 
     public async Task<UpdateStateSnapshot> CheckForUpdatesAsync(
         bool isManual,
+        bool skipAutoDownload = false,
         CancellationToken cancellationToken = default)
     {
         if (IsDisposed || !_isSupportedInstall)
@@ -467,10 +468,11 @@ public sealed class UpdateCoordinator : IDisposable
 
             UpdateManifest? autoDownloadManifest = null;
             UpdateStateSnapshot? notifySnapshot = null;
+            UpdateStateSnapshot snapshotBeforeCheck = CurrentSnapshot;
 
             try
             {
-                UpdatePhase existingPhase = CurrentSnapshot.Phase;
+                UpdatePhase existingPhase = snapshotBeforeCheck.Phase;
                 if (existingPhase is UpdatePhase.Downloading or UpdatePhase.Verifying or UpdatePhase.Applying)
                 {
                     return CurrentSnapshot;
@@ -602,7 +604,7 @@ public sealed class UpdateCoordinator : IDisposable
                 bool pausedLowDisk = false;
                 bool pausedServiceOffline = false;
 
-                if (_persistedState.AutoDownloadEnabled)
+                if (!skipAutoDownload && _persistedState.AutoDownloadEnabled)
                 {
                     if (!await CheckServiceConnectedAsync(ct).ConfigureAwait(false))
                     {
@@ -633,9 +635,9 @@ public sealed class UpdateCoordinator : IDisposable
                     "Updater",
                     string.Create(
                         CultureInfo.InvariantCulture,
-                        $"Update available: v{manifest.Version} (channel={channel}, current=v{_currentVersion}, autoDownload={autoDownloadManifest is not null}, pausedOffline={pausedServiceOffline}, pausedMetered={pausedMetered}, pausedLowDisk={pausedLowDisk})."));
+                        $"Update available: v{manifest.Version} (channel={channel}, current=v{_currentVersion}, autoDownload={autoDownloadManifest is not null}, skipAutoDownload={skipAutoDownload}, pausedOffline={pausedServiceOffline}, pausedMetered={pausedMetered}, pausedLowDisk={pausedLowDisk})."));
 
-                if (autoDownloadManifest is null && !isManual && ShouldNotifyVersion(targetVer.NormalizedString))
+                if (autoDownloadManifest is null && !isManual && !skipAutoDownload && ShouldNotifyVersion(targetVer.NormalizedString))
                 {
                     _persistedState = _persistedState with { LastNotifiedVersion = targetVer.NormalizedString };
                     PersistStateBestEffort(_persistedState);
@@ -646,6 +648,15 @@ public sealed class UpdateCoordinator : IDisposable
             }
             catch (OperationCanceledException)
             {
+                UpdateStateSnapshot current = CurrentSnapshot;
+                if (current.Phase == UpdatePhase.Checking && !_disposeCts.IsCancellationRequested)
+                {
+                    PublishSnapshot(snapshotBeforeCheck with
+                    {
+                        JustUpdatedFromVersion = current.JustUpdatedFromVersion,
+                    });
+                }
+
                 return CurrentSnapshot;
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
@@ -1250,7 +1261,7 @@ public sealed class UpdateCoordinator : IDisposable
             return;
         }
 
-        RunDetachedSafe(() => CheckForUpdatesAsync(isManual: false, _disposeCts.Token));
+        RunDetachedSafe(() => CheckForUpdatesAsync(isManual: false, skipAutoDownload: false, _disposeCts.Token));
     }
 
     private void RunDetachedSafe(Func<Task> work)

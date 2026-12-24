@@ -1000,6 +1000,23 @@ jobs:
       expected_sha256: ${{ needs.build-and-release.outputs.installer_sha256 }}
     secrets: inherit
 
+  publish-microsoft-store:
+    name: Submit Stable Release to Microsoft Store
+    needs: [verify-ci, build-and-release, publish-r2-mirror]
+    if: >-
+      needs.verify-ci.outputs.should_publish == 'true' &&
+      needs.verify-ci.outputs.is_prerelease != 'true' &&
+      needs.publish-r2-mirror.outputs.synced == 'true'
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/publish-microsoft-store.yml
+    with:
+      tag: v${{ needs.verify-ci.outputs.version }}
+      package_url: ${{ needs.publish-r2-mirror.outputs.package_url }}
+      expected_sha256: ${{ needs.build-and-release.outputs.installer_sha256 }}
+    secrets: inherit
+
   build-unsigned:
     name: Build Unsigned Test Installer (Manual Dispatch)
     needs: verify-ci

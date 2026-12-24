@@ -99,7 +99,9 @@ internal sealed record TrayBridgeRequest(
     bool? AutoCheckUpdates = null,
     bool? AutoDownloadUpdates = null,
     string? NotificationCancelLabel = null,
-    string? NotificationCancelOperationId = null);
+    string? NotificationCancelOperationId = null,
+    bool? IsManualCheck = null,
+    bool? SkipAutoDownload = null);
 
 internal sealed record TrayBridgeResponse(
     string RequestId,

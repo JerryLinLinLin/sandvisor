@@ -2138,8 +2138,12 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
             case TrayBridgeCommands.CheckForUpdates:
             {
-                UpdateStateSnapshot snap = await _updateCoordinator.CheckForUpdatesAsync(isManual: true, cancellationToken)
-                    .ConfigureAwait(false);
+                bool isManual = request.IsManualCheck ?? true;
+                bool skipAutoDownload = request.SkipAutoDownload == true;
+                UpdateStateSnapshot snap = await _updateCoordinator.CheckForUpdatesAsync(
+                    isManual: isManual,
+                    skipAutoDownload: skipAutoDownload,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
                 return new TrayBridgeResponse(request.RequestId, Success: true, UpdateState: snap);
             }
 
