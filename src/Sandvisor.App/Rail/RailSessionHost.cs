@@ -468,6 +468,23 @@ public sealed partial class RailSessionManager : IDisposable
         extended.SetProperty(new BinaryString("EnableHardwareMode"), true);
         extended.SetProperty(new BinaryString("EnableLocationRedirection"), false);
 
+        // Drop incoming Server Pointer Position Update PDUs (TS_POINTERPOSATTRIBUTE) so
+        // programmatic SendInput/SetCursorPos calls inside the sandbox never warp the host cursor.
+        try
+        {
+            extended.SetProperty(new BinaryString("IgnoreServerGeneratedMouseMoves"), true);
+        }
+        catch (Exception ex) when (ex is COMException
+            or InvalidCastException
+            or NotSupportedException
+            or ArgumentException
+            or NotImplementedException)
+        {
+            diagnosticLogger?.Warning(
+                "RailSession",
+                $"IgnoreServerGeneratedMouseMoves=true skipped on mstscax: {ex.Message}");
+        }
+
         if (effectiveRedirection.Clipboard == ClipboardMode.HostToGuestOnly)
         {
             manualClipboardSyncActive = TryEnableManualClipboardSyncFailClosed(

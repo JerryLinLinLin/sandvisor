@@ -50,6 +50,8 @@ internal sealed class GuestGuiBroker : IAsyncDisposable
     private readonly ILogger? _logger;
     private readonly Func<ActiveInteractiveSessionInfo?> _sessionDiscovery;
     private readonly Func<GuiHelperRequest, CancellationToken, Task<GuiHelperResponse>>? _helperDispatchOverride;
+    private readonly Func<uint, IReadOnlyList<int>> _consentPidDiscovery;
+    private readonly bool _hasConsentPidDiscoveryOverride;
     private readonly TimeSpan _defaultLeaseTtl;
 
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
@@ -82,7 +84,8 @@ internal sealed class GuestGuiBroker : IAsyncDisposable
         Func<ActiveInteractiveSessionInfo?>? sessionDiscoveryOverride = null,
         Func<GuiHelperRequest, CancellationToken, Task<GuiHelperResponse>>? helperDispatchOverride = null,
         TimeSpan? defaultLeaseTtl = null,
-        Action? onLeaseRefreshed = null)
+        Action? onLeaseRefreshed = null,
+        Func<uint, IReadOnlyList<int>>? consentPidDiscoveryOverride = null)
     {
         _onLeaseExpired = onLeaseExpired;
         _onLeaseRefreshed = onLeaseRefreshed;
@@ -92,6 +95,8 @@ internal sealed class GuestGuiBroker : IAsyncDisposable
         _logger = logger;
         _sessionDiscovery = sessionDiscoveryOverride ?? DiscoverActiveInteractiveSession;
         _helperDispatchOverride = helperDispatchOverride;
+        _hasConsentPidDiscoveryOverride = consentPidDiscoveryOverride is not null;
+        _consentPidDiscovery = consentPidDiscoveryOverride ?? GuestGuiUacWorkerHost.FindVerifiedConsentPidsInSession;
         _defaultLeaseTtl = defaultLeaseTtl is TimeSpan custom && custom > TimeSpan.Zero
             ? custom
             : TimeSpan.FromSeconds(DefaultLeaseTtlSeconds);
@@ -240,6 +245,11 @@ internal sealed class GuestGuiBroker : IAsyncDisposable
             return await HandleLaunchAsync(requestId, command, activeSession, timeoutSeconds, cancellationToken).ConfigureAwait(false);
         }
 
+        if (action == GuiActions.Uac)
+        {
+            return await HandleUacAsync(requestId, command, activeSession, timeoutSeconds, cancellationToken).ConfigureAwait(false);
+        }
+
         if (_helperDispatchOverride is not null)
         {
             var helperReq = new GuiHelperRequest(
@@ -249,7 +259,7 @@ internal sealed class GuestGuiBroker : IAsyncDisposable
                 SessionType: activeSession.SessionType,
                 ElevatedHelper: false);
             GuiHelperResponse testResp = await _helperDispatchOverride(helperReq, cancellationToken).ConfigureAwait(false);
-            return MapHelperResponse(requestId, testResp);
+            return EnrichMappedHelperResponse(requestId, action, activeSession.SessionId, testResp);
         }
 
         using CancellationTokenSource cmdCts = CreateLinkedOperationCts(cancellationToken);
@@ -313,7 +323,7 @@ internal sealed class GuestGuiBroker : IAsyncDisposable
                     ErrorMessage: "Guest GUI helper pipe returned an out-of-sync response and was recycled. Retry the command.");
             }
 
-            return MapHelperResponse(requestId, helperResponse);
+            return EnrichMappedHelperResponse(requestId, action, activeSession.SessionId, helperResponse);
         }
         catch (OperationCanceledException)
         {
@@ -771,6 +781,561 @@ internal sealed class GuestGuiBroker : IAsyncDisposable
 
             jobTracker?.Dispose();
         }
+    }
+
+    private async Task<GuestControlResponse> HandleUacAsync(
+        string requestId,
+        GuiCommandRequest command,
+        ActiveInteractiveSessionInfo activeSession,
+        int timeoutSeconds,
+        CancellationToken cancellationToken)
+    {
+        string uacOp = command.UacOperation?.Trim().ToLowerInvariant() ?? string.Empty;
+        if (uacOp is not (GuiUacOperations.Status or GuiUacOperations.Approve or GuiUacOperations.Deny))
+        {
+            return new GuestControlResponse(
+                requestId,
+                Success: false,
+                ErrorCode: IpcErrorCodes.InvalidArgument,
+                ErrorMessage: "GuiCommand.UacOperation must be 'status', 'approve', or 'deny'.");
+        }
+
+        GuiCommandRequest normalizedCommand = command with { UacOperation = uacOp };
+
+        if (_helperDispatchOverride is not null)
+        {
+            if (_hasConsentPidDiscoveryOverride)
+            {
+                IReadOnlyList<int> testConsentPids = _consentPidDiscovery(activeSession.SessionId);
+                if (testConsentPids.Count == 0)
+                {
+                    return BuildNoActiveUacResponse(requestId, normalizedCommand, activeSession, uacOp);
+                }
+            }
+
+            var helperReq = new GuiHelperRequest(
+                RequestId: requestId,
+                Command: normalizedCommand,
+                SessionId: checked((int)activeSession.SessionId),
+                SessionType: activeSession.SessionType,
+                ElevatedHelper: true,
+                ExpectedDesktopName: "Default");
+            GuiHelperResponse testResp = await _helperDispatchOverride(helperReq, cancellationToken).ConfigureAwait(false);
+            return MapHelperResponse(requestId, testResp);
+        }
+
+        using CancellationTokenSource cmdCts = CreateLinkedOperationCts(cancellationToken);
+        cmdCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
+
+        bool rpcLockAcquired = false;
+        try
+        {
+            await _rpcLock.WaitAsync(cmdCts.Token).ConfigureAwait(false);
+            rpcLockAcquired = true;
+
+            await _lifecycleLock.WaitAsync(cmdCts.Token).ConfigureAwait(false);
+            bool upgrading;
+            try
+            {
+                upgrading = _isUpgrading;
+            }
+            finally
+            {
+                _lifecycleLock.Release();
+            }
+
+            cmdCts.Token.ThrowIfCancellationRequested();
+
+            if (upgrading)
+            {
+                return new GuestControlResponse(
+                    requestId,
+                    Success: false,
+                    ErrorCode: IpcErrorCodes.GuiHelperUnavailable,
+                    ErrorMessage: "GuestAgent upgrade is in progress; UAC automation is temporarily unavailable.");
+            }
+
+            IReadOnlyList<int> consentPids = _consentPidDiscovery(activeSession.SessionId);
+            if (consentPids.Count == 0)
+            {
+                return BuildNoActiveUacResponse(requestId, normalizedCommand, activeSession, uacOp);
+            }
+
+            GuiHelperResponse workerResp = await ExecuteUacWorkerOnceAsync(
+                requestId,
+                normalizedCommand,
+                activeSession,
+                desktopName: @"winsta0\default",
+                expectedDesktopName: "Default",
+                cmdCts.Token).ConfigureAwait(false);
+
+            if (workerResp.DesktopMismatchWinlogon)
+            {
+                await _lifecycleLock.WaitAsync(cmdCts.Token).ConfigureAwait(false);
+                try
+                {
+                    upgrading = _isUpgrading;
+                }
+                finally
+                {
+                    _lifecycleLock.Release();
+                }
+
+                cmdCts.Token.ThrowIfCancellationRequested();
+
+                if (upgrading)
+                {
+                    return new GuestControlResponse(
+                        requestId,
+                        Success: false,
+                        ErrorCode: IpcErrorCodes.GuiHelperUnavailable,
+                        ErrorMessage: "GuestAgent upgrade is in progress; UAC automation is temporarily unavailable.");
+                }
+
+                workerResp = await ExecuteUacWorkerOnceAsync(
+                    requestId,
+                    normalizedCommand,
+                    activeSession,
+                    desktopName: @"winsta0\Winlogon",
+                    expectedDesktopName: "Winlogon",
+                    cmdCts.Token).ConfigureAwait(false);
+            }
+
+            return MapHelperResponse(requestId, workerResp);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return new GuestControlResponse(
+                requestId,
+                Success: false,
+                ErrorCode: IpcErrorCodes.GuiHelperUnavailable,
+                ErrorMessage: $"Guest UAC automation worker was interrupted or timed out after {timeoutSeconds}s.");
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            return new GuestControlResponse(
+                requestId,
+                Success: false,
+                ErrorCode: IpcErrorCodes.AccessDenied,
+                ErrorMessage: ex.Message);
+        }
+        catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException or TimeoutException)
+        {
+            return new GuestControlResponse(
+                requestId,
+                Success: false,
+                ErrorCode: IpcErrorCodes.GuiHelperUnavailable,
+                ErrorMessage: $"Guest UAC automation worker failed: {ex.Message}");
+        }
+        finally
+        {
+            if (rpcLockAcquired)
+            {
+                _rpcLock.Release();
+            }
+        }
+    }
+
+    private static GuestControlResponse BuildNoActiveUacResponse(
+        string requestId,
+        GuiCommandRequest command,
+        ActiveInteractiveSessionInfo activeSession,
+        string uacOp)
+    {
+        if (uacOp == GuiUacOperations.Status)
+        {
+            return new GuestControlResponse(
+                requestId,
+                Success: true,
+                GuiResult: new GuiCommandResponse(
+                    SandboxId: command.SandboxId,
+                    SandboxName: string.Empty,
+                    Action: GuiActions.Uac,
+                    SessionState: "active",
+                    SessionId: checked((int)activeSession.SessionId),
+                    SessionType: activeSession.SessionType,
+                    ElevatedHelper: true,
+                    UacPromptActive: false,
+                    UacPrompt: new GuiUacPromptInfo(Active: false)));
+        }
+
+        return new GuestControlResponse(
+            requestId,
+            Success: false,
+            ErrorCode: IpcErrorCodes.NotFound,
+            ErrorMessage: "No active UAC prompt was found in the sandbox.");
+    }
+
+    private async Task<GuiHelperResponse> ExecuteUacWorkerOnceAsync(
+        string requestId,
+        GuiCommandRequest command,
+        ActiveInteractiveSessionInfo activeSession,
+        string desktopName,
+        string expectedDesktopName,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        string? agentExe = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(agentExe) || !File.Exists(agentExe))
+        {
+            throw new InvalidOperationException("Unable to locate GuestAgent executable path for UAC worker spawn.");
+        }
+
+        using SafeKernelHandle systemSessionToken = CreateSystemSessionUiAccessToken(activeSession.SessionId);
+        string pipeName = CreateRandomPipeName("msipc.guiuac");
+        NamedPipeServerStream? pipe = null;
+        ProcessTreeJobTracker? jobTracker = null;
+        SafeKernelHandle? workerHandle = null;
+        bool completedCleanly = false;
+
+        try
+        {
+            pipe = CreateStrictSystemOnlyPipe(pipeName);
+            jobTracker = new ProcessTreeJobTracker(killOnClose: true);
+            cancellationToken.ThrowIfCancellationRequested();
+            string args = string.Create(
+                CultureInfo.InvariantCulture,
+                $"--gui-uac --pipe {pipeName} --parent-pid {Environment.ProcessId}");
+
+            (workerHandle, int workerPid, long creationTimeTicks) = SpawnProcessInSession(
+                systemSessionToken,
+                agentExe,
+                args,
+                workingDirectory: null,
+                desktopName: desktopName,
+                createNoWindow: true,
+                jobTracker: jobTracker);
+
+            await WaitForVerifiedClientAsync(
+                pipe,
+                workerPid,
+                creationTimeTicks,
+                timeoutMs: 6000,
+                cancellationToken).ConfigureAwait(false);
+
+            var workerRequest = new GuiHelperRequest(
+                RequestId: requestId,
+                Command: command,
+                SessionId: checked((int)activeSession.SessionId),
+                SessionType: activeSession.SessionType,
+                ElevatedHelper: true,
+                ExpectedDesktopName: expectedDesktopName);
+
+            await IpcFraming.SendAsync(
+                pipe,
+                workerRequest,
+                GuiHelperJsonContext.Default.GuiHelperRequest,
+                cancellationToken).ConfigureAwait(false);
+
+            GuiHelperResponse? response = await IpcFraming.ReceiveAsync(
+                pipe,
+                GuiHelperJsonContext.Default.GuiHelperResponse,
+                cancellationToken).ConfigureAwait(false);
+
+            completedCleanly = response is not null;
+
+            if (response is null)
+            {
+                return new GuiHelperResponse(
+                    requestId,
+                    Success: false,
+                    ErrorCode: IpcErrorCodes.GuiHelperUnavailable,
+                    ErrorMessage: "Guest UAC automation worker exited without returning a response.");
+            }
+
+            if (!string.Equals(response.RequestId, requestId, StringComparison.Ordinal))
+            {
+                return new GuiHelperResponse(
+                    requestId,
+                    Success: false,
+                    ErrorCode: IpcErrorCodes.GuiHelperUnavailable,
+                    ErrorMessage: "Guest UAC automation worker returned an out-of-sync response.");
+            }
+
+            return response;
+        }
+        finally
+        {
+            if (pipe is not null)
+            {
+                try
+                {
+                    pipe.Dispose();
+                }
+                catch (IOException)
+                {
+                }
+            }
+
+            if (workerHandle is { IsInvalid: false, IsClosed: false })
+            {
+                if (completedCleanly)
+                {
+                    uint waitStatus = GuestSystemNative.WaitForSingleObject(workerHandle, 1500u);
+                    if (waitStatus != GuestSystemNative.WaitObject0)
+                    {
+                        _ = GuestSystemNative.TerminateProcess(workerHandle, 1u);
+                    }
+                }
+                else
+                {
+                    _ = GuestSystemNative.TerminateProcess(workerHandle, 1u);
+                }
+            }
+
+            try
+            {
+                jobTracker?.Dispose();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            // Guarantee the one-shot SYSTEM worker has fully exited before releasing _rpcLock so
+            // GuestAgent binary hot-upgrade (MoveFileExW) and .vmrs save-state never race mapped images.
+            if (workerHandle is { IsInvalid: false, IsClosed: false })
+            {
+                _ = GuestSystemNative.WaitForSingleObject(workerHandle, 2000u);
+                workerHandle.Dispose();
+            }
+        }
+    }
+
+    private static unsafe SafeKernelHandle CreateSystemSessionUiAccessToken(uint sessionId)
+    {
+        if (!GuestSystemNative.OpenProcessToken(
+            GuestSystemNative.GetCurrentProcess(),
+            GuestSystemNative.TokenDuplicate | GuestSystemNative.TokenQuery | GuestSystemNative.TokenAdjustPrivileges,
+            out SafeKernelHandle selfToken)
+            || selfToken.IsInvalid)
+        {
+            int err = Marshal.GetLastPInvokeError();
+            selfToken.Dispose();
+            throw new Win32Exception(err, $"OpenProcessToken(current) failed (Win32 error {err}).");
+        }
+
+        using (selfToken)
+        {
+            EnablePrivilegeOrThrow(selfToken, "SeTcbPrivilege");
+
+            const uint childTokenRights = GuestSystemNative.TokenAssignPrimary
+                | GuestSystemNative.TokenDuplicate
+                | GuestSystemNative.TokenQuery
+                | GuestSystemNative.TokenAdjustDefault
+                | GuestSystemNative.TokenAdjustSessionId
+                | GuestSystemNative.TokenAdjustPrivileges;
+
+            if (!GuestSystemNative.DuplicateTokenEx(
+                selfToken,
+                childTokenRights,
+                nint.Zero,
+                GuestSystemNative.SecurityImpersonation,
+                GuestSystemNative.TokenPrimary,
+                out SafeKernelHandle childToken)
+                || childToken.IsInvalid)
+            {
+                int err = Marshal.GetLastPInvokeError();
+                childToken.Dispose();
+                throw new Win32Exception(err, $"DuplicateTokenEx failed for Session N UAC worker token (Win32 error {err}).");
+            }
+
+            try
+            {
+                uint targetSession = sessionId;
+                if (!GuestSystemNative.SetTokenInformation(
+                    childToken,
+                    GuestSystemNative.TokenSessionIdClass,
+                    &targetSession,
+                    sizeof(uint)))
+                {
+                    int err = Marshal.GetLastPInvokeError();
+                    throw new Win32Exception(err, $"SetTokenInformation(TokenSessionId={sessionId}) failed (Win32 error {err}).");
+                }
+
+                uint uiAccess = 1u;
+                if (!GuestSystemNative.SetTokenInformation(
+                    childToken,
+                    GuestSystemNative.TokenUIAccessClass,
+                    &uiAccess,
+                    sizeof(uint)))
+                {
+                    int err = Marshal.GetLastPInvokeError();
+                    throw new Win32Exception(err, $"SetTokenInformation(TokenUIAccess=1) failed (Win32 error {err}).");
+                }
+
+                // Permanently strip all high-risk privileges (SE_PRIVILEGE_REMOVED) except
+                // SeChangeNotifyPrivilege so the Session N UAC worker cannot re-enable SeTcbPrivilege
+                // or other LocalSystem privileges while parsing UIA/XAML trees.
+                PurgeNonEssentialPrivilegesOrThrow(childToken);
+
+                return childToken;
+            }
+            catch
+            {
+                childToken.Dispose();
+                throw;
+            }
+        }
+    }
+
+    private static unsafe void PurgeNonEssentialPrivilegesOrThrow(SafeKernelHandle tokenHandle)
+    {
+        bool hasChangeNotifyLuid = GuestSystemNative.LookupPrivilegeValueW(
+            null,
+            "SeChangeNotifyPrivilege",
+            out GuestSystemNative.Luid changeNotifyLuid);
+
+        _ = GuestSystemNative.GetTokenInformation(
+            tokenHandle,
+            GuestSystemNative.TokenPrivilegesClass,
+            null,
+            0u,
+            out uint needed);
+        if (needed == 0 || needed > 65536u)
+        {
+            int sizeErr = Marshal.GetLastPInvokeError();
+            throw new Win32Exception(sizeErr, $"GetTokenInformation(TokenPrivileges) size query failed (Win32 error {sizeErr}).");
+        }
+
+        byte[] buffer = new byte[needed];
+        fixed (byte* bufPtr = buffer)
+        {
+            if (!GuestSystemNative.GetTokenInformation(
+                tokenHandle,
+                GuestSystemNative.TokenPrivilegesClass,
+                bufPtr,
+                needed,
+                out _))
+            {
+                int queryErr = Marshal.GetLastPInvokeError();
+                throw new Win32Exception(queryErr, $"GetTokenInformation(TokenPrivileges) failed (Win32 error {queryErr}).");
+            }
+
+            uint count = *(uint*)bufPtr;
+            int headerBytes = sizeof(uint);
+            int entryBytes = sizeof(GuestSystemNative.LuidAndAttributes);
+            if (count == 0)
+            {
+                return;
+            }
+
+            if ((ulong)headerBytes + ((ulong)count * (ulong)entryBytes) > needed)
+            {
+                throw new InvalidOperationException("TokenPrivileges buffer size is smaller than reported privilege count.");
+            }
+
+            var entries = (GuestSystemNative.LuidAndAttributes*)(bufPtr + headerBytes);
+            for (uint i = 0; i < count; i++)
+            {
+                bool isChangeNotify = hasChangeNotifyLuid
+                    && entries[i].Luid.LowPart == changeNotifyLuid.LowPart
+                    && entries[i].Luid.HighPart == changeNotifyLuid.HighPart;
+                if (!isChangeNotify)
+                {
+                    entries[i].Attributes = GuestSystemNative.SePrivilegeRemoved;
+                }
+            }
+
+            if (!GuestSystemNative.AdjustTokenPrivileges(
+                tokenHandle,
+                disableAllPrivileges: false,
+                (GuestSystemNative.TokenPrivileges*)bufPtr,
+                bufferLength: 0u,
+                previousState: null,
+                returnLength: null))
+            {
+                int adjustErr = Marshal.GetLastPInvokeError();
+                throw new Win32Exception(adjustErr, $"AdjustTokenPrivileges(SE_PRIVILEGE_REMOVED) failed on UAC worker token (Win32 error {adjustErr}).");
+            }
+
+            const int ErrorNotAllAssigned = 1300;
+            int purgeErr = Marshal.GetLastPInvokeError();
+            if (purgeErr == ErrorNotAllAssigned)
+            {
+                throw new Win32Exception(
+                    purgeErr,
+                    "AdjustTokenPrivileges(SE_PRIVILEGE_REMOVED) did not remove all non-essential privileges from the UAC worker token.");
+            }
+        }
+    }
+
+    private static unsafe void EnablePrivilegeOrThrow(SafeKernelHandle tokenHandle, string privilegeName)
+    {
+        if (!GuestSystemNative.LookupPrivilegeValueW(null, privilegeName, out GuestSystemNative.Luid luid))
+        {
+            int err = Marshal.GetLastPInvokeError();
+            throw new Win32Exception(err, $"LookupPrivilegeValueW('{privilegeName}') failed (Win32 error {err}).");
+        }
+
+        var tp = new GuestSystemNative.TokenPrivileges
+        {
+            PrivilegeCount = 1u,
+            Privilege = new GuestSystemNative.LuidAndAttributes
+            {
+                Luid = luid,
+                Attributes = GuestSystemNative.SePrivilegeEnabled,
+            },
+        };
+
+        if (!GuestSystemNative.AdjustTokenPrivileges(
+            tokenHandle,
+            disableAllPrivileges: false,
+            &tp,
+            (uint)sizeof(GuestSystemNative.TokenPrivileges),
+            previousState: null,
+            returnLength: null))
+        {
+            int err = Marshal.GetLastPInvokeError();
+            throw new Win32Exception(err, $"AdjustTokenPrivileges('{privilegeName}') failed (Win32 error {err}).");
+        }
+
+        const int ErrorNotAllAssigned = 1300;
+        int adjustErr = Marshal.GetLastPInvokeError();
+        if (adjustErr == ErrorNotAllAssigned)
+        {
+            throw new UnauthorizedAccessException(
+                $"GuestAgent service process does not hold '{privilegeName}', which is required for UAC automation.");
+        }
+    }
+
+    private static NamedPipeServerStream CreateStrictSystemOnlyPipe(string pipeName)
+    {
+        return CreateStrictPipeWithSddl(pipeName, "D:P(A;;GA;;;SY)");
+    }
+
+    private GuestControlResponse EnrichMappedHelperResponse(
+        string requestId,
+        string action,
+        uint sessionId,
+        GuiHelperResponse helperResponse)
+    {
+        GuestControlResponse mapped = MapHelperResponse(requestId, helperResponse);
+
+        if (action == GuiActions.Status && mapped.Success && mapped.GuiResult is not null && mapped.GuiResult.UacPromptActive is null)
+        {
+            bool uacActive = _consentPidDiscovery(sessionId).Count > 0;
+            return mapped with
+            {
+                GuiResult = mapped.GuiResult with
+                {
+                    UacPromptActive = uacActive,
+                },
+            };
+        }
+
+        if (!mapped.Success
+            && string.Equals(mapped.ErrorCode, IpcErrorCodes.DesktopLocked, StringComparison.OrdinalIgnoreCase)
+            && _consentPidDiscovery(sessionId).Count > 0)
+        {
+            return mapped with
+            {
+                ErrorMessage = "Interactive input desktop is on the UAC secure desktop. "
+                    + "Use 'sandvisor gui uac status <sandbox>' to inspect or 'gui uac approve|deny' to respond.",
+            };
+        }
+
+        return mapped;
     }
 
     private async Task<GuestControlResponse> HandleLaunchAsync(
@@ -1513,9 +2078,13 @@ internal sealed class GuestGuiBroker : IAsyncDisposable
         }
     }
 
-    private static unsafe NamedPipeServerStream CreateStrictSingleInstancePipe(string pipeName, string allowedUserSid)
+    private static NamedPipeServerStream CreateStrictSingleInstancePipe(string pipeName, string allowedUserSid)
     {
-        string sddl = $"D:P(A;;GA;;;SY)(A;;GRGW;;;{allowedUserSid})";
+        return CreateStrictPipeWithSddl(pipeName, $"D:P(A;;GA;;;SY)(A;;GRGW;;;{allowedUserSid})");
+    }
+
+    private static unsafe NamedPipeServerStream CreateStrictPipeWithSddl(string pipeName, string sddl)
+    {
         if (!GuestSystemNative.ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl,
             GuestSystemNative.SddlRevision1,
@@ -1650,7 +2219,7 @@ internal sealed class GuestGuiBroker : IAsyncDisposable
                     creationTicks = createdFt.ToInt64();
                 }
 
-                jobTracker?.AssignProcess(pid);
+                jobTracker?.AssignProcessHandle(processHandle);
                 onProcessCreatedSuspended?.Invoke(pid);
 
                 if (GuestSystemNative.ResumeThread(threadHandle) == uint.MaxValue)

@@ -8,14 +8,16 @@ internal sealed record GuiHelperRequest(
     GuiCommandRequest Command,
     int SessionId = 0,
     string SessionType = GuiSessionTypes.None,
-    bool ElevatedHelper = false);
+    bool ElevatedHelper = false,
+    string? ExpectedDesktopName = null);
 
 internal sealed record GuiHelperResponse(
     string RequestId,
     bool Success,
     GuiCommandResponse? Result = null,
     string? ErrorCode = null,
-    string? ErrorMessage = null);
+    string? ErrorMessage = null,
+    bool DesktopMismatchWinlogon = false);
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
@@ -32,4 +34,5 @@ internal sealed record GuiHelperResponse(
 [JsonSerializable(typeof(GuiElementNode))]
 [JsonSerializable(typeof(IReadOnlyList<GuiElementNode>))]
 [JsonSerializable(typeof(GuiScreenshotInfo))]
+[JsonSerializable(typeof(GuiUacPromptInfo))]
 internal sealed partial class GuiHelperJsonContext : JsonSerializerContext;

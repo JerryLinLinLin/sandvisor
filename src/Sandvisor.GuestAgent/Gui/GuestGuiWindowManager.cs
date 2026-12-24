@@ -363,10 +363,14 @@ internal static unsafe class GuestGuiWindowManager
         }
 
         HWND currentFgHwnd = PInvoke.GetForegroundWindow();
-        uint currentFgThread = currentFgHwnd.IsNull
+        bool currentFgHung = !currentFgHwnd.IsNull && PInvoke.IsHungAppWindow(currentFgHwnd);
+        uint currentFgThread = currentFgHwnd.IsNull || currentFgHung
             ? 0
             : PInvoke.GetWindowThreadProcessId(currentFgHwnd, null);
-        uint targetThread = PInvoke.GetWindowThreadProcessId(nativeHwnd, null);
+        bool targetHung = PInvoke.IsHungAppWindow(nativeHwnd);
+        uint targetThread = targetHung
+            ? 0
+            : PInvoke.GetWindowThreadProcessId(nativeHwnd, null);
         uint thisThread = PInvoke.GetCurrentThreadId();
 
         bool attachedFg = false;
@@ -648,23 +652,49 @@ internal static unsafe class GuestGuiWindowManager
             return cached;
         }
 
-        string name = string.Empty;
-        try
+        string name = TryResolveProcessFileNameLimited(pid) ?? string.Empty;
+        if (name.Length == 0)
         {
-            using Process proc = Process.GetProcessById(pid);
-            name = proc.ProcessName + ".exe";
-        }
-        catch (ArgumentException)
-        {
-        }
-        catch (InvalidOperationException)
-        {
-        }
-        catch (System.ComponentModel.Win32Exception)
-        {
+            try
+            {
+                using Process proc = Process.GetProcessById(pid);
+                name = proc.ProcessName + ".exe";
+            }
+            catch (ArgumentException)
+            {
+            }
+            catch (InvalidOperationException)
+            {
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+            }
         }
 
         cache[pid] = name;
         return name;
+    }
+
+    private static string? TryResolveProcessFileNameLimited(int pid)
+    {
+        using Sandvisor.Core.Interop.SafeKernelHandle procHandle = GuestSystemNative.OpenProcess(
+            GuestSystemNative.ProcessQueryLimitedInformation,
+            inheritHandle: false,
+            (uint)pid);
+        if (procHandle.IsInvalid)
+        {
+            return null;
+        }
+
+        char* buffer = stackalloc char[512];
+        uint size = 512;
+        if (!GuestSystemNative.QueryFullProcessImageNameW(procHandle, 0u, buffer, ref size) || size == 0)
+        {
+            return null;
+        }
+
+        string fullPath = new(buffer, 0, (int)size);
+        string fileName = Path.GetFileName(fullPath);
+        return string.IsNullOrWhiteSpace(fileName) ? null : fileName;
     }
 }

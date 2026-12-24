@@ -309,7 +309,7 @@ internal sealed class CliException : Exception
             return PreconditionFailed(
                 IpcErrorCodes.DesktopLocked,
                 rawMessage,
-                hint: "Unlock the sandbox desktop or dismiss the UAC secure desktop prompt before issuing GUI automation commands.",
+                hint: "If a guest UAC prompt is active, inspect or respond with 'sandvisor gui uac status <sandbox>' and 'sandvisor gui uac approve|deny <sandbox>'; otherwise unlock the sandbox desktop.",
                 command: command);
         }
 

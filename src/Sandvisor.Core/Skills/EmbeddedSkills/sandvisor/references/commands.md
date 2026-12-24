@@ -56,6 +56,7 @@ All commands use `sandvisor` (legacy compatibility alias: `sandvisor-cli`) and s
   - `gui type <sandbox> (<text> | --text <text>) [--ref <eN> [--snapshot-id <id>]] [--hwnd <id>] [--clear] [--enter] [--method auto|uia|unicode|paste] [--allow-clipboard-sync]`: type via UIA `ValuePattern`, `KEYEVENTF_UNICODE`, or guarded guest-local clipboard paste (blocked with Exit Code `6` `ClipboardPolicyConflict` when `ClipboardMode.Bidirectional` is active unless `--allow-clipboard-sync` is passed).
   - `gui key <sandbox> (<combo> | --key <combo>) [--hwnd <id>]`: send scancode-mapped key chords (`ctrl+s`, `alt+f4`, `ctrl+shift+esc`, `enter`, `f5`).
   - `gui wait <sandbox> [--window-title <substr>] [--name <substr>] [--automation-id <id>] [--hwnd <id>] [--timeout 1..300]`: non-blocking service-side polling until a matching window or UIA element appears (Exit Code `7` on timeout).
+  - `gui uac <status|approve|deny> <sandbox> [--hwnd <hex-or-dec>] [--lease-ttl <30..3600>]`: inspect or explicitly approve/deny an active guest Windows UAC (`consent.exe`) consent prompt inside the isolated sandbox via a one-shot privilege-purged `SYSTEM + UIAccess` worker (handles both `Default` and `Winlogon` desktops; refuses blind approval on credential/Windows Hello/admin-blocked prompts; pass `--hwnd` from `gui uac status` to prevent UAC-swap races).
 - `sandvisor choose [--mode ...] [--delivery ...] [--paths-file <file>] [path...]` `[Standard User]`
 - `sandvisor launch cancel <operation-id>` `[Owner or Admin]`
 
