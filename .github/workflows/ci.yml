@@ -34,7 +34,7 @@ jobs:
           PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          CODE_REGEX='^(src/|tests/|scripts/|Sandvisor\.slnx$|Directory\.Build\.props$|Directory\.Packages\.props$|\.editorconfig$|\.github/workflows/ci\.yml$)'
+          CODE_REGEX='^(src/|tests/|scripts/|Sandvisor\.slnx$|Directory\.Build\.props$|Directory\.Packages\.props$|\.editorconfig$|THIRD-PARTY-NOTICES\.txt$|\.github/workflows/(ci|release)\.yml$)'
 
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
@@ -70,7 +70,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
 
@@ -214,11 +214,25 @@ jobs:
           retention-days: 7
 
   aot-smoke:
-    name: Native AOT Publish Smoke
-    needs: build-and-test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    name: Native AOT Publish (${{ matrix.shard }})
+    needs: changes
+    if: (needs.changes.outputs.code == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: desktop
+            projects: >-
+              src/Sandvisor.App/Sandvisor.App.csproj
+              src/Sandvisor.Setup/Sandvisor.Setup.csproj
+              src/Sandvisor.ShellExt/Sandvisor.ShellExt.csproj
+          - shard: runtime
+            projects: >-
+              src/Sandvisor.Service/Sandvisor.Service.csproj
+              src/Sandvisor.GuestAgent/Sandvisor.GuestAgent.csproj
+              src/Sandvisor.Cli/Sandvisor.Cli.csproj
     steps:
       - uses: actions/checkout@v7
 
@@ -227,23 +241,44 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Cache NuGet Packages
-        uses: actions/cache@v6
+      - name: Restore NuGet Package Cache (Read-Only)
+        uses: actions/cache/restore@v6
         with:
           path: ~/.nuget/packages
           key: nuget-win-${{ hashFiles('**/*.csproj', 'Directory.Build.props', 'Directory.Packages.props') }}
           restore-keys: |
             nuget-win-
 
-      - name: Native AOT Publish (GuestAgent & CLI)
+      - name: Native AOT Publish (${{ matrix.shard }})
         shell: pwsh
+        env:
+          AOT_PROJECTS: ${{ matrix.projects }}
         run: |
-          dotnet publish src/Sandvisor.GuestAgent/Sandvisor.GuestAgent.csproj -c Release -r win-x64 -o artifacts/aot-smoke/guest --nologo
-          dotnet publish src/Sandvisor.Cli/Sandvisor.Cli.csproj -c Release -r win-x64 -o artifacts/aot-smoke/cli --nologo
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $projects = @(
+            ($env:AOT_PROJECTS -split '\s+') |
+              Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+          )
+          if ($projects.Count -eq 0) {
+            throw 'No projects configured for Native AOT publish shard.'
+          }
+
+          foreach ($project in $projects) {
+            $name = [System.IO.Path]::GetFileNameWithoutExtension($project)
+            $outDir = Join-Path -Path 'artifacts/aot-smoke' -ChildPath $name
+            Write-Host "==> Publishing $project (Release / win-x64, Warnings as Errors)..."
+            & dotnet publish $project -c Release -r win-x64 -o $outDir -p:TreatWarningsAsErrors=true --nologo
+            if ($LASTEXITCODE -ne 0) {
+              throw "dotnet publish failed for '$project' with exit code $LASTEXITCODE."
+            }
+          }
 
   ci-gate:
     name: ci-gate
-    needs: [changes, build-and-test]
+    needs: [changes, build-and-test, aot-smoke]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -257,4 +292,8 @@ jobs:
             echo "Build and regression tests failed (${{ needs.build-and-test.result }})."
             exit 1
           fi
-          echo "CI gate passed (build-and-test: ${{ needs.build-and-test.result }})."
+          if [ "${{ needs.aot-smoke.result }}" != "success" ] && [ "${{ needs.aot-smoke.result }}" != "skipped" ]; then
+            echo "Native AOT publish smoke failed (${{ needs.aot-smoke.result }})."
+            exit 1
+          fi
+          echo "CI gate passed (build-and-test: ${{ needs.build-and-test.result }}, aot-smoke: ${{ needs.aot-smoke.result }})."

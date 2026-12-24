@@ -31,7 +31,7 @@ jobs:
   verify-ci:
     name: Verify Regression Gate
     runs-on: windows-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     permissions:
       contents: read
       checks: read
