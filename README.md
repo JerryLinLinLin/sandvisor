@@ -18,10 +18,9 @@
 </p>
 
 <p>
-  <a href="https://github.com/JerryLinLinLin/sandvisor/releases/latest"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/download-github-en-us-light.svg">
-    <img src="docs/images/download-github-en-us-dark.svg" height="48" alt="Download from GitHub Releases">
-  </picture></a>
+  <a href="https://github.com/JerryLinLinLin/sandvisor/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/download-github-en-us-light.svg"><img src="docs/images/download-github-en-us-dark.svg" height="48" alt="Download from GitHub Releases"></picture></a>
+  &nbsp;
+  <a href="https://apps.microsoft.com/detail/xp8bgk9l2r99vn"><picture><source media="(prefers-color-scheme: dark)" srcset="https://get.microsoft.com/images/en-us%20light.svg"><img src="https://get.microsoft.com/images/en-us%20dark.svg" height="48" alt="Download from the Microsoft Store"></picture></a>
 </p>
 
 </div>
