@@ -831,6 +831,7 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
 
         if (maybeRequest is null)
         {
+            await muxStream.ShutdownWriteAsync(bridgeToken).ConfigureAwait(false);
             return;
         }
 
@@ -1882,6 +1883,7 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
             await VpnSocks5Protocol
                 .WriteServerReplyAsync(stream, replyCode, IPAddress.Any, 0, cancellationToken)
                 .ConfigureAwait(false);
+            await stream.ShutdownWriteAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException)
         {

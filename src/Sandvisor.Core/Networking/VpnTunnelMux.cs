@@ -585,7 +585,9 @@ public sealed class VpnTunnelMux : IAsyncDisposable
             case VpnMuxFrameType.Reset:
                 if (_streams.TryRemove(streamId, out VpnMuxStream? resetTarget))
                 {
-                    resetTarget.FailFromMux(new IOException("VPN mux stream reset by peer."));
+                    resetTarget.FailFromMux(
+                        new IOException("VPN mux stream reset by peer."),
+                        preserveCleanRemoteEof: true);
                 }
 
                 return false;
@@ -797,7 +799,9 @@ public sealed class VpnMuxStream : Stream
     private int _writeClosed;
     private int _remoteClosed;
     private int _disposed;
+    private bool _remoteCleanHalfClose;
     private Exception? _fault;
+    private Exception? _readFault;
 
     internal LinkedListNode<VpnMuxStream>? WindowUpdateNode { get; set; }
 
@@ -844,7 +848,10 @@ public sealed class VpnMuxStream : Stream
 
     public override bool CanSeek => false;
 
-    public override bool CanWrite => Volatile.Read(ref _disposed) == 0 && Volatile.Read(ref _writeClosed) == 0;
+    public override bool CanWrite =>
+        Volatile.Read(ref _disposed) == 0
+        && Volatile.Read(ref _writeClosed) == 0
+        && Volatile.Read(ref _fault) is null;
 
     public override long Length => throw new NotSupportedException();
 
@@ -897,25 +904,31 @@ public sealed class VpnMuxStream : Stream
 
     internal void CompleteRemoteWrite()
     {
-        if (Interlocked.Exchange(ref _remoteClosed, 1) == 0)
+        lock (_receiveQueueLock)
         {
-            lock (_receiveQueueLock)
+            if (Interlocked.Exchange(ref _remoteClosed, 1) == 0)
             {
+                _remoteCleanHalfClose = true;
                 _receiveQueue.Writer.TryComplete();
             }
         }
     }
 
-    internal void FailFromMux(Exception error)
+    internal void FailFromMux(Exception error, bool preserveCleanRemoteEof = false)
     {
         Interlocked.CompareExchange(ref _fault, error, null);
         _openAckTcs.TrySetException(error);
-        Interlocked.Exchange(ref _remoteClosed, 1);
         _mux.DetachPendingWindowUpdate(this);
+
         lock (_receiveQueueLock)
         {
-            _receiveQueue.Writer.TryComplete(error);
-            DrainPendingReceiveChunksLocked();
+            if (!(preserveCleanRemoteEof && _remoteCleanHalfClose && Volatile.Read(ref _readFault) is null))
+            {
+                Interlocked.CompareExchange(ref _readFault, error, null);
+                Interlocked.Exchange(ref _remoteClosed, 1);
+                _receiveQueue.Writer.TryComplete(error);
+                DrainPendingReceiveChunksLocked();
+            }
         }
 
         lock (_sendWindowLock)
@@ -978,7 +991,9 @@ public sealed class VpnMuxStream : Stream
 
     public async Task ShutdownWriteAsync(CancellationToken cancellationToken = default)
     {
-        if (Interlocked.Exchange(ref _writeClosed, 1) != 0 || Volatile.Read(ref _disposed) != 0)
+        if (Interlocked.Exchange(ref _writeClosed, 1) != 0
+            || Volatile.Read(ref _disposed) != 0
+            || Volatile.Read(ref _fault) is not null)
         {
             return;
         }
@@ -1053,10 +1068,10 @@ public sealed class VpnMuxStream : Stream
             }
             catch (ChannelClosedException)
             {
-                Exception? fault = Volatile.Read(ref _fault);
-                if (fault is not null)
+                Exception? readFault = Volatile.Read(ref _readFault);
+                if (readFault is not null)
                 {
-                    throw new IOException("VPN mux stream failed.", fault);
+                    throw new IOException("VPN mux stream failed.", readFault);
                 }
 
                 return 0;
@@ -1064,10 +1079,10 @@ public sealed class VpnMuxStream : Stream
 
             if (!hasNext)
             {
-                Exception? fault = Volatile.Read(ref _fault);
-                if (fault is not null)
+                Exception? readFault = Volatile.Read(ref _readFault);
+                if (readFault is not null)
                 {
-                    throw new IOException("VPN mux stream failed.", fault);
+                    throw new IOException("VPN mux stream failed.", readFault);
                 }
 
                 return 0;

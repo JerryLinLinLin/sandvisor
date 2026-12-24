@@ -2068,6 +2068,195 @@ public sealed class VpnTunnelIntegrationTests : IAsyncDisposable
         }
     }
 
+    [Fact]
+    public async Task VpnTunnelMuxPreservesHalfClosedUnreadDataAcrossTrailingResetAndDeliversSocks5RejectionsReliably()
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(25));
+        CancellationToken ct = timeoutCts.Token;
+
+        static async Task<(TcpClient Client, TcpClient Server)> CreateLoopbackPairAsync(CancellationToken token)
+        {
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var client = new TcpClient { NoDelay = true };
+            Task<TcpClient> acceptTask = listener.AcceptTcpClientAsync(token).AsTask();
+            await client.ConnectAsync(IPAddress.Loopback, port, token);
+            TcpClient server = await acceptTask;
+            server.NoDelay = true;
+            return (client, server);
+        }
+
+        static byte[] BuildFrame(VpnMuxFrameType type, uint streamId, ReadOnlySpan<byte> payload = default)
+        {
+            byte[] frame = new byte[VpnTunnelMux.FrameHeaderSize + payload.Length];
+            frame[0] = (byte)type;
+            BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(1, 4), streamId);
+            BinaryPrimitives.WriteInt32BigEndian(frame.AsSpan(5, 4), payload.Length);
+            payload.CopyTo(frame.AsSpan(VpnTunnelMux.FrameHeaderSize));
+            return frame;
+        }
+
+        // 1. Coalesced OpenAck + Data + HalfClose + Reset arrives before client reads:
+        //    unread bytes finalized by HalfClose survive trailing Reset, while writes fail closed.
+        {
+            (TcpClient clientTcp, TcpClient serverTcp) = await CreateLoopbackPairAsync(ct);
+            using (clientTcp)
+            using (serverTcp)
+            {
+                await using var clientMux = new VpnTunnelMux(clientTcp.GetStream(), ownsTransport: false);
+                NetworkStream rawServer = serverTcp.GetStream();
+
+                byte[] expectedReply = [0x05, VpnSocks5Protocol.ReplyNetworkUnreachable, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+                Task<VpnMuxStream> openTask = clientMux.OpenStreamAsync(ct);
+
+                byte[] openHdr = await ReadExactBytesAsync(rawServer, VpnTunnelMux.FrameHeaderSize, ct);
+                Assert.Equal((byte)VpnMuxFrameType.Open, openHdr[0]);
+                uint streamId = BinaryPrimitives.ReadUInt32BigEndian(openHdr.AsSpan(1, 4));
+
+                byte[] burst =
+                [
+                    .. BuildFrame(VpnMuxFrameType.OpenAck, streamId),
+                    .. BuildFrame(VpnMuxFrameType.Data, streamId, expectedReply),
+                    .. BuildFrame(VpnMuxFrameType.HalfClose, streamId),
+                    .. BuildFrame(VpnMuxFrameType.Reset, streamId),
+                ];
+                await rawServer.WriteAsync(burst, ct);
+
+                await using VpnMuxStream stream = await openTask;
+                // Wait until client ReadLoopAsync has finished FailFromMux for the trailing Reset before reading.
+                await WaitUntilAsync(
+                    () => clientMux.ActiveStreamCount == 0
+                        && !stream.CanWrite
+                        && stream.AbortToken.IsCancellationRequested,
+                    TimeSpan.FromSeconds(5),
+                    ct);
+
+                // Read in two chunks (4 + 6) matching PerformClientHandshakeAsync, then verify clean EOF.
+                byte[] headerPart = await ReadExactBytesAsync(stream, 4, ct);
+                byte[] addressPart = await ReadExactBytesAsync(stream, 6, ct);
+                byte[] receivedReply = [.. headerPart, .. addressPart];
+                Assert.Equal(expectedReply, receivedReply);
+
+                byte[] eofProbe = new byte[16];
+                Assert.Equal(0, await stream.ReadAsync(eofProbe, ct));
+                Assert.Equal(0L, clientMux.TotalQueuedReceiveBytes);
+
+                Assert.False(stream.CanWrite);
+                await Assert.ThrowsAsync<IOException>(
+                    async () => await stream.WriteAsync("after-reset"u8.ToArray(), ct));
+            }
+        }
+
+        // 2. Abrupt Reset WITHOUT HalfClose still drains queued receive chunks immediately (DoS reclamation)
+        //    and surfaces IOException on ReadAsync.
+        {
+            (TcpClient clientTcp, TcpClient serverTcp) = await CreateLoopbackPairAsync(ct);
+            using (clientTcp)
+            using (serverTcp)
+            {
+                await using var clientMux = new VpnTunnelMux(clientTcp.GetStream(), ownsTransport: false);
+                NetworkStream rawServer = serverTcp.GetStream();
+
+                byte[] abandonedPayload = CreateDeterministicPayload(4096);
+                Task<VpnMuxStream> openTask = clientMux.OpenStreamAsync(ct);
+
+                byte[] openHdr = await ReadExactBytesAsync(rawServer, VpnTunnelMux.FrameHeaderSize, ct);
+                Assert.Equal((byte)VpnMuxFrameType.Open, openHdr[0]);
+                uint streamId = BinaryPrimitives.ReadUInt32BigEndian(openHdr.AsSpan(1, 4));
+
+                byte[] burst =
+                [
+                    .. BuildFrame(VpnMuxFrameType.OpenAck, streamId),
+                    .. BuildFrame(VpnMuxFrameType.Data, streamId, abandonedPayload),
+                    .. BuildFrame(VpnMuxFrameType.Reset, streamId),
+                ];
+                await rawServer.WriteAsync(burst, ct);
+
+                await using VpnMuxStream stream = await openTask;
+                await WaitUntilAsync(
+                    () => clientMux.ActiveStreamCount == 0
+                        && clientMux.TotalQueuedReceiveBytes == 0L
+                        && stream.AbortToken.IsCancellationRequested,
+                    TimeSpan.FromSeconds(5),
+                    ct);
+
+                byte[] readBuf = new byte[64];
+                await Assert.ThrowsAsync<IOException>(async () => _ = await stream.ReadAsync(readBuf, ct));
+            }
+        }
+
+        // 3. End-to-end GuestVpnTunnelService + HostVpnTunnelBridge delivers rapid SOCKS5 rejection replies
+        //    (IPv6 leak guard and unsupported auth method) reliably without Reset truncation.
+        {
+            var muxListener = new TcpListener(IPAddress.Loopback, 0);
+            await using var guestTunnel = new GuestVpnTunnelService(
+                muxListener,
+                ownsListener: true,
+                enforceTunnelProcessPid: false,
+                launchTunnelBinary: false);
+
+            await guestTunnel.EnableAsync(SandvisorConstants.GuestVpnMtu, ct);
+            int socksPort = guestTunnel.LocalSocksPort!.Value;
+            int muxPort = guestTunnel.MuxTcpListenPort!.Value;
+
+            ResolvedHostVpnAdapter adapter = new(
+                Id: "{sandvisor-test-vpn-rejections}",
+                Name: "Sandvisor Test VPN",
+                Description: "WireGuard Tunnel",
+                IsUp: true,
+                IsLikelyVpn: true,
+                Ipv4InterfaceIndex: 42,
+                Ipv6InterfaceIndex: null,
+                Ipv4Address: IPAddress.Parse("10.8.0.2"),
+                Ipv6Address: null,
+                DnsServersV4: [IPAddress.Loopback],
+                DnsServersV6: [],
+                HasIpv4DefaultRoute: true,
+                HasIpv6DefaultRoute: false);
+
+            await using var hostBridge = new HostVpnTunnelBridge(
+                transportFactory: token => ConnectLoopbackStreamAsync(muxPort, token),
+                adapterResolver: (_, _) => adapter,
+                policyBuilder: HostVpnAdapterDiscovery.BuildHostAndNonVpnBlockedPolicy,
+                vpnAdapterId: adapter.Id,
+                vpnAdapterName: adapter.Name,
+                allowLoopbackForTests: true);
+
+            hostBridge.Start();
+            await WaitUntilAsync(
+                () => hostBridge.IsMuxConnected && guestTunnel.IsMuxConnected,
+                TimeSpan.FromSeconds(5),
+                ct);
+
+            for (int i = 0; i < 20; i++)
+            {
+                using var ipv6Client = new TcpClient { NoDelay = true };
+                await ipv6Client.ConnectAsync(IPAddress.Loopback, socksPort, ct);
+                byte reply = await VpnSocks5Protocol.PerformClientHandshakeAsync(
+                    ipv6Client.GetStream(),
+                    VpnSocks5Protocol.CmdConnect,
+                    IPAddress.Parse("2606:4700:4700::1111"),
+                    443,
+                    ct);
+                Assert.Equal(VpnSocks5Protocol.ReplyNetworkUnreachable, reply);
+            }
+
+            // Unsupported auth method rejection ([0x05, 0xFF]) also survives trailing Reset cleanly.
+            for (int i = 0; i < 10; i++)
+            {
+                using var badAuthClient = new TcpClient { NoDelay = true };
+                await badAuthClient.ConnectAsync(IPAddress.Loopback, socksPort, ct);
+                NetworkStream authStream = badAuthClient.GetStream();
+                await authStream.WriteAsync(new byte[] { VpnSocks5Protocol.Version5, 0x01, 0x02 }, ct);
+                byte[] authReply = await ReadExactBytesAsync(authStream, 2, ct);
+                Assert.Equal(VpnSocks5Protocol.Version5, authReply[0]);
+                Assert.Equal(VpnSocks5Protocol.AuthNoAcceptable, authReply[1]);
+            }
+        }
+    }
+
     public ValueTask DisposeAsync()
     {
         for (int attempt = 0; attempt < 5; attempt++)
