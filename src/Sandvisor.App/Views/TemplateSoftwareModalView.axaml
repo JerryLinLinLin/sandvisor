@@ -189,7 +189,7 @@
                        VerticalAlignment="Center" />
           </Panel>
 
-          <!-- Right: Quiet Text Editor Desktop Action + Close -->
+          <!-- Right: Prominent Editor Desktop Action + InfoTip + Close -->
           <StackPanel Grid.Column="2"
                       Orientation="Horizontal"
                       HorizontalAlignment="Right"
@@ -205,20 +205,33 @@
                     Command="{Binding ReturnToQueueViewCommand}"
                     Content="{Binding SoftwareStoreViewQueueAction, Source={x:Static loc:Loc.Instance}}" />
 
-            <Button x:Name="OpenEditorDesktopButton"
-                    Classes="BtnQuiet Compact"
-                    Height="28"
-                    Padding="10,0"
-                    FontSize="12"
-                    IsVisible="{Binding CanOpenEditorDesktop}"
-                    Command="{Binding OpenEditorDesktopCommand}"
-                    ToolTip.Tip="{Binding SoftwareStoreOpenDesktopTooltip, Source={x:Static loc:Loc.Instance}}"
-                    Content="{Binding SoftwareStoreOpenDesktopAction, Source={x:Static loc:Loc.Instance}}" />
+            <StackPanel x:Name="OpenEditorDesktopGroup"
+                        Orientation="Horizontal"
+                        Spacing="5"
+                        VerticalAlignment="Center"
+                        IsVisible="{Binding CanOpenEditorDesktop}">
+              <Button x:Name="OpenEditorDesktopButton"
+                      Classes="BtnSecondary Compact"
+                      Height="30"
+                      Padding="10,0"
+                      FontSize="12"
+                      Command="{Binding OpenEditorDesktopCommand}">
+                <StackPanel Orientation="Horizontal" Spacing="5.5" VerticalAlignment="Center">
+                  <controls:SvgIcon Kind="Monitor" IconSize="13.5" VerticalAlignment="Center" />
+                  <TextBlock Text="{Binding SoftwareStoreOpenDesktopAction, Source={x:Static loc:Loc.Instance}}"
+                             VerticalAlignment="Center" />
+                  <controls:SvgIcon Kind="ExternalLink" IconSize="11.5" Opacity="0.72" VerticalAlignment="Center" />
+                </StackPanel>
+              </Button>
+              <controls:InfoTip x:Name="EditorDesktopInfoTip"
+                                Tip="{Binding SoftwareStoreOpenDesktopTooltip, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
 
             <Button x:Name="CloseSoftwareModalButton"
                     Classes="IconBtn"
                     Width="30"
                     Height="30"
+                    Margin="2,0,0,0"
                     Command="{Binding CloseOrRunInBackgroundCommand}"
                     ToolTip.Tip="{Binding CommonClose, Source={x:Static loc:Loc.Instance}}">
               <controls:SvgIcon Kind="Close" IconSize="15" />
@@ -777,6 +790,15 @@
                           Orientation="Horizontal"
                           Spacing="8"
                           VerticalAlignment="Center">
+                <Button x:Name="InventoryRefreshFromVmButton"
+                        Classes="BtnSecondary Compact"
+                        Height="28"
+                        Padding="9,0"
+                        FontSize="12"
+                        IsVisible="{Binding ShowToolbarRefreshInventoryButton}"
+                        Command="{Binding RefreshInventoryFromVmCommand}"
+                        Content="{Binding SoftwareStoreRefreshListAction, Source={x:Static loc:Loc.Instance}}" />
+
                 <TextBlock IsVisible="{Binding ShowAllUpToDateNotice}"
                            Text="{Binding SoftwareStoreAllUpToDate, Source={x:Static loc:Loc.Instance}}"
                            FontSize="12"

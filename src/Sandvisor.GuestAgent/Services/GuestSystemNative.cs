@@ -221,6 +221,20 @@ internal static unsafe partial class GuestSystemNative
         public uint WaitHint;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct QueryServiceConfigW
+    {
+        public uint ServiceType;
+        public uint StartType;
+        public uint ErrorControl;
+        public nint BinaryPathName;
+        public nint LoadOrderGroup;
+        public uint TagId;
+        public nint Dependencies;
+        public nint ServiceStartName;
+        public nint DisplayName;
+    }
+
     internal const uint CreateSuspended = 0x00000004u;
     internal const uint CreateNewConsole = 0x00000010u;
     internal const uint CreateUnicodeEnvironment = 0x00000400u;
@@ -353,10 +367,12 @@ internal static unsafe partial class GuestSystemNative
     internal const int ErrorSharingViolation = 32;
 
     internal const uint ScManagerConnect = 0x0001u;
+    internal const uint ServiceQueryConfig = 0x0001u;
     internal const uint ServiceChangeConfig = 0x0002u;
     internal const uint ServiceQueryStatus = 0x0004u;
     internal const uint ServiceStop = 0x0020u;
     internal const uint ServiceNoChange = 0xFFFFFFFFu;
+    internal const uint ServiceDemandStart = 0x00000003u;
     internal const uint ServiceDisabled = 0x00000004u;
     internal const uint ServiceControlStop = 0x00000001u;
     internal const uint ServiceStartPending = 0x00000002u;
@@ -385,6 +401,11 @@ internal static unsafe partial class GuestSystemNative
         if (sizeof(ServiceStatus) != 28)
         {
             throw new InvalidOperationException($"ServiceStatus size mismatch: {sizeof(ServiceStatus)} != 28.");
+        }
+
+        if (sizeof(nint) == 8 && sizeof(QueryServiceConfigW) != 64)
+        {
+            throw new InvalidOperationException($"QueryServiceConfigW size mismatch: {sizeof(QueryServiceConfigW)} != 64.");
         }
     }
 
@@ -1012,6 +1033,15 @@ internal static unsafe partial class GuestSystemNative
         string? password,
         string? displayName);
 
+    [LibraryImport("advapi32.dll", EntryPoint = "QueryServiceConfigW", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool QueryServiceConfig(
+        SafeScHandle service,
+        void* serviceConfig,
+        uint bufSize,
+        out uint bytesNeeded);
+
     [LibraryImport("advapi32.dll", EntryPoint = "QueryServiceStatus", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -1268,6 +1298,65 @@ internal static unsafe partial class GuestSystemNative
         }
 
         return null;
+    }
+
+    internal static bool TryQueryServiceStartType(string serviceName, out uint startType)
+    {
+        startType = ServiceNoChange;
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(serviceName))
+        {
+            return false;
+        }
+
+        using SafeScHandle scManager = OpenSCManagerW(
+            machineName: null,
+            databaseName: null,
+            ScManagerConnect);
+        if (scManager.IsInvalid)
+        {
+            return false;
+        }
+
+        using SafeScHandle serviceHandle = OpenServiceW(
+            scManager,
+            serviceName,
+            ServiceQueryConfig);
+        if (serviceHandle.IsInvalid)
+        {
+            return false;
+        }
+
+        const uint StackBytes = 1024u;
+        const uint MaxConfigBytes = 65536u;
+        byte* stackBuffer = stackalloc byte[(int)StackBytes];
+        if (QueryServiceConfig(serviceHandle, stackBuffer, StackBytes, out uint bytesNeeded))
+        {
+            startType = ((QueryServiceConfigW*)stackBuffer)->StartType;
+            return true;
+        }
+
+        if (Marshal.GetLastWin32Error() != ErrorInsufficientBuffer
+            || bytesNeeded < (uint)sizeof(QueryServiceConfigW)
+            || bytesNeeded > MaxConfigBytes)
+        {
+            return false;
+        }
+
+        byte* heapBuffer = (byte*)NativeMemory.Alloc(bytesNeeded);
+        try
+        {
+            if (QueryServiceConfig(serviceHandle, heapBuffer, bytesNeeded, out _))
+            {
+                startType = ((QueryServiceConfigW*)heapBuffer)->StartType;
+                return true;
+            }
+        }
+        finally
+        {
+            NativeMemory.Free(heapBuffer);
+        }
+
+        return false;
     }
 
     private static string? QueryKernelUnicodeString(SafeKernelHandle handle, bool isObjectName)

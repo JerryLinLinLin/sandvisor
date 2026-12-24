@@ -320,6 +320,16 @@ internal static class GuestBackgroundHardening
             }
         }
 
+        IReadOnlyList<string> restoredManualServices = GuestBackgroundOptimizationPolicy.RestoredManualServices;
+        for (int i = 0; i < restoredManualServices.Count; i++)
+        {
+            string serviceSubKey = GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix + restoredManualServices[i];
+            if (RestoreDisabledServiceToManualBestEffort(machineHive, serviceSubKey))
+            {
+                modified = true;
+            }
+        }
+
         IReadOnlyList<string> perUserServices = GuestBackgroundOptimizationPolicy.DisabledPerUserTemplateServices;
         for (int i = 0; i < perUserServices.Count; i++)
         {
@@ -665,6 +675,119 @@ internal static class GuestBackgroundHardening
         {
             return false;
         }
+    }
+
+    internal static bool RestoreDisabledServiceToManualBestEffort(
+        RegistryKey rootHive,
+        string subKeyPath)
+    {
+        try
+        {
+            using (RegistryKey? existingKey = rootHive.OpenSubKey(subKeyPath, writable: false))
+            {
+                if (existingKey is null
+                    || existingKey.GetValue("Start") is not int current
+                    || current != 4)
+                {
+                    return false;
+                }
+            }
+
+            using RegistryKey? writableKey = rootHive.OpenSubKey(subKeyPath, writable: true);
+            if (writableKey is null)
+            {
+                return false;
+            }
+
+            writableKey.SetValue("Start", 3, RegistryValueKind.DWord);
+            return true;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+        catch (SecurityException)
+        {
+            return false;
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Ensures Delivery Optimization (<c>DoSvc</c>) is configured for Manual (demand-start)
+    /// operation so <c>AppXDeploymentServer</c> (<c>StagePackageAsync(https://...)</c>) and
+    /// WinGet MSIX installs/upgrades do not fail with <c>0x80070422</c>.
+    /// Returns <see langword="true"/> when SCM still caches <c>DoSvc</c> as Disabled in the
+    /// current boot session and a single VM reboot is required for the restored registry setting
+    /// to take effect.
+    /// </summary>
+    internal static bool EnsureDeliveryOptimizationEnabledForAppX()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        const string DoSvcName = "DoSvc";
+        try
+        {
+            using RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+            _ = RestoreDisabledServiceToManualBestEffort(
+                hklm,
+                GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix + DoSvcName);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException)
+        {
+        }
+
+        if (!GuestSystemNative.TryQueryServiceStartType(DoSvcName, out uint scmStartType)
+            || scmStartType != GuestSystemNative.ServiceDisabled)
+        {
+            return false;
+        }
+
+        // Attempt live SCM update first; on Windows 11 DoSvc is protected against ChangeServiceConfig
+        // even for LocalSystem, so re-query SCM and signal a one-time VM reboot if still Disabled.
+        TrySetServiceStartTypeInScm(DoSvcName, GuestSystemNative.ServiceDemandStart);
+        return GuestSystemNative.TryQueryServiceStartType(DoSvcName, out uint refreshedStartType)
+            && refreshedStartType == GuestSystemNative.ServiceDisabled;
+    }
+
+    private static void TrySetServiceStartTypeInScm(string serviceName, uint startType)
+    {
+        using SafeScHandle scManager = GuestSystemNative.OpenSCManagerW(
+            machineName: null,
+            databaseName: null,
+            GuestSystemNative.ScManagerConnect);
+        if (scManager.IsInvalid)
+        {
+            return;
+        }
+
+        using SafeScHandle serviceHandle = GuestSystemNative.OpenServiceW(
+            scManager,
+            serviceName,
+            GuestSystemNative.ServiceChangeConfig);
+        if (serviceHandle.IsInvalid)
+        {
+            return;
+        }
+
+        _ = GuestSystemNative.ChangeServiceConfigW(
+            serviceHandle,
+            GuestSystemNative.ServiceNoChange,
+            startType,
+            GuestSystemNative.ServiceNoChange,
+            binaryPathName: null,
+            loadOrderGroup: null,
+            tagId: nint.Zero,
+            dependencies: null,
+            serviceStartName: null,
+            password: null,
+            displayName: null);
     }
 
     internal static bool UpdateExistingRegistryDwordBestEffort(

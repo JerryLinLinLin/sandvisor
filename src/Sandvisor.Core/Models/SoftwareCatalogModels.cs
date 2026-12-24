@@ -146,7 +146,8 @@ public sealed record GuestWinGetReadyResult(
     string? WingetExecutablePath = null,
     string? WingetVersion = null,
     bool BootstrappedNow = false,
-    string? DiagnosticMessage = null);
+    string? DiagnosticMessage = null,
+    bool RequiresRebootForServices = false);
 
 public sealed record GuestSoftwareOpRequest(
     string WingetId,

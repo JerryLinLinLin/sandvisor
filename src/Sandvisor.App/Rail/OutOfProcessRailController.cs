@@ -3,6 +3,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text.Json;
 using Sandvisor.App.Services;
@@ -687,7 +688,7 @@ public sealed class OutOfProcessRailController : IRailSessionController
                 process.Kill(entireProcessTree: true);
             }
         }
-        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
+        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or ObjectDisposedException)
         {
         }
     }
@@ -706,11 +707,15 @@ public sealed class OutOfProcessRailController : IRailSessionController
         private readonly ConcurrentDictionary<string, TaskCompletionSource<RailWorkerEvent>> _pendingCommands =
             new(StringComparer.Ordinal);
 
+        private const int StateActive = 0;
+        private const int StateExternalTeardown = 1;
+        private const int StateDisposed = 2;
+
         private Task _pumpTask = Task.CompletedTask;
         private int _trackedWindowCount;
         private int _disconnectNotified;
         private int _suppressDisconnectEvent;
-        private int _disposed;
+        private int _lifecycleState;
 
         public WorkerSession(
             string sandboxId,
@@ -739,7 +744,7 @@ public sealed class OutOfProcessRailController : IRailSessionController
         {
             get
             {
-                if (Volatile.Read(ref _disposed) != 0 || !_pipe.IsConnected)
+                if (Volatile.Read(ref _lifecycleState) == StateDisposed || !_pipe.IsConnected)
                 {
                     return false;
                 }
@@ -748,7 +753,7 @@ public sealed class OutOfProcessRailController : IRailSessionController
                 {
                     return !_process.HasExited;
                 }
-                catch (InvalidOperationException)
+                catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
                 {
                     return false;
                 }
@@ -784,7 +789,7 @@ public sealed class OutOfProcessRailController : IRailSessionController
 
         public async Task TrySendOneWayAsync(RailWorkerCommand command)
         {
-            if (Volatile.Read(ref _disposed) != 0)
+            if (Volatile.Read(ref _lifecycleState) == StateDisposed)
             {
                 return;
             }
@@ -802,42 +807,61 @@ public sealed class OutOfProcessRailController : IRailSessionController
         public async Task DisconnectAndDisposeAsync()
         {
             Volatile.Write(ref _suppressDisconnectEvent, 1);
-
-            if (IsAlive)
+            int priorState = Interlocked.CompareExchange(ref _lifecycleState, StateExternalTeardown, StateActive);
+            if (priorState == StateDisposed)
             {
-                var disconnectCommand = new RailWorkerCommand(
-                    CommandId: Guid.NewGuid().ToString("N"),
-                    Kind: RailWorkerCommandKinds.Disconnect);
-                try
-                {
-                    using var commandCts = new CancellationTokenSource(s_disconnectCommandTimeout);
-                    _ = await SendCommandAndWaitAsync(disconnectCommand, commandCts.Token).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException)
-                {
-                }
+                return;
             }
 
             try
             {
-                if (!_process.HasExited)
+                if (IsAlive)
                 {
-                    using var exitCts = new CancellationTokenSource(s_disconnectExitTimeout);
-                    await _process.WaitForExitAsync(exitCts.Token).ConfigureAwait(false);
+                    var disconnectCommand = new RailWorkerCommand(
+                        CommandId: Guid.NewGuid().ToString("N"),
+                        Kind: RailWorkerCommandKinds.Disconnect);
+                    try
+                    {
+                        using var commandCts = new CancellationTokenSource(s_disconnectCommandTimeout);
+                        _ = await SendCommandAndWaitAsync(disconnectCommand, commandCts.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException)
+                    {
+                    }
+                }
+
+                try
+                {
+                    if (Volatile.Read(ref _lifecycleState) != StateDisposed && !_process.HasExited)
+                    {
+                        using var exitCts = new CancellationTokenSource(s_disconnectExitTimeout);
+                        await _process.WaitForExitAsync(exitCts.Token).ConfigureAwait(false);
+                    }
+                }
+                catch (Exception ex) when (ex is OperationCanceledException
+                    or InvalidOperationException
+                    or ObjectDisposedException
+                    or Win32Exception
+                    or COMException)
+                {
                 }
             }
-            catch (Exception ex) when (ex is OperationCanceledException or InvalidOperationException)
+            finally
             {
+                await TerminateAndDisposeAsync().ConfigureAwait(false);
             }
-
-            await TerminateAndDisposeAsync().ConfigureAwait(false);
         }
 
         public Task TerminateAndDisposeAsync()
         {
             Volatile.Write(ref _suppressDisconnectEvent, 1);
-            TryKillProcess(_process);
-            Dispose();
+            int priorState = Interlocked.CompareExchange(ref _lifecycleState, StateExternalTeardown, StateActive);
+            if (priorState != StateDisposed)
+            {
+                TryKillProcess(_process);
+                DisposeCore(fromPumpLoop: false);
+            }
+
             return Task.CompletedTask;
         }
 
@@ -854,12 +878,12 @@ public sealed class OutOfProcessRailController : IRailSessionController
 
         private async Task SendFrameAsync(RailWorkerCommand command, CancellationToken cancellationToken)
         {
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _lifecycleState) == StateDisposed, this);
 
             await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _lifecycleState) == StateDisposed, this);
                 if (!_pipe.IsConnected)
                 {
                     throw new IOException("RAIL worker control pipe is not connected.");
@@ -976,7 +1000,17 @@ public sealed class OutOfProcessRailController : IRailSessionController
 
         private void DisposeCore(bool fromPumpLoop)
         {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            // Atomically claim disposal ownership. When external teardown (DisconnectAndDisposeAsync /
+            // TerminateAndDisposeAsync) has already moved state to StateExternalTeardown, the pump loop
+            // defers disposal to that caller so _process is never disposed mid-WaitForExitAsync / TryKillProcess.
+            if (fromPumpLoop)
+            {
+                if (Interlocked.CompareExchange(ref _lifecycleState, StateDisposed, StateActive) != StateActive)
+                {
+                    return;
+                }
+            }
+            else if (Interlocked.Exchange(ref _lifecycleState, StateDisposed) == StateDisposed)
             {
                 return;
             }

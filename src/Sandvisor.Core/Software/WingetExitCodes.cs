@@ -13,13 +13,14 @@ public static class WingetExitCodes
     public const int InstallAlreadyRunning = 1618;
 
     public const int ShellExecInstallFailed = unchecked((int)0x8A150006);
-    public const int InstallerHashMismatch = unchecked((int)0x8A15000E);
+    public const int DownloadFailed = unchecked((int)0x8A150008);
+    public const int SourceDataMissing = unchecked((int)0x8A15000F);
+    public const int InstallerHashMismatch = unchecked((int)0x8A150011);
     public const int NoApplicationsFound = unchecked((int)0x8A150014);
     public const int UpdateNotApplicable = unchecked((int)0x8A15002B);
     public const int UpgradeVersionNotNewer = unchecked((int)0x8A15004F);
     public const int PackageAlreadyInstalled = unchecked((int)0x8A150061);
-    public const int DownloadFailed = unchecked((int)0x8A150011);
-    public const int SourceDataMissing = unchecked((int)0x8A15000F);
+    public const int ServiceDisabled = unchecked((int)0x80070422);
 
     public static bool IsRebootCode(int exitCode)
     {
@@ -81,6 +82,7 @@ public static class WingetExitCodes
             ShellExecInstallFailed => "SoftwareErr.InstallerRequiresDesktop",
             InstallAlreadyRunning => "SoftwareErr.InstallerBusy",
             SourceDataMissing => "SoftwareErr.SourceUnavailable",
+            ServiceDisabled => "SoftwareErr.ServiceDisabled",
             _ => "SoftwareErr.InstallFailedGeneric",
         };
     }

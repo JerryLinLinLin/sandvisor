@@ -15,7 +15,7 @@ public readonly record struct GuestRegistryDwordPolicy(
 /// </summary>
 public static class GuestBackgroundOptimizationPolicy
 {
-    public const int CurrentBaselineRevision = 3;
+    public const int CurrentBaselineRevision = 4;
     public const string BaselineRevisionValueName = "BaselineRevision";
     public const string EdgeUpdateFirewallRuleNamePrefix = "Block Browser Auto-Update";
 
@@ -145,7 +145,6 @@ public static class GuestBackgroundOptimizationPolicy
         "tzautoupdate",
         "wuauserv",
         "UsoSvc",
-        "DoSvc",
         "edgeupdate",
         "edgeupdatem",
         "MicrosoftEdgeElevationService",
@@ -166,6 +165,15 @@ public static class GuestBackgroundOptimizationPolicy
         "RetailDemo",
         "defragsvc",
         "TrkWks",
+    ];
+
+    // Services that must remain demand-start (Manual) rather than Disabled (Start=4).
+    // DoSvc is paired with DODownloadMode=99 (HTTP-only, zero P2P peering) so it stays stopped
+    // at idle while allowing AppXDeploymentServer StagePackageAsync(https://...) and WinGet MSIX
+    // installs/upgrades to succeed instead of failing with 0x80070422.
+    private static readonly string[] s_restoredManualServices =
+    [
+        "DoSvc",
     ];
 
     private static readonly string[] s_disabledPerUserTemplateServices =
@@ -322,6 +330,8 @@ public static class GuestBackgroundOptimizationPolicy
     public static IReadOnlyList<GuestRegistryDwordPolicy> UserProfilePolicyDwords => s_userProfilePolicyDwords;
 
     public static IReadOnlyList<string> DisabledStandardServices => s_disabledStandardServices;
+
+    public static IReadOnlyList<string> RestoredManualServices => s_restoredManualServices;
 
     public static IReadOnlyList<string> DisabledPerUserTemplateServices => s_disabledPerUserTemplateServices;
 

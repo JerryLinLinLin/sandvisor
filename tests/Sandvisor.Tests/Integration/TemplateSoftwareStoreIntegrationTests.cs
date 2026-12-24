@@ -351,6 +351,14 @@ public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
         Assert.True(WingetExitCodes.IsSuccessForOperation(WingetExitCodes.PackageAlreadyInstalled, TemplateSoftwareOperationKind.Install, out bool upToDateInstall, out _));
         Assert.True(upToDateInstall);
 
+        // Verify canonical WinGet & Windows HRESULT error codes are never swapped.
+        Assert.Equal(unchecked((int)0x8A150008), WingetExitCodes.DownloadFailed);
+        Assert.Equal(unchecked((int)0x8A150011), WingetExitCodes.InstallerHashMismatch);
+        Assert.Equal(unchecked((int)0x80070422), WingetExitCodes.ServiceDisabled);
+        Assert.Equal("SoftwareErr.DownloadFailed", WingetExitCodes.MapErrorLocalizationKey(WingetExitCodes.DownloadFailed));
+        Assert.Equal("SoftwareErr.HashMismatch", WingetExitCodes.MapErrorLocalizationKey(WingetExitCodes.InstallerHashMismatch));
+        Assert.Equal("SoftwareErr.ServiceDisabled", WingetExitCodes.MapErrorLocalizationKey(WingetExitCodes.ServiceDisabled));
+
         // GuestSoftwareManager DisplayIcon negative resource ID parser.
         Assert.True(GuestSoftwareManager.TryParseDisplayIcon("\"C:\\Program Files\\App\\app.exe\",-101", @"C:\Users\User", out string? path1, out int idx1));
         Assert.Equal(@"C:\Program Files\App\app.exe", path1);
@@ -379,6 +387,67 @@ public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
         Assert.Equal("Microsoft.VisualStudioCode", parsed["Visual Studio Code"].WingetId);
         Assert.Equal("7zip.7zip", parsed["7-Zip 24.09 (x64)"].WingetId);
         Assert.Equal(("Python.Python.3.12", "3.12.7"), parsed["Python 3.12.7"]);
+
+        // GuestSoftwareManager inventory scan filters WinFsp + UWP runtime frameworks + App Installer
+        // across BOTH registry and winget list sources, categorizes Windows inbox apps as "builtin",
+        // and preserves curated/user apps including Windows Terminal.
+        var realisticRawRecords = new List<GuestSoftwareManager.RawUninstallRecord>
+        {
+            new("Google Chrome", "144.0.7559.133", "Google LLC", null, null, 0),
+            new("Detect It Easy", "3.10", "horsicq", null, null, 0),
+            new("Microsoft Edge", "144.0.0.0", "Microsoft Corporation", null, null, 0),
+            new("Microsoft Edge WebView2 Runtime", "144.0.0.0", "Microsoft Corporation", null, null, 0),
+        };
+        var realisticWingetMap = new Dictionary<string, (string WingetId, string? Version)>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Google Chrome"] = ("Google.Chrome", "144.0.7559.133"),
+            ["WinFsp 2026"] = ("WinFsp.WinFsp", "2.1.25156"),
+            ["App Installer"] = ("Microsoft.AppInstaller", "1.26.509.0"),
+            ["Microsoft .Net Native Runtime Package …"] = ("Microsoft.DotNet.Native.Runtime.2.2", "2.2.28604.0"),
+            ["Microsoft Visual C++ 2015 UWP Desktop …"] = ("Microsoft.VCLibs.Desktop.14", "14.0.33728.0"),
+            ["Microsoft Visual C++ 2015 UWP Runtime …"] = ("Microsoft.VCLibs.14", "14.0.33519.0"),
+            ["Microsoft.UI.Xaml.2.8"] = ("Microsoft.UI.Xaml.2.8", "8.2501.31001.0"),
+            ["WindowsAppRuntime.1.6"] = ("Microsoft.WindowsAppRuntime.1.6", "6000.519.329.0"),
+            ["WindowsAppRuntime.2"] = ("Microsoft.WindowsAppRuntime.2", "2.0.0.0"),
+            ["Microsoft Teams"] = ("Microsoft.Teams", "1.0.0.1"),
+            ["Outlook for Windows"] = ("Microsoft.Outlook", "1.0.0.0"),
+            ["Microsoft 365 Copilot"] = ("Microsoft.365Copilot", "19.2506.56051.0"),
+            ["Windows Terminal"] = ("Microsoft.WindowsTerminal", "1.24.11911.0"),
+        };
+
+        GuestInstalledSoftwareScanResult filteredScan = GuestSoftwareManager.BuildInventoryScanResult(
+            realisticRawRecords,
+            realisticWingetMap,
+            skipIconIds: new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+            profileRoot: @"C:\Users\admin",
+            excludedGuestPrefixes: null,
+            requestedMaxIcons: 0,
+            cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.DoesNotContain(filteredScan.Entries, e => string.Equals(e.WingetId, "WinFsp.WinFsp", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(filteredScan.Entries, e => string.Equals(e.WingetId, "Microsoft.AppInstaller", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(filteredScan.Entries, e => e.WingetId?.StartsWith("Microsoft.VCLibs.", StringComparison.OrdinalIgnoreCase) == true);
+        Assert.DoesNotContain(filteredScan.Entries, e => e.WingetId?.StartsWith("Microsoft.UI.Xaml.", StringComparison.OrdinalIgnoreCase) == true);
+        Assert.DoesNotContain(filteredScan.Entries, e => e.WingetId?.StartsWith("Microsoft.WindowsAppRuntime.", StringComparison.OrdinalIgnoreCase) == true);
+        Assert.DoesNotContain(filteredScan.Entries, e => e.WingetId?.StartsWith("Microsoft.DotNet.Native.", StringComparison.OrdinalIgnoreCase) == true);
+        Assert.DoesNotContain(filteredScan.Entries, e => e.DisplayName.Contains("WebView2", StringComparison.OrdinalIgnoreCase));
+
+        TemplateSoftwareEntry[] userEntries = filteredScan.Entries
+            .Where(e => !string.Equals(e.Category, "builtin", StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        Assert.Equal(3, userEntries.Length);
+        Assert.Contains(userEntries, e => e.DisplayName == "Google Chrome" && e.WingetId == "Google.Chrome");
+        Assert.Contains(userEntries, e => e.DisplayName == "Detect It Easy" && e.Source == TemplateSoftwareSource.Manual);
+        Assert.Contains(userEntries, e => e.DisplayName == "Windows Terminal" && e.WingetId == "Microsoft.WindowsTerminal");
+
+        TemplateSoftwareEntry[] builtInEntries = filteredScan.Entries
+            .Where(e => string.Equals(e.Category, "builtin", StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        Assert.Equal(4, builtInEntries.Length);
+        Assert.Contains(builtInEntries, e => e.DisplayName == "Microsoft Edge");
+        Assert.Contains(builtInEntries, e => e.WingetId == "Microsoft.Teams");
+        Assert.Contains(builtInEntries, e => e.WingetId == "Microsoft.Outlook");
+        Assert.Contains(builtInEntries, e => e.WingetId == "Microsoft.365Copilot");
     }
 
     [Fact]
@@ -640,8 +709,19 @@ public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
         Assert.Single(pipeIconsResp.TemplateSoftwareIcons.Icons);
         Assert.Equal("guest-custom1", pipeIconsResp.TemplateSoftwareIcons.Icons[0].IconKey);
 
-        // 4. Clean 1-item job with AutoSeal:true must invoke FinalizeAndSealTemplateAsync autonomously.
+        // 4. Clean 1-item job with RequiresRebootForServices (legacy baseline-v3 DoSvc migration)
+        // must bounce ONCE before running operations, preserve builtin in SoftwareInventory while
+        // omitting builtin from legacy InstalledSoftware, and AutoSeal cleanly.
         driver.StepLog.Clear();
+        driver.RequireServiceRebootOnce = true;
+        driver.ScanResult = new GuestInstalledSoftwareScanResult(
+            Entries:
+            [
+                new TemplateSoftwareEntry("Git", "Git.Git", "2.48.1", "Git", "dev", TemplateSoftwareSource.Store, "git"),
+                new TemplateSoftwareEntry("Custom Tool", null, "1.0.0", "Acme", null, TemplateSoftwareSource.Manual, "guest-custom1", NeedsLightBackdrop: true),
+                new TemplateSoftwareEntry("Microsoft Teams", "Microsoft.Teams", "1.0.0.1", "Microsoft", "builtin", TemplateSoftwareSource.Store),
+            ],
+            ExtractedIcons: [new TemplateSoftwareIconEntry("guest-custom1", Convert.ToBase64String(s_validPngBytes), NeedsLightBackdrop: true)]);
         IpcResponse cleanStart = await orchestrator.HandleRequestAsync(
             new IpcRequest(
                 "req-start-clean",
@@ -658,7 +738,18 @@ public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
         Assert.True(cleanFinal.AutoSealed);
         Assert.Contains("FinalizeAndSeal", driver.StepLog);
 
-        // 5. CloneTemplate must copy SoftwareInventory, SoftwareInventoryScannedAtUtc, AND icon cache!
+        // Verify exact one-time service bounce ordering before running any package op.
+        int firstReady = driver.StepLog.IndexOf("EnsureWinGetReady");
+        int svcBounce = driver.StepLog.IndexOf("Bounce", firstReady + 1);
+        int secondPrime = driver.StepLog.IndexOf("PrimeSession", svcBounce + 1);
+        int secondReady = driver.StepLog.IndexOf("EnsureWinGetReady", secondPrime + 1);
+        int firstOp = driver.StepLog.FindIndex(s => s.StartsWith("Op:", StringComparison.Ordinal));
+        Assert.True(
+            firstReady >= 0 && svcBounce > firstReady && secondPrime > svcBounce && secondReady > secondPrime && firstOp > secondReady,
+            $"Expected EnsureWinGetReady -> Bounce -> PrimeSession -> EnsureWinGetReady -> Op, got: {string.Join(" -> ", driver.StepLog)}");
+
+        // 5. CloneTemplate must copy SoftwareInventory (including builtin), legacy InstalledSoftware (excluding builtin),
+        // SoftwareInventoryScannedAtUtc, AND icon cache!
         IpcResponse cloneResp = await orchestrator.HandleRequestAsync(
             new IpcRequest("req-clone", IpcCommandNames.CloneTemplate, TemplateId: template.Id, Name: "Cloned Store Template"),
             adminCaller,
@@ -666,7 +757,9 @@ public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
         Assert.True(cloneResp.Success, cloneResp.ErrorMessage);
         Assert.NotNull(cloneResp.Template);
         Assert.NotNull(cloneResp.Template.SoftwareInventory);
-        Assert.Equal(2, cloneResp.Template.SoftwareInventory.Count);
+        Assert.Equal(3, cloneResp.Template.SoftwareInventory.Count);
+        Assert.Equal(2, cloneResp.Template.InstalledSoftware.Count);
+        Assert.DoesNotContain("Microsoft Teams", cloneResp.Template.InstalledSoftware);
         Assert.NotNull(cloneResp.Template.SoftwareInventoryScannedAtUtc);
 
         IpcResponse clonedIconsResp = await orchestrator.HandleRequestAsync(
@@ -1103,6 +1196,8 @@ public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
 
         public Exception? PrimeException { get; set; }
 
+        public bool RequireServiceRebootOnce { get; set; }
+
         public Task<ActiveSandboxSession?> EnsureHeadlessMaintenanceSessionAsync(
             SoftwareTemplateRecord template,
             CallerIdentityInfo caller,
@@ -1147,7 +1242,17 @@ public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
             CancellationToken cancellationToken)
         {
             StepLog.Add("EnsureWinGetReady");
-            return Task.FromResult(new GuestWinGetReadyResult(IsReady: true, WingetExecutablePath: @"C:\winget.exe", WingetVersion: "v1.10.0"));
+            bool needsBounce = RequireServiceRebootOnce;
+            if (needsBounce)
+            {
+                RequireServiceRebootOnce = false;
+            }
+
+            return Task.FromResult(new GuestWinGetReadyResult(
+                IsReady: true,
+                WingetExecutablePath: @"C:\winget.exe",
+                WingetVersion: "v1.10.0",
+                RequiresRebootForServices: needsBounce));
         }
 
         public async Task<GuestSoftwareOpResult> RunWinGetPackageOpAsync(

@@ -1551,6 +1551,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             }
         }
 
+        bool editorDesktopOpen = maintOpen && _railController.GetTrackedWindowCount(maintId) > 0;
+
         TemplateSoftwareModal.OpenForTemplate(
             template,
             _lastState.Settings,
@@ -1558,7 +1560,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             maintOpen,
             _lastTemplateSoftwareJob,
             preferInventoryTab,
-            showCompletedJobSummary);
+            showCompletedJobSummary,
+            isEditorDesktopOpen: editorDesktopOpen);
         IsTemplateSoftwareModalOpen = true;
     }
 
@@ -1746,7 +1749,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             HasHostGpus = _lastHostGpus.Count > 0;
             Sandboxes.UpdateFromState(state, _lastRunning, _lastHostGpus);
             Inspector.UpdateSandboxes(state, _lastRunning);
-            Library.UpdateFromState(state, _lastRunning);
+            Library.UpdateFromState(state, _lastRunning, _railController.GetTrackedWindowCount);
             Settings.UpdateFromState(state, IsServiceConnected, _lastHostGpus);
             SyncHomeSettingsFromState(state);
             bool debugEnabled = Settings.IsLogLevelDebug;
@@ -1823,7 +1826,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 Library.SyncTemplateSoftwareJob(response.TemplateSoftwareJob);
                 if (IsTemplateSoftwareModalOpen)
                 {
-                    TemplateSoftwareModal.SyncFromState(state, _lastRunning, response.TemplateSoftwareJob);
+                    bool editorDesktopOpen = TemplateSoftwareModal.CurrentTemplateId is string openTemplateId
+                        && _railController.GetTrackedWindowCount($"maint-{openTemplateId}") > 0;
+                    TemplateSoftwareModal.SyncFromState(
+                        state,
+                        _lastRunning,
+                        response.TemplateSoftwareJob,
+                        isEditorDesktopOpen: editorDesktopOpen);
                 }
             }
         }
@@ -5374,6 +5383,16 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         RunOnUiThread(() =>
         {
+            const string maintPrefix = "maint-";
+            if (sandboxId.StartsWith(maintPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                string templateId = sandboxId[maintPrefix.Length..];
+                bool isOpen = count > 0;
+                Library.UpdateTemplateEditorDesktopOpen(templateId, isOpen);
+                TemplateSoftwareModal.UpdateEditorDesktopOpen(templateId, isOpen);
+                return;
+            }
+
             for (int i = 0; i < HomeSandboxes.Count; i++)
             {
                 if (string.Equals(HomeSandboxes[i].SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
@@ -5441,25 +5460,49 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         const string maintPrefix = "maint-";
         if (sandboxId.StartsWith(maintPrefix, StringComparison.OrdinalIgnoreCase))
         {
+            string templateId = sandboxId[maintPrefix.Length..];
+            Library.UpdateTemplateEditorDesktopOpen(templateId, isEditorDesktopOpen: false);
+            TemplateSoftwareModal.UpdateEditorDesktopOpen(templateId, isEditorDesktopOpen: false);
+
+            string templateName = templateId;
+            if (_lastState is not null)
+            {
+                for (int i = 0; i < _lastState.Templates.Count; i++)
+                {
+                    if (string.Equals(_lastState.Templates[i].Id, templateId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        templateName = _lastState.Templates[i].Name;
+                        break;
+                    }
+                }
+            }
+
+            bool maintStillRunning = stillRunning || (!HasAdminAccess && _hasActiveTemplateMaintenance);
+            if (!fromBackgroundMaintenanceClose
+                && maintStillRunning
+                && RailSessionManager.IsUnexpectedDisconnectReason(disconnectReason, extendedDisconnectReason))
+            {
+                string message = SandvisorLocalizer.Format("RailErr.DisconnectedUnexpectedly", disconnectReason);
+                AppDiagnostics.Warning(
+                    "RailSession",
+                    $"Unexpected disconnect while maintenance session='{sandboxId}' still running: reason={disconnectReason} extended={extendedDisconnectReason}.");
+                Activity.RecordClientEvent(
+                    ActivityCategory.Template,
+                    ActivitySeverity.Error,
+                    Loc.FormatApp("AppActivity.SessionError", templateName),
+                    message,
+                    templateId,
+                    titleKey: "AppActivity.SessionError",
+                    titleArgs: [templateName]);
+                ShowToast(templateName, message, isError: true);
+                return;
+            }
+
             // When --ui was woken from the tray host after a local maintenance window close, the freshly spawned
             // --ui process does not yet hold an admin lease (so GetStatus omits maint-* until UAC elevation runs on Seal).
             bool shouldPromptSeal = stillRunning || (fromBackgroundMaintenanceClose && !HasAdminAccess);
             if (shouldPromptSeal)
             {
-                string templateId = sandboxId[maintPrefix.Length..];
-                string templateName = templateId;
-                if (_lastState is not null)
-                {
-                    for (int i = 0; i < _lastState.Templates.Count; i++)
-                    {
-                        if (string.Equals(_lastState.Templates[i].Id, templateId, StringComparison.OrdinalIgnoreCase))
-                        {
-                            templateName = _lastState.Templates[i].Name;
-                            break;
-                        }
-                    }
-                }
-
                 // Suppress "Seal now?" dialog while a headless software install job is active on this template.
                 if (Library.HasActiveSoftwareJobForTemplate(templateId))
                 {

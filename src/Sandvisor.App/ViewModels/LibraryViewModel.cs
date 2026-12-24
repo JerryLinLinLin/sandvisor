@@ -326,7 +326,8 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
     public void UpdateFromState(
         SandvisorStateDocument state,
-        IReadOnlyList<RunningSandboxInfo> runningSandboxes)
+        IReadOnlyList<RunningSandboxInfo> runningSandboxes,
+        Func<string, int>? getTrackedWindowCount = null)
     {
         _lastState = state;
 
@@ -526,6 +527,9 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             runningCountByTemplate.TryGetValue(tpl.Id, out int runningCount);
             dependentSandboxesByTemplate.TryGetValue(tpl.Id, out int dependentCount);
             bool isMaintOpen = maintenanceTemplateIds.Contains(tpl.Id);
+            bool isEditorDesktopOpen = isMaintOpen
+                && getTrackedWindowCount is not null
+                && getTrackedWindowCount($"maint-{tpl.Id}") > 0;
             bool isOutdated = GuestEnvironmentCompatibility.IsTemplateOutdated(tpl, state.BaseImages);
 
             int existingIdx = FindTemplateIndex(tpl.Id);
@@ -533,7 +537,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             if (existingIdx >= 0)
             {
                 item = Templates[existingIdx];
-                item.Update(tpl, baseName, runningCount, dependentCount, isMaintOpen, isOutdated);
+                item.Update(tpl, baseName, runningCount, dependentCount, isMaintOpen, isOutdated, isEditorDesktopOpen);
                 if (existingIdx != i)
                 {
                     Templates.Move(existingIdx, i);
@@ -541,7 +545,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             }
             else
             {
-                item = new TemplateItemViewModel(tpl, baseName, runningCount, dependentCount, isMaintOpen, isOutdated);
+                item = new TemplateItemViewModel(tpl, baseName, runningCount, dependentCount, isMaintOpen, isOutdated, isEditorDesktopOpen);
                 Templates.Insert(i, item);
             }
 
@@ -564,6 +568,26 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(NewTemplateNamePlaceholder));
         OnPropertyChanged(nameof(NewImageNamePlaceholder));
         ActivityStatusChanged?.Invoke();
+    }
+
+    public void UpdateTemplateEditorDesktopOpen(string templateId, bool isEditorDesktopOpen)
+    {
+        if (string.IsNullOrWhiteSpace(templateId))
+        {
+            return;
+        }
+
+        int idx = FindTemplateIndex(templateId);
+        if (idx >= 0)
+        {
+            TemplateItemViewModel item = Templates[idx];
+            if (isEditorDesktopOpen && !item.IsMaintenanceOpen)
+            {
+                item.IsMaintenanceOpen = true;
+            }
+
+            item.IsEditorDesktopOpen = isEditorDesktopOpen;
+        }
     }
 
     public void SyncExternalTemplateBuildProgress(

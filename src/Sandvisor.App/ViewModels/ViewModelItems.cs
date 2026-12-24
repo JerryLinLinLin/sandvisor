@@ -1382,13 +1382,15 @@ public sealed partial class TemplateItemViewModel : ObservableObject
         int runningSandboxCount,
         int dependentSandboxCount = 0,
         bool isMaintenanceOpen = false,
-        bool isOutdated = false)
+        bool isOutdated = false,
+        bool isEditorDesktopOpen = false)
     {
         Record = record;
         BaseImageName = string.IsNullOrWhiteSpace(baseImageName) ? record.BaseImageId : baseImageName;
         RunningSandboxCount = runningSandboxCount;
         DependentSandboxCount = dependentSandboxCount;
         IsMaintenanceOpen = isMaintenanceOpen;
+        IsEditorDesktopOpen = isMaintenanceOpen && isEditorDesktopOpen;
         IsOutdated = isOutdated;
         DiskSizeBytes = record.FileSizeBytes ?? FileSizeHelper.TryReadFileSizeBytes(record.VhdxPath);
     }
@@ -1469,6 +1471,13 @@ public sealed partial class TemplateItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsSubtitleBlue))]
     [NotifyPropertyChangedFor(nameof(IsSubtitleNormal))]
     public partial bool IsMaintenanceOpen { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(SubtitleText))]
+    [NotifyPropertyChangedFor(nameof(IsSubtitleBlue))]
+    [NotifyPropertyChangedFor(nameof(IsSubtitleWarn))]
+    [NotifyPropertyChangedFor(nameof(IsSubtitleNormal))]
+    public partial bool IsEditorDesktopOpen { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsNotOutdated))]
@@ -1727,7 +1736,7 @@ public sealed partial class TemplateItemViewModel : ObservableObject
         OnPropertyChanged(nameof(HasSoftwarePreviewIcons));
     }
 
-    public bool IsSubtitleBlue => IsMaintenanceOpen;
+    public bool IsSubtitleBlue => IsMaintenanceOpen || IsEditorDesktopOpen;
 
     public bool IsSubtitleWarn => !IsSubtitleBlue && (IsOutdated || !Record.IsSealedReadOnly);
 
@@ -1739,24 +1748,28 @@ public sealed partial class TemplateItemViewModel : ObservableObject
         int runningSandboxCount,
         int dependentSandboxCount = 0,
         bool isMaintenanceOpen = false,
-        bool isOutdated = false)
+        bool isOutdated = false,
+        bool isEditorDesktopOpen = false)
     {
         Record = record;
         BaseImageName = string.IsNullOrWhiteSpace(baseImageName) ? record.BaseImageId : baseImageName;
         RunningSandboxCount = runningSandboxCount;
         DependentSandboxCount = dependentSandboxCount;
         IsMaintenanceOpen = isMaintenanceOpen;
+        IsEditorDesktopOpen = isMaintenanceOpen && isEditorDesktopOpen;
         IsOutdated = isOutdated;
         DiskSizeBytes = record.FileSizeBytes ?? FileSizeHelper.TryReadFileSizeBytes(record.VhdxPath);
     }
 
-    public string SubtitleText => IsMaintenanceOpen
+    public string SubtitleText => IsEditorDesktopOpen
         ? Loc.Instance.LibraryTemplateEditingStatus
-        : IsOutdated
-            ? Loc.Instance.LibraryTemplateOutdatedSubtitle
-            : !Record.IsSealedReadOnly
-                ? Loc.Instance.LibraryTemplateDraftNotice
-                : BaseImageName;
+        : IsMaintenanceOpen
+            ? Loc.Instance.LibraryTemplateMaintenanceRunningStatus
+            : IsOutdated
+                ? Loc.Instance.LibraryTemplateOutdatedSubtitle
+                : !Record.IsSealedReadOnly
+                    ? Loc.Instance.LibraryTemplateDraftNotice
+                    : BaseImageName;
 
     public void RefreshLocalizedText()
     {
