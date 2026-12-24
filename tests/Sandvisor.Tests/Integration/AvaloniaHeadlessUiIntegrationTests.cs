@@ -7018,13 +7018,11 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Equal(ClipboardMode.Disabled, viewModel.NewSandboxWizard.SelectedClipboard?.Value);
             viewModel.NewSandboxWizard.CancelCommand.Execute(null);
 
-            // 3. Templates & Base Images header descriptions replace duplicated page titles.
+            // 3. Templates omits redundant explanatory header prose; Base Images retains its header description.
             viewModel.NavigateTemplatesCommand.Execute(null);
             PumpUi(window);
             TemplatesView templatesView = FindSingleDescendant<TemplatesView>(window);
-            Assert.Contains(
-                templatesView.GetVisualDescendants().OfType<TextBlock>(),
-                tb => string.Equals(tb.Text, Loc.Instance.LibraryTemplatesHeaderDesc, StringComparison.Ordinal));
+            Assert.NotNull(templatesView.FindControl<Button>("NewTemplateButton"));
             CaptureIfRequested(window, screenshotDir, "r2-templates-light.png");
 
             viewModel.NavigateBaseImagesCommand.Execute(null);
@@ -17699,26 +17697,45 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Border modalCard = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalCard");
             Border modalHeader = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalHeader");
             Border modalFooter = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalFooter");
+            Border selectionDock = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "StoreSelectionDock");
 
             double storeCardHeight = modalCard.Bounds.Height;
             double storeHeaderHeight = modalHeader.Bounds.Height;
-            double storeFooterHeight = modalFooter.Bounds.Height;
 
             Assert.InRange(storeHeaderHeight, 55.5, 56.5);
-            Assert.InRange(storeFooterHeight, 55.5, 56.5);
             Assert.InRange(storeCardHeight, 659.0, 661.0); // MaxHeight=660 strictly filled at 1160x700!
+
+            // Variant C: zero redundant disabled footer or floating dock when browsing with 0 selected.
+            Assert.False(modalFooter.IsVisible);
+            Assert.False(selectionDock.IsVisible);
+            Assert.False(viewModel.TemplateSoftwareModal.ShowModalFooter);
+            Assert.False(viewModel.TemplateSoftwareModal.ShowSelectionDock);
 
             // Verify Tier 3 -> Tier 1 fallback on Store tab: Google Chrome is installed in this template and has
             // a guest-extracted icon even with remote catalog network disabled.
             StoreAppCardViewModel chromeCard = Assert.Single(viewModel.TemplateSoftwareModal.FilteredCuratedApps, c => c.WingetId == "Google.Chrome");
             Assert.True(chromeCard.IsInstalled);
+            Assert.True(chromeCard.ShowInstalledCheck);
+            Assert.False(chromeCard.ShowInstallAction);
+            Assert.Equal("134.0.1", chromeCard.VersionText);
             Assert.NotNull(chromeCard.IconBitmap);
 
-            // Select two curated apps so footer shows selection state in screenshot.
-            viewModel.TemplateSoftwareModal.FilteredCuratedApps[1].IsSelected = true;
-            viewModel.TemplateSoftwareModal.FilteredCuratedApps[2].IsSelected = true;
+            // Capture idle Store state (0 selected -> clean full-height browsing canvas, zero floating dock).
+            viewModel.TemplateSoftwareModal.SetAvailableUpdateForTesting("Microsoft.VisualStudioCode", "1.99.2");
+            StoreAppCardViewModel vscodeCard = Assert.Single(viewModel.TemplateSoftwareModal.FilteredCuratedApps, c => c.WingetId == "Microsoft.VisualStudioCode");
+            Assert.True(vscodeCard.ShowUpdateAction);
+            Assert.False(vscodeCard.ShowInstalledCheck);
             PumpUi(window);
-            CaptureIfRequested(window, captureDir, "software-store-modal-store-light.png");
+            CaptureIfRequested(window, captureDir, "software-store-modal-store-idle-light.png");
+
+            // Select two curated apps via single Install button -> adaptive floating dock appears with micro-icon previews.
+            viewModel.TemplateSoftwareModal.ToggleStoreCardSelectionCommand.Execute(viewModel.TemplateSoftwareModal.FilteredCuratedApps[1]);
+            viewModel.TemplateSoftwareModal.ToggleStoreCardSelectionCommand.Execute(viewModel.TemplateSoftwareModal.FilteredCuratedApps[2]);
+            PumpUi(window);
+            Assert.True(selectionDock.IsVisible);
+            Assert.False(modalFooter.IsVisible);
+            Assert.Equal(2, viewModel.TemplateSoftwareModal.SelectedPreviewIcons.Count);
+            CaptureIfRequested(window, captureDir, "software-store-modal-store-selected-light.png");
 
             // Community search row rendering: verify both Tier-2/Tier-1 real icon and Lucide Package placeholder states.
             viewModel.TemplateSoftwareModal.SearchQuery = "WinMerge";
@@ -17744,6 +17761,24 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             viewModel.TemplateSoftwareModal.SearchQuery = string.Empty;
             PumpUi(window);
 
+            // Direct WinGet ID selection toggles cleanly without flipping ShowStoreEmptyState.
+            viewModel.TemplateSoftwareModal.SearchQuery = "Contoso.UnindexedTool";
+            PumpUi(window);
+            Assert.True(viewModel.TemplateSoftwareModal.CanDirectInstallWingetId);
+            Assert.True(viewModel.TemplateSoftwareModal.ShowDirectWingetInstallAction);
+            Assert.False(viewModel.TemplateSoftwareModal.ShowStoreEmptyState);
+            viewModel.TemplateSoftwareModal.ToggleDirectWingetIdCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.TemplateSoftwareModal.CanDirectInstallWingetId);
+            Assert.True(viewModel.TemplateSoftwareModal.ShowDirectWingetSelectedAction);
+            Assert.False(viewModel.TemplateSoftwareModal.ShowStoreEmptyState);
+            viewModel.TemplateSoftwareModal.ToggleDirectWingetIdCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.TemplateSoftwareModal.ShowDirectWingetInstallAction);
+            Assert.False(viewModel.TemplateSoftwareModal.ShowStoreEmptyState);
+            viewModel.TemplateSoftwareModal.SearchQuery = string.Empty;
+            PumpUi(window);
+
             // Empty search state must keep IDENTICAL modal outer height and header height!
             viewModel.TemplateSoftwareModal.SearchQuery = "zzzz-nonexistent-package-xyz";
             PumpUi(window);
@@ -17752,18 +17787,21 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             viewModel.TemplateSoftwareModal.SearchQuery = string.Empty;
             PumpUi(window);
 
-            // Switch to Inventory tab -> inject an update badge -> assert IDENTICAL modal height & header height!
+            // Switch to Inventory tab -> sealed editable template hides redundant empty footer while keeping exact modal height!
             viewModel.TemplateSoftwareModal.SelectInventoryTabCommand.Execute(null);
             PumpUi(window);
             Assert.True(Math.Abs(modalCard.Bounds.Height - storeCardHeight) < 0.5, $"Inventory tab changed modal height: {modalCard.Bounds.Height} vs {storeCardHeight}");
             Assert.True(Math.Abs(modalHeader.Bounds.Height - 56.0) < 0.5);
-            viewModel.TemplateSoftwareModal.FilteredInventoryApps[1].AvailableUpdateVersion = "1.99.2";
-            viewModel.TemplateSoftwareModal.NotifyInventoryPropertiesForTesting();
+            Assert.False(modalFooter.IsVisible);
+            Assert.True(viewModel.TemplateSoftwareModal.HasUpdatableApps);
+            viewModel.TemplateSoftwareModal.SetInventoryFilterManualCommand.Execute(null);
             PumpUi(window);
             Assert.True(viewModel.TemplateSoftwareModal.HasUpdatableApps);
+            viewModel.TemplateSoftwareModal.SetInventoryFilterAllCommand.Execute(null);
+            PumpUi(window);
             CaptureIfRequested(window, captureDir, "software-store-modal-inventory-light.png");
 
-            // Switch to Queue mode -> assert IDENTICAL modal height & header height!
+            // Switch to Queue mode -> assert IDENTICAL modal height, 56px footer, and zero redundant queued/default-install copy!
             var runningJob = new TemplateSoftwareJobState(
                 OperationId: "swjob-ui-test",
                 TemplateId: editableTemplate.Id,
@@ -17777,19 +17815,65 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 WinGetReady: true,
                 Items:
                 [
-                    new TemplateSoftwareJobItemState("Mozilla.Firefox", "Firefox", TemplateSoftwareOperationKind.Install, TemplateSoftwareJobItemStatus.Succeeded, 100, Detail: "已完成", IconKey: "firefox"),
+                    new TemplateSoftwareJobItemState("Mozilla.Firefox", "Firefox", TemplateSoftwareOperationKind.Install, TemplateSoftwareJobItemStatus.Succeeded, 100, InstalledVersion: "136.0.2", Detail: "已完成", IconKey: "firefox"),
                     new TemplateSoftwareJobItemState("Microsoft.VisualStudioCode", "VS Code", TemplateSoftwareOperationKind.Upgrade, TemplateSoftwareJobItemStatus.Installing, 45, Detail: "正在下载并安装", IconKey: "vscode"),
                     new TemplateSoftwareJobItemState("Python.Python.3.12", "Python 3.12", TemplateSoftwareOperationKind.Install, TemplateSoftwareJobItemStatus.Queued, 0, Detail: "等待安装", IconKey: "python"),
+                    new TemplateSoftwareJobItemState("WiresharkFoundation.Wireshark", "Wireshark", TemplateSoftwareOperationKind.Install, TemplateSoftwareJobItemStatus.Failed, 0, Detail: "Npcap 驱动需要手动确认", IconKey: "wireshark"),
                 ],
                 LogTail: "[WinGet] Ready (v1.10.340)\n[Firefox] Installed successfully.");
             viewModel.TemplateSoftwareModal.ApplyJobStateForTesting(runningJob, switchToQueueIfRunning: true);
             PumpUi(window);
             Assert.Equal(TemplateSoftwareModalMode.Queue, viewModel.TemplateSoftwareModal.Mode);
+            Assert.True(modalFooter.IsVisible);
+            Assert.InRange(modalFooter.Bounds.Height, 55.5, 56.5);
             Assert.True(Math.Abs(modalCard.Bounds.Height - storeCardHeight) < 0.5, $"Queue mode changed modal height: {modalCard.Bounds.Height} vs {storeCardHeight}");
             Assert.True(Math.Abs(modalHeader.Bounds.Height - 56.0) < 0.5);
+            Assert.False(viewModel.TemplateSoftwareModal.QueueItems[0].ShowKindLabel);
+            Assert.Equal("136.0.2", viewModel.TemplateSoftwareModal.QueueItems[0].DisplayDetailText);
+            Assert.True(viewModel.TemplateSoftwareModal.QueueItems[1].ShowKindLabel);
+            Assert.False(viewModel.TemplateSoftwareModal.QueueItems[2].ShowDetailText);
             CaptureIfRequested(window, captureDir, "software-store-modal-queue-light.png");
 
-            // Switch to Finished mode -> assert IDENTICAL modal height & header height!
+            // Returning to Store while a job is active shows View Progress, hides Editor Desktop, and clears selection on queued cards.
+            viewModel.TemplateSoftwareModal.OpenStoreToAppendMoreCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.TemplateSoftwareModal.ShowReturnToQueueButton);
+            Assert.False(viewModel.TemplateSoftwareModal.CanOpenEditorDesktop);
+            StoreAppCardViewModel queuedPythonCard = Assert.Single(viewModel.TemplateSoftwareModal.FilteredCuratedApps, c => c.WingetId == "Python.Python.3.12");
+            Assert.True(queuedPythonCard.IsQueuedInActiveJob);
+            Assert.False(queuedPythonCard.IsSelected);
+
+            // SyncFromState with a newly installed community/direct ID prunes it from selection dock & updates CommunityResults;
+            // SyncFromState when active job clears resets IsQueuedInActiveJob cleanly.
+            viewModel.TemplateSoftwareModal.ClearSelectionCommand.Execute(null);
+            viewModel.TemplateSoftwareModal.SearchQuery = "Contoso.JustInstalled";
+            PumpUi(window);
+            viewModel.TemplateSoftwareModal.ToggleDirectWingetIdCommand.Execute(null);
+            Assert.True(viewModel.TemplateSoftwareModal.HasSelection);
+            SoftwareTemplateRecord updatedEditable = editableTemplate with
+            {
+                SoftwareInventory =
+                [
+                    .. editableTemplate.SoftwareInventory!,
+                    new TemplateSoftwareEntry("Contoso Tool", "Contoso.JustInstalled", "1.0.0", "Contoso", null, TemplateSoftwareSource.Store),
+                ],
+                SoftwareInventoryScannedAtUtc = now.AddSeconds(5),
+            };
+            viewModel.TemplateSoftwareModal.SyncFromState(
+                state with { Templates = [baseSeed.Templates[0], readOnlyDevTemplate, updatedEditable] },
+                runningSandboxes: [],
+                latestJob: null);
+            PumpUi(window);
+            Assert.False(queuedPythonCard.IsQueuedInActiveJob);
+            Assert.False(viewModel.TemplateSoftwareModal.HasSelection);
+            Assert.Empty(viewModel.TemplateSoftwareModal.SelectedPreviewIcons);
+            Assert.False(viewModel.TemplateSoftwareModal.CanDirectInstallWingetId);
+            viewModel.TemplateSoftwareModal.SearchQuery = string.Empty;
+            viewModel.TemplateSoftwareModal.SyncFromState(state, runningSandboxes: [], latestJob: null);
+            viewModel.TemplateSoftwareModal.ApplyJobStateForTesting(runningJob, switchToQueueIfRunning: true);
+            PumpUi(window);
+
+            // Switch to Finished mode -> header center MUST be empty (zero duplicate FinishedTitle) and subtitle omits zero counts across locales!
             var finishedJob = runningJob with
             {
                 Phase = TemplateSoftwareJobPhase.Completed,
@@ -17799,17 +17883,37 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 Items =
                 [
                     runningJob.Items[0],
-                    runningJob.Items[1] with { Status = TemplateSoftwareJobItemStatus.Succeeded, PercentComplete = 100, Detail = "已完成" },
-                    runningJob.Items[2] with { Status = TemplateSoftwareJobItemStatus.Succeeded, PercentComplete = 100, Detail = "已完成" },
+                    runningJob.Items[1] with { Status = TemplateSoftwareJobItemStatus.Succeeded, PercentComplete = 100, InstalledVersion = "1.99.2", Detail = "已完成" },
+                    runningJob.Items[2] with { Status = TemplateSoftwareJobItemStatus.Succeeded, PercentComplete = 100, InstalledVersion = "3.12.10", Detail = "已完成" },
                 ],
             };
             viewModel.TemplateSoftwareModal.ApplyJobStateForTesting(finishedJob, switchToQueueIfRunning: true);
             PumpUi(window);
             Assert.Equal(TemplateSoftwareModalMode.Finished, viewModel.TemplateSoftwareModal.Mode);
+            Assert.False(viewModel.TemplateSoftwareModal.ShowHeaderStatusText);
+            Assert.True(string.IsNullOrEmpty(viewModel.TemplateSoftwareModal.HeaderStatusText));
+            Assert.False(viewModel.TemplateSoftwareModal.ShowFinalizeButtonInInventory);
+            Assert.DoesNotContain("0", viewModel.TemplateSoftwareModal.FinishedSubtitle, StringComparison.Ordinal);
+            using (SandvisorLocalizer.BeginScope(SandvisorLocalizer.EnglishLanguageCode))
+            {
+                Assert.Equal(
+                    "3 installed or updated. Template finalized and locked.",
+                    TemplateSoftwareModalViewModel.FormatFinishedSummary(3, 0, 0, autoSealed: true));
+            }
+
+            using (SandvisorLocalizer.BeginScope(SandvisorLocalizer.JapaneseLanguageCode))
+            {
+                Assert.Equal(
+                    "3 件完了。テンプレートは自動的に確定・ロックされました。",
+                    TemplateSoftwareModalViewModel.FormatFinishedSummary(3, 0, 0, autoSealed: true));
+            }
+
+            Assert.True(modalFooter.IsVisible);
             Assert.True(Math.Abs(modalCard.Bounds.Height - storeCardHeight) < 0.5, $"Finished mode changed modal height: {modalCard.Bounds.Height} vs {storeCardHeight}");
             Assert.True(Math.Abs(modalHeader.Bounds.Height - 56.0) < 0.5);
+            CaptureIfRequested(window, captureDir, "software-store-modal-finished-light.png");
 
-            // Switch to Dark Theme & capture Dark Store, Dark Inventory, Dark Queue, Dark Finished, Dark Read-Only, and Dark Templates!
+            // Switch to Dark Theme & capture Dark Store (idle & selected), Dark Inventory, Dark Queue, Dark Finished, Dark Read-Only, and Dark Templates!
             global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
             PumpUi(window);
             CaptureIfRequested(window, captureDir, "software-store-modal-finished-dark.png");
@@ -17824,10 +17928,12 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.True(viewModel.TemplateSoftwareModal.CanOpenEditorDesktop);
             CaptureIfRequested(window, captureDir, "software-store-modal-inventory-dark.png");
 
-            // Open Read-Only template (used by Dev Workspace) -> assert banner + identical fixed height!
+            // Open Read-Only template (used by Dev Workspace) -> compact header lock indicator + Clone & Edit footer + identical fixed height!
             viewModel.OpenTemplateSoftwareModal(readOnlyDevTemplate.Id, preferInventoryTab: true);
             PumpUi(window);
             Assert.True(viewModel.TemplateSoftwareModal.IsReadOnlyTemplate);
+            Assert.True(viewModel.TemplateSoftwareModal.ShowReadOnlyIndicator);
+            Assert.True(modalFooter.IsVisible);
             Assert.Equal(TemplateSoftwareModalMode.Inventory, viewModel.TemplateSoftwareModal.Mode);
             Assert.True(Math.Abs(modalCard.Bounds.Height - storeCardHeight) < 0.5, $"Read-only mode changed modal height: {modalCard.Bounds.Height} vs {storeCardHeight}");
             Assert.True(Math.Abs(modalHeader.Bounds.Height - 56.0) < 0.5);
@@ -17837,11 +17943,14 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             PumpUi(window);
             CaptureIfRequested(window, captureDir, "templates-with-micro-icons-dark.png");
 
-            // Compact 820x560 viewport check -> must stay strictly consistent at 520px across Store & Inventory!
+            // Compact 820x560 viewport check -> stays strictly consistent at 520px across Store (with dock) & Inventory!
             global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
             window.Width = 820;
             window.Height = 560;
             viewModel.OpenTemplateSoftwareModal(editableTemplate.Id, preferInventoryTab: false);
+            PumpUi(window);
+            viewModel.TemplateSoftwareModal.ToggleStoreCardSelectionCommand.Execute(viewModel.TemplateSoftwareModal.FilteredCuratedApps[1]);
+            viewModel.TemplateSoftwareModal.ToggleStoreCardSelectionCommand.Execute(viewModel.TemplateSoftwareModal.FilteredCuratedApps[2]);
             PumpUi(window);
             modalCard = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalCard");
             modalHeader = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalHeader");
