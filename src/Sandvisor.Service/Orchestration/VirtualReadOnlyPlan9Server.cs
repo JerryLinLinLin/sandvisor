@@ -496,7 +496,15 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
 
         await _shutdownCts.CancelAsync().ConfigureAwait(false);
 
-        _hvSocketListener?.Dispose();
+        try
+        {
+            _hvSocketListener?.Dispose();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogClientDisconnected(_logger, _runtimeVmId, ex);
+        }
+
         _hvSocketListener = null;
 
         if (_tcpListener is not null)
@@ -505,7 +513,7 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
             {
                 _tcpListener.Stop();
             }
-            catch (SocketException)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 // Ignore stop errors during teardown.
             }
@@ -514,7 +522,14 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
             _tcpListener = null;
         }
 
-        _customStop?.Invoke();
+        try
+        {
+            _customStop?.Invoke();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogClientDisconnected(_logger, _runtimeVmId, ex);
+        }
 
         try
         {
@@ -527,6 +542,10 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
                 catch (OperationCanceledException)
                 {
                     // Expected during shutdown.
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    LogClientDisconnected(_logger, _runtimeVmId, ex);
                 }
             }
 
@@ -723,8 +742,19 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
                     }
 
                     P9Message request = Plan9Protocol.Decode(frameBuffer.AsSpan(0, (int)frameSize));
-                    P9Message response = DispatchMessage(request, ref negotiatedMSize, fids);
-                    await SendResponseAsync(stream, response, cancellationToken).ConfigureAwait(false);
+                    byte[]? rentedReadBuffer = null;
+                    try
+                    {
+                        P9Message response = DispatchMessage(request, ref negotiatedMSize, fids, out rentedReadBuffer);
+                        await SendResponseAsync(stream, response, cancellationToken).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        if (rentedReadBuffer is not null)
+                        {
+                            ArrayPool<byte>.Shared.Return(rentedReadBuffer);
+                        }
+                    }
                 }
                 finally
                 {
@@ -745,8 +775,10 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
     private P9Message DispatchMessage(
         P9Message request,
         ref uint negotiatedMSize,
-        Dictionary<uint, BoundFid> fids)
+        Dictionary<uint, BoundFid> fids,
+        out byte[]? rentedReadBuffer)
     {
+        rentedReadBuffer = null;
         return request switch
         {
             TversionMessage m => HandleVersion(m, ref negotiatedMSize, fids),
@@ -754,7 +786,7 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
             TwalkMessage m => HandleWalk(m, fids),
             TgetattrMessage m => HandleGetAttr(m, fids),
             TlopenMessage m => HandleOpen(m, negotiatedMSize, fids),
-            TreadMessage m => HandleRead(m, negotiatedMSize, fids),
+            TreadMessage m => HandleRead(m, negotiatedMSize, fids, out rentedReadBuffer),
             TreaddirMessage m => HandleReadDir(m, negotiatedMSize, fids),
             TclunkMessage m => HandleClunk(m, fids),
             TstatfsMessage m => HandleStatFs(m, fids),
@@ -1008,8 +1040,13 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
         return new RlopenMessage(msg.Tag, bound.File.Qid, ioUnit);
     }
 
-    private static P9Message HandleRead(TreadMessage msg, uint negotiatedMSize, Dictionary<uint, BoundFid> fids)
+    private static P9Message HandleRead(
+        TreadMessage msg,
+        uint negotiatedMSize,
+        Dictionary<uint, BoundFid> fids,
+        out byte[]? rentedReadBuffer)
     {
+        rentedReadBuffer = null;
         if (!fids.TryGetValue(msg.Fid, out BoundFid? bound))
         {
             return new RlerrorMessage(msg.Tag, P9Errno.EBADF);
@@ -1020,7 +1057,12 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
             return new RlerrorMessage(msg.Tag, P9Errno.EISDIR);
         }
 
-        if (msg.Offset > long.MaxValue)
+        if (!bound.File!.TryGetLength(out long fileLength))
+        {
+            return new RlerrorMessage(msg.Tag, P9Errno.ENOENT);
+        }
+
+        if (fileLength <= 0 || msg.Offset > long.MaxValue || (long)msg.Offset >= fileLength)
         {
             return new RreadMessage(msg.Tag, ReadOnlyMemory<byte>.Empty);
         }
@@ -1028,29 +1070,45 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
         uint maxPayload = negotiatedMSize > ReadReplyHeaderOverhead
             ? negotiatedMSize - ReadReplyHeaderOverhead
             : 0u;
-        int toRead = (int)Math.Min(msg.Count, maxPayload);
+        long remainingBytes = fileLength - (long)msg.Offset;
+        int toRead = (int)Math.Min(Math.Min((long)msg.Count, maxPayload), remainingBytes);
         if (toRead <= 0)
         {
             return new RreadMessage(msg.Tag, ReadOnlyMemory<byte>.Empty);
         }
 
-        byte[] data = new byte[toRead];
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(toRead);
         try
         {
-            if (!bound.File!.TryReadAt((long)msg.Offset, data.AsSpan(0, toRead), out int bytesRead))
+            if (!bound.File.TryReadAt((long)msg.Offset, buffer.AsSpan(0, toRead), out int bytesRead))
             {
+                ArrayPool<byte>.Shared.Return(buffer);
                 return new RlerrorMessage(msg.Tag, P9Errno.ENOENT);
             }
 
-            return new RreadMessage(msg.Tag, data.AsMemory(0, bytesRead));
+            if (bytesRead <= 0)
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+                return new RreadMessage(msg.Tag, ReadOnlyMemory<byte>.Empty);
+            }
+
+            rentedReadBuffer = buffer;
+            return new RreadMessage(msg.Tag, buffer.AsMemory(0, bytesRead));
         }
         catch (IOException ex)
         {
+            ArrayPool<byte>.Shared.Return(buffer);
             return new RlerrorMessage(msg.Tag, P9Errno.FromException(ex));
         }
         catch (UnauthorizedAccessException)
         {
+            ArrayPool<byte>.Shared.Return(buffer);
             return new RlerrorMessage(msg.Tag, P9Errno.EACCES);
+        }
+        catch
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+            throw;
         }
     }
 

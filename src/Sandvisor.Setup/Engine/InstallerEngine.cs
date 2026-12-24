@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO.Compression;
 using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Security;
 using System.Security.Cryptography;
@@ -18,6 +19,7 @@ using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
 using Sandvisor.Core.Versioning;
+using Sandvisor.Core.Virtualization;
 using Sandvisor.Setup.Interop;
 
 namespace Sandvisor.Setup.Engine;
@@ -840,7 +842,9 @@ internal sealed class InstallerEngine
         }
     }
 
-    public static string ValidateInstallDirectory(string rawDirectory)
+    public static string ValidateInstallDirectory(
+        string rawDirectory,
+        IReadOnlyCollection<string>? additionalBlockedRoots = null)
     {
         if (string.IsNullOrWhiteSpace(rawDirectory))
         {
@@ -848,10 +852,36 @@ internal sealed class InstallerEngine
         }
 
         string trimmed = rawDirectory.Trim().Trim('"');
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            throw new ArgumentException("Install location cannot be empty.");
+        }
+
+        for (int i = 0; i < trimmed.Length; i++)
+        {
+            char c = trimmed[i];
+            if (c < 0x20 || c is '"' or ';' or '%' or '*' or '?')
+            {
+                throw new ArgumentException(
+                    "Install location contains an invalid character (semicolons, percent signs, wildcards, quotes, and control characters are not allowed).");
+            }
+        }
+
         if (trimmed.StartsWith(@"\\", StringComparison.Ordinal)
-            || trimmed.StartsWith("//", StringComparison.Ordinal))
+            || trimmed.StartsWith("//", StringComparison.Ordinal)
+            || trimmed.StartsWith(@"\??\", StringComparison.Ordinal))
         {
             throw new ArgumentException("Install location must be a local drive path (UNC and device paths are not allowed).");
+        }
+
+        if (!Path.IsPathFullyQualified(trimmed)
+            || trimmed.Length < 3
+            || !char.IsAsciiLetter(trimmed[0])
+            || trimmed[1] != ':'
+            || (trimmed[2] != '\\' && trimmed[2] != '/')
+            || trimmed.AsSpan(2).Contains(':'))
+        {
+            throw new ArgumentException("Install location must be an absolute local drive path without alternate data streams.");
         }
 
         string normalized = Path.GetFullPath(trimmed).TrimEnd('\\', '/');
@@ -867,25 +897,52 @@ internal sealed class InstallerEngine
         }
 
         string windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows).TrimEnd('\\', '/');
+        string systemDriveRoot = !string.IsNullOrEmpty(windowsDir)
+            ? (Path.GetPathRoot(windowsDir)?.TrimEnd('\\', '/') ?? string.Empty)
+            : string.Empty;
+        string defaultUsersDir = !string.IsNullOrEmpty(systemDriveRoot)
+            ? Path.Combine(systemDriveRoot, "Users")
+            : string.Empty;
         string programFilesDir = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles).TrimEnd('\\', '/');
         string programFilesX86Dir = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86).TrimEnd('\\', '/');
+        string programW6432Dir = (Environment.GetEnvironmentVariable("ProgramW6432") ?? string.Empty).TrimEnd('\\', '/');
         string programDataDir = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData).TrimEnd('\\', '/');
         string userProfileParentDir = Path.GetDirectoryName(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile).TrimEnd('\\', '/'))?.TrimEnd('\\', '/') ?? string.Empty;
-        string system32Dir = Environment.GetFolderPath(Environment.SpecialFolder.System).TrimEnd('\\', '/');
+        string defaultDataRoot = Path.GetFullPath(DefaultDataRoot).TrimEnd('\\', '/');
+        string updatesRoot = Path.GetFullPath(SandvisorConstants.DefaultUpdatesStagingRoot).TrimEnd('\\', '/');
 
-        if (string.Equals(normalized, windowsDir, StringComparison.OrdinalIgnoreCase)
+        if ((!string.IsNullOrEmpty(windowsDir) && HostPathMappingPolicy.IsSameOrDescendant(normalized, windowsDir))
+            || (!string.IsNullOrEmpty(programDataDir) && HostPathMappingPolicy.IsSameOrDescendant(normalized, programDataDir))
             || string.Equals(normalized, programFilesDir, StringComparison.OrdinalIgnoreCase)
             || (!string.IsNullOrEmpty(programFilesX86Dir) && string.Equals(normalized, programFilesX86Dir, StringComparison.OrdinalIgnoreCase))
-            || (!string.IsNullOrEmpty(programDataDir) && string.Equals(normalized, programDataDir, StringComparison.OrdinalIgnoreCase))
+            || (!string.IsNullOrEmpty(programW6432Dir) && string.Equals(normalized, programW6432Dir, StringComparison.OrdinalIgnoreCase))
+            || (!string.IsNullOrEmpty(defaultUsersDir) && string.Equals(normalized, defaultUsersDir, StringComparison.OrdinalIgnoreCase))
             || (!string.IsNullOrEmpty(userProfileParentDir) && string.Equals(normalized, userProfileParentDir, StringComparison.OrdinalIgnoreCase))
-            || (!string.IsNullOrEmpty(system32Dir) && string.Equals(normalized, system32Dir, StringComparison.OrdinalIgnoreCase)))
+            || IsOverlappingDirectory(normalized, defaultDataRoot)
+            || IsOverlappingDirectory(normalized, updatesRoot))
         {
             throw new ArgumentException("Please select a dedicated Sandvisor subdirectory for installation.");
         }
 
+        if (additionalBlockedRoots is not null)
+        {
+            foreach (string blocked in additionalBlockedRoots)
+            {
+                if (!string.IsNullOrWhiteSpace(blocked)
+                    && IsOverlappingDirectory(normalized, blocked.TrimEnd('\\', '/')))
+                {
+                    throw new ArgumentException("Install location cannot overlap Sandvisor's data directory.");
+                }
+            }
+        }
+
         return normalized;
     }
+
+    private static bool IsOverlappingDirectory(string left, string right) =>
+        HostPathMappingPolicy.IsSameOrDescendant(left, right)
+        || HostPathMappingPolicy.IsSameOrDescendant(right, left);
 
     public async Task InstallAsync(
         InstallRequest request,
@@ -894,7 +951,9 @@ internal sealed class InstallerEngine
     {
         ArgumentNullException.ThrowIfNull(request);
 
-        string installDir = ValidateInstallDirectory(request.InstallDirectory);
+        string installDir = ValidateInstallDirectory(
+            request.InstallDirectory,
+            additionalBlockedRoots: ResolveEffectiveDataRoots());
 
         if (DirectoryAclHelper.IsDirectoryReparsePoint(installDir))
         {
@@ -903,6 +962,7 @@ internal sealed class InstallerEngine
         }
 
         InstalledVersionInfo existingInstall = DetectExistingInstallation();
+        string? registeredServiceInstallDir = TryGetRegisteredServiceInstallDirectory();
         if (request.IsUpdate
             && existingInstall.IsInstalled
             && !string.IsNullOrWhiteSpace(existingInstall.InstallLocation)
@@ -913,6 +973,7 @@ internal sealed class InstallerEngine
         }
 
         DirectoryAclHelper.EnsureSecureInstallDirectoryAncestors(installDir);
+        ValidateInstallTargetDirectoryNotForeignNonEmpty(installDir, existingInstall, registeredServiceInstallDir);
 
         string? previousInstallDir = existingInstall.IsInstalled
             ? ResolveDifferentInstallLocation(existingInstall.InstallLocation, installDir)
@@ -923,14 +984,12 @@ internal sealed class InstallerEngine
             $"Starting install/upgrade (installerVersion={CurrentVersion}, existingInstalled={existingInstall.IsInstalled}, existingVersion={existingInstall.InstalledVersion ?? "none"}, targetDir='{installDir}', previousDir='{previousInstallDir ?? "none"}', installService={request.InstallService}, shortcuts={request.CreateShortcuts}, contextMenu={request.InstallContextMenu})."));
         Report(progress, 5, SetupStep.ValidatingPayload);
 
-        // Stage and verify payload BEFORE touching any running service or existing install.
-        // Atomically claim/harden the install root, protect any newly created parent segments,
-        // and scan any existing subtree for reparse points before backing up or deploying binaries.
-        DirectoryAclHelper.EnsureInstallReadableDirectoryRootAtomically(
-            installDir,
-            recurseSubtree: true,
-            requireProtectedAncestors: true);
-        string stagingDir = Path.Combine(installDir, $".staging-{Guid.NewGuid():N}");
+        // Stage and verify the payload inside an isolated temporary directory BEFORE mutating
+        // installDir ACLs, stopping services, or modifying existing binaries.
+        string stagingParent = PipeSecurityHelper.IsCurrentProcessElevatedAdmin()
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp")
+            : Path.GetTempPath();
+        string stagingDir = Path.Combine(stagingParent, $"Sandvisor-Staging-{Guid.NewGuid():N}");
         string rollbackDir = Path.Combine(installDir, $".rollback-{Guid.NewGuid():N}");
 
         var deployedRelativePaths = new List<string>();
@@ -941,7 +1000,10 @@ internal sealed class InstallerEngine
 
         try
         {
-            Directory.CreateDirectory(stagingDir);
+            DirectoryAclHelper.EnsureInstallReadableDirectoryRootAtomically(
+                stagingDir,
+                recurseSubtree: false,
+                requireProtectedAncestors: false);
 
             Report(progress, 15, SetupStep.ExtractingFiles);
             IReadOnlyList<string> stagedRelativePaths = await StagePayloadAsync(
@@ -953,6 +1015,12 @@ internal sealed class InstallerEngine
             Report(progress, 32, SetupStep.VerifyingIntegrity);
             await VerifyStagedPayloadAsync(stagingDir, request.PayloadDirectory, stagedRelativePaths, cancellationToken)
                 .ConfigureAwait(false);
+
+            // Only after staging and SHA-256 verification succeed do we claim/harden installDir.
+            DirectoryAclHelper.EnsureInstallReadableDirectoryRootAtomically(
+                installDir,
+                recurseSubtree: true,
+                requireProtectedAncestors: true);
 
             Report(progress, 42, SetupStep.StoppingProcesses);
             await StopRunningSandvisorProcessesAsync(installDir, previousInstallDir, cancellationToken)
@@ -1118,9 +1186,12 @@ internal sealed class InstallerEngine
                 throw new InstallerRollbackException(ex.Message, ex, rollbackSucceeded);
             }
 
-            TryDeleteDirectory(stagingDir);
             TryDeleteDirectory(rollbackDir);
             throw;
+        }
+        finally
+        {
+            TryDeleteDirectory(stagingDir);
         }
     }
 
@@ -1136,7 +1207,8 @@ internal sealed class InstallerEngine
         string installDir = ResolveAndValidateUninstallDirectory(
             request.InstallDirectory,
             existingInstall,
-            registeredServiceInstallDir);
+            registeredServiceInstallDir,
+            additionalBlockedRoots: ResolveEffectiveDataRoots());
         ResetWorkingDirectoryIfInside(installDir);
         SetupDiagnosticLog.Info(string.Create(
             CultureInfo.InvariantCulture,
@@ -1153,6 +1225,7 @@ internal sealed class InstallerEngine
                 s_serviceStopTimeout,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
+            await TerminateOrphanedSandvisorVmsBestEffortAsync(cancellationToken).ConfigureAwait(false);
             await CleanupOrphanedSandvisorNetworksBestEffortAsync(cancellationToken).ConfigureAwait(false);
             UnregisterSandvisorHvSocketServicesBestEffort();
 
@@ -2076,12 +2149,46 @@ internal sealed class InstallerEngine
         }
     }
 
+    internal static void ValidateInstallTargetDirectoryNotForeignNonEmpty(
+        string installDir,
+        InstalledVersionInfo existingInstall,
+        string? registeredServiceInstallDir)
+    {
+        if (!Directory.Exists(installDir) || !Directory.EnumerateFileSystemEntries(installDir).Any())
+        {
+            return;
+        }
+
+        string? normalizedTarget = TryNormalizeComparableDirectory(installDir);
+        string? registeredLocation = existingInstall.IsInstalled
+            ? TryNormalizeComparableDirectory(existingInstall.InstallLocation)
+            : null;
+        string? serviceLocation = TryNormalizeComparableDirectory(registeredServiceInstallDir);
+
+        bool matchesRegistered = normalizedTarget is not null
+            && ((registeredLocation is not null
+                    && string.Equals(normalizedTarget, registeredLocation, StringComparison.OrdinalIgnoreCase))
+                || (serviceLocation is not null
+                    && string.Equals(normalizedTarget, serviceLocation, StringComparison.OrdinalIgnoreCase)));
+
+        bool isElevated = PipeSecurityHelper.IsCurrentProcessElevatedAdmin();
+        bool verifiedExistingSandvisor = (!isElevated || DirectoryAclHelper.IsOwnedByAdminOrSystem(installDir))
+            && ContainsVerifiedSandvisorInstallationMarkers(installDir);
+
+        if (!matchesRegistered && !verifiedExistingSandvisor)
+        {
+            throw new UnauthorizedAccessException(
+                $"Refusing to install into non-empty directory '{installDir}' because it does not contain an existing Sandvisor installation. Choose an empty dedicated subdirectory.");
+        }
+    }
+
     internal static string ResolveAndValidateUninstallDirectory(
         string requestedInstallDir,
         InstalledVersionInfo existingInstall,
-        string? registeredServiceInstallDir = null)
+        string? registeredServiceInstallDir = null,
+        IReadOnlyCollection<string>? additionalBlockedRoots = null)
     {
-        string normalized = ValidateInstallDirectory(requestedInstallDir);
+        string normalized = ValidateInstallDirectory(requestedInstallDir, additionalBlockedRoots);
         DirectoryAclHelper.EnsureNoNameSurrogateReparsePointsInAncestors(normalized);
         if (DirectoryAclHelper.IsDirectoryReparsePoint(normalized))
         {
@@ -2089,12 +2196,8 @@ internal sealed class InstallerEngine
                 $"Uninstall directory '{normalized}' cannot be a reparse point or symbolic link.");
         }
 
-        string? registeredLocation = !string.IsNullOrWhiteSpace(existingInstall.InstallLocation)
-            ? NormalizeComparableDirectory(existingInstall.InstallLocation)
-            : null;
-        string? serviceLocation = !string.IsNullOrWhiteSpace(registeredServiceInstallDir)
-            ? NormalizeComparableDirectory(registeredServiceInstallDir)
-            : null;
+        string? registeredLocation = TryNormalizeComparableDirectory(existingInstall.InstallLocation);
+        string? serviceLocation = TryNormalizeComparableDirectory(registeredServiceInstallDir);
 
         if (registeredLocation is not null || serviceLocation is not null)
         {
@@ -2152,15 +2255,13 @@ internal sealed class InstallerEngine
         }
 
         string? currentExe = Environment.ProcessPath;
+        SignerIdentity? setupSigner = null;
         BinarySignatureState setupSigState = !string.IsNullOrWhiteSpace(currentExe)
-            ? AuthenticodeVerifier.GetBinarySignatureState(currentExe)
+            ? AuthenticodeVerifier.GetBinarySignatureState(currentExe, out setupSigner)
             : BinarySignatureState.VerificationError;
         bool requireMatchingSignature = setupSigState != BinarySignatureState.ConfirmedUnsigned;
-        string? expectedThumbprint = requireMatchingSignature && !string.IsNullOrWhiteSpace(currentExe)
-            ? AuthenticodeVerifier.TryGetSignerThumbprint(currentExe)
-            : null;
 
-        if (requireMatchingSignature && string.IsNullOrWhiteSpace(expectedThumbprint))
+        if (requireMatchingSignature && (setupSigState != BinarySignatureState.VerifiedSigned || setupSigner is null))
         {
             return false;
         }
@@ -2176,8 +2277,12 @@ internal sealed class InstallerEngine
 
             if (requireMatchingSignature)
             {
-                string? candidateThumbprint = AuthenticodeVerifier.TryGetSignerThumbprint(candidate);
-                if (!string.Equals(candidateThumbprint, expectedThumbprint, StringComparison.OrdinalIgnoreCase))
+                BinarySignatureState candidateState = AuthenticodeVerifier.GetBinarySignatureState(
+                    candidate,
+                    out SignerIdentity? candidateSigner);
+                if (candidateState != BinarySignatureState.VerifiedSigned
+                    || candidateSigner is null
+                    || !AuthenticodeVerifier.IsMatchingPublisher(setupSigner!, candidateSigner))
                 {
                     continue;
                 }
@@ -2187,6 +2292,55 @@ internal sealed class InstallerEngine
         }
 
         return false;
+    }
+
+    private static async Task TerminateOrphanedSandvisorVmsBestEffortAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var vmCleanupCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            vmCleanupCts.CancelAfter(TimeSpan.FromSeconds(15));
+            var hcs = new HcsComputeManager();
+            IReadOnlyList<HcsComputeSystemSummary> vms = await hcs
+                .EnumerateSandvisorVmsAsync(vmCleanupCts.Token)
+                .ConfigureAwait(false);
+
+            for (int i = 0; i < vms.Count; i++)
+            {
+                string? vmId = vms[i].Id;
+                if (string.IsNullOrWhiteSpace(vmId))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    using SafeHcsSystemHandle handle = hcs.OpenVm(vmId);
+                    await hcs.TerminateVmAsync(handle, vmId, vmCleanupCts.Token).ConfigureAwait(false);
+                    SetupDiagnosticLog.Info($"Terminated orphaned Sandvisor VM '{vmId}' during uninstall.");
+                }
+                catch (Exception ex) when (ex is HcsOperationException
+                    or DllNotFoundException
+                    or EntryPointNotFoundException
+                    or BadImageFormatException
+                    or Win32Exception
+                    or UnauthorizedAccessException
+                    or OperationCanceledException)
+                {
+                    SetupDiagnosticLog.Warning($"Best-effort termination skipped for VM '{vmId}' during uninstall: {ex.Message}");
+                }
+            }
+        }
+        catch (Exception ex) when (ex is HcsOperationException
+            or DllNotFoundException
+            or EntryPointNotFoundException
+            or BadImageFormatException
+            or Win32Exception
+            or UnauthorizedAccessException
+            or OperationCanceledException)
+        {
+            SetupDiagnosticLog.Warning($"Best-effort orphan VM cleanup skipped during uninstall: {ex.Message}");
+        }
     }
 
     internal static string? TryGetRegisteredServiceInstallDirectory()
@@ -2239,6 +2393,29 @@ internal sealed class InstallerEngine
 
     private static string NormalizeComparableDirectory(string path) =>
         Path.GetFullPath(path.Trim().Trim('"')).TrimEnd('\\', '/');
+
+    private static string? TryNormalizeComparableDirectory(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return null;
+        }
+
+        string trimmed = path.Trim().Trim('"');
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            return null;
+        }
+
+        try
+        {
+            return Path.GetFullPath(trimmed).TrimEnd('\\', '/');
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
+    }
 
     public static bool ReadPersistedContextMenuPreference() =>
         ReadPersistedContextMenuPreference(ResolveEffectiveDataRoots(), ResolveTargetUserSidForState());
@@ -3685,6 +3862,10 @@ internal sealed class InstallerEngine
             ?? string.Empty;
 
         string normalizedTarget = installDir.Trim().TrimEnd('\\', '/');
+        if (normalizedTarget.IndexOfAny([';', '%', '"']) >= 0)
+        {
+            throw new ArgumentException("Install path cannot contain PATH delimiters or environment expansion characters.");
+        }
         string? normalizedPrevious = string.IsNullOrWhiteSpace(previousInstallDir)
             ? null
             : previousInstallDir.Trim().TrimEnd('\\', '/');
@@ -3938,12 +4119,17 @@ internal sealed class InstallerEngine
     internal static async Task<bool> DeleteDirectoryWithRetryAsync(
         string path,
         bool allowRebootFallback,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int retryDelayMs = 500,
+        Action<string>? scheduleRebootDelete = null)
     {
         if (!Directory.Exists(path) || DirectoryAclHelper.IsDirectoryReparsePoint(path))
         {
             return false;
         }
+
+        Action<string> scheduleDelete = scheduleRebootDelete
+            ?? (static target => _ = Kernel32.MoveFileExW(target, null, Kernel32.MOVEFILE_DELAY_UNTIL_REBOOT));
 
         var safeEnumOptions = new EnumerationOptions
         {
@@ -3952,6 +4138,7 @@ internal sealed class InstallerEngine
             IgnoreInaccessible = true,
         };
 
+        Exception? lastError = null;
         for (int attempt = 0; attempt < 10; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -3965,18 +4152,23 @@ internal sealed class InstallerEngine
             {
                 return false;
             }
-            catch (IOException) when (attempt < 9)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                await Task.Delay(500, cancellationToken).ConfigureAwait(false);
-            }
-            catch (UnauthorizedAccessException) when (attempt < 9)
-            {
-                await Task.Delay(500, cancellationToken).ConfigureAwait(false);
+                lastError = ex;
+                if (attempt < 9 && retryDelayMs > 0)
+                {
+                    await Task.Delay(retryDelayMs, cancellationToken).ConfigureAwait(false);
+                }
             }
         }
 
         if (!allowRebootFallback)
         {
+            if (lastError is not null)
+            {
+                ExceptionDispatchInfo.Capture(lastError).Throw();
+            }
+
             Directory.Delete(path, recursive: true);
             return false;
         }
@@ -3998,12 +4190,12 @@ internal sealed class InstallerEngine
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                _ = Kernel32.MoveFileExW(file, null, Kernel32.MOVEFILE_DELAY_UNTIL_REBOOT);
+                scheduleDelete(file);
                 usedRebootFallback = true;
             }
         }
 
-        usedRebootFallback |= DeleteOrScheduleSubdirectoriesForReboot(path);
+        usedRebootFallback |= DeleteOrScheduleSubdirectoriesForReboot(path, scheduleDelete);
 
         try
         {
@@ -4015,7 +4207,7 @@ internal sealed class InstallerEngine
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            _ = Kernel32.MoveFileExW(path, null, Kernel32.MOVEFILE_DELAY_UNTIL_REBOOT);
+            scheduleDelete(path);
             usedRebootFallback = true;
         }
 
@@ -4168,7 +4360,9 @@ internal sealed class InstallerEngine
                     }
                 }
 
-                DeleteOrScheduleSubdirectoriesForReboot(path);
+                _ = DeleteOrScheduleSubdirectoriesForReboot(
+                    path,
+                    static target => _ = Kernel32.MoveFileExW(target, null, Kernel32.MOVEFILE_DELAY_UNTIL_REBOOT));
 
                 try
                 {
@@ -4193,7 +4387,9 @@ internal sealed class InstallerEngine
         }
     }
 
-    private static bool DeleteOrScheduleSubdirectoriesForReboot(string rootPath)
+    private static bool DeleteOrScheduleSubdirectoriesForReboot(
+        string rootPath,
+        Action<string> scheduleRebootDelete)
     {
         if (DirectoryAclHelper.IsDirectoryReparsePoint(rootPath))
         {
@@ -4231,7 +4427,7 @@ internal sealed class InstallerEngine
             {
                 if (!DirectoryAclHelper.IsDirectoryReparsePoint(dir))
                 {
-                    _ = Kernel32.MoveFileExW(dir, null, Kernel32.MOVEFILE_DELAY_UNTIL_REBOOT);
+                    scheduleRebootDelete(dir);
                     scheduledAny = true;
                 }
             }

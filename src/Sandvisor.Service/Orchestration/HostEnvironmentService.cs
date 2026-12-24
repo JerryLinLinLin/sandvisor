@@ -332,6 +332,83 @@ internal static partial class HostEnvironmentService
                 LogOrphanCleanupWarning(logger, configStore.CacheDirectory, ex);
             }
         }
+
+        await SweepOrphanedTelemetryDatabasesBestEffortAsync(configStore, logger, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    internal static async Task SweepOrphanedTelemetryDatabasesBestEffortAsync(
+        SandvisorConfigStore configStore,
+        ILogger logger,
+        CancellationToken cancellationToken)
+    {
+        string telemetryDir = Path.Combine(configStore.DataRootPath, "telemetry");
+        if (!Directory.Exists(telemetryDir))
+        {
+            return;
+        }
+
+        HashSet<string>? knownSanitizedIds = null;
+        try
+        {
+            SandvisorStateDocument state = await configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+            if (!configStore.RecoveredFromCorruptState)
+            {
+                knownSanitizedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < state.Sandboxes.Count; i++)
+                {
+                    knownSanitizedIds.Add(SandboxTelemetryDatabase.SanitizeId(state.Sandboxes[i].Id));
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException)
+        {
+            LogOrphanCleanupWarning(logger, telemetryDir, ex);
+        }
+
+        try
+        {
+            foreach (string filePath in Directory.EnumerateFiles(telemetryDir, "*", SearchOption.TopDirectoryOnly))
+            {
+                string fileName = Path.GetFileName(filePath);
+                int dbMarkerIndex = fileName.IndexOf(".db", StringComparison.OrdinalIgnoreCase);
+                if (dbMarkerIndex <= 0)
+                {
+                    continue;
+                }
+
+                string sanitizedId = fileName[..dbMarkerIndex];
+                string remainder = fileName[(dbMarkerIndex + 3)..];
+                bool isTelemetryDbArtifact = remainder.Length == 0
+                    || string.Equals(remainder, "-wal", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(remainder, "-shm", StringComparison.OrdinalIgnoreCase)
+                    || remainder.StartsWith(".corrupt-", StringComparison.OrdinalIgnoreCase)
+                    || remainder.StartsWith(".bak-", StringComparison.OrdinalIgnoreCase);
+                if (!isTelemetryDbArtifact)
+                {
+                    continue;
+                }
+
+                // Ephemeral and template-maintenance sandboxes never survive service restart.
+                if (sanitizedId.StartsWith("eph-", StringComparison.OrdinalIgnoreCase)
+                    || sanitizedId.StartsWith("maint-", StringComparison.OrdinalIgnoreCase))
+                {
+                    TryDeleteFileBestEffort(filePath, logger);
+                    continue;
+                }
+
+                // Only sweep persistent orphan DBs when state.json loaded cleanly (no corruption recovery),
+                // and preserve .bak-* pre-migration backups belonging to existing persistent sandboxes.
+                if (knownSanitizedIds is not null && !knownSanitizedIds.Contains(sanitizedId))
+                {
+                    TryDeleteFileBestEffort(filePath, logger);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            LogOrphanCleanupWarning(logger, telemetryDir, ex);
+        }
     }
 
     private static void PruneStaleGpuDriverCachesBestEffort(

@@ -8790,6 +8790,319 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Assert.Equal(IpcErrorCodes.AccessDenied, reservedMaintResp.ErrorCode);
     }
 
+    [Fact]
+    public async Task Round3And4OrchestratorLocksQuotasAdmissionDynamicSharesTokenAndTeardownWorkEndToEnd()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await StartServiceStackAsync(ct);
+        await DisableWarmStandbyAsync(ct);
+
+        string currentSid = PipeSecurityHelper.GetCurrentUserSid();
+        var standardCaller = new CallerIdentityInfo(Environment.ProcessId, currentSid, IsElevatedAdmin: false);
+        var adminCaller = new CallerIdentityInfo(Environment.ProcessId, currentSid, IsElevatedAdmin: true);
+
+        // 1. R3-11: Ref-counted KeyedAsyncLock leaves 0 retained entries after 1,000 random unknown sandbox/template IDs
+        //    and acquires multi-ID sets in canonical sorted order without deadlock.
+        for (int i = 0; i < 1_000; i++)
+        {
+            string bogusId = $"sbx-ghost-{i:D4}";
+            IpcResponse stopResp = await _orchestrator!.HandleRequestAsync(
+                new IpcRequest($"r-ghost-{i}", IpcCommandNames.StopSandbox, SandboxId: bogusId),
+                standardCaller,
+                ct);
+            Assert.True(stopResp.Success);
+        }
+
+        Assert.Equal(0, _orchestrator!.RuntimeCoordinator.ActiveSandboxLockEntryCount);
+        Assert.Equal(0, _orchestrator.RuntimeCoordinator.ActiveTemplateLockEntryCount);
+
+        Task lockOrderA = Task.Run(async () =>
+        {
+            using IDisposable l = await _orchestrator.RuntimeCoordinator.AcquireSandboxLocksAsync(["sbx-z", "sbx-a", "sbx-z"], ct);
+            await Task.Delay(20, ct);
+        }, ct);
+        Task lockOrderB = Task.Run(async () =>
+        {
+            using IDisposable l = await _orchestrator.RuntimeCoordinator.AcquireSandboxLocksAsync(["sbx-a", "sbx-z"], ct);
+            await Task.Delay(20, ct);
+        }, ct);
+        await Task.WhenAll(lockOrderA, lockOrderB).WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.Equal(0, _orchestrator.RuntimeCoordinator.ActiveSandboxLockEntryCount);
+
+        // 2. R3-08 & R3-14: Profile field validation, clone/snapshot name validation, snapshot cap BEFORE .vmrs deletion,
+        //    and launch target count cap.
+        BaseImageRecord baseImg = await SeedBaseImageAsync("base-r3-quota", "Quota Base", ct);
+        SoftwareTemplateRecord template = await CreateTemplateViaPipeAsync("Quota Template", baseImg.Id, ct);
+
+        // CloneTemplate rejects invalid non-empty name.
+        IpcResponse badCloneResp = await _orchestrator.HandleRequestAsync(
+            new IpcRequest("r-bad-clone", IpcCommandNames.CloneTemplate, TemplateId: template.Id, Name: "Evil\nClone"),
+            adminCaller,
+            ct);
+        Assert.False(badCloneResp.Success);
+        Assert.Equal(IpcErrorCodes.InvalidArgument, badCloneResp.ErrorCode);
+
+        SandboxProfile baseProfile = new(
+            Id: "sbx-r3-valid",
+            Name: "Valid Box",
+            TemplateId: template.Id,
+            LifecycleMode: LifecycleMode.Persistent,
+            ActiveVhdxPath: string.Empty,
+            SavedStateFilePath: null,
+            Resources: new ResourceQuotaSettings(ProcessorCount: 2, MemoryLimitMb: 2048),
+            Gpu: new GpuSettings(GpuMode.Disabled),
+            Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            Redirection: new DeviceRedirectionSettings(),
+            SharedFolders: [],
+            Snapshots: [],
+            BorderAccentHex: "#0066CC",
+            PinnedOnHome: false,
+            CreatedAtUtc: DateTimeOffset.UtcNow,
+            LastUsedAtUtc: DateTimeOffset.UtcNow);
+
+        // Invalid BorderAccentHex rejected.
+        IpcResponse badColorResp = await _orchestrator.HandleRequestAsync(
+            new IpcRequest("r-bad-color", IpcCommandNames.UpsertSandbox, Profile: baseProfile with { BorderAccentHex = "not-a-color" }),
+            standardCaller,
+            ct);
+        Assert.False(badColorResp.Success);
+        Assert.Equal(IpcErrorCodes.InvalidArgument, badColorResp.ErrorCode);
+
+        // Oversized Gpu.DeviceInterfacePath rejected.
+        IpcResponse badGpuPathResp = await _orchestrator.HandleRequestAsync(
+            new IpcRequest("r-bad-gpu", IpcCommandNames.UpsertSandbox, Profile: baseProfile with { Gpu = new GpuSettings(GpuMode.SpecificDevice, new string('g', 600)) }),
+            standardCaller,
+            ct);
+        Assert.False(badGpuPathResp.Success);
+        Assert.Equal(IpcErrorCodes.InvalidArgument, badGpuPathResp.ErrorCode);
+
+        // Out-of-range Resources rejected.
+        IpcResponse badMemResp = await _orchestrator.HandleRequestAsync(
+            new IpcRequest("r-bad-mem", IpcCommandNames.UpsertSandbox, Profile: baseProfile with { Resources = new ResourceQuotaSettings(ProcessorCount: 2, MemoryLimitMb: 200_000) }),
+            standardCaller,
+            ct);
+        Assert.False(badMemResp.Success);
+        Assert.Equal(IpcErrorCodes.InvalidArgument, badMemResp.ErrorCode);
+
+        IpcResponse badCpuResp = await _orchestrator.HandleRequestAsync(
+            new IpcRequest("r-bad-cpu", IpcCommandNames.UpsertSandbox, Profile: baseProfile with { Resources = new ResourceQuotaSettings(ProcessorCount: 512, MemoryLimitMb: 2048) }),
+            standardCaller,
+            ct);
+        Assert.False(badCpuResp.Success);
+        Assert.Equal(IpcErrorCodes.InvalidArgument, badCpuResp.ErrorCode);
+
+        // SharedFolders empty HostPath and >64 count rejected.
+        IpcResponse emptyHostPathResp = await _orchestrator.HandleRequestAsync(
+            new IpcRequest("r-empty-sf", IpcCommandNames.UpsertSandbox, Profile: baseProfile with { SharedFolders = [new SharedFolderRule("sf-empty", "   ", string.Empty, true)] }),
+            standardCaller,
+            ct);
+        Assert.False(emptyHostPathResp.Success);
+        Assert.Equal(IpcErrorCodes.InvalidArgument, emptyHostPathResp.ErrorCode);
+
+        List<SharedFolderRule> tooManyFolders = [];
+        for (int i = 0; i < SandboxStorageCoordinator.MaxSharedFoldersPerSandbox + 1; i++)
+        {
+            tooManyFolders.Add(new SharedFolderRule($"sf-{i}", Path.Combine(_tempRoot, $"f-{i}"), string.Empty, true));
+        }
+
+        IpcResponse tooManySfResp = await _orchestrator.HandleRequestAsync(
+            new IpcRequest("r-many-sf", IpcCommandNames.UpsertSandbox, Profile: baseProfile with { SharedFolders = tooManyFolders }),
+            standardCaller,
+            ct);
+        Assert.False(tooManySfResp.Success);
+        Assert.Equal(IpcErrorCodes.InvalidArgument, tooManySfResp.ErrorCode);
+
+        // Create valid sandbox, seed 32 snapshots + a live .vmrs saved-state file, then attempt snapshot #33 ->
+        // MUST reject with PreconditionFailed WITHOUT deleting the .vmrs file!
+        SandboxProfile snapBox = await CreatePersistentSandboxViaPipeAsync("sbx-r3-snaps", "Snap Cap Box", template.Id, ct);
+        string savedVmrsPath = Path.Combine(_configStore.SandboxesDirectory, snapBox.Id, "saved-state.vmrs");
+        await File.WriteAllTextAsync(savedVmrsPath, "preserve-me", ct);
+        List<SnapshotRecord> maxSnapshots = [];
+        for (int i = 0; i < SandboxStorageCoordinator.MaxSnapshotsPerSandbox; i++)
+        {
+            maxSnapshots.Add(new SnapshotRecord($"snap-{i:D2}", $"S{i}", Path.Combine(_configStore.SnapshotsDirectory, snapBox.Id, $"s{i}.vhdx"), DateTimeOffset.UtcNow));
+        }
+
+        await _configStore.UpsertSandboxAsync(
+            snapBox with { Snapshots = maxSnapshots, SavedStateFilePath = savedVmrsPath, OwnerSid = currentSid },
+            ct);
+
+        IpcResponse badSnapNameResp = await _orchestrator.HandleRequestAsync(
+            new IpcRequest("r-bad-snapname", IpcCommandNames.CreateSnapshot, SandboxId: snapBox.Id, Name: "Bad\r\nSnap"),
+            standardCaller,
+            ct);
+        Assert.False(badSnapNameResp.Success);
+        Assert.Equal(IpcErrorCodes.InvalidArgument, badSnapNameResp.ErrorCode);
+        Assert.True(File.Exists(savedVmrsPath));
+
+        IpcResponse overSnapCapResp = await _orchestrator.HandleRequestAsync(
+            new IpcRequest("r-over-snapcap", IpcCommandNames.CreateSnapshot, SandboxId: snapBox.Id, Name: "Snapshot 33"),
+            standardCaller,
+            ct);
+        Assert.False(overSnapCapResp.Success);
+        Assert.Equal(IpcErrorCodes.PreconditionFailed, overSnapCapResp.ErrorCode);
+        Assert.True(File.Exists(savedVmrsPath), "Snapshot quota rejection must happen BEFORE deleting saved-state.vmrs.");
+
+        // 3. R3-08: Non-admin 64-sandbox profile quota enforced cleanly.
+        string quotaUserSid = "S-1-5-21-1000000001-2000000002-3000000003-2099";
+        var quotaCaller = new CallerIdentityInfo(Environment.ProcessId, quotaUserSid, IsElevatedAdmin: false);
+        for (int i = 0; i < SandboxStorageCoordinator.MaxSandboxesPerNonAdminUser; i++)
+        {
+            await _configStore.UpsertSandboxAsync(
+                baseProfile with { Id = $"sbx-q-{i:D2}", Name = $"Q{i}", OwnerSid = quotaUserSid },
+                ct);
+        }
+
+        IpcResponse overProfileQuotaResp = await _orchestrator.HandleRequestAsync(
+            new IpcRequest("r-over-sbcap", IpcCommandNames.UpsertSandbox, Profile: baseProfile with { Id = "sbx-q-over", Name = "Over Cap" }),
+            quotaCaller,
+            ct);
+        Assert.False(overProfileQuotaResp.Success);
+        Assert.Equal(IpcErrorCodes.PreconditionFailed, overProfileQuotaResp.ErrorCode);
+
+        // 4. R3-20: LaunchSandbox rejects > 64 targets with InvalidArgument.
+        List<string> tooManyTargets = [];
+        for (int i = 0; i < SandboxRuntimeCoordinator.MaxLaunchTargets + 1; i++)
+        {
+            tooManyTargets.Add(Path.Combine(_tempRoot, $"target-{i:D3}.txt"));
+        }
+
+        IpcResponse overTargetsResp = await _orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                "r-many-targets",
+                IpcCommandNames.LaunchSandbox,
+                Launch: new LaunchSandboxRequest(
+                    TargetPath: tooManyTargets[0],
+                    Arguments: null,
+                    LifecycleMode: LifecycleMode.Ephemeral,
+                    AdditionalTargetPaths: tooManyTargets.GetRange(1, tooManyTargets.Count - 1))),
+            standardCaller,
+            ct);
+        Assert.False(overTargetsResp.Success);
+        Assert.Equal(IpcErrorCodes.InvalidArgument, overTargetsResp.ErrorCode);
+
+        // 5. R4-07: Privilege-stripped Plan 9 token succeeds on verified caller primary token and keeps SIDs intact.
+        Assert.True(PipeSecurityHelper.TryOpenVerifiedCallerPrimaryToken(standardCaller, out SafeKernelHandle primaryToken));
+        using (primaryToken)
+        {
+            Assert.True(PipeSecurityHelper.TryCreatePrivilegeStrippedPlan9Token(primaryToken, out SafeKernelHandle strippedToken));
+            using (strippedToken)
+            {
+                Assert.False(strippedToken.IsInvalid);
+                Assert.False(strippedToken.IsClosed);
+            }
+        }
+
+        // 6. R3-14: Concurrent VM admission ledger enforces non-admin 8-running cap & non-overcommit host RAM reserve.
+        _orchestrator.RuntimeCoordinator.TotalHostMemoryMbOverride = static () => 8192; // 8 GiB host -> 6 GiB non-overcommit budget
+        try
+        {
+            const string AdmissionUserSid = "S-1-5-21-1000000001-2000000002-3000000003-2900";
+            var overcommitRes = new ResourceQuotaSettings(ProcessorCount: 2, MemoryLimitMb: 2048, AllowMemoryOvercommit: true);
+            for (int i = 0; i < SandboxRuntimeCoordinator.MaxConcurrentRunningSandboxesPerNonAdminUser; i++)
+            {
+                Assert.True(_orchestrator.RuntimeCoordinator.TryReserveVmAdmission(
+                    $"eph-adm-{i}",
+                    AdmissionUserSid,
+                    isAdminCaller: false,
+                    isTemplateMaintenance: false,
+                    overcommitRes,
+                    out _));
+            }
+
+            // 9th concurrent sandbox for same non-admin user MUST be rejected.
+            Assert.False(_orchestrator.RuntimeCoordinator.TryReserveVmAdmission(
+                "eph-adm-over",
+                AdmissionUserSid,
+                isAdminCaller: false,
+                isTemplateMaintenance: false,
+                overcommitRes,
+                out string? concurrencyErr));
+            Assert.False(string.IsNullOrWhiteSpace(concurrencyErr));
+
+            // Non-overcommit RAM cap: 4096 MB succeeds (<= 6144 MB budget), second 4096 MB rejected (> 6144 MB budget).
+            var pinnedMemRes = new ResourceQuotaSettings(ProcessorCount: 2, MemoryLimitMb: 4096, AllowMemoryOvercommit: false);
+            Assert.True(_orchestrator.RuntimeCoordinator.TryReserveVmAdmission(
+                "eph-mem-1",
+                currentSid,
+                isAdminCaller: true,
+                isTemplateMaintenance: false,
+                pinnedMemRes,
+                out _));
+            Assert.False(_orchestrator.RuntimeCoordinator.TryReserveVmAdmission(
+                "eph-mem-2",
+                currentSid,
+                isAdminCaller: true,
+                isTemplateMaintenance: false,
+                pinnedMemRes,
+                out string? memErr));
+            Assert.False(string.IsNullOrWhiteSpace(memErr));
+
+            for (int i = 0; i < SandboxRuntimeCoordinator.MaxConcurrentRunningSandboxesPerNonAdminUser; i++)
+            {
+                _orchestrator.RuntimeCoordinator.ReleaseVmAdmission($"eph-adm-{i}");
+            }
+
+            _orchestrator.RuntimeCoordinator.ReleaseVmAdmission("eph-mem-1");
+            Assert.Equal(0, _orchestrator.RuntimeCoordinator.ActiveVmAdmissionCount);
+        }
+        finally
+        {
+            _orchestrator.RuntimeCoordinator.TotalHostMemoryMbOverride = null;
+        }
+
+        // 7. R3-21 & R4-09: CleanupExitedSessionAsync unregisters VM session key, releases admission ledger,
+        //    and tears down cleanly even on unexpected VM exit.
+        Guid testVmGuid = Guid.NewGuid();
+        byte[] testSessionKey = HvSocketChannelAuth.CreateSessionKey();
+        _orchestrator.RuntimeCoordinator.GuestControlClient.RegisterVmSessionKey(testVmGuid, testSessionKey);
+        Assert.True(_orchestrator.RuntimeCoordinator.GuestControlClient.HasVmSessionKey(testVmGuid));
+        Assert.True(_orchestrator.RuntimeCoordinator.TryReserveVmAdmission(
+            "eph-teardown-r321",
+            currentSid,
+            isAdminCaller: false,
+            isTemplateMaintenance: false,
+            new ResourceQuotaSettings(),
+            out _));
+
+        using var dummySystem = new SafeHcsSystemHandle();
+        await using var dummyTunnel = new LoopbackHvSocketTunnel(
+            static _ => Task.FromResult<Stream>(Stream.Null),
+            allowedProcessIds: [Environment.ProcessId]);
+        var syntheticSession = new ActiveSandboxSession(
+            sandboxId: "eph-teardown-r321",
+            computeSystemId: testVmGuid.ToString("D"),
+            runtimeVmId: testVmGuid,
+            name: "Teardown Box",
+            templateId: template.Id,
+            lifecycleMode: LifecycleMode.Ephemeral,
+            vhdxPath: Path.Combine(_tempRoot, "teardown.vhdx"),
+            vmgsPath: Path.Combine(_tempRoot, "teardown.vmgs"),
+            systemHandle: dummySystem,
+            rdpTunnel: dummyTunnel,
+            networkEndpoint: null,
+            effectiveNetwork: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            borderAccentHex: "#0066CC",
+            guestUsername: "admin",
+            protectedPasswordBase64: string.Empty,
+            ownerSid: currentSid,
+            isTemplateMaintenance: false,
+            maintenanceTemplateId: null,
+            hasPlan9Device: false,
+            canSaveVmState: false,
+            initialProfileMounts: null,
+            initialExtraShares: null,
+            initialState: SandboxInstanceState.Running,
+            startedAtUtc: DateTimeOffset.UtcNow);
+        _orchestrator.RuntimeCoordinator.RegisterRunningSessionInternal(syntheticSession);
+
+        await _orchestrator.RuntimeCoordinator.CleanupExitedSessionAsync(syntheticSession, ct);
+        Assert.False(_orchestrator.RuntimeCoordinator.IsRunning("eph-teardown-r321"));
+        Assert.False(_orchestrator.RuntimeCoordinator.GuestControlClient.HasVmSessionKey(testVmGuid));
+        Assert.Equal(0, _orchestrator.RuntimeCoordinator.ActiveSandboxLockEntryCount);
+        Assert.Equal(0, _orchestrator.RuntimeCoordinator.ActiveVmAdmissionCount);
+    }
+
     [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "StageTemplateGuestEnvironmentToRootAsync")]
     private static extern Task<StagedTemplateGuestEnvironment> InvokeStageTemplateGuestEnvironmentToRootAsync(
         BaseImageBuilder? target,

@@ -126,8 +126,9 @@ public sealed class HcsComputeManager
         ArgumentNullException.ThrowIfNull(profile);
         ArgumentException.ThrowIfNullOrWhiteSpace(vhdxPath);
 
+        const ulong maxMemoryMb = 65536UL;
         ulong memoryMb = profile.Resources.MemoryLimitMb > 0
-            ? Math.Max(MinimumMemoryMb, (ulong)profile.Resources.MemoryLimitMb)
+            ? Math.Clamp((ulong)profile.Resources.MemoryLimitMb, MinimumMemoryMb, maxMemoryMb)
             : MinimumMemoryMb;
 
         // Omit legacy v2.0 Backing and manual MMIO overrides: on Gen 2 UEFI VMs, HCS automatically

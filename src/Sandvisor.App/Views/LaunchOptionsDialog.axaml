@@ -269,14 +269,20 @@
                                               VerticalAlignment="Center"
                                               IsVisible="{Binding !HasShellIcon}" />
                           </Panel>
-                          <TextBlock Grid.Column="1"
-                                     Text="{Binding DisplayName}"
-                                     ToolTip.Tip="{Binding HostPath}"
-                                     FontSize="12.5"
-                                     FontWeight="Medium"
-                                     TextTrimming="CharacterEllipsis"
-                                     VerticalAlignment="Center"
-                                     Margin="0,0,8,0" />
+                          <StackPanel Grid.Column="1"
+                                      Spacing="1"
+                                      VerticalAlignment="Center"
+                                      Margin="0,0,8,0"
+                                      ToolTip.Tip="{Binding HostPath}">
+                            <TextBlock Text="{Binding DisplayName}"
+                                       FontSize="12.5"
+                                       FontWeight="Medium"
+                                       TextTrimming="CharacterEllipsis" />
+                            <TextBlock Text="{Binding ParentDirectoryDisplay}"
+                                       FontSize="11"
+                                       Foreground="{DynamicResource InkMutedBrush}"
+                                       TextTrimming="PrefixCharacterEllipsis" />
+                          </StackPanel>
                           <Border Grid.Column="2"
                                   Background="Transparent"
                                   Padding="3"

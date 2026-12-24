@@ -1889,12 +1889,47 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        await HandleDroppedPathsAsync([path], targetSandboxId, cancellationToken);
+        await HandleDroppedPathsAsync([path], targetSandboxId, cancellationToken: cancellationToken);
+    }
+
+    internal const int MaxIntakePathCount = 64;
+    private const int MaxIntakeScannedLines = 512;
+    private const int MaxIntakeLineLength = 4096;
+
+    internal static void ParseBoundedPathLines(string text, List<string> destination, HashSet<string>? seen = null)
+    {
+        int scannedLines = 0;
+        foreach (ReadOnlySpan<char> rawLine in text.AsSpan().EnumerateLines())
+        {
+            if (++scannedLines > MaxIntakeScannedLines || destination.Count >= MaxIntakePathCount)
+            {
+                break;
+            }
+
+            ReadOnlySpan<char> trimmed = rawLine.Trim();
+            if (trimmed.IsEmpty || trimmed.Length > MaxIntakeLineLength)
+            {
+                continue;
+            }
+
+            ReadOnlySpan<char> unquoted = trimmed.Trim('"').Trim();
+            if (unquoted.IsEmpty)
+            {
+                continue;
+            }
+
+            string candidate = unquoted.ToString();
+            if (seen is null || seen.Add(candidate))
+            {
+                destination.Add(candidate);
+            }
+        }
     }
 
     public async Task HandleDroppedPathsAsync(
         IReadOnlyList<string> paths,
         string? targetSandboxId = null,
+        bool requireConfirmationDialog = false,
         CancellationToken cancellationToken = default)
     {
         await HandleDroppedPathsCoreAsync(
@@ -1902,6 +1937,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             targetSandboxId,
             lifecycleOverride: null,
             deliveryModeOverride: null,
+            requireConfirmationDialog,
             cancellationToken);
     }
 
@@ -1910,7 +1946,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         string? targetSandboxId,
         LifecycleMode? lifecycleOverride,
         FileDeliveryMode? deliveryModeOverride,
-        CancellationToken cancellationToken)
+        bool requireConfirmationDialog = false,
+        CancellationToken cancellationToken = default)
     {
         if (paths is null || paths.Count == 0)
         {
@@ -1989,13 +2026,20 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         // Ironclad UI rule: Read-Write selected on Home ALWAYS opens LaunchOptionsDialog for explicit confirmation
         // and immediately resets Home's selector back to Auto so RW is strictly one-shot.
-        if (!deliveryModeOverride.HasValue && effectiveDelivery == FileDeliveryMode.MapReadWrite)
+        // Clipboard pastes and plain-text drops ALSO open LaunchOptionsDialog so invisible or
+        // guest-tainted clipboard content can never silently deliver host files into a sandbox.
+        bool isOneShotReadWrite = !deliveryModeOverride.HasValue && effectiveDelivery == FileDeliveryMode.MapReadWrite;
+        if (isOneShotReadWrite)
         {
             SelectedHomeFileDeliveryMode = FileDeliveryMode.Auto;
+        }
+
+        if (isOneShotReadWrite || requireConfirmationDialog)
+        {
             OpenLaunchOptionsDialog(
                 normalizedPaths,
                 lifecycleOverride: lifecycleOverride,
-                deliveryOverride: FileDeliveryMode.MapReadWrite,
+                deliveryOverride: effectiveDelivery,
                 initialExistingSandboxId: effectiveTargetId);
             return;
         }
@@ -2052,7 +2096,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         if (clipboardFiles is not null && clipboardFiles.Count > 0)
         {
             List<string> validFiles = [];
-            for (int i = 0; i < clipboardFiles.Count; i++)
+            for (int i = 0; i < clipboardFiles.Count && validFiles.Count < MaxIntakePathCount; i++)
             {
                 if (!string.IsNullOrWhiteSpace(clipboardFiles[i]))
                 {
@@ -2062,27 +2106,28 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
             if (validFiles.Count > 0)
             {
-                await HandleDroppedPathsAsync(validFiles, targetSandboxId: null, cancellationToken);
+                await HandleDroppedPathsAsync(
+                    validFiles,
+                    targetSandboxId: null,
+                    requireConfirmationDialog: true,
+                    cancellationToken: cancellationToken);
                 return;
             }
         }
 
         if (!string.IsNullOrWhiteSpace(clipboardText))
         {
-            string[] lines = clipboardText.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
             List<string> parsedPaths = [];
-            for (int i = 0; i < lines.Length; i++)
-            {
-                string candidate = lines[i].Trim().Trim('"');
-                if (!string.IsNullOrWhiteSpace(candidate))
-                {
-                    parsedPaths.Add(candidate);
-                }
-            }
+            HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+            ParseBoundedPathLines(clipboardText, parsedPaths, seen);
 
             if (parsedPaths.Count > 0)
             {
-                await HandleDroppedPathsAsync(parsedPaths, targetSandboxId: null, cancellationToken);
+                await HandleDroppedPathsAsync(
+                    parsedPaths,
+                    targetSandboxId: null,
+                    requireConfirmationDialog: true,
+                    cancellationToken: cancellationToken);
                 return;
             }
         }
@@ -4317,7 +4362,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     targetSandboxId: null,
                     lifecycleOverride: LifecycleMode.Ephemeral,
                     deliveryModeOverride: FileDeliveryMode.Auto,
-                    cancellationToken);
+                    cancellationToken: cancellationToken);
                 break;
 
             case ActivationBatchKind.RunPersistent:
@@ -4326,7 +4371,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     targetSandboxId: null,
                     lifecycleOverride: LifecycleMode.Persistent,
                     deliveryModeOverride: FileDeliveryMode.Auto,
-                    cancellationToken);
+                    cancellationToken: cancellationToken);
                 break;
 
             case ActivationBatchKind.RunMapReadOnly:
@@ -4335,7 +4380,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     targetSandboxId: null,
                     lifecycleOverride: LifecycleMode.Ephemeral,
                     deliveryModeOverride: FileDeliveryMode.MapReadOnly,
-                    cancellationToken);
+                    cancellationToken: cancellationToken);
                 break;
 
             case ActivationBatchKind.RunCopyEphemeral:
@@ -4344,7 +4389,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     targetSandboxId: null,
                     lifecycleOverride: LifecycleMode.Ephemeral,
                     deliveryModeOverride: FileDeliveryMode.Copy,
-                    cancellationToken);
+                    cancellationToken: cancellationToken);
                 break;
 
             case ActivationBatchKind.Choose:

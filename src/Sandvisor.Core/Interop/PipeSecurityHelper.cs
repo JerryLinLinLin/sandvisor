@@ -541,6 +541,99 @@ public static class PipeSecurityHelper
         }
     }
 
+    /// <summary>
+    /// Creates a privilege-stripped copy of a verified caller primary token using
+    /// <c>CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)</c> for HCS Plan 9 folder shares.
+    /// Keeps all user/group SIDs and <c>SeChangeNotifyPrivilege</c> intact for normal DACL access
+    /// while removing elevated privileges such as <c>SeCreateSymbolicLinkPrivilege</c>,
+    /// <c>SeBackupPrivilege</c>, and <c>SeRestorePrivilege</c>.
+    /// </summary>
+    public static bool TryCreatePrivilegeStrippedPlan9Token(
+        SafeKernelHandle primaryToken,
+        out SafeKernelHandle strippedToken)
+    {
+        ArgumentNullException.ThrowIfNull(primaryToken);
+
+        strippedToken = new SafeKernelHandle(nint.Zero, ownsHandle: false);
+        if (primaryToken.IsInvalid || primaryToken.IsClosed)
+        {
+            return false;
+        }
+
+        bool addedRef = false;
+        try
+        {
+            primaryToken.DangerousAddRef(ref addedRef);
+            if (!PipeSecurityNative.CreateRestrictedToken(
+                    primaryToken.DangerousGetHandle(),
+                    PipeSecurityNative.DisableMaxPrivilege,
+                    disableSidCount: 0,
+                    sidsToDisable: nint.Zero,
+                    deletePrivilegeCount: 0,
+                    privilegesToDelete: nint.Zero,
+                    restrictedSidCount: 0,
+                    sidsToRestrict: nint.Zero,
+                    out SafeKernelHandle created)
+                || created.IsInvalid)
+            {
+                created.Dispose();
+                return false;
+            }
+
+            strippedToken = created;
+            return true;
+        }
+        finally
+        {
+            if (addedRef)
+            {
+                primaryToken.DangerousRelease();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Synchronously checks whether a Windows <see cref="NamedPipeServerStream"/> client end is still
+    /// connected via <c>NtQueryInformationFile(FilePipeLocalInformation)</c>. Unlike <c>PeekNamedPipe</c>,
+    /// this detects client disconnects immediately even when unread bytes remain buffered in NPFS.
+    /// </summary>
+    public static unsafe bool IsNamedPipeServerConnected(NamedPipeServerStream pipeServer)
+    {
+        ArgumentNullException.ThrowIfNull(pipeServer);
+
+        SafePipeHandle? handle = null;
+        bool addedRef = false;
+        try
+        {
+            handle = pipeServer.SafePipeHandle;
+            if (handle.IsInvalid || handle.IsClosed)
+            {
+                return false;
+            }
+
+            handle.DangerousAddRef(ref addedRef);
+            FILE_PIPE_LOCAL_INFORMATION info = default;
+            int status = PipeSecurityNative.NtQueryInformationFile(
+                handle.DangerousGetHandle(),
+                out IO_STATUS_BLOCK _,
+                &info,
+                (uint)sizeof(FILE_PIPE_LOCAL_INFORMATION),
+                PipeSecurityNative.FilePipeLocalInformationClass);
+            return status == 0 && info.NamedPipeState == PipeSecurityNative.FilePipeConnectedState;
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+        {
+            return false;
+        }
+        finally
+        {
+            if (addedRef && handle is not null)
+            {
+                handle.DangerousRelease();
+            }
+        }
+    }
+
     public static string? TryResolveCallerDesktopDirectory(CallerIdentityInfo caller)
     {
         return TryResolveCallerKnownFolder(caller, s_folderIdDesktop, Environment.SpecialFolder.DesktopDirectory);
@@ -836,9 +929,12 @@ public static class PipeSecurityHelper
         ArgumentException.ThrowIfNullOrWhiteSpace(rawPath);
 
         string trimmed = rawPath.Trim();
-        if (trimmed.Contains('\0', StringComparison.Ordinal))
+        for (int i = 0; i < trimmed.Length; i++)
         {
-            throw new ArgumentException("Host path contains an embedded null character.", nameof(rawPath));
+            if (trimmed[i] < 0x20)
+            {
+                throw new ArgumentException("Host path contains an invalid control character.", nameof(rawPath));
+            }
         }
 
         if (trimmed.StartsWith(@"\\", StringComparison.Ordinal)
@@ -2717,6 +2813,28 @@ internal struct FILE_ATTRIBUTE_TAG_INFO
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal struct IO_STATUS_BLOCK
+{
+    public nint StatusOrPointer;
+    public nuint Information;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct FILE_PIPE_LOCAL_INFORMATION
+{
+    public uint NamedPipeType;
+    public uint NamedPipeConfiguration;
+    public uint MaximumInstances;
+    public uint CurrentInstances;
+    public uint InboundQuota;
+    public uint ReadDataAvailable;
+    public uint OutboundQuota;
+    public uint WriteQuotaAvailable;
+    public uint NamedPipeState;
+    public uint NamedPipeEnd;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal struct FILE_RENAME_INFO_LAYOUT
 {
     public uint ReplaceIfExists;
@@ -2777,9 +2895,37 @@ internal static partial class PipeSecurityNative
     internal const int ErrorInsufficientBuffer = 122;
     internal const int ErrorAlreadyExists = 183;
 
+    internal const uint DisableMaxPrivilege = 0x00000001u;
+    internal const uint FilePipeLocalInformationClass = 24u;
+    internal const uint FilePipeConnectedState = 3u;
+
     private const string Kernel32Dll = "kernel32.dll";
     private const string Advapi32Dll = "advapi32.dll";
     private const string Shell32Dll = "shell32.dll";
+    private const string NtdllDll = "ntdll.dll";
+
+    [LibraryImport(Advapi32Dll, EntryPoint = "CreateRestrictedToken", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool CreateRestrictedToken(
+        nint existingTokenHandle,
+        uint flags,
+        uint disableSidCount,
+        nint sidsToDisable,
+        uint deletePrivilegeCount,
+        nint privilegesToDelete,
+        uint restrictedSidCount,
+        nint sidsToRestrict,
+        out SafeKernelHandle newTokenHandle);
+
+    [LibraryImport(NtdllDll, EntryPoint = "NtQueryInformationFile")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static unsafe partial int NtQueryInformationFile(
+        nint fileHandle,
+        out IO_STATUS_BLOCK ioStatusBlock,
+        void* fileInformation,
+        uint length,
+        uint fileInformationClass);
 
     [LibraryImport(Kernel32Dll, EntryPoint = "GetNamedPipeClientProcessId", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

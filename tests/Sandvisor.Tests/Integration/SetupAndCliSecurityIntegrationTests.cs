@@ -2235,7 +2235,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         // ValidateInstallDirectory rejects UNC, Win32 device paths, and shared OS roots.
         foreach (string unsafeInstallPath in new[] { @"\\attacker\share\Sandvisor", @"\\.\C:\Sandvisor", @"C:\ProgramData", @"C:\Users" })
         {
-            Assert.Throws<ArgumentException>(() => InvokeUnwrapping(validateInstallDirMethod, [unsafeInstallPath]));
+            Assert.Throws<ArgumentException>(() => InvokeUnwrapping(validateInstallDirMethod, [unsafeInstallPath, null]));
         }
 
         string registeredInstallDir = @"C:\Program Files\Sandvisor";
@@ -2248,11 +2248,11 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
 
         Assert.Throws<UnauthorizedAccessException>(() => InvokeUnwrapping(
             validateUninstallDirMethod,
-            [victimDir, registeredInstall, null]));
+            [victimDir, registeredInstall, null, null]));
 
         string validatedMatch = (string)InvokeUnwrapping(
             validateUninstallDirMethod,
-            [registeredInstallDir, registeredInstall, null])!;
+            [registeredInstallDir, registeredInstall, null, null])!;
         Assert.Equal(registeredInstallDir, validatedMatch, StringComparer.OrdinalIgnoreCase);
 
         object notInstalled = Activator.CreateInstance(
@@ -2260,10 +2260,10 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
             [false, null, null, false])!;
         Assert.Throws<UnauthorizedAccessException>(() => InvokeUnwrapping(
             validateUninstallDirMethod,
-            [victimDir, notInstalled, null]));
+            [victimDir, notInstalled, null, null]));
         Assert.Throws<ArgumentException>(() => InvokeUnwrapping(
             validateUninstallDirMethod,
-            [@"C:\ProgramData", notInstalled, null]));
+            [@"C:\ProgramData", notInstalled, null, null]));
 
         // 3. F-18: Per-user ModernContextMenuInstalled=false must NOT flip machine-wide preference.
         string multiUserStateDir = Path.Combine(_tempRoot, "f18-state");
@@ -2329,6 +2329,245 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         Assert.DoesNotContain("PWNED", sanitizedDisplay, StringComparison.Ordinal);
         Assert.Contains("Evilgpj.exe", sanitizedDisplay, StringComparison.Ordinal);
         Assert.Contains("中文テスト", sanitizedDisplay, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Round3InstallerPathGuardsStagingNonEmptyCheckRebootFallbackAndConfigStoreDataRootWorkEndToEnd()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Assembly setupAssembly = s_setupAssembly.Value;
+        Type installerEngineType = setupAssembly.GetType("Sandvisor.Setup.Engine.InstallerEngine", throwOnError: true)!;
+        Type installRequestType = setupAssembly.GetType("Sandvisor.Setup.Engine.InstallRequest", throwOnError: true)!;
+
+        MethodInfo validateInstallDirMethod = installerEngineType.GetMethod(
+            "ValidateInstallDirectory",
+            BindingFlags.Public | BindingFlags.Static)!;
+        MethodInfo deleteWithRetryMethod = installerEngineType.GetMethod(
+            "DeleteDirectoryWithRetryAsync",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        Assert.NotNull(validateInstallDirMethod);
+        Assert.NotNull(deleteWithRetryMethod);
+
+        // 1. R3-01, R3-02, R3-03: ValidateInstallDirectory rejects PATH-poisoning chars (;, %), wildcards, quotes,
+        //    control chars, ADS, drive-relative paths, OS/ProgramData subtrees, exact Users, and DataRoot overlaps.
+        string customDataRoot = Path.Combine(_tempRoot, "CustomDataRoot");
+        string[] blockedInstallDirs =
+        [
+            @"C:\Program Files\Sandvisor;C:\Evil",
+            @"C:\Program Files\%TEMP%\Sandvisor",
+            "C:\\Program Files\\Sand\"visor",
+            "C:\\Program Files\\Sand\nvisor",
+            @"C:\Program Files\Sand*visor",
+            @"C:\Program Files\Sand?visor",
+            @"C:\Program Files\Sandvisor:ads",
+            @"C:RelativeSandvisor",
+            @"C:\Windows\Sandvisor",
+            @"C:\ProgramData\SandvisorApp",
+            @"C:\Users",
+            SandvisorConstants.DefaultDataRoot,
+            Path.Combine(SandvisorConstants.DefaultDataRoot, "bin"),
+            SandvisorConstants.DefaultUpdatesStagingRoot,
+            Path.Combine(customDataRoot, "nested"),
+        ];
+
+        foreach (string badDir in blockedInstallDirs)
+        {
+            Assert.Throws<ArgumentException>(() => InvokeUnwrapping(validateInstallDirMethod, [badDir, new[] { customDataRoot }]));
+        }
+
+        // ResolveEffectiveDataRoots reads custom dataRootPath from state.json so ValidateInstallDirectory blocks overlaps.
+        string fakeDefaultDataRoot = Path.Combine(_tempRoot, "fake-default-data-root");
+        Directory.CreateDirectory(fakeDefaultDataRoot);
+        await File.WriteAllTextAsync(
+            Path.Combine(fakeDefaultDataRoot, SandvisorConfigStore.StateFileName),
+            JsonSerializer.Serialize(
+                new SandvisorStateDocument(
+                    SchemaVersion: SandvisorConfigStore.CurrentSchemaVersion,
+                    Settings: new SandvisorGlobalSettings(DataRootPath: customDataRoot),
+                    BaseImages: [],
+                    Templates: [],
+                    Sandboxes: []),
+                SandvisorStateJsonContext.Default.SandvisorStateDocument),
+            ct);
+        MethodInfo resolveRootsMethod = installerEngineType.GetMethod(
+            "ResolveEffectiveDataRoots",
+            BindingFlags.NonPublic | BindingFlags.Static,
+            binder: null,
+            types: [typeof(string), typeof(string)],
+            modifiers: null)!;
+        IReadOnlyList<string> effectiveRoots = (IReadOnlyList<string>)InvokeUnwrapping(
+            resolveRootsMethod,
+            [fakeDefaultDataRoot, null])!;
+        Assert.Contains(customDataRoot, effectiveRoots, StringComparer.OrdinalIgnoreCase);
+        Assert.Throws<ArgumentException>(() => InvokeUnwrapping(
+            validateInstallDirMethod,
+            [Path.Combine(customDataRoot, "bin"), effectiveRoots]));
+
+        // UpdateCoordinator.BuildSetupUpdateArguments also strips ; and % install directories.
+        Assert.DoesNotContain("--dir", Sandvisor.Core.Updates.UpdateCoordinator.BuildSetupUpdateArguments(100, @"C:\Sandvisor;C:\Evil", "en-US", "dark", true), StringComparison.Ordinal);
+        Assert.DoesNotContain("--dir", Sandvisor.Core.Updates.UpdateCoordinator.BuildSetupUpdateArguments(100, @"C:\%TEMP%\Sandvisor", "en-US", "dark", true), StringComparison.Ordinal);
+
+        // 2. R3-01: Non-empty foreign install target guard refuses foreign/decoy directories before ACL mutation
+        //    while allowing empty directories, registered install locations, and signature-verified Sandvisor markers.
+        Type installedInfoType = setupAssembly.GetType("Sandvisor.Setup.Engine.InstalledVersionInfo", throwOnError: true)!;
+        MethodInfo validateTargetNotForeignMethod = installerEngineType.GetMethod(
+            "ValidateInstallTargetDirectoryNotForeignNonEmpty",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        Assert.NotNull(validateTargetNotForeignMethod);
+
+        object notInstalledInfo = Activator.CreateInstance(installedInfoType, [false, null, null, false])!;
+
+        // (a) Foreign non-empty directory rejected with explicit non-empty error message.
+        string nonEmptyForeignDir = Path.Combine(_tempRoot, "foreign-app");
+        Directory.CreateDirectory(nonEmptyForeignDir);
+        string foreignFile = Path.Combine(nonEmptyForeignDir, "important.dat");
+        await File.WriteAllTextAsync(foreignFile, "do-not-touch", ct);
+
+        UnauthorizedAccessException foreignEx = Assert.Throws<UnauthorizedAccessException>(() =>
+            InvokeUnwrapping(validateTargetNotForeignMethod, [nonEmptyForeignDir, notInstalledInfo, null]));
+        Assert.Contains("non-empty directory", foreignEx.Message, StringComparison.OrdinalIgnoreCase);
+
+        // (b) Unsigned decoy Sandvisor.App.exe in unregistered non-empty directory is also rejected under signed runner.
+        string decoyMarkerDir = Path.Combine(_tempRoot, "decoy-marker-app");
+        Directory.CreateDirectory(decoyMarkerDir);
+        await File.WriteAllTextAsync(Path.Combine(decoyMarkerDir, "Sandvisor.App.exe"), "decoy-unsigned", ct);
+        if (!string.IsNullOrWhiteSpace(Environment.ProcessPath)
+            && AuthenticodeVerifier.GetBinarySignatureState(Environment.ProcessPath, out SignerIdentity? _) == BinarySignatureState.VerifiedSigned)
+        {
+            UnauthorizedAccessException decoyEx = Assert.Throws<UnauthorizedAccessException>(() =>
+                InvokeUnwrapping(validateTargetNotForeignMethod, [decoyMarkerDir, notInstalledInfo, null]));
+            Assert.Contains("non-empty directory", decoyEx.Message, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // (c) Empty target directory passes cleanly.
+        string emptyTargetDir = Path.Combine(_tempRoot, "empty-install-target");
+        Directory.CreateDirectory(emptyTargetDir);
+        _ = InvokeUnwrapping(validateTargetNotForeignMethod, [emptyTargetDir, notInstalledInfo, null]);
+
+        // (d) Pre-existing non-empty directory matching registered InstallLocation passes cleanly;
+        //     malformed registered InstallLocation fails closed and still rejects foreign non-empty directory.
+        object matchingRegisteredInfo = Activator.CreateInstance(
+            installedInfoType,
+            [true, "1.5.2", nonEmptyForeignDir, true])!;
+        _ = InvokeUnwrapping(validateTargetNotForeignMethod, [nonEmptyForeignDir, matchingRegisteredInfo, null]);
+
+        object malformedRegisteredInfo = Activator.CreateInstance(
+            installedInfoType,
+            [true, "1.5.2", "\"\"", true])!;
+        UnauthorizedAccessException malformedEx = Assert.Throws<UnauthorizedAccessException>(() =>
+            InvokeUnwrapping(validateTargetNotForeignMethod, [nonEmptyForeignDir, malformedRegisteredInfo, null]));
+        Assert.Contains("non-empty directory", malformedEx.Message, StringComparison.OrdinalIgnoreCase);
+
+        // (e) Pre-existing non-empty directory with matching-publisher signed marker passes cleanly (non-elevated or admin-owned).
+        if (!string.IsNullOrWhiteSpace(Environment.ProcessPath)
+            && File.Exists(Environment.ProcessPath)
+            && !PipeSecurityHelper.IsCurrentProcessElevatedAdmin())
+        {
+            string verifiedMarkerDir = Path.Combine(_tempRoot, "verified-marker-app");
+            Directory.CreateDirectory(verifiedMarkerDir);
+            File.Copy(Environment.ProcessPath, Path.Combine(verifiedMarkerDir, "Sandvisor.App.exe"), overwrite: true);
+            _ = InvokeUnwrapping(validateTargetNotForeignMethod, [verifiedMarkerDir, notInstalledInfo, null]);
+        }
+
+        // (f) Full InstallAsync call also refuses foreign target under untrusted ancestor without mutating files.
+        string fakePayloadDir = Path.Combine(_tempRoot, "fake-payload");
+        Directory.CreateDirectory(fakePayloadDir);
+        object engine = Activator.CreateInstance(installerEngineType)!;
+        object installReq = Activator.CreateInstance(
+            installRequestType,
+            [nonEmptyForeignDir, false, false, false, fakePayloadDir, false, false, false, false])!;
+        MethodInfo installAsyncMethod = installerEngineType.GetMethod("InstallAsync", BindingFlags.Public | BindingFlags.Instance)!;
+
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(async () =>
+        {
+            try
+            {
+                await (Task)installAsyncMethod.Invoke(engine, [installReq, null, ct])!;
+            }
+            catch (TargetInvocationException ex) when (ex.InnerException is not null)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
+            }
+        });
+
+        Assert.True(File.Exists(foreignFile));
+        Assert.Empty(Directory.GetDirectories(nonEmptyForeignDir, ".staging-*"));
+
+        // 3. R3-02 residual: DeleteDirectoryWithRetryAsync executes MoveFileExW reboot fallback via injected callback
+        //    (zero HKLM writes!) for locked files & subdirectories, and rethrows when allowRebootFallback == false.
+        string lockedDir = Path.Combine(_tempRoot, "locked-dir");
+        string lockedSubDir = Path.Combine(lockedDir, "nested");
+        Directory.CreateDirectory(lockedSubDir);
+        string lockedFile = Path.Combine(lockedSubDir, "inuse.dll");
+        await File.WriteAllTextAsync(lockedFile, "locked-content", ct);
+
+        using (var lockStream = new FileStream(lockedFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var scheduledPaths = new List<string>();
+            Action<string> fakeScheduler = p => scheduledPaths.Add(p);
+
+            // allowRebootFallback: false -> rethrows IOException without scheduling reboot deletes.
+            await Assert.ThrowsAnyAsync<IOException>(async () =>
+                await (Task<bool>)InvokeUnwrapping(deleteWithRetryMethod, [lockedDir, false, ct, 0, fakeScheduler])!);
+            Assert.Empty(scheduledPaths);
+
+            // allowRebootFallback: true -> returns true and schedules locked file + parent subdirs + root (zero HKLM writes).
+            bool usedFallback = await (Task<bool>)InvokeUnwrapping(deleteWithRetryMethod, [lockedDir, true, ct, 0, fakeScheduler])!;
+            Assert.True(usedFallback);
+            Assert.Contains(lockedFile, scheduledPaths, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains(lockedSubDir, scheduledPaths, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains(lockedDir, scheduledPaths, StringComparer.OrdinalIgnoreCase);
+        }
+
+        // 4. R3-13: Shared HostPathMappingPolicy.TryValidateDataRootPath & SandvisorConfigStore.UpdateAdminSettingsAsync.
+        string nonEmptyWrongDir = Path.Combine(_tempRoot, "nonempty-no-state");
+        Directory.CreateDirectory(nonEmptyWrongDir);
+        await File.WriteAllTextAsync(Path.Combine(nonEmptyWrongDir, "other.txt"), "x", ct);
+        Assert.False(HostPathMappingPolicy.TryValidateDataRootPath(@"D:\", out _, out _, out bool drivePolicyBlock));
+        Assert.True(drivePolicyBlock);
+        Assert.False(HostPathMappingPolicy.TryValidateDataRootPath(@"D:\$Recycle.Bin\Sandvisor", out _, out _, out _));
+        Assert.False(HostPathMappingPolicy.TryValidateDataRootPath(@"D:\System Volume Information\Sandvisor", out _, out _, out _));
+        Assert.False(HostPathMappingPolicy.TryValidateDataRootPath(_tempRoot, out _, out _, out _));
+        Assert.True(HostPathMappingPolicy.TryValidateDataRootPath(
+            @"Z:\SandvisorDedicatedData\Root",
+            out string normalizedDedicatedRoot,
+            out _,
+            out _));
+        Assert.Equal(@"Z:\SandvisorDedicatedData\Root", normalizedDedicatedRoot, StringComparer.OrdinalIgnoreCase);
+
+        Assert.False(HostPathMappingPolicy.TryValidateDataRootDirectoryContents(nonEmptyWrongDir, out _));
+
+        string emptyValidRoot = Path.Combine(_tempRoot, "valid-empty-root");
+        Directory.CreateDirectory(emptyValidRoot);
+        Assert.True(HostPathMappingPolicy.TryValidateDataRootDirectoryContents(emptyValidRoot, out _));
+
+        // Existing non-empty directory WITH a non-reparse state.json is accepted (existing Sandvisor data root).
+        string existingDataRoot = Path.Combine(_tempRoot, "existing-data-root");
+        Directory.CreateDirectory(existingDataRoot);
+        await File.WriteAllTextAsync(Path.Combine(existingDataRoot, SandvisorConfigStore.StateFileName), "{}", ct);
+        Assert.True(HostPathMappingPolicy.TryValidateDataRootDirectoryContents(existingDataRoot, out _));
+
+        // UpdateAdminSettingsAsync allows unchanged DataRootPath under %TEMP% (no regression)
+        // while rejecting unsafe or non-empty DataRootPath when dataRootChanged == true.
+        string storeRoot = Path.Combine(_tempRoot, "store-r313");
+        Directory.CreateDirectory(storeRoot);
+        using var store = new SandvisorConfigStore(storeRoot);
+        SandvisorStateDocument initialState = await store.GetStateAsync(ct);
+
+        // Unchanged DataRootPath + valid setting change succeeds.
+        SandvisorGlobalSettings unchangedUpdated = await store.UpdateAdminSettingsAsync(
+            callerSid: null,
+            initialState.Settings with { ProcessExitGracePeriodSeconds = 45 },
+            ct);
+        Assert.Equal(45, unchangedUpdated.ProcessExitGracePeriodSeconds);
+
+        // Changing DataRootPath to policy-blocked paths fails with UnauthorizedAccessException; invalid syntax fails with ArgumentException.
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            store.UpdateAdminSettingsAsync(callerSid: null, initialState.Settings with { DataRootPath = @"C:\Windows\SandvisorData" }, ct));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            store.UpdateAdminSettingsAsync(callerSid: null, initialState.Settings with { DataRootPath = nonEmptyWrongDir }, ct));
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            store.UpdateAdminSettingsAsync(callerSid: null, initialState.Settings with { DataRootPath = @"\\attacker\share\sandvisor" }, ct));
     }
 
     [LibraryImport("ole32.dll")]

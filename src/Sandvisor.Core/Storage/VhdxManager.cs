@@ -11,7 +11,7 @@ public sealed class VhdxManager
     private const uint SectorAlignmentBytes = 512;
     private const uint MinVhdxBlockSizeBytes = 1 * 1024 * 1024;
     private const uint MaxVhdxBlockSizeBytes = 256 * 1024 * 1024;
-    private const int MaxParentChainDepth = 64;
+    public const int MaxParentChainDepth = 64;
 
     public void CreateDynamicBaseVhdx(
         string path,

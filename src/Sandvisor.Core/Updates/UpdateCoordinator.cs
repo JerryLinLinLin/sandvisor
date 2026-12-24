@@ -1126,7 +1126,8 @@ public sealed class UpdateCoordinator : IDisposable
         string trimmed = rawInstallDir.Trim();
         for (int i = 0; i < trimmed.Length; i++)
         {
-            if (trimmed[i] < 0x20 || trimmed[i] == '"')
+            char c = trimmed[i];
+            if (c < 0x20 || c is '"' or ';' or '%' or '*' or '?')
             {
                 return false;
             }
@@ -1142,7 +1143,8 @@ public sealed class UpdateCoordinator : IDisposable
         if (trimmed.Length < 3
             || !char.IsAsciiLetter(trimmed[0])
             || trimmed[1] != ':'
-            || (trimmed[2] != '\\' && trimmed[2] != '/'))
+            || (trimmed[2] != '\\' && trimmed[2] != '/')
+            || trimmed.AsSpan(2).Contains(':'))
         {
             return false;
         }

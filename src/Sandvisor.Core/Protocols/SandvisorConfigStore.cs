@@ -4,6 +4,7 @@ using System.Text.Json;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
+using Sandvisor.Core.Shell;
 
 namespace Sandvisor.Core.Protocols;
 
@@ -147,6 +148,8 @@ public sealed class SandvisorConfigStore : IDisposable
         return UpdateAdminSettingsAsync(callerSid: null, settings, cancellationToken);
     }
 
+    public bool RecoveredFromCorruptState { get; private set; }
+
     public async Task<SandvisorGlobalSettings> UpdateAdminSettingsAsync(
         string? callerSid,
         SandvisorGlobalSettings settings,
@@ -164,16 +167,47 @@ public sealed class SandvisorConfigStore : IDisposable
                 ? null
                 : settings.HomeSelectedSandboxId.Trim();
 
+            string currentRootNormalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(state.Settings.DataRootPath));
+            string rawIncomingRoot = settings.DataRootPath.Trim().Trim('"').Trim();
+            bool dataRootChanged = !string.Equals(
+                currentRootNormalized,
+                Path.TrimEndingDirectorySeparator(rawIncomingRoot.Replace('/', '\\')),
+                StringComparison.OrdinalIgnoreCase);
+
+            string resolvedDataRoot;
+            if (dataRootChanged)
+            {
+                if (!HostPathMappingPolicy.TryValidateDataRootPath(
+                        settings.DataRootPath,
+                        out string validatedRoot,
+                        out string validationError,
+                        out bool isPolicyBlock))
+                {
+                    if (isPolicyBlock)
+                    {
+                        throw new UnauthorizedAccessException(validationError);
+                    }
+
+                    throw new ArgumentException(validationError, nameof(settings));
+                }
+
+                resolvedDataRoot = validatedRoot;
+                // Re-evaluate against normalized existing root in case only casing/slashes differed.
+                dataRootChanged = !string.Equals(
+                    currentRootNormalized,
+                    Path.TrimEndingDirectorySeparator(resolvedDataRoot),
+                    StringComparison.OrdinalIgnoreCase);
+            }
+            else
+            {
+                resolvedDataRoot = currentRootNormalized;
+            }
+
             SandvisorGlobalSettings normalized = NormalizeSettings(settings with
             {
-                DataRootPath = Path.GetFullPath(settings.DataRootPath),
+                DataRootPath = resolvedDataRoot,
                 HomeSelectedSandboxId = null,
             });
-
-            bool dataRootChanged = !string.Equals(
-                Path.TrimEndingDirectorySeparator(Path.GetFullPath(state.Settings.DataRootPath)),
-                Path.TrimEndingDirectorySeparator(normalized.DataRootPath),
-                StringComparison.OrdinalIgnoreCase);
 
             EnsureDirectoryStructure(
                 normalized.DataRootPath,
@@ -918,6 +952,7 @@ public sealed class SandvisorConfigStore : IDisposable
         }
         catch (JsonException)
         {
+            RecoveredFromCorruptState = true;
             TryBackupCorruptStateFileBestEffort();
             SandvisorStateDocument recovered = CreateDefaultStateDocument();
             await SaveUnlockedAsync(recovered, cancellationToken).ConfigureAwait(false);
@@ -926,6 +961,7 @@ public sealed class SandvisorConfigStore : IDisposable
 
         if (loaded is null)
         {
+            RecoveredFromCorruptState = true;
             TryBackupCorruptStateFileBestEffort();
             SandvisorStateDocument recovered = CreateDefaultStateDocument();
             await SaveUnlockedAsync(recovered, cancellationToken).ConfigureAwait(false);
@@ -1213,7 +1249,7 @@ public sealed class SandvisorConfigStore : IDisposable
             : Math.Clamp(settings.TemplateMemoryLimitMb, 1024, 65536);
         int resolvedMaxTelemetryMb = settings.MaxTelemetryStorageMb <= 0
             ? 1024
-            : Math.Clamp(settings.MaxTelemetryStorageMb, 64, 102400);
+            : Math.Clamp(settings.MaxTelemetryStorageMb, 64, 16384);
         GpuMode resolvedDefaultGpuMode = settings.DefaultGpuMode == GpuMode.MirrorAll
             ? GpuMode.Default
             : settings.DefaultGpuMode;
@@ -1756,6 +1792,10 @@ public sealed class SandvisorConfigStore : IDisposable
             SandboxProfile? profile = sandboxes[i];
             if (profile is null
                 || profile.Resources is null
+                || profile.Resources.MemoryLimitMb < 512
+                || profile.Resources.MemoryLimitMb > 65536
+                || profile.Resources.ProcessorCount < 1
+                || profile.Resources.ProcessorCount > 256
                 || profile.Gpu is null
                 || NeedsGpuNormalization(profile.Gpu)
                 || profile.Network is null
@@ -1796,9 +1836,16 @@ public sealed class SandvisorConfigStore : IDisposable
                 ? null
                 : profile.OwnerSid.Trim();
 
+            ResourceQuotaSettings rawResources = profile.Resources ?? new ResourceQuotaSettings();
+            ResourceQuotaSettings normalizedResources = rawResources with
+            {
+                MemoryLimitMb = Math.Clamp(rawResources.MemoryLimitMb, 512, 65536),
+                ProcessorCount = Math.Clamp(rawResources.ProcessorCount, 1, 256),
+            };
+
             cleaned.Add(profile with
             {
-                Resources = profile.Resources ?? new ResourceQuotaSettings(),
+                Resources = normalizedResources,
                 Gpu = NormalizeGpuSettings(profile.Gpu),
                 Network = WfpIsolationManager.SanitizeNetworkProfileForLoad(profile.Network),
                 Redirection = profile.Redirection ?? new DeviceRedirectionSettings(),
@@ -2345,9 +2392,9 @@ public sealed class SandvisorConfigStore : IDisposable
             return false;
         }
 
-        if (settings.MaxTelemetryStorageMb < 64 || settings.MaxTelemetryStorageMb > 102400)
+        if (settings.MaxTelemetryStorageMb < 64 || settings.MaxTelemetryStorageMb > 16384)
         {
-            errorMessage = "Max telemetry storage must be between 64 MB and 102400 MB.";
+            errorMessage = "Max telemetry storage must be between 64 MB and 16384 MB.";
             return false;
         }
 

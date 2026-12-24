@@ -468,6 +468,18 @@ internal static partial class GuestSessionPrimeHost
         extended.SetProperty(new BinaryString("DeviceScaleFactor"), deviceScalePercent);
         extended.SetProperty(new BinaryString("EnableHardwareMode"), true);
         extended.SetProperty(new BinaryString("EnableLocationRedirection"), false);
+        try
+        {
+            extended.SetProperty(new BinaryString("IgnoreServerGeneratedMouseMoves"), true);
+        }
+        catch (Exception ex) when (ex is COMException
+            or InvalidCastException
+            or NotSupportedException
+            or ArgumentException
+            or NotImplementedException)
+        {
+            // Best-effort mouse-warp guard during transient headless session priming.
+        }
 
         // Full-Desktop mode initializes explorer.exe rather than rdpinit.exe so later
         // Edit Desktop reconnects always attach to a complete desktop shell.

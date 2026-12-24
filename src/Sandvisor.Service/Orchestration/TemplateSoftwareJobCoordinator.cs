@@ -438,10 +438,9 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
                 ErrorCode: IpcErrorCodes.InvalidArgument);
         }
 
-        SemaphoreSlim templateLock = _runtime.GetTemplateLock(templateId);
-        await templateLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        using IDisposable templateLock = await _runtime.AcquireTemplateLockAsync(templateId, cancellationToken)
+            .ConfigureAwait(false);
         TrackedSoftwareJob job;
-        try
         {
             SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
             SoftwareTemplateRecord? template = FindTemplate(state, templateId);
@@ -524,10 +523,6 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
                     () => RunJobBackgroundAsync(job, template, caller),
                     CancellationToken.None);
             }
-        }
-        finally
-        {
-            templateLock.Release();
         }
 
         TemplateSoftwareJobState initialSnapshot;
@@ -759,9 +754,8 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
         }
 
         string trimmedId = templateId.Trim();
-        SemaphoreSlim templateLock = _runtime.GetTemplateLock(trimmedId);
-        await templateLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        using IDisposable templateLock = await _runtime.AcquireTemplateLockAsync(trimmedId, cancellationToken)
+            .ConfigureAwait(false);
         {
             SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
             SoftwareTemplateRecord? template = FindTemplate(state, trimmedId);
@@ -814,10 +808,6 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
                 Success: true,
                 State: refreshedState,
                 Template: updated);
-        }
-        finally
-        {
-            templateLock.Release();
         }
     }
 

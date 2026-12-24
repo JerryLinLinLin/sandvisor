@@ -560,15 +560,18 @@ internal sealed partial class GuestControlClient
     private const int MaxLightweightJsonContainers = 512;
     private const int MaxLightweightJsonProperties = 4_096;
     private const int MaxLightweightArrayElements = 256;
+    private const int MaxLightweightTotalArrayElements = 1_024;
     private const int MaxBulkJsonContainers = 25_000;
     private const int MaxBulkJsonProperties = 200_000;
     private const int MaxBulkArrayElements = 12_000;
+    private const int MaxBulkTotalArrayElements = 65_536;
     // Allow slightly higher bulk ceilings specifically for GetTelemetry so a resumed
     // hibernated .vmrs running a pre-update GuestAgent (up to 20,000 events/category
     // before hot-update pagination kicks in) never livelocks telemetry polling.
     private const int MaxTelemetryJsonContainers = 45_000;
     private const int MaxTelemetryJsonProperties = 450_000;
     private const int MaxTelemetryArrayElements = 24_000;
+    private const int MaxTelemetryTotalArrayElements = 120_000;
 
     private static readonly HashSet<string> s_allowedGuestErrorCodes = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -651,6 +654,9 @@ internal sealed partial class GuestControlClient
         int maxArrayElements = isTelemetry
             ? MaxTelemetryArrayElements
             : allowBulkContainers ? MaxBulkArrayElements : MaxLightweightArrayElements;
+        int maxTotalArrayElements = isTelemetry
+            ? MaxTelemetryTotalArrayElements
+            : allowBulkContainers ? MaxBulkTotalArrayElements : MaxLightweightTotalArrayElements;
 
         var options = new JsonReaderOptions
         {
@@ -662,6 +668,7 @@ internal sealed partial class GuestControlClient
         var reader = new Utf8JsonReader(utf8Payload, options);
         int totalContainers = 0;
         int totalProperties = 0;
+        int totalArrayElements = 0;
         Span<int> arrayElementCounts = stackalloc int[MaxGuestJsonDepth + 2];
         Span<bool> containerIsArray = stackalloc bool[MaxGuestJsonDepth + 2];
         int depth = 0;
@@ -698,6 +705,12 @@ internal sealed partial class GuestControlClient
                     {
                         throw new InvalidDataException(
                             $"GuestAgent JSON response exceeded maximum array element count ({maxArrayElements}) for command '{command ?? "unknown"}'.");
+                    }
+
+                    if (++totalArrayElements > maxTotalArrayElements)
+                    {
+                        throw new InvalidDataException(
+                            $"GuestAgent JSON response exceeded maximum total array elements ({maxTotalArrayElements}) for command '{command ?? "unknown"}'.");
                     }
                 }
 

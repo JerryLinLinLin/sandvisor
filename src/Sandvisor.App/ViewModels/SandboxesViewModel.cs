@@ -7,6 +7,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Sandvisor.App.Localization;
 using Sandvisor.App.Services;
+using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
@@ -1422,7 +1423,18 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             return;
         }
 
-        bool detectedFile = File.Exists(trimmed) && !Directory.Exists(trimmed);
+        string validatedPath;
+        try
+        {
+            validatedPath = PipeSecurityHelper.ValidateCallerHostPathSyntax(trimmed);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            NewShareIsFile = false;
+            return;
+        }
+
+        bool detectedFile = File.Exists(validatedPath) && !Directory.Exists(validatedPath);
         NewShareIsFile = detectedFile;
         if (detectedFile && !NewShareUseSingleCopy)
         {
@@ -1433,7 +1445,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         if (string.IsNullOrWhiteSpace(currentGuest)
             || currentGuest.StartsWith(SandvisorConstants.DefaultGuestSharesRoot + @"\", StringComparison.OrdinalIgnoreCase))
         {
-            NewShareGuestMountPath = BuildDefaultGuestMountPath(trimmed);
+            NewShareGuestMountPath = BuildDefaultGuestMountPath(validatedPath);
         }
     }
 
@@ -1703,7 +1715,19 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             return;
         }
 
-        bool isFile = (File.Exists(hostPath) && !Directory.Exists(hostPath)) || NewShareIsFile;
+        string? validatedHostPath = null;
+        try
+        {
+            validatedHostPath = PipeSecurityHelper.ValidateCallerHostPathSyntax(hostPath);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            // Skip File.Exists/Directory.Exists on invalid, UNC, device, or ADS paths so no outbound
+            // SMB/NTLM probe occurs; HostPathMappingPolicy.Evaluate below returns the localized error.
+        }
+
+        bool isFile = validatedHostPath is not null
+            && ((File.Exists(validatedHostPath) && !Directory.Exists(validatedHostPath)) || NewShareIsFile);
         bool useSingleCopy = IsSelectedSandboxTemporary ? false : NewShareUseSingleCopy;
         bool readOnly = isFile && !useSingleCopy ? true : NewShareReadOnly;
 

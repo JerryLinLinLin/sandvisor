@@ -1232,6 +1232,40 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
         }
     }
 
+    [Fact]
+    public void PathSafetyAnalyzerRejectsUncDeviceAdsAndControlCharPathsWithoutProbingNetwork()
+    {
+        string[] invalidPaths =
+        [
+            @"\\198.51.100.1\share\payload.exe",
+            @"//198.51.100.1/share/payload.exe",
+            @"\\.\C:\Windows\System32\notepad.exe",
+            @"\\?\C:\Windows\System32\notepad.exe",
+            @"\??\C:\Windows\System32\notepad.exe",
+            @"C:\Users\Public\file.txt:hiddenstream",
+            @"C:relative\file.exe",
+            "C:\\Users\\Public\\nul\0char.exe",
+            "C:\\Users\\Public\\line\nbreak.exe",
+            "C:\\Users\\Public\\tab\tchar.exe",
+        ];
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        foreach (string badPath in invalidPaths)
+        {
+            Assert.Throws<ArgumentException>(() => PathSafetyAnalyzer.Analyze(badPath));
+            HostPathPolicyEvaluation eval = HostPathMappingPolicy.Evaluate(
+                badPath,
+                isFile: true,
+                FileDeliveryMode.Copy);
+            Assert.Equal(HostPathPolicyDecision.BlockedInvalidOrRemotePath, eval.Decision);
+        }
+
+        sw.Stop();
+        Assert.True(
+            sw.Elapsed < TimeSpan.FromMilliseconds(500),
+            $"PathSafetyAnalyzer took {sw.Elapsed.TotalMilliseconds:F1} ms (must reject syntactically without SMB/filesystem probing).");
+    }
+
     public void Dispose()
     {
         SandvisorLocalizer.SetLanguage(_originalLanguage);

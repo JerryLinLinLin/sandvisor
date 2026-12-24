@@ -18,6 +18,7 @@ using Avalonia.Input.Raw;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Microsoft.Data.Sqlite;
@@ -2691,7 +2692,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.NotNull(heroDropZone);
 
             const string HostNotepadPath = @"C:\Windows\System32\notepad.exe";
-            SimulateHeadlessDrop(window, heroDropZone, HostNotepadPath);
+            await SimulateHeadlessDropAsync(window, heroDropZone, HostNotepadPath);
             PumpUi(window);
 
             // F-05 opens clean Modal Dialog and blocks automatic launch.
@@ -2722,7 +2723,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                     && border.DataContext is HomeSandboxRowViewModel row
                     && string.Equals(row.SandboxId, DevSandboxId, StringComparison.OrdinalIgnoreCase));
 
-            SimulateHeadlessDrop(window, sandboxRow, HostNotepadPath);
+            await SimulateHeadlessDropAsync(window, sandboxRow, HostNotepadPath);
             PumpUi(window);
 
             Assert.True(viewModel.HasActiveDialog);
@@ -19518,7 +19519,164 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         ];
     }
 
-    private static void SimulateHeadlessDrop(Window window, Control targetControl, string localPath)
+    [AvaloniaFact]
+    public async Task ClipboardPasteAndPlainTextDropRequireConfirmationDialogAndDisplayFullParentPath()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"SandvisorR401Ui_{Guid.NewGuid():N}");
+        string financeDir = Path.Combine(tempRoot, "FinanceReports");
+        string keysDir = Path.Combine(tempRoot, "SensitiveKeys");
+        Directory.CreateDirectory(financeDir);
+        Directory.CreateDirectory(keysDir);
+
+        string fileA = Path.Combine(financeDir, "invoice.pdf");
+        string fileB = Path.Combine(keysDir, "id_rsa.key");
+        string decoyNormalFile = Path.Combine(financeDir, "notes.txt");
+        await File.WriteAllTextAsync(fileA, "invoice");
+        await File.WriteAllTextAsync(fileB, "secret-key");
+        await File.WriteAllTextAsync(decoyNormalFile, "notes");
+
+        var backend = new RecordingBackendClient(CreateSeedState("en-US"));
+        using var rail = new RecordingRailSessionController();
+        var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            HomeView homeView = FindSingleDescendant<HomeView>(window);
+            Border? heroDropZone = homeView.FindControl<Border>("HeroDropZone");
+            Assert.NotNull(heroDropZone);
+
+            // 1. ParseBoundedPathLines enforces strict line, length, and 64-path caps.
+            var hugeClipboardBuilder = new System.Text.StringBuilder();
+            for (int i = 0; i < 600; i++)
+            {
+                hugeClipboardBuilder.AppendLine(CultureInfo.InvariantCulture, $@"C:\Temp\Batch\item-{i:D4}.txt");
+            }
+
+            List<string> boundedPaths = [];
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            MainViewModel.ParseBoundedPathLines(hugeClipboardBuilder.ToString(), boundedPaths, seen);
+            Assert.Equal(MainViewModel.MaxIntakePathCount, boundedPaths.Count);
+
+            // 2. Clipboard text paste MUST open LaunchOptionsDialog, reset one-shot RW to Auto,
+            //    send ZERO LaunchSandbox IPC prior to confirmation, and expose ParentDirectoryDisplay.
+            viewModel.SelectedHomeFileDeliveryMode = FileDeliveryMode.MapReadWrite;
+            await viewModel.PastePathFromClipboardAsync($"{fileA}\r\n{fileB}");
+            PumpUi(window);
+
+            Assert.True(viewModel.IsLaunchOptionsOpen);
+            Assert.Equal(FileDeliveryMode.Auto, viewModel.SelectedHomeFileDeliveryMode);
+            Assert.DoesNotContain(backend.SentRequests, req => req.Command == IpcCommands.LaunchSandbox);
+            Assert.Equal(2, viewModel.LaunchOptions.Items.Count);
+            Assert.Equal(financeDir, viewModel.LaunchOptions.Items[0].ParentDirectoryDisplay, StringComparer.OrdinalIgnoreCase);
+            Assert.Equal(keysDir, viewModel.LaunchOptions.Items[1].ParentDirectoryDisplay, StringComparer.OrdinalIgnoreCase);
+
+            string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                CaptureIfRequested(window, captureDir, "r401-launch-options-multi-paste-light.png");
+                viewModel.ToggleThemeCommand.Execute(null);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "r401-launch-options-multi-paste-dark.png");
+                viewModel.ToggleThemeCommand.Execute(null);
+                PumpUi(window);
+            }
+
+            viewModel.LaunchOptions.CancelCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(viewModel.IsLaunchOptionsOpen);
+            Assert.DoesNotContain(backend.SentRequests, req => req.Command == IpcCommands.LaunchSandbox);
+
+            // 3. Clipboard CF_HDROP file list paste ALSO requires LaunchOptionsDialog confirmation.
+            await viewModel.PastePathFromClipboardAsync(clipboardText: null, clipboardFiles: [fileA, fileB]);
+            PumpUi(window);
+            Assert.True(viewModel.IsLaunchOptionsOpen);
+            Assert.DoesNotContain(backend.SentRequests, req => req.Command == IpcCommands.LaunchSandbox);
+            viewModel.LaunchOptions.CancelCommand.Execute(null);
+            PumpUi(window);
+
+            // 4. Plain-text drag-and-drop onto HeroDropZone opens LaunchOptionsDialog (not silent 1-click).
+            SimulateHeadlessTextDrop(window, heroDropZone, $"{fileA}\n{fileB}");
+            PumpUi(window);
+            Assert.True(viewModel.IsLaunchOptionsOpen);
+            Assert.DoesNotContain(backend.SentRequests, req => req.Command == IpcCommands.LaunchSandbox);
+            viewModel.LaunchOptions.CancelCommand.Execute(null);
+            PumpUi(window);
+
+            // 5. Real Explorer file drop (DataFormat.File) still preserves fast 1-click launch.
+            await SimulateHeadlessDropAsync(window, heroDropZone, decoyNormalFile);
+            PumpUi(window);
+            Assert.False(viewModel.IsLaunchOptionsOpen);
+            IpcRequest launchReq = Assert.Single(backend.SentRequests, req => req.Command == IpcCommands.LaunchSandbox);
+            Assert.Equal(decoyNormalFile, launchReq.Launch?.TargetPath, StringComparer.OrdinalIgnoreCase);
+
+            // 6. R3-22 residual: Pasting UNC/device/ADS paths into SandboxesViewModel.NewShareHostPath
+            //    must skip File.Exists/Directory.Exists so zero outbound SMB/NTLM probe occurs.
+            var uncSw = System.Diagnostics.Stopwatch.StartNew();
+            viewModel.Sandboxes.NewShareHostPath = @"\\198.51.100.1\share\probe.exe";
+            uncSw.Stop();
+            Assert.False(viewModel.Sandboxes.NewShareIsFile);
+            Assert.True(uncSw.Elapsed < TimeSpan.FromMilliseconds(500), $"UNC paste blocked for {uncSw.ElapsedMilliseconds}ms.");
+        }
+        finally
+        {
+            window.Close();
+            if (Directory.Exists(tempRoot))
+            {
+                try
+                {
+                    Directory.Delete(tempRoot, recursive: true);
+                }
+                catch (IOException)
+                {
+                }
+            }
+        }
+    }
+
+    private static async Task SimulateHeadlessDropAsync(Window window, Control targetControl, string localPath)
+    {
+        Point? targetCenter = targetControl.TranslatePoint(
+            new Point(targetControl.Bounds.Width / 2.0, targetControl.Bounds.Height / 2.0),
+            window);
+
+        Assert.NotNull(targetCenter);
+
+        IStorageFile? storageFile = await window.StorageProvider.TryGetFileFromPathAsync(new Uri(localPath));
+        Assert.NotNull(storageFile);
+
+        var dataTransfer = new DataTransfer();
+        dataTransfer.Add(DataTransferItem.CreateFile(storageFile));
+
+        window.DragDrop(
+            targetCenter.Value,
+            RawDragEventType.DragEnter,
+            dataTransfer,
+            DragDropEffects.Copy,
+            RawInputModifiers.None);
+
+        window.DragDrop(
+            targetCenter.Value,
+            RawDragEventType.DragOver,
+            dataTransfer,
+            DragDropEffects.Copy,
+            RawInputModifiers.None);
+
+        window.DragDrop(
+            targetCenter.Value,
+            RawDragEventType.Drop,
+            dataTransfer,
+            DragDropEffects.Copy,
+            RawInputModifiers.None);
+    }
+
+    private static void SimulateHeadlessTextDrop(Window window, Control targetControl, string text)
     {
         Point? targetCenter = targetControl.TranslatePoint(
             new Point(targetControl.Bounds.Width / 2.0, targetControl.Bounds.Height / 2.0),
@@ -19527,7 +19685,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         Assert.NotNull(targetCenter);
 
         var dataTransfer = new DataTransfer();
-        dataTransfer.Add(DataTransferItem.CreateText(localPath));
+        dataTransfer.Add(DataTransferItem.CreateText(text));
 
         window.DragDrop(
             targetCenter.Value,

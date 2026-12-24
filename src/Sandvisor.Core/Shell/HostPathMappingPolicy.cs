@@ -1,3 +1,4 @@
+using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 
@@ -295,49 +296,181 @@ public static class HostPathMappingPolicy
     private static bool TryNormalizeLocalDrivePath(string rawPath, out string normalizedPath)
     {
         normalizedPath = string.Empty;
-        if (string.IsNullOrWhiteSpace(rawPath)
-            || rawPath.Contains('\0', StringComparison.Ordinal)
-            || rawPath.StartsWith(@"\\", StringComparison.Ordinal)
-            || rawPath.StartsWith("//", StringComparison.Ordinal)
-            || rawPath.StartsWith(@"\??\", StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        if (rawPath.Length < 3
-            || !char.IsAsciiLetter(rawPath[0])
-            || rawPath[1] != ':'
-            || (rawPath[2] != '\\' && rawPath[2] != '/'))
+        if (string.IsNullOrWhiteSpace(rawPath))
         {
             return false;
         }
 
         try
         {
-            string full = Path.GetFullPath(rawPath);
-            if (full.Length < 3
-                || !char.IsAsciiLetter(full[0])
-                || full[1] != ':'
-                || full[2] != '\\')
-            {
-                return false;
-            }
-
+            string full = PipeSecurityHelper.ValidateCallerHostPathSyntax(rawPath);
             normalizedPath = TrimNonRootSeparator(full);
             return true;
         }
-        catch (ArgumentException)
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
         {
             return false;
         }
-        catch (NotSupportedException)
+    }
+
+    public static bool TryValidateDataRootPath(
+        string? rawPath,
+        out string normalizedPath,
+        out string errorMessage,
+        out bool isPolicyBlock,
+        bool requireEmptyOrExistingState = true)
+    {
+        normalizedPath = string.Empty;
+        errorMessage = string.Empty;
+        isPolicyBlock = false;
+
+        if (string.IsNullOrWhiteSpace(rawPath))
         {
+            errorMessage = "Data root path must be a non-empty absolute local directory path.";
             return false;
         }
-        catch (PathTooLongException)
+
+        string cleaned = rawPath.Trim().Trim('"').Trim();
+        string validated;
+        try
         {
+            validated = PipeSecurityHelper.ValidateCallerHostPathSyntax(cleaned);
+        }
+        catch (ArgumentException ex)
+        {
+            errorMessage = $"Invalid data-root path '{rawPath}': {ex.Message}";
             return false;
         }
+
+        string trimmed = Path.TrimEndingDirectorySeparator(validated);
+        if (IsDriveRoot(validated))
+        {
+            isPolicyBlock = true;
+            errorMessage = $"Data root path '{validated}' cannot be a drive root.";
+            return false;
+        }
+
+        string windowsDir = NormalizeSafe(Environment.GetFolderPath(Environment.SpecialFolder.Windows));
+        string programFiles = NormalizeSafe(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles));
+        string programFilesX86 = NormalizeSafe(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86));
+        string programW6432 = NormalizeSafe(Environment.GetEnvironmentVariable("ProgramW6432"));
+        string programData = NormalizeSafe(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData));
+        string defaultDataRoot = NormalizeSafe(SandvisorConstants.DefaultDataRoot);
+        string updatesRoot = NormalizeSafe(SandvisorConstants.DefaultUpdatesStagingRoot);
+        string userProfile = NormalizeSafe(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+        string usersRoot = GetParentDirectorySafe(userProfile);
+        string systemDriveRoot = GetVolumeRootSafe(windowsDir);
+        string defaultUsersRoot = !string.IsNullOrEmpty(systemDriveRoot)
+            ? NormalizeSafe(Path.Combine(systemDriveRoot, "Users"))
+            : string.Empty;
+        string targetVolumeRoot = GetVolumeRootSafe(trimmed);
+        string targetRecycleBin = !string.IsNullOrEmpty(targetVolumeRoot)
+            ? NormalizeSafe(Path.Combine(targetVolumeRoot, "$Recycle.Bin"))
+            : string.Empty;
+        string targetSystemVolumeInfo = !string.IsNullOrEmpty(targetVolumeRoot)
+            ? NormalizeSafe(Path.Combine(targetVolumeRoot, "System Volume Information"))
+            : string.Empty;
+
+        bool blockedProgramData = !string.IsNullOrEmpty(programData)
+            && IsSameOrDescendant(trimmed, programData)
+            && !PathsEqual(trimmed, defaultDataRoot);
+
+        if ((!string.IsNullOrEmpty(windowsDir) && IsSameOrDescendant(trimmed, windowsDir))
+            || (!string.IsNullOrEmpty(programFiles) && IsSameOrDescendant(trimmed, programFiles))
+            || (!string.IsNullOrEmpty(programFilesX86) && IsSameOrDescendant(trimmed, programFilesX86))
+            || (!string.IsNullOrEmpty(programW6432) && IsSameOrDescendant(trimmed, programW6432))
+            || (!string.IsNullOrEmpty(usersRoot) && IsSameOrDescendant(trimmed, usersRoot))
+            || (!string.IsNullOrEmpty(defaultUsersRoot) && IsSameOrDescendant(trimmed, defaultUsersRoot))
+            || (!string.IsNullOrEmpty(updatesRoot) && IsSameOrDescendant(trimmed, updatesRoot))
+            || (!string.IsNullOrEmpty(targetRecycleBin) && IsSameOrDescendant(trimmed, targetRecycleBin))
+            || (!string.IsNullOrEmpty(targetSystemVolumeInfo) && IsSameOrDescendant(trimmed, targetSystemVolumeInfo))
+            || blockedProgramData)
+        {
+            isPolicyBlock = true;
+            errorMessage = $"Refusing unsafe data-root path '{trimmed}'. Changing data-root applies SYSTEM+Administrators-only ACL ownership to the directory.";
+            return false;
+        }
+
+        // Check existing path ancestors and target itself for reparse points / symlinks.
+        string? probe = trimmed;
+        while (!string.IsNullOrEmpty(probe))
+        {
+            if (Directory.Exists(probe) || File.Exists(probe))
+            {
+                try
+                {
+                    if ((File.GetAttributes(probe) & FileAttributes.ReparsePoint) != 0)
+                    {
+                        isPolicyBlock = true;
+                        errorMessage = $"Refusing data-root path '{trimmed}' because '{probe}' is a symbolic link or reparse point.";
+                        return false;
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    isPolicyBlock = true;
+                    errorMessage = $"Unable to inspect data-root path '{probe}': {ex.Message}";
+                    return false;
+                }
+            }
+
+            string? parent = Path.GetDirectoryName(probe);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, probe, StringComparison.OrdinalIgnoreCase))
+            {
+                break;
+            }
+
+            probe = parent;
+        }
+
+        if (File.Exists(trimmed))
+        {
+            isPolicyBlock = true;
+            errorMessage = $"Data root path '{trimmed}' points to an existing file.";
+            return false;
+        }
+
+        if (requireEmptyOrExistingState
+            && !TryValidateDataRootDirectoryContents(trimmed, out string contentsError))
+        {
+            isPolicyBlock = true;
+            errorMessage = contentsError;
+            return false;
+        }
+
+        normalizedPath = trimmed;
+        return true;
+    }
+
+    internal static bool TryValidateDataRootDirectoryContents(string normalizedPath, out string errorMessage)
+    {
+        errorMessage = string.Empty;
+        if (!Directory.Exists(normalizedPath))
+        {
+            return true;
+        }
+
+        try
+        {
+            bool hasAnyEntry = Directory.EnumerateFileSystemEntries(normalizedPath).Any();
+            if (hasAnyEntry)
+            {
+                string stateFile = Path.Combine(normalizedPath, "state.json");
+                if (!File.Exists(stateFile)
+                    || (File.GetAttributes(stateFile) & FileAttributes.ReparsePoint) != 0)
+                {
+                    errorMessage = $"Refusing non-empty directory '{normalizedPath}' as data-root because it is not an existing Sandvisor data directory.";
+                    return false;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            errorMessage = $"Unable to inspect existing data-root directory '{normalizedPath}': {ex.Message}";
+            return false;
+        }
+
+        return true;
     }
 
     private static string NormalizeSafe(string? path)

@@ -469,7 +469,14 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
         }
 
         await _shutdownCts.CancelAsync().ConfigureAwait(false);
-        _listener?.Stop();
+        try
+        {
+            _listener?.Stop();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Expected during tunnel shutdown.
+        }
 
         if (_acceptLoopTask is not null)
         {
@@ -477,17 +484,9 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
             {
                 await _acceptLoopTask.ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 // Expected during tunnel shutdown.
-            }
-            catch (ObjectDisposedException)
-            {
-                // Expected when listener stops during accept.
-            }
-            catch (SocketException)
-            {
-                // Expected when listener socket closes during accept.
             }
         }
 

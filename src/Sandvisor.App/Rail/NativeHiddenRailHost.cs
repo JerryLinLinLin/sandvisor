@@ -218,6 +218,28 @@ public sealed partial class NativeHiddenRailHost : IDisposable
                 throw new InvalidOperationException(
                     "RDP CoreProperties.EnableServerRedirectionPduProcessing readback did not confirm false; refusing to connect.");
             }
+
+            // Fail closed against unsolicited guest MULTITRANSPORT_REQUEST PDUs that would otherwise
+            // cause mstscax to emit host RDPEUDP UDP datagrams over loopback.
+            coreProperties.SetProperty(new BinaryString("UseMultiTransports"), false);
+            object? multiTransportReadback = coreProperties.GetProperty(new BinaryString("UseMultiTransports"));
+            bool multiTransportStillEnabled = multiTransportReadback is null
+                || Convert.ToBoolean(multiTransportReadback, CultureInfo.InvariantCulture);
+            if (multiTransportStillEnabled)
+            {
+                throw new InvalidOperationException(
+                    "RDP CoreProperties.UseMultiTransports readback did not confirm false; refusing to connect.");
+            }
+
+            coreProperties.SetProperty(new BinaryString("DisableUDPTransport"), true);
+            object? disableUdpReadback = coreProperties.GetProperty(new BinaryString("DisableUDPTransport"));
+            bool udpDisabledConfirmed = disableUdpReadback is not null
+                && Convert.ToBoolean(disableUdpReadback, CultureInfo.InvariantCulture);
+            if (!udpDisabledConfirmed)
+            {
+                throw new InvalidOperationException(
+                    "RDP CoreProperties.DisableUDPTransport readback did not confirm true; refusing to connect.");
+            }
         }
         catch (Exception ex) when (ex is COMException or InvalidCastException or FormatException or NotSupportedException)
         {
