@@ -333,6 +333,7 @@ public sealed partial class MainWindow : Window
         UnmountHost(OnboardingViewHost);
         UnmountHost(WizardViewHost);
         UnmountHost(LaunchOptionsViewHost);
+        UnmountHost(TemplateEditPathModalHost);
         UnmountHost(TemplateSoftwareModalHost);
         UnmountHost(CustomNetworkEditorHost);
         UnmountHost(LicensesContentHost);
@@ -695,6 +696,13 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
+            if (_viewModel.IsTemplateEditPathModalOpen)
+            {
+                _viewModel.CloseTemplateEditPathModal();
+                e.Handled = true;
+                return;
+            }
+
             if (_viewModel.Library.IsCreateTemplateOpen)
             {
                 _viewModel.Library.CloseCreateTemplatePanelCommand.Execute(null);
@@ -767,6 +775,7 @@ public sealed partial class MainWindow : Window
             && !_viewModel.IsStatusPopoverOpen
             && !_viewModel.IsWizardOpen
             && !_viewModel.IsLaunchOptionsOpen
+            && !_viewModel.IsTemplateEditPathModalOpen
             && !_viewModel.IsTemplateSoftwareModalOpen
             && !_viewModel.IsCustomNetworkDialogOpen
             && !_viewModel.IsLicensesDialogOpen
@@ -794,6 +803,7 @@ public sealed partial class MainWindow : Window
             || _viewModel.IsStatusPopoverOpen
             || _viewModel.IsWizardOpen
             || _viewModel.IsLaunchOptionsOpen
+            || _viewModel.IsTemplateEditPathModalOpen
             || _viewModel.IsTemplateSoftwareModalOpen
             || _viewModel.IsCustomNetworkDialogOpen
             || _viewModel.IsLicensesDialogOpen
@@ -852,6 +862,15 @@ public sealed partial class MainWindow : Window
         if (ReferenceEquals(e.Source, LaunchOptionsBackdrop))
         {
             _viewModel.LaunchOptions.CancelCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
+    private void OnTemplateEditPathModalBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (ReferenceEquals(e.Source, TemplateEditPathModalBackdrop))
+        {
+            _viewModel.CloseTemplateEditPathModal();
             e.Handled = true;
         }
     }
@@ -938,6 +957,7 @@ public sealed partial class MainWindow : Window
 
         if (e.PropertyName is nameof(MainViewModel.IsWizardOpen)
             or nameof(MainViewModel.IsLaunchOptionsOpen)
+            or nameof(MainViewModel.IsTemplateEditPathModalOpen)
             or nameof(MainViewModel.IsTemplateSoftwareModalOpen)
             or nameof(MainViewModel.IsCustomNetworkDialogOpen)
             or nameof(MainViewModel.IsLicensesDialogOpen)
@@ -1111,6 +1131,21 @@ public sealed partial class MainWindow : Window
         else
         {
             UnmountHost(LaunchOptionsViewHost);
+        }
+
+        if (_viewModel.IsTemplateEditPathModalOpen)
+        {
+            if (TemplateEditPathModalHost.Content is not TemplateEditPathModalView)
+            {
+                TemplateEditPathModalHost.Content = new TemplateEditPathModalView
+                {
+                    DataContext = _viewModel.TemplateEditPathModal,
+                };
+            }
+        }
+        else
+        {
+            UnmountHost(TemplateEditPathModalHost);
         }
 
         if (_viewModel.IsTemplateSoftwareModalOpen)

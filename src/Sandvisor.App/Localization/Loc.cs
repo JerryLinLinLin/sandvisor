@@ -1006,6 +1006,17 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string LibraryOpenStoreAfterCreateOption => GetApp("Library.OpenStoreAfterCreateOption");
     public string SidebarBusyInstallingSoftware => GetApp("Sidebar.BusyInstallingSoftware");
 
+    public string TemplateEditPathSubtitle => GetApp("TemplateEditPath.Subtitle");
+    public string TemplateEditPathStoreTitle => GetApp("TemplateEditPath.StoreTitle");
+    public string TemplateEditPathStoreDesc => GetApp("TemplateEditPath.StoreDesc");
+    public string TemplateEditPathStoreInstalledSingle => GetApp("TemplateEditPath.StoreInstalledSingle");
+    public string TemplateEditPathStoreEmptyMeta => GetApp("TemplateEditPath.StoreEmptyMeta");
+    public string TemplateEditPathDesktopTitle => GetApp("TemplateEditPath.DesktopTitle");
+    public string TemplateEditPathDesktopDesc => GetApp("TemplateEditPath.DesktopDesc");
+    public string TemplateEditPathDesktopIdleMeta => GetApp("TemplateEditPath.DesktopIdleMeta");
+    public string TemplateEditPathDesktopBackgroundMeta => GetApp("TemplateEditPath.DesktopBackgroundMeta");
+    public string TemplateEditPathDesktopActiveMeta => GetApp("TemplateEditPath.DesktopActiveMeta");
+
     public string SoftwareStoreTabStore => GetApp("SoftwareStore.TabStore");
     public string SoftwareStoreTabInstalled => GetApp("SoftwareStore.TabInstalled");
     public string SoftwareStoreHeaderInstalling => GetApp("SoftwareStore.HeaderInstalling");

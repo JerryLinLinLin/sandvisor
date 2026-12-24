@@ -18193,6 +18193,402 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
     }
 
     [AvaloniaFact]
+    public async Task TemplateEditPathSelectorRoutesPeerPathsBypassesRestrictedStatesAndMaintainsEqualCardGeometry()
+    {
+        string previousLanguage = SandvisorLocalizer.ConfiguredLanguage;
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+        string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        SandvisorStateDocument baseSeed = CreateSeedState("zh-CN");
+        var editableTemplate = new SoftwareTemplateRecord(
+            Id: "tpl-path-edit",
+            Name: "通用开发模板",
+            Description: "Editable template with pre-installed apps",
+            BaseImageId: baseSeed.BaseImages[0].Id,
+            VhdxPath: @"C:\ProgramData\Sandvisor\templates\tpl-path-edit.vhdx",
+            InstalledSoftware: ["Google Chrome", "VS Code", "Git", "7-Zip", "Wireshark"],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion,
+            SoftwareInventory:
+            [
+                new TemplateSoftwareEntry("Google Chrome", "Google.Chrome", "134.0.1", "Google LLC", "browser", TemplateSoftwareSource.Store, IconKey: "google-chrome"),
+                new TemplateSoftwareEntry("VS Code", "Microsoft.VisualStudioCode", "1.98.0", "Microsoft", "dev", TemplateSoftwareSource.Store, IconKey: "vscode"),
+                new TemplateSoftwareEntry("Git", "Git.Git", "2.48.0", "Git", "dev", TemplateSoftwareSource.Store, IconKey: "git"),
+                new TemplateSoftwareEntry("7-Zip", "7zip.7zip", "24.09", "Igor Pavlov", "util", TemplateSoftwareSource.Store, IconKey: "7zip"),
+                new TemplateSoftwareEntry("Wireshark", "WiresharkFoundation.Wireshark", "4.4.5", "Wireshark", "security", TemplateSoftwareSource.Store, IconKey: "wireshark"),
+                new TemplateSoftwareEntry("Microsoft Edge", "Microsoft.Edge", "135.0.0", "Microsoft", "builtin", TemplateSoftwareSource.Manual),
+            ],
+            SoftwareInventoryScannedAtUtc: now);
+
+        var draftEmptyTemplate = new SoftwareTemplateRecord(
+            Id: "tpl-path-empty",
+            Name: "全新测试模板",
+            Description: string.Empty,
+            BaseImageId: baseSeed.BaseImages[0].Id,
+            VhdxPath: @"C:\ProgramData\Sandvisor\templates\tpl-path-empty.vhdx",
+            InstalledSoftware: [],
+            IsSealedReadOnly: false,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion,
+            SoftwareInventory: [],
+            SoftwareInventoryScannedAtUtc: now);
+
+        var singleAppTemplate = new SoftwareTemplateRecord(
+            Id: "tpl-path-single",
+            Name: "Single App Template",
+            Description: string.Empty,
+            BaseImageId: baseSeed.BaseImages[0].Id,
+            VhdxPath: @"C:\ProgramData\Sandvisor\templates\tpl-path-single.vhdx",
+            InstalledSoftware: ["Git"],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion,
+            SoftwareInventory:
+            [
+                new TemplateSoftwareEntry("Git", "Git.Git", "2.48.0", "Git", "dev", TemplateSoftwareSource.Store, IconKey: "git"),
+            ],
+            SoftwareInventoryScannedAtUtc: now);
+
+        SoftwareTemplateRecord readOnlyDevTemplate = baseSeed.Templates[1];
+        SandvisorStateDocument state = baseSeed with
+        {
+            Templates = [baseSeed.Templates[0], readOnlyDevTemplate, editableTemplate, draftEmptyTemplate, singleAppTemplate],
+        };
+
+        var backend = new RecordingBackendClient(state, CreateSeedRunning());
+        string isolatedCacheDir = Path.Combine(Path.GetTempPath(), $"SandvisorEditPathUiTest_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(isolatedCacheDir);
+        using var isolatedIndex = new WingetIndexReader(
+            cacheDirectory: Path.Combine(isolatedCacheDir, "winget-index"),
+            requireMicrosoftSignature: false);
+        var isolatedFeed = new CatalogFeedClient(cacheDirectory: Path.Combine(isolatedCacheDir, "store-catalog"));
+        using var isolatedCatalog = new SoftwareCatalogService(
+            backend,
+            isolatedFeed,
+            isolatedIndex,
+            disableNetworkForTesting: true);
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail, softwareCatalog: isolatedCatalog);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false)
+        {
+            Width = 1160,
+            Height = 700,
+        };
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            viewModel.CurrentSection = NavigationSection.Templates;
+            PumpUi(window);
+
+            TemplateItemViewModel editRow = Assert.Single(viewModel.Library.Templates, t => t.Id == editableTemplate.Id);
+            TemplateItemViewModel emptyRow = Assert.Single(viewModel.Library.Templates, t => t.Id == draftEmptyTemplate.Id);
+            TemplateItemViewModel singleRow = Assert.Single(viewModel.Library.Templates, t => t.Id == singleAppTemplate.Id);
+            TemplateItemViewModel readOnlyRow = Assert.Single(viewModel.Library.Templates, t => t.Id == readOnlyDevTemplate.Id);
+
+            // 1. Clicking Edit on an editable template opens the Scheme A equal-peer path selector (NOT Software Store directly).
+            viewModel.Library.OpenSoftwareStoreCommand.Execute(editRow);
+            PumpUi(window);
+
+            Assert.True(viewModel.IsTemplateEditPathModalOpen);
+            Assert.False(viewModel.IsTemplateSoftwareModalOpen);
+            Assert.Equal(editableTemplate.Id, viewModel.TemplateEditPathModal.CurrentTemplateId);
+            Assert.Equal(editableTemplate.Name, viewModel.TemplateEditPathModal.TemplateName);
+            Assert.Equal(5, viewModel.TemplateEditPathModal.InstalledUserAppCount);
+            Assert.True(viewModel.TemplateEditPathModal.IsDotOn);
+            Assert.True(viewModel.TemplateEditPathModal.ShowDesktopIdleMeta);
+            Assert.Equal(Loc.FormatApp("TemplateEditPath.StoreInstalledCountFormat", 5), viewModel.TemplateEditPathModal.StoreMetaText);
+            Assert.Equal(Loc.Instance.TemplateEditPathDesktopIdleMeta, viewModel.TemplateEditPathModal.DesktopMetaText);
+
+            Button storeCard = window.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "EditPathStoreCard");
+            Button desktopCard = window.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "EditPathDesktopCard");
+            Assert.True(storeCard.Bounds.Width > 200.0);
+            Assert.True(Math.Abs(storeCard.Bounds.Width - desktopCard.Bounds.Width) < 0.5,
+                $"Peer cards must share identical width: {storeCard.Bounds.Width} vs {desktopCard.Bounds.Width}");
+            Assert.True(Math.Abs(storeCard.Bounds.Height - desktopCard.Bounds.Height) < 0.5,
+                $"Peer cards must share identical height: {storeCard.Bounds.Height} vs {desktopCard.Bounds.Height}");
+
+            CaptureIfRequested(window, captureDir, "edit-path-modal-ready-light.png");
+
+            // 2. Choosing the Software Store card closes the path selector and transitions directly into Store mode.
+            viewModel.TemplateEditPathModal.ChooseSoftwareStoreCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(viewModel.IsTemplateEditPathModalOpen);
+            Assert.True(viewModel.IsTemplateSoftwareModalOpen);
+            Assert.Equal(TemplateSoftwareModalMode.Store, viewModel.TemplateSoftwareModal.Mode);
+            Assert.Equal(editableTemplate.Id, viewModel.TemplateSoftwareModal.CurrentTemplateId);
+            CaptureIfRequested(window, captureDir, "edit-path-to-store-light.png");
+            viewModel.CloseTemplateSoftwareModal();
+            PumpUi(window);
+
+            // 3. Choosing the Editor Desktop card closes the path selector, dispatches StartTemplateMaintenance,
+            // and MUST NOT disable the Editor Desktop card for other templates while startup is still in flight.
+            var releaseMaintTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            backend.CustomHandler = async (req, _) =>
+            {
+                if (string.Equals(req.Command, IpcCommands.StartTemplateMaintenance, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(req.TemplateId, editableTemplate.Id, StringComparison.OrdinalIgnoreCase))
+                {
+                    await releaseMaintTcs.Task;
+                }
+
+                return null;
+            };
+
+            viewModel.Library.OpenSoftwareStoreCommand.Execute(editRow);
+            PumpUi(window);
+            Assert.True(viewModel.IsTemplateEditPathModalOpen);
+            Task launchDesktopTask = viewModel.TemplateEditPathModal.ChooseEditorDesktopCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.False(viewModel.IsTemplateEditPathModalOpen);
+            Assert.False(viewModel.IsTemplateSoftwareModalOpen);
+
+            // Reopen path selector on another template while Template A's maintenance start is in-flight -> Desktop card stays enabled!
+            viewModel.Library.OpenSoftwareStoreCommand.Execute(emptyRow);
+            PumpUi(window);
+            Assert.True(viewModel.IsTemplateEditPathModalOpen);
+            Assert.True(viewModel.TemplateEditPathModal.ChooseEditorDesktopCommand.CanExecute(null));
+            desktopCard = window.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "EditPathDesktopCard");
+            Assert.True(desktopCard.IsEnabled);
+            viewModel.CloseTemplateEditPathModal();
+            PumpUi(window);
+
+            releaseMaintTcs.TrySetResult();
+            await launchDesktopTask;
+            backend.CustomHandler = null;
+            PumpUi(window);
+            Assert.Contains(backend.SentRequests, r =>
+                string.Equals(r.Command, IpcCommands.StartTemplateMaintenance, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(r.TemplateId, editableTemplate.Id, StringComparison.OrdinalIgnoreCase));
+
+            // 4. Live maintenance & Editor Desktop window open state updates right card meta cleanly in Light & Dark themes.
+            string maintSandboxId = $"maint-{editableTemplate.Id}";
+            var maintRunning = new RunningSandboxInfo(
+                SandboxId: maintSandboxId,
+                ComputeSystemId: "vm-maint-edit-path",
+                Name: editableTemplate.Name,
+                LifecycleMode: LifecycleMode.Persistent,
+                State: SandboxInstanceState.Maintenance,
+                ActiveWindowCount: 0,
+                ActiveProcessCount: 1,
+                LocalRdpTunnelPort: 54322,
+                BorderAccentHex: "#0A6CD6",
+                GuestUsername: SandvisorConstants.DefaultGuestUsername,
+                ProtectedPasswordBase64: string.Empty,
+                StartedAtUtc: now,
+                UseFullDesktopRdp: true,
+                NetworkMode: NetworkIsolationMode.InternetOnly,
+                MaintenanceTemplateId: editableTemplate.Id);
+            backend.SetRunningSandboxes([.. CreateSeedRunning(), maintRunning]);
+            rail.EmitWindowCount(maintSandboxId, 0);
+            await viewModel.RefreshStateAsync();
+
+            viewModel.Library.OpenSoftwareStoreCommand.Execute(editRow);
+            PumpUi(window);
+            Assert.True(viewModel.IsTemplateEditPathModalOpen);
+            Assert.True(viewModel.TemplateEditPathModal.IsMaintenanceOpen);
+            Assert.False(viewModel.TemplateEditPathModal.IsEditorDesktopOpen);
+            Assert.True(viewModel.TemplateEditPathModal.IsDotBlue);
+            Assert.True(viewModel.TemplateEditPathModal.ShowDesktopRunningMeta);
+            Assert.Equal(Loc.Instance.TemplateEditPathDesktopBackgroundMeta, viewModel.TemplateEditPathModal.DesktopMetaText);
+
+            rail.EmitWindowCount(maintSandboxId, 1);
+            PumpUi(window);
+            Assert.True(viewModel.TemplateEditPathModal.IsEditorDesktopOpen);
+            Assert.Equal(Loc.Instance.TemplateEditPathDesktopActiveMeta, viewModel.TemplateEditPathModal.DesktopMetaText);
+            CaptureIfRequested(window, captureDir, "edit-path-modal-active-light.png");
+
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            PumpUi(window);
+            Assert.Equal("Desktop window open", viewModel.TemplateEditPathModal.DesktopMetaText);
+            CaptureIfRequested(window, captureDir, "edit-path-modal-active-english-light.png");
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            PumpUi(window);
+
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "edit-path-modal-active-dark.png");
+
+            // 5. Draft empty template state in Dark theme + English singular/plural parity + Compact 820x560 viewport.
+            viewModel.CloseTemplateEditPathModal();
+            rail.EmitWindowCount(maintSandboxId, 0);
+            backend.SetRunningSandboxes(CreateSeedRunning());
+            await viewModel.RefreshStateAsync();
+
+            viewModel.Library.OpenSoftwareStoreCommand.Execute(emptyRow);
+            PumpUi(window);
+            Assert.True(viewModel.IsTemplateEditPathModalOpen);
+            Assert.True(viewModel.TemplateEditPathModal.IsDotWarn);
+            Assert.Equal(Loc.Instance.TemplateEditPathStoreEmptyMeta, viewModel.TemplateEditPathModal.StoreMetaText);
+            storeCard = window.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "EditPathStoreCard");
+            desktopCard = window.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "EditPathDesktopCard");
+            Assert.True(Math.Abs(storeCard.Bounds.Width - desktopCard.Bounds.Width) < 0.5);
+            Assert.True(Math.Abs(storeCard.Bounds.Height - desktopCard.Bounds.Height) < 0.5);
+            CaptureIfRequested(window, captureDir, "edit-path-modal-empty-dark.png");
+
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.Width = 820;
+            window.Height = 560;
+            PumpUi(window);
+            storeCard = window.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "EditPathStoreCard");
+            desktopCard = window.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "EditPathDesktopCard");
+            Assert.True(Math.Abs(storeCard.Bounds.Width - desktopCard.Bounds.Width) < 0.5);
+            Assert.True(Math.Abs(storeCard.Bounds.Height - desktopCard.Bounds.Height) < 0.5);
+            CaptureIfRequested(window, captureDir, "edit-path-modal-compact-820x560-light.png", minWidth: 800, minHeight: 540);
+
+            // English live language switch & singular grammar check ("1 app installed") & equal card height in English locale.
+            window.Width = 1160;
+            window.Height = 700;
+            viewModel.Library.OpenSoftwareStoreCommand.Execute(singleRow);
+            PumpUi(window);
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            PumpUi(window);
+            Assert.Equal("1 app installed", viewModel.TemplateEditPathModal.StoreMetaText);
+            Assert.Equal("Standalone Windows desktop", viewModel.TemplateEditPathModal.DesktopMetaText);
+            storeCard = window.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "EditPathStoreCard");
+            desktopCard = window.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "EditPathDesktopCard");
+            Assert.True(Math.Abs(storeCard.Bounds.Width - desktopCard.Bounds.Width) < 0.5);
+            Assert.True(Math.Abs(storeCard.Bounds.Height - desktopCard.Bounds.Height) < 0.5);
+            CaptureIfRequested(window, captureDir, "edit-path-modal-english-light.png");
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            PumpUi(window);
+
+            // 6. Escape closes the path selector cleanly.
+            window.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None);
+            PumpUi(window);
+            Assert.False(viewModel.IsTemplateEditPathModalOpen);
+
+            // 7. Auto-dismiss if a transient ephemeral sandbox starts using this template while path selector is open.
+            viewModel.Library.OpenSoftwareStoreCommand.Execute(editRow);
+            PumpUi(window);
+            Assert.True(viewModel.IsTemplateEditPathModalOpen);
+
+            var transientDependent = new RunningSandboxInfo(
+                SandboxId: "sb-ephemeral-dep",
+                ComputeSystemId: "vm-ephemeral-dep",
+                Name: "Transient Ephemeral",
+                LifecycleMode: LifecycleMode.Ephemeral,
+                State: SandboxInstanceState.Running,
+                ActiveWindowCount: 1,
+                ActiveProcessCount: 2,
+                LocalRdpTunnelPort: 54325,
+                BorderAccentHex: "#0066CC",
+                GuestUsername: SandvisorConstants.DefaultGuestUsername,
+                ProtectedPasswordBase64: string.Empty,
+                StartedAtUtc: now,
+                UseFullDesktopRdp: false,
+                NetworkMode: NetworkIsolationMode.InternetOnly,
+                TemplateId: editableTemplate.Id);
+            backend.SetRunningSandboxes([.. CreateSeedRunning(), transientDependent]);
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+            Assert.False(viewModel.IsTemplateEditPathModalOpen);
+
+            // Transient ephemeral dependency also bypasses path selector to read-only Inventory and STAYS read-only across 4s polling!
+            viewModel.Library.OpenSoftwareStoreCommand.Execute(editRow);
+            PumpUi(window);
+            Assert.False(viewModel.IsTemplateEditPathModalOpen);
+            Assert.True(viewModel.IsTemplateSoftwareModalOpen);
+            Assert.Equal(TemplateSoftwareModalMode.Inventory, viewModel.TemplateSoftwareModal.Mode);
+            Assert.True(viewModel.TemplateSoftwareModal.IsReadOnlyTemplate);
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+            Assert.True(viewModel.TemplateSoftwareModal.IsReadOnlyTemplate);
+            viewModel.CloseTemplateSoftwareModal();
+            PumpUi(window);
+
+            backend.SetRunningSandboxes(CreateSeedRunning());
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // 8. Bypass check: Read-only template (used by sandboxes) bypasses path selector directly to Inventory mode.
+            Assert.True(readOnlyRow.DependentSandboxCount > 0);
+            viewModel.Library.OpenSoftwareStoreCommand.Execute(readOnlyRow);
+            PumpUi(window);
+            Assert.False(viewModel.IsTemplateEditPathModalOpen);
+            Assert.True(viewModel.IsTemplateSoftwareModalOpen);
+            Assert.Equal(TemplateSoftwareModalMode.Inventory, viewModel.TemplateSoftwareModal.Mode);
+            Assert.True(viewModel.TemplateSoftwareModal.IsReadOnlyTemplate);
+            viewModel.CloseTemplateSoftwareModal();
+            PumpUi(window);
+
+            // 9. Bypass check: Active software install job bypasses path selector directly to Queue mode.
+            var activeJob = new TemplateSoftwareJobState(
+                OperationId: "swjob-path-bypass",
+                TemplateId: editableTemplate.Id,
+                TemplateName: editableTemplate.Name,
+                Phase: TemplateSoftwareJobPhase.RunningQueue,
+                IsRunning: true,
+                IsCompleted: false,
+                AutoSeal: true,
+                OpenRdpAfter: false,
+                PendingReboot: false,
+                WinGetReady: true,
+                Items:
+                [
+                    new TemplateSoftwareJobItemState("Mozilla.Firefox", "Firefox", TemplateSoftwareOperationKind.Install, TemplateSoftwareJobItemStatus.Installing, 50, Detail: "Installing"),
+                ],
+                LogTail: "[Firefox] Installing");
+            backend.CustomHandler = (req, _) =>
+            {
+                if (string.Equals(req.Command, IpcCommands.GetStatus, StringComparison.OrdinalIgnoreCase))
+                {
+                    return Task.FromResult<IpcResponse?>(new IpcResponse(
+                        req.RequestId,
+                        Success: true,
+                        State: state,
+                        RunningSandboxes: CreateSeedRunning(),
+                        StandbyStatus: new WarmStandbyStatus(
+                            Enabled: true,
+                            Ready: true,
+                            TemplateId: state.Settings.DefaultTemplateId,
+                            TemplateName: "Clean System",
+                            ComputeSystemId: "standby-test",
+                            EstimatedMemoryMb: 128),
+                        TemplateSoftwareJob: activeJob));
+                }
+
+                return Task.FromResult<IpcResponse?>(null);
+            };
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            viewModel.Library.OpenSoftwareStoreCommand.Execute(editRow);
+            PumpUi(window);
+            Assert.False(viewModel.IsTemplateEditPathModalOpen);
+            Assert.True(viewModel.IsTemplateSoftwareModalOpen);
+            Assert.Equal(TemplateSoftwareModalMode.Queue, viewModel.TemplateSoftwareModal.Mode);
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(previousLanguage);
+            window.AllowExit = true;
+            window.Close();
+            try
+            {
+                if (Directory.Exists(isolatedCacheDir))
+                {
+                    Directory.Delete(isolatedCacheDir, recursive: true);
+                }
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+    }
+
+    [AvaloniaFact]
     public async Task SoftwareCatalogServiceEnforcesThreeTierIconPrecedenceHashRotationAndLearnedPersistence()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
