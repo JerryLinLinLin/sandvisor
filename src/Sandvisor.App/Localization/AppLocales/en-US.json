@@ -160,6 +160,7 @@
   "Network.PolicyAppliedStatus": "Updated network settings for {0}",
   "Library.TabTemplates": "Software Templates",
   "Library.TabBaseImages": "Base Images",
+  "Library.TemplatesHeaderDesc": "Reusable environments with pre-installed apps, shared across new sandboxes",
   "Library.BaseImagesHeaderDesc": "Clean read-only Windows 11 system images built from official ISOs",
   "Library.ColName": "Name",
   "Library.ColStatus": "Status",
