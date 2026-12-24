@@ -18,10 +18,9 @@
 </p>
 
 <p>
-  <a href="https://github.com/JerryLinLinLin/sandvisor/releases/latest"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/download-github-ja-light.svg">
-    <img src="docs/images/download-github-ja-dark.svg" height="48" alt="GitHub Releases からダウンロード">
-  </picture></a>
+  <a href="https://github.com/JerryLinLinLin/sandvisor/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/download-github-ja-light.svg"><img src="docs/images/download-github-ja-dark.svg" height="48" alt="GitHub Releases からダウンロード"></picture></a>
+  &nbsp;
+  <a href="https://apps.microsoft.com/detail/xp8bgk9l2r99vn"><picture><source media="(prefers-color-scheme: dark)" srcset="https://get.microsoft.com/images/ja%20light.svg"><img src="https://get.microsoft.com/images/ja%20dark.svg" height="48" alt="Microsoft Store からダウンロード"></picture></a>
 </p>
 
 </div>

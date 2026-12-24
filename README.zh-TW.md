@@ -18,10 +18,9 @@
 </p>
 
 <p>
-  <a href="https://github.com/JerryLinLinLin/sandvisor/releases/latest"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/download-github-zh-tw-light.svg">
-    <img src="docs/images/download-github-zh-tw-dark.svg" height="48" alt="下載自 GitHub Releases">
-  </picture></a>
+  <a href="https://github.com/JerryLinLinLin/sandvisor/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/download-github-zh-tw-light.svg"><img src="docs/images/download-github-zh-tw-dark.svg" height="48" alt="下載自 GitHub Releases"></picture></a>
+  &nbsp;
+  <a href="https://apps.microsoft.com/detail/xp8bgk9l2r99vn"><picture><source media="(prefers-color-scheme: dark)" srcset="https://get.microsoft.com/images/zh-tw%20light.svg"><img src="https://get.microsoft.com/images/zh-tw%20dark.svg" height="48" alt="從 Microsoft Store 下載"></picture></a>
 </p>
 
 </div>
