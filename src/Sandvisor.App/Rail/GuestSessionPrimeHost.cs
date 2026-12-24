@@ -40,11 +40,14 @@ internal static partial class GuestSessionPrimeHost
     private const int PipeIoTimeoutMs = 10_000;
     private const int MinTimeoutMs = 10_000;
     private const int MaxTimeoutMs = 120_000;
-    private const uint PostLoginSettleMs = 350u;
+    private const uint PostLoginSettleMs = 2_000u;
     private const uint DisconnectGuardMs = 2_500u;
 
-    private const int PrimeDesktopWidth = 1024;
-    private const int PrimeDesktopHeight = 768;
+    private const int BasePrimeDesktopWidth = 1280;
+    private const int BasePrimeDesktopHeight = 800;
+    private const int MinPrimeDesktopWidth = 1024;
+    private const int MinPrimeDesktopHeight = 768;
+    private const int MaxPrimeDesktopDimension = 4096;
 
     private const uint WmTimer = 0x0113u;
     private const uint WmAppDisconnect = 0x8001u;
@@ -314,9 +317,16 @@ internal static partial class GuestSessionPrimeHost
                 state.RecordFailure(string.Create(CultureInfo.InvariantCulture, $"RDP logon failed with code {code}."));
                 _ = PostMessageW(ctrlHwnd, WmAppQuit, nuint.Zero, nint.Zero);
             };
+            subscription.Disconnected += reason =>
+            {
+                state.RecordDisconnected(reason, RailSessionManager.TryReadExtendedDisconnectReason(client));
+                _ = PostMessageW(ctrlHwnd, WmAppQuit, nuint.Zero, nint.Zero);
+            };
             subscription.DisconnectedWithDetails += (_, args) =>
             {
-                state.RecordDisconnected(args.DisconnectReason, args.ExtendedDisconnectReason ?? 0);
+                state.RecordDisconnected(
+                    args.DisconnectReason,
+                    args.ExtendedDisconnectReason ?? RailSessionManager.TryReadExtendedDisconnectReason(client));
                 _ = PostMessageW(ctrlHwnd, WmAppQuit, nuint.Zero, nint.Zero);
             };
 
@@ -393,12 +403,18 @@ internal static partial class GuestSessionPrimeHost
         GuestSessionPrimeRequest request,
         string password)
     {
+        uint scalePercent = RailSessionManager.QueryDesktopScaleFactorPercent();
+        uint deviceScalePercent = RailSessionManager.ResolveDeviceScaleFactorPercent(scalePercent);
+        double scaleFactor = scalePercent / 100.0;
+        int desktopWidth = Math.Clamp((int)Math.Round(BasePrimeDesktopWidth * scaleFactor), MinPrimeDesktopWidth, MaxPrimeDesktopDimension) & ~1;
+        int desktopHeight = Math.Clamp((int)Math.Round(BasePrimeDesktopHeight * scaleFactor), MinPrimeDesktopHeight, MaxPrimeDesktopDimension) & ~1;
+
         client.Server = new BinaryString("127.0.0.1");
         client.UserName = new BinaryString(string.IsNullOrWhiteSpace(request.GuestUsername)
             ? SandvisorConstants.DefaultGuestUsername
             : request.GuestUsername.Trim());
-        client.DesktopWidth = PrimeDesktopWidth;
-        client.DesktopHeight = PrimeDesktopHeight;
+        client.DesktopWidth = desktopWidth;
+        client.DesktopHeight = desktopHeight;
         client.FullScreen = false;
 
         IMsRdpClientAdvancedSettings8 adv = client.AdvancedSettings9;
@@ -446,7 +462,11 @@ internal static partial class GuestSessionPrimeHost
         }
 
         NativeHiddenRailHost.DisableServerRedirectionPduProcessingFailClosed(extended);
-        extended.SetProperty(new BinaryString("EnableHardwareMode"), false);
+        // Match RailSessionHost full-desktop graphics and DPI properties so the first
+        // Edit Desktop reconnect attaches cleanly without forcing a framebuffer/DPI mode switch.
+        extended.SetProperty(new BinaryString("DesktopScaleFactor"), scalePercent);
+        extended.SetProperty(new BinaryString("DeviceScaleFactor"), deviceScalePercent);
+        extended.SetProperty(new BinaryString("EnableHardwareMode"), true);
         extended.SetProperty(new BinaryString("EnableLocationRedirection"), false);
 
         // Full-Desktop mode initializes explorer.exe rather than rdpinit.exe so later

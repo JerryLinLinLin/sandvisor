@@ -847,7 +847,10 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
             var displayNames = new List<string>(sanitizedEntries.Count);
             for (int i = 0; i < sanitizedEntries.Count; i++)
             {
-                displayNames.Add(sanitizedEntries[i].DisplayName);
+                if (!string.Equals(sanitizedEntries[i].Category, "builtin", StringComparison.OrdinalIgnoreCase))
+                {
+                    displayNames.Add(sanitizedEntries[i].DisplayName);
+                }
             }
 
             DateTimeOffset scannedAtUtc = DateTimeOffset.UtcNow;
@@ -977,6 +980,36 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
                 job.StagedBootstrapPaths,
                 caller,
                 jobToken).ConfigureAwait(false);
+
+            if (ready.RequiresRebootForServices && !jobToken.IsCancellationRequested)
+            {
+                // Legacy templates built before baseline v4 booted with DoSvc cached as Disabled in SCM.
+                // Bounce the maintenance VM once so SCM reloads DoSvc as Manual (Start=3) before MSIX operations.
+                SetPhase(job, TemplateSoftwareJobPhase.RebootingGuest);
+                lock (_stateLock)
+                {
+                    job.AppendLog("[Service] Rebooting maintenance VM once to activate Delivery Optimization (DoSvc) for MSIX packages.");
+                }
+
+                session = await _driver.BounceMaintenanceSessionAsync(
+                    initialTemplate,
+                    caller,
+                    job.TemporaryAllowInternet,
+                    jobToken).ConfigureAwait(false);
+                await _driver.EnsureInteractiveSessionReadyAsync(
+                    initialTemplate,
+                    session,
+                    caller,
+                    jobToken).ConfigureAwait(false);
+
+                SetPhase(job, TemplateSoftwareJobPhase.PreparingWinGet);
+                ready = await _driver.EnsureWinGetReadyAsync(
+                    initialTemplate,
+                    session,
+                    job.StagedBootstrapPaths,
+                    caller,
+                    jobToken).ConfigureAwait(false);
+            }
 
             if (!ready.IsReady)
             {

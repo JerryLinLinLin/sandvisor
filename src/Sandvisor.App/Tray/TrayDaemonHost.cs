@@ -2336,6 +2336,30 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
             if (isMaintenance)
             {
+                if (isUnexpected)
+                {
+                    bool maintStillRunning = runningMatch is not null
+                        || (!statusResp.HasAdminAccess && statusResp.HasActiveTemplateMaintenance);
+                    if (maintStillRunning)
+                    {
+                        string templateId = sandboxId[MaintPrefix.Length..];
+                        string notificationTitle = runningMatch?.Name
+                            ?? FindTemplateName(statusResp.State, templateId)
+                            ?? templateId;
+                        string unexpectedMessage = SandvisorLocalizer.Format("RailErr.DisconnectedUnexpectedly", disconnectReason);
+                        AppDiagnostics.Warning(
+                            "TrayHost",
+                            $"Unexpected disconnect while maintenance session='{sandboxId}' still running: reason={disconnectReason} extended={extendedDisconnectReason}.");
+                        ShowTrayNotification(
+                            notificationTitle,
+                            unexpectedMessage,
+                            NativeNotificationSeverity.Error,
+                            sandboxIdToOpen: null);
+                    }
+
+                    return;
+                }
+
                 // Standard-user GetStatus omits maint-* sessions when the caller lacks an admin lease.
                 // Reason 1 is local user-initiated close of the Full-Desktop RDP window; wake --ui so
                 // the user receives the one-click "Seal now / Keep running" confirmation modal.
@@ -3358,6 +3382,24 @@ internal sealed partial class TrayDaemonHost : IDisposable
         }
 
         return found && paths.Count > 0;
+    }
+
+    private static string? FindTemplateName(SandvisorStateDocument? state, string templateId)
+    {
+        if (state is null || string.IsNullOrWhiteSpace(templateId))
+        {
+            return null;
+        }
+
+        for (int i = 0; i < state.Templates.Count; i++)
+        {
+            if (string.Equals(state.Templates[i].Id, templateId, StringComparison.OrdinalIgnoreCase))
+            {
+                return state.Templates[i].Name;
+            }
+        }
+
+        return null;
     }
 
     private static string? ResolveDefaultTemplateId(

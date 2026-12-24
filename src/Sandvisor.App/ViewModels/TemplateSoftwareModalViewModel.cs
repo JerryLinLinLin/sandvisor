@@ -553,7 +553,10 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     [NotifyPropertyChangedFor(nameof(ShowReturnToQueueButton))]
     [NotifyPropertyChangedFor(nameof(ShowAirGappedTempInternetIndicator))]
     [NotifyPropertyChangedFor(nameof(ShowRdpActiveBanner))]
+    [NotifyPropertyChangedFor(nameof(ShowToolbarRefreshInventoryButton))]
     [NotifyPropertyChangedFor(nameof(ShowFinalizeButtonInInventory))]
+    [NotifyPropertyChangedFor(nameof(CanRefreshInventoryFromVm))]
+    [NotifyPropertyChangedFor(nameof(ShowToolbarRefreshInventoryButton))]
     [NotifyPropertyChangedFor(nameof(ShowSelectionDock))]
     [NotifyPropertyChangedFor(nameof(ShowModalFooter))]
     [NotifyPropertyChangedFor(nameof(ShowReadOnlyFooter))]
@@ -571,6 +574,8 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     [NotifyPropertyChangedFor(nameof(ShowDirectWingetSelectedAction))]
     [NotifyPropertyChangedFor(nameof(ShowStoreEmptyState))]
     [NotifyPropertyChangedFor(nameof(ShowFinalizeButtonInInventory))]
+    [NotifyPropertyChangedFor(nameof(CanRefreshInventoryFromVm))]
+    [NotifyPropertyChangedFor(nameof(ShowToolbarRefreshInventoryButton))]
     [NotifyPropertyChangedFor(nameof(ShowSelectionDock))]
     [NotifyPropertyChangedFor(nameof(ShowModalFooter))]
     [NotifyPropertyChangedFor(nameof(ShowReadOnlyFooter))]
@@ -578,6 +583,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowRdpActiveBanner))]
+    [NotifyPropertyChangedFor(nameof(ShowToolbarRefreshInventoryButton))]
     [NotifyPropertyChangedFor(nameof(ShowFinalizeButtonInInventory))]
     [NotifyPropertyChangedFor(nameof(ShowModalFooter))]
     [NotifyPropertyChangedFor(nameof(CanRefreshInventoryFromVm))]
@@ -585,6 +591,11 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     [NotifyPropertyChangedFor(nameof(IsDotWarn))]
     [NotifyPropertyChangedFor(nameof(IsDotOn))]
     public partial bool IsMaintenanceOpen { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowRdpActiveBanner))]
+    [NotifyPropertyChangedFor(nameof(ShowToolbarRefreshInventoryButton))]
+    public partial bool IsEditorDesktopOpen { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsDotBlue))]
@@ -603,6 +614,8 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     [NotifyPropertyChangedFor(nameof(ShowReturnToQueueButton))]
     [NotifyPropertyChangedFor(nameof(CanOpenEditorDesktop))]
     [NotifyPropertyChangedFor(nameof(ShowAirGappedTempInternetIndicator))]
+    [NotifyPropertyChangedFor(nameof(CanRefreshInventoryFromVm))]
+    [NotifyPropertyChangedFor(nameof(ShowToolbarRefreshInventoryButton))]
     [NotifyPropertyChangedFor(nameof(ShowFinalizeButtonInInventory))]
     [NotifyPropertyChangedFor(nameof(ShowModalFooter))]
     public partial bool IsJobActiveForCurrentTemplate { get; set; }
@@ -645,6 +658,8 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     public partial bool IsCheckingUpdates { get; set; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanRefreshInventoryFromVm))]
+    [NotifyPropertyChangedFor(nameof(ShowToolbarRefreshInventoryButton))]
     public partial bool IsRefreshingInventory { get; set; }
 
     [ObservableProperty]
@@ -656,6 +671,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowAirGappedRestartBanner))]
     [NotifyPropertyChangedFor(nameof(ShowRdpActiveBanner))]
+    [NotifyPropertyChangedFor(nameof(ShowToolbarRefreshInventoryButton))]
     [NotifyPropertyChangedFor(nameof(ShowAirGappedTempInternetIndicator))]
     public partial bool ShowAirGappedRestartConfirm { get; set; }
 
@@ -737,7 +753,9 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         && !IsJobActiveForCurrentTemplate
         && _globalSettings?.TemplateNetworkMode == NetworkIsolationMode.AirGapped;
 
-    public bool ShowRdpActiveBanner => IsMaintenanceOpen && !IsReadOnlyTemplate && !ShowAirGappedRestartConfirm && IsBrowsingMode;
+    public string? CurrentTemplateId => _template?.Id;
+
+    public bool ShowRdpActiveBanner => IsEditorDesktopOpen && IsMaintenanceOpen && !IsReadOnlyTemplate && !ShowAirGappedRestartConfirm && IsBrowsingMode;
 
     public bool IsDotBlue => IsJobActiveForCurrentTemplate || IsMaintenanceOpen;
 
@@ -853,6 +871,8 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
 
     public bool CanRefreshInventoryFromVm => IsMaintenanceOpen && !IsReadOnlyTemplate && !IsJobActiveForCurrentTemplate && !IsRefreshingInventory;
 
+    public bool ShowToolbarRefreshInventoryButton => CanRefreshInventoryFromVm && !ShowRdpActiveBanner;
+
     public bool ShowFinalizeButtonInInventory =>
         IsEditable
         && (IsDraftTemplate || IsMaintenanceOpen)
@@ -880,7 +900,8 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         bool isMaintenanceOpen,
         TemplateSoftwareJobState? activeOrLatestJob,
         bool preferInventoryTab = false,
-        bool showCompletedJobSummary = false)
+        bool showCompletedJobSummary = false,
+        bool isEditorDesktopOpen = false)
     {
         ArgumentNullException.ThrowIfNull(template);
 
@@ -907,6 +928,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         TemplateName = template.Name;
         IsReadOnlyTemplate = dependentSandboxCount > 0;
         IsMaintenanceOpen = isMaintenanceOpen;
+        IsEditorDesktopOpen = isMaintenanceOpen && isEditorDesktopOpen;
         IsDraftTemplate = !template.IsSealedReadOnly;
         ShowAirGappedRestartConfirm = false;
         SearchQuery = string.Empty;
@@ -955,7 +977,8 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     public void SyncFromState(
         SandvisorStateDocument state,
         IReadOnlyList<RunningSandboxInfo> runningSandboxes,
-        TemplateSoftwareJobState? latestJob)
+        TemplateSoftwareJobState? latestJob,
+        bool? isEditorDesktopOpen = null)
     {
         _globalSettings = state.Settings;
         if (_template is null)
@@ -1009,6 +1032,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         TemplateName = updated.Name;
         IsReadOnlyTemplate = nextReadOnly;
         IsMaintenanceOpen = maintOpen;
+        IsEditorDesktopOpen = maintOpen && (isEditorDesktopOpen ?? IsEditorDesktopOpen);
         IsDraftTemplate = !updated.IsSealedReadOnly;
 
         if (readOnlyChanged)
@@ -1060,6 +1084,24 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         }
 
         NotifyAllComputedProperties();
+    }
+
+    public void UpdateEditorDesktopOpen(string templateId, bool isEditorDesktopOpen)
+    {
+        if (_template is null
+            || !string.Equals(_template.Id, templateId, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        if (isEditorDesktopOpen && !IsMaintenanceOpen)
+        {
+            IsMaintenanceOpen = true;
+        }
+
+        IsEditorDesktopOpen = isEditorDesktopOpen;
+        OnPropertyChanged(nameof(ShowRdpActiveBanner));
+        OnPropertyChanged(nameof(ShowToolbarRefreshInventoryButton));
     }
 
     public void RefreshLocalizedText()
@@ -2899,6 +2941,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         OnPropertyChanged(nameof(ShowAirGappedRestartBanner));
         OnPropertyChanged(nameof(ShowAirGappedTempInternetIndicator));
         OnPropertyChanged(nameof(ShowRdpActiveBanner));
+        OnPropertyChanged(nameof(ShowToolbarRefreshInventoryButton));
         OnPropertyChanged(nameof(ShowFinalizeButtonInInventory));
         OnPropertyChanged(nameof(ShowReadOnlyFooter));
         OnPropertyChanged(nameof(ShowModalFooter));

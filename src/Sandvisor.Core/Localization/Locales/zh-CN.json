@@ -379,6 +379,7 @@
   "SoftwareErr.InstallerRequiresDesktop": "该软件安装程序需要手动交互操作，请打开编辑桌面进行安装。",
   "SoftwareErr.InstallFailedGeneric": "安装失败，可查看详细日志或打开编辑桌面手动安装。",
   "SoftwareErr.PackageNotFound": "软件源中未找到该软件包，请检查包 ID 是否正确。",
+  "SoftwareErr.ServiceDisabled": "模板中所需的 Windows 部署服务处于禁用状态，请重启模板后重试。",
   "SoftwareErr.SessionPrimeFailed": "无法初始化模板用户会话。请先打开一次编辑桌面后重试。",
   "SoftwareErr.SourceUnavailable": "无法连接软件源，请检查网络连通性后重试。",
   "SoftwareErr.TimeoutOrInteractive": "安装超时或正在等待交互输入，建议打开编辑桌面手动安装。",

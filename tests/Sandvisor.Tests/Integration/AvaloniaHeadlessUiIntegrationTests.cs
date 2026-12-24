@@ -119,6 +119,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
         public bool HasAdminAccess { get; set; }
 
+        public bool? HasActiveTemplateMaintenance { get; set; }
+
         public bool HasOtherUsersResources { get; set; }
 
         public bool HasOtherUsersRunningSandboxes { get; set; }
@@ -499,6 +501,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 HostGpus: HostGpus,
                 ActiveLaunchPhase: ActiveLaunchPhase,
                 HasAdminAccess: HasAdminAccess,
+                HasActiveTemplateMaintenance: HasActiveTemplateMaintenance ?? _running.Any(r => r.State == SandboxInstanceState.Maintenance),
                 HasOtherUsersResources: HasOtherUsersResources,
                 HasOtherUsersRunningSandboxes: HasOtherUsersRunningSandboxes,
                 ActiveCopyOperations: ActiveCopyOperations,
@@ -17726,6 +17729,143 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.False(chromeCard.ShowInstallAction);
             Assert.Equal("134.0.1", chromeCard.VersionText);
             Assert.NotNull(chromeCard.IconBitmap);
+
+            // Verify Editor Desktop button prominence (BtnSecondary + InfoTip) and strict separation between
+            // background maintenance VM running vs. actual Editor Desktop RDP window open!
+            Button openDesktopButton = window.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "OpenEditorDesktopButton");
+            Border editorDesktopInfoTip = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "EditorDesktopInfoTip");
+            Border rdpActiveBanner = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "RdpActiveBanner");
+            Button inventoryRefreshButton = window.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "InventoryRefreshFromVmButton");
+            Assert.Contains("BtnSecondary", openDesktopButton.Classes);
+            Assert.True(openDesktopButton.IsVisible);
+            Assert.True(editorDesktopInfoTip.IsVisible);
+            Assert.False(rdpActiveBanner.IsVisible);
+            Assert.False(viewModel.TemplateSoftwareModal.ShowToolbarRefreshInventoryButton);
+
+            string maintSandboxId = $"maint-{editableTemplate.Id}";
+            var maintRunning = new RunningSandboxInfo(
+                SandboxId: maintSandboxId,
+                ComputeSystemId: "vm-maint-store",
+                Name: editableTemplate.Name,
+                LifecycleMode: LifecycleMode.Persistent,
+                State: SandboxInstanceState.Maintenance,
+                ActiveWindowCount: 0,
+                ActiveProcessCount: 1,
+                LocalRdpTunnelPort: 54321,
+                BorderAccentHex: "#0A6CD6",
+                GuestUsername: SandvisorConstants.DefaultGuestUsername,
+                ProtectedPasswordBase64: string.Empty,
+                StartedAtUtc: now,
+                UseFullDesktopRdp: true,
+                NetworkMode: NetworkIsolationMode.InternetOnly,
+                MaintenanceTemplateId: editableTemplate.Id);
+            backend.SetRunningSandboxes([.. CreateSeedRunning(), maintRunning]);
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // 1) Maintenance VM running in background with NO open RDP window: banner stays hidden, Templates row says
+            // "后台编辑中", and Inventory tab exposes the fallback "Refresh list" toolbar button so users can rescan!
+            Assert.True(viewModel.TemplateSoftwareModal.IsMaintenanceOpen);
+            Assert.False(viewModel.TemplateSoftwareModal.IsEditorDesktopOpen);
+            Assert.False(viewModel.TemplateSoftwareModal.ShowRdpActiveBanner);
+            Assert.True(viewModel.TemplateSoftwareModal.ShowToolbarRefreshInventoryButton);
+            Assert.False(rdpActiveBanner.IsVisible);
+            Assert.True(editRow.IsMaintenanceOpen);
+            Assert.False(editRow.IsEditorDesktopOpen);
+            Assert.Equal(Loc.Instance.LibraryTemplateMaintenanceRunningStatus, editRow.SubtitleText);
+            CaptureIfRequested(window, captureDir, "software-store-modal-maint-bg-no-rdp-light.png");
+
+            viewModel.TemplateSoftwareModal.SelectInventoryTabCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(inventoryRefreshButton.IsVisible);
+            CaptureIfRequested(window, captureDir, "software-store-modal-inventory-maint-bg-light.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "software-store-modal-inventory-maint-bg-dark.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            viewModel.TemplateSoftwareModal.SelectStoreTabCommand.Execute(null);
+            PumpUi(window);
+
+            // 2) Full-desktop RDP window opens (WindowCountChanged 1): banner appears immediately, toolbar Refresh button
+            // hides (no duplicate button), and Templates row says "编辑桌面已打开".
+            rail.EmitWindowCount(maintSandboxId, 1);
+            PumpUi(window);
+            Assert.True(viewModel.TemplateSoftwareModal.IsEditorDesktopOpen);
+            Assert.True(viewModel.TemplateSoftwareModal.ShowRdpActiveBanner);
+            Assert.False(viewModel.TemplateSoftwareModal.ShowToolbarRefreshInventoryButton);
+            Assert.True(rdpActiveBanner.IsVisible);
+            Assert.False(inventoryRefreshButton.IsVisible);
+            Assert.True(editRow.IsEditorDesktopOpen);
+            Assert.Equal(Loc.Instance.LibraryTemplateEditingStatus, editRow.SubtitleText);
+            CaptureIfRequested(window, captureDir, "software-store-modal-rdp-open-light.png");
+
+            // 3) Full-desktop RDP window closes while maintenance VM stays running (WindowCountChanged 0):
+            // banner disappears immediately and Templates row switches back to "后台编辑中".
+            rail.EmitWindowCount(maintSandboxId, 0);
+            PumpUi(window);
+            Assert.True(viewModel.TemplateSoftwareModal.IsMaintenanceOpen);
+            Assert.False(viewModel.TemplateSoftwareModal.IsEditorDesktopOpen);
+            Assert.False(viewModel.TemplateSoftwareModal.ShowRdpActiveBanner);
+            Assert.True(viewModel.TemplateSoftwareModal.ShowToolbarRefreshInventoryButton);
+            Assert.False(rdpActiveBanner.IsVisible);
+            Assert.False(editRow.IsEditorDesktopOpen);
+            Assert.Equal(Loc.Instance.LibraryTemplateMaintenanceRunningStatus, editRow.SubtitleText);
+
+            // 4a) Unexpected server-initiated disconnect (reason=3, e.g. RdpIdd crash) while elevated must emit an error
+            // toast and must NOT pop up the "Seal now?" modal.
+            viewModel.Notifications.Clear();
+            rail.EmitWindowCount(maintSandboxId, 1);
+            PumpUi(window);
+            rail.EmitSessionDisconnected(maintSandboxId, disconnectReason: 3, extendedDisconnectReason: 0);
+            await Task.Delay(50);
+            PumpUi(window);
+            Assert.False(viewModel.TemplateSoftwareModal.ShowRdpActiveBanner);
+            Assert.False(viewModel.HasActiveDialog);
+            Assert.Contains(viewModel.Notifications, n => n.Severity == ToastSeverity.Error && n.Title == editableTemplate.Name);
+
+            // 4b) Unprivileged client parity: when HasAdminAccess == false, GetStatus omits maint-* from RunningSandboxes
+            // and reports HasActiveTemplateMaintenance == true instead; unexpected disconnect must STILL emit an error toast!
+            bool previousAdminAccess = backend.HasAdminAccess;
+            viewModel.Notifications.Clear();
+            backend.HasAdminAccess = false;
+            backend.HasActiveTemplateMaintenance = true;
+            backend.SetRunningSandboxes(CreateSeedRunning());
+            rail.EmitWindowCount(maintSandboxId, 1);
+            PumpUi(window);
+            rail.EmitSessionDisconnected(maintSandboxId, disconnectReason: 3, extendedDisconnectReason: 0);
+            await Task.Delay(50);
+            PumpUi(window);
+            Assert.False(viewModel.HasActiveDialog);
+            Assert.Contains(viewModel.Notifications, n => n.Severity == ToastSeverity.Error && n.Title == editableTemplate.Name);
+            backend.HasAdminAccess = previousAdminAccess;
+            backend.HasActiveTemplateMaintenance = null;
+            backend.SetRunningSandboxes([.. CreateSeedRunning(), maintRunning]);
+            await viewModel.RefreshStateAsync();
+            viewModel.Notifications.Clear();
+            PumpUi(window);
+
+            // Capture Dark theme with prominent Editor Desktop button + InfoTip + active RDP banner!
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            rail.EmitWindowCount(maintSandboxId, 1);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "software-store-modal-rdp-open-dark.png");
+            rail.EmitWindowCount(maintSandboxId, 0);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "software-store-modal-maint-bg-no-rdp-dark.png");
+            viewModel.CloseTemplateSoftwareModal();
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "templates-maint-bg-no-rdp-dark.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "templates-maint-bg-no-rdp-light.png");
+            backend.SetRunningSandboxes(CreateSeedRunning());
+            await viewModel.RefreshStateAsync();
+            viewModel.OpenTemplateSoftwareModal(editableTemplate.Id, preferInventoryTab: false);
+            PumpUi(window);
+            modalCard = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalCard");
+            modalHeader = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalHeader");
+            modalFooter = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalFooter");
+            selectionDock = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "StoreSelectionDock");
 
             // Capture idle Store state (0 selected -> clean full-height browsing canvas, zero floating dock).
             viewModel.TemplateSoftwareModal.SetAvailableUpdateForTesting("Microsoft.VisualStudioCode", "1.99.2");

@@ -1880,13 +1880,20 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             using RegistryKey machineHive = root.CreateSubKey("Machine", writable: true)!;
             using RegistryKey userHive = root.CreateSubKey("User", writable: true)!;
 
-            // Seed one existing standard service, one per-user template service, and one AutoLogger;
-            // intentionally omit others to verify OpenSubKey-only behavior never creates missing keys.
+            // Seed one existing standard service, one legacy-disabled DoSvc, one per-user template service,
+            // and one AutoLogger; intentionally omit others to verify OpenSubKey-only behavior never creates missing keys.
             using (RegistryKey svcKey = machineHive.CreateSubKey(
                 GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix + "edgeupdate",
                 writable: true)!)
             {
                 svcKey.SetValue("Start", 2, RegistryValueKind.DWord);
+            }
+
+            using (RegistryKey doSvcKey = machineHive.CreateSubKey(
+                GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix + "DoSvc",
+                writable: true)!)
+            {
+                doSvcKey.SetValue("Start", 4, RegistryValueKind.DWord);
             }
 
             using (RegistryKey perUserSvcKey = machineHive.CreateSubKey(
@@ -1972,6 +1979,15 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             using (RegistryKey svcKey = machineHive.OpenSubKey(GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix + "edgeupdate")!)
             {
                 Assert.Equal(4, svcKey.GetValue("Start"));
+            }
+
+            // Legacy disabled DoSvc (Start=4) must be restored to Manual (Start=3) while DODownloadMode=99 stays intact.
+            Assert.DoesNotContain("DoSvc", GuestBackgroundOptimizationPolicy.DisabledStandardServices, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains("DoSvc", GuestBackgroundOptimizationPolicy.RestoredManualServices, StringComparer.OrdinalIgnoreCase);
+            Assert.True(GuestBackgroundOptimizationPolicy.CurrentBaselineRevision >= 4);
+            using (RegistryKey doSvcKey = machineHive.OpenSubKey(GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix + "DoSvc")!)
+            {
+                Assert.Equal(3, doSvcKey.GetValue("Start"));
             }
 
             Assert.Null(machineHive.OpenSubKey(GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix + "MicrosoftEdgeElevationService"));

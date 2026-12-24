@@ -60,6 +60,23 @@ public sealed partial class RailSessionManager : IDisposable
     public event Action<string, string>? SessionError;
     public event Action<string, int, int>? SessionDisconnected;
 
+    internal static int TryReadExtendedDisconnectReason(IMsRdpClient10? client)
+    {
+        if (client is null)
+        {
+            return 0;
+        }
+
+        try
+        {
+            return (int)client.ExtendedDisconnectReason;
+        }
+        catch (Exception ex) when (ex is COMException or InvalidOperationException)
+        {
+            return 0;
+        }
+    }
+
     public static bool IsUnexpectedDisconnectReason(int disconnectReason, int extendedDisconnectReason)
     {
         bool isProtocolOrOomExtended = extendedDisconnectReason == 6
@@ -669,6 +686,9 @@ public sealed partial class RailSessionManager : IDisposable
         private RdpClientEventSubscription? _subscription;
         private HostToGuestClipboardSync? _clipboardSync;
         private DispatcherTimer? _desktopResizeDebounceTimer;
+        private VirtualDesktopSize? _appliedDesktopSize;
+        private uint _appliedDesktopScalePercent;
+        private int _disconnectHandled;
         private int _disconnectNotified;
         private bool _manualClipboardSyncActive;
         private bool _isConnected;
@@ -982,6 +1002,9 @@ public sealed partial class RailSessionManager : IDisposable
                     _diagnosticLogger);
                 SubscribeToClientEvents(_client, subscribeLoginCompleted: false);
 
+                _appliedDesktopSize = desktopSize;
+                _appliedDesktopScalePercent = scalePercent;
+
                 _diagnosticLogger?.Info(
                     "RailSession",
                     string.Create(
@@ -1062,39 +1085,65 @@ public sealed partial class RailSessionManager : IDisposable
                 _loginCompletedTcs.TrySetException(new InvalidOperationException(message));
                 _onError(message);
             };
+            _subscription.Disconnected += reason =>
+            {
+                int extendedReason = TryReadExtendedDisconnectReason(_client);
+                HandleClientDisconnected(
+                    eventSource: "Disconnected",
+                    reason: reason,
+                    extendedReason: extendedReason,
+                    detailMessage: null);
+            };
             _subscription.DisconnectedWithDetails += (_, args) =>
             {
-                int reason = args.DisconnectReason;
-                int extendedReason = args.ExtendedDisconnectReason ?? 0;
-                _isConnected = false;
-
-                bool unexpected = IsUnexpectedDisconnectReason(reason, extendedReason);
-                string detailsMessage = string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"DisconnectedWithDetails sandbox='{_sandbox.SandboxId}' reason={reason} extended={extendedReason} detail='{args.DisconnectErrorMessage}' unexpected={unexpected}");
-
-                if (unexpected)
-                {
-                    _diagnosticLogger?.Warning("RailEvents", detailsMessage);
-                }
-                else
-                {
-                    _diagnosticLogger?.Info("RailEvents", detailsMessage);
-                }
-
-                CleanupTrackedWindows();
-                _onWindowCountChanged(0);
-
-                if (!_loginCompletedTcs.Task.IsCompleted)
-                {
-                    _loginCompletedTcs.TrySetException(
-                        new InvalidOperationException(
-                            SandvisorLocalizer.Format("RailErr.DisconnectedBeforeLogin", reason)));
-                }
-
-                NotifyDisconnectedOnce(reason, extendedReason);
-                Dispatcher.UIThread.Post(Dispose);
+                int extendedReason = args.ExtendedDisconnectReason ?? TryReadExtendedDisconnectReason(_client);
+                HandleClientDisconnected(
+                    eventSource: "DisconnectedWithDetails",
+                    reason: args.DisconnectReason,
+                    extendedReason: extendedReason,
+                    detailMessage: args.DisconnectErrorMessage);
             };
+        }
+
+        private void HandleClientDisconnected(
+            string eventSource,
+            int reason,
+            int extendedReason,
+            string? detailMessage)
+        {
+            if (Interlocked.Exchange(ref _disconnectHandled, 1) != 0)
+            {
+                return;
+            }
+
+            _isConnected = false;
+
+            bool unexpected = IsUnexpectedDisconnectReason(reason, extendedReason);
+            string detailsMessage = string.Create(
+                CultureInfo.InvariantCulture,
+                $"{eventSource} sandbox='{_sandbox.SandboxId}' reason={reason} extended={extendedReason} detail='{detailMessage}' unexpected={unexpected}");
+
+            if (unexpected)
+            {
+                _diagnosticLogger?.Warning("RailEvents", detailsMessage);
+            }
+            else
+            {
+                _diagnosticLogger?.Info("RailEvents", detailsMessage);
+            }
+
+            CleanupTrackedWindows();
+            _onWindowCountChanged(0);
+
+            if (!_loginCompletedTcs.Task.IsCompleted)
+            {
+                _loginCompletedTcs.TrySetException(
+                    new InvalidOperationException(
+                        SandvisorLocalizer.Format("RailErr.DisconnectedBeforeLogin", reason)));
+            }
+
+            NotifyDisconnectedOnce(reason, extendedReason);
+            Dispatcher.UIThread.Post(Dispose);
         }
 
         private void CleanupTrackedWindows()
@@ -1118,13 +1167,14 @@ public sealed partial class RailSessionManager : IDisposable
 
             if (IsFullDesktopMode && _rdpView is not null && !_disposed)
             {
-                try
+                // Avoid sending a redundant synchronous DisplayControl mode-set PDU right during
+                // OnLoginCompleted when the window size and DPI already match initial Connect()
+                // parameters; doing so on a freshly reconnected session can crash guest RdpIdd.dll.
+                VirtualDesktopSize currentSize = QueryDesktopWindowSize();
+                uint currentScale = QueryFullDesktopWindowScalePercent();
+                if (_appliedDesktopSize != currentSize || _appliedDesktopScalePercent != currentScale)
                 {
-                    ApplyFullDesktopDisplaySettings();
-                }
-                catch (Exception ex) when (ex is COMException or InvalidOperationException)
-                {
-                    _diagnosticLogger?.Debug("RailSession", $"Initial full-desktop TryUpdateSessionDisplaySettings skipped: {ex.Message}");
+                    ScheduleDesktopDisplaySettingsUpdate();
                 }
             }
 
@@ -1228,18 +1278,27 @@ public sealed partial class RailSessionManager : IDisposable
 
             VirtualDesktopSize desktopSize = QueryDesktopWindowSize();
             uint scalePercent = QueryFullDesktopWindowScalePercent();
+            if (_appliedDesktopSize == desktopSize && _appliedDesktopScalePercent == scalePercent)
+            {
+                return;
+            }
+
             uint deviceScalePercent = ResolveDeviceScaleFactorPercent(scalePercent);
             uint physicalWidthMm = ComputePhysicalDimensionMillimeters(desktopSize.Width, scalePercent);
             uint physicalHeightMm = ComputePhysicalDimensionMillimeters(desktopSize.Height, scalePercent);
 
-            _ = _rdpView.TryUpdateSessionDisplaySettings(
+            if (_rdpView.TryUpdateSessionDisplaySettings(
                 (uint)desktopSize.Width,
                 (uint)desktopSize.Height,
                 physicalWidthMm,
                 physicalHeightMm,
                 0u,
                 scalePercent,
-                deviceScalePercent);
+                deviceScalePercent))
+            {
+                _appliedDesktopSize = desktopSize;
+                _appliedDesktopScalePercent = scalePercent;
+            }
         }
 
         private void OnDesktopWindowResized(object? sender, WindowResizedEventArgs e)
@@ -1309,6 +1368,7 @@ public sealed partial class RailSessionManager : IDisposable
                 return;
             }
 
+            Interlocked.Exchange(ref _disconnectHandled, 1);
             _diagnosticLogger?.Info("RailSession", $"Full-desktop editor window closed by user for sandbox='{_sandbox.SandboxId}'.");
             StopDesktopDisplayDebounceTimer();
             if (_desktopHostWindow is not null)

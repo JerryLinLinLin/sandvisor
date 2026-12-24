@@ -286,6 +286,7 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string LibraryTemplateDraftNotice => GetApp("Library.TemplateDraftNotice");
     public string LibraryTemplateOpeningStatus => GetApp("Library.TemplateOpeningStatus");
     public string LibraryTemplateEditingStatus => GetApp("Library.TemplateEditingStatus");
+    public string LibraryTemplateMaintenanceRunningStatus => GetApp("Library.TemplateMaintenanceRunningStatus");
     public string LibraryTemplateFinalizingStatus => GetApp("Library.TemplateFinalizingStatus");
     public string LibraryTemplateCloningStatus => GetApp("Library.TemplateCloningStatus");
     public string LibraryTemplateDeletingStatus => GetApp("Library.TemplateDeletingStatus");
