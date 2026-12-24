@@ -379,6 +379,7 @@
   "SoftwareErr.InstallerRequiresDesktop": "このインストーラーは対話形式の操作が必要です。編集デスクトップを開いて手動でインストールしてください。",
   "SoftwareErr.InstallFailedGeneric": "インストールに失敗しました。詳細ログを確認するか、編集デスクトップで手動インストールしてください。",
   "SoftwareErr.PackageNotFound": "ソフトウェアカタログにパッケージが見つかりません。パッケージ ID を確認してください。",
+  "SoftwareErr.SessionPrimeFailed": "テンプレートのユーザーセッションを初期化できませんでした。編集デスクトップを一度開いてから再試行してください。",
   "SoftwareErr.SourceUnavailable": "ソフトウェアカタログに接続できませんでした。ネットワーク接続を確認して再試行してください。",
   "SoftwareErr.TimeoutOrInteractive": "インストールがタイムアウトしたか、ユーザー入力待ちになっています。編集デスクトップを開いて手動インストールしてください。",
   "SoftwareErr.WinGetNotReady": "テンプレート内で Windows パッケージマネージャーを準備できませんでした。",

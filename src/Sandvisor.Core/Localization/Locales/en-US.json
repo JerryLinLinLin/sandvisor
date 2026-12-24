@@ -379,6 +379,7 @@
   "SoftwareErr.InstallerRequiresDesktop": "This installer requires interactive setup. Open the editor desktop to install it manually.",
   "SoftwareErr.InstallFailedGeneric": "Installation failed. Open the details log or install this app in the editor desktop.",
   "SoftwareErr.PackageNotFound": "Package was not found in the software catalog. Check the package ID and try again.",
+  "SoftwareErr.SessionPrimeFailed": "Could not initialize the template user session. Open the editor desktop once and try again.",
   "SoftwareErr.SourceUnavailable": "Could not reach the software catalog source. Check internet connectivity and try again.",
   "SoftwareErr.TimeoutOrInteractive": "Installation timed out or waited for user input. Open the editor desktop to install it manually.",
   "SoftwareErr.WinGetNotReady": "Could not prepare Windows Package Manager inside the template.",

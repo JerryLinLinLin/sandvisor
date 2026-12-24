@@ -28,6 +28,12 @@ public static partial class Program
             return AdminElevationHelper.RunGrantAdminSession(args);
         }
 
+        // Pure Win32 hidden one-shot RDP guest session primer (zero Avalonia, exits after logon).
+        if (GuestSessionPrimeHost.IsPrimeSessionCommandLine(args))
+        {
+            return GuestSessionPrimeHost.Run(args);
+        }
+
         if (RailWorkerHost.IsWorkerCommandLine(args))
         {
             return RailWorkerHost.Run(args);

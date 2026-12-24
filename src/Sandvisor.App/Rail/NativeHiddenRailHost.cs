@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.Marshalling;
 using MSTSCLib;
 using Sandvisor.Core.Diagnostics;
+using BinaryString = MsRdpEx.Interop.BinaryString;
 
 namespace Sandvisor.App.Rail;
 
@@ -190,6 +191,44 @@ public sealed partial class NativeHiddenRailHost : IDisposable
 
         _disposed = true;
         DisposeNativeResources();
+    }
+
+    internal static void DisableServerRedirectionPduProcessingFailClosed(
+        IMsRdpExtendedSettings extended,
+        RollingDiagnosticLogger? diagnosticLogger = null)
+    {
+        ArgumentNullException.ThrowIfNull(extended);
+
+        try
+        {
+            object? corePropsObj = extended.GetProperty(new BinaryString("CoreProperties"));
+            if (corePropsObj is null
+                || !MSTSCLibExtensions.TryGetInterface(corePropsObj, out IMsRdpExtendedSettings? coreProperties)
+                || coreProperties is null)
+            {
+                throw new InvalidOperationException(
+                    "RDP CoreProperties interface is unavailable on mstscax; refusing to connect because Server Redirection PDU processing cannot be disabled.");
+            }
+
+            coreProperties.SetProperty(new BinaryString("EnableServerRedirectionPduProcessing"), false);
+            object? readback = coreProperties.GetProperty(new BinaryString("EnableServerRedirectionPduProcessing"));
+            bool stillEnabled = readback is null || Convert.ToBoolean(readback, CultureInfo.InvariantCulture);
+            if (stillEnabled)
+            {
+                throw new InvalidOperationException(
+                    "RDP CoreProperties.EnableServerRedirectionPduProcessing readback did not confirm false; refusing to connect.");
+            }
+        }
+        catch (Exception ex) when (ex is COMException or InvalidCastException or FormatException or NotSupportedException)
+        {
+            diagnosticLogger?.Error(
+                "RailSession",
+                "Failed to disable CoreProperties.EnableServerRedirectionPduProcessing on mstscax; refusing to connect.",
+                ex);
+            throw new InvalidOperationException(
+                $"Failed to disable RDP Server Redirection PDU processing on mstscax: {ex.Message}",
+                ex);
+        }
     }
 
     private static string ResolveMsRdpExLibraryPath()

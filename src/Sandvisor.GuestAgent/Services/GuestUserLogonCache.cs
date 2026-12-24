@@ -13,12 +13,14 @@ internal sealed class GuestLogonExecutionContext : IDisposable
         SafeKernelHandle? primaryToken,
         string profilePath,
         Dictionary<string, string> environmentVariables,
-        string userContext)
+        string userContext,
+        string? desktopName = null)
     {
         PrimaryToken = primaryToken;
         ProfilePath = profilePath;
         EnvironmentVariables = environmentVariables;
         UserContext = userContext;
+        DesktopName = desktopName;
     }
 
     public SafeKernelHandle? PrimaryToken { get; }
@@ -28,6 +30,8 @@ internal sealed class GuestLogonExecutionContext : IDisposable
     public Dictionary<string, string> EnvironmentVariables { get; }
 
     public string UserContext { get; }
+
+    public string? DesktopName { get; }
 
     public void Dispose()
     {
@@ -355,7 +359,7 @@ internal sealed class GuestUserLogonCache : IDisposable
         return duplicated;
     }
 
-    private static unsafe Dictionary<string, string> CreateEnvironmentForToken(SafeKernelHandle tokenHandle)
+    internal static unsafe Dictionary<string, string> CreateEnvironmentForToken(SafeKernelHandle tokenHandle)
     {
         if (!GuestSystemNative.CreateEnvironmentBlock(out nint envBlock, tokenHandle, inherit: false)
             || envBlock == nint.Zero)

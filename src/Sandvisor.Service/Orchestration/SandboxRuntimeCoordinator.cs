@@ -246,6 +246,12 @@ internal sealed partial class SandboxRuntimeCoordinator
     private readonly string? _serviceSignerThumbprint;
     private readonly bool _selfSignatureVerificationFailed;
 
+    internal string? ServiceImagePath => _serviceImagePath;
+
+    internal string? ServiceSignerThumbprint => _serviceSignerThumbprint;
+
+    internal bool SelfSignatureVerificationFailed => _selfSignatureVerificationFailed;
+
     private readonly SandvisorConfigStore _configStore;
     private readonly HcsComputeManager _hcsComputeManager;
     private readonly HcnNetworkManager _hcnNetworkManager;
@@ -1376,8 +1382,48 @@ internal sealed partial class SandboxRuntimeCoordinator
             }
         }
 
-        SemaphoreSlim templateLock = GetTemplateLock(trimmedTemplateId);
         string maintenanceSandboxId = GetMaintenanceSandboxId(trimmedTemplateId);
+        const int MaxPrimeWaitRetries = 3;
+
+        for (int attempt = 0; ; attempt++)
+        {
+            (IpcResponse? response, ActiveSandboxSession? sessionToAwaitPrime) =
+                await TryStartTemplateMaintenanceUnderLocksAsync(
+                    requestId,
+                    trimmedTemplateId,
+                    maintenanceSandboxId,
+                    normalizedInstallerPath,
+                    caller,
+                    allowPrimeDeferral: attempt < MaxPrimeWaitRetries,
+                    cancellationToken).ConfigureAwait(false);
+
+            if (response is not null)
+            {
+                return response;
+            }
+
+            if (sessionToAwaitPrime is not null)
+            {
+                await sessionToAwaitPrime.RdpPrimeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                sessionToAwaitPrime.RdpPrimeGate.Release();
+                continue;
+            }
+
+            throw new InvalidOperationException("Unexpected null response from template maintenance startup.");
+        }
+    }
+
+    private async Task<(IpcResponse? Response, ActiveSandboxSession? SessionToAwaitPrime)>
+        TryStartTemplateMaintenanceUnderLocksAsync(
+            string requestId,
+            string trimmedTemplateId,
+            string maintenanceSandboxId,
+            string? normalizedInstallerPath,
+            CallerIdentityInfo caller,
+            bool allowPrimeDeferral,
+            CancellationToken cancellationToken)
+    {
+        SemaphoreSlim templateLock = GetTemplateLock(trimmedTemplateId);
         SemaphoreSlim sandboxLock = GetSandboxLock(maintenanceSandboxId);
 
         await templateLock.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -1390,45 +1436,52 @@ internal sealed partial class SandboxRuntimeCoordinator
                 SoftwareTemplateRecord? template = FindTemplate(state, trimmedTemplateId);
                 if (template is null)
                 {
-                    return new IpcResponse(
+                    return (new IpcResponse(
                         requestId,
                         Success: false,
                         ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateNotFound", trimmedTemplateId),
-                        ErrorCode: IpcErrorCodes.NotFound);
+                        ErrorCode: IpcErrorCodes.NotFound), null);
                 }
 
                 BaseImageRecord? baseImage = FindBaseImage(state, template.BaseImageId);
                 if (baseImage is null)
                 {
-                    return new IpcResponse(
+                    return (new IpcResponse(
                         requestId,
                         Success: false,
                         ErrorMessage: SandvisorLocalizer.Format(
                             "ServiceErr.TemplateBaseImageNotFound",
                             template.BaseImageId,
                             template.Name),
-                        ErrorCode: IpcErrorCodes.NotFound);
+                        ErrorCode: IpcErrorCodes.NotFound), null);
                 }
 
                 if (GuestEnvironmentCompatibility.IsTemplateOutdated(state, template))
                 {
-                    return new IpcResponse(
+                    return (new IpcResponse(
                         requestId,
                         Success: false,
                         ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateOutdated", template.Name),
-                        ErrorCode: IpcErrorCodes.PreconditionFailed);
+                        ErrorCode: IpcErrorCodes.PreconditionFailed), null);
                 }
 
                 if (_runningSessions.TryGetValue(maintenanceSandboxId, out ActiveSandboxSession? existingMaint))
                 {
                     if (!existingMaint.IsTemplateMaintenance)
                     {
-                        return InvalidResourceIdResponse(requestId, maintenanceSandboxId);
+                        return (InvalidResourceIdResponse(requestId, maintenanceSandboxId), null);
                     }
 
                     if (!IsAuthorizedForSession(caller, existingMaint))
                     {
-                        return ElevationRequiredResponse(requestId);
+                        return (ElevationRequiredResponse(requestId), null);
+                    }
+
+                    // Release templateLock and sandboxLock BEFORE awaiting RdpPrimeGate so
+                    // CleanupExitedSessionAsync / StopSandbox cannot deadlock waiting for sandboxLock.
+                    if (allowPrimeDeferral && existingMaint.RdpPrimeGate.CurrentCount == 0)
+                    {
+                        return (null, existingMaint);
                     }
 
                     if (caller.ProcessId > 0
@@ -1443,43 +1496,43 @@ internal sealed partial class SandboxRuntimeCoordinator
                         existingMaint.EffectiveNetwork,
                         ownerSid: null);
 
-                    return new IpcResponse(
+                    return (new IpcResponse(
                         RequestId: requestId,
                         Success: true,
                         LaunchedSandbox: existingMaint.ToRunningInfo(),
                         Template: template,
-                        WarningMessage: existingMaintVpnWarning);
+                        WarningMessage: existingMaintVpnWarning), null);
                 }
 
                 if (_hasActiveSoftwareJobForTemplate?.Invoke(template.Id) == true)
                 {
-                    return new IpcResponse(
+                    return (new IpcResponse(
                         requestId,
                         Success: false,
                         ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateSoftwareJobBlockingAction", template.Name),
-                        ErrorCode: IpcErrorCodes.Conflict);
+                        ErrorCode: IpcErrorCodes.Conflict), null);
                 }
 
                 if (string.IsNullOrWhiteSpace(template.VhdxPath)
                     || !ResourceIdValidator.IsPathWithinDirectory(template.VhdxPath, _configStore.DataRootPath)
                     || !File.Exists(template.VhdxPath))
                 {
-                    return new IpcResponse(
+                    return (new IpcResponse(
                         requestId,
                         Success: false,
-                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateDiskMissing", template.VhdxPath));
+                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateDiskMissing", template.VhdxPath)), null);
                 }
 
                 IReadOnlyList<string> dependents = GetDependentSandboxNames(state, template.Id);
                 if (dependents.Count > 0)
                 {
-                    return new IpcResponse(
+                    return (new IpcResponse(
                         requestId,
                         Success: false,
                         ErrorMessage: SandvisorLocalizer.Format(
                             "ServiceErr.TemplateDependentSandboxes",
                             template.Name,
-                            string.Join(", ", dependents)));
+                            string.Join(", ", dependents))), null);
                 }
 
                 long maintOpId = _activityLog?.StartOperation(
@@ -1590,12 +1643,12 @@ internal sealed partial class SandboxRuntimeCoordinator
                         session.EffectiveNetwork,
                         ownerSid: null);
 
-                    return new IpcResponse(
+                    return (new IpcResponse(
                         RequestId: requestId,
                         Success: true,
                         LaunchedSandbox: session.ToRunningInfo(launchDescriptor),
                         Template: template,
-                        WarningMessage: maintenanceVpnWarning);
+                        WarningMessage: maintenanceVpnWarning), null);
                 }
                 catch (Exception ex)
                 {
@@ -5537,6 +5590,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 // Stay alive until the maintenance VM actually exits so guest-initiated shutdown
                 // automatically re-seals the template and replenishes warm standby.
                 string? exitEventData = await vmExitTask.ConfigureAwait(false);
+                session.CancelExecLifetime();
                 if (!watcherToken.IsCancellationRequested)
                 {
                     RecordExternalVmExit(session, exitEventData);
@@ -5555,6 +5609,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                 if (completed == vmExitTask)
                 {
+                    session.CancelExecLifetime();
                     if (!watcherToken.IsCancellationRequested)
                     {
                         string? exitEventData = await vmExitTask.ConfigureAwait(false);

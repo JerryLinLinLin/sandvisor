@@ -24,7 +24,8 @@ internal readonly record struct GuestAgentIdentity(
     string? AgentInstanceId,
     string? GuestUserProfilePath = null,
     bool SupportsExecStream = false,
-    bool SupportsGuiAutomation = false);
+    bool SupportsGuiAutomation = false,
+    bool? HasInteractiveUserSession = null);
 
 internal sealed class GuestControlErrorException : InvalidOperationException
 {
@@ -835,7 +836,8 @@ internal sealed partial class GuestControlClient
                 safeInstanceId,
                 response.GuestUserProfilePath,
                 response.SupportsExecStream == true,
-                response.SupportsGuiAutomation == true);
+                response.SupportsGuiAutomation == true,
+                response.HasInteractiveUserSession);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {

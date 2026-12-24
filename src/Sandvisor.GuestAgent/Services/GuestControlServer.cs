@@ -151,6 +151,7 @@ public sealed class GuestControlServer : IAsyncDisposable
     private readonly Action? _customStop;
     private readonly Func<string, GuestProfileEnsureResult>? _ensureUserProfileForPathOverride;
     private readonly Func<string?>? _resolveGuestUserProfilePathOverride;
+    private readonly Func<bool?>? _interactiveSessionProbeOverride;
     private readonly string? _railTrackerPipeName;
     private readonly bool _applyGuestSessionHardening;
     private readonly bool _launchProcessesWithoutWindow;
@@ -295,7 +296,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         string? serviceName = null,
         Func<ActiveInteractiveSessionInfo?>? guiSessionDiscoveryOverride = null,
         Func<GuiHelperRequest, CancellationToken, Task<GuiHelperResponse>>? guiHelperDispatchOverride = null,
-        TimeSpan? guiLeaseTtlOverride = null)
+        TimeSpan? guiLeaseTtlOverride = null,
+        Func<bool?>? interactiveSessionProbeOverride = null)
     {
         _mountManager = mountManager ?? new Plan9MountManager();
         _ownsMountManager = mountManager is null || ownsMountManager;
@@ -316,6 +318,7 @@ public sealed class GuestControlServer : IAsyncDisposable
         _scheduleServiceRestartAction = scheduleServiceRestartAction ?? ScheduleDetachedServiceRestart;
         _ensureUserProfileForPathOverride = ensureUserProfileForPathOverride;
         _resolveGuestUserProfilePathOverride = resolveGuestUserProfilePathOverride;
+        _interactiveSessionProbeOverride = interactiveSessionProbeOverride;
         _logger = logger;
         _applyGuestSessionHardening = applyGuestSessionHardening;
         _launchProcessesWithoutWindow = launchProcessesWithoutWindow;
@@ -1330,6 +1333,12 @@ public sealed class GuestControlServer : IAsyncDisposable
         _guiBroker.ResetActiveLeaseClockOnPing();
         (int activeCount, bool exited) = ReadProcessState();
         string? guestUserProfilePath = ResolveGuestUserProfilePathForPing();
+        bool? hasInteractiveUserSession = _interactiveSessionProbeOverride is not null
+            ? _interactiveSessionProbeOverride()
+            : (IsGuestServiceRuntime
+                ? GuestWtsSessionHelper.TryFindLoggedOnUserSession(expectedUsername: null, out _)
+                : null);
+
         return new GuestControlResponse(
             RequestId: requestId,
             Success: true,
@@ -1344,7 +1353,8 @@ public sealed class GuestControlServer : IAsyncDisposable
             GuestUserProfilePath: guestUserProfilePath,
             SupportsExecStream: true,
             ActiveExecCount: _commandExecutor.ActiveExecCount,
-            SupportsGuiAutomation: true);
+            SupportsGuiAutomation: true,
+            HasInteractiveUserSession: hasInteractiveUserSession);
     }
 
     private async Task<GuestControlResponse> HandleGuiCommandAsync(

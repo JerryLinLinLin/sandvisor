@@ -250,7 +250,8 @@ public static class PipeSecurityHelper
     /// </summary>
     public static void VerifyServerPipeIdentity(
         NamedPipeClientStream pipe,
-        string pipeName)
+        string pipeName,
+        int? expectedServerProcessId = null)
     {
         ArgumentNullException.ThrowIfNull(pipe);
         ArgumentException.ThrowIfNullOrWhiteSpace(pipeName);
@@ -278,6 +279,27 @@ public static class PipeSecurityHelper
             {
                 throw new UnauthorizedAccessException(
                     $"Named pipe '{pipeName}' is owned by untrusted SID '{ownerSid}'; refusing to send IPC requests.");
+            }
+        }
+
+        if (expectedServerProcessId is int explicitExpectedPid)
+        {
+            if (explicitExpectedPid <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(expectedServerProcessId));
+            }
+
+            if (!PipeSecurityNative.GetNamedPipeServerProcessId(pipe.SafePipeHandle, out uint actualServerPid))
+            {
+                int err = Marshal.GetLastPInvokeError();
+                throw new UnauthorizedAccessException(
+                    $"Unable to verify server PID for named pipe '{pipeName}' (Win32 error {err}).");
+            }
+
+            if (actualServerPid != (uint)explicitExpectedPid)
+            {
+                throw new UnauthorizedAccessException(
+                    $"Named pipe '{pipeName}' is hosted by unexpected PID {actualServerPid} (expected PID {explicitExpectedPid}).");
             }
         }
 
