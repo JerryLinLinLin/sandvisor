@@ -261,7 +261,7 @@ jobs:
           for ($attempt = 1; $attempt -le 3; $attempt++) {
             Remove-Item -LiteralPath $headersPath, $installerPath -Force -ErrorAction SilentlyContinue
 
-            $headMeta = & curl.exe -sS --head --max-redirs 0 --connect-timeout 15 --max-time 30 -D $headersPath -o NUL -w '%{http_code}|%{redirect_url}' $env:PACKAGE_URL
+            $headMeta = & curl.exe -sS --ssl-revoke-best-effort --head --max-redirs 0 --connect-timeout 15 --max-time 30 -D $headersPath -o NUL -w '%{http_code}|%{redirect_url}' $env:PACKAGE_URL
             $headExit = $LASTEXITCODE
             $headParts = ($headMeta ?? '').Split('|', 2)
             $headCode = if ($headParts.Length -ge 1) { $headParts[0] } else { '' }
@@ -278,7 +278,7 @@ jobs:
             }
 
             if ($headExit -eq 0 -and $headCode -eq '200' -and [string]::IsNullOrEmpty($headRedirect) -and $contentLength -gt 0) {
-              $getMeta = & curl.exe -sS --max-redirs 0 --connect-timeout 15 --max-time 180 -o $installerPath -w '%{http_code}|%{redirect_url}' $env:PACKAGE_URL
+              $getMeta = & curl.exe -sS --ssl-revoke-best-effort --max-redirs 0 --connect-timeout 15 --max-time 180 -o $installerPath -w '%{http_code}|%{redirect_url}' $env:PACKAGE_URL
               $getExit = $LASTEXITCODE
               $getParts = ($getMeta ?? '').Split('|', 2)
               $getCode = if ($getParts.Length -ge 1) { $getParts[0] } else { '' }
@@ -354,7 +354,7 @@ jobs:
 
           if (-not (Test-Path -LiteralPath $zipPath)) {
             Write-Host "Downloading msstore-cli $($env:MSSTORE_VERSION) from $($env:MSSTORE_ZIP_URL)..."
-            & curl.exe -fsSL --retry 3 --retry-delay 3 --connect-timeout 15 --max-time 180 -o $zipPath $env:MSSTORE_ZIP_URL
+            & curl.exe -fsSL --ssl-revoke-best-effort --retry 3 --retry-delay 3 --retry-all-errors --connect-timeout 15 --max-time 180 -o $zipPath $env:MSSTORE_ZIP_URL
             if ($LASTEXITCODE -ne 0) {
               throw "Failed to download MSStoreCLI-win-x64.zip (curl exit $LASTEXITCODE)."
             }
