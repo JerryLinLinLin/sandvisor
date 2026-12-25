@@ -61,6 +61,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     private readonly SandboxGuiCoordinator _guiCoordinator;
     private readonly UpdateStagingCoordinator _updateStagingCoordinator;
     private readonly TemplateSoftwareIconStore _templateIconStore;
+    private readonly GuestSessionPrimer _sessionPrimer;
     private readonly TemplateSoftwareJobCoordinator _softwareJobCoordinator;
     private readonly IHostPrerequisiteProbe? _prerequisiteProbe;
     private readonly SystemPowerMonitor? _injectedPowerMonitor;
@@ -275,6 +276,9 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             isEffectiveAdmin: c => _adminLeases.IsEffectiveAdmin(c, touchLease: false));
         _updateStagingCoordinator = new UpdateStagingCoordinator(_configStore.DataRootPath, _logger);
         _templateIconStore = new TemplateSoftwareIconStore(_configStore.CacheDirectory, _logger);
+        _sessionPrimer = new GuestSessionPrimer(_runtimeCoordinator, _guestControlClient, _logger);
+        _templateProvisioningService.AttachSessionPrimer(_sessionPrimer);
+        _warmStandbyPool.AttachSessionPrimer(_sessionPrimer);
         _softwareJobCoordinator = new TemplateSoftwareJobCoordinator(
             _configStore,
             _runtimeCoordinator,
@@ -283,7 +287,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             _activityLog,
             _logger,
             _orchestratorCts.Token,
-            templateSoftwareExecutionDriver);
+            templateSoftwareExecutionDriver,
+            _sessionPrimer);
         _runtimeCoordinator.AttachSoftwareJobGuard(_softwareJobCoordinator.HasActiveJobForTemplate);
         _storageCoordinator.AttachTemplateSoftwareHooks(
             _templateIconStore,
@@ -440,6 +445,11 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         string requestId = TruncateIngressIdentifier(request.RequestId) ?? Guid.NewGuid().ToString("N");
         string command = TruncateIngressIdentifier(request.Command) ?? string.Empty;
 
+        if (caller.SessionId > 0 && !string.IsNullOrWhiteSpace(caller.Sid))
+        {
+            _warmStandbyPool.ObserveInteractiveUserSid(caller.Sid);
+        }
+
         using IDisposable langScope = SandvisorLocalizer.BeginScope(request.ClientLanguage);
         using IDisposable reqScope = RollingFileLoggerProvider.BeginRequestScope(requestId);
         try
@@ -500,7 +510,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                     ? await _storageCoordinator.HandleRenameBaseImageAsync(requestId, request.BaseImageId, request.Name, cancellationToken).ConfigureAwait(false)
                     : ElevationRequiredResponse(requestId),
                 "CREATETEMPLATE" => isAdmin
-                    ? await _templateProvisioningService.HandleCreateTemplateAsync(requestId, request.CreateTemplate, cancellationToken).ConfigureAwait(false)
+                    ? await _templateProvisioningService.HandleCreateTemplateAsync(requestId, request.CreateTemplate, cancellationToken, caller).ConfigureAwait(false)
                     : ElevationRequiredResponse(requestId),
                 "GETTEMPLATEBUILDPROGRESS" =>
                     await _templateProvisioningService.HandleGetTemplateBuildProgressAsync(requestId, cancellationToken).ConfigureAwait(false),
@@ -661,6 +671,11 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
 
         string requestId = TruncateIngressIdentifier(request.RequestId) ?? Guid.NewGuid().ToString("N");
         string command = TruncateIngressIdentifier(request.Command) ?? string.Empty;
+
+        if (caller.SessionId > 0 && !string.IsNullOrWhiteSpace(caller.Sid))
+        {
+            _warmStandbyPool.ObserveInteractiveUserSid(caller.Sid);
+        }
 
         using IDisposable langScope = SandvisorLocalizer.BeginScope(request.ClientLanguage);
         using IDisposable reqScope = RollingFileLoggerProvider.BeginRequestScope(requestId);

@@ -208,7 +208,8 @@ internal static class Program
                 sessionKeyStore: sessionKeyStore,
                 enforceRailCallerImagePath: !options.ConsoleMode,
                 vpnExecutablePathForAcl: options.VpnTunnelExecutablePath,
-                serviceName: options.ServiceName);
+                serviceName: options.ServiceName,
+                rdpTargetPort: options.RdpTargetPort);
     }
 
     private static void PrintUsage()

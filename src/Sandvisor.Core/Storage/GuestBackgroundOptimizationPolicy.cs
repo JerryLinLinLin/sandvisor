@@ -21,6 +21,7 @@ public static class GuestBackgroundOptimizationPolicy
 
     public const string SystemPoliciesSubKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
     public const string TerminalServicesPoliciesSubKey = @"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services";
+    public const string TerminalServerControlSubKey = @"SYSTEM\CurrentControlSet\Control\Terminal Server";
     public const string RunSubKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
     public const string RunOnceSubKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce";
     public const string Wow64RunSubKey = @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run";
@@ -60,6 +61,9 @@ public static class GuestBackgroundOptimizationPolicy
         new(SystemPoliciesSubKey, "EnableFirstLogonAnimation", 0),
         new(SystemPoliciesSubKey, "DisableAutomaticRestartSignOn", 1),
         new(TerminalServicesPoliciesSubKey, "fEnableTimeZoneRedirection", 0),
+        new(TerminalServicesPoliciesSubKey, "SelectTransport", 1),
+        new(TerminalServicesPoliciesSubKey, "RemoteAppLogoffTimeLimit", 3_600_000),
+        new(TerminalServerControlSubKey, "RemoteAppEmptySessionDisconnectTimeoutBeforeFirstAppLaunch", 3_600),
         new(OobePoliciesSubKey, "DisablePrivacyExperience", 1),
 
         // Windows Update, Delivery Optimization (Simple mode = 99), Store auto-updates & OneDrive

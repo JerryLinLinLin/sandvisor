@@ -589,20 +589,138 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
     }
 
     [Fact]
-    public void RailWorkerHostTryParseCommandLineParsesDebugFlag()
+    public void RailWorkerHostTryParseCommandLineParsesDebugAndFullDesktopFlags()
     {
         bool parsedStandard = RailWorkerHost.TryParseCommandLine(
             ["--rail-worker", "--sandbox-id", "sbx-1", "--pipe", "pipe-1", "--parent-pid", "42"],
             out RailWorkerOptions standardOptions);
         Assert.True(parsedStandard);
         Assert.False(standardOptions.DebugLoggingEnabled);
+        Assert.False(standardOptions.FullDesktop);
 
-        bool parsedDebug = RailWorkerHost.TryParseCommandLine(
-            ["--rail-worker", "--sandbox-id", "sbx-2", "--pipe", "pipe-2", "--debug"],
+        bool parsedDebugFullDesktop = RailWorkerHost.TryParseCommandLine(
+            ["--rail-worker", "--sandbox-id", "sbx-2", "--pipe", "pipe-2", "--debug", "--full-desktop"],
             out RailWorkerOptions debugOptions);
-        Assert.True(parsedDebug);
+        Assert.True(parsedDebugFullDesktop);
         Assert.True(debugOptions.DebugLoggingEnabled);
+        Assert.True(debugOptions.FullDesktop);
         Assert.Equal("sbx-2", debugOptions.SandboxId);
+    }
+
+    [Fact]
+    public async Task Win32StaDispatcherCoalescesWorkHandlesNestedQuitAndCancelsPostShutdownInvoke()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // 1. Verify GuestSessionPrimeRequest AOT JSON round-trip with RAIL mode fields.
+        var primeReq = new GuestSessionPrimeRequest(
+            SandboxId: "standby-tpl-1",
+            LocalRdpTunnelPort: 54321,
+            GuestUsername: "admin",
+            ProtectedPasswordBase64: "AQID",
+            TimeoutMs: 20_000,
+            UseRailMode: true,
+            PostLoginSettleMs: 5_000);
+        string primeJson = JsonSerializer.Serialize(primeReq, SandvisorIpcJsonContext.Default.GuestSessionPrimeRequest);
+        GuestSessionPrimeRequest? roundTripped = JsonSerializer.Deserialize(
+            primeJson,
+            SandvisorIpcJsonContext.Default.GuestSessionPrimeRequest);
+        Assert.NotNull(roundTripped);
+        Assert.True(roundTripped.UseRailMode);
+        Assert.Equal(5_000, roundTripped.PostLoginSettleMs);
+
+        // 2. Verify Win32StaDispatcher on a real STA thread: cross-thread InvokeAsync, burst Post
+        //    coalescing, nested modal-loop RequestShutdown deferral to depth 0, and post-shutdown TCS cancel.
+        var readyTcs = new TaskCompletionSource<Win32StaDispatcher>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int staThreadId = 0;
+        int exitCode = -1;
+        Exception? staException = null;
+
+        var staThread = new Thread(() =>
+        {
+            staThreadId = Environment.CurrentManagedThreadId;
+            try
+            {
+                using var dispatcher = new Win32StaDispatcher();
+                readyTcs.SetResult(dispatcher);
+                exitCode = dispatcher.Run();
+            }
+            catch (Exception ex)
+            {
+                staException = ex;
+                readyTcs.TrySetException(ex);
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "Sandvisor.Win32StaDispatcherTest",
+        };
+        staThread.SetApartmentState(ApartmentState.STA);
+        staThread.Start();
+
+        Win32StaDispatcher dispatcher = await readyTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.False(dispatcher.CheckAccess());
+
+        // Cross-thread InvokeAsync<T> runs on the exact STA thread.
+        int observedThreadId = await dispatcher.InvokeAsync(() =>
+        {
+            Assert.True(dispatcher.CheckAccess());
+            return Environment.CurrentManagedThreadId;
+        }).WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.Equal(staThreadId, observedThreadId);
+
+        // Burst of 200 cross-thread Posts coalesces without losing a single wakeup.
+        int executedCount = 0;
+        var allExecutedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        for (int i = 0; i < 200; i++)
+        {
+            dispatcher.Post(() =>
+            {
+                if (Interlocked.Increment(ref executedCount) == 200)
+                {
+                    allExecutedTcs.TrySetResult();
+                }
+            });
+        }
+
+        await allExecutedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.Equal(200, Volatile.Read(ref executedCount));
+
+        // A throwing fire-and-forget Post(Action) must not abort DrainQueue or strand queued InvokeAsync callers.
+        dispatcher.Post(() => throw new InvalidOperationException("Simulated Post callback failure."));
+        int postFailureFollowUp = await dispatcher.InvokeAsync(() => 123).WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.Equal(123, postFailureFollowUp);
+
+        // Nested COM modal loop simulation: RequestShutdown during an active work item must NOT
+        // execute onBeforeQuit re-entrantly; it must defer until the outer work item returns.
+        bool outerItemFinishedBeforeQuit = false;
+        bool beforeQuitRanOnSta = false;
+        int outerFinishedFlag = 0;
+        Task shutdownTriggerTask = dispatcher.InvokeAsync(() =>
+        {
+            dispatcher.RequestShutdown(
+                exitCode: 42,
+                onBeforeQuit: () =>
+                {
+                    outerItemFinishedBeforeQuit = Volatile.Read(ref outerFinishedFlag) == 1;
+                    beforeQuitRanOnSta = dispatcher.CheckAccess();
+                });
+
+            // Pump any queued WM_APP_QUIT synchronously (simulating mstscax nested modal loop).
+            PumpWin32Messages(TimeSpan.FromMilliseconds(30));
+            Volatile.Write(ref outerFinishedFlag, 1);
+        });
+
+        await shutdownTriggerTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.True(await Task.Run(() => staThread.Join(TimeSpan.FromSeconds(5)), ct));
+        Assert.Null(staException);
+        Assert.Equal(42, exitCode);
+        Assert.True(outerItemFinishedBeforeQuit, "onBeforeQuit must wait until DrainQueue exits nesting depth 0.");
+        Assert.True(beforeQuitRanOnSta, "onBeforeQuit must execute on the owning STA thread.");
+
+        // Subsequent InvokeAsync after shutdown must cancel immediately without hanging.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => dispatcher.InvokeAsync(() => 1).WaitAsync(TimeSpan.FromSeconds(2), ct));
     }
 
     [Fact]

@@ -594,14 +594,17 @@ public sealed record GuestControlResponse(
     GuestInstalledSoftwareScanResult? InstalledSoftwareScan = null,
     bool? SupportsGuiAutomation = null,
     GuiCommandResponse? GuiResult = null,
-    bool? HasInteractiveUserSession = null);
+    bool? HasInteractiveUserSession = null,
+    bool? RdpListenerReady = null);
 
 public sealed record GuestSessionPrimeRequest(
     string SandboxId,
     int LocalRdpTunnelPort,
     string GuestUsername,
     string ProtectedPasswordBase64,
-    int TimeoutMs = 60_000);
+    int TimeoutMs = 60_000,
+    bool UseRailMode = false,
+    int PostLoginSettleMs = 2_000);
 
 public sealed record GuestSessionPrimeResult(
     bool Success,

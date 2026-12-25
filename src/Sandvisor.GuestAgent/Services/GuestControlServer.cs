@@ -155,6 +155,7 @@ public sealed class GuestControlServer : IAsyncDisposable
     private readonly string? _railTrackerPipeName;
     private readonly bool _applyGuestSessionHardening;
     private readonly bool _launchProcessesWithoutWindow;
+    private readonly int _rdpTargetPort;
     private readonly GuestDiagnosticRingBuffer? _diagnosticRingBuffer;
     private readonly ILogger<GuestControlServer>? _logger;
     private readonly string _agentInstanceId;
@@ -208,7 +209,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         string? vpnExecutablePathForAcl = null,
         string? allowedUpgradeDirectory = null,
         bool launchProcessesWithoutWindow = false,
-        string? serviceName = null)
+        string? serviceName = null,
+        int rdpTargetPort = GuestRdpBridge.DefaultRdpPort)
         : this(
             mountManager,
             ownsMountManager,
@@ -230,7 +232,8 @@ public sealed class GuestControlServer : IAsyncDisposable
             launchProcessesWithoutWindow,
             ensureUserProfileForPathOverride: null,
             resolveGuestUserProfilePathOverride: null,
-            serviceName: serviceName)
+            serviceName: serviceName,
+            rdpTargetPort: rdpTargetPort)
     {
     }
 
@@ -298,7 +301,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         Func<GuiHelperRequest, CancellationToken, Task<GuiHelperResponse>>? guiHelperDispatchOverride = null,
         TimeSpan? guiLeaseTtlOverride = null,
         Func<bool?>? interactiveSessionProbeOverride = null,
-        Func<uint, IReadOnlyList<int>>? guiConsentPidDiscoveryOverride = null)
+        Func<uint, IReadOnlyList<int>>? guiConsentPidDiscoveryOverride = null,
+        int rdpTargetPort = GuestRdpBridge.DefaultRdpPort)
     {
         _mountManager = mountManager ?? new Plan9MountManager();
         _ownsMountManager = mountManager is null || ownsMountManager;
@@ -323,6 +327,9 @@ public sealed class GuestControlServer : IAsyncDisposable
         _logger = logger;
         _applyGuestSessionHardening = applyGuestSessionHardening;
         _launchProcessesWithoutWindow = launchProcessesWithoutWindow;
+        _rdpTargetPort = rdpTargetPort is > 0 and <= ushort.MaxValue
+            ? rdpTargetPort
+            : GuestRdpBridge.DefaultRdpPort;
         _diagnosticRingBuffer = diagnosticRingBuffer;
         _agentInstanceId = string.IsNullOrWhiteSpace(agentInstanceId)
             ? Guid.NewGuid().ToString("N")
@@ -504,6 +511,8 @@ public sealed class GuestControlServer : IAsyncDisposable
 
     public int ActiveClientCount => _activeClients.Count;
 
+    internal Func<bool?>? RdpListenerProbeOverride { get; set; }
+
     private bool IsGuestServiceRuntime =>
         _applyGuestSessionHardening
         && OperatingSystem.IsWindows()
@@ -626,7 +635,7 @@ public sealed class GuestControlServer : IAsyncDisposable
         }
     }
 
-    internal static void ApplyClipboardPolicyToHive(RegistryKey rootHive, bool restrictGuestToHostClipboard)
+    internal static bool ApplyClipboardPolicyToHive(RegistryKey rootHive, bool restrictGuestToHostClipboard)
     {
         ArgumentNullException.ThrowIfNull(rootHive);
 
@@ -634,23 +643,28 @@ public sealed class GuestControlServer : IAsyncDisposable
         {
             // Windows 11 22H2+ native RDS policy: SCClipLevel = 0 disables server (guest) -> client (host)
             // clipboard transfer while keeping host -> guest copy/paste active.
-            _ = GuestBackgroundHardening.EnsureRegistryDwordBestEffort(
+            return GuestBackgroundHardening.EnsureRegistryDwordBestEffort(
                 rootHive,
                 TerminalServicesPoliciesSubKey,
                 "SCClipLevel",
                 0);
         }
-        else
+
+        try
         {
-            try
+            using RegistryKey? key = rootHive.OpenSubKey(TerminalServicesPoliciesSubKey, writable: true);
+            if (key is null || key.GetValue("SCClipLevel") is null)
             {
-                using RegistryKey? key = rootHive.OpenSubKey(TerminalServicesPoliciesSubKey, writable: true);
-                key?.DeleteValue("SCClipLevel", throwOnMissingValue: false);
+                return false;
             }
-            catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException)
-            {
-                // Best-effort cleanup of guest-to-host clipboard restriction.
-            }
+
+            key.DeleteValue("SCClipLevel", throwOnMissingValue: false);
+            return true;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException)
+        {
+            // Best-effort cleanup of guest-to-host clipboard restriction.
+            return false;
         }
     }
 
@@ -1342,6 +1356,11 @@ public sealed class GuestControlServer : IAsyncDisposable
             : (IsGuestServiceRuntime
                 ? GuestWtsSessionHelper.TryFindLoggedOnUserSession(expectedUsername: null, out _)
                 : null);
+        bool? rdpListenerReady = RdpListenerProbeOverride is not null
+            ? RdpListenerProbeOverride()
+            : (IsGuestServiceRuntime
+                ? !IsWindowsSetupInProgress() && GuestRdpBridge.IsPortListening(_rdpTargetPort)
+                : null);
 
         return new GuestControlResponse(
             RequestId: requestId,
@@ -1358,7 +1377,37 @@ public sealed class GuestControlServer : IAsyncDisposable
             SupportsExecStream: true,
             ActiveExecCount: _commandExecutor.ActiveExecCount,
             SupportsGuiAutomation: true,
-            HasInteractiveUserSession: hasInteractiveUserSession);
+            HasInteractiveUserSession: hasInteractiveUserSession,
+            RdpListenerReady: rdpListenerReady);
+    }
+
+    private static bool IsWindowsSetupInProgress()
+    {
+        try
+        {
+            using RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+            using RegistryKey? setupKey = hklm.OpenSubKey(@"SYSTEM\Setup", writable: false);
+            if (setupKey is null)
+            {
+                return false;
+            }
+
+            if (setupKey.GetValue("SystemSetupInProgress") is int systemSetup && systemSetup != 0)
+            {
+                return true;
+            }
+
+            if (setupKey.GetValue("OOBEInProgress") is int oobe && oobe != 0)
+            {
+                return true;
+            }
+
+            return false;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException)
+        {
+            return false;
+        }
     }
 
     private async Task<GuestControlResponse> HandleGuiCommandAsync(
@@ -1460,8 +1509,16 @@ public sealed class GuestControlServer : IAsyncDisposable
         {
             try
             {
-                using RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
-                ApplyClipboardPolicyToHive(hklm, request.RestrictGuestToHostClipboard.Value);
+                bool changed;
+                using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                {
+                    changed = ApplyClipboardPolicyToHive(hklm, request.RestrictGuestToHostClipboard.Value);
+                }
+
+                if (changed)
+                {
+                    TryRecycleRdpClipInActiveSessionBestEffort();
+                }
             }
             catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException)
             {
@@ -1473,6 +1530,95 @@ public sealed class GuestControlServer : IAsyncDisposable
         }
 
         return new GuestControlResponse(request.RequestId, Success: true);
+    }
+
+    private unsafe void TryRecycleRdpClipInActiveSessionBestEffort()
+    {
+        if (!OperatingSystem.IsWindows()
+            || !GuestWtsSessionHelper.TryFindLoggedOnUserSession(expectedUsername: null, out uint activeSessionId))
+        {
+            return;
+        }
+
+        string expectedRdpClipPath = Path.Combine(Environment.SystemDirectory, "rdpclip.exe");
+        int terminatedCount = 0;
+
+        using SafeKernelHandle snapshot = GuestSystemNative.CreateToolhelp32Snapshot(
+            GuestSystemNative.Th32csSnapProcess,
+            0u);
+        if (snapshot.IsInvalid)
+        {
+            return;
+        }
+
+        GuestSystemNative.ProcessEntry32W entry = default;
+        entry.DwSize = (uint)sizeof(GuestSystemNative.ProcessEntry32W);
+        if (!GuestSystemNative.Process32FirstW(snapshot, ref entry))
+        {
+            return;
+        }
+
+        char[] imagePathBuffer = new char[512];
+        do
+        {
+            string exeName = new(entry.SzExeFile);
+            if (!string.Equals(exeName, "rdpclip.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (!GuestSystemNative.ProcessIdToSessionId(entry.Th32ProcessId, out uint procSessionId)
+                || procSessionId != activeSessionId)
+            {
+                continue;
+            }
+
+            using SafeKernelHandle procHandle = GuestSystemNative.OpenProcess(
+                GuestSystemNative.ProcessQueryLimitedInformation
+                    | GuestSystemNative.ProcessTerminate
+                    | GuestSystemNative.Synchronize,
+                inheritHandle: false,
+                entry.Th32ProcessId);
+            if (procHandle.IsInvalid)
+            {
+                continue;
+            }
+
+            uint charCount = (uint)imagePathBuffer.Length;
+            bool gotImageName;
+            fixed (char* ptr = imagePathBuffer)
+            {
+                gotImageName = GuestSystemNative.QueryFullProcessImageNameW(procHandle, 0u, ptr, ref charCount);
+            }
+
+            if (!gotImageName || charCount == 0)
+            {
+                continue;
+            }
+
+            string fullImagePath = new(imagePathBuffer, 0, (int)charCount);
+            if (!string.Equals(fullImagePath, expectedRdpClipPath, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (GuestSystemNative.TerminateProcess(procHandle, 0u))
+            {
+                _ = GuestSystemNative.WaitForSingleObject(procHandle, 2_000u);
+                terminatedCount++;
+            }
+        }
+        while (GuestSystemNative.Process32NextW(snapshot, ref entry));
+
+        // Only relaunch when an active rdpclip.exe instance was recycled so we never spawn an
+        // orphan process in a session without clipboard redirection active.
+        if (terminatedCount > 0)
+        {
+            _ = GuestWtsSessionHelper.TryLaunchStandardUserProcessInSession(
+                activeSessionId,
+                expectedRdpClipPath,
+                Environment.SystemDirectory);
+        }
     }
 
     private async Task<GuestControlResponse> HandleMountPlan9ShareAsync(

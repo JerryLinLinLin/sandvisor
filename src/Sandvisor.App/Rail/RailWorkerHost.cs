@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.IO.Pipes;
+using System.Runtime.CompilerServices;
 using System.Security.Principal;
 using System.Text.Json;
 using Avalonia;
@@ -20,13 +21,17 @@ public readonly record struct RailWorkerOptions(
     string SandboxId,
     string PipeName,
     int? ParentProcessId,
-    bool DebugLoggingEnabled = false);
+    bool DebugLoggingEnabled = false,
+    bool FullDesktop = false);
 
 /// <summary>
 /// Isolated out-of-process RAIL worker entry point (<c>Sandvisor.App.exe --rail-worker</c>).
 /// Hosts <c>mstscax.dll</c> / <c>Devolutions.MsRdpEx</c> and <see cref="SandboxBorderManager"/>
 /// strictly outside the main Sandvisor UI process so RDP ActiveX hooks never overwrite
 /// the dashboard's taskbar identity or break Avalonia Drag &amp; Drop.
+/// Headless RAIL sessions run on a pure Win32 STA dispatcher (<see cref="Win32StaDispatcher"/>)
+/// with zero Avalonia initialization; Full-Desktop template editing opts into Avalonia via
+/// <c>--full-desktop</c>.
 /// </summary>
 public static class RailWorkerHost
 {
@@ -35,6 +40,7 @@ public static class RailWorkerHost
     public const string PipeFlag = "--pipe";
     public const string ParentPidFlag = "--parent-pid";
     public const string DebugFlag = "--debug";
+    public const string FullDesktopFlag = "--full-desktop";
 
     public static bool IsWorkerCommandLine(IReadOnlyList<string> args)
     {
@@ -57,6 +63,7 @@ public static class RailWorkerHost
 
         bool hasWorkerFlag = false;
         bool debugLoggingEnabled = false;
+        bool fullDesktop = false;
         string? sandboxId = null;
         string? pipeName = null;
         int? parentPid = null;
@@ -71,6 +78,10 @@ public static class RailWorkerHost
             else if (string.Equals(current, DebugFlag, StringComparison.OrdinalIgnoreCase))
             {
                 debugLoggingEnabled = true;
+            }
+            else if (string.Equals(current, FullDesktopFlag, StringComparison.OrdinalIgnoreCase))
+            {
+                fullDesktop = true;
             }
             else if (string.Equals(current, SandboxIdFlag, StringComparison.OrdinalIgnoreCase) && i + 1 < args.Count)
             {
@@ -99,12 +110,18 @@ public static class RailWorkerHost
             return false;
         }
 
-        options = new RailWorkerOptions(sandboxId.Trim(), pipeName.Trim(), parentPid, debugLoggingEnabled);
+        options = new RailWorkerOptions(
+            sandboxId.Trim(),
+            pipeName.Trim(),
+            parentPid,
+            debugLoggingEnabled,
+            fullDesktop);
         return true;
     }
 
     public static int Run(string[] args)
     {
+        long processStartTimestamp = Stopwatch.GetTimestamp();
         if (!TryParseCommandLine(args, out RailWorkerOptions options))
         {
             return 2;
@@ -151,10 +168,9 @@ public static class RailWorkerHost
             // groups this sandbox's RAIL windows separately from Sandvisor.DesktopApp.
             _ = ProcessAppUserModelId.TrySet(ProcessAppUserModelId.BuildWorkerAppUserModelId(options.SandboxId));
 
-            int exitCode = AppBuilder.Configure(() => new RailWorkerApplication(options, logger, compactDisplaySummary))
-                .UsePlatformDetect()
-                .LogToTrace()
-                .StartWithClassicDesktopLifetime([], ShutdownMode.OnExplicitShutdown);
+            int exitCode = options.FullDesktop
+                ? RunFullDesktopWorker(options, logger, compactDisplaySummary, processStartTimestamp)
+                : RunHeadlessWorker(options, logger, compactDisplaySummary, processStartTimestamp);
 
             logger.Info("WorkerShutdown", $"RAIL worker exiting sandbox='{options.SandboxId}' exitCode={exitCode}.");
             return exitCode;
@@ -166,11 +182,42 @@ public static class RailWorkerHost
         }
     }
 
+    private static int RunHeadlessWorker(
+        RailWorkerOptions options,
+        RollingDiagnosticLogger logger,
+        string compactDisplaySummary,
+        long processStartTimestamp)
+    {
+        using var staDispatcher = new Win32StaDispatcher();
+        using var coordinator = new RailWorkerSessionCoordinator(
+            options,
+            staDispatcher,
+            logger,
+            compactDisplaySummary,
+            processStartTimestamp);
+
+        _ = coordinator.RunAsync();
+        return staDispatcher.Run();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int RunFullDesktopWorker(
+        RailWorkerOptions options,
+        RollingDiagnosticLogger logger,
+        string compactDisplaySummary,
+        long processStartTimestamp)
+    {
+        return AppBuilder.Configure(() => new RailWorkerApplication(options, logger, compactDisplaySummary, processStartTimestamp))
+            .UsePlatformDetect()
+            .LogToTrace()
+            .StartWithClassicDesktopLifetime([], ShutdownMode.OnExplicitShutdown);
+    }
+
     private static string CaptureStartupDisplaySummary(RollingDiagnosticLogger logger, RailWorkerOptions options)
     {
         logger.Info(
             "WorkerStartup",
-            $"Starting RAIL worker sandbox='{options.SandboxId}' pipe='{options.PipeName}' parentPid={options.ParentProcessId?.ToString(CultureInfo.InvariantCulture) ?? "none"} debug={options.DebugLoggingEnabled} arch={System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}.");
+            $"Starting RAIL worker sandbox='{options.SandboxId}' pipe='{options.PipeName}' parentPid={options.ParentProcessId?.ToString(CultureInfo.InvariantCulture) ?? "none"} fullDesktop={options.FullDesktop} debug={options.DebugLoggingEnabled} arch={System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}.");
 
         try
         {
@@ -185,14 +232,41 @@ public static class RailWorkerHost
         }
     }
 
+    private sealed class AvaloniaStaDispatcher(IClassicDesktopStyleApplicationLifetime desktop) : IRailStaDispatcher
+    {
+        private readonly IClassicDesktopStyleApplicationLifetime _desktop = desktop;
+
+        public bool CheckAccess() => Dispatcher.UIThread.CheckAccess();
+
+        public void Post(Action action) => Dispatcher.UIThread.Post(action);
+
+        public Task InvokeAsync(Action action) => Dispatcher.UIThread.InvokeAsync(action).GetTask();
+
+        public Task<T> InvokeAsync<T>(Func<T> func) => Dispatcher.UIThread.InvokeAsync(func).GetTask();
+
+        public void RequestShutdown(int exitCode, Action? onBeforeQuit = null)
+        {
+            void ShutdownOnUiThread()
+            {
+                onBeforeQuit?.Invoke();
+                _desktop.Shutdown(exitCode);
+            }
+
+            // Always post asynchronously so shutdown never runs re-entrantly inside a mstscax COM callback.
+            Dispatcher.UIThread.Post(ShutdownOnUiThread);
+        }
+    }
+
     private sealed class RailWorkerApplication(
         RailWorkerOptions options,
         RollingDiagnosticLogger logger,
-        string compactDisplaySummary) : Application
+        string compactDisplaySummary,
+        long processStartTimestamp) : Application
     {
         private readonly RailWorkerOptions _options = options;
         private readonly RollingDiagnosticLogger _logger = logger;
         private readonly string _compactDisplaySummary = compactDisplaySummary;
+        private readonly long _processStartTimestamp = processStartTimestamp;
 
         public override void Initialize()
         {
@@ -208,7 +282,13 @@ public static class RailWorkerHost
             if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
             {
                 desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
-                var coordinator = new RailWorkerSessionCoordinator(_options, desktop, _logger, _compactDisplaySummary);
+                var staDispatcher = new AvaloniaStaDispatcher(desktop);
+                var coordinator = new RailWorkerSessionCoordinator(
+                    _options,
+                    staDispatcher,
+                    _logger,
+                    _compactDisplaySummary,
+                    _processStartTimestamp);
                 desktop.Exit += (_, _) => coordinator.Dispose();
 
                 _ = coordinator.RunAsync();
@@ -223,7 +303,7 @@ public static class RailWorkerHost
         private const int ConnectTimeoutMs = 15_000;
 
         private readonly RailWorkerOptions _options;
-        private readonly IClassicDesktopStyleApplicationLifetime _desktop;
+        private readonly IRailStaDispatcher _staDispatcher;
         private readonly RollingDiagnosticLogger _logger;
         private readonly string _compactDisplaySummary;
         private readonly RailSessionManager _railManager;
@@ -245,15 +325,16 @@ public static class RailWorkerHost
 
         public RailWorkerSessionCoordinator(
             RailWorkerOptions options,
-            IClassicDesktopStyleApplicationLifetime desktop,
+            IRailStaDispatcher staDispatcher,
             RollingDiagnosticLogger logger,
-            string compactDisplaySummary)
+            string compactDisplaySummary,
+            long processStartTimestamp)
         {
             _options = options;
-            _desktop = desktop;
+            _staDispatcher = staDispatcher;
             _logger = logger;
             _compactDisplaySummary = compactDisplaySummary;
-            _railManager = new RailSessionManager(logger);
+            _railManager = new RailSessionManager(staDispatcher, logger, processStartTimestamp);
 
             _railManager.WindowCountChanged += OnRailWindowCountChanged;
             _railManager.SessionError += OnRailSessionError;
@@ -420,6 +501,22 @@ public static class RailWorkerHost
                 return;
             }
 
+            if (command.Sandbox.UseFullDesktopRdp && !_options.FullDesktop)
+            {
+                _logger.Error(
+                    "WorkerInit",
+                    $"Rejected full-desktop Init payload on headless RAIL worker for sandbox='{_options.SandboxId}'.");
+                _initCompletedTcs.TrySetResult(false);
+                await TrySendEventAsync(new RailWorkerEvent(
+                    RailWorkerEventKinds.CommandResult,
+                    _options.SandboxId,
+                    CommandId: command.CommandId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Get("RailErr.WorkerStartFailed"))).ConfigureAwait(false);
+                RequestShutdown(1);
+                return;
+            }
+
             _sandbox = command.Sandbox;
             _redirection = command.Redirection ?? new DeviceRedirectionSettings();
 
@@ -566,7 +663,7 @@ public static class RailWorkerHost
             {
                 await _railManager.DisconnectSandboxAsync(_options.SandboxId).ConfigureAwait(false);
             }
-            catch (ObjectDisposedException)
+            catch (Exception ex) when (ex is ObjectDisposedException or TaskCanceledException)
             {
             }
 
@@ -722,20 +819,7 @@ public static class RailWorkerHost
             _sessionCts.Cancel();
             ClosePipe();
 
-            void ShutdownOnUiThread()
-            {
-                _railManager.Dispose();
-                _desktop.Shutdown(exitCode);
-            }
-
-            if (Dispatcher.UIThread.CheckAccess())
-            {
-                ShutdownOnUiThread();
-            }
-            else
-            {
-                Dispatcher.UIThread.Post(ShutdownOnUiThread);
-            }
+            _staDispatcher.RequestShutdown(exitCode, _railManager.Dispose);
         }
     }
 }

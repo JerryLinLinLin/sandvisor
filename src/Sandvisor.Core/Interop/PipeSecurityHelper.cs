@@ -409,6 +409,24 @@ public static class PipeSecurityHelper
         string.Equals(sid, LocalSystemSidValue, StringComparison.OrdinalIgnoreCase)
         || string.Equals(sid, "S-1-5-32-544", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="sid"/> is null/whitespace or one of
+    /// Windows' built-in service accounts (<c>LocalSystem</c>, <c>LocalService</c>, or
+    /// <c>NetworkService</c>).
+    /// </summary>
+    public static bool IsSystemAccountSid(string? sid)
+    {
+        if (string.IsNullOrWhiteSpace(sid))
+        {
+            return true;
+        }
+
+        string trimmed = sid.Trim();
+        return string.Equals(trimmed, LocalSystemSidValue, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "S-1-5-19", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "S-1-5-20", StringComparison.OrdinalIgnoreCase);
+    }
+
     public static CallerIdentityInfo VerifyClientCaller(
         NamedPipeServerStream pipe,
         SecurityIdentifier? expectedUserSid = null)

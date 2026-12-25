@@ -225,6 +225,105 @@ internal static class GuestWtsSessionHelper
         }
     }
 
+    internal static unsafe bool TryLaunchStandardUserProcessInSession(
+        uint sessionId,
+        string executablePath,
+        string? workingDirectory = null)
+    {
+        if (!OperatingSystem.IsWindows()
+            || sessionId == 0
+            || string.IsNullOrWhiteSpace(executablePath)
+            || !File.Exists(executablePath))
+        {
+            return false;
+        }
+
+        HANDLE rawToken = default;
+        if (!PInvoke.WTSQueryUserToken(sessionId, &rawToken) || rawToken.IsNull)
+        {
+            return false;
+        }
+
+        using var wtsToken = new SafeKernelHandle((nint)rawToken.Value, ownsHandle: true);
+        SafeKernelHandle? primaryToken = null;
+        nint envBlock = nint.Zero;
+        try
+        {
+            string actualSid = GuestGuiBroker.ExtractTokenUserSid(wtsToken);
+            if (PipeSecurityHelper.IsSystemAccountSid(actualSid))
+            {
+                return false;
+            }
+
+            primaryToken = GuestUserLogonCache.DuplicateAsPrimaryToken(wtsToken);
+            if (primaryToken.IsInvalid || primaryToken.IsClosed)
+            {
+                return false;
+            }
+
+            if (!GuestSystemNative.CreateEnvironmentBlock(out envBlock, primaryToken, inherit: false)
+                || envBlock == nint.Zero)
+            {
+                return false;
+            }
+
+            string commandLineText = $"\"{executablePath}\"";
+            char[] cmdBuffer = new char[commandLineText.Length + 1];
+            commandLineText.CopyTo(0, cmdBuffer, 0, commandLineText.Length);
+
+            fixed (char* desktopPtr = InteractiveDesktopName)
+            fixed (char* cmdPtr = cmdBuffer)
+            {
+                var startupInfo = new GuestSystemNative.StartupInfoW
+                {
+                    Cb = (uint)sizeof(GuestSystemNative.StartupInfoW),
+                    Desktop = (nint)desktopPtr,
+                };
+
+                if (!GuestSystemNative.CreateProcessAsUserW(
+                        primaryToken,
+                        executablePath,
+                        cmdPtr,
+                        processAttributes: nint.Zero,
+                        threadAttributes: nint.Zero,
+                        inheritHandles: false,
+                        GuestSystemNative.CreateUnicodeEnvironment | GuestSystemNative.CreateNoWindow,
+                        envBlock,
+                        workingDirectory,
+                        ref startupInfo,
+                        out GuestSystemNative.ProcessInformation processInfo))
+                {
+                    return false;
+                }
+
+                if (processInfo.ThreadHandle != nint.Zero)
+                {
+                    _ = GuestSystemNative.CloseHandle(processInfo.ThreadHandle);
+                }
+
+                if (processInfo.ProcessHandle != nint.Zero)
+                {
+                    _ = GuestSystemNative.CloseHandle(processInfo.ProcessHandle);
+                }
+
+                return true;
+            }
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+        finally
+        {
+            if (envBlock != nint.Zero)
+            {
+                _ = GuestSystemNative.DestroyEnvironmentBlock(envBlock);
+            }
+
+            primaryToken?.Dispose();
+        }
+    }
+
     private static unsafe string? QuerySessionUsername(uint sessionId)
     {
         PWSTR buffer = default;

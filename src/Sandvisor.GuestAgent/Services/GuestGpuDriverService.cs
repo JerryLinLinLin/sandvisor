@@ -64,7 +64,7 @@ internal static partial class GuestGpuDriverService
     private const int VolumeDiscoveryTimeoutMs = 3500;
     private const int VolumeDiscoveryPollMs = 100;
     private const int VerifyGpuTimeoutMs = 6000;
-    private const int VerifyGpuPollMs = 200;
+    private const int VerifyGpuPollMs = 50;
     private const int PnpRecycleDelayMs = 1000;
 
     private static readonly Guid s_displayClassGuid = new("4d36e968-e325-11ce-bfc1-08002be10318");

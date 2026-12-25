@@ -1,10 +1,14 @@
+using System.Diagnostics;
 using System.Globalization;
+using System.IO.Pipes;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
+using Sandvisor.App.Rail;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
@@ -22,6 +26,8 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
     private const string TestIsoEnvVar = "SANDVISOR_TEST_ISO";
     private const string TestTemplateVhdxEnvVar = "SANDVISOR_TEST_TEMPLATE_VHDX";
     private const string TestAotGuestAgentEnvVar = "SANDVISOR_TEST_AOT_GUEST_AGENT";
+    private const string TestAotAppEnvVar = "SANDVISOR_TEST_AOT_APP";
+    private const string BenchmarkOutputEnvVar = "SANDVISOR_BENCHMARK_OUTPUT";
 
     private static readonly string s_hcnDefaultQueryJson =
         JsonSerializer.Serialize(new HcnQuery(new SchemaVersion(2, 0)), HcnJsonContext.Default.HcnQuery);
@@ -1645,57 +1651,7 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
         Assert.Fail($"GuestAgent did not restart with expected Native AOT SHA-256 '{expectedSha256}' within 45s.");
     }
 
-    private static async Task<string> RunGuestGpuDiagnosticScriptAsync(
-        GuestControlClient guestClient,
-        Guid vmGuid,
-        string tempRoot,
-        CancellationToken ct)
-    {
-        const string GuestScriptPath = @"C:\Windows\Temp\sv-gpupv-diag.ps1";
-        const string GuestReportPath = @"C:\Windows\Temp\sv-gpupv-diag.txt";
-        const string GuestDonePath = @"C:\Windows\Temp\sv-gpupv-diag.done";
-
-        const string ScriptContent = """
-            $ErrorActionPreference = 'Continue'
-            $lines = [System.Collections.Generic.List[string]]::new()
-            $hds = 'C:\Windows\System32\HostDriverStore'
-            $reparse = $false
-            if (Test-Path -LiteralPath $hds) {
-                $attr = (Get-Item -LiteralPath $hds -Force).Attributes
-                $reparse = (($attr -band [IO.FileAttributes]::ReparsePoint) -ne 0)
-            }
-            $lines.Add("HOST_DRIVER_STORE_REPARSE=$reparse")
-            $manifestPath = Join-Path $hds 'sandvisor-gpu-manifest.json'
-            $manifestExists = Test-Path -LiteralPath $manifestPath
-            $lines.Add("HOST_DRIVER_STORE_MANIFEST=$manifestExists")
-
-            $roCount = 0
-            if ($manifestExists) {
-                $m = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-                foreach ($e in $m.copyToVmEntries) {
-                    $dir = if ($e.isWow64) { 'C:\Windows\SysWOW64' } else { 'C:\Windows\System32' }
-                    $p = Join-Path $dir $e.destinationFileName
-                    if (Test-Path -LiteralPath $p) {
-                        $a = (Get-Item -LiteralPath $p -Force).Attributes
-                        if (($a -band [IO.FileAttributes]::ReadOnly) -ne 0) { $roCount++ }
-                    }
-                }
-            }
-            $lines.Add("COPYTOVM_READONLY_COUNT=$roCount")
-
-            $vrd = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like '*VEN_1414&DEV_008E*' })
-            $vrdOk = $false
-            foreach ($d in $vrd) {
-                $lines.Add("VRD_DEVICE=$($d.FriendlyName)|Status=$($d.Status)|Problem=$($d.Problem)|Id=$($d.InstanceId)")
-                if ($d.Status -eq 'OK') { $vrdOk = $true }
-            }
-            $lines.Add("VRD_PNP_OK=$vrdOk")
-
-            foreach ($vc in @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)) {
-                $lines.Add("WMI_VIDEO=$($vc.Name)|Driver=$($vc.DriverVersion)|Status=$($vc.Status)")
-            }
-
-            $cs = @'
+    private const string DxgiD3d11ProbeCSharpSource = """
             using System;
             using System.Collections.Generic;
             using System.Runtime.InteropServices;
@@ -1775,6 +1731,60 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
                     return res.ToArray();
                 }
             }
+            """;
+
+    private static async Task<string> RunGuestGpuDiagnosticScriptAsync(
+        GuestControlClient guestClient,
+        Guid vmGuid,
+        string tempRoot,
+        CancellationToken ct)
+    {
+        const string GuestScriptPath = @"C:\Windows\Temp\sv-gpupv-diag.ps1";
+        const string GuestReportPath = @"C:\Windows\Temp\sv-gpupv-diag.txt";
+        const string GuestDonePath = @"C:\Windows\Temp\sv-gpupv-diag.done";
+
+        string scriptContent = $$"""
+            $ErrorActionPreference = 'Continue'
+            $lines = [System.Collections.Generic.List[string]]::new()
+            $hds = 'C:\Windows\System32\HostDriverStore'
+            $reparse = $false
+            if (Test-Path -LiteralPath $hds) {
+                $attr = (Get-Item -LiteralPath $hds -Force).Attributes
+                $reparse = (($attr -band [IO.FileAttributes]::ReparsePoint) -ne 0)
+            }
+            $lines.Add("HOST_DRIVER_STORE_REPARSE=$reparse")
+            $manifestPath = Join-Path $hds 'sandvisor-gpu-manifest.json'
+            $manifestExists = Test-Path -LiteralPath $manifestPath
+            $lines.Add("HOST_DRIVER_STORE_MANIFEST=$manifestExists")
+
+            $roCount = 0
+            if ($manifestExists) {
+                $m = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+                foreach ($e in $m.copyToVmEntries) {
+                    $dir = if ($e.isWow64) { 'C:\Windows\SysWOW64' } else { 'C:\Windows\System32' }
+                    $p = Join-Path $dir $e.destinationFileName
+                    if (Test-Path -LiteralPath $p) {
+                        $a = (Get-Item -LiteralPath $p -Force).Attributes
+                        if (($a -band [IO.FileAttributes]::ReadOnly) -ne 0) { $roCount++ }
+                    }
+                }
+            }
+            $lines.Add("COPYTOVM_READONLY_COUNT=$roCount")
+
+            $vrd = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like '*VEN_1414&DEV_008E*' })
+            $vrdOk = $false
+            foreach ($d in $vrd) {
+                $lines.Add("VRD_DEVICE=$($d.FriendlyName)|Status=$($d.Status)|Problem=$($d.Problem)|Id=$($d.InstanceId)")
+                if ($d.Status -eq 'OK') { $vrdOk = $true }
+            }
+            $lines.Add("VRD_PNP_OK=$vrdOk")
+
+            foreach ($vc in @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)) {
+                $lines.Add("WMI_VIDEO=$($vc.Name)|Driver=$($vc.DriverVersion)|Status=$($vc.Status)")
+            }
+
+            $cs = @'
+            {{DxgiD3d11ProbeCSharpSource}}
             '@
             try {
                 Add-Type -TypeDefinition $cs -ErrorAction Stop
@@ -1788,7 +1798,7 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
 
         string hostScriptPath = Path.Combine(tempRoot, "sv-gpupv-diag.ps1");
         string hostReportPath = Path.Combine(tempRoot, "sv-gpupv-diag.txt");
-        await File.WriteAllTextAsync(hostScriptPath, ScriptContent, new UTF8Encoding(false), ct);
+        await File.WriteAllTextAsync(hostScriptPath, scriptContent, new UTF8Encoding(false), ct);
         await guestClient.SendFileAsync(vmGuid, hostScriptPath, GuestScriptPath, grantUserAccess: false, cancellationToken: ct);
 
         GuestControlResponse launchResp = await guestClient.SendRequestAsync(
@@ -2357,6 +2367,829 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
         }
 
         await guestClient.ReadFileAsync(vmGuid, guestReportPath, hostReportPath, deleteAfterRead: true, cancellationToken: ct);
+        return await File.ReadAllTextAsync(hostReportPath, ct);
+    }
+
+    [Fact]
+    public async Task LiveStandbyTier3RailPrimeGpuPvPauseResumeAndClipboardVerifyEndToEnd()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        (SoftwareTemplateRecord? template, BaseImageRecord? baseImage, string? templateVhdxPath) =
+            TryResolveHostTemplate();
+        string? aotGuestAgentPath = TryResolveAotGuestAgentPath();
+        string? appExePath = TryResolveTestAppExecutablePath();
+
+        if (string.IsNullOrWhiteSpace(templateVhdxPath)
+            || string.IsNullOrWhiteSpace(aotGuestAgentPath)
+            || string.IsNullOrWhiteSpace(appExePath))
+        {
+            Assert.Skip(
+                $"Requires a sealed host template, {TestAotGuestAgentEnvVar}, and Sandvisor.App.exe (optional {TestAotAppEnvVar}).");
+        }
+
+        string guestUsername = BaseImageBuilder.ResolveGuestUsername(template, baseImage);
+        string protectedPassword = BaseImageBuilder.ResolveProtectedPasswordBase64(template, baseImage);
+        string guestAgentExePath = BaseImageBuilder.ResolveGuestAgentExecutablePath(template, baseImage);
+        string guestRailPipeName = BaseImageBuilder.ResolveGuestRailTrackerPipeName(template, baseImage);
+        string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
+
+        IReadOnlyList<HostGpuDeviceInfo> hostGpus = GpuDiscovery.EnumeratePartitionableGpus();
+        bool testGpuPv = hostGpus.Count > 0;
+
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"sandvisor-t3-poc-{Guid.NewGuid():N}");
+        string cacheDir = Path.Combine(tempRoot, "cache");
+        string vmDir = Path.Combine(tempRoot, "vm");
+        Directory.CreateDirectory(cacheDir);
+        Directory.CreateDirectory(vmDir);
+
+        var vhdxManager = new VhdxManager();
+        var cacheManager = new GpuDriverCacheManager(cacheDir, vhdxManager);
+        var hcsManager = new HcsComputeManager();
+        var guestClient = new GuestControlClient(NullLogger<GuestControlClient>.Instance);
+        var reportLines = new List<string>();
+
+        SafeHcsSystemHandle? activeVm = null;
+        string? activeVmId = null;
+        Guid activeRuntimeVmId = Guid.Empty;
+
+        try
+        {
+            GpuDriverCacheArtifact? gpuArtifact = testGpuPv
+                ? await cacheManager.EnsureDriverCacheVhdxAsync(hostGpus, ct)
+                : null;
+            if (testGpuPv)
+            {
+                Assert.NotNull(gpuArtifact);
+            }
+
+            // =========================================================================
+            // PART A: Tier 3 Primed Standby -> 32s Suspend Pause -> Resume -> GPU-PV ->
+            //         22s Post-Resume Delay -> Headless Pure-Win32 RAIL Reconnect ->
+            //         Session 1 DXGI Hardware Check + Clipboard Policy Toggle
+            // =========================================================================
+            Guid primedVmGuid = Guid.NewGuid();
+            string primedVmId = $"sv-t3-prime-{primedVmGuid:N}"[..24];
+            string primedVhdxPath = Path.Combine(vmDir, "primed.vhdx");
+            string primedVmgsPath = Path.Combine(vmDir, "primed.vmgs");
+            vhdxManager.CreateDifferencingVhdx(primedVhdxPath, templateVhdxPath);
+            string? primedGpuDiffPath = gpuArtifact is not null
+                ? cacheManager.CreateSessionAttachmentVhdx(gpuArtifact.VhdxPath, vmDir, primedVmGuid)
+                : null;
+
+            using IDisposable primedParentAccess = primedGpuDiffPath is not null
+                ? GrantParentChainVmAccess(vhdxManager, primedVmId, primedVhdxPath, primedGpuDiffPath)
+                : GrantParentChainVmAccess(vhdxManager, primedVmId, primedVhdxPath);
+
+            SandboxProfile baseProfile = CreateSampleProfile(
+                gpuMode: testGpuPv ? GpuMode.Default : GpuMode.Disabled,
+                networkMode: NetworkIsolationMode.AirGapped,
+                sharedFolders: []) with
+            {
+                Resources = new ResourceQuotaSettings(ProcessorCount: 4, MemoryLimitMb: 4096),
+            };
+
+            activeVmId = primedVmId;
+            activeVm = await hcsManager.CreateAndStartVmAsync(
+                computeSystemId: primedVmId,
+                profile: baseProfile,
+                vhdxPath: primedVhdxPath,
+                vmgsPath: primedVmgsPath,
+                guestOwnerSid: currentUserSid,
+                endpointId: null,
+                plan9Shares: null,
+                gpuDriverCacheVhdxPath: primedGpuDiffPath,
+                cancellationToken: ct);
+
+            HcsSystemProperties primedProps = await hcsManager.QueryPropertiesAsync(activeVm, cancellationToken: ct);
+            activeRuntimeVmId = primedProps.RuntimeId;
+            Assert.NotEqual(Guid.Empty, activeRuntimeVmId);
+
+            bool guestReady = await guestClient.WaitForGuestAgentReadyAsync(
+                activeRuntimeVmId,
+                timeout: TimeSpan.FromSeconds(120),
+                cancellationToken: ct);
+            Assert.True(guestReady, "GuestAgent did not become ready on Tier 3 PoC VM.");
+
+            await HotUpdateGuestAgentAsync(guestClient, activeRuntimeVmId, aotGuestAgentPath, template, baseImage, ct);
+
+            byte[]? primedSessionKey = await guestClient.TryBootstrapSessionKeyAsync(activeRuntimeVmId, ct);
+            Assert.NotNull(primedSessionKey);
+
+            if (gpuArtifact is not null)
+            {
+                GuestControlResponse prepResp = await guestClient.PrepareGpuDriversAsync(
+                    activeRuntimeVmId,
+                    gpuArtifact.Hash,
+                    ct);
+                Assert.True(prepResp.Success, $"PrepareGpuDrivers failed: {prepResp.ErrorMessage}");
+            }
+
+            // Configure HostToGuestOnly clipboard BEFORE Tier 3 priming.
+            Assert.True(await guestClient.ConfigureClipboardPolicyAsync(
+                activeRuntimeVmId,
+                restrictGuestToHostClipboard: true,
+                ct));
+
+            // 1. Verify Tier 2 RdpListenerReady transitions to true.
+            long rdpWaitStart = Stopwatch.GetTimestamp();
+            bool rdpListenerReady = false;
+            while (Stopwatch.GetElapsedTime(rdpWaitStart) < TimeSpan.FromSeconds(30))
+            {
+                GuestAgentIdentity id = await guestClient.PingIdentityAsync(activeRuntimeVmId, ct);
+                if (id.Ready && id.RdpListenerReady == true)
+                {
+                    rdpListenerReady = true;
+                    break;
+                }
+
+                await Task.Delay(250, ct);
+            }
+
+            Assert.True(rdpListenerReady, "GuestAgent Ping did not report RdpListenerReady=true within 30s.");
+            double rdpReadyMs = Stopwatch.GetElapsedTime(rdpWaitStart).TotalMilliseconds;
+            reportLines.Add(string.Create(CultureInfo.InvariantCulture, $"PRIMED_RDP_LISTENER_READY_MS={rdpReadyMs:F0}"));
+
+            // 2. Run real Sandvisor.App.exe --prime-session in RAIL mode (UseRailMode=true, PostLoginSettleMs=5000)
+            //    so userinit.exe -> rdpinit.exe -> rdpshell.exe finish RAIL initialization before disconnect.
+            long primeStart = Stopwatch.GetTimestamp();
+            GuestSessionPrimeResult primeResult = await RunRealPrimeSessionHelperAsync(
+                appExePath,
+                sandboxId: primedVmId,
+                runtimeVmId: activeRuntimeVmId,
+                sessionKey: primedSessionKey,
+                guestUsername: guestUsername,
+                protectedPasswordBase64: protectedPassword,
+                userSid: currentUserSid,
+                useRailMode: true,
+                postLoginSettleMs: 5_000,
+                timeoutMs: 30_000,
+                ct: ct);
+            double primeMs = Stopwatch.GetElapsedTime(primeStart).TotalMilliseconds;
+            reportLines.Add(string.Create(
+                CultureInfo.InvariantCulture,
+                $"TIER3_RAIL_PRIME_SUCCESS={primeResult.Success}|MS={primeMs:F0}|ERR={primeResult.ErrorMessage}"));
+            Assert.True(primeResult.Success, $"Tier 3 RAIL prime failed: {primeResult.ErrorMessage}");
+
+            // Allow LSM 1s to finish delivering WTS_SESSION_REMOTE_DISCONNECT (ID=24) to rdpinit.exe
+            // before PauseVm freezes the guest, matching WarmStandbyPool's post-prime disconnect settle.
+            await Task.Delay(TimeSpan.FromSeconds(1), ct);
+
+            bool interactiveAfterPrime = false;
+            DateTime confirmDeadline = DateTime.UtcNow.AddSeconds(8);
+            while (DateTime.UtcNow < confirmDeadline)
+            {
+                GuestAgentIdentity postPrimeId = await guestClient.PingIdentityAsync(activeRuntimeVmId, ct);
+                if (postPrimeId.Ready && postPrimeId.HasInteractiveUserSession == true)
+                {
+                    interactiveAfterPrime = true;
+                    break;
+                }
+
+                await Task.Delay(250, ct);
+            }
+
+            Assert.True(interactiveAfterPrime, "GuestAgent did not confirm HasInteractiveUserSession=true after Tier 3 prime.");
+
+            // 3. PauseVm("Suspend") for 32s (> 20s default rdpinit timeout), then ResumeVm,
+            //    hot-plug GPU-PV, and wait 22s before reconnecting to verify RemoteAppLogoffTimeLimit=3600000.
+            await hcsManager.PauseVmAsync(activeVm, suspensionLevel: "Suspend", reason: null, ct);
+            await Task.Delay(TimeSpan.FromSeconds(32), ct);
+
+            long resumeStart = Stopwatch.GetTimestamp();
+            await hcsManager.ResumeVmAsync(activeVm, ct);
+            double resumeMs = Stopwatch.GetElapsedTime(resumeStart).TotalMilliseconds;
+
+            GuestAgentIdentity rightAfterResumeId = await guestClient.PingIdentityAsync(activeRuntimeVmId, ct);
+            reportLines.Add($"AFTER_RESUME_INTERACTIVE={rightAfterResumeId.Ready && rightAfterResumeId.HasInteractiveUserSession == true}");
+
+            double gpuHotPlugMs = 0;
+            if (testGpuPv)
+            {
+                long gpuStart = Stopwatch.GetTimestamp();
+                HcsGpuConfiguration? runtimeGpu = HcsComputeManager.BuildGpuConfiguration(baseProfile.Gpu, hostGpus);
+                Assert.NotNull(runtimeGpu);
+                await hcsManager.UpdateGpuRuntimeAsync(activeVm, runtimeGpu, primedVmId, ct);
+                GuestAgentIdentity afterGpuAttachId = await guestClient.PingIdentityAsync(activeRuntimeVmId, ct);
+                reportLines.Add($"AFTER_GPU_ATTACH_INTERACTIVE={afterGpuAttachId.Ready && afterGpuAttachId.HasInteractiveUserSession == true}");
+                GuestControlResponse verifyResp = await guestClient.VerifyGpuReadyAsync(activeRuntimeVmId, ct);
+                gpuHotPlugMs = Stopwatch.GetElapsedTime(gpuStart).TotalMilliseconds;
+                reportLines.Add(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"PRIMED_GPU_HOTPLUG_OK={verifyResp.Success && verifyResp.GpuReady == true}|MS={gpuHotPlugMs:F0}|DETAIL={verifyResp.GpuStatusDetail}"));
+                Assert.True(
+                    verifyResp.Success && verifyResp.GpuReady == true,
+                    $"GPU-PV verify failed after primed resume: {verifyResp.GpuStatusDetail} / {verifyResp.ErrorMessage}");
+            }
+
+            reportLines.Add(string.Create(CultureInfo.InvariantCulture, $"PRIMED_RESUME_MS={resumeMs:F0}"));
+
+            // Wait 22s post-resume (exceeding Windows 11's default 20s rdpinit disconnect logoff timer),
+            // sampling every 2s so any premature logoff is pinpointed to the exact second.
+            bool survivedDelay = true;
+            for (int elapsedSec = 0; elapsedSec <= 22; elapsedSec += 2)
+            {
+                if (elapsedSec > 0)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(2), ct);
+                }
+
+                GuestAgentIdentity sampleId = await guestClient.PingIdentityAsync(activeRuntimeVmId, ct);
+                bool hasSession = sampleId.Ready && sampleId.HasInteractiveUserSession == true;
+                reportLines.Add($"POST_RESUME_T+{elapsedSec}S_INTERACTIVE={hasSession}");
+                if (!hasSession)
+                {
+                    survivedDelay = false;
+                    break;
+                }
+            }
+
+            reportLines.Add($"PRIMED_SESSION_SURVIVED_32S_PAUSE_AND_22S_DELAY={survivedDelay}");
+            if (!survivedDelay)
+            {
+                string dropDiag = await RunGuestSessionDropDiagnosticAsync(guestClient, activeRuntimeVmId, tempRoot, ct);
+                Assert.Fail(
+                    $"Primed RAIL Session 1 did not survive 32s Suspend + 22s post-resume delay.{Environment.NewLine}"
+                    + string.Join(Environment.NewLine, reportLines)
+                    + $"{Environment.NewLine}--- GUEST DROP DIAGNOSTIC ---{Environment.NewLine}{dropDiag}");
+            }
+
+            // 4. Reconnect via pure-Win32 headless --rail-worker (OutOfProcessRailController),
+            //    measure exact connect+login and first-window timings, verify Session 1 DXGI hardware
+            //    GPU-PV + rdpclip + policy values, and test clipboard policy toggle.
+            (double primedConnectAndLaunchMs, double primedFirstWindowMs, string session1Report) =
+                await MeasureHeadlessRailLaunchAndInspectSession1Async(
+                    appExePath,
+                    guestClient,
+                    sandboxId: primedVmId,
+                    runtimeVmId: activeRuntimeVmId,
+                    sessionKey: primedSessionKey,
+                    guestUsername: guestUsername,
+                    protectedPasswordBase64: protectedPassword,
+                    guestAgentExePath: guestAgentExePath,
+                    guestRailPipeName: guestRailPipeName,
+                    userSid: currentUserSid,
+                    tempRoot: tempRoot,
+                    clipboardMode: ClipboardMode.HostToGuestOnly,
+                    runSession1Diagnostics: true,
+                    toggleClipboardToBidirectionalAfter: true,
+                    ct: ct);
+
+            reportLines.Add(string.Create(
+                CultureInfo.InvariantCulture,
+                $"PRIMED_RAIL_CONNECT_AND_LAUNCH_MS={primedConnectAndLaunchMs:F0}|FIRST_WINDOW_MS={primedFirstWindowMs:F0}"));
+            reportLines.Add("--- SESSION1_DIAG_START ---");
+            reportLines.Add(session1Report.Trim());
+            reportLines.Add("--- SESSION1_DIAG_END ---");
+
+            Assert.Contains("POLICY_SELECT_TRANSPORT=1", session1Report, StringComparison.Ordinal);
+            Assert.Contains("POLICY_REMOTEAPP_LOGOFF_LIMIT=3600000", session1Report, StringComparison.Ordinal);
+            Assert.Contains("POLICY_EMPTY_SESSION_PRE_APP_TIMEOUT=3600", session1Report, StringComparison.Ordinal);
+            Assert.Contains("SESSION_ID_GT_ZERO=True", session1Report, StringComparison.Ordinal);
+            if (testGpuPv)
+            {
+                Assert.Contains("DXGI_HARDWARE_ADAPTER_FOUND=True", session1Report, StringComparison.Ordinal);
+                Assert.Contains("D3D11_HARDWARE_DEVICE_OK=True", session1Report, StringComparison.Ordinal);
+            }
+
+            guestClient.UnregisterVmSessionKey(activeRuntimeVmId);
+            await hcsManager.TerminateVmAsync(activeVm, primedVmId, ct);
+            activeVm.Dispose();
+            activeVm = null;
+            activeVmId = null;
+            activeRuntimeVmId = Guid.Empty;
+
+            // =========================================================================
+            // PART B: Unprimed Standby Baseline (same template, same machine, same pure-Win32
+            //         headless --rail-worker) for apples-to-apples timing comparison.
+            // =========================================================================
+            Guid unprimedVmGuid = Guid.NewGuid();
+            string unprimedVmId = $"sv-t3-base-{unprimedVmGuid:N}"[..24];
+            string unprimedVhdxPath = Path.Combine(vmDir, "unprimed.vhdx");
+            string unprimedVmgsPath = Path.Combine(vmDir, "unprimed.vmgs");
+            vhdxManager.CreateDifferencingVhdx(unprimedVhdxPath, templateVhdxPath);
+            string? unprimedGpuDiffPath = gpuArtifact is not null
+                ? cacheManager.CreateSessionAttachmentVhdx(gpuArtifact.VhdxPath, vmDir, unprimedVmGuid)
+                : null;
+
+            using IDisposable unprimedParentAccess = unprimedGpuDiffPath is not null
+                ? GrantParentChainVmAccess(vhdxManager, unprimedVmId, unprimedVhdxPath, unprimedGpuDiffPath)
+                : GrantParentChainVmAccess(vhdxManager, unprimedVmId, unprimedVhdxPath);
+
+            activeVmId = unprimedVmId;
+            activeVm = await hcsManager.CreateAndStartVmAsync(
+                computeSystemId: unprimedVmId,
+                profile: baseProfile,
+                vhdxPath: unprimedVhdxPath,
+                vmgsPath: unprimedVmgsPath,
+                guestOwnerSid: currentUserSid,
+                endpointId: null,
+                plan9Shares: null,
+                gpuDriverCacheVhdxPath: unprimedGpuDiffPath,
+                cancellationToken: ct);
+
+            HcsSystemProperties unprimedProps = await hcsManager.QueryPropertiesAsync(activeVm, cancellationToken: ct);
+            activeRuntimeVmId = unprimedProps.RuntimeId;
+            Assert.True(await guestClient.WaitForGuestAgentReadyAsync(activeRuntimeVmId, TimeSpan.FromSeconds(120), cancellationToken: ct));
+            await HotUpdateGuestAgentAsync(guestClient, activeRuntimeVmId, aotGuestAgentPath, template, baseImage, ct);
+            byte[]? unprimedSessionKey = await guestClient.TryBootstrapSessionKeyAsync(activeRuntimeVmId, ct);
+            Assert.NotNull(unprimedSessionKey);
+
+            if (gpuArtifact is not null)
+            {
+                GuestControlResponse prepResp2 = await guestClient.PrepareGpuDriversAsync(activeRuntimeVmId, gpuArtifact.Hash, ct);
+                Assert.True(prepResp2.Success, prepResp2.ErrorMessage);
+                HcsGpuConfiguration? runtimeGpu = HcsComputeManager.BuildGpuConfiguration(baseProfile.Gpu, hostGpus);
+                Assert.NotNull(runtimeGpu);
+                await hcsManager.UpdateGpuRuntimeAsync(activeVm, runtimeGpu, unprimedVmId, ct);
+                _ = await guestClient.VerifyGpuReadyAsync(activeRuntimeVmId, ct);
+            }
+
+            // Wait for RdpListenerReady + 2.5s Tier 2 settle (simulating Tier 1+2 unprimed standby).
+            long unprimedRdpStart = Stopwatch.GetTimestamp();
+            while (Stopwatch.GetElapsedTime(unprimedRdpStart) < TimeSpan.FromSeconds(30))
+            {
+                GuestAgentIdentity id = await guestClient.PingIdentityAsync(activeRuntimeVmId, ct);
+                if (id.Ready && id.RdpListenerReady == true)
+                {
+                    break;
+                }
+
+                await Task.Delay(250, ct);
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(2500), ct);
+
+            (double unprimedConnectAndLaunchMs, double unprimedFirstWindowMs, _) =
+                await MeasureHeadlessRailLaunchAndInspectSession1Async(
+                    appExePath,
+                    guestClient,
+                    sandboxId: unprimedVmId,
+                    runtimeVmId: activeRuntimeVmId,
+                    sessionKey: unprimedSessionKey,
+                    guestUsername: guestUsername,
+                    protectedPasswordBase64: protectedPassword,
+                    guestAgentExePath: guestAgentExePath,
+                    guestRailPipeName: guestRailPipeName,
+                    userSid: currentUserSid,
+                    tempRoot: tempRoot,
+                    clipboardMode: ClipboardMode.HostToGuestOnly,
+                    runSession1Diagnostics: false,
+                    toggleClipboardToBidirectionalAfter: false,
+                    ct: ct);
+
+            reportLines.Add(string.Create(
+                CultureInfo.InvariantCulture,
+                $"UNPRIMED_RAIL_CONNECT_AND_LAUNCH_MS={unprimedConnectAndLaunchMs:F0}|FIRST_WINDOW_MS={unprimedFirstWindowMs:F0}"));
+            reportLines.Add(string.Create(
+                CultureInfo.InvariantCulture,
+                $"SPEEDUP_CONNECT_MS={unprimedConnectAndLaunchMs - primedConnectAndLaunchMs:F0}|SPEEDUP_FIRST_WINDOW_MS={unprimedFirstWindowMs - primedFirstWindowMs:F0}"));
+
+            string fullReport = string.Join(Environment.NewLine, reportLines);
+            TestContext.Current.TestOutputHelper?.WriteLine(fullReport);
+            string? benchmarkOutPath = Environment.GetEnvironmentVariable(BenchmarkOutputEnvVar);
+            if (!string.IsNullOrWhiteSpace(benchmarkOutPath))
+            {
+                string? outDir = Path.GetDirectoryName(benchmarkOutPath);
+                if (!string.IsNullOrWhiteSpace(outDir))
+                {
+                    Directory.CreateDirectory(outDir);
+                }
+
+                await File.WriteAllTextAsync(benchmarkOutPath, fullReport, new UTF8Encoding(false), ct);
+            }
+
+            // Tier 3 primed reconnect MUST be meaningfully faster than unprimed cold Session 1 logon.
+            Assert.True(
+                primedConnectAndLaunchMs < unprimedConnectAndLaunchMs,
+                $"Expected Tier 3 primed connect ({primedConnectAndLaunchMs:F0}ms) to beat unprimed ({unprimedConnectAndLaunchMs:F0}ms).");
+        }
+        finally
+        {
+            if (activeRuntimeVmId != Guid.Empty)
+            {
+                guestClient.UnregisterVmSessionKey(activeRuntimeVmId);
+            }
+
+            if (activeVm is not null && !string.IsNullOrWhiteSpace(activeVmId))
+            {
+                try
+                {
+                    await hcsManager.TerminateVmAsync(activeVm, activeVmId, CancellationToken.None);
+                }
+                catch (HcsOperationException)
+                {
+                }
+
+                activeVm.Dispose();
+            }
+
+            TryDeleteDirectoryWithReadOnlyReset(tempRoot);
+        }
+    }
+
+    private static string? TryResolveTestAppExecutablePath()
+    {
+        string? envPath = Environment.GetEnvironmentVariable(TestAotAppEnvVar);
+        if (!string.IsNullOrWhiteSpace(envPath) && File.Exists(envPath))
+        {
+            return envPath;
+        }
+
+        string sibling = Path.Combine(AppContext.BaseDirectory, "Sandvisor.App.exe");
+        return File.Exists(sibling) ? sibling : null;
+    }
+
+    private static async Task<GuestSessionPrimeResult> RunRealPrimeSessionHelperAsync(
+        string appExePath,
+        string sandboxId,
+        Guid runtimeVmId,
+        byte[] sessionKey,
+        string guestUsername,
+        string protectedPasswordBase64,
+        string userSid,
+        bool useRailMode,
+        int postLoginSettleMs,
+        int timeoutMs,
+        CancellationToken ct)
+    {
+        var sid = new SecurityIdentifier(userSid);
+        string pipeName = $"Sandvisor.PrimeSession.v1.{Guid.NewGuid():N}";
+        using NamedPipeServerStream pipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
+            pipeName,
+            allowedUserSid: sid,
+            maxNumberOfServerInstances: 1,
+            firstPipeInstance: true);
+
+        await using var tunnel = LoopbackHvSocketTunnel.CreateForHvSocket(
+            runtimeVmId,
+            SandvisorConstants.RdpTunnelServiceId,
+            allowedProcessIds: null,
+            authorizedUserSid: userSid,
+            allowSameUserSid: false,
+            peerProcessValidator: null,
+            sessionKeyProvider: () => sessionKey,
+            authChannel: HvSocketAuthChannel.Rdp);
+        _ = tunnel.Start();
+
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = appExePath,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WorkingDirectory = Path.GetDirectoryName(appExePath) ?? AppContext.BaseDirectory,
+        };
+        startInfo.ArgumentList.Add("--prime-session");
+        startInfo.ArgumentList.Add("--pipe");
+        startInfo.ArgumentList.Add(pipeName);
+        startInfo.ArgumentList.Add("--parent-pid");
+        startInfo.ArgumentList.Add(Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
+
+        using Process proc = Process.Start(startInfo)
+            ?? throw new InvalidOperationException("Failed to start Sandvisor.App.exe --prime-session.");
+        try
+        {
+            Assert.True(tunnel.AllowProcessId(proc.Id, allowedUserSid: userSid));
+
+            using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            connectCts.CancelAfter(TimeSpan.FromSeconds(10));
+            await pipe.WaitForConnectionAsync(connectCts.Token);
+
+            CallerIdentityInfo caller = PipeSecurityHelper.VerifyClientCaller(pipe, sid);
+            Assert.Equal(proc.Id, caller.ProcessId);
+
+            var request = new GuestSessionPrimeRequest(
+                SandboxId: sandboxId,
+                LocalRdpTunnelPort: tunnel.LocalPort,
+                GuestUsername: guestUsername,
+                ProtectedPasswordBase64: protectedPasswordBase64,
+                TimeoutMs: timeoutMs,
+                UseRailMode: useRailMode,
+                PostLoginSettleMs: postLoginSettleMs);
+
+            using var ioCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            ioCts.CancelAfter(TimeSpan.FromMilliseconds(timeoutMs + postLoginSettleMs + 15_000));
+            await IpcFraming.SendAsync(pipe, request, SandvisorIpcJsonContext.Default.GuestSessionPrimeRequest, ioCts.Token);
+
+            GuestSessionPrimeResult? result = await IpcFraming.ReceiveAsync(
+                pipe,
+                SandvisorIpcJsonContext.Default.GuestSessionPrimeResult,
+                ioCts.Token);
+
+            await proc.WaitForExitAsync(ioCts.Token);
+            return result ?? new GuestSessionPrimeResult(false, ErrorMessage: "Prime helper returned null result.");
+        }
+        finally
+        {
+            _ = tunnel.RevokeProcessId(proc.Id);
+            if (!proc.HasExited)
+            {
+                try
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+                catch (InvalidOperationException)
+                {
+                }
+            }
+        }
+    }
+
+    private static async Task<(double ConnectAndLaunchMs, double FirstWindowMs, string Session1Report)>
+        MeasureHeadlessRailLaunchAndInspectSession1Async(
+            string appExePath,
+            GuestControlClient guestClient,
+            string sandboxId,
+            Guid runtimeVmId,
+            byte[] sessionKey,
+            string guestUsername,
+            string protectedPasswordBase64,
+            string guestAgentExePath,
+            string guestRailPipeName,
+            string userSid,
+            string tempRoot,
+            ClipboardMode clipboardMode,
+            bool runSession1Diagnostics,
+            bool toggleClipboardToBidirectionalAfter,
+            CancellationToken ct)
+    {
+        await using var rdpTunnel = LoopbackHvSocketTunnel.CreateForHvSocket(
+            runtimeVmId,
+            SandvisorConstants.RdpTunnelServiceId,
+            allowedProcessIds: null,
+            authorizedUserSid: userSid,
+            allowSameUserSid: true,
+            peerProcessValidator: null,
+            sessionKeyProvider: () => sessionKey,
+            authChannel: HvSocketAuthChannel.Rdp);
+        _ = rdpTunnel.Start();
+
+        using var controller = new OutOfProcessRailController(workerExecutablePath: appExePath);
+        var firstWindowTcs = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+        controller.WindowCountChanged += (id, count) =>
+        {
+            if (string.Equals(id, sandboxId, StringComparison.OrdinalIgnoreCase) && count > 0)
+            {
+                firstWindowTcs.TrySetResult(Stopwatch.GetTimestamp());
+            }
+        };
+
+        var redirection = new DeviceRedirectionSettings(Clipboard: clipboardMode);
+        var sandboxInfo = new RunningSandboxInfo(
+            SandboxId: sandboxId,
+            ComputeSystemId: sandboxId,
+            Name: sandboxId,
+            LifecycleMode: LifecycleMode.Ephemeral,
+            State: SandboxInstanceState.Running,
+            ActiveWindowCount: 0,
+            ActiveProcessCount: 0,
+            LocalRdpTunnelPort: rdpTunnel.LocalPort,
+            BorderAccentHex: "#0071E3",
+            GuestUsername: guestUsername,
+            ProtectedPasswordBase64: protectedPasswordBase64,
+            StartedAtUtc: DateTimeOffset.UtcNow,
+            UseFullDesktopRdp: false,
+            NetworkMode: NetworkIsolationMode.AirGapped,
+            TemplateId: "tpl-t3-poc",
+            CanSaveState: false,
+            GuestAgentExecutablePath: guestAgentExePath,
+            GuestRailTrackerPipeName: guestRailPipeName,
+            EffectiveRedirection: redirection);
+
+        long launchStart = Stopwatch.GetTimestamp();
+        try
+        {
+            using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            connectCts.CancelAfter(TimeSpan.FromSeconds(45));
+            await controller.ConnectAndLaunchAsync(
+                sandboxInfo,
+                redirection,
+                guestExecutablePath: @"C:\Windows\System32\notepad.exe",
+                guestFilePath: null,
+                guestWorkingDirectory: @"C:\Windows\System32",
+                arguments: null,
+                gracePeriodSeconds: 5,
+                cancellationToken: connectCts.Token);
+            double connectAndLaunchMs = Stopwatch.GetElapsedTime(launchStart).TotalMilliseconds;
+
+            long firstWindowTs = await firstWindowTcs.Task.WaitAsync(TimeSpan.FromSeconds(25), ct);
+            double firstWindowMs = Stopwatch.GetElapsedTime(launchStart, firstWindowTs).TotalMilliseconds;
+
+            // Verify zero Avalonia/Skia native DLLs were loaded by the pure-Win32 headless --rail-worker.
+            Dictionary<string, int> workerPids = controller.GetWorkerProcessIdsBySandboxSnapshot();
+            Assert.True(workerPids.TryGetValue(sandboxId, out int workerPid) && workerPid > 0);
+            using (Process workerProc = Process.GetProcessById(workerPid))
+            {
+                var loadedDlls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (ProcessModule module in workerProc.Modules)
+                {
+                    if (!string.IsNullOrWhiteSpace(module.ModuleName))
+                    {
+                        loadedDlls.Add(module.ModuleName);
+                    }
+                }
+
+                Assert.DoesNotContain("libSkiaSharp.dll", loadedDlls);
+                Assert.DoesNotContain("av_libglesv2.dll", loadedDlls);
+                Assert.DoesNotContain("libHarfBuzzSharp.dll", loadedDlls);
+            }
+
+            string session1Report = string.Empty;
+            if (runSession1Diagnostics)
+            {
+                session1Report = await RunInteractiveSession1ProbeAsync(
+                    controller,
+                    guestClient,
+                    sandboxInfo,
+                    redirection,
+                    runtimeVmId,
+                    tempRoot,
+                    toggleClipboardToBidirectionalAfter,
+                    ct);
+            }
+
+            return (connectAndLaunchMs, firstWindowMs, session1Report);
+        }
+        finally
+        {
+            await controller.DisconnectSandboxAsync(sandboxId);
+        }
+    }
+
+    private static async Task<string> RunInteractiveSession1ProbeAsync(
+        OutOfProcessRailController controller,
+        GuestControlClient guestClient,
+        RunningSandboxInfo sandboxInfo,
+        DeviceRedirectionSettings redirection,
+        Guid runtimeVmId,
+        string tempRoot,
+        bool toggleClipboardToBidirectionalAfter,
+        CancellationToken ct)
+    {
+        const string GuestScriptPath = @"C:\Windows\Temp\sv-t3-sess1.ps1";
+        const string GuestReportPath = @"C:\Windows\Temp\sv-t3-sess1.txt";
+        const string GuestDonePath = @"C:\Windows\Temp\sv-t3-sess1.done";
+
+        string scriptContent = $$"""
+            $ErrorActionPreference = 'Continue'
+            $lines = [System.Collections.Generic.List[string]]::new()
+            $curProc = Get-Process -Id $PID
+            $lines.Add("SESSION_ID=$($curProc.SessionId)")
+            $lines.Add("SESSION_ID_GT_ZERO=$($curProc.SessionId -gt 0)")
+
+            $tsPolicy = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' -ErrorAction SilentlyContinue
+            $tsCtrl = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' -ErrorAction SilentlyContinue
+            $lines.Add("POLICY_SELECT_TRANSPORT=$($tsPolicy.SelectTransport)")
+            $lines.Add("POLICY_REMOTEAPP_LOGOFF_LIMIT=$($tsPolicy.RemoteAppLogoffTimeLimit)")
+            $lines.Add("POLICY_EMPTY_SESSION_PRE_APP_TIMEOUT=$($tsCtrl.RemoteAppEmptySessionDisconnectTimeoutBeforeFirstAppLaunch)")
+            $lines.Add("POLICY_SCCLIP_LEVEL=$($tsPolicy.SCClipLevel)")
+
+            $rdpclip = @(Get-Process -Name 'rdpclip' -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $curProc.SessionId })
+            $lines.Add("RDPCLIP_COUNT=$($rdpclip.Count)")
+            $rdpinit = @(Get-Process -Name 'rdpinit' -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $curProc.SessionId })
+            $lines.Add("RDPINIT_COUNT=$($rdpinit.Count)")
+
+            $cs = @'
+            {{DxgiD3d11ProbeCSharpSource}}
+            '@
+            try {
+                Add-Type -TypeDefinition $cs -ErrorAction Stop
+                foreach ($l in [DxgiProbe]::Run()) { $lines.Add($l) }
+            } catch {
+                $lines.Add("DXGI_PROBE_ERROR=$($_.Exception.Message)")
+            }
+            Set-Content -LiteralPath 'C:\Windows\Temp\sv-t3-sess1.txt' -Value $lines -Encoding UTF8
+            Set-Content -LiteralPath 'C:\Windows\Temp\sv-t3-sess1.done' -Value 'ok' -Encoding UTF8
+            """;
+
+        string hostScriptPath = Path.Combine(tempRoot, "sv-t3-sess1.ps1");
+        string hostReportPath = Path.Combine(tempRoot, "sv-t3-sess1.txt");
+        await File.WriteAllTextAsync(hostScriptPath, scriptContent, new UTF8Encoding(false), ct);
+        await guestClient.SendFileAsync(runtimeVmId, hostScriptPath, GuestScriptPath, grantUserAccess: true, cancellationToken: ct);
+
+        // Launch probe inside the live interactive RAIL Session 1 via ServerStartProgram!
+        await controller.ConnectAndLaunchAsync(
+            sandboxInfo,
+            redirection,
+            guestExecutablePath: @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            guestFilePath: null,
+            guestWorkingDirectory: @"C:\Windows\Temp",
+            arguments: $"-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{GuestScriptPath}\"",
+            gracePeriodSeconds: 5,
+            cancellationToken: ct);
+
+        DateTime deadline = DateTime.UtcNow.AddSeconds(45);
+        bool done = false;
+        while (DateTime.UtcNow < deadline)
+        {
+            (bool exists, _) = await guestClient.CheckFileSha256Async(runtimeVmId, GuestDonePath, ct);
+            if (exists)
+            {
+                done = true;
+                break;
+            }
+
+            await Task.Delay(350, ct);
+        }
+
+        Assert.True(done, "Interactive Session 1 diagnostic script did not complete within 45s.");
+        await guestClient.ReadFileAsync(runtimeVmId, GuestReportPath, hostReportPath, deleteAfterRead: true, cancellationToken: ct);
+        string report = await File.ReadAllTextAsync(hostReportPath, ct);
+
+        if (toggleClipboardToBidirectionalAfter)
+        {
+            // Verify live SCClipLevel toggle + rdpclip.exe recycle inside active Session 1 succeeds cleanly.
+            bool toggled = await guestClient.ConfigureClipboardPolicyAsync(
+                runtimeVmId,
+                restrictGuestToHostClipboard: false,
+                ct);
+            Assert.True(toggled, "ConfigureClipboardPolicyAsync(false) failed on live primed Session 1.");
+            await Task.Delay(500, ct);
+            GuestAgentIdentity afterToggle = await guestClient.PingIdentityAsync(runtimeVmId, ct);
+            Assert.True(afterToggle.Ready && afterToggle.HasInteractiveUserSession == true);
+        }
+
+        return report;
+    }
+
+    private static async Task<string> RunGuestSessionDropDiagnosticAsync(
+        GuestControlClient guestClient,
+        Guid vmGuid,
+        string tempRoot,
+        CancellationToken ct)
+    {
+        const string GuestScriptPath = @"C:\Windows\Temp\sv-t3-drop.ps1";
+        const string GuestReportPath = @"C:\Windows\Temp\sv-t3-drop.txt";
+        const string GuestDonePath = @"C:\Windows\Temp\sv-t3-drop.done";
+
+        const string ScriptContent = """
+            $ErrorActionPreference = 'Continue'
+            $lines = [System.Collections.Generic.List[string]]::new()
+            $tsPol = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' -ErrorAction SilentlyContinue
+            $tsCtrl = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' -ErrorAction SilentlyContinue
+            $lines.Add("REG_SELECT_TRANSPORT=$($tsPol.SelectTransport)")
+            $lines.Add("REG_REMOTEAPP_LOGOFF_LIMIT=$($tsPol.RemoteAppLogoffTimeLimit)")
+            $lines.Add("REG_EMPTY_PRE_APP=$($tsCtrl.RemoteAppEmptySessionDisconnectTimeoutBeforeFirstAppLaunch)")
+            $lines.Add("REG_EMPTY_POST_APP=$($tsCtrl.RemoteAppEmptySessionDisconnectTimeout)")
+            $lines.Add("REG_MAX_DISCONN=$($tsPol.MaxDisconnectionTime)")
+            $lines.Add("=== QWINSTA ===")
+            foreach ($l in @(qwinsta.exe 2>&1)) { $lines.Add("$l") }
+            $lines.Add("=== KEY PROCS ===")
+            foreach ($p in @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -in @('rdpinit','rdpshell','dwm','rdpclip','explorer','winlogon','LogonUI','TermService') })) {
+                $lines.Add("$($p.ProcessName) PID=$($p.Id) SID=$($p.SessionId)")
+            }
+            $lines.Add("=== LSM EVENTS ===")
+            foreach ($e in @(Get-WinEvent -LogName 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational' -MaxEvents 15 -ErrorAction SilentlyContinue)) {
+                $msg = ($e.Message -replace '[\r\n]+', ' ')
+                $lines.Add("$($e.TimeCreated.ToString('HH:mm:ss.fff')) ID=$($e.Id) $msg")
+            }
+            $lines.Add("=== RCM EVENTS ===")
+            foreach ($e in @(Get-WinEvent -LogName 'Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational' -MaxEvents 10 -ErrorAction SilentlyContinue)) {
+                $msg = ($e.Message -replace '[\r\n]+', ' ')
+                $lines.Add("$($e.TimeCreated.ToString('HH:mm:ss.fff')) ID=$($e.Id) $msg")
+            }
+            $lines.Add("=== APP ERRORS ===")
+            foreach ($e in @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Level = 1,2 } -MaxEvents 10 -ErrorAction SilentlyContinue)) {
+                $msg = ($e.Message -replace '[\r\n]+', ' ')
+                if ($msg.Length -gt 240) { $msg = $msg.Substring(0, 240) }
+                $lines.Add("$($e.TimeCreated.ToString('HH:mm:ss.fff')) ID=$($e.Id) $($e.ProviderName): $msg")
+            }
+            Set-Content -LiteralPath 'C:\Windows\Temp\sv-t3-drop.txt' -Value $lines -Encoding UTF8
+            Set-Content -LiteralPath 'C:\Windows\Temp\sv-t3-drop.done' -Value 'ok' -Encoding UTF8
+            """;
+
+        string hostScriptPath = Path.Combine(tempRoot, "sv-t3-drop.ps1");
+        string hostReportPath = Path.Combine(tempRoot, "sv-t3-drop.txt");
+        await File.WriteAllTextAsync(hostScriptPath, ScriptContent, new UTF8Encoding(false), ct);
+        await guestClient.SendFileAsync(vmGuid, hostScriptPath, GuestScriptPath, grantUserAccess: false, cancellationToken: ct);
+
+        GuestControlResponse launchResp = await guestClient.SendRequestAsync(
+            vmGuid,
+            new GuestControlRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: GuestControlCommands.LaunchProcess,
+                ExecutablePath: @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                Arguments: $"-NoProfile -ExecutionPolicy Bypass -File \"{GuestScriptPath}\""),
+            TimeSpan.FromSeconds(30),
+            ct);
+        if (!launchResp.Success)
+        {
+            return $"Failed to launch drop diagnostic: {launchResp.ErrorMessage}";
+        }
+
+        DateTime deadline = DateTime.UtcNow.AddSeconds(30);
+        while (DateTime.UtcNow < deadline)
+        {
+            (bool exists, _) = await guestClient.CheckFileSha256Async(vmGuid, GuestDonePath, ct);
+            if (exists)
+            {
+                break;
+            }
+
+            await Task.Delay(300, ct);
+        }
+
+        await guestClient.ReadFileAsync(vmGuid, GuestReportPath, hostReportPath, deleteAfterRead: true, cancellationToken: ct);
         return await File.ReadAllTextAsync(hostReportPath, ct);
     }
 

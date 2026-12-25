@@ -40,10 +40,15 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
 
     private const int ProvisioningMemoryLimitMb = 4096;
     private const int ProvisioningMaxProcessors = 4;
+    private const int ProvisioningPrimeTimeoutMs = 45_000;
+    private const int ProvisioningPrimePostLoginSettleMs = 5_000;
 
     private static readonly TimeSpan s_specializationTimeout = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan s_provisioningRdpReadyTimeout = TimeSpan.FromSeconds(25);
+    private static readonly TimeSpan s_provisioningPrimeRetryDelay = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan s_guestShutdownCommandTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan s_provisioningVmShutdownTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan s_provisioningPrimedShutdownTimeout = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan s_cancelDrainTimeout = TimeSpan.FromSeconds(15);
     private static readonly HttpClient s_httpClient = CreateHttpClient();
 
@@ -59,6 +64,8 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
     private readonly Action<SoftwareTemplateRecord>? _onTemplateSealed;
     private readonly Lock _buildStateLock = new();
     private readonly HashSet<string> _deletingBaseImageIds = new(StringComparer.OrdinalIgnoreCase);
+
+    private GuestSessionPrimer? _sessionPrimer;
 
     private CancellationTokenSource? _activeBuildCts;
     private Task? _activeBuildTask;
@@ -110,6 +117,12 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                     || (_activeBuildTask is not null && !_activeBuildTask.IsCompleted);
             }
         }
+    }
+
+    public void AttachSessionPrimer(GuestSessionPrimer sessionPrimer)
+    {
+        ArgumentNullException.ThrowIfNull(sessionPrimer);
+        Volatile.Write(ref _sessionPrimer, sessionPrimer);
     }
 
     public bool IsBuildingOnBaseImage(string baseImageId)
@@ -357,7 +370,8 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
     public async Task<IpcResponse> HandleCreateTemplateAsync(
         string requestId,
         CreateTemplateRequest? createRequest,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        CallerIdentityInfo? caller = null)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         cancellationToken.ThrowIfCancellationRequested();
@@ -496,6 +510,7 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                         trimmedDescription,
                         baseImage,
                         resolvedGuestAgentPath,
+                        caller,
                         buildToken),
                     CancellationToken.None);
                 _startingManualBuild = false;
@@ -698,6 +713,7 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
         string templateDescription,
         BaseImageRecord baseImage,
         string? guestAgentPath,
+        CallerIdentityInfo? caller,
         CancellationToken cancellationToken)
     {
         string templateVhdxPath = Path.Combine(_configStore.TemplatesDirectory, $"{templateId}.vhdx");
@@ -858,6 +874,8 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                     templateVhdxPath,
                     templateName,
                     baseImage.Id,
+                    staged,
+                    caller,
                     workDir,
                     percent => ReportProgress("TemplateStep.SpecializingWindows", percent),
                     startPercent: 45,
@@ -943,6 +961,8 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
         string templateVhdxPath,
         string templateName,
         string baseImageId,
+        StagedTemplateGuestEnvironment staged,
+        CallerIdentityInfo? caller,
         string workDir,
         Action<int> reportPercent,
         int startPercent,
@@ -952,6 +972,7 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
         reportPercent(startPercent);
 
         Guid vmGuid = Guid.NewGuid();
+        Guid runtimeVmId = Guid.Empty;
         string computeSystemId = vmGuid.ToString("D");
         string provisioningVmgsPath = Path.Combine(workDir, $"{ProvisioningWorkDirPrefix}{vmGuid:N}.vmgs");
         DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -1001,7 +1022,7 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
             HcsSystemProperties props = await _hcsComputeManager
                 .QueryPropertiesAsync(systemHandle, cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
-            Guid runtimeVmId = props.RuntimeId != Guid.Empty ? props.RuntimeId : vmGuid;
+            runtimeVmId = props.RuntimeId != Guid.Empty ? props.RuntimeId : vmGuid;
 
             int bootStartedPercent = startPercent + Math.Max(1, (endPercent - startPercent) / 4);
             reportPercent(Math.Min(bootStartedPercent, endPercent));
@@ -1032,9 +1053,32 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                         $"Timed out after {(int)s_specializationTimeout.TotalMinutes} minutes waiting for SandvisorGuestAgent during template specialization.");
                 }
 
+                // Best-effort one-time interactive Full-Desktop first logon to bake Windows 11
+                // profile initialization (UsrClass.dat, Active Setup, AppReadiness, inbox AppX
+                // registrations) into the sealed template VHDX so every future child sandbox skips
+                // cold first-logon overhead. Non-fatal if priming is unavailable or times out.
+                bool firstLogonPrimed = await TryBakeTemplateFirstLogonBestEffortAsync(
+                    provisioningProfile.Id,
+                    computeSystemId,
+                    runtimeVmId,
+                    staged,
+                    caller,
+                    vmExitTask,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (vmExitTask.IsCompleted)
+                {
+                    throw new InvalidOperationException(
+                        "Template first-boot specialization VM exited unexpectedly before clean shutdown.");
+                }
+
                 int shuttingDownPercent = Math.Max(bootStartedPercent, endPercent - 4);
                 reportPercent(shuttingDownPercent);
                 LogSpecializationAgentReady(_logger, computeSystemId);
+
+                TimeSpan shutdownTimeout = firstLogonPrimed
+                    ? s_provisioningPrimedShutdownTimeout
+                    : s_provisioningVmShutdownTimeout;
 
                 // Request clean guest OS shutdown via GuestAgent, then wait for the guest ACPI power-off
                 // so NTFS flushes all dirty buffers cleanly to the template differencing VHDX.
@@ -1048,14 +1092,14 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                     {
                         LogSpecializationGuestShutdownFallback(_logger, computeSystemId);
                         using var shutdownCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                        shutdownCts.CancelAfter(s_provisioningVmShutdownTimeout);
+                        shutdownCts.CancelAfter(shutdownTimeout);
 
                         await _hcsComputeManager
                             .ShutdownVmAsync(systemHandle, computeSystemId, shutdownCts.Token)
                             .ConfigureAwait(false);
                     }
 
-                    await vmExitTask.WaitAsync(s_provisioningVmShutdownTimeout, cancellationToken).ConfigureAwait(false);
+                    await vmExitTask.WaitAsync(shutdownTimeout, cancellationToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
@@ -1119,7 +1163,125 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                 systemHandle.Dispose();
             }
 
+            if (runtimeVmId != Guid.Empty)
+            {
+                _guestControlClient.UnregisterVmSessionKey(runtimeVmId);
+            }
+
+            if (vmGuid != Guid.Empty && vmGuid != runtimeVmId)
+            {
+                _guestControlClient.UnregisterVmSessionKey(vmGuid);
+            }
+
             HostEnvironmentService.TryDeleteFileBestEffort(provisioningVmgsPath, _logger);
+        }
+    }
+
+    private async Task<bool> TryBakeTemplateFirstLogonBestEffortAsync(
+        string sandboxId,
+        string computeSystemId,
+        Guid runtimeVmId,
+        StagedTemplateGuestEnvironment staged,
+        CallerIdentityInfo? caller,
+        Task<string?> vmExitTask,
+        CancellationToken cancellationToken)
+    {
+        GuestSessionPrimer? primer = Volatile.Read(ref _sessionPrimer);
+        if (caller is null || primer is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            byte[]? sessionKey = await _guestControlClient
+                .TryBootstrapSessionKeyAsync(runtimeVmId, cancellationToken)
+                .ConfigureAwait(false);
+            if (sessionKey is null)
+            {
+                LogSpecializationFirstLogonSkipped(_logger, computeSystemId, "session key bootstrap unavailable");
+                return false;
+            }
+
+            bool rdpReady = await _guestControlClient.WaitForRdpListenerReadyAsync(
+                runtimeVmId,
+                s_provisioningRdpReadyTimeout,
+                shouldAbort: () => vmExitTask.IsCompleted,
+                cancellationToken).ConfigureAwait(false);
+
+            if (vmExitTask.IsCompleted)
+            {
+                return false;
+            }
+
+            if (!rdpReady)
+            {
+                LogSpecializationFirstLogonSkipped(_logger, computeSystemId, "RDP listener not ready within timeout");
+                return false;
+            }
+
+            using var primeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            _ = vmExitTask.ContinueWith(
+                static (_, state) =>
+                {
+                    try
+                    {
+                        ((CancellationTokenSource)state!).Cancel();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                },
+                primeCts,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+
+            for (int attempt = 1; attempt <= 2; attempt++)
+            {
+                if (vmExitTask.IsCompleted || primeCts.IsCancellationRequested)
+                {
+                    return false;
+                }
+
+                StandalonePrimeResult result = await primer.TryPrimeStandaloneVmAsync(
+                    sandboxId: sandboxId,
+                    runtimeVmId: runtimeVmId,
+                    guestControl: _guestControlClient,
+                    sessionKey: sessionKey,
+                    guestUsername: staged.GuestUsername,
+                    protectedPasswordBase64: staged.ProtectedPasswordBase64,
+                    targetCaller: caller,
+                    allowedUserSids: null,
+                    useRailMode: false,
+                    postLoginSettleMs: ProvisioningPrimePostLoginSettleMs,
+                    timeoutMs: ProvisioningPrimeTimeoutMs,
+                    cancellationToken: primeCts.Token).ConfigureAwait(false);
+
+                if (result.Primed)
+                {
+                    LogSpecializationFirstLogonBaked(_logger, computeSystemId, attempt);
+                    return true;
+                }
+
+                if (attempt < 2 && !vmExitTask.IsCompleted && !primeCts.IsCancellationRequested)
+                {
+                    await Task.Delay(s_provisioningPrimeRetryDelay, primeCts.Token).ConfigureAwait(false);
+                }
+            }
+
+            LogSpecializationFirstLogonSkipped(_logger, computeSystemId, "prime helper did not complete logon");
+            return false;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            LogSpecializationFirstLogonSkipped(_logger, computeSystemId, "aborted due to VM exit or prime cancellation");
+            return false;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException)
+        {
+            LogSpecializationFirstLogonSkipped(_logger, computeSystemId, ex.Message);
+            return false;
         }
     }
 
@@ -1316,4 +1478,22 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
         ILogger logger,
         string templateId,
         Exception exception);
+
+    [LoggerMessage(
+        EventId = 2413,
+        Level = LogLevel.Information,
+        Message = "Baked first interactive Windows logon into template specialization VM '{ComputeSystemId}' (attempt={Attempt}).")]
+    private static partial void LogSpecializationFirstLogonBaked(
+        ILogger logger,
+        string computeSystemId,
+        int attempt);
+
+    [LoggerMessage(
+        EventId = 2414,
+        Level = LogLevel.Warning,
+        Message = "Skipped first-logon baking during template specialization VM '{ComputeSystemId}' ({Reason}); continuing clean shutdown.")]
+    private static partial void LogSpecializationFirstLogonSkipped(
+        ILogger logger,
+        string computeSystemId,
+        string reason);
 }

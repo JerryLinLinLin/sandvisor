@@ -431,6 +431,10 @@ public sealed class OutOfProcessRailController : IRailSessionController
             startInfo.ArgumentList.Add(pipeName);
             startInfo.ArgumentList.Add(RailWorkerHost.ParentPidFlag);
             startInfo.ArgumentList.Add(Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
+            if (sandbox.UseFullDesktopRdp)
+            {
+                startInfo.ArgumentList.Add(RailWorkerHost.FullDesktopFlag);
+            }
 
             string? msRdpExLogPath = null;
             if (debugLogging)

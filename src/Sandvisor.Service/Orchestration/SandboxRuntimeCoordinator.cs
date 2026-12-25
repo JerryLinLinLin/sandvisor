@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.Net.Sockets;
 using System.Security;
@@ -3957,7 +3958,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                                     effectiveGpuMode,
                                     desiredProcessorCount,
                                     desiredMemoryLimitMb,
-                                    cancellationToken)
+                                    callerSid: caller.Sid,
+                                    cancellationToken: cancellationToken)
                                 .ConfigureAwait(false)
                             : default;
 
@@ -4359,12 +4361,13 @@ internal sealed partial class SandboxRuntimeCoordinator
         LoopbackHvSocketTunnel? rdpTunnel = null;
         HostVpnTunnelBridge? vpnTunnelBridge = null;
         VirtualReadOnlyPlan9Server? virtualPlan9Server = null;
+        long bootStartTimestamp = Stopwatch.GetTimestamp();
+        double gpuBringUpMs = 0;
+        double fileCopyMs = 0;
         bool guestAgentReached = fromStandby && standbyVm!.GuestAgentReady;
         bool committed = false;
         bool admissionReserved = false;
-        using IDisposable? foregroundColdBootLease = !fromStandby
-            ? _warmStandbyPool.BeginForegroundColdBoot()
-            : null;
+        using IDisposable foregroundColdBootLease = _warmStandbyPool.BeginForegroundColdBoot();
 
         try
         {
@@ -4862,6 +4865,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             bool hasGpuPv = false;
             if (gpuRequested)
             {
+                long gpuPhaseStart = Stopwatch.GetTimestamp();
                 HcsGpuConfiguration? gpuConfiguration = HcsComputeManager.BuildGpuConfiguration(
                     effectiveProfile.Gpu,
                     effectiveHostGpus);
@@ -4940,6 +4944,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                             ownerSid: !string.IsNullOrWhiteSpace(profile.OwnerSid) ? profile.OwnerSid : caller.Sid);
                     }
                 }
+
+                gpuBringUpMs = Stopwatch.GetElapsedTime(gpuPhaseStart).TotalMilliseconds;
             }
             else if (!fromStandby
                 && profile.LifecycleMode == LifecycleMode.Persistent
@@ -5110,11 +5116,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             // Enforce guest-side native Windows 11 SCClipLevel policy for HostToGuestOnly clipboard isolation.
-            // Claimed warm standby VMs already cleared any template-baked SCClipLevel during pre-boot, so skip
-            // the RPC only when !HostToGuestOnly on a pre-cleared standby VM; always run on cold boots and
-            // Persistent sandboxes so templates edited under TemplateClipboardMode=HostToGuestOnly stay safe.
+            // Claimed warm standby VMs already applied the active user's DefaultClipboardMode during pre-boot,
+            // so skip this RPC whenever standby's configured state already matches the launch's policy; always
+            // apply on cold boots and Persistent sandboxes so edited templates remain consistent.
             bool restrictGuestToHostClipboard = effectiveProfile.Redirection.Clipboard == ClipboardMode.HostToGuestOnly;
-            if (restrictGuestToHostClipboard || !(fromStandby && standbyVm!.ClipboardPolicyCleared))
+            if (!(fromStandby && standbyVm!.ConfiguredClipboardRestricted == restrictGuestToHostClipboard))
             {
                 bool clipboardConfigured = await _guestControlClient.ConfigureClipboardPolicyAsync(
                     vmGuid,
@@ -5129,18 +5135,28 @@ internal sealed partial class SandboxRuntimeCoordinator
             string? callerProfileForCopy = PipeSecurityHelper.TryResolveCallerUserProfileDirectory(caller);
             List<CopiedInBaselineFile> copiedBaselineFiles = [];
 
-            Task DeliverPlannedCopiesAsync(CancellationToken phaseToken) =>
-                DeliverCopyBatchAsync(
-                    runtimeVmId: vmGuid,
-                    sandboxDisplayName: profile.Name,
-                    looseCopies: plannedCopies,
-                    directoryCopies: plannedDirectoryCopies,
-                    caller: caller,
-                    callerUserProfilePath: callerProfileForCopy,
-                    copiedBaselineFiles: copiedBaselineFiles,
-                    trackedCopyOp: trackedCopyOp,
-                    onDestinationDelivered: null,
-                    cancellationToken: phaseToken);
+            async Task DeliverPlannedCopiesAsync(CancellationToken phaseToken)
+            {
+                long copyPhaseStart = Stopwatch.GetTimestamp();
+                try
+                {
+                    await DeliverCopyBatchAsync(
+                        runtimeVmId: vmGuid,
+                        sandboxDisplayName: profile.Name,
+                        looseCopies: plannedCopies,
+                        directoryCopies: plannedDirectoryCopies,
+                        caller: caller,
+                        callerUserProfilePath: callerProfileForCopy,
+                        copiedBaselineFiles: copiedBaselineFiles,
+                        trackedCopyOp: trackedCopyOp,
+                        onDestinationDelivered: null,
+                        cancellationToken: phaseToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    fileCopyMs = Stopwatch.GetElapsedTime(copyPhaseStart).TotalMilliseconds;
+                }
+            }
 
             async Task<HostVpnTunnelBridge> ConfigureAndStartVpnAsync(CancellationToken phaseToken)
             {
@@ -5357,6 +5373,15 @@ internal sealed partial class SandboxRuntimeCoordinator
             session.WatcherTask = Task.Run(() => WatchSessionLifecycleAsync(session), CancellationToken.None);
             committed = true;
 
+            if (!isTemplateMaintenance)
+            {
+                // Refresh cooldown AFTER launch commits (before foregroundColdBootLease disposes) so
+                // background Warm Standby replenishment never contends with client RAIL logon and first paint.
+                _warmStandbyPool.RefreshPostLaunchCooldown();
+            }
+
+            double totalServiceMs = Stopwatch.GetElapsedTime(bootStartTimestamp).TotalMilliseconds;
+            bool standbySessionPrimed = fromStandby && !string.IsNullOrWhiteSpace(standbyVm!.PrimedByUserSid);
             LogSandboxStarted(
                 _logger,
                 session.SandboxId,
@@ -5364,6 +5389,20 @@ internal sealed partial class SandboxRuntimeCoordinator
                 session.LifecycleMode,
                 fromStandby,
                 session.RdpTunnel.LocalPort);
+            if (_logger.IsEnabled(LogLevel.Information))
+            {
+                long totalServiceRoundedMs = (long)Math.Round(totalServiceMs);
+                long gpuRoundedMs = (long)Math.Round(gpuBringUpMs);
+                long copyRoundedMs = (long)Math.Round(fileCopyMs);
+                LogSandboxStartupTiming(
+                    _logger,
+                    session.SandboxId,
+                    fromStandby,
+                    standbySessionPrimed,
+                    totalServiceRoundedMs,
+                    gpuRoundedMs,
+                    copyRoundedMs);
+            }
 
             return (session, launchDescriptor, gpuWarningMessage);
         }
@@ -9162,4 +9201,17 @@ internal sealed partial class SandboxRuntimeCoordinator
         string sandboxId,
         string computeSystemId,
         Exception exception);
+
+    [LoggerMessage(
+        EventId = 2050,
+        Level = LogLevel.Information,
+        Message = "Sandbox startup timing {SandboxId}: fromStandby={FromStandby}, standbySessionPrimed={StandbySessionPrimed}, totalServiceMs={TotalServiceMs}, gpuMs={GpuMs}, copyMs={CopyMs}.")]
+    private static partial void LogSandboxStartupTiming(
+        ILogger logger,
+        string sandboxId,
+        bool fromStandby,
+        bool standbySessionPrimed,
+        long totalServiceMs,
+        long gpuMs,
+        long copyMs);
 }
