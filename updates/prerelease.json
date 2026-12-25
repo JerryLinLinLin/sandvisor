@@ -1,14 +1,14 @@
 {
   "schemaVersion": 1,
   "channel": "prerelease",
-  "version": "1.6.0-rc.3",
-  "publishedAtUtc": "2026-12-24T23:49:59Z",
+  "version": "1.6.0-rc.4",
+  "publishedAtUtc": "2026-12-25T03:03:36Z",
   "minWindowsBuild": 22000,
   "minimumSupportedBaseImageFormatVersion": 2,
   "minimumSupportedTemplateEnvironmentVersion": 2,
   "asset": {
-    "fileName": "Sandvisor-Setup-1.6.0-rc.3-win-x64.exe",
-    "sizeBytes": 75926976,
-    "sha256": "c82bf669e17b6db6fb7a6e89211b4e7da4d7f2f594dcbdbe324a7db6d3617e3b"
+    "fileName": "Sandvisor-Setup-1.6.0-rc.4-win-x64.exe",
+    "sizeBytes": 75993536,
+    "sha256": "df3b2b0461f926b53ffe3d7d63b130056512376ec220875c24b676ec893384f8"
   }
 }
