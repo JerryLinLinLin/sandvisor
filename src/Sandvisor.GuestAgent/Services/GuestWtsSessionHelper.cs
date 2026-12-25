@@ -40,9 +40,17 @@ internal static class GuestWtsSessionHelper
     internal static bool TrySelectLoggedOnUserSession(
         IReadOnlyList<WtsSessionCandidate> sessions,
         string? expectedUsername,
-        out uint sessionId)
+        out uint sessionId) =>
+        TrySelectLoggedOnUserSession(sessions, expectedUsername, out sessionId, out _);
+
+    internal static bool TrySelectLoggedOnUserSession(
+        IReadOnlyList<WtsSessionCandidate> sessions,
+        string? expectedUsername,
+        out uint sessionId,
+        out bool isActive)
     {
         sessionId = 0;
+        isActive = false;
         if (sessions is null || sessions.Count == 0)
         {
             return false;
@@ -71,6 +79,7 @@ internal static class GuestWtsSessionHelper
             if (candidate.IsActive)
             {
                 sessionId = candidate.SessionId;
+                isActive = true;
                 return true;
             }
 
@@ -80,17 +89,25 @@ internal static class GuestWtsSessionHelper
         if (disconnectedMatch is uint fallbackSessionId)
         {
             sessionId = fallbackSessionId;
+            isActive = false;
             return true;
         }
 
         return false;
     }
 
+    internal static bool TryFindLoggedOnUserSession(
+        string? expectedUsername,
+        out uint sessionId) =>
+        TryFindLoggedOnUserSession(expectedUsername, out sessionId, out _);
+
     internal static unsafe bool TryFindLoggedOnUserSession(
         string? expectedUsername,
-        out uint sessionId)
+        out uint sessionId,
+        out bool isActive)
     {
         sessionId = 0;
+        isActive = false;
         if (!OperatingSystem.IsWindows())
         {
             return false;
@@ -138,7 +155,7 @@ internal static class GuestWtsSessionHelper
                     Username: username));
             }
 
-            return TrySelectLoggedOnUserSession(candidates, expectedUsername, out sessionId);
+            return TrySelectLoggedOnUserSession(candidates, expectedUsername, out sessionId, out isActive);
         }
         catch (Exception ex) when (ex is Win32Exception or DllNotFoundException or EntryPointNotFoundException)
         {

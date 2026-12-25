@@ -334,7 +334,8 @@ public static class PipeSecurityHelper
     public static void VerifyServerPipeOwnedByCurrentUser(
         NamedPipeClientStream pipe,
         string pipeName,
-        string? expectedUserSid = null)
+        string? expectedUserSid = null,
+        int? expectedServerProcessId = null)
     {
         ArgumentNullException.ThrowIfNull(pipe);
         ArgumentException.ThrowIfNullOrWhiteSpace(pipeName);
@@ -354,6 +355,27 @@ public static class PipeSecurityHelper
         {
             throw new UnauthorizedAccessException(
                 $"Per-user named pipe '{pipeName}' is owned by unexpected SID '{ownerSid}' (expected '{targetSid}').");
+        }
+
+        if (expectedServerProcessId is int explicitExpectedPid)
+        {
+            if (explicitExpectedPid <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(expectedServerProcessId));
+            }
+
+            if (!PipeSecurityNative.GetNamedPipeServerProcessId(pipe.SafePipeHandle, out uint actualServerPid))
+            {
+                int err = Marshal.GetLastPInvokeError();
+                throw new UnauthorizedAccessException(
+                    $"Unable to verify server PID for named pipe '{pipeName}' (Win32 error {err}).");
+            }
+
+            if (actualServerPid != (uint)explicitExpectedPid)
+            {
+                throw new UnauthorizedAccessException(
+                    $"Named pipe '{pipeName}' is hosted by unexpected PID {actualServerPid} (expected PID {explicitExpectedPid}).");
+            }
         }
     }
 

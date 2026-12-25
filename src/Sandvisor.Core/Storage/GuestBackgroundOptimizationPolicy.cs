@@ -15,7 +15,7 @@ public readonly record struct GuestRegistryDwordPolicy(
 /// </summary>
 public static class GuestBackgroundOptimizationPolicy
 {
-    public const int CurrentBaselineRevision = 4;
+    public const int CurrentBaselineRevision = 5;
     public const string BaselineRevisionValueName = "BaselineRevision";
     public const string EdgeUpdateFirewallRuleNamePrefix = "Block Browser Auto-Update";
 
@@ -201,6 +201,8 @@ public static class GuestBackgroundOptimizationPolicy
 
     private static readonly string[] s_preOobeScheduledTasks =
     [
+        @"\Microsoft\Windows\Registry\rgnupdt-run",
+        @"\Microsoft\Windows\Registry\rgnupdt-cleanup",
         @"\Microsoft\Windows\Time Zone\SynchronizeTimeZone",
         @"\Microsoft\Windows\Time Synchronization\SynchronizeTime",
         @"\Microsoft\Windows\Time Synchronization\ForceSynchronizeTime",
@@ -220,7 +222,9 @@ public static class GuestBackgroundOptimizationPolicy
 
     private static readonly string[] s_disabledScheduledTasks =
     [
-        // Time sync & device info
+        // Console registry updater (CUI rgnupdt.exe), time sync & device info
+        @"\Microsoft\Windows\Registry\rgnupdt-run",
+        @"\Microsoft\Windows\Registry\rgnupdt-cleanup",
         @"\Microsoft\Windows\Time Zone\SynchronizeTimeZone",
         @"\Microsoft\Windows\Time Synchronization\SynchronizeTime",
         @"\Microsoft\Windows\Time Synchronization\ForceSynchronizeTime",

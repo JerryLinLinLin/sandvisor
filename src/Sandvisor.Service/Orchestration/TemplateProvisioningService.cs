@@ -47,8 +47,8 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
     private static readonly TimeSpan s_provisioningRdpReadyTimeout = TimeSpan.FromSeconds(25);
     private static readonly TimeSpan s_provisioningPrimeRetryDelay = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan s_guestShutdownCommandTimeout = TimeSpan.FromSeconds(5);
-    private static readonly TimeSpan s_provisioningVmShutdownTimeout = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan s_provisioningPrimedShutdownTimeout = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan s_provisioningVmShutdownTimeout = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan s_provisioningPrimedShutdownTimeout = TimeSpan.FromSeconds(120);
     private static readonly TimeSpan s_cancelDrainTimeout = TimeSpan.FromSeconds(15);
     private static readonly HttpClient s_httpClient = CreateHttpClient();
 
@@ -1107,20 +1107,35 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                     await _hcsComputeManager
                         .TerminateVmAsync(systemHandle, computeSystemId, CancellationToken.None)
                         .ConfigureAwait(false);
+                    throw new InvalidOperationException(
+                        string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"Template specialization VM '{computeSystemId}' did not shut down cleanly within {(int)shutdownTimeout.TotalSeconds} seconds; refusing to seal an unclean template disk."));
                 }
-                catch (TimeoutException)
+                catch (TimeoutException ex)
                 {
                     LogSpecializationShutdownForcedTerminate(_logger, computeSystemId, "Exit wait timed out");
                     await _hcsComputeManager
                         .TerminateVmAsync(systemHandle, computeSystemId, CancellationToken.None)
                         .ConfigureAwait(false);
+                    throw new InvalidOperationException(
+                        string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"Template specialization VM '{computeSystemId}' did not exit cleanly within {(int)shutdownTimeout.TotalSeconds} seconds; refusing to seal an unclean template disk."),
+                        ex);
                 }
                 catch (HcsOperationException ex)
                 {
-                    LogSpecializationShutdownForcedTerminate(_logger, computeSystemId, ex.Message);
-                    await _hcsComputeManager
-                        .TerminateVmAsync(systemHandle, computeSystemId, CancellationToken.None)
-                        .ConfigureAwait(false);
+                    if (!vmExitTask.IsCompletedSuccessfully)
+                    {
+                        LogSpecializationShutdownForcedTerminate(_logger, computeSystemId, ex.Message);
+                        await _hcsComputeManager
+                            .TerminateVmAsync(systemHandle, computeSystemId, CancellationToken.None)
+                            .ConfigureAwait(false);
+                        throw new InvalidOperationException(
+                            $"Template specialization VM '{computeSystemId}' failed clean shutdown ({ex.Message}); refusing to seal an unclean template disk.",
+                            ex);
+                    }
                 }
             }
             finally

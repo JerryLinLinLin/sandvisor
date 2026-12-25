@@ -360,6 +360,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     private static readonly TimeSpan s_guestReadyTimeout = TimeSpan.FromSeconds(90);
     private static readonly TimeSpan s_standbyRdpReadyTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan s_standbyBootSettleDelay = TimeSpan.FromMilliseconds(2500);
+    private static readonly TimeSpan s_standbyPostPrimeAdopterSettleFloor = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan s_standbyPostPrimeDisconnectSettleDelay = TimeSpan.FromMilliseconds(1000);
     private static readonly TimeSpan s_standbyBootSettleSlice = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan s_liveMemoryQueryTtl = TimeSpan.FromSeconds(60);
@@ -2304,14 +2305,20 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
                 // Tier 2.3 fallback: when Tier 3 priming did not run, allow Windows boot services
                 // (TermService, AppReadiness, UserMgrSvc) 2.5s to finish settling before PauseVm.
-                // When Tier 3 priming succeeded, allow 1.0s for LSM to finish delivering ID=24
-                // (WTS_SESSION_REMOTE_DISCONNECT) to rdpinit.exe cleanly before PauseVm freezes the VM.
-                if (!inFlight.HasAdopter)
+                // When Tier 3 priming succeeded, ALWAYS allow a short non-abortable 250ms settle floor
+                // so rdpinit.exe finishes processing WTS_SESSION_REMOTE_DISCONNECT even if an adopter
+                // attaches immediately, then settle the remainder up to 1.0s before PauseVm.
+                if (primedByUserSid is not null)
                 {
-                    TimeSpan settleDelay = primedByUserSid is null
-                        ? s_standbyBootSettleDelay
-                        : s_standbyPostPrimeDisconnectSettleDelay;
-                    await WaitStandbyBootSettleAsync(inFlight, settleDelay, cancellationToken).ConfigureAwait(false);
+                    await WaitPostPrimeDisconnectSettleAsync(
+                        inFlight,
+                        s_standbyPostPrimeAdopterSettleFloor,
+                        s_standbyPostPrimeDisconnectSettleDelay,
+                        cancellationToken).ConfigureAwait(false);
+                }
+                else if (!inFlight.HasAdopter)
+                {
+                    await WaitStandbyBootSettleAsync(inFlight, s_standbyBootSettleDelay, cancellationToken).ConfigureAwait(false);
                 }
 
                 preparedHandle = new ActiveVmHandle(
@@ -2803,6 +2810,24 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             // user-exposed VM is never cleared back to an unprimed cross-user pool entry.
             LogStandbySessionPrimeSkipped(_logger, computeSystemId, templateId, ex.Message);
             return new StandbyPrimeOutcome(PrimedByUserSid: null, TaintedVm: true);
+        }
+    }
+
+    internal static async Task WaitPostPrimeDisconnectSettleAsync(
+        InFlightReplenish inFlight,
+        TimeSpan nonAbortableFloor,
+        TimeSpan totalSettleDelay,
+        CancellationToken cancellationToken)
+    {
+        if (nonAbortableFloor > TimeSpan.Zero)
+        {
+            await Task.Delay(nonAbortableFloor, cancellationToken).ConfigureAwait(false);
+        }
+
+        TimeSpan remaining = totalSettleDelay - nonAbortableFloor;
+        if (remaining > TimeSpan.Zero && !inFlight.HasAdopter)
+        {
+            await WaitStandbyBootSettleAsync(inFlight, remaining, cancellationToken).ConfigureAwait(false);
         }
     }
 

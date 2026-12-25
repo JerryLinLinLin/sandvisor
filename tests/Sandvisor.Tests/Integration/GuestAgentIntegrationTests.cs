@@ -1984,7 +1984,21 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             // Legacy disabled DoSvc (Start=4) must be restored to Manual (Start=3) while DODownloadMode=99 stays intact.
             Assert.DoesNotContain("DoSvc", GuestBackgroundOptimizationPolicy.DisabledStandardServices, StringComparer.OrdinalIgnoreCase);
             Assert.Contains("DoSvc", GuestBackgroundOptimizationPolicy.RestoredManualServices, StringComparer.OrdinalIgnoreCase);
-            Assert.True(GuestBackgroundOptimizationPolicy.CurrentBaselineRevision >= 4);
+            Assert.True(GuestBackgroundOptimizationPolicy.CurrentBaselineRevision >= 5);
+            Assert.Contains(@"\Microsoft\Windows\Registry\rgnupdt-run", GuestBackgroundOptimizationPolicy.PreOobeScheduledTasks, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains(@"\Microsoft\Windows\Registry\rgnupdt-cleanup", GuestBackgroundOptimizationPolicy.PreOobeScheduledTasks, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains(@"\Microsoft\Windows\Registry\rgnupdt-run", GuestBackgroundOptimizationPolicy.DisabledScheduledTasks, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains(@"\Microsoft\Windows\Registry\rgnupdt-cleanup", GuestBackgroundOptimizationPolicy.DisabledScheduledTasks, StringComparer.OrdinalIgnoreCase);
+            var provisioningLines = new List<string>();
+            GuestBackgroundOptimizationPolicy.AppendProvisioningCommands(provisioningLines);
+            Assert.Contains(
+                provisioningLines,
+                line => line.Contains(@"\Microsoft\Windows\Registry\rgnupdt-run", StringComparison.OrdinalIgnoreCase)
+                    && line.Contains("/DISABLE", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(
+                provisioningLines,
+                line => line.Contains(@"\Microsoft\Windows\Registry\rgnupdt-cleanup", StringComparison.OrdinalIgnoreCase)
+                    && line.Contains("/DISABLE", StringComparison.OrdinalIgnoreCase));
             using (RegistryKey doSvcKey = machineHive.OpenSubKey(GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix + "DoSvc")!)
             {
                 Assert.Equal(3, doSvcKey.GetValue("Start"));
@@ -4744,6 +4758,55 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         GuestAgentIdentity identityLegacy = await controlClient.PingIdentityAsync(Guid.NewGuid(), ct);
         Assert.True(identityLegacy.Ready);
         Assert.Null(identityLegacy.RdpListenerReady);
+
+        // 3b. Verify InteractiveSessionDisconnected reporting over Ping and ConfirmInteractiveSessionAsync barrier.
+        bool? simulatedInteractive = true;
+        int simulatedDisconnectedState = 0; // 0 = false, 1 = true, -1 = null (legacy GuestAgent)
+        controlServer.InteractiveSessionProbeOverride = () => simulatedInteractive;
+        controlServer.InteractiveSessionDisconnectedProbeOverride = () => Volatile.Read(ref simulatedDisconnectedState) switch
+        {
+            0 => false,
+            1 => true,
+            _ => null,
+        };
+
+        GuestAgentIdentity activeSessionIdentity = await controlClient.PingIdentityAsync(Guid.NewGuid(), ct);
+        Assert.True(activeSessionIdentity.Ready);
+        Assert.Equal(true, activeSessionIdentity.HasInteractiveUserSession);
+        Assert.Equal(false, activeSessionIdentity.InteractiveSessionDisconnected);
+
+        // When requireDisconnected=false (Template Software Store), an active interactive session passes immediately.
+        Assert.True(await GuestSessionPrimer.ConfirmInteractiveSessionAsync(
+            controlClient,
+            Guid.NewGuid(),
+            requireDisconnected: false,
+            ct));
+
+        // When requireDisconnected=true (Warm Standby / Template provisioning), ConfirmInteractiveSessionAsync
+        // MUST wait until WTS reports WTSDisconnected instead of returning while the session is still WTSActive.
+        long confirmStart = Stopwatch.GetTimestamp();
+        Task flipDisconnectedTask = Task.Run(async () =>
+        {
+            await Task.Delay(350, ct).ConfigureAwait(false);
+            Volatile.Write(ref simulatedDisconnectedState, 1);
+        }, ct);
+
+        bool confirmedDisconnected = await GuestSessionPrimer.ConfirmInteractiveSessionAsync(
+            controlClient,
+            Guid.NewGuid(),
+            requireDisconnected: true,
+            ct);
+        await flipDisconnectedTask;
+        Assert.True(confirmedDisconnected);
+        Assert.True(Stopwatch.GetElapsedTime(confirmStart) >= TimeSpan.FromMilliseconds(250));
+
+        // Legacy pre-hot-update GuestAgents returning null InteractiveSessionDisconnected remain compatible.
+        Volatile.Write(ref simulatedDisconnectedState, -1);
+        Assert.True(await GuestSessionPrimer.ConfirmInteractiveSessionAsync(
+            controlClient,
+            Guid.NewGuid(),
+            requireDisconnected: true,
+            ct));
 
         // 4. Verify ApplyClipboardPolicyToHive returns accurate change booleans on an isolated HKCU test key.
         string tempHiveSubKey = $@"Software\SandvisorTestClipboard_{Guid.NewGuid():N}";

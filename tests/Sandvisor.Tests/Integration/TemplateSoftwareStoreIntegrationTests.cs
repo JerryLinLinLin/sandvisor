@@ -1003,13 +1003,32 @@ public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
 
-        // 1. GuestSessionPrimeHost strict CLI & pipe-name validation.
+        // 1. GuestSessionPrimeHost strict CLI & pipe-name validation (coordinator + hidden-desktop worker).
         string validPipe = $"{GuestSessionPrimeHost.PipeNamePrefix}0123456789abcdef0123456789abcdef";
+        string validWorkerPipe = $"{GuestSessionPrimeHost.WorkerPipeNamePrefix}0123456789abcdef0123456789abcdef";
+        Assert.True(GuestSessionPrimeHost.IsPrimeSessionCommandLine([GuestSessionPrimeHost.PrimeSessionFlag]));
+        Assert.True(GuestSessionPrimeHost.IsPrimeSessionCommandLine([GuestSessionPrimeHost.PrimeSessionWorkerFlag]));
         Assert.True(GuestSessionPrimeHost.TryParseCommandLine(
             [GuestSessionPrimeHost.PrimeSessionFlag, GuestSessionPrimeHost.PipeFlag, validPipe, GuestSessionPrimeHost.ParentPidFlag, "4321"],
             out GuestSessionPrimeOptions parsed));
         Assert.Equal(validPipe, parsed.PipeName);
         Assert.Equal(4321, parsed.ParentProcessId);
+        Assert.False(parsed.IsWorker);
+
+        Assert.True(GuestSessionPrimeHost.TryParseCommandLine(
+            [GuestSessionPrimeHost.PrimeSessionWorkerFlag, GuestSessionPrimeHost.PipeFlag, validWorkerPipe, GuestSessionPrimeHost.ParentPidFlag, "4321"],
+            out GuestSessionPrimeOptions parsedWorker));
+        Assert.Equal(validWorkerPipe, parsedWorker.PipeName);
+        Assert.Equal(4321, parsedWorker.ParentProcessId);
+        Assert.True(parsedWorker.IsWorker);
+
+        // Reject mixed coordinator/worker flags and pipe prefixes.
+        Assert.False(GuestSessionPrimeHost.TryParseCommandLine(
+            [GuestSessionPrimeHost.PrimeSessionFlag, GuestSessionPrimeHost.PipeFlag, validWorkerPipe, GuestSessionPrimeHost.ParentPidFlag, "4321"],
+            out _));
+        Assert.False(GuestSessionPrimeHost.TryParseCommandLine(
+            [GuestSessionPrimeHost.PrimeSessionWorkerFlag, GuestSessionPrimeHost.PipeFlag, validPipe, GuestSessionPrimeHost.ParentPidFlag, "4321"],
+            out _));
 
         Assert.False(GuestSessionPrimeHost.TryParseCommandLine([GuestSessionPrimeHost.PrimeSessionFlag], out _));
         Assert.False(GuestSessionPrimeHost.TryParseCommandLine(
@@ -1022,7 +1041,7 @@ public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
             [GuestSessionPrimeHost.PrimeSessionFlag, GuestSessionPrimeHost.PipeFlag, validPipe, GuestSessionPrimeHost.ParentPidFlag, "0"],
             out _));
 
-        // 2. GuestWtsSessionHelper filtering: ignores Session 0, empty LogonUI, SYSTEM/DWM/UMFD; prefers WTSActive over WTSDisconnected.
+        // 2. GuestWtsSessionHelper filtering: ignores Session 0, empty LogonUI, SYSTEM/DWM/UMFD; prefers WTSActive over WTSDisconnected and reports active state accurately.
         WtsSessionCandidate[] sessions =
         [
             new(0, IsActive: true, Username: "admin"),
@@ -1033,18 +1052,22 @@ public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
             new(2, IsActive: false, Username: "admin"),
             new(3, IsActive: true, Username: "admin"),
         ];
-        Assert.True(GuestWtsSessionHelper.TrySelectLoggedOnUserSession(sessions, "ADMIN", out uint selectedActive));
+        Assert.True(GuestWtsSessionHelper.TrySelectLoggedOnUserSession(sessions, "ADMIN", out uint selectedActive, out bool activeFlag));
         Assert.Equal(3u, selectedActive);
+        Assert.True(activeFlag);
 
         Assert.True(GuestWtsSessionHelper.TrySelectLoggedOnUserSession(
             [new(1, IsActive: true, Username: string.Empty), new(2, IsActive: false, Username: "admin")],
             "admin",
-            out uint selectedDisconnected));
+            out uint selectedDisconnected,
+            out bool disconnectedActiveFlag));
         Assert.Equal(2u, selectedDisconnected);
+        Assert.False(disconnectedActiveFlag);
 
         Assert.False(GuestWtsSessionHelper.TrySelectLoggedOnUserSession(
             [new(0, IsActive: true, Username: "admin"), new(1, IsActive: true, Username: string.Empty), new(1, IsActive: true, Username: "DWM-1")],
             "admin",
+            out _,
             out _));
 
         // 3. GuestSessionPrimer dev-build resolution preserves exact bin configuration subpath & fails closed on signature error.
@@ -1096,6 +1119,16 @@ public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
         Assert.Throws<UnauthorizedAccessException>(() =>
             PipeSecurityHelper.VerifyServerPipeIdentity(clientPipe, verifyPipeName, expectedServerProcessId: Environment.ProcessId + 1));
 
+        PipeSecurityHelper.VerifyServerPipeOwnedByCurrentUser(
+            clientPipe,
+            verifyPipeName,
+            expectedServerProcessId: Environment.ProcessId);
+        Assert.Throws<UnauthorizedAccessException>(() =>
+            PipeSecurityHelper.VerifyServerPipeOwnedByCurrentUser(
+                clientPipe,
+                verifyPipeName,
+                expectedServerProcessId: Environment.ProcessId + 1));
+
         // 5. Verify GuestSessionPrimer.TryReadProcessCreationTimeTicks uses the exact same .NET UTC ticks epoch
         //    as PipeSecurityHelper.VerifyClientCaller (prevents 1601 FILETIME vs 0001 DateTime epoch mismatch).
         CallerIdentityInfo verifiedClient = PipeSecurityHelper.VerifyClientCaller(serverPipe, currentSid);
@@ -1105,6 +1138,159 @@ public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
             long primerTicks = GuestSessionPrimer.TryReadProcessCreationTimeTicks(safeProcHandle);
             Assert.True(primerTicks > 0);
             Assert.Equal(verifiedClient.ProcessCreationTimeUtcTicks, primerTicks);
+        }
+
+        // 6. Real Win32 end-to-end hidden-desktop P1 -> P2 bootstrap & kernel worker verification
+        //    (CreateDesktopW + STARTUPINFO.lpDesktop + nested Job Object + NtQueryInformationProcess).
+        string appExePath = Path.Combine(AppContext.BaseDirectory, "Sandvisor.App.exe");
+        if (File.Exists(appExePath))
+        {
+            string bootstrapPipeName = $"{GuestSessionPrimeHost.PipeNamePrefix}{Guid.NewGuid():N}";
+            using NamedPipeServerStream bootstrapPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
+                bootstrapPipeName,
+                allowedUserSid: currentSid,
+                maxNumberOfServerInstances: 1,
+                firstPipeInstance: true);
+
+            using var p1Job = new ProcessTreeJobTracker(killOnClose: true);
+            using var unrelatedJob = new ProcessTreeJobTracker(killOnClose: true);
+            string p1Args = string.Create(
+                System.Globalization.CultureInfo.InvariantCulture,
+                $"{GuestSessionPrimeHost.PrimeSessionFlag} {GuestSessionPrimeHost.PipeFlag} {bootstrapPipeName} {GuestSessionPrimeHost.ParentPidFlag} {Environment.ProcessId}");
+            int p1Pid = p1Job.LaunchAndTrackProcess(
+                appExePath,
+                p1Args,
+                workingDirectory: AppContext.BaseDirectory,
+                createNoWindow: true);
+            using System.Diagnostics.Process p1Proc = System.Diagnostics.Process.GetProcessById(p1Pid);
+            try
+            {
+                using var bootstrapCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                bootstrapCts.CancelAfter(TimeSpan.FromSeconds(10));
+                await bootstrapPipe.WaitForConnectionAsync(bootstrapCts.Token);
+
+                CallerIdentityInfo p1Caller = PipeSecurityHelper.VerifyClientCaller(bootstrapPipe, currentSid);
+                Assert.Equal(p1Proc.Id, p1Caller.ProcessId);
+
+                GuestSessionPrimeBootstrap? bootstrap = await IpcFraming.ReceiveAsync(
+                    bootstrapPipe,
+                    SandvisorIpcJsonContext.Default.GuestSessionPrimeBootstrap,
+                    bootstrapCts.Token);
+                Assert.NotNull(bootstrap);
+                Assert.True(string.IsNullOrWhiteSpace(bootstrap.ErrorMessage), bootstrap.ErrorMessage);
+                Assert.True(bootstrap.WorkerProcessId > 0);
+                Assert.NotEqual(p1Proc.Id, bootstrap.WorkerProcessId);
+                Assert.True(bootstrap.WorkerCreationTimeUtcTicks > 0);
+
+                using (var p1Handle = new SafeKernelHandle(p1Proc.Handle, ownsHandle: false))
+                {
+                    bool verified = GuestSessionPrimer.TryVerifyPrimeWorkerProcess(
+                        workerPid: bootstrap.WorkerProcessId,
+                        expectedWorkerCreationTicks: bootstrap.WorkerCreationTimeUtcTicks,
+                        expectedParentPid: p1Proc.Id,
+                        parentProcessHandle: p1Handle,
+                        expectedUserSid: currentSid.Value,
+                        expectedAppPath: appExePath,
+                        requiredJobHandle: p1Job.JobHandle,
+                        out SafeKernelHandle? verifiedWorkerHandle,
+                        out string? verifyErr);
+                    Assert.True(verified, verifyErr);
+                    Assert.NotNull(verifiedWorkerHandle);
+                    Assert.False(verifiedWorkerHandle.IsInvalid);
+                    verifiedWorkerHandle.Dispose();
+
+                    // Tamper checks: unrelated job, mismatched parent PID, creation ticks, SID, and image path MUST fail closed.
+                    Assert.False(GuestSessionPrimer.TryVerifyPrimeWorkerProcess(
+                        bootstrap.WorkerProcessId,
+                        bootstrap.WorkerCreationTimeUtcTicks,
+                        p1Proc.Id,
+                        p1Handle,
+                        currentSid.Value,
+                        appExePath,
+                        unrelatedJob.JobHandle,
+                        out SafeKernelHandle? badJobHandle,
+                        out _));
+                    Assert.Null(badJobHandle);
+
+                    Assert.False(GuestSessionPrimer.TryVerifyPrimeWorkerProcess(
+                        bootstrap.WorkerProcessId,
+                        bootstrap.WorkerCreationTimeUtcTicks,
+                        Environment.ProcessId,
+                        p1Handle,
+                        currentSid.Value,
+                        appExePath,
+                        p1Job.JobHandle,
+                        out SafeKernelHandle? badParentHandle,
+                        out _));
+                    Assert.Null(badParentHandle);
+
+                    Assert.False(GuestSessionPrimer.TryVerifyPrimeWorkerProcess(
+                        bootstrap.WorkerProcessId,
+                        bootstrap.WorkerCreationTimeUtcTicks + 1,
+                        p1Proc.Id,
+                        p1Handle,
+                        currentSid.Value,
+                        appExePath,
+                        p1Job.JobHandle,
+                        out SafeKernelHandle? badTicksHandle,
+                        out _));
+                    Assert.Null(badTicksHandle);
+
+                    Assert.False(GuestSessionPrimer.TryVerifyPrimeWorkerProcess(
+                        bootstrap.WorkerProcessId,
+                        bootstrap.WorkerCreationTimeUtcTicks,
+                        p1Proc.Id,
+                        p1Handle,
+                        "S-1-5-18",
+                        appExePath,
+                        p1Job.JobHandle,
+                        out SafeKernelHandle? badSidHandle,
+                        out _));
+                    Assert.Null(badSidHandle);
+
+                    Assert.False(GuestSessionPrimer.TryVerifyPrimeWorkerProcess(
+                        bootstrap.WorkerProcessId,
+                        bootstrap.WorkerCreationTimeUtcTicks,
+                        p1Proc.Id,
+                        p1Handle,
+                        currentSid.Value,
+                        Path.Combine(_tempRoot, "Other.exe"),
+                        p1Job.JobHandle,
+                        out SafeKernelHandle? badPathHandle,
+                        out _));
+                    Assert.Null(badPathHandle);
+                }
+
+                // Send invalid port (0) so coordinator cleanly tears down suspended P2 + hidden desktop without RDP.
+                await IpcFraming.SendAsync(
+                    bootstrapPipe,
+                    new GuestSessionPrimeRequest("test-sbx", LocalRdpTunnelPort: 0, "admin", string.Empty),
+                    SandvisorIpcJsonContext.Default.GuestSessionPrimeRequest,
+                    bootstrapCts.Token);
+
+                GuestSessionPrimeResult? invalidPortResult = await IpcFraming.ReceiveAsync(
+                    bootstrapPipe,
+                    SandvisorIpcJsonContext.Default.GuestSessionPrimeResult,
+                    bootstrapCts.Token);
+                Assert.NotNull(invalidPortResult);
+                Assert.False(invalidPortResult.Success);
+
+                await p1Proc.WaitForExitAsync(bootstrapCts.Token);
+                Assert.Equal(1, p1Proc.ExitCode);
+            }
+            finally
+            {
+                if (!p1Proc.HasExited)
+                {
+                    try
+                    {
+                        p1Proc.Kill(entireProcessTree: true);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                    }
+                }
+            }
         }
     }
 
