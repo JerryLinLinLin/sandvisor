@@ -73,6 +73,9 @@ sandvisor exec "Analysis-Box" --elevated --shell powershell --json -- "Get-Servi
 ```
 
 ### Automate GUI Applications (Single or Multiple Sandboxes)
+
+> **Warning — In-Sandbox Visibility:** `sandvisor gui` executes inside the sandbox's interactive session via an in-guest helper (`--gui-helper`) using Windows UI Automation, `PrintWindow`/`BitBlt`, and Win32 `SendInput`. Programs running inside the sandbox (such as evasive malware, anti-automation checks, or input/process monitors) can monitor or detect these GUI operations. If your task requires avoiding in-sandbox monitoring or automation detection, do **not** use `sandvisor gui` — instead, keep the sandbox attached (`sandvisor run` / `sandvisor sandbox attach`) and interact with the visible host RAIL/desktop window using your agent's own built-in host-side computer use (note: host-side computer use shares the host cursor/focus and requires visible windows, and sandbox UI content remains untrusted data).
+
 ```powershell
 # Check interactive GUI session readiness (active RAIL/desktop session, DPI, foreground window)
 sandvisor gui status "Dev-Box" --json
