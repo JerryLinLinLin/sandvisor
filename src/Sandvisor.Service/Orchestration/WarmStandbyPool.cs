@@ -364,6 +364,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     private static readonly TimeSpan s_standbyPostPrimeDisconnectSettleDelay = TimeSpan.FromMilliseconds(1000);
     private static readonly TimeSpan s_standbyBootSettleSlice = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan s_liveMemoryQueryTtl = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan s_observerProbeCooldown = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan s_shutdownTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan s_defaultPostClaimCooldown = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan s_defaultPostResumeReconcileDelay = TimeSpan.FromSeconds(5);
@@ -398,6 +399,10 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     private CancellationTokenSource? _retryCts;
     private CancellationTokenSource? _deferredReconcileCts;
     private volatile bool _lastKnownEnabled;
+    private volatile bool _lastKnownTargetEligible = true;
+    private string? _reconciledSettingsUserSid;
+    private int _observerReconcileQueued;
+    private long _lastObserverProbeTimestamp;
     private long _replenishGeneration;
     private int _isPreparing;
     private int _activeForegroundColdBoots;
@@ -461,6 +466,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
     internal Func<ActiveVmHandle, string, CancellationToken, Task<bool>>? CustomStandbySessionPrimeAsync { get; set; }
 
+    internal Func<string?>? ActiveSettingsUserSidOverride { get; set; }
+
     public IDisposable BeginForegroundColdBoot()
     {
         Interlocked.Increment(ref _activeForegroundColdBoots);
@@ -483,6 +490,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             && Volatile.Read(ref _isPreparing) == 0
             && Volatile.Read(ref _activeForegroundColdBoots) == 0
             && _lastKnownEnabled
+            && _lastKnownTargetEligible
             && !IsSystemSuspended())
         {
             ScheduleDeferredReconcileForPostClaim();
@@ -513,6 +521,161 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         {
             _observedInteractiveUserSids[trimmed] = 0;
         }
+
+        // Fast steady-state path: avoid WTS queries once standby is already reconciled for this user.
+        string? reconciledSid = Volatile.Read(ref _reconciledSettingsUserSid);
+        if (string.Equals(trimmed, reconciledSid, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        if (!_lastKnownEnabled
+            || !IsHostEnvironmentReady()
+            || IsSystemSuspended())
+        {
+            return;
+        }
+
+        if (Volatile.Read(ref _standby) is null
+            && Volatile.Read(ref _isPreparing) == 0
+            && _lastKnownTargetEligible
+            && Volatile.Read(ref _lastError) is null)
+        {
+            return;
+        }
+
+        // Throttle synchronous WTS/LSA probes when a background/disconnected user polls IPC
+        // while another interactive user owns the active desktop session.
+        if (ActiveSettingsUserSidOverride is null && !TryAcquireObserverProbeSlot())
+        {
+            return;
+        }
+
+        string? activeUserSid = ResolveActiveUserSidForObservation(reconciledSid);
+        if (!string.IsNullOrWhiteSpace(activeUserSid)
+            && !string.Equals(activeUserSid, reconciledSid, StringComparison.OrdinalIgnoreCase))
+        {
+            ScheduleObserverBackgroundReconcile();
+        }
+    }
+
+    private bool TryAcquireObserverProbeSlot()
+    {
+        long nowTs = Stopwatch.GetTimestamp();
+        long prevTs = Volatile.Read(ref _lastObserverProbeTimestamp);
+        if (prevTs != 0 && Stopwatch.GetElapsedTime(prevTs, nowTs) < s_observerProbeCooldown)
+        {
+            return false;
+        }
+
+        return Interlocked.CompareExchange(ref _lastObserverProbeTimestamp, nowTs, prevTs) == prevTs;
+    }
+
+    internal bool NeedsTargetReconcileForSettings(
+        SandvisorStateDocument state,
+        SandvisorGlobalSettings desiredSettings)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        ArgumentNullException.ThrowIfNull(desiredSettings);
+
+        bool desiredEligible = IsStandbyConfigurationEligible(desiredSettings);
+        StandbyEntry? current = Volatile.Read(ref _standby);
+        InFlightReplenish? inFlight = Volatile.Read(ref _inFlightReplenish);
+        bool hasActiveInFlight = inFlight is { Task: { IsCompleted: false } };
+
+        if (!desiredEligible)
+        {
+            return current is not null
+                || hasActiveInFlight
+                || Volatile.Read(ref _isPreparing) != 0
+                || _lastKnownTargetEligible;
+        }
+
+        if (!_lastKnownTargetEligible)
+        {
+            return true;
+        }
+
+        (SoftwareTemplateRecord? desiredTemplate, BaseImageRecord? desiredBaseImage) = ResolveDefaultStandbyTarget(
+            state,
+            desiredSettings);
+        if (desiredTemplate is null || desiredBaseImage is null)
+        {
+            return current is not null || hasActiveInFlight;
+        }
+
+        int desiredCpu = Math.Clamp(desiredSettings.DefaultProcessorCount, 1, Environment.ProcessorCount);
+        int desiredMemoryMb = Math.Clamp(desiredSettings.DefaultMemoryLimitMb, 1024, 65536);
+
+        if (current is not null)
+        {
+            ActiveVmHandle handle = current.Handle;
+            if (!string.Equals(handle.TemplateId, desiredTemplate.Id, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(handle.TemplateVhdxPath, desiredTemplate.VhdxPath, StringComparison.OrdinalIgnoreCase)
+                || handle.NetworkMode != desiredSettings.DefaultNetworkMode
+                || handle.GpuMode != desiredSettings.DefaultGpuMode
+                || handle.ProcessorCount != desiredCpu
+                || handle.MemoryLimitMb != desiredMemoryMb)
+            {
+                return true;
+            }
+        }
+
+        if (hasActiveInFlight && inFlight is not null)
+        {
+            if (!string.Equals(inFlight.TemplateId, desiredTemplate.Id, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(inFlight.TemplateVhdxPath, desiredTemplate.VhdxPath, StringComparison.OrdinalIgnoreCase)
+                || inFlight.NetworkMode != desiredSettings.DefaultNetworkMode
+                || inFlight.GpuMode != desiredSettings.DefaultGpuMode
+                || inFlight.ProcessorCount != desiredCpu
+                || inFlight.MemoryLimitMb != desiredMemoryMb)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static bool IsStandbyConfigurationEligible(SandvisorGlobalSettings settings)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+
+        if (settings.DefaultGpuMode is not (GpuMode.Disabled or GpuMode.Default))
+        {
+            return false;
+        }
+
+        if (settings.DefaultNetworkMode is NetworkIsolationMode.AirGapped
+            or NetworkIsolationMode.InternetOnly
+            or NetworkIsolationMode.VpnTunnel)
+        {
+            return true;
+        }
+
+        if (settings.DefaultNetworkMode == NetworkIsolationMode.StandardNat)
+        {
+            bool hasCustomRules = settings.DefaultCustomNetworkProfile is { Mode: NetworkIsolationMode.StandardNat } custom
+                && ((custom.WhitelistRules is { Count: > 0 })
+                    || (custom.PortMappings is { Count: > 0 }));
+            return !hasCustomRules;
+        }
+
+        return false;
+    }
+
+    internal bool MatchesActiveStandbySettingsUser(SandvisorStateDocument state, string? callerSid)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+
+        if (string.IsNullOrWhiteSpace(callerSid) || PipeSecurityHelper.IsSystemAccountSid(callerSid))
+        {
+            return false;
+        }
+
+        string? activeUserSid = ResolveStandbySettingsUserSid(state, additionalCandidateSid: callerSid);
+        return !string.IsNullOrWhiteSpace(activeUserSid)
+            && string.Equals(activeUserSid, callerSid.Trim(), StringComparison.OrdinalIgnoreCase);
     }
 
     internal bool IsEligibleForStandbySessionPrime()
@@ -575,6 +738,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             && IsHostEnvironmentReady()
             && !IsSystemSuspended()
             && _lastKnownEnabled
+            && _lastKnownTargetEligible
             && Volatile.Read(ref _standby) is null
             && Volatile.Read(ref _isPreparing) == 0
             && Volatile.Read(ref _activeForegroundColdBoots) == 0
@@ -601,7 +765,10 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         return ReconcileCoreAsync(fromAutomaticRetry: false, cancellationToken);
     }
 
-    private async Task ReconcileCoreAsync(bool fromAutomaticRetry, CancellationToken cancellationToken)
+    private async Task ReconcileCoreAsync(
+        bool fromAutomaticRetry,
+        CancellationToken cancellationToken,
+        Action? onGateAcquired = null)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
@@ -613,16 +780,22 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         if (IsHostEnvironmentReady() && (!IsSystemSuspended() || Volatile.Read(ref _standby) is not null))
         {
             SandvisorStateDocument preState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-            if (preState.Settings.EnableWarmStandby && preState.Settings.DefaultGpuMode != GpuMode.Disabled)
+            SandvisorGlobalSettings preEffective = preState.GetEffectiveSettingsForUser(
+                ResolveStandbySettingsUserSid(preState));
+            if (preState.Settings.EnableWarmStandby
+                && IsStandbyConfigurationEligible(preEffective)
+                && preEffective.DefaultGpuMode != GpuMode.Disabled)
             {
-                preComputedGpuMode = preState.Settings.DefaultGpuMode;
-                preComputedGpuHash = GetCachedDesiredGpuDriverHash(preState.Settings.DefaultGpuMode);
+                preComputedGpuMode = preEffective.DefaultGpuMode;
+                preComputedGpuHash = GetCachedDesiredGpuDriverHash(preEffective.DefaultGpuMode);
             }
         }
 
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            onGateAcquired?.Invoke();
+
             if (Volatile.Read(ref _disposed) != 0)
             {
                 return;
@@ -631,6 +804,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             CancelPendingRetry();
             if (!IsHostEnvironmentReady())
             {
+                Volatile.Write(ref _reconciledSettingsUserSid, null);
+                _lastKnownTargetEligible = true;
                 ClearPostClaimCooldown();
                 CancelPendingDeferredReconcile();
                 await CancelReplenishUnlockedAsync().ConfigureAwait(false);
@@ -648,26 +823,43 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
             bool isSystemSuspended = IsSystemSuspended();
             SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-            _lastKnownEnabled = state.Settings.EnableWarmStandby;
-            (SoftwareTemplateRecord? template, BaseImageRecord? baseImage) = ResolveDefaultStandbyTarget(state);
-            NetworkIsolationMode desiredNetwork = state.Settings.DefaultNetworkMode;
-            GpuMode desiredGpuMode = state.Settings.DefaultGpuMode;
+            string? activeSettingsUserSid = ResolveStandbySettingsUserSid(state);
+            Volatile.Write(ref _reconciledSettingsUserSid, activeSettingsUserSid);
+
+            // EnableWarmStandby is strictly a machine-wide admin setting; launch target defaults
+            // follow the active interactive desktop user's effective overrides when present.
+            bool warmStandbyEnabled = state.Settings.EnableWarmStandby;
+            SandvisorGlobalSettings effectiveSettings = state.GetEffectiveSettingsForUser(activeSettingsUserSid);
+            bool targetEligible = IsStandbyConfigurationEligible(effectiveSettings);
+            _lastKnownEnabled = warmStandbyEnabled;
+            _lastKnownTargetEligible = targetEligible;
+
+            (SoftwareTemplateRecord? template, BaseImageRecord? baseImage) = ResolveDefaultStandbyTarget(
+                state,
+                effectiveSettings);
+            NetworkIsolationMode desiredNetwork = effectiveSettings.DefaultNetworkMode;
+            GpuMode desiredGpuMode = effectiveSettings.DefaultGpuMode;
             bool skipGpuHashWhileSuspended = isSystemSuspended
                 && _standby is null
                 && _inFlightReplenish is not { Task: { IsCompleted: false } };
-            string? desiredGpuDriverCacheHash = !state.Settings.EnableWarmStandby
+            string? desiredGpuDriverCacheHash = !warmStandbyEnabled
+                || !targetEligible
                 || desiredGpuMode == GpuMode.Disabled
                 || skipGpuHashWhileSuspended
                 ? null
                 : preComputedGpuMode == desiredGpuMode
                     ? preComputedGpuHash
                     : GetCachedDesiredGpuDriverHash(desiredGpuMode);
-            int desiredProcessorCount = Math.Clamp(state.Settings.DefaultProcessorCount, 1, Environment.ProcessorCount);
-            int desiredMemoryLimitMb = Math.Clamp(state.Settings.DefaultMemoryLimitMb, 1024, 65536);
+            int desiredProcessorCount = Math.Clamp(effectiveSettings.DefaultProcessorCount, 1, Environment.ProcessorCount);
+            int desiredMemoryLimitMb = Math.Clamp(effectiveSettings.DefaultMemoryLimitMb, 1024, 65536);
 
-            if (!state.Settings.EnableWarmStandby || template is null || baseImage is null)
+            if (!warmStandbyEnabled || !targetEligible || template is null || baseImage is null)
             {
-                ClearPostClaimCooldown();
+                if (!warmStandbyEnabled || template is null || baseImage is null)
+                {
+                    ClearPostClaimCooldown();
+                }
+
                 CancelPendingDeferredReconcile();
                 await CancelReplenishUnlockedAsync().ConfigureAwait(false);
                 await TeardownCurrentStandbyUnlockedAsync().ConfigureAwait(false);
@@ -678,8 +870,11 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 return;
             }
 
-            // Cancel any in-flight replenish whose template, disk path, network, GPU, driver hash, CPU, or memory config became stale mid-boot,
-            // or any non-adopted background replenish if the host has entered sleep/Modern Standby.
+            string? activePrimeTargetSid = ResolveEffectivePrimeTargetUserSid(activeSettingsUserSid);
+
+            // Cancel any in-flight replenish whose template, disk path, network, GPU, driver hash, CPU,
+            // memory, or priming-user target became stale mid-boot, or any non-adopted background
+            // replenish if the host has entered sleep/Modern Standby.
             if (_inFlightReplenish is { Task: { IsCompleted: false } } inFlight)
             {
                 if (inFlight.IsDeferredForSystemSleep)
@@ -694,7 +889,16 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 }
                 else
                 {
-                    bool replenishMatchesTarget = string.Equals(
+                    bool replenishMatchesPrimeUser = inFlight.HasAdopter
+                        || string.IsNullOrWhiteSpace(inFlight.PrimingUserSid)
+                        || string.IsNullOrWhiteSpace(activePrimeTargetSid)
+                        || string.Equals(
+                            inFlight.PrimingUserSid,
+                            activePrimeTargetSid,
+                            StringComparison.OrdinalIgnoreCase);
+
+                    bool replenishMatchesTarget = replenishMatchesPrimeUser
+                        && string.Equals(
                             inFlight.TemplateId,
                             template.Id,
                             StringComparison.OrdinalIgnoreCase)
@@ -723,10 +927,9 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 bool primedUserStillActive = true;
                 if (!string.IsNullOrWhiteSpace(_standby.Handle.PrimedByUserSid))
                 {
-                    string? activeTargetSid = ResolveStandbyPrimeTargetUserSid();
-                    if (!string.IsNullOrWhiteSpace(activeTargetSid)
+                    if (!string.IsNullOrWhiteSpace(activePrimeTargetSid)
                         && !string.Equals(
-                            activeTargetSid,
+                            activePrimeTargetSid,
                             _standby.Handle.PrimedByUserSid,
                             StringComparison.OrdinalIgnoreCase))
                     {
@@ -1530,6 +1733,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             && Volatile.Read(ref _disposed) == 0
             && !IsSystemSuspended()
             && _lastKnownEnabled
+            && _lastKnownTargetEligible
             && Volatile.Read(ref _standby) is null
             && Volatile.Read(ref _isPreparing) == 0)
         {
@@ -1758,6 +1962,65 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         }
     }
 
+    private void ScheduleObserverBackgroundReconcile()
+    {
+        if (Volatile.Read(ref _disposed) != 0
+            || IsSystemSuspended()
+            || !_lastKnownEnabled
+            || !TryGetPoolToken(out CancellationToken poolToken))
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _observerReconcileQueued, 1, 0) != 0)
+        {
+            return;
+        }
+
+        int released = 0;
+        void ReleaseQueueFlag()
+        {
+            if (Interlocked.Exchange(ref released, 1) == 0)
+            {
+                Interlocked.Exchange(ref _observerReconcileQueued, 0);
+            }
+        }
+
+        _ = Task.Run(
+            async () =>
+            {
+                try
+                {
+                    if (Volatile.Read(ref _disposed) != 0 || IsSystemSuspended())
+                    {
+                        return;
+                    }
+
+                    await ReconcileCoreAsync(
+                        fromAutomaticRetry: false,
+                        poolToken,
+                        onGateAcquired: ReleaseQueueFlag).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // Expected during pool shutdown or reconfiguration.
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Pool disposed concurrently.
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    LogReplenishFailed(_logger, ex);
+                }
+                finally
+                {
+                    ReleaseQueueFlag();
+                }
+            },
+            CancellationToken.None);
+    }
+
     private void ScheduleBackgroundReconcile(bool requireLastKnownEnabled = true)
     {
         if (Volatile.Read(ref _disposed) != 0
@@ -1860,6 +2123,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         ActiveVmHandle? preparedHandle = null;
         bool committedToPool = false;
         bool yieldedToForeground = false;
+        bool rescheduleForActiveUserSwitch = false;
         bool ownsCtsDisposal = false;
         Exception? replenishFailure = null;
         long standbyOpId = 0;
@@ -1933,10 +2197,15 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 if (CustomStandbySessionPrimeAsync is { } customPrime
                     && string.IsNullOrWhiteSpace(preparedHandle.PrimedByUserSid))
                 {
+                    SandvisorStateDocument customState = await _configStore
+                        .GetStateAsync(cancellationToken)
+                        .ConfigureAwait(false);
+                    string? customPrimeTargetSid = ResolveEffectivePrimeTargetUserSid(
+                        ResolveStandbySettingsUserSid(customState));
                     ActiveVmHandle handleForPrime = preparedHandle;
                     StandbyPrimeOutcome customOutcome = await TryRunStandbySessionPrimeWithBarrierAsync(
                         inFlight,
-                        targetUserSid: ResolveStandbyPrimeTargetUserSid(),
+                        targetUserSid: customPrimeTargetSid,
                         computeSystemId: computeSystemId,
                         templateId: template.Id,
                         executePrimeAsync: async (sid, ct) =>
@@ -2187,11 +2456,11 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 // Configure GuestAgent telemetry, debug logging, and clipboard policy aligned to the
                 // active user's effective DefaultClipboardMode BEFORE optional Tier 3 RAIL priming
                 // so rdpclip.exe starts with the right SCClipLevel policy and default claims skip RPC.
-                string? primeUserSid = ResolveStandbyPrimeTargetUserSid();
                 SandvisorStateDocument currentState = await _configStore
                     .GetStateAsync(cancellationToken)
                     .ConfigureAwait(false);
-                SandvisorGlobalSettings currentSettings = currentState.GetEffectiveSettingsForUser(primeUserSid);
+                string? settingsUserSid = ResolveStandbySettingsUserSid(currentState);
+                SandvisorGlobalSettings currentSettings = currentState.GetEffectiveSettingsForUser(settingsUserSid);
                 _ = await _guestControlClient.ConfigureTelemetryAsync(
                     runtimeVmId,
                     telemetryEnabled: currentSettings.EnableBehaviorMonitoring,
@@ -2261,12 +2530,19 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 // Tier 3: Pre-warm a headless WTSDisconnected RAIL Session 1 inside the standby VM on
                 // >= 12 GiB hosts when an authenticated Sandvisor desktop user is active, so claiming
                 // the standby reconnects to a live rdpinit.exe session in ~2s instead of 9-11s.
+                // Re-resolve the active desktop user right before priming (after VPN pre-warm & RDP wait)
+                // so a Fast User Switch mid-boot never primes the previous user's session.
                 GuestSessionPrimer? primer = Volatile.Read(ref _sessionPrimer);
                 if (standbySessionKey is not null && rdpListenerReady && primer is not null)
                 {
+                    SandvisorStateDocument prePrimeState = await _configStore
+                        .GetStateAsync(cancellationToken)
+                        .ConfigureAwait(false);
+                    string? freshPrimeUserSid = ResolveEffectivePrimeTargetUserSid(
+                        ResolveStandbySettingsUserSid(prePrimeState));
                     StandbyPrimeOutcome primeOutcome = await TryRunStandbySessionPrimeWithBarrierAsync(
                         inFlight,
-                        targetUserSid: primeUserSid,
+                        targetUserSid: freshPrimeUserSid,
                         computeSystemId: computeSystemId,
                         templateId: template.Id,
                         executePrimeAsync: async (sid, ct) =>
@@ -2415,6 +2691,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                     || cancellationToken.IsCancellationRequested
                     || Volatile.Read(ref _replenishGeneration) != generation
                     || !_lastKnownEnabled
+                    || !_lastKnownTargetEligible
                     || _standby is not null)
                 {
                     return;
@@ -2443,6 +2720,21 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 {
                     // Close the in-flight adopter slot before parking in _standby so no late adopter can attach.
                     inFlight.CloseAndTakeAdopter()?.Completion.TrySetResult(null);
+
+                    // Guard against Fast User Switching mid-prime or after a previous-user adopter detached:
+                    // never park a VM primed for a different user when _reconciledSettingsUserSid already
+                    // advanced to the new active desktop user (which would otherwise leave an unclaimable standby).
+                    string? latestReconciledUserSid = Volatile.Read(ref _reconciledSettingsUserSid);
+                    if (!string.IsNullOrWhiteSpace(preparedHandle.PrimedByUserSid)
+                        && !string.IsNullOrWhiteSpace(latestReconciledUserSid)
+                        && !string.Equals(
+                            preparedHandle.PrimedByUserSid,
+                            latestReconciledUserSid,
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        rescheduleForActiveUserSwitch = true;
+                        return;
+                    }
 
                     var monitorCts = CancellationTokenSource.CreateLinkedTokenSource(_poolCts.Token);
                     var entry = new StandbyEntry(preparedHandle, monitorCts);
@@ -2528,8 +2820,11 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             // Atomically seal the adopter slot before teardown so no late caller can attach and hang.
             inFlight.CloseAndTakeAdopter()?.Completion.TrySetResult(null);
 
-            if (yieldedToForeground && standbyOpId != 0)
+            if ((yieldedToForeground || rescheduleForActiveUserSwitch) && standbyOpId != 0)
             {
+                string cancelStatus = yieldedToForeground
+                    ? "DeferredToForegroundColdBoot"
+                    : "ActiveUserSwitched";
                 _activityLog?.CompleteOperation(
                     standbyOpId,
                     ActivitySeverity.Info,
@@ -2538,7 +2833,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                     titleArgs: [template.Name],
                     diagnosticTrace: string.Create(
                         CultureInfo.InvariantCulture,
-                        $"vmId={computeSystemId}\ntemplateId={template.Id}\nmode=WarmStandby\nnetwork={networkMode}\nstatus=DeferredToForegroundColdBoot"));
+                        $"vmId={computeSystemId}\ntemplateId={template.Id}\nmode=WarmStandby\nnetwork={networkMode}\nstatus={cancelStatus}"));
             }
 
             // Complete VM/endpoint/VHDX teardown BEFORE clearing _isPreparing or arming bounded retry,
@@ -2608,6 +2903,14 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                         // the pool never wedges empty while awake.
                         ScheduleDeferredReconcile(PostResumeReconcileDelay, requireLastKnownEnabled: false);
                     }
+                    else if (rescheduleForActiveUserSwitch
+                        && !IsSystemSuspended()
+                        && Volatile.Read(ref _standby) is null)
+                    {
+                        // Re-arm replenishment for the newly active desktop user after tearing down
+                        // the previous user's primed VM cleanly.
+                        ScheduleBackgroundReconcile();
+                    }
                 }
             }
             else if (ReferenceEquals(Interlocked.CompareExchange(ref _inFlightReplenish, null, inFlight), inFlight))
@@ -2637,6 +2940,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 || cancellationToken.IsCancellationRequested
                 || Volatile.Read(ref _replenishGeneration) != generation
                 || !_lastKnownEnabled
+                || !_lastKnownTargetEligible
                 || _standby is not null)
             {
                 return (false, false);
@@ -2726,6 +3030,107 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         ArmPostClaimCooldown();
         adopter.Completion.TrySetResult(new AdoptedVmHandoff(preparedHandle, isPaused));
         return (true, claimedCtsOwnership);
+    }
+
+    private string? ResolveStandbySettingsUserSid(
+        SandvisorStateDocument? state,
+        string? additionalCandidateSid = null)
+    {
+        if (ActiveSettingsUserSidOverride is { } overrideResolver)
+        {
+            string? overridden = overrideResolver();
+            return !string.IsNullOrWhiteSpace(overridden) && !PipeSecurityHelper.IsSystemAccountSid(overridden)
+                ? overridden.Trim()
+                : null;
+        }
+
+        GuestSessionPrimer? primer = Volatile.Read(ref _sessionPrimer);
+        if (primer is null)
+        {
+            return null;
+        }
+
+        var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string sid in _observedInteractiveUserSids.Keys)
+        {
+            if (!PipeSecurityHelper.IsSystemAccountSid(sid))
+            {
+                candidates.Add(sid);
+            }
+        }
+
+        if (state?.UserSettings is { Count: > 0 } userSettings)
+        {
+            foreach (string sid in userSettings.Keys)
+            {
+                if (!string.IsNullOrWhiteSpace(sid) && !PipeSecurityHelper.IsSystemAccountSid(sid))
+                {
+                    candidates.Add(sid.Trim());
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(additionalCandidateSid)
+            && !PipeSecurityHelper.IsSystemAccountSid(additionalCandidateSid))
+        {
+            candidates.Add(additionalCandidateSid.Trim());
+        }
+
+        return candidates.Count > 0
+            ? primer.TryResolveActiveAllowedUserSid(candidates)
+            : null;
+    }
+
+    private string? ResolveActiveUserSidForObservation(string? reconciledSid)
+    {
+        if (ActiveSettingsUserSidOverride is { } overrideResolver)
+        {
+            string? overridden = overrideResolver();
+            return !string.IsNullOrWhiteSpace(overridden) && !PipeSecurityHelper.IsSystemAccountSid(overridden)
+                ? overridden.Trim()
+                : null;
+        }
+
+        GuestSessionPrimer? primer = Volatile.Read(ref _sessionPrimer);
+        if (primer is null)
+        {
+            return null;
+        }
+
+        var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string sid in _observedInteractiveUserSids.Keys)
+        {
+            if (!PipeSecurityHelper.IsSystemAccountSid(sid))
+            {
+                candidates.Add(sid);
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(reconciledSid) && !PipeSecurityHelper.IsSystemAccountSid(reconciledSid))
+        {
+            candidates.Add(reconciledSid.Trim());
+        }
+
+        return candidates.Count > 0
+            ? primer.TryResolveActiveAllowedUserSid(candidates)
+            : null;
+    }
+
+    private string? ResolveEffectivePrimeTargetUserSid(string? resolvedSettingsUserSid)
+    {
+        if (!string.IsNullOrWhiteSpace(resolvedSettingsUserSid))
+        {
+            return _observedInteractiveUserSids.ContainsKey(resolvedSettingsUserSid)
+                ? resolvedSettingsUserSid
+                : null;
+        }
+
+        if (ActiveSettingsUserSidOverride is not null || Volatile.Read(ref _sessionPrimer) is not null)
+        {
+            return null;
+        }
+
+        return ResolveStandbyPrimeTargetUserSid();
     }
 
     private string? ResolveStandbyPrimeTargetUserSid()
@@ -3422,7 +3827,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     }
 
     internal static (SoftwareTemplateRecord? Template, BaseImageRecord? BaseImage) ResolveDefaultStandbyTarget(
-        SandvisorStateDocument state)
+        SandvisorStateDocument state,
+        SandvisorGlobalSettings? effectiveSettings = null)
     {
         IReadOnlyList<SoftwareTemplateRecord> compatibleTemplates =
             GuestEnvironmentCompatibility.GetCompatibleSealedTemplates(state);
@@ -3432,13 +3838,14 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         }
 
         SoftwareTemplateRecord? selected = null;
+        string? defaultTemplateId = (effectiveSettings ?? state.Settings).DefaultTemplateId;
 
-        if (!string.IsNullOrWhiteSpace(state.Settings.DefaultTemplateId))
+        if (!string.IsNullOrWhiteSpace(defaultTemplateId))
         {
             for (int i = 0; i < compatibleTemplates.Count; i++)
             {
                 SoftwareTemplateRecord candidate = compatibleTemplates[i];
-                if (string.Equals(candidate.Id, state.Settings.DefaultTemplateId, StringComparison.OrdinalIgnoreCase)
+                if (string.Equals(candidate.Id, defaultTemplateId, StringComparison.OrdinalIgnoreCase)
                     && File.Exists(candidate.VhdxPath))
                 {
                     selected = candidate;
