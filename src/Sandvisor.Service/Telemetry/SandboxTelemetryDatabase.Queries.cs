@@ -156,6 +156,112 @@ internal sealed partial class SandboxTelemetryDatabase
         }
     }
 
+    public TelemetrySandboxOverviewItem GetOverviewItem(
+        bool isMonitoringEnabled,
+        bool includePrimaryProcessIcon)
+    {
+        lock (_syncLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            int processCount = (int)ExecuteScalarLongLocked("SELECT COUNT(*) FROM processes;");
+            int artifactCount = (int)ExecuteScalarLongLocked("SELECT COUNT(*) FROM artifacts;");
+            int extractableArtifactCount = (int)ExecuteScalarLongLocked("SELECT COUNT(*) FROM artifacts WHERE can_extract = 1;");
+            int persistenceCount = (int)ExecuteScalarLongLocked("SELECT COUNT(*) FROM registry_events WHERE is_persistence = 1;");
+            int blockedNetworkCount = (int)ExecuteScalarLongLocked("SELECT COUNT(*) FROM network_events WHERE is_blocked = 1;");
+            DateTimeOffset? lastEventUtc = QueryLatestTelemetryTimestampLocked();
+
+            string? primaryIconBase64 = null;
+            if (includePrimaryProcessIcon)
+            {
+                primaryIconBase64 = QueryPrimaryProcessIconBase64Locked();
+            }
+
+            return new TelemetrySandboxOverviewItem(
+                SandboxId: SandboxId,
+                IsMonitoringEnabled: isMonitoringEnabled,
+                ProcessCount: processCount,
+                ArtifactCount: artifactCount,
+                ExtractableArtifactCount: extractableArtifactCount,
+                PersistenceCount: persistenceCount,
+                BlockedNetworkCount: blockedNetworkCount,
+                LastEventUtc: lastEventUtc,
+                PrimaryProcessIconBase64: primaryIconBase64);
+        }
+    }
+
+    private DateTimeOffset? QueryLatestTelemetryTimestampLocked()
+    {
+        DateTimeOffset? latest = null;
+
+        long maxProcTicks = ExecuteScalarLongLocked("SELECT COALESCE(MAX(started_at_ticks), 0) FROM processes;");
+        if (maxProcTicks > 0 && maxProcTicks <= DateTime.MaxValue.Ticks)
+        {
+            latest = new DateTimeOffset(new DateTime(maxProcTicks, DateTimeKind.Utc));
+        }
+
+        string[] isoQueries =
+        [
+            "SELECT MAX(last_write_utc) FROM artifacts;",
+            "SELECT MAX(timestamp_utc) FROM file_events;",
+            "SELECT MAX(timestamp_utc) FROM registry_events;",
+            "SELECT MAX(timestamp_utc) FROM network_events;",
+        ];
+
+        for (int i = 0; i < isoQueries.Length; i++)
+        {
+            using SqliteCommand cmd = _connection.CreateCommand();
+            cmd.CommandText = isoQueries[i];
+            object? scalar = cmd.ExecuteScalar();
+            if (scalar is string raw
+                && !string.IsNullOrWhiteSpace(raw)
+                && DateTimeOffset.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTimeOffset parsed)
+                && (!latest.HasValue || parsed > latest.Value))
+            {
+                latest = parsed;
+            }
+        }
+
+        return latest;
+    }
+
+    private string? QueryPrimaryProcessIconBase64Locked()
+    {
+        string? primaryImagePath = null;
+        using (SqliteCommand cmd = _connection.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT p.image_path
+                FROM processes p
+                INNER JOIN process_icons i ON i.image_path = p.image_path
+                WHERE p.image_path IS NOT NULL
+                ORDER BY p.is_tracked_root DESC, p.started_at_ticks ASC, p.process_id ASC
+                LIMIT 1;
+                """;
+            object? scalar = cmd.ExecuteScalar();
+            if (scalar is string path && !string.IsNullOrWhiteSpace(path))
+            {
+                primaryImagePath = path;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(primaryImagePath))
+        {
+            return null;
+        }
+
+        Dictionary<string, string> icons = QueryIconsForPathsLocked([primaryImagePath]);
+        foreach (string base64 in icons.Values)
+        {
+            if (!string.IsNullOrWhiteSpace(base64))
+            {
+                return base64;
+            }
+        }
+
+        return null;
+    }
+
     public TelemetryPageResponse QueryPage(TelemetryPageQueryRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);

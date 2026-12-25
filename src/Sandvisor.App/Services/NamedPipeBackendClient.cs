@@ -464,6 +464,7 @@ public sealed partial class NamedPipeBackendClient : ISandvisorBackendClient, ID
             || string.Equals(command, IpcCommands.GetTemplateBuildProgress, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.GetSandboxTelemetry, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.GetSandboxTelemetrySummary, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, IpcCommands.GetTelemetryOverview, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.QuerySandboxTelemetryPage, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.EnumerateHostAdapters, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.EnumerateHostVpnAdapters, StringComparison.OrdinalIgnoreCase);

@@ -264,4 +264,105 @@
   <Style Selector="Button.PresetChipBtn:pointerover TextBlock">
     <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
   </Style>
+
+  <!-- Inspector Level 1 Showcase (Borderless C1: Open-Canvas Bare Explorer Icons + 10px Hover Surface + Lucide Micro-Metrics) -->
+  <Style Selector="TextBox.OverviewSearchField">
+    <Setter Property="Height" Value="29" />
+    <Setter Property="MinHeight" Value="29" />
+    <Setter Property="Padding" Value="28,0,10,0" />
+    <Setter Property="CornerRadius" Value="6" />
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+    <Setter Property="BorderBrush" Value="Transparent" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+    <Setter Property="CaretBrush" Value="{DynamicResource AccentBrush}" />
+    <Setter Property="SelectionBrush" Value="{DynamicResource ActiveBgBrush}" />
+    <Setter Property="FontFamily" Value="{DynamicResource AppFontFamily}" />
+    <Setter Property="FontSize" Value="12.5" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+  </Style>
+  <Style Selector="TextBox.OverviewSearchField:pointerover /template/ Border#border">
+    <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+  </Style>
+  <Style Selector="TextBox.OverviewSearchField:focus /template/ Border#border">
+    <Setter Property="Background" Value="{DynamicResource MainBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+  </Style>
+
+  <Style Selector="Button.OverviewSpecimen">
+    <Setter Property="Width" Value="152" />
+    <Setter Property="Padding" Value="9,13,9,10" />
+    <Setter Property="Margin" Value="0,0,12,10" />
+    <Setter Property="CornerRadius" Value="10" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderBrush" Value="Transparent" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+    <Setter Property="VerticalContentAlignment" Value="Top" />
+    <Setter Property="Cursor" Value="Hand" />
+  </Style>
+  <Style Selector="Button.OverviewSpecimen.Stopped">
+    <Setter Property="Width" Value="144" />
+    <Setter Property="Padding" Value="8,11,8,9" />
+    <Setter Property="Margin" Value="0,0,10,10" />
+  </Style>
+  <Style Selector="Button.OverviewSpecimen:pointerover">
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+  </Style>
+  <Style Selector="Button.OverviewSpecimen:pressed">
+    <Setter Property="Background" Value="{DynamicResource HoverBgBrush}" />
+  </Style>
+  <Style Selector="Button.OverviewSpecimen:focus-visible">
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+  </Style>
+
+  <!-- Bare Real Explorer Icon Host (Zero Nested Frame) -->
+  <Style Selector="Panel.SpecimenIconHost">
+    <Setter Property="Height" Value="52" />
+    <Setter Property="Opacity" Value="1.0" />
+  </Style>
+  <Style Selector="Button.OverviewSpecimen.Stopped Panel.SpecimenIconHost">
+    <Setter Property="Height" Value="42" />
+    <Setter Property="Opacity" Value="0.88" />
+  </Style>
+  <Style Selector="Button.OverviewSpecimen.Stopped:pointerover Panel.SpecimenIconHost">
+    <Setter Property="Opacity" Value="1.0" />
+  </Style>
+  <Style Selector="Button.OverviewSpecimen.Unmonitored Panel.SpecimenIconHost">
+    <Setter Property="Opacity" Value="0.44" />
+  </Style>
+  <Style Selector="Button.OverviewSpecimen.Unmonitored:pointerover Panel.SpecimenIconHost">
+    <Setter Property="Opacity" Value="0.78" />
+  </Style>
+
+  <Style Selector="TextBlock.SpecimenName">
+    <Setter Property="FontSize" Value="12.5" />
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+    <Setter Property="TextAlignment" Value="Center" />
+    <Setter Property="TextWrapping" Value="Wrap" />
+    <Setter Property="MaxLines" Value="2" />
+    <Setter Property="MinHeight" Value="34" />
+    <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+    <Setter Property="LineHeight" Value="17" />
+  </Style>
+  <Style Selector="Button.OverviewSpecimen.Stopped TextBlock.SpecimenName">
+    <Setter Property="FontWeight" Value="Normal" />
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+  </Style>
+  <Style Selector="Button.OverviewSpecimen.Stopped:pointerover TextBlock.SpecimenName">
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+  <Style Selector="Button.OverviewSpecimen.Unmonitored TextBlock.SpecimenName">
+    <Setter Property="Foreground" Value="{DynamicResource InkMutedBrush}" />
+  </Style>
+
+  <Style Selector="Panel.SpecimenMetricHost">
+    <Setter Property="Height" Value="18" />
+    <Setter Property="Margin" Value="0,6,0,0" />
+    <Setter Property="HorizontalAlignment" Value="Stretch" />
+    <Setter Property="ClipToBounds" Value="True" />
+  </Style>
 </Styles>

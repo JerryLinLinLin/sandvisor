@@ -31,6 +31,23 @@ public sealed partial class InspectorView : UserControl
         FileTableHost.SizeChanged += (_, e) => AutoFitTable(InspectorTab.Files, e.NewSize.Width);
         RegistryTableHost.SizeChanged += (_, e) => AutoFitTable(InspectorTab.Registry, e.NewSize.Width);
         NetworkTableHost.SizeChanged += (_, e) => AutoFitTable(InspectorTab.Network, e.NewSize.Width);
+
+        AddHandler(PointerPressedEvent, OnInspectorPointerPressed, RoutingStrategies.Tunnel);
+    }
+
+    private void OnInspectorPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (e.GetCurrentPoint(this).Properties.PointerUpdateKind == PointerUpdateKind.XButton1Pressed
+            && DataContext is InspectorViewModel
+            {
+                ShowDetailStage: true,
+                IsFilterDialogOpen: false,
+                IsColumnFilterPopoverOpen: false,
+            } vm)
+        {
+            vm.ReturnToOverviewCommand.Execute(null);
+            e.Handled = true;
+        }
     }
 
     private void OnDataContextChanged(object? sender, EventArgs e)

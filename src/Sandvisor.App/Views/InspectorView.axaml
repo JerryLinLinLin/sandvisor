@@ -38,26 +38,497 @@
   </UserControl.Resources>
 
   <Panel VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
-    <Grid RowDefinitions="Auto,Auto,*"
+    <!-- EMPTY STATE WHEN NO SANDBOXES EXIST -->
+    <StackPanel x:Name="InspectorEmptySandboxesState"
+                IsVisible="{Binding HasNoSandboxes}"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center"
+                Spacing="12"
+                MaxWidth="460"
+                Margin="24">
+      <Border Width="44"
+              Height="44"
+              CornerRadius="22"
+              Background="{DynamicResource SubtleBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="1"
+              HorizontalAlignment="Center">
+        <controls:SvgIcon Kind="Search"
+                          IconSize="20"
+                          Foreground="{DynamicResource InkMutedBrush}"
+                          HorizontalAlignment="Center"
+                          VerticalAlignment="Center" />
+      </Border>
+      <TextBlock Text="{Binding InspectorEmptySandboxesTitle, Source={x:Static loc:Loc.Instance}}"
+                 FontSize="15.5"
+                 FontWeight="SemiBold"
+                 Foreground="{DynamicResource InkBrush}"
+                 HorizontalAlignment="Center"
+                 TextAlignment="Center" />
+      <TextBlock Text="{Binding InspectorEmptySandboxesDesc, Source={x:Static loc:Loc.Instance}}"
+                 FontSize="13"
+                 Foreground="{DynamicResource InkSecondaryBrush}"
+                 TextWrapping="Wrap"
+                 HorizontalAlignment="Center"
+                 TextAlignment="Center" />
+      <Button x:Name="InspectorEmptyGoHomeButton"
+              Classes="BtnSecondary"
+              Margin="0,4,0,0"
+              HorizontalAlignment="Center"
+              Command="{Binding GoToHomeCommand}"
+              Content="{Binding InspectorEmptySandboxesAction, Source={x:Static loc:Loc.Instance}}" />
+    </StackPanel>
+
+    <!-- LEVEL 1: SANDBOX SHOWCASE OVERVIEW (Borderless C1: Bare Explorer Icons + 10px Hover Surface + Lucide Micro-Metrics) -->
+    <ScrollViewer x:Name="InspectorOverviewStage"
+                  IsVisible="{Binding ShowOverviewStage}"
+                  HorizontalScrollBarVisibility="Disabled"
+                  VerticalScrollBarVisibility="Auto"
+                  VerticalAlignment="Stretch"
+                  HorizontalAlignment="Stretch">
+      <Panel Margin="32,24,32,32">
+        <!-- Single Persistent Inline Search + Refresh Bar Anchored on Top-Right Baseline (Retains Focus Across Filter Transitions) -->
+        <StackPanel HorizontalAlignment="Right"
+                    VerticalAlignment="Top"
+                    Orientation="Horizontal"
+                    Spacing="6"
+                    ZIndex="2">
+          <Panel Width="204" Height="29">
+            <TextBox x:Name="OverviewSearchBox"
+                     Classes="OverviewSearchField"
+                     Text="{Binding OverviewSearchText}"
+                     PlaceholderText="{Binding InspectorOverviewSearchPlaceholder, Source={x:Static loc:Loc.Instance}}" />
+            <controls:SvgIcon Kind="Search"
+                              IconSize="13.5"
+                              Foreground="{DynamicResource InkMutedBrush}"
+                              HorizontalAlignment="Left"
+                              VerticalAlignment="Center"
+                              Margin="9,0,0,0"
+                              IsHitTestVisible="False" />
+          </Panel>
+          <Button x:Name="OverviewRefreshButton"
+                  Classes="IconBtn"
+                  Width="29"
+                  Height="29"
+                  Command="{Binding RefreshOverviewCommand}"
+                  ToolTip.Tip="{Binding CommonRefresh, Source={x:Static loc:Loc.Instance}}">
+            <controls:SvgIcon Kind="Refresh" IconSize="14" />
+          </Button>
+        </StackPanel>
+
+        <StackPanel Spacing="0">
+          <!-- Search Empty State (Centered Below Persistent Top-Right Search Bar) -->
+          <StackPanel IsVisible="{Binding ShowOverviewSearchEmpty}"
+                      HorizontalAlignment="Center"
+                      Margin="0,101,0,0"
+                      Spacing="12">
+            <TextBlock Text="{Binding InspectorOverviewSearchEmpty, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="13.5"
+                       Foreground="{DynamicResource InkSecondaryBrush}"
+                       HorizontalAlignment="Center" />
+            <Button x:Name="OverviewClearSearchButton"
+                    Classes="BtnSecondary"
+                    HorizontalAlignment="Center"
+                    Command="{Binding ClearOverviewSearchCommand}"
+                    Content="{Binding InspectorOverviewClearSearch, Source={x:Static loc:Loc.Instance}}" />
+          </StackPanel>
+
+          <!-- RUNNING SECTION (Bare 52px Explorer Icons, Single Section Dot Only) -->
+          <StackPanel x:Name="OverviewRunningSection"
+                      IsVisible="{Binding HasRunningOverviewSandboxes}"
+                      Spacing="16">
+            <StackPanel Orientation="Horizontal"
+                        Spacing="7"
+                        MinHeight="29"
+                        Margin="0,0,252,0"
+                        VerticalAlignment="Center">
+              <Panel Width="15" Height="15" VerticalAlignment="Center">
+                <Ellipse x:Name="OverviewRunningPulseRing"
+                         Classes="StatusPulseRing"
+                         Fill="{DynamicResource DotOnBrush}"
+                         IsVisible="{Binding IsAnimationEnabled}" />
+                <Ellipse Classes="StatusDot On" />
+              </Panel>
+              <TextBlock Text="{Binding InspectorOverviewRunningHeading, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="13"
+                         FontWeight="SemiBold"
+                         Foreground="{DynamicResource InkBrush}"
+                         VerticalAlignment="Center" />
+            </StackPanel>
+
+            <ItemsControl x:Name="OverviewRunningItemsControl"
+                          ItemsSource="{Binding RunningOverviewSandboxes}">
+              <ItemsControl.ItemsPanel>
+                <ItemsPanelTemplate>
+                  <WrapPanel Orientation="Horizontal" />
+                </ItemsPanelTemplate>
+              </ItemsControl.ItemsPanel>
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:InspectorSandboxOption">
+                  <Button Classes="OverviewSpecimen"
+                          Classes.Unmonitored="{Binding IsUnmonitored}"
+                          Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).OpenSandboxDetailCommand}"
+                          CommandParameter="{Binding}"
+                          ToolTip.Tip="{Binding SpecimenTooltip}">
+                    <StackPanel Spacing="0" HorizontalAlignment="Stretch">
+                      <Panel Classes="SpecimenIconHost"
+                             HorizontalAlignment="Center"
+                             VerticalAlignment="Center">
+                        <Image Source="{Binding LaunchIconBitmap}"
+                               Width="52"
+                               Height="52"
+                               Stretch="Uniform"
+                               RenderOptions.BitmapInterpolationMode="HighQuality"
+                               IsVisible="{Binding HasLaunchIcon}"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center" />
+                        <controls:SvgIcon Kind="Monitor"
+                                          IconSize="38"
+                                          StrokeThickness="1.5"
+                                          Foreground="{DynamicResource InkSecondaryBrush}"
+                                          IsVisible="{Binding HasNoLaunchIcon}"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center" />
+                      </Panel>
+                      <TextBlock Classes="SpecimenName"
+                                 Margin="0,10,0,0"
+                                 Text="{Binding Name}" />
+
+                      <!-- Quiet Lucide Micro-Metrics Strip (Zero Redundant Status Dots or Prose) -->
+                      <Panel Classes="SpecimenMetricHost">
+                        <Border Background="Transparent"
+                                HorizontalAlignment="Center"
+                                IsVisible="{Binding IsAgentUnresponsive}"
+                                ToolTip.Tip="{Binding InspectorOverviewAgentUnresponsive, Source={x:Static loc:Loc.Instance}}">
+                          <controls:SvgIcon Kind="Unplug"
+                                            IconSize="12.5"
+                                            StrokeThickness="1.75"
+                                            Foreground="{DynamicResource DotWarnBrush}"
+                                            VerticalAlignment="Center" />
+                        </Border>
+
+                        <Border Background="Transparent"
+                                HorizontalAlignment="Center"
+                                IsVisible="{Binding ShowUnmonitoredIcon}"
+                                ToolTip.Tip="{Binding InspectorOverviewMonitoringDisabled, Source={x:Static loc:Loc.Instance}}">
+                          <controls:SvgIcon Kind="EyeOff"
+                                            IconSize="12.5"
+                                            StrokeThickness="1.65"
+                                            Foreground="{DynamicResource InkMutedBrush}"
+                                            Opacity="0.72"
+                                            VerticalAlignment="Center" />
+                        </Border>
+
+                        <StackPanel Orientation="Horizontal"
+                                    HorizontalAlignment="Center"
+                                    Spacing="7"
+                                    VerticalAlignment="Center"
+                                    IsVisible="{Binding ShowMicroMetricsRow}">
+                          <Border Background="Transparent"
+                                  IsVisible="{Binding HasProcesses}"
+                                  ToolTip.Tip="{Binding ProcessCountText}">
+                            <StackPanel Orientation="Horizontal" Spacing="2.5" VerticalAlignment="Center">
+                              <controls:SvgIcon Kind="Activity"
+                                                IconSize="12"
+                                                StrokeThickness="1.7"
+                                                Foreground="{DynamicResource InkMutedBrush}"
+                                                VerticalAlignment="Center" />
+                              <TextBlock Text="{Binding ProcessCountNumberText}"
+                                         FontFamily="{StaticResource MonoFontFamily}"
+                                         FontSize="11.5"
+                                         Foreground="{DynamicResource InkMutedBrush}"
+                                         VerticalAlignment="Center" />
+                            </StackPanel>
+                          </Border>
+
+                          <Border Background="Transparent"
+                                  IsVisible="{Binding HasExtractableArtifacts}"
+                                  ToolTip.Tip="{Binding ExtractableArtifactsText}">
+                            <StackPanel Orientation="Horizontal" Spacing="2.5" VerticalAlignment="Center">
+                              <controls:SvgIcon Kind="Package"
+                                                IconSize="12"
+                                                StrokeThickness="1.75"
+                                                Foreground="{DynamicResource AccentTextBrush}"
+                                                VerticalAlignment="Center" />
+                              <TextBlock Text="{Binding ExtractableArtifactCountNumberText}"
+                                         FontFamily="{StaticResource MonoFontFamily}"
+                                         FontSize="11.5"
+                                         FontWeight="Medium"
+                                         Foreground="{DynamicResource AccentTextBrush}"
+                                         VerticalAlignment="Center" />
+                            </StackPanel>
+                          </Border>
+
+                          <Border Background="Transparent"
+                                  IsVisible="{Binding HasPersistenceAlerts}"
+                                  ToolTip.Tip="{Binding PersistenceAlertsText}">
+                            <StackPanel Orientation="Horizontal" Spacing="2.5" VerticalAlignment="Center">
+                              <controls:SvgIcon Kind="AlertTriangle"
+                                                IconSize="12"
+                                                StrokeThickness="1.75"
+                                                Foreground="{DynamicResource DotWarnBrush}"
+                                                VerticalAlignment="Center" />
+                              <TextBlock Text="{Binding PersistenceCountNumberText}"
+                                         FontFamily="{StaticResource MonoFontFamily}"
+                                         FontSize="11.5"
+                                         FontWeight="Medium"
+                                         Foreground="{DynamicResource DotWarnBrush}"
+                                         VerticalAlignment="Center" />
+                            </StackPanel>
+                          </Border>
+
+                          <Border Background="Transparent"
+                                  IsVisible="{Binding HasBlockedNetworkAlerts}"
+                                  ToolTip.Tip="{Binding BlockedNetworkAlertsText}">
+                            <StackPanel Orientation="Horizontal" Spacing="2.5" VerticalAlignment="Center">
+                              <controls:SvgIcon Kind="Ban"
+                                                IconSize="12"
+                                                StrokeThickness="1.75"
+                                                Foreground="{DynamicResource DangerBrush}"
+                                                VerticalAlignment="Center" />
+                              <TextBlock Text="{Binding BlockedNetworkCountNumberText}"
+                                         FontFamily="{StaticResource MonoFontFamily}"
+                                         FontSize="11.5"
+                                         FontWeight="Medium"
+                                         Foreground="{DynamicResource DangerBrush}"
+                                         VerticalAlignment="Center" />
+                            </StackPanel>
+                          </Border>
+                        </StackPanel>
+
+                        <StackPanel Orientation="Horizontal"
+                                    HorizontalAlignment="Center"
+                                    Spacing="4"
+                                    Opacity="0.72"
+                                    VerticalAlignment="Center"
+                                    IsVisible="{Binding ShowIdleTimeMetric}">
+                          <controls:SvgIcon Kind="Clock"
+                                            IconSize="11.5"
+                                            StrokeThickness="1.65"
+                                            Foreground="{DynamicResource InkMutedBrush}"
+                                            VerticalAlignment="Center" />
+                          <TextBlock Text="{Binding LastActiveRelativeText}"
+                                     FontSize="11.5"
+                                     Foreground="{DynamicResource InkMutedBrush}"
+                                     VerticalAlignment="Center" />
+                        </StackPanel>
+                      </Panel>
+                    </StackPanel>
+                  </Button>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </StackPanel>
+
+          <!-- HAIRLINE DIVIDER BETWEEN RUNNING & STOPPED SECTIONS -->
+          <Border Height="1"
+                  Margin="0,18,0,20"
+                  Background="{DynamicResource LineBrush}"
+                  IsVisible="{Binding ShowOverviewSectionDivider}" />
+
+          <!-- STOPPED SECTION (Quieter 42px Bare Explorer Icons, Zero Redundant Dot) -->
+          <StackPanel x:Name="OverviewStoppedSection"
+                      IsVisible="{Binding HasStoppedOverviewSandboxes}"
+                      Spacing="14">
+            <Grid MinHeight="29" Margin="0,0,252,0">
+              <TextBlock Text="{Binding InspectorOverviewStoppedHeading, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="13"
+                         FontWeight="Medium"
+                         Foreground="{DynamicResource InkMutedBrush}"
+                         VerticalAlignment="Center" />
+            </Grid>
+
+            <ItemsControl x:Name="OverviewStoppedItemsControl"
+                          ItemsSource="{Binding StoppedOverviewSandboxes}">
+              <ItemsControl.ItemsPanel>
+                <ItemsPanelTemplate>
+                  <WrapPanel Orientation="Horizontal" />
+                </ItemsPanelTemplate>
+              </ItemsControl.ItemsPanel>
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:InspectorSandboxOption">
+                  <Button Classes="OverviewSpecimen Stopped"
+                          Classes.Unmonitored="{Binding IsUnmonitored}"
+                          Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).OpenSandboxDetailCommand}"
+                          CommandParameter="{Binding}"
+                          ToolTip.Tip="{Binding SpecimenTooltip}">
+                    <StackPanel Spacing="0" HorizontalAlignment="Stretch">
+                      <Panel Classes="SpecimenIconHost"
+                             HorizontalAlignment="Center"
+                             VerticalAlignment="Center">
+                        <Image Source="{Binding LaunchIconBitmap}"
+                               Width="42"
+                               Height="42"
+                               Stretch="Uniform"
+                               RenderOptions.BitmapInterpolationMode="HighQuality"
+                               IsVisible="{Binding HasLaunchIcon}"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center" />
+                        <controls:SvgIcon Kind="Monitor"
+                                          IconSize="30"
+                                          StrokeThickness="1.5"
+                                          Foreground="{DynamicResource InkSecondaryBrush}"
+                                          IsVisible="{Binding HasNoLaunchIcon}"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center" />
+                      </Panel>
+                      <TextBlock Classes="SpecimenName"
+                                 Margin="0,9,0,0"
+                                 Text="{Binding Name}" />
+
+                      <!-- Quiet Lucide Micro-Metrics Strip -->
+                      <Panel Classes="SpecimenMetricHost">
+                        <Border Background="Transparent"
+                                HorizontalAlignment="Center"
+                                IsVisible="{Binding ShowUnmonitoredIcon}"
+                                ToolTip.Tip="{Binding InspectorOverviewMonitoringDisabled, Source={x:Static loc:Loc.Instance}}">
+                          <controls:SvgIcon Kind="EyeOff"
+                                            IconSize="12.5"
+                                            StrokeThickness="1.65"
+                                            Foreground="{DynamicResource InkMutedBrush}"
+                                            Opacity="0.72"
+                                            VerticalAlignment="Center" />
+                        </Border>
+
+                        <StackPanel Orientation="Horizontal"
+                                    HorizontalAlignment="Center"
+                                    Spacing="7"
+                                    VerticalAlignment="Center"
+                                    IsVisible="{Binding ShowMicroMetricsRow}">
+                          <Border Background="Transparent"
+                                  IsVisible="{Binding HasProcesses}"
+                                  ToolTip.Tip="{Binding ProcessCountText}">
+                            <StackPanel Orientation="Horizontal" Spacing="2.5" VerticalAlignment="Center">
+                              <controls:SvgIcon Kind="Activity"
+                                                IconSize="12"
+                                                StrokeThickness="1.7"
+                                                Foreground="{DynamicResource InkMutedBrush}"
+                                                VerticalAlignment="Center" />
+                              <TextBlock Text="{Binding ProcessCountNumberText}"
+                                         FontFamily="{StaticResource MonoFontFamily}"
+                                         FontSize="11.5"
+                                         Foreground="{DynamicResource InkMutedBrush}"
+                                         VerticalAlignment="Center" />
+                            </StackPanel>
+                          </Border>
+
+                          <Border Background="Transparent"
+                                  IsVisible="{Binding HasExtractableArtifacts}"
+                                  ToolTip.Tip="{Binding ExtractableArtifactsText}">
+                            <StackPanel Orientation="Horizontal" Spacing="2.5" VerticalAlignment="Center">
+                              <controls:SvgIcon Kind="Package"
+                                                IconSize="12"
+                                                StrokeThickness="1.75"
+                                                Foreground="{DynamicResource AccentTextBrush}"
+                                                VerticalAlignment="Center" />
+                              <TextBlock Text="{Binding ExtractableArtifactCountNumberText}"
+                                         FontFamily="{StaticResource MonoFontFamily}"
+                                         FontSize="11.5"
+                                         FontWeight="Medium"
+                                         Foreground="{DynamicResource AccentTextBrush}"
+                                         VerticalAlignment="Center" />
+                            </StackPanel>
+                          </Border>
+
+                          <Border Background="Transparent"
+                                  IsVisible="{Binding HasPersistenceAlerts}"
+                                  ToolTip.Tip="{Binding PersistenceAlertsText}">
+                            <StackPanel Orientation="Horizontal" Spacing="2.5" VerticalAlignment="Center">
+                              <controls:SvgIcon Kind="AlertTriangle"
+                                                IconSize="12"
+                                                StrokeThickness="1.75"
+                                                Foreground="{DynamicResource DotWarnBrush}"
+                                                VerticalAlignment="Center" />
+                              <TextBlock Text="{Binding PersistenceCountNumberText}"
+                                         FontFamily="{StaticResource MonoFontFamily}"
+                                         FontSize="11.5"
+                                         FontWeight="Medium"
+                                         Foreground="{DynamicResource DotWarnBrush}"
+                                         VerticalAlignment="Center" />
+                            </StackPanel>
+                          </Border>
+
+                          <Border Background="Transparent"
+                                  IsVisible="{Binding HasBlockedNetworkAlerts}"
+                                  ToolTip.Tip="{Binding BlockedNetworkAlertsText}">
+                            <StackPanel Orientation="Horizontal" Spacing="2.5" VerticalAlignment="Center">
+                              <controls:SvgIcon Kind="Ban"
+                                                IconSize="12"
+                                                StrokeThickness="1.75"
+                                                Foreground="{DynamicResource DangerBrush}"
+                                                VerticalAlignment="Center" />
+                              <TextBlock Text="{Binding BlockedNetworkCountNumberText}"
+                                         FontFamily="{StaticResource MonoFontFamily}"
+                                         FontSize="11.5"
+                                         FontWeight="Medium"
+                                         Foreground="{DynamicResource DangerBrush}"
+                                         VerticalAlignment="Center" />
+                            </StackPanel>
+                          </Border>
+                        </StackPanel>
+
+                        <StackPanel Orientation="Horizontal"
+                                    HorizontalAlignment="Center"
+                                    Spacing="4"
+                                    Opacity="0.72"
+                                    VerticalAlignment="Center"
+                                    IsVisible="{Binding ShowIdleTimeMetric}">
+                          <controls:SvgIcon Kind="Clock"
+                                            IconSize="11.5"
+                                            StrokeThickness="1.65"
+                                            Foreground="{DynamicResource InkMutedBrush}"
+                                            VerticalAlignment="Center" />
+                          <TextBlock Text="{Binding LastActiveRelativeText}"
+                                     FontSize="11.5"
+                                     Foreground="{DynamicResource InkMutedBrush}"
+                                     VerticalAlignment="Center" />
+                        </StackPanel>
+                      </Panel>
+                    </StackPanel>
+                  </Button>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </StackPanel>
+        </StackPanel>
+      </Panel>
+    </ScrollViewer>
+
+    <!-- LEVEL 2: EXISTING SINGLE-SANDBOX DETAIL WORKSPACE (Preserved 100% + Back Button & Icon Dropdown) -->
+    <Grid x:Name="InspectorDetailStage"
+          IsVisible="{Binding ShowDetailStage}"
+          RowDefinitions="Auto,Auto,*"
           VerticalAlignment="Stretch"
           HorizontalAlignment="Stretch">
-      <!-- FULL-WIDTH TOP BAR (ABOVE WORKSPACE + DETAIL DRAWER SPLIT): SANDBOX SELECTOR + STATUS + FORENSIC ACTIONS -->
+      <!-- FULL-WIDTH TOP BAR (ABOVE WORKSPACE + DETAIL DRAWER SPLIT): BACK + SANDBOX SELECTOR + STATUS + FORENSIC ACTIONS -->
       <Border Grid.Row="0"
               Padding="24,14,24,10"
               BorderBrush="{DynamicResource LineBrush}"
               BorderThickness="0,0,0,1">
         <Grid>
           <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="10*" MinWidth="150" MaxWidth="260" />
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="10*" MinWidth="116" MaxWidth="260" />
             <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="*" />
             <ColumnDefinition Width="Auto" />
           </Grid.ColumnDefinitions>
+          <Button x:Name="InspectorBackToOverviewButton"
+                  Grid.Column="0"
+                  Classes="IconBtn Bordered"
+                  Width="29"
+                  Height="29"
+                  Margin="0,0,6,0"
+                  VerticalAlignment="Center"
+                  Command="{Binding ReturnToOverviewCommand}"
+                  ToolTip.Tip="{Binding InspectorBackToOverviewTooltip, Source={x:Static loc:Loc.Instance}}">
+            <controls:SvgIcon Kind="ChevronLeft" IconSize="15" />
+          </Button>
           <ComboBox x:Name="InspectorSandboxComboBox"
-                    Grid.Column="0"
+                    Grid.Column="1"
                     Classes="SelectField"
                     HorizontalAlignment="Stretch"
-                    MinWidth="150"
+                    MinWidth="116"
                     MaxWidth="260"
                     IsEnabled="{Binding HasSandboxes}"
                     PlaceholderText="{Binding InspectorSandboxPlaceholder, Source={x:Static loc:Loc.Instance}}"
@@ -65,15 +536,36 @@
                     SelectedItem="{Binding SelectedSandbox}">
             <ComboBox.ItemTemplate>
               <DataTemplate x:DataType="vm:InspectorSandboxOption">
-                <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
+                <Grid ColumnDefinitions="Auto,*" ColumnSpacing="7" VerticalAlignment="Center">
+                  <Panel Grid.Column="0" Width="16" Height="16" VerticalAlignment="Center">
+                    <Image Source="{Binding LaunchIconBitmap}"
+                           Width="16"
+                           Height="16"
+                           Stretch="Uniform"
+                           RenderOptions.BitmapInterpolationMode="HighQuality"
+                           IsVisible="{Binding HasLaunchIcon}"
+                           HorizontalAlignment="Center"
+                           VerticalAlignment="Center" />
+                    <controls:SvgIcon Kind="Monitor"
+                                      IconSize="14"
+                                      Foreground="{DynamicResource InkMutedBrush}"
+                                      IsVisible="{Binding HasNoLaunchIcon}"
+                                      HorizontalAlignment="Center"
+                                      VerticalAlignment="Center" />
+                  </Panel>
+                  <TextBlock Grid.Column="1"
+                             Text="{Binding Name}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                </Grid>
               </DataTemplate>
             </ComboBox.ItemTemplate>
           </ComboBox>
 
-          <StackPanel Grid.Column="1"
+          <StackPanel Grid.Column="2"
                       Orientation="Horizontal"
-                      Spacing="7"
-                      Margin="12,0,0,0"
+                      Spacing="6"
+                      Margin="10,0,0,0"
                       VerticalAlignment="Center"
                       IsVisible="{Binding HasSelectedSandbox}">
             <Ellipse Classes="StatusDot"
@@ -101,7 +593,7 @@
             </Button>
           </StackPanel>
 
-          <StackPanel Grid.Column="3"
+          <StackPanel Grid.Column="4"
                       Orientation="Horizontal"
                       Spacing="8"
                       VerticalAlignment="Center">
@@ -217,52 +709,11 @@
         </Border>
       </StackPanel>
 
-      <!-- MAIN STAGE: EMPTY SANDBOXES STATE OR WORKSPACE + RIGHT DETAIL DRAWER SPLIT -->
+      <!-- MAIN STAGE: WORKSPACE + RIGHT DETAIL DRAWER SPLIT -->
       <Panel Grid.Row="2">
-        <!-- EMPTY STATE WHEN NO SANDBOXES EXIST -->
-        <StackPanel x:Name="InspectorEmptySandboxesState"
-                    IsVisible="{Binding HasNoSandboxes}"
-                    HorizontalAlignment="Center"
-                    VerticalAlignment="Center"
-                    Spacing="12"
-                    MaxWidth="460"
-                    Margin="24">
-          <Border Width="44"
-                  Height="44"
-                  CornerRadius="22"
-                  Background="{DynamicResource SubtleBgBrush}"
-                  BorderBrush="{DynamicResource LineBrush}"
-                  BorderThickness="1"
-                  HorizontalAlignment="Center">
-            <controls:SvgIcon Kind="Search"
-                              IconSize="20"
-                              Foreground="{DynamicResource InkMutedBrush}"
-                              HorizontalAlignment="Center"
-                              VerticalAlignment="Center" />
-          </Border>
-          <TextBlock Text="{Binding InspectorEmptySandboxesTitle, Source={x:Static loc:Loc.Instance}}"
-                     FontSize="15.5"
-                     FontWeight="SemiBold"
-                     Foreground="{DynamicResource InkBrush}"
-                     HorizontalAlignment="Center"
-                     TextAlignment="Center" />
-          <TextBlock Text="{Binding InspectorEmptySandboxesDesc, Source={x:Static loc:Loc.Instance}}"
-                     FontSize="13"
-                     Foreground="{DynamicResource InkSecondaryBrush}"
-                     TextWrapping="Wrap"
-                     HorizontalAlignment="Center"
-                     TextAlignment="Center" />
-          <Button x:Name="InspectorEmptyGoHomeButton"
-                  Classes="BtnSecondary"
-                  Margin="0,4,0,0"
-                  HorizontalAlignment="Center"
-                  Command="{Binding GoToHomeCommand}"
-                  Content="{Binding InspectorEmptySandboxesAction, Source={x:Static loc:Loc.Instance}}" />
-        </StackPanel>
-
         <!-- ACTIVE WORKSPACE + RIGHT DETAIL DRAWER SPLIT -->
         <Grid x:Name="InspectorActiveWorkspace"
-              IsVisible="{Binding HasSandboxes}"
+              IsVisible="{Binding ShowDetailStage}"
               ColumnDefinitions="*,Auto">
           <!-- LEFT: TABS + STAGE + PAGINATION -->
           <Grid Grid.Column="0" RowDefinitions="Auto,*,Auto">
@@ -304,7 +755,7 @@
               <!-- TAB 1: BEHAVIOR GRAPH -->
               <Panel IsVisible="{Binding IsTabGraph}">
                 <appControls:BehaviorGraphCanvas x:Name="BehaviorGraphControl"
-                                              IsVisible="{Binding IsTabGraph}"
+                                              IsVisible="{Binding IsGraphCanvasVisible}"
                                               Graph="{Binding GraphModel}"
                                               SelectedNodeId="{Binding SelectedGraphNodeId}"
                                               EnableAnimations="{Binding IsAnimationEnabled}"

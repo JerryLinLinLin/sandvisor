@@ -68,37 +68,332 @@ public enum InspectorFilterFieldKind
 
 public sealed partial class InspectorSandboxOption : ObservableObject
 {
+    private string? _lastEmittedRelativeTimeText;
+
     public InspectorSandboxOption(
         string sandboxId,
         string name,
         bool isRunning,
         bool canOfflineScan,
-        GuestAgentHealth agentHealth = GuestAgentHealth.Healthy)
+        GuestAgentHealth agentHealth = GuestAgentHealth.Healthy,
+        string? templateName = null,
+        string? launchTargetPath = null,
+        bool launchTargetIsDirectory = false,
+        DateTimeOffset? lastUsedAtUtc = null,
+        bool isMonitoringEnabled = true)
     {
         SandboxId = sandboxId;
         Name = name;
         IsRunning = isRunning;
         CanOfflineScan = canOfflineScan;
         AgentHealth = agentHealth;
+        TemplateName = templateName ?? string.Empty;
+        LaunchTargetPath = string.IsNullOrWhiteSpace(launchTargetPath) ? null : launchTargetPath.Trim();
+        LaunchTargetIsDirectory = launchTargetIsDirectory;
+        LastUsedAtUtc = lastUsedAtUtc ?? DateTimeOffset.UtcNow;
+        IsMonitoringEnabled = isMonitoringEnabled;
+        _lastEmittedRelativeTimeText = LastActiveRelativeText;
     }
 
     public string SandboxId { get; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
     public partial string Name { get; set; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsAgentUnresponsive))]
+    [NotifyPropertyChangedFor(nameof(ShowUnmonitoredIcon))]
+    [NotifyPropertyChangedFor(nameof(ShowMicroMetricsRow))]
+    [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
+    [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
     public partial bool IsRunning { get; set; }
 
     [ObservableProperty]
     public partial bool CanOfflineScan { get; set; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsAgentUnresponsive))]
+    [NotifyPropertyChangedFor(nameof(ShowUnmonitoredIcon))]
+    [NotifyPropertyChangedFor(nameof(ShowMicroMetricsRow))]
+    [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
+    [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
     public partial GuestAgentHealth AgentHealth { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
+    public partial string TemplateName { get; set; }
+
+    [ObservableProperty]
+    public partial string? LaunchTargetPath { get; set; }
+
+    [ObservableProperty]
+    public partial bool LaunchTargetIsDirectory { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(EffectiveActivityUtc))]
+    [NotifyPropertyChangedFor(nameof(LastActiveRelativeText))]
+    [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
+    [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
+    public partial DateTimeOffset LastUsedAtUtc { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsUnmonitored))]
+    [NotifyPropertyChangedFor(nameof(ShowUnmonitoredIcon))]
+    [NotifyPropertyChangedFor(nameof(ShowMicroMetricsRow))]
+    [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
+    [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
+    public partial bool IsMonitoringEnabled { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasProcesses))]
+    [NotifyPropertyChangedFor(nameof(HasAnyMicroMetrics))]
+    [NotifyPropertyChangedFor(nameof(ShowMicroMetricsRow))]
+    [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
+    [NotifyPropertyChangedFor(nameof(ProcessCountNumberText))]
+    [NotifyPropertyChangedFor(nameof(ProcessCountText))]
+    [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
+    public partial int ProcessCount { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasExtractableArtifacts))]
+    [NotifyPropertyChangedFor(nameof(HasAnyMicroMetrics))]
+    [NotifyPropertyChangedFor(nameof(ShowMicroMetricsRow))]
+    [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
+    [NotifyPropertyChangedFor(nameof(ExtractableArtifactCountNumberText))]
+    [NotifyPropertyChangedFor(nameof(ExtractableArtifactsText))]
+    [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
+    public partial int ExtractableArtifactCount { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasPersistenceAlerts))]
+    [NotifyPropertyChangedFor(nameof(HasAnyMicroMetrics))]
+    [NotifyPropertyChangedFor(nameof(ShowMicroMetricsRow))]
+    [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
+    [NotifyPropertyChangedFor(nameof(PersistenceCountNumberText))]
+    [NotifyPropertyChangedFor(nameof(PersistenceAlertsText))]
+    [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
+    public partial int PersistenceCount { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasBlockedNetworkAlerts))]
+    [NotifyPropertyChangedFor(nameof(HasAnyMicroMetrics))]
+    [NotifyPropertyChangedFor(nameof(ShowMicroMetricsRow))]
+    [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
+    [NotifyPropertyChangedFor(nameof(BlockedNetworkCountNumberText))]
+    [NotifyPropertyChangedFor(nameof(BlockedNetworkAlertsText))]
+    [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
+    public partial int BlockedNetworkCount { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(EffectiveActivityUtc))]
+    [NotifyPropertyChangedFor(nameof(LastActiveRelativeText))]
+    [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
+    [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
+    public partial DateTimeOffset? LastEventUtc { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasLaunchIcon))]
+    [NotifyPropertyChangedFor(nameof(HasNoLaunchIcon))]
+    public partial Bitmap? LaunchIconBitmap { get; set; }
+
+    public bool HasLaunchIcon => LaunchIconBitmap is not null;
+
+    public bool HasNoLaunchIcon => LaunchIconBitmap is null;
+
+    public bool IsAgentUnresponsive => IsRunning && AgentHealth == GuestAgentHealth.Unresponsive;
+
+    public bool IsUnmonitored => !IsMonitoringEnabled;
+
+    public bool HasProcesses => ProcessCount > 0;
+
+    public bool HasExtractableArtifacts => ExtractableArtifactCount > 0;
+
+    public bool HasPersistenceAlerts => PersistenceCount > 0;
+
+    public bool HasBlockedNetworkAlerts => BlockedNetworkCount > 0;
+
+    public bool HasAnyMicroMetrics => ProcessCount > 0
+        || ExtractableArtifactCount > 0
+        || PersistenceCount > 0
+        || BlockedNetworkCount > 0;
+
+    public bool ShowUnmonitoredIcon => !IsAgentUnresponsive && !IsMonitoringEnabled;
+
+    public bool ShowMicroMetricsRow => !IsAgentUnresponsive && IsMonitoringEnabled && HasAnyMicroMetrics;
+
+    public bool ShowIdleTimeMetric => !IsAgentUnresponsive
+        && IsMonitoringEnabled
+        && !HasAnyMicroMetrics
+        && !string.IsNullOrEmpty(LastActiveRelativeText);
+
+    public DateTimeOffset EffectiveActivityUtc => LastEventUtc.HasValue && LastEventUtc.Value > LastUsedAtUtc
+        ? LastEventUtc.Value
+        : LastUsedAtUtc;
+
+    public string ProcessCountNumberText => FormatCompactMetricCount(ProcessCount);
+
+    public string ExtractableArtifactCountNumberText => FormatCompactMetricCount(ExtractableArtifactCount);
+
+    public string PersistenceCountNumberText => FormatCompactMetricCount(PersistenceCount);
+
+    public string BlockedNetworkCountNumberText => FormatCompactMetricCount(BlockedNetworkCount);
+
+    public string ProcessCountText => Loc.FormatApp("Inspector.OverviewProcessesFormat", ProcessCount);
+
+    public string ExtractableArtifactsText => Loc.FormatApp("Inspector.OverviewArtifactsFormat", ExtractableArtifactCount);
+
+    public string PersistenceAlertsText => Loc.FormatApp("Inspector.OverviewPersistenceFormat", PersistenceCount);
+
+    public string BlockedNetworkAlertsText => Loc.FormatApp("Inspector.OverviewBlockedFormat", BlockedNetworkCount);
+
+    public string LastActiveRelativeText => FormatRelativeActivityTime(EffectiveActivityUtc);
+
+    public string SpecimenTooltip
+    {
+        get
+        {
+            List<string> details = [];
+            if (!string.IsNullOrWhiteSpace(TemplateName))
+            {
+                details.Add(TemplateName);
+            }
+
+            if (IsAgentUnresponsive)
+            {
+                details.Add(Loc.Instance.InspectorOverviewAgentUnresponsive);
+            }
+            else if (!IsMonitoringEnabled)
+            {
+                details.Add(Loc.Instance.InspectorOverviewMonitoringDisabled);
+            }
+            else
+            {
+                if (ProcessCount > 0)
+                {
+                    details.Add(ProcessCountText);
+                }
+
+                if (ExtractableArtifactCount > 0)
+                {
+                    details.Add(ExtractableArtifactsText);
+                }
+
+                if (PersistenceCount > 0)
+                {
+                    details.Add(PersistenceAlertsText);
+                }
+
+                if (BlockedNetworkCount > 0)
+                {
+                    details.Add(BlockedNetworkAlertsText);
+                }
+            }
+
+            string timeText = LastActiveRelativeText;
+            if (!string.IsNullOrEmpty(timeText))
+            {
+                details.Add(timeText);
+            }
+
+            return details.Count > 0
+                ? $"{Name}\n{string.Join(", ", details)}"
+                : Name;
+        }
+    }
+
+    public void RefreshRelativeTimeIfChanged()
+    {
+        string current = LastActiveRelativeText;
+        if (!string.Equals(_lastEmittedRelativeTimeText, current, StringComparison.Ordinal))
+        {
+            _lastEmittedRelativeTimeText = current;
+            OnPropertyChanged(nameof(LastActiveRelativeText));
+            OnPropertyChanged(nameof(ShowIdleTimeMetric));
+            OnPropertyChanged(nameof(SpecimenTooltip));
+        }
+    }
+
+    partial void OnLastUsedAtUtcChanged(DateTimeOffset value)
+    {
+        _lastEmittedRelativeTimeText = LastActiveRelativeText;
+    }
+
+    partial void OnLastEventUtcChanged(DateTimeOffset? value)
+    {
+        _lastEmittedRelativeTimeText = LastActiveRelativeText;
+    }
+
+    public void RefreshLocalizedText()
+    {
+        _lastEmittedRelativeTimeText = LastActiveRelativeText;
+        OnPropertyChanged(nameof(ProcessCountText));
+        OnPropertyChanged(nameof(ExtractableArtifactsText));
+        OnPropertyChanged(nameof(PersistenceAlertsText));
+        OnPropertyChanged(nameof(BlockedNetworkAlertsText));
+        OnPropertyChanged(nameof(LastActiveRelativeText));
+        OnPropertyChanged(nameof(SpecimenTooltip));
+    }
 
     public override string ToString()
     {
         return Name;
+    }
+
+    private static string FormatCompactMetricCount(int count)
+    {
+        if (count < 1000)
+        {
+            return count.ToString(CultureInfo.InvariantCulture);
+        }
+
+        if (count < 10_000)
+        {
+            return $"{(count / 1000.0).ToString("0.#", CultureInfo.InvariantCulture)}k";
+        }
+
+        return $"{(count / 1000).ToString(CultureInfo.InvariantCulture)}k";
+    }
+
+    private static string FormatRelativeActivityTime(DateTimeOffset timestampUtc)
+    {
+        if (timestampUtc <= DateTimeOffset.MinValue.AddDays(1))
+        {
+            return string.Empty;
+        }
+
+        DateTimeOffset now = DateTimeOffset.Now;
+        DateTimeOffset local = timestampUtc.ToLocalTime();
+        TimeSpan elapsed = now - local;
+
+        if (elapsed.TotalSeconds < 60)
+        {
+            return Loc.Instance.InspectorOverviewTimeJustNow;
+        }
+
+        if (elapsed.TotalMinutes < 60)
+        {
+            int mins = Math.Max(1, (int)elapsed.TotalMinutes);
+            return Loc.FormatApp("Inspector.OverviewTimeMinutesAgoFormat", mins);
+        }
+
+        if (local.Date == now.Date)
+        {
+            return Loc.FormatApp(
+                "Inspector.OverviewTimeTodayFormat",
+                local.ToString("HH:mm", CultureInfo.InvariantCulture));
+        }
+
+        if (local.Date == now.Date.AddDays(-1))
+        {
+            return Loc.FormatApp(
+                "Inspector.OverviewTimeYesterdayFormat",
+                local.ToString("HH:mm", CultureInfo.InvariantCulture));
+        }
+
+        return local.Year == now.Year
+            ? local.ToString("MM-dd", CultureInfo.InvariantCulture)
+            : local.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
     }
 }
 

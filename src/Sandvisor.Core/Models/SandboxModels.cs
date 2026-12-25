@@ -328,7 +328,9 @@ public sealed record SandboxProfile(
     DateTimeOffset LastUsedAtUtc,
     bool? EnableBehaviorMonitoring = null,
     string? OwnerSid = null,
-    long? FileSizeBytes = null);
+    long? FileSizeBytes = null,
+    string? LaunchTargetPath = null,
+    bool? LaunchTargetIsDirectory = null);
 
 public sealed record GuestLaunchDescriptor(
     string? ExecutablePath = null,
@@ -368,7 +370,9 @@ public sealed record RunningSandboxInfo(
     string? GuestUserProfilePath = null,
     IReadOnlyList<string>? CopiedGuestPaths = null,
     int ActiveExecCount = 0,
-    DeviceRedirectionSettings? EffectiveRedirection = null);
+    DeviceRedirectionSettings? EffectiveRedirection = null,
+    string? LaunchTargetPath = null,
+    bool? LaunchTargetIsDirectory = null);
 
 public sealed record WarmStandbyStatus(
     bool Enabled,
