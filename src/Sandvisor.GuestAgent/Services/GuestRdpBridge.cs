@@ -2,14 +2,46 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using Microsoft.Extensions.Logging;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 
 namespace Sandvisor.GuestAgent.Services;
 
-public sealed class GuestRdpBridge : IAsyncDisposable
+public sealed partial class GuestRdpBridge : IAsyncDisposable
 {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MibTcpRowOwnerPid
+    {
+        public uint State;
+        public uint LocalAddr;
+        public uint LocalPort;
+        public uint RemoteAddr;
+        public uint RemotePort;
+        public uint OwningPid;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private unsafe struct MibTcp6RowOwnerPid
+    {
+        public fixed byte LocalAddr[16];
+        public uint LocalScopeId;
+        public uint LocalPort;
+        public fixed byte RemoteAddr[16];
+        public uint RemoteScopeId;
+        public uint RemotePort;
+        public uint State;
+        public uint OwningPid;
+    }
+
+    private const uint AfInet = 2u;
+    private const uint AfInet6 = 23u;
+    private const uint TcpTableOwnerPidListener = 3u;
+    private const uint MibTcpStateListen = 2u;
+    private const uint ErrorSuccess = 0u;
+    private const uint ErrorInsufficientBuffer = 122u;
+    private const uint MaxTcpTableBufferBytes = 16u * 1024u * 1024u;
     private sealed class OwnedTcpClientStream : Stream
     {
         private readonly TcpClient _client;
@@ -174,6 +206,213 @@ public sealed class GuestRdpBridge : IAsyncDisposable
 
         var listener = new TcpListener(IPAddress.Loopback, listenPort);
         return new GuestRdpBridge(listener, targetPort, ownsListener: true, logger: logger);
+    }
+
+    /// <summary>
+    /// Queries the kernel TCP listener table via <c>GetExtendedTcpTable</c> without opening any
+    /// sockets, returning <see langword="true"/> when a listener accepts IPv4 loopback connections
+    /// on <paramref name="targetPort"/> (<c>0.0.0.0</c>, <c>127.0.0.1</c>, or dual-stack <c>[::]</c>).
+    /// </summary>
+    internal static unsafe bool IsPortListening(int targetPort)
+    {
+        if (!OperatingSystem.IsWindows() || targetPort <= 0 || targetPort > ushort.MaxValue)
+        {
+            return false;
+        }
+
+        if (sizeof(MibTcpRowOwnerPid) != 24 || sizeof(MibTcp6RowOwnerPid) != 56)
+        {
+            return false;
+        }
+
+        return IsIpv4PortListening(targetPort) || IsIpv6WildcardPortListening(targetPort);
+    }
+
+    private static unsafe bool IsIpv4PortListening(int targetPort)
+    {
+        byte[]? table = QueryTcpListenerTable(AfInet);
+        if (table is null || table.Length < sizeof(uint))
+        {
+            return false;
+        }
+
+        fixed (byte* bufferPtr = table)
+        {
+            uint rowCount = *(uint*)bufferPtr;
+            int maxRows = (table.Length - sizeof(uint)) / sizeof(MibTcpRowOwnerPid);
+            int count = (int)Math.Min(rowCount, (uint)maxRows);
+            MibTcpRowOwnerPid* rows = (MibTcpRowOwnerPid*)(bufferPtr + sizeof(uint));
+
+            for (int i = 0; i < count; i++)
+            {
+                MibTcpRowOwnerPid row = rows[i];
+                if (row.State != MibTcpStateListen)
+                {
+                    continue;
+                }
+
+                if (DecodeNetworkOrderPort(row.LocalPort) != targetPort)
+                {
+                    continue;
+                }
+
+                // LocalAddr is stored in network byte order in the low 4 bytes:
+                // 0.0.0.0 -> 0x00000000; 127.0.0.1 -> bytes [127, 0, 0, 1] -> 0x0100007F on little-endian.
+                if (row.LocalAddr == 0u || IsIpv4LoopbackNetworkOrder(row.LocalAddr))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static unsafe bool IsIpv6WildcardPortListening(int targetPort)
+    {
+        byte[]? table = QueryTcpListenerTable(AfInet6);
+        if (table is null || table.Length < sizeof(uint))
+        {
+            return false;
+        }
+
+        fixed (byte* bufferPtr = table)
+        {
+            uint rowCount = *(uint*)bufferPtr;
+            int maxRows = (table.Length - sizeof(uint)) / sizeof(MibTcp6RowOwnerPid);
+            int count = (int)Math.Min(rowCount, (uint)maxRows);
+            MibTcp6RowOwnerPid* rows = (MibTcp6RowOwnerPid*)(bufferPtr + sizeof(uint));
+
+            for (int i = 0; i < count; i++)
+            {
+                MibTcp6RowOwnerPid* row = &rows[i];
+                if (row->State != MibTcpStateListen)
+                {
+                    continue;
+                }
+
+                if (DecodeNetworkOrderPort(row->LocalPort) != targetPort)
+                {
+                    continue;
+                }
+
+                // Accept all-zero dual-stack wildcard (::) and IPv4-mapped 0.0.0.0/127.0.0.1;
+                // explicitly reject pure IPv6 loopback (::1) because GuestRdpBridge dials IPv4 127.0.0.1.
+                ReadOnlySpan<byte> addr = new(row->LocalAddr, 16);
+                if (IsAllZeroIpv6(addr) || IsIpv4MappedWildcardOrLoopback(addr))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static unsafe byte[]? QueryTcpListenerTable(uint addressFamily)
+    {
+        uint bufferSize = 0;
+        uint status = NativeMethods.GetExtendedTcpTable(
+            tcpTable: null,
+            ref bufferSize,
+            sort: false,
+            addressFamily,
+            TcpTableOwnerPidListener,
+            reserved: 0u);
+
+        if (status != ErrorInsufficientBuffer || bufferSize < sizeof(uint) || bufferSize > MaxTcpTableBufferBytes)
+        {
+            return null;
+        }
+
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            byte[] buffer = new byte[bufferSize];
+            uint size = bufferSize;
+            fixed (byte* ptr = buffer)
+            {
+                status = NativeMethods.GetExtendedTcpTable(
+                    ptr,
+                    ref size,
+                    sort: false,
+                    addressFamily,
+                    TcpTableOwnerPidListener,
+                    reserved: 0u);
+            }
+
+            if (status == ErrorSuccess)
+            {
+                return buffer;
+            }
+
+            if (status != ErrorInsufficientBuffer || size < sizeof(uint) || size > MaxTcpTableBufferBytes)
+            {
+                return null;
+            }
+
+            bufferSize = size;
+        }
+
+        return null;
+    }
+
+    private static int DecodeNetworkOrderPort(uint rawPort) =>
+        ((int)(rawPort & 0xFFu) << 8) | (int)((rawPort >> 8) & 0xFFu);
+
+    private static bool IsIpv4LoopbackNetworkOrder(uint networkOrderAddr) =>
+        (networkOrderAddr & 0xFFu) == 127u
+        && ((networkOrderAddr >> 8) & 0xFFu) == 0u
+        && ((networkOrderAddr >> 16) & 0xFFu) == 0u
+        && ((networkOrderAddr >> 24) & 0xFFu) == 1u;
+
+    private static bool IsAllZeroIpv6(ReadOnlySpan<byte> addr)
+    {
+        for (int i = 0; i < addr.Length; i++)
+        {
+            if (addr[i] != 0)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsIpv4MappedWildcardOrLoopback(ReadOnlySpan<byte> addr)
+    {
+        if (addr.Length != 16)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < 10; i++)
+        {
+            if (addr[i] != 0)
+            {
+                return false;
+            }
+        }
+
+        if (addr[10] != 0xFF || addr[11] != 0xFF)
+        {
+            return false;
+        }
+
+        return (addr[12] == 0 && addr[13] == 0 && addr[14] == 0 && addr[15] == 0)
+            || (addr[12] == 127 && addr[13] == 0 && addr[14] == 0 && addr[15] == 1);
+    }
+
+    private static unsafe partial class NativeMethods
+    {
+        [LibraryImport("iphlpapi.dll", EntryPoint = "GetExtendedTcpTable")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        internal static partial uint GetExtendedTcpTable(
+            void* tcpTable,
+            ref uint size,
+            [MarshalAs(UnmanagedType.Bool)] bool sort,
+            uint ipVersion,
+            uint tableClass,
+            uint reserved);
     }
 
     public void Start()

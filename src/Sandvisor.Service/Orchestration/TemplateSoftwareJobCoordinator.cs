@@ -306,7 +306,8 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
         ActivityLogStore? activityLog,
         ILogger logger,
         CancellationToken orchestratorToken,
-        ITemplateSoftwareExecutionDriver? executionDriver = null)
+        ITemplateSoftwareExecutionDriver? executionDriver = null,
+        GuestSessionPrimer? sessionPrimer = null)
     {
         _configStore = configStore;
         _runtime = runtime;
@@ -319,6 +320,7 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
             configStore,
             runtime,
             guestControlClient,
+            sessionPrimer ?? new GuestSessionPrimer(runtime, guestControlClient, logger),
             logger);
     }
 
@@ -1441,12 +1443,13 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
             SandvisorConfigStore configStore,
             SandboxRuntimeCoordinator runtime,
             GuestControlClient guestControl,
+            GuestSessionPrimer sessionPrimer,
             ILogger logger)
         {
             _configStore = configStore;
             _runtime = runtime;
             _guestControl = guestControl;
-            _sessionPrimer = new GuestSessionPrimer(runtime, guestControl, logger);
+            _sessionPrimer = sessionPrimer;
             _logger = logger;
         }
 

@@ -25,7 +25,8 @@ internal readonly record struct GuestAgentIdentity(
     string? GuestUserProfilePath = null,
     bool SupportsExecStream = false,
     bool SupportsGuiAutomation = false,
-    bool? HasInteractiveUserSession = null);
+    bool? HasInteractiveUserSession = null,
+    bool? RdpListenerReady = null);
 
 internal sealed class GuestControlErrorException : InvalidOperationException
 {
@@ -358,6 +359,43 @@ internal sealed partial class GuestControlClient
         {
             return false;
         }
+    }
+
+    internal async Task<bool> WaitForRdpListenerReadyAsync(
+        Guid runtimeVmId,
+        TimeSpan timeout,
+        Func<bool>? shouldAbort = null,
+        CancellationToken cancellationToken = default)
+    {
+        TimeSpan pollDelay = TimeSpan.FromMilliseconds(250);
+        long startedAt = Stopwatch.GetTimestamp();
+        while (Stopwatch.GetElapsedTime(startedAt) < timeout)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (shouldAbort is not null && shouldAbort())
+            {
+                return false;
+            }
+
+            GuestAgentIdentity identity = await PingIdentityAsync(runtimeVmId, cancellationToken).ConfigureAwait(false);
+            if (identity.Ready)
+            {
+                if (identity.RdpListenerReady == true)
+                {
+                    return true;
+                }
+
+                // Older GuestAgent without RdpListenerReady probe support: stop polling immediately.
+                if (identity.RdpListenerReady is null)
+                {
+                    return false;
+                }
+            }
+
+            await Task.Delay(pollDelay, cancellationToken).ConfigureAwait(false);
+        }
+
+        return false;
     }
 
     public async Task<bool> WaitForGuestAgentReadyAsync(
@@ -850,7 +888,8 @@ internal sealed partial class GuestControlClient
                 response.GuestUserProfilePath,
                 response.SupportsExecStream == true,
                 response.SupportsGuiAutomation == true,
-                response.HasInteractiveUserSession);
+                response.HasInteractiveUserSession,
+                response.RdpListenerReady);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {

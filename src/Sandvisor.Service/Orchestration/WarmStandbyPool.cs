@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
@@ -45,8 +46,9 @@ public sealed class ActiveVmHandle
         byte[]? guestSessionKey = null,
         string? guestAgentInstanceId = null,
         bool guestAgentUpToDate = false,
-        bool clipboardPolicyCleared = false,
-        string? guestUserProfilePath = null)
+        bool? configuredClipboardRestricted = null,
+        string? guestUserProfilePath = null,
+        string? primedByUserSid = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(computeSystemId);
         ArgumentNullException.ThrowIfNull(systemHandle);
@@ -84,11 +86,13 @@ public sealed class ActiveVmHandle
         GuestSessionKey = guestSessionKey;
         GuestAgentInstanceId = string.IsNullOrWhiteSpace(guestAgentInstanceId) ? null : guestAgentInstanceId.Trim();
         GuestAgentUpToDate = guestAgentUpToDate;
-        ClipboardPolicyCleared = clipboardPolicyCleared;
+        ConfiguredClipboardRestricted = configuredClipboardRestricted;
         GuestUserProfilePath = string.IsNullOrWhiteSpace(guestUserProfilePath) ? null : guestUserProfilePath.Trim();
+        _primedByUserSid = string.IsNullOrWhiteSpace(primedByUserSid) ? null : primedByUserSid.Trim();
     }
 
     private string _templateName;
+    private string? _primedByUserSid;
 
     public string ComputeSystemId { get; }
 
@@ -152,9 +156,15 @@ public sealed class ActiveVmHandle
 
     public bool GuestAgentUpToDate { get; }
 
-    public bool ClipboardPolicyCleared { get; }
+    public bool? ConfiguredClipboardRestricted { get; }
 
     public string? GuestUserProfilePath { get; }
+
+    public string? PrimedByUserSid
+    {
+        get => Volatile.Read(ref _primedByUserSid);
+        internal set => Volatile.Write(ref _primedByUserSid, string.IsNullOrWhiteSpace(value) ? null : value.Trim());
+    }
 }
 
 public sealed partial class WarmStandbyPool : IAsyncDisposable
@@ -189,6 +199,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         internal bool HasReservation => ReadyEntry is not null || AdoptionRequest is not null;
     }
 
+    private readonly record struct StandbyPrimeOutcome(string? PrimedByUserSid, bool TaintedVm);
+
     internal readonly record struct AdoptedVmHandoff(ActiveVmHandle Handle, bool IsPaused);
 
     internal sealed class StandbyEntry
@@ -214,7 +226,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             GpuMode gpuMode,
             int? processorCount,
             int? memoryLimitMb,
-            string? expectedGpuDriverCacheHash)
+            string? expectedGpuDriverCacheHash,
+            string? callerSid = null)
         {
             TemplateId = templateId;
             NetworkMode = networkMode;
@@ -222,6 +235,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             ProcessorCount = processorCount;
             MemoryLimitMb = memoryLimitMb;
             ExpectedGpuDriverCacheHash = expectedGpuDriverCacheHash;
+            CallerSid = string.IsNullOrWhiteSpace(callerSid) ? null : callerSid.Trim();
             Completion = new TaskCompletionSource<AdoptedVmHandoff?>(TaskCreationOptions.RunContinuationsAsynchronously);
         }
 
@@ -237,6 +251,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
         public string? ExpectedGpuDriverCacheHash { get; }
 
+        public string? CallerSid { get; }
+
         public TaskCompletionSource<AdoptedVmHandoff?> Completion { get; }
     }
 
@@ -245,6 +261,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         private static readonly object s_closedAdopter = new();
 
         private object? _adopter;
+        private string? _primingUserSid;
         private int _deferredForSystemSleep;
 
         public InFlightReplenish(
@@ -291,6 +308,12 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
         public bool HasAdopter => Volatile.Read(ref _adopter) is AdoptionRequest;
 
+        public string? PrimingUserSid
+        {
+            get => Volatile.Read(ref _primingUserSid);
+            set => Volatile.Write(ref _primingUserSid, string.IsNullOrWhiteSpace(value) ? null : value.Trim());
+        }
+
         public bool IsDeferredForSystemSleep => Volatile.Read(ref _deferredForSystemSleep) != 0;
 
         public void MarkDeferredForSystemSleep() => Volatile.Write(ref _deferredForSystemSleep, 1);
@@ -320,17 +343,28 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         }
     }
 
+    internal const long MinHostMemoryBytesForStandbySessionPrime = 12L * 1024 * 1024 * 1024;
     private const int StandbyMemoryLimitMb = 4096;
     private const int StandbyMaxProcessors = 4;
     private const int MaxStatusErrorLength = 240;
+    private const int MaxObservedInteractiveUsers = 64;
+    private const int StandbySessionPrimeTimeoutMs = 20_000;
+    // Allow userinit.exe -> rdpinit.exe -> rdpshell.exe enough time after OnLoginCompleted (ID=21)
+    // to finish RAIL virtual-channel initialization before disconnecting. Disconnecting too early
+    // (~1s) hits rdpinit before StartRdpShell completes, causing rdpinit to log off the session.
+    private const int StandbySessionPrimePostLoginSettleMs = 5_000;
     private const string SeedDirectoryName = "standby-seed";
     private const string SeedShareName = "standby-seed";
     private const string SeedShareAccessName = "LocalSeed";
 
     private static readonly TimeSpan s_guestReadyTimeout = TimeSpan.FromSeconds(90);
+    private static readonly TimeSpan s_standbyRdpReadyTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan s_standbyBootSettleDelay = TimeSpan.FromMilliseconds(2500);
+    private static readonly TimeSpan s_standbyPostPrimeDisconnectSettleDelay = TimeSpan.FromMilliseconds(1000);
+    private static readonly TimeSpan s_standbyBootSettleSlice = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan s_liveMemoryQueryTtl = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan s_shutdownTimeout = TimeSpan.FromSeconds(10);
-    private static readonly TimeSpan s_defaultPostClaimCooldown = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan s_defaultPostClaimCooldown = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan s_defaultPostResumeReconcileDelay = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan s_defaultGpuDriverHashCacheTtl = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan[] s_defaultRetryBackoffDelays =
@@ -351,9 +385,12 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     private readonly Lock _retryLock = new();
     private readonly Lock _gpuHashCacheLock = new();
     private readonly CancellationTokenSource _poolCts = new();
+    private readonly ConcurrentDictionary<string, byte> _observedInteractiveUserSids =
+        new(StringComparer.OrdinalIgnoreCase);
     private Func<bool> _isHostEnvironmentReady;
     private Func<bool> _isSystemSuspended;
     private ActivityLogStore? _activityLog;
+    private GuestSessionPrimer? _sessionPrimer;
 
     private StandbyEntry? _standby;
     private InFlightReplenish? _inFlightReplenish;
@@ -419,10 +456,70 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
     internal Func<GpuMode, string?>? CustomGpuDriverHashResolver { get; set; }
 
+    internal Func<long>? TotalHostMemoryBytesOverride { get; set; }
+
+    internal Func<ActiveVmHandle, string, CancellationToken, Task<bool>>? CustomStandbySessionPrimeAsync { get; set; }
+
     public IDisposable BeginForegroundColdBoot()
     {
         Interlocked.Increment(ref _activeForegroundColdBoots);
         return new ForegroundColdBootLease(this);
+    }
+
+    /// <summary>
+    /// Refreshes the post-launch replenish cooldown after a foreground launch commits so
+    /// background Warm Standby replenishment does not contend with client RAIL logon and first paint.
+    /// </summary>
+    public void RefreshPostLaunchCooldown()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        ArmPostClaimCooldown();
+        if (Volatile.Read(ref _standby) is null
+            && Volatile.Read(ref _isPreparing) == 0
+            && Volatile.Read(ref _activeForegroundColdBoots) == 0
+            && _lastKnownEnabled
+            && !IsSystemSuspended())
+        {
+            ScheduleDeferredReconcileForPostClaim();
+        }
+    }
+
+    internal void AttachSessionPrimer(GuestSessionPrimer sessionPrimer)
+    {
+        ArgumentNullException.ThrowIfNull(sessionPrimer);
+        Volatile.Write(ref _sessionPrimer, sessionPrimer);
+    }
+
+    internal void ObserveInteractiveUserSid(string? userSid)
+    {
+        if (string.IsNullOrWhiteSpace(userSid))
+        {
+            return;
+        }
+
+        string trimmed = userSid.Trim();
+        if (PipeSecurityHelper.IsSystemAccountSid(trimmed))
+        {
+            return;
+        }
+
+        if (_observedInteractiveUserSids.ContainsKey(trimmed)
+            || _observedInteractiveUserSids.Count < MaxObservedInteractiveUsers)
+        {
+            _observedInteractiveUserSids[trimmed] = 0;
+        }
+    }
+
+    internal bool IsEligibleForStandbySessionPrime()
+    {
+        long totalBytes = TotalHostMemoryBytesOverride is not null
+            ? TotalHostMemoryBytesOverride()
+            : GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+        return totalBytes >= MinHostMemoryBytesForStandbySessionPrime;
     }
 
     public void AttachActivityLog(ActivityLogStore activityLog)
@@ -622,7 +719,22 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
 
             if (_standby is not null)
             {
-                bool matchesTarget = string.Equals(
+                bool primedUserStillActive = true;
+                if (!string.IsNullOrWhiteSpace(_standby.Handle.PrimedByUserSid))
+                {
+                    string? activeTargetSid = ResolveStandbyPrimeTargetUserSid();
+                    if (!string.IsNullOrWhiteSpace(activeTargetSid)
+                        && !string.Equals(
+                            activeTargetSid,
+                            _standby.Handle.PrimedByUserSid,
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        primedUserStillActive = false;
+                    }
+                }
+
+                bool matchesTarget = primedUserStillActive
+                    && string.Equals(
                         _standby.Handle.TemplateId,
                         template.Id,
                         StringComparison.OrdinalIgnoreCase)
@@ -767,6 +879,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         GpuMode gpuMode = GpuMode.Disabled,
         int? processorCount = null,
         int? memoryLimitMb = null,
+        string? callerSid = null,
         CancellationToken cancellationToken = default)
     {
         StandbyReservation reservation = await TryReserveStandbyAsync(
@@ -775,6 +888,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             gpuMode,
             processorCount,
             memoryLimitMb,
+            callerSid,
             cancellationToken).ConfigureAwait(false);
 
         if (!reservation.HasReservation)
@@ -791,6 +905,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         GpuMode gpuMode = GpuMode.Disabled,
         int? processorCount = null,
         int? memoryLimitMb = null,
+        string? callerSid = null,
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -833,7 +948,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                         gpuMode,
                         processorCount,
                         memoryLimitMb,
-                        expectedGpuDriverCacheHash)
+                        expectedGpuDriverCacheHash,
+                        callerSid)
                     && !candidate.SystemHandle.IsClosed
                     && !candidate.SystemHandle.IsInvalid;
 
@@ -846,6 +962,16 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                     CancelPendingRetry();
                     ArmPostClaimCooldown();
                     return new StandbyReservation(claimedEntry, adoptedReplenish: null, adoptionRequest: null);
+                }
+
+                // If a different user now holds the active console desktop while _standby is primed
+                // for a previous user, schedule a post-cooldown reconcile to replace the stale standby
+                // without delaying this caller's immediate cold boot.
+                if (!string.IsNullOrWhiteSpace(candidate.PrimedByUserSid)
+                    && !string.IsNullOrWhiteSpace(callerSid)
+                    && !string.Equals(candidate.PrimedByUserSid, callerSid, StringComparison.OrdinalIgnoreCase))
+                {
+                    ScheduleDeferredReconcile(PostClaimCooldown);
                 }
 
                 LogStandbyClaimMismatch(
@@ -880,7 +1006,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                     gpuMode,
                     processorCount,
                     memoryLimitMb,
-                    expectedGpuDriverCacheHash))
+                    expectedGpuDriverCacheHash,
+                    callerSid))
                 {
                     var adoptionRequest = new AdoptionRequest(
                         templateId,
@@ -888,9 +1015,21 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                         gpuMode,
                         processorCount,
                         memoryLimitMb,
-                        expectedGpuDriverCacheHash);
+                        expectedGpuDriverCacheHash,
+                        callerSid);
                     if (inFlight.TryAttachAdopter(adoptionRequest))
                     {
+                        // Dekker Side B: re-read PrimingUserSid AFTER TryAttachAdopter's full-fence
+                        // CompareExchange so a concurrent Tier 3 standby prime for a different user
+                        // cannot race into the same in-flight VM as this adopter.
+                        string? postAttachPrimingSid = inFlight.PrimingUserSid;
+                        if (!string.IsNullOrWhiteSpace(postAttachPrimingSid)
+                            && !string.Equals(postAttachPrimingSid, callerSid, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _ = inFlight.TryDetachAdopter(adoptionRequest);
+                            return default;
+                        }
+
                         CancelPendingRetry();
                         return new StandbyReservation(readyEntry: null, inFlight, adoptionRequest);
                     }
@@ -1070,7 +1209,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         GpuMode gpuMode,
         int? processorCount,
         int? memoryLimitMb,
-        string? expectedGpuDriverCacheHash)
+        string? expectedGpuDriverCacheHash,
+        string? callerSid = null)
     {
         bool networkCompatible = inFlight.NetworkMode == networkMode
             || (inFlight.NetworkMode == NetworkIsolationMode.AirGapped
@@ -1102,6 +1242,13 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             return false;
         }
 
+        string? primingUserSid = inFlight.PrimingUserSid;
+        if (!string.IsNullOrWhiteSpace(primingUserSid)
+            && !string.Equals(primingUserSid, callerSid, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
         return true;
     }
 
@@ -1112,7 +1259,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         GpuMode gpuMode,
         int? processorCount = null,
         int? memoryLimitMb = null,
-        string? expectedGpuDriverCacheHash = null)
+        string? expectedGpuDriverCacheHash = null,
+        string? callerSid = null)
     {
         ArgumentNullException.ThrowIfNull(candidate);
         ArgumentException.ThrowIfNullOrWhiteSpace(templateId);
@@ -1148,6 +1296,12 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         }
 
         if (memoryLimitMb.HasValue && candidate.MemoryLimitMb != memoryLimitMb.Value)
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(candidate.PrimedByUserSid)
+            && !string.Equals(candidate.PrimedByUserSid, callerSid, StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
@@ -1772,6 +1926,38 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 gpuDriverDiffVhdxPath = preparedHandle.GpuDriverDiffVhdxPath;
                 hasGpuDriversReady = preparedHandle.HasGpuPv;
                 vpnTunnelPrewarmed = preparedHandle.VpnTunnelPrewarmed;
+
+                // Optional test seam for exercising Tier 3 standby session priming state transitions
+                // (RAM gate, cross-user SID binding, tainted-VM discard, and adopter Dekker barrier) without Hyper-V.
+                if (CustomStandbySessionPrimeAsync is { } customPrime
+                    && string.IsNullOrWhiteSpace(preparedHandle.PrimedByUserSid))
+                {
+                    ActiveVmHandle handleForPrime = preparedHandle;
+                    StandbyPrimeOutcome customOutcome = await TryRunStandbySessionPrimeWithBarrierAsync(
+                        inFlight,
+                        targetUserSid: ResolveStandbyPrimeTargetUserSid(),
+                        computeSystemId: computeSystemId,
+                        templateId: template.Id,
+                        executePrimeAsync: async (sid, ct) =>
+                        {
+                            bool primed = await customPrime(handleForPrime, sid, ct).ConfigureAwait(false);
+                            return new StandalonePrimeResult(
+                                Primed: primed,
+                                PrimedByUserSid: primed ? sid : null,
+                                ExposedToUser: true);
+                        },
+                        cancellationToken: cancellationToken).ConfigureAwait(false);
+                    if (customOutcome.TaintedVm)
+                    {
+                        throw new InvalidOperationException(
+                            $"Warm standby VM '{computeSystemId}' was discarded after a post-exposure session prime failure.");
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(customOutcome.PrimedByUserSid))
+                    {
+                        preparedHandle.PrimedByUserSid = customOutcome.PrimedByUserSid;
+                    }
+                }
             }
             else
             {
@@ -1997,10 +2183,14 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                     }
                 }
 
-                // Configure GuestAgent telemetry and debug logging state before pausing standby (best-effort, non-fatal).
-                SandvisorGlobalSettings currentSettings = await _configStore
-                    .GetSettingsAsync(cancellationToken)
+                // Configure GuestAgent telemetry, debug logging, and clipboard policy aligned to the
+                // active user's effective DefaultClipboardMode BEFORE optional Tier 3 RAIL priming
+                // so rdpclip.exe starts with the right SCClipLevel policy and default claims skip RPC.
+                string? primeUserSid = ResolveStandbyPrimeTargetUserSid();
+                SandvisorStateDocument currentState = await _configStore
+                    .GetStateAsync(cancellationToken)
                     .ConfigureAwait(false);
+                SandvisorGlobalSettings currentSettings = currentState.GetEffectiveSettingsForUser(primeUserSid);
                 _ = await _guestControlClient.ConfigureTelemetryAsync(
                     runtimeVmId,
                     telemetryEnabled: currentSettings.EnableBehaviorMonitoring,
@@ -2009,14 +2199,14 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                     debugLoggingEnabled: DiagnosticLogPaths.IsDebugLogLevel(currentSettings.LogLevel),
                     cancellationToken: cancellationToken).ConfigureAwait(false);
 
-                // Clear any template-baked SCClipLevel restriction while pre-booting in the background
-                // so claimed non-HostToGuestOnly ephemeral launches can skip this HvSocket RPC safely.
-                bool clipboardPolicyCleared = await _guestControlClient
+                bool standbyClipboardRestricted = currentSettings.DefaultClipboardMode == ClipboardMode.HostToGuestOnly;
+                bool clipboardConfigured = await _guestControlClient
                     .ConfigureClipboardPolicyAsync(
                         runtimeVmId,
-                        restrictGuestToHostClipboard: false,
+                        restrictGuestToHostClipboard: standbyClipboardRestricted,
                         cancellationToken)
                     .ConfigureAwait(false);
+                bool? configuredClipboardRestricted = clipboardConfigured ? standbyClipboardRestricted : null;
 
                 // Pre-warm guest Wintun adapter, routes, and DNS for VpnTunnel standby VMs before pausing.
                 // No HostVpnTunnelBridge is started during standby, keeping the guest 100% kill-switched
@@ -2055,6 +2245,75 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                     }
                 }
 
+                string guestUsername = BaseImageBuilder.ResolveGuestUsername(template, baseImage);
+                string protectedPassword = BaseImageBuilder.ResolveProtectedPasswordBase64(template, baseImage);
+                string? primedByUserSid = null;
+
+                // Tier 2.3: Wait for guest TermService TCP 3389 listener readiness (bailing immediately
+                // if an adopter attaches or an older GuestAgent does not support RdpListenerReady).
+                bool rdpListenerReady = await _guestControlClient.WaitForRdpListenerReadyAsync(
+                    runtimeVmId,
+                    s_standbyRdpReadyTimeout,
+                    shouldAbort: () => inFlight.HasAdopter,
+                    cancellationToken).ConfigureAwait(false);
+
+                // Tier 3: Pre-warm a headless WTSDisconnected RAIL Session 1 inside the standby VM on
+                // >= 12 GiB hosts when an authenticated Sandvisor desktop user is active, so claiming
+                // the standby reconnects to a live rdpinit.exe session in ~2s instead of 9-11s.
+                GuestSessionPrimer? primer = Volatile.Read(ref _sessionPrimer);
+                if (standbySessionKey is not null && rdpListenerReady && primer is not null)
+                {
+                    StandbyPrimeOutcome primeOutcome = await TryRunStandbySessionPrimeWithBarrierAsync(
+                        inFlight,
+                        targetUserSid: primeUserSid,
+                        computeSystemId: computeSystemId,
+                        templateId: template.Id,
+                        executePrimeAsync: async (sid, ct) =>
+                        {
+                            StandalonePrimeResult primeResult = await primer.TryPrimeStandaloneVmAsync(
+                                sandboxId: $"standby-{template.Id}",
+                                runtimeVmId: runtimeVmId,
+                                guestControl: _guestControlClient,
+                                sessionKey: standbySessionKey,
+                                guestUsername: guestUsername,
+                                protectedPasswordBase64: protectedPassword,
+                                targetCaller: null,
+                                allowedUserSids: [sid],
+                                useRailMode: true,
+                                postLoginSettleMs: StandbySessionPrimePostLoginSettleMs,
+                                timeoutMs: StandbySessionPrimeTimeoutMs,
+                                cancellationToken: ct).ConfigureAwait(false);
+
+                            if (primeResult.Primed && !string.IsNullOrWhiteSpace(primeResult.PrimedByUserSid))
+                            {
+                                LogStandbySessionPrimed(_logger, computeSystemId, template.Id);
+                            }
+
+                            return primeResult;
+                        },
+                        cancellationToken: cancellationToken).ConfigureAwait(false);
+
+                    if (primeOutcome.TaintedVm)
+                    {
+                        throw new InvalidOperationException(
+                            $"Warm standby VM '{computeSystemId}' was discarded after a post-exposure session prime failure.");
+                    }
+
+                    primedByUserSid = primeOutcome.PrimedByUserSid;
+                }
+
+                // Tier 2.3 fallback: when Tier 3 priming did not run, allow Windows boot services
+                // (TermService, AppReadiness, UserMgrSvc) 2.5s to finish settling before PauseVm.
+                // When Tier 3 priming succeeded, allow 1.0s for LSM to finish delivering ID=24
+                // (WTS_SESSION_REMOTE_DISCONNECT) to rdpinit.exe cleanly before PauseVm freezes the VM.
+                if (!inFlight.HasAdopter)
+                {
+                    TimeSpan settleDelay = primedByUserSid is null
+                        ? s_standbyBootSettleDelay
+                        : s_standbyPostPrimeDisconnectSettleDelay;
+                    await WaitStandbyBootSettleAsync(inFlight, settleDelay, cancellationToken).ConfigureAwait(false);
+                }
+
                 preparedHandle = new ActiveVmHandle(
                     computeSystemId: computeSystemId,
                     runtimeVmId: runtimeVmId,
@@ -2062,8 +2321,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                     templateId: template.Id,
                     templateName: template.Name,
                     baseImageId: baseImage.Id,
-                    guestUsername: BaseImageBuilder.ResolveGuestUsername(template, baseImage),
-                    protectedPasswordBase64: BaseImageBuilder.ResolveProtectedPasswordBase64(template, baseImage),
+                    guestUsername: guestUsername,
+                    protectedPasswordBase64: protectedPassword,
                     ephemeralVhdxPath: ephemeralVhdxPath,
                     vmgsPath: vmgsPath,
                     networkEndpoint: endpoint,
@@ -2083,8 +2342,9 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                     guestSessionKey: standbySessionKey,
                     guestAgentInstanceId: guestAgentInstanceId,
                     guestAgentUpToDate: guestAgentUpToDate,
-                    clipboardPolicyCleared: clipboardPolicyCleared,
-                    guestUserProfilePath: guestUserProfilePath);
+                    configuredClipboardRestricted: configuredClipboardRestricted,
+                    guestUserProfilePath: guestUserProfilePath,
+                    primedByUserSid: primedByUserSid);
             }
 
             // If a matching foreground launch adopted this in-flight boot, hand off directly
@@ -2388,7 +2648,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                 peeked.GpuMode,
                 peeked.ProcessorCount,
                 peeked.MemoryLimitMb,
-                peeked.ExpectedGpuDriverCacheHash);
+                peeked.ExpectedGpuDriverCacheHash,
+                peeked.CallerSid);
 
             if (!compatible)
             {
@@ -2429,7 +2690,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
             peeked.GpuMode,
             peeked.ProcessorCount,
             peeked.MemoryLimitMb,
-            peeked.ExpectedGpuDriverCacheHash);
+            peeked.ExpectedGpuDriverCacheHash,
+            peeked.CallerSid);
 
         if (!compatible)
         {
@@ -2457,6 +2719,116 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         ArmPostClaimCooldown();
         adopter.Completion.TrySetResult(new AdoptedVmHandoff(preparedHandle, isPaused));
         return (true, claimedCtsOwnership);
+    }
+
+    private string? ResolveStandbyPrimeTargetUserSid()
+    {
+        if (_observedInteractiveUserSids.IsEmpty)
+        {
+            return null;
+        }
+
+        GuestSessionPrimer? primer = Volatile.Read(ref _sessionPrimer);
+        if (primer is not null)
+        {
+            string[] observedSids = [.. _observedInteractiveUserSids.Keys];
+            return primer.TryResolveActiveAllowedUserSid(observedSids);
+        }
+
+        if (CustomStandbySessionPrimeAsync is not null)
+        {
+            foreach (string sid in _observedInteractiveUserSids.Keys)
+            {
+                return sid;
+            }
+        }
+
+        return null;
+    }
+
+    private async Task<StandbyPrimeOutcome> TryRunStandbySessionPrimeWithBarrierAsync(
+        InFlightReplenish inFlight,
+        string? targetUserSid,
+        string computeSystemId,
+        string templateId,
+        Func<string, CancellationToken, Task<StandalonePrimeResult>> executePrimeAsync,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(targetUserSid)
+            || !IsEligibleForStandbySessionPrime()
+            || inFlight.HasAdopter
+            || IsSystemSuspended())
+        {
+            return default;
+        }
+
+        string trimmedSid = targetUserSid.Trim();
+        inFlight.PrimingUserSid = trimmedSid;
+        Interlocked.MemoryBarrier();
+        if (inFlight.HasAdopter)
+        {
+            inFlight.PrimingUserSid = null;
+            return default;
+        }
+
+        try
+        {
+            StandalonePrimeResult primeResult = await executePrimeAsync(trimmedSid, cancellationToken).ConfigureAwait(false);
+            if (primeResult.Primed && !string.IsNullOrWhiteSpace(primeResult.PrimedByUserSid))
+            {
+                return new StandbyPrimeOutcome(primeResult.PrimedByUserSid.Trim(), TaintedVm: false);
+            }
+
+            if (primeResult.ExposedToUser)
+            {
+                // Fail closed: the VM's RDP tunnel was exposed to trimmedSid during a failed or timed-out
+                // prime attempt. Keep PrimingUserSid pinned until finally closes the adopter slot so no
+                // cross-user caller can claim or adopt this VM while it is being torn down.
+                LogStandbySessionPrimeTainted(_logger, computeSystemId, templateId);
+                return new StandbyPrimeOutcome(PrimedByUserSid: null, TaintedVm: true);
+            }
+
+            inFlight.PrimingUserSid = null;
+            return default;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // ReplenishCoreAsync is aborting and will tear down the VM; keep PrimingUserSid pinned
+            // until finally seals the adopter slot so no cross-user adopter can slip in during teardown.
+            throw;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Conservatively treat unexpected exceptions during prime as tainted so a potentially
+            // user-exposed VM is never cleared back to an unprimed cross-user pool entry.
+            LogStandbySessionPrimeSkipped(_logger, computeSystemId, templateId, ex.Message);
+            return new StandbyPrimeOutcome(PrimedByUserSid: null, TaintedVm: true);
+        }
+    }
+
+    private static async Task WaitStandbyBootSettleAsync(
+        InFlightReplenish inFlight,
+        TimeSpan settleDelay,
+        CancellationToken cancellationToken)
+    {
+        long startedAt = Stopwatch.GetTimestamp();
+        while (Stopwatch.GetElapsedTime(startedAt) < settleDelay)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (inFlight.HasAdopter)
+            {
+                return;
+            }
+
+            TimeSpan remaining = settleDelay - Stopwatch.GetElapsedTime(startedAt);
+            if (remaining <= TimeSpan.Zero)
+            {
+                return;
+            }
+
+            TimeSpan slice = remaining < s_standbyBootSettleSlice ? remaining : s_standbyBootSettleSlice;
+            await Task.Delay(slice, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     private void UnregisterPrewarmSessionKeys(Guid runtimeVmId, Guid vmGuid)
@@ -3245,4 +3617,29 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         Level = LogLevel.Information,
         Message = "Deferring in-flight warm standby pre-boot for template {TemplateId} because the host entered sleep or Modern Standby.")]
     private static partial void LogStandbyDeferredForSleep(ILogger logger, string templateId);
+
+    [LoggerMessage(
+        EventId = 1018,
+        Level = LogLevel.Information,
+        Message = "Pre-warmed disconnected RAIL session inside warm standby VM {ComputeSystemId} for template {TemplateId}.")]
+    private static partial void LogStandbySessionPrimed(ILogger logger, string computeSystemId, string templateId);
+
+    [LoggerMessage(
+        EventId = 1019,
+        Level = LogLevel.Warning,
+        Message = "Skipped warm standby RAIL session priming for VM {ComputeSystemId} (template={TemplateId}): {Reason}.")]
+    private static partial void LogStandbySessionPrimeSkipped(
+        ILogger logger,
+        string computeSystemId,
+        string templateId,
+        string reason);
+
+    [LoggerMessage(
+        EventId = 1020,
+        Level = LogLevel.Warning,
+        Message = "Discarding warm standby VM {ComputeSystemId} (template={TemplateId}) after failed post-exposure RAIL session priming to preserve cross-user isolation.")]
+    private static partial void LogStandbySessionPrimeTainted(
+        ILogger logger,
+        string computeSystemId,
+        string templateId);
 }

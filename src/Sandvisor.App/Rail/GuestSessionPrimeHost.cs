@@ -40,7 +40,8 @@ internal static partial class GuestSessionPrimeHost
     private const int PipeIoTimeoutMs = 10_000;
     private const int MinTimeoutMs = 10_000;
     private const int MaxTimeoutMs = 120_000;
-    private const uint PostLoginSettleMs = 2_000u;
+    private const int MinPostLoginSettleMs = 250;
+    private const int MaxPostLoginSettleMs = 10_000;
     private const uint DisconnectGuardMs = 2_500u;
 
     private const int BasePrimeDesktopWidth = 1280;
@@ -57,6 +58,17 @@ internal static partial class GuestSessionPrimeHost
     private const nuint TimerIdDisconnectGuard = 3u;
     private const int ErrorClassAlreadyExists = 1410;
     private const string ControlWindowClassName = "SandvisorPrimeCtrlClass";
+    private const string RailWindowClassName = "RAIL_WINDOW";
+    private const uint EventObjectCreate = 0x8000u;
+    private const uint EventObjectShow = 0x8002u;
+    private const uint EventObjectUncloaked = 0x8018u;
+    private const uint WineventOutOfContext = 0x0000u;
+    private const int GwlExStyle = -20;
+    private const long WsExNoActivate = 0x08000000L;
+    private const long WsExToolWindow = 0x00000080L;
+    private const long WsExAppWindow = 0x00040000L;
+    private const int DwmwaCloak = 13;
+    private const int SwHide = 0;
 
     private static readonly nint s_hwndMessage = new(-3);
     private static PrimeControlState? s_activeState;
@@ -238,12 +250,15 @@ internal static partial class GuestSessionPrimeHost
         }
     }
 
-    private static GuestSessionPrimeResult ExecuteHiddenPrimeOnStaThread(
+    private static unsafe GuestSessionPrimeResult ExecuteHiddenPrimeOnStaThread(
         GuestSessionPrimeRequest request,
         string password)
     {
         int timeoutMs = Math.Clamp(request.TimeoutMs, MinTimeoutMs, MaxTimeoutMs);
+        uint postLoginSettleMs = (uint)Math.Clamp(request.PostLoginSettleMs, MinPostLoginSettleMs, MaxPostLoginSettleMs);
         nint ctrlHwnd = nint.Zero;
+        nint railCreateShowHook = nint.Zero;
+        nint railUncloakHook = nint.Zero;
         NativeHiddenRailHost? host = null;
         RdpClientEventSubscription? subscription = null;
         IMsRdpClient10? client = null;
@@ -274,6 +289,27 @@ internal static partial class GuestSessionPrimeHost
             state.AttachControlWindow(ctrlHwnd);
             s_activeState = state;
 
+            if (request.UseRailMode)
+            {
+                uint currentPid = (uint)Environment.ProcessId;
+                railCreateShowHook = SetWinEventHook(
+                    EventObjectCreate,
+                    EventObjectShow,
+                    nint.Zero,
+                    &RailPrimeWinEventProc,
+                    currentPid,
+                    0u,
+                    WineventOutOfContext);
+                railUncloakHook = SetWinEventHook(
+                    EventObjectUncloaked,
+                    EventObjectUncloaked,
+                    nint.Zero,
+                    &RailPrimeWinEventProc,
+                    currentPid,
+                    0u,
+                    WineventOutOfContext);
+            }
+
             host = new NativeHiddenRailHost(diagnosticLogger: null, sandboxId: request.SandboxId);
             host.Start();
 
@@ -287,11 +323,24 @@ internal static partial class GuestSessionPrimeHost
             subscription.LoginCompleted += () =>
             {
                 state.MarkLoginCompleted();
-                if (SetTimer(ctrlHwnd, TimerIdPostLoginSettle, PostLoginSettleMs, nint.Zero) == nuint.Zero)
+                // Cancel the pre-login deadline once logon succeeds so slow boots near the
+                // timeout boundary never truncate the post-login settle window.
+                _ = KillTimer(ctrlHwnd, TimerIdDeadline);
+                if (SetTimer(ctrlHwnd, TimerIdPostLoginSettle, postLoginSettleMs, nint.Zero) == nuint.Zero)
                 {
                     _ = PostMessageW(ctrlHwnd, WmAppDisconnect, nuint.Zero, nint.Zero);
                 }
             };
+            if (request.UseRailMode)
+            {
+                subscription.RemoteWindowDisplayed += (displayed, hwnd, _) =>
+                {
+                    if (displayed && hwnd != nint.Zero)
+                    {
+                        CloakAndHideRailWindow(hwnd);
+                    }
+                };
+            }
             subscription.FullScreenRequested += () =>
             {
                 // Intentionally ignored so the hidden container never becomes visible.
@@ -389,6 +438,16 @@ internal static partial class GuestSessionPrimeHost
             subscription?.Dispose();
             host?.Dispose();
 
+            if (railUncloakHook != nint.Zero)
+            {
+                _ = UnhookWinEvent(railUncloakHook);
+            }
+
+            if (railCreateShowHook != nint.Zero)
+            {
+                _ = UnhookWinEvent(railCreateShowHook);
+            }
+
             if (ctrlHwnd != nint.Zero && IsWindow(ctrlHwnd))
             {
                 _ = DestroyWindow(ctrlHwnd);
@@ -405,9 +464,20 @@ internal static partial class GuestSessionPrimeHost
     {
         uint scalePercent = RailSessionManager.QueryDesktopScaleFactorPercent();
         uint deviceScalePercent = RailSessionManager.ResolveDeviceScaleFactorPercent(scalePercent);
-        double scaleFactor = scalePercent / 100.0;
-        int desktopWidth = Math.Clamp((int)Math.Round(BasePrimeDesktopWidth * scaleFactor), MinPrimeDesktopWidth, MaxPrimeDesktopDimension) & ~1;
-        int desktopHeight = Math.Clamp((int)Math.Round(BasePrimeDesktopHeight * scaleFactor), MinPrimeDesktopHeight, MaxPrimeDesktopDimension) & ~1;
+        int desktopWidth;
+        int desktopHeight;
+        if (request.UseRailMode)
+        {
+            VirtualDesktopSize virtualDesktop = RailSessionManager.QueryVirtualDesktopSize();
+            desktopWidth = virtualDesktop.Width;
+            desktopHeight = virtualDesktop.Height;
+        }
+        else
+        {
+            double scaleFactor = scalePercent / 100.0;
+            desktopWidth = Math.Clamp((int)Math.Round(BasePrimeDesktopWidth * scaleFactor), MinPrimeDesktopWidth, MaxPrimeDesktopDimension) & ~1;
+            desktopHeight = Math.Clamp((int)Math.Round(BasePrimeDesktopHeight * scaleFactor), MinPrimeDesktopHeight, MaxPrimeDesktopDimension) & ~1;
+        }
 
         client.Server = new BinaryString("127.0.0.1");
         client.UserName = new BinaryString(string.IsNullOrWhiteSpace(request.GuestUsername)
@@ -432,7 +502,7 @@ internal static partial class GuestSessionPrimeHost
         adv.RedirectDevices = false;
         adv.RedirectPOSDevices = false;
         adv.Compress = 1;
-        adv.BitmapPeristence = 0;
+        adv.BitmapPeristence = request.UseRailMode ? 1 : 0;
         adv.EnableAutoReconnect = false;
         adv.MaxReconnectAttempts = 0;
         adv.DisplayConnectionBar = false;
@@ -442,7 +512,7 @@ internal static partial class GuestSessionPrimeHost
 
         if (MSTSCLibExtensions.TryGetInterface(client, out IMsRdpClientNonScriptable5? nonScriptable5) && nonScriptable5 is not null)
         {
-            nonScriptable5.UseMultimon = false;
+            nonScriptable5.UseMultimon = request.UseRailMode;
             nonScriptable5.DisableRemoteAppCapsCheck = true;
             nonScriptable5.AllowPromptingForCredentials = false;
             nonScriptable5.DisableConnectionBar = true;
@@ -462,8 +532,8 @@ internal static partial class GuestSessionPrimeHost
         }
 
         NativeHiddenRailHost.DisableServerRedirectionPduProcessingFailClosed(extended);
-        // Match RailSessionHost full-desktop graphics and DPI properties so the first
-        // Edit Desktop reconnect attaches cleanly without forcing a framebuffer/DPI mode switch.
+        // Match RailSessionHost graphics and DPI properties so the subsequent user reconnect
+        // attaches cleanly without forcing a framebuffer/DPI mode switch.
         extended.SetProperty(new BinaryString("DesktopScaleFactor"), scalePercent);
         extended.SetProperty(new BinaryString("DeviceScaleFactor"), deviceScalePercent);
         extended.SetProperty(new BinaryString("EnableHardwareMode"), true);
@@ -481,9 +551,70 @@ internal static partial class GuestSessionPrimeHost
             // Best-effort mouse-warp guard during transient headless session priming.
         }
 
-        // Full-Desktop mode initializes explorer.exe rather than rdpinit.exe so later
-        // Edit Desktop reconnects always attach to a complete desktop shell.
-        client.RemoteProgram3.RemoteProgramMode = false;
+        // Full-Desktop mode initializes explorer.exe (for template provisioning & Software Store),
+        // while RAIL mode initializes rdpinit.exe (for Warm Standby seamless application launches).
+        client.RemoteProgram3.RemoteProgramMode = request.UseRailMode;
+    }
+
+    private static unsafe void CloakAndHideRailWindow(nint hwnd)
+    {
+        if (hwnd == nint.Zero || !IsWindow(hwnd))
+        {
+            return;
+        }
+
+        _ = GetWindowThreadProcessId(hwnd, out uint ownerPid);
+        if (ownerPid != (uint)Environment.ProcessId)
+        {
+            return;
+        }
+
+        char* classBuf = stackalloc char[64];
+        int len = GetClassNameW(hwnd, classBuf, 64);
+        if (len <= 0)
+        {
+            return;
+        }
+
+        ReadOnlySpan<char> className = new(classBuf, len);
+        if (!className.Equals(RailWindowClassName.AsSpan(), StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        nint currentExStyle = GetWindowLongPtrW(hwnd, GwlExStyle);
+        long desiredExStyle = (currentExStyle.ToInt64() | WsExNoActivate | WsExToolWindow) & ~WsExAppWindow;
+        if (desiredExStyle != currentExStyle.ToInt64())
+        {
+            _ = SetWindowLongPtrW(hwnd, GwlExStyle, new nint(desiredExStyle));
+        }
+
+        int cloak = 1;
+        _ = DwmSetWindowAttribute(hwnd, DwmwaCloak, in cloak, sizeof(int));
+        _ = ShowWindow(hwnd, SwHide);
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static void RailPrimeWinEventProc(
+        nint hWinEventHook,
+        uint eventType,
+        nint hwnd,
+        int idObject,
+        int idChild,
+        uint idEventThread,
+        uint dwmsEventTime)
+    {
+        try
+        {
+            if (idObject == 0 && idChild == 0 && hwnd != nint.Zero)
+            {
+                CloakAndHideRailWindow(hwnd);
+            }
+        }
+        catch
+        {
+            // Never let managed exceptions escape across unmanaged Win32 callback boundaries.
+        }
     }
 
     private static unsafe void EnsureControlWindowClassRegistered()
@@ -725,6 +856,10 @@ internal static partial class GuestSessionPrimeHost
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool IsWindow(nint hWnd);
 
+    [LibraryImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial uint GetWindowThreadProcessId(nint hWnd, out uint lpdwProcessId);
+
     [LibraryImport("user32.dll", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial nuint SetTimer(nint hWnd, nuint nIDEvent, uint uElapse, nint lpTimerFunc);
@@ -759,4 +894,45 @@ internal static partial class GuestSessionPrimeHost
     [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial nint GetModuleHandleW(string? lpModuleName);
+
+    [LibraryImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static unsafe partial nint SetWinEventHook(
+        uint eventMin,
+        uint eventMax,
+        nint hmodWinEventProc,
+        delegate* unmanaged[Stdcall]<nint, uint, nint, int, int, uint, uint, void> pfnWinEventProc,
+        uint idProcess,
+        uint idThread,
+        uint dwFlags);
+
+    [LibraryImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool UnhookWinEvent(nint hWinEventHook);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static unsafe partial int GetClassNameW(nint hWnd, char* lpClassName, int nMaxCount);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial nint GetWindowLongPtrW(nint hWnd, int nIndex);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial nint SetWindowLongPtrW(nint hWnd, int nIndex, nint dwNewLong);
+
+    [LibraryImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool ShowWindow(nint hWnd, int nCmdShow);
+
+    [LibraryImport("dwmapi.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial int DwmSetWindowAttribute(
+        nint hwnd,
+        int dwAttribute,
+        in int pvAttribute,
+        int cbAttribute);
 }

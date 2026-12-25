@@ -4642,6 +4642,125 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         return ValueTask.CompletedTask;
     }
 
+    [Fact]
+    public async Task GuestRdpListenerProbePolicyDwordsAndClipboardChangeDetectionWorkEndToEnd()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // 1. Verify GuestBackgroundOptimizationPolicy enforces TCP-only RDP and 1-hour RemoteApp disconnect timeout.
+        Assert.Contains(
+            GuestBackgroundOptimizationPolicy.MachinePolicyDwords,
+            p => string.Equals(p.SubKeyPath, GuestBackgroundOptimizationPolicy.TerminalServicesPoliciesSubKey, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(p.ValueName, "SelectTransport", StringComparison.Ordinal)
+                && p.Value == 1);
+        Assert.Contains(
+            GuestBackgroundOptimizationPolicy.MachinePolicyDwords,
+            p => string.Equals(p.SubKeyPath, GuestBackgroundOptimizationPolicy.TerminalServicesPoliciesSubKey, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(p.ValueName, "RemoteAppLogoffTimeLimit", StringComparison.Ordinal)
+                && p.Value == 3_600_000);
+        Assert.Contains(
+            GuestBackgroundOptimizationPolicy.MachinePolicyDwords,
+            p => string.Equals(p.SubKeyPath, GuestBackgroundOptimizationPolicy.TerminalServerControlSubKey, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(p.ValueName, "RemoteAppEmptySessionDisconnectTimeoutBeforeFirstAppLaunch", StringComparison.Ordinal)
+                && p.Value == 3_600);
+
+        // 2. Verify GuestRdpBridge.IsPortListening against live kernel TCP listener tables
+        //    (IPv4 loopback, dual-stack IPv6 ::, pure IPv6 ::1 exclusion, and closed/invalid ports).
+        Assert.False(GuestRdpBridge.IsPortListening(0));
+        Assert.False(GuestRdpBridge.IsPortListening(-1));
+        Assert.False(GuestRdpBridge.IsPortListening(70_000));
+
+        var ipv4Listener = new TcpListener(IPAddress.Loopback, 0);
+        ipv4Listener.Start();
+        int ipv4Port = ((IPEndPoint)ipv4Listener.LocalEndpoint).Port;
+        try
+        {
+            Assert.True(GuestRdpBridge.IsPortListening(ipv4Port));
+        }
+        finally
+        {
+            ipv4Listener.Stop();
+        }
+
+        Assert.False(GuestRdpBridge.IsPortListening(ipv4Port));
+
+        var dualStackListener = new TcpListener(IPAddress.IPv6Any, 0);
+        dualStackListener.Server.DualMode = true;
+        dualStackListener.Start();
+        int dualStackPort = ((IPEndPoint)dualStackListener.LocalEndpoint).Port;
+        try
+        {
+            Assert.True(GuestRdpBridge.IsPortListening(dualStackPort));
+        }
+        finally
+        {
+            dualStackListener.Stop();
+        }
+
+        Assert.False(GuestRdpBridge.IsPortListening(dualStackPort));
+
+        var ipv6LoopbackListener = new TcpListener(IPAddress.IPv6Loopback, 0);
+        ipv6LoopbackListener.Start();
+        int ipv6OnlyPort = ((IPEndPoint)ipv6LoopbackListener.LocalEndpoint).Port;
+        try
+        {
+            Assert.False(GuestRdpBridge.IsPortListening(ipv6OnlyPort));
+        }
+        finally
+        {
+            ipv6LoopbackListener.Stop();
+        }
+
+        // 3. Verify GuestControlServer reports RdpListenerReady through Ping and GuestControlClient parses it.
+        bool? simulatedRdpReady = false;
+        await using var mountManager = new Plan9MountManager(startWinFspDispatcher: false);
+        await using GuestControlServer controlServer = GuestControlServer.CreateForTcpLoopback(
+            listenPort: 0,
+            mountManager: mountManager,
+            ownsMountManager: false);
+        controlServer.RdpListenerProbeOverride = () => simulatedRdpReady;
+        controlServer.Start();
+
+        int controlPort = controlServer.LocalListenPort!.Value;
+        var controlClient = new GuestControlClient(
+            logger: null,
+            customStreamConnector: async (_, token) =>
+            {
+                var tcp = new TcpClient { NoDelay = true };
+                await tcp.ConnectAsync(IPAddress.Loopback, controlPort, token).ConfigureAwait(false);
+                return tcp.GetStream();
+            });
+
+        GuestAgentIdentity identityNotReady = await controlClient.PingIdentityAsync(Guid.NewGuid(), ct);
+        Assert.True(identityNotReady.Ready);
+        Assert.Equal(false, identityNotReady.RdpListenerReady);
+
+        simulatedRdpReady = true;
+        GuestAgentIdentity identityReady = await controlClient.PingIdentityAsync(Guid.NewGuid(), ct);
+        Assert.True(identityReady.Ready);
+        Assert.Equal(true, identityReady.RdpListenerReady);
+
+        simulatedRdpReady = null;
+        GuestAgentIdentity identityLegacy = await controlClient.PingIdentityAsync(Guid.NewGuid(), ct);
+        Assert.True(identityLegacy.Ready);
+        Assert.Null(identityLegacy.RdpListenerReady);
+
+        // 4. Verify ApplyClipboardPolicyToHive returns accurate change booleans on an isolated HKCU test key.
+        string tempHiveSubKey = $@"Software\SandvisorTestClipboard_{Guid.NewGuid():N}";
+        try
+        {
+            using RegistryKey testRoot = Registry.CurrentUser.CreateSubKey(tempHiveSubKey, writable: true);
+            Assert.True(GuestControlServer.ApplyClipboardPolicyToHive(testRoot, restrictGuestToHostClipboard: true));
+            Assert.False(GuestControlServer.ApplyClipboardPolicyToHive(testRoot, restrictGuestToHostClipboard: true));
+            Assert.True(GuestControlServer.ApplyClipboardPolicyToHive(testRoot, restrictGuestToHostClipboard: false));
+            Assert.False(GuestControlServer.ApplyClipboardPolicyToHive(testRoot, restrictGuestToHostClipboard: false));
+        }
+        finally
+        {
+            Registry.CurrentUser.DeleteSubKeyTree(tempHiveSubKey, throwOnMissingSubKey: false);
+        }
+    }
+
     private static async Task<GuestControlResponse> SendControlRequestAsync(
         Stream stream,
         GuestControlRequest request,

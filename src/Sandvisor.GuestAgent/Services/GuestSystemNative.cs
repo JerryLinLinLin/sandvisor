@@ -316,11 +316,13 @@ internal static unsafe partial class GuestSystemNative
     internal const uint WaitObject0 = 0x00000000u;
     internal const uint WaitTimeout = 0x00000102u;
 
+    internal const uint ProcessTerminate = 0x0001u;
     internal const uint ProcessVmRead = 0x0010u;
     internal const uint ProcessDupHandle = 0x0040u;
     internal const uint ProcessCreateProcess = 0x0080u;
     internal const uint ProcessQueryInformation = 0x0400u;
     internal const uint ProcessQueryLimitedInformation = 0x1000u;
+    internal const uint Synchronize = 0x00100000u;
     internal const uint StillActiveExitCode = 259u;
     internal const uint Th32csSnapProcess = 0x00000002u;
 
@@ -692,6 +694,26 @@ internal static unsafe partial class GuestSystemNative
         int impersonationLevel,
         int tokenType,
         out SafeKernelHandle newToken);
+
+    [LibraryImport(
+        "advapi32.dll",
+        EntryPoint = "CreateProcessAsUserW",
+        StringMarshalling = StringMarshalling.Utf16,
+        SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool CreateProcessAsUserW(
+        SafeKernelHandle tokenHandle,
+        string? applicationName,
+        char* commandLine,
+        nint processAttributes,
+        nint threadAttributes,
+        [MarshalAs(UnmanagedType.Bool)] bool inheritHandles,
+        uint creationFlags,
+        nint environment,
+        string? currentDirectory,
+        ref StartupInfoW startupInfo,
+        out ProcessInformation processInformation);
 
     [LibraryImport(
         "advapi32.dll",

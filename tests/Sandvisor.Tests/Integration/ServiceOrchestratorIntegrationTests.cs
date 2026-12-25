@@ -9103,6 +9103,249 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Assert.Equal(0, _orchestrator.RuntimeCoordinator.ActiveVmAdmissionCount);
     }
 
+    [Fact]
+    public async Task WarmStandbyTier3PrimingMultiUserIsolationRamGateAndPostLaunchCooldownWorkEndToEnd()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const string UserASid = "S-1-5-21-1000000001-2000000002-3000000003-5001";
+        const string UserBSid = "S-1-5-21-1000000001-2000000002-3000000003-5002";
+
+        BaseImageRecord baseImage = await SeedBaseImageAsync("base-t3-standby", "Windows 11 Pro", ct);
+        string templatePath = Path.Combine(_configStore.TemplatesDirectory, "tpl-t3-standby.vhdx");
+        _vhdxManager.CreateDifferencingVhdx(templatePath, baseImage.VhdxPath);
+        _vhdxManager.SetReadOnlyLock(templatePath, readOnly: true);
+
+        var templateRecord = new SoftwareTemplateRecord(
+            Id: "tpl-t3-standby",
+            Name: "Tier3 Standby Template",
+            Description: "Tier 3 priming tests",
+            BaseImageId: baseImage.Id,
+            VhdxPath: templatePath,
+            InstalledSoftware: [],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: DateTimeOffset.UtcNow,
+            UpdatedAtUtc: DateTimeOffset.UtcNow,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
+
+        await _configStore.UpsertTemplateAsync(templateRecord, ct);
+        SandvisorGlobalSettings existingSettings = await _configStore.GetSettingsAsync(ct);
+        await _configStore.UpdateSettingsAsync(
+            existingSettings with
+            {
+                EnableWarmStandby = true,
+                DefaultTemplateId = templateRecord.Id,
+                DefaultNetworkMode = NetworkIsolationMode.AirGapped,
+                DefaultGpuMode = GpuMode.Disabled,
+                DefaultProcessorCount = 4,
+                DefaultMemoryLimitMb = 4096,
+            },
+            ct);
+
+        int bootCount = 0;
+        int primeCount = 0;
+        int resumeCount = 0;
+        int teardownCount = 0;
+        long simulatedHostRamBytes = 8L * 1024 * 1024 * 1024; // Start on 8 GiB host (below 12 GiB gate)
+
+        await using var pool = new WarmStandbyPool(
+            _configStore,
+            new HcsComputeManager(),
+            new HcnNetworkManager(),
+            new VhdxManager())
+        {
+            PostClaimCooldown = TimeSpan.FromMilliseconds(220),
+            RetryBackoffDelays = [],
+            TotalHostMemoryBytesOverride = () => Volatile.Read(ref simulatedHostRamBytes),
+            CustomPauseVmAsync = (_, _) => Task.CompletedTask,
+            CustomResumeVmAsync = (_, _) =>
+            {
+                Interlocked.Increment(ref resumeCount);
+                return Task.CompletedTask;
+            },
+            CustomTeardownVmAsync = _ =>
+            {
+                Interlocked.Increment(ref teardownCount);
+                return Task.CompletedTask;
+            },
+        };
+
+        ActiveVmHandle CreateHandle(WarmStandbyPool.ReplenishBootContext ctx, int seq)
+        {
+            string diffPath = Path.Combine(_configStore.EphemeralDirectory, $"t3-standby-{seq}.vhdx");
+            return new ActiveVmHandle(
+                computeSystemId: $"t3-vm-{seq}",
+                runtimeVmId: Guid.NewGuid(),
+                systemHandle: new SafeHcsSystemHandle(new nint(seq + 500), ownsHandle: false),
+                templateId: ctx.Template.Id,
+                templateName: ctx.Template.Name,
+                baseImageId: ctx.BaseImage.Id,
+                guestUsername: SandvisorConstants.DefaultGuestUsername,
+                protectedPasswordBase64: string.Empty,
+                ephemeralVhdxPath: diffPath,
+                vmgsPath: Path.ChangeExtension(diffPath, ".vmgs"),
+                networkEndpoint: null,
+                networkMode: ctx.NetworkMode,
+                seedPlan9Share: null,
+                bootedAtUtc: DateTimeOffset.UtcNow,
+                guestAgentReady: true,
+                templateVhdxPath: ctx.Template.VhdxPath,
+                gpuMode: ctx.GpuMode,
+                hasGpuPv: false,
+                processorCount: ctx.ProcessorCount,
+                memoryLimitMb: ctx.MemoryLimitMb,
+                guestAgentInstanceId: $"t3-agent-{seq}",
+                guestAgentUpToDate: true,
+                configuredClipboardRestricted: false);
+        }
+
+        pool.CustomReplenishBootAsync = (ctx, _) =>
+        {
+            int seq = Interlocked.Increment(ref bootCount);
+            return Task.FromResult(CreateHandle(ctx, seq));
+        };
+        pool.CustomStandbySessionPrimeAsync = (_, _, _) =>
+        {
+            Interlocked.Increment(ref primeCount);
+            return Task.FromResult(true);
+        };
+
+        // Observe User A (system SIDs must be ignored).
+        pool.ObserveInteractiveUserSid("S-1-5-18");
+        pool.ObserveInteractiveUserSid(UserASid);
+
+        // 1. Below 12 GiB RAM gate: Tier 3 priming is skipped; unprimed standby is shareable by User B.
+        Assert.False(pool.IsEligibleForStandbySessionPrime());
+        await pool.ReconcileAsync(ct);
+        await WaitForConditionAsync(() => pool.GetStatus().Ready && Volatile.Read(ref bootCount) == 1, TimeSpan.FromSeconds(3), ct);
+        Assert.Equal(0, Volatile.Read(ref primeCount));
+
+        ActiveVmHandle? unprimedClaim = await pool.TryClaimStandbyAsync(
+            templateRecord.Id,
+            NetworkIsolationMode.AirGapped,
+            GpuMode.Disabled,
+            processorCount: 4,
+            memoryLimitMb: 4096,
+            callerSid: UserBSid,
+            cancellationToken: ct);
+        Assert.NotNull(unprimedClaim);
+        Assert.Null(unprimedClaim.PrimedByUserSid);
+
+        // 2. RefreshPostLaunchCooldown defers background replenish for a fresh cooldown window.
+        await Task.Delay(120, ct);
+        pool.RefreshPostLaunchCooldown();
+        await Task.Delay(120, ct);
+        Assert.Equal(1, Volatile.Read(ref bootCount));
+
+        // 3. Raise host RAM to 16 GiB: standby #2 runs Tier 3 priming for User A and binds PrimedByUserSid.
+        Volatile.Write(ref simulatedHostRamBytes, 16L * 1024 * 1024 * 1024);
+        Assert.True(pool.IsEligibleForStandbySessionPrime());
+        await WaitForConditionAsync(() => pool.GetStatus().Ready && Volatile.Read(ref bootCount) == 2, TimeSpan.FromSeconds(5), ct);
+        Assert.Equal(1, Volatile.Read(ref primeCount));
+
+        // Cross-user isolation: User B MUST NOT receive User A's primed Session 1; User A MUST claim it.
+        ActiveVmHandle? userBMiss = await pool.TryClaimStandbyAsync(
+            templateRecord.Id,
+            NetworkIsolationMode.AirGapped,
+            GpuMode.Disabled,
+            processorCount: 4,
+            memoryLimitMb: 4096,
+            callerSid: UserBSid,
+            cancellationToken: ct);
+        Assert.Null(userBMiss);
+        Assert.True(pool.GetStatus().Ready);
+
+        ActiveVmHandle? userAHit = await pool.TryClaimStandbyAsync(
+            templateRecord.Id,
+            NetworkIsolationMode.AirGapped,
+            GpuMode.Disabled,
+            processorCount: 4,
+            memoryLimitMb: 4096,
+            callerSid: UserASid,
+            cancellationToken: ct);
+        Assert.NotNull(userAHit);
+        Assert.Equal(UserASid, userAHit.PrimedByUserSid);
+
+        // 4. Adopter race while Tier 3 priming is actively in flight for User A:
+        //    User B is rejected immediately (returns null), while User A adopts directly with zero Resume.
+        var primeStartedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowPrimeFinishTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        pool.CustomStandbySessionPrimeAsync = async (_, _, token) =>
+        {
+            Interlocked.Increment(ref primeCount);
+            primeStartedTcs.TrySetResult();
+            await allowPrimeFinishTcs.Task.WaitAsync(token);
+            return true;
+        };
+
+        await primeStartedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        int resumesBeforeAdopt = Volatile.Read(ref resumeCount);
+
+        ActiveVmHandle? userBInFlightMiss = await pool.TryClaimStandbyAsync(
+            templateRecord.Id,
+            NetworkIsolationMode.AirGapped,
+            GpuMode.Disabled,
+            processorCount: 4,
+            memoryLimitMb: 4096,
+            callerSid: UserBSid,
+            cancellationToken: ct);
+        Assert.Null(userBInFlightMiss);
+
+        Task<ActiveVmHandle?> userAAdoptTask = pool.TryClaimStandbyAsync(
+            templateRecord.Id,
+            NetworkIsolationMode.AirGapped,
+            GpuMode.Disabled,
+            processorCount: 4,
+            memoryLimitMb: 4096,
+            callerSid: UserASid,
+            cancellationToken: ct);
+        await Task.Delay(40, ct);
+        allowPrimeFinishTcs.TrySetResult();
+
+        ActiveVmHandle? adoptedHandle = await userAAdoptTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.NotNull(adoptedHandle);
+        Assert.Equal(UserASid, adoptedHandle.PrimedByUserSid);
+        Assert.Equal(resumesBeforeAdopt, Volatile.Read(ref resumeCount));
+
+        // 5. Failed post-exposure Tier 3 prime taints the VM: it MUST be torn down rather than
+        //    clearing PrimingUserSid and parking as a cross-user unprimed standby for User B.
+        int teardownsBeforeFailure = Volatile.Read(ref teardownCount);
+        var failedPrimeStartedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        pool.CustomStandbySessionPrimeAsync = (_, _, _) =>
+        {
+            Interlocked.Increment(ref primeCount);
+            failedPrimeStartedTcs.TrySetResult();
+            return Task.FromResult(false);
+        };
+
+        await failedPrimeStartedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        await WaitForConditionAsync(
+            () => Volatile.Read(ref teardownCount) > teardownsBeforeFailure
+                && !pool.GetStatus().IsPreparing,
+            TimeSpan.FromSeconds(5),
+            ct);
+
+        Assert.False(pool.GetStatus().Ready);
+        ActiveVmHandle? taintedUserBMiss = await pool.TryClaimStandbyAsync(
+            templateRecord.Id,
+            NetworkIsolationMode.AirGapped,
+            GpuMode.Disabled,
+            processorCount: 4,
+            memoryLimitMb: 4096,
+            callerSid: UserBSid,
+            cancellationToken: ct);
+        Assert.Null(taintedUserBMiss);
+
+        ActiveVmHandle? taintedUserAMiss = await pool.TryClaimStandbyAsync(
+            templateRecord.Id,
+            NetworkIsolationMode.AirGapped,
+            GpuMode.Disabled,
+            processorCount: 4,
+            memoryLimitMb: 4096,
+            callerSid: UserASid,
+            cancellationToken: ct);
+        Assert.Null(taintedUserAMiss);
+    }
+
     [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "StageTemplateGuestEnvironmentToRootAsync")]
     private static extern Task<StagedTemplateGuestEnvironment> InvokeStageTemplateGuestEnvironmentToRootAsync(
         BaseImageBuilder? target,

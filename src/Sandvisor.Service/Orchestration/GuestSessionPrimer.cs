@@ -10,14 +10,21 @@ using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Service.Diagnostics;
 
 namespace Sandvisor.Service.Orchestration;
 
+internal readonly record struct StandalonePrimeResult(
+    bool Primed,
+    string? PrimedByUserSid = null,
+    bool ExposedToUser = false);
+
 /// <summary>
-/// Primes a genuine interactive WTS Session 1 inside a headless template maintenance VM by
-/// launching the pure-Win32, zero-Avalonia <c>Sandvisor.App.exe --prime-session</c> helper
-/// inside the caller's interactive host desktop session over a single-use, PID-and-SID-verified
-/// Named Pipe and the session's existing <c>K_vm</c>-authenticated loopback RDP tunnel.
+/// Primes a genuine interactive WTS Session 1 inside a headless template maintenance VM,
+/// template provisioning VM, or Warm Standby VM by launching the pure-Win32, zero-Avalonia
+/// <c>Sandvisor.App.exe --prime-session</c> helper inside an interactive host desktop session
+/// over a single-use, PID-and-SID-verified Named Pipe and a <c>K_vm</c>-authenticated loopback
+/// RDP tunnel.
 /// </summary>
 internal sealed partial class GuestSessionPrimer
 {
@@ -26,8 +33,9 @@ internal sealed partial class GuestSessionPrimer
     private const string InteractiveDesktopName = @"winsta0\default";
 
     private const int DefaultPrimeHelperTimeoutMs = 60_000;
+    private const int DefaultPostLoginSettleMs = 2_000;
+    private const int ResultTimeoutHeadroomMs = 10_000;
     private static readonly TimeSpan s_pipeConnectTimeout = TimeSpan.FromSeconds(10);
-    private static readonly TimeSpan s_helperResultTimeout = TimeSpan.FromSeconds(70);
     private static readonly TimeSpan s_activeAttachWaitTimeout = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan s_postPrimeConfirmTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan s_pollInterval = TimeSpan.FromMilliseconds(250);
@@ -43,8 +51,15 @@ internal sealed partial class GuestSessionPrimer
     private const int SecurityImpersonation = 2;
     private const int TokenPrimary = 1;
     private const int TokenUserClass = 1;
+    private const int TokenSessionIdClass = 12;
+    private const int TokenElevationTypeClass = 18;
+    private const int TokenLinkedTokenClass = 19;
+    private const int TokenElevationClass = 20;
+    private const uint TokenElevationTypeFull = 2u;
+    private const uint TokenElevationTypeLimited = 3u;
     private const int WtsActiveState = 0;
     private const int WtsDisconnectedState = 4;
+    private const uint InvalidSessionId = 0xFFFFFFFFu;
     private const uint CreateSuspended = 0x00000004u;
     private const uint CreateUnicodeEnvironment = 0x00000400u;
     private const uint CreateNoWindow = 0x08000000u;
@@ -140,23 +155,9 @@ internal sealed partial class GuestSessionPrimer
                     }
 
                     // Confirm UserMgrSvc/WTS registered the interactive session before proceeding to WinGet.
-                    long confirmStart = Stopwatch.GetTimestamp();
-                    while (Stopwatch.GetElapsedTime(confirmStart) < s_postPrimeConfirmTimeout)
+                    if (await ConfirmInteractiveSessionAsync(_guestControl, session.RuntimeVmId, scopeToken).ConfigureAwait(false))
                     {
-                        GuestAgentIdentity confirmIdentity = await _guestControl
-                            .PingIdentityAsync(session.RuntimeVmId, scopeToken)
-                            .ConfigureAwait(false);
-
-                        // Gate strictly on Ready == true so transient Ping timeouts (default struct with
-                        // Ready=false, HasInteractiveUserSession=null) never trigger a false-positive pass.
-                        if (confirmIdentity.Ready
-                            && (confirmIdentity.HasInteractiveUserSession == true
-                                || confirmIdentity.HasInteractiveUserSession is null))
-                        {
-                            return;
-                        }
-
-                        await Task.Delay(s_pollInterval, scopeToken).ConfigureAwait(false);
+                        return;
                     }
 
                     throw CreatePrimeFailureException(
@@ -174,6 +175,181 @@ internal sealed partial class GuestSessionPrimer
                     SandvisorLocalizer.Format("ServiceErr.SandboxNotRunning", session.Name));
             }
         }
+    }
+
+    /// <summary>
+    /// Primes an interactive WTS Session 1 inside a standalone VM (template provisioning or Warm
+    /// Standby) that does not have a long-lived <see cref="ActiveSandboxSession"/>. Creates and
+    /// disposes a dedicated temporary <c>K_vm</c>-authenticated loopback RDP tunnel bound strictly
+    /// to the resolved target user SID and spawned helper PID. Never throws on non-fatal failures.
+    /// </summary>
+    internal async Task<StandalonePrimeResult> TryPrimeStandaloneVmAsync(
+        string sandboxId,
+        Guid runtimeVmId,
+        GuestControlClient guestControl,
+        byte[]? sessionKey,
+        string guestUsername,
+        string protectedPasswordBase64,
+        CallerIdentityInfo? targetCaller,
+        IReadOnlyCollection<string>? allowedUserSids,
+        bool useRailMode,
+        int postLoginSettleMs,
+        int timeoutMs,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(guestControl);
+
+        if (runtimeVmId == Guid.Empty || sessionKey is null)
+        {
+            return default;
+        }
+
+        string? appPath = ResolveVerifiedAppExecutablePath(
+            _runtime.ServiceImagePath,
+            _runtime.ServiceSignerThumbprint,
+            _runtime.SelfSignatureVerificationFailed);
+        if (string.IsNullOrWhiteSpace(appPath))
+        {
+            return default;
+        }
+
+        if (!TryAcquireStandaloneLaunchTarget(
+                targetCaller,
+                allowedUserSids,
+                out SecurityIdentifier? targetUserSid,
+                out SafeKernelHandle? userPrimaryToken))
+        {
+            return default;
+        }
+
+        using (userPrimaryToken)
+        {
+            if (targetUserSid is null)
+            {
+                return default;
+            }
+
+            await using var tunnel = LoopbackHvSocketTunnel.CreateForHvSocket(
+                runtimeVmId,
+                SandvisorConstants.RdpTunnelServiceId,
+                allowedProcessIds: null,
+                authorizedUserSid: targetUserSid.Value,
+                allowSameUserSid: false,
+                peerProcessValidator: null,
+                sessionKeyProvider: () => sessionKey,
+                authChannel: HvSocketAuthChannel.Rdp,
+                diagnosticSink: new LoggerDiagnosticSinkAdapter(_logger));
+
+            _ = tunnel.Start();
+
+            (GuestSessionPrimeResult result, _, bool exposedToUser) = await ExecutePrimeHelperOnTunnelAsync(
+                sandboxId: sandboxId,
+                rdpTunnel: tunnel,
+                guestUsername: guestUsername,
+                protectedPasswordBase64: protectedPasswordBase64,
+                appPath: appPath,
+                targetUserSid: targetUserSid,
+                userPrimaryToken: userPrimaryToken,
+                useRailMode: useRailMode,
+                postLoginSettleMs: postLoginSettleMs,
+                timeoutMs: timeoutMs,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            if (!result.Success)
+            {
+                if (_logger.IsEnabled(LogLevel.Warning))
+                {
+                    _logger.LogWarning(
+                        "Standalone guest session prime failed for '{SandboxId}' (useRail={UseRail}, reason={Reason}, ext={Ext}): {Error}",
+                        sandboxId,
+                        useRailMode,
+                        result.DisconnectReason,
+                        result.ExtendedDisconnectReason,
+                        result.ErrorMessage ?? "unknown error");
+                }
+
+                return new StandalonePrimeResult(Primed: false, PrimedByUserSid: null, ExposedToUser: exposedToUser);
+            }
+
+            // Confirm via the caller-supplied GuestControlClient (which holds the VM's K_vm).
+            if (await ConfirmInteractiveSessionAsync(guestControl, runtimeVmId, cancellationToken).ConfigureAwait(false))
+            {
+                return new StandalonePrimeResult(
+                    Primed: true,
+                    PrimedByUserSid: targetUserSid.Value,
+                    ExposedToUser: exposedToUser);
+            }
+
+            if (_logger.IsEnabled(LogLevel.Warning))
+            {
+                _logger.LogWarning(
+                    "Standalone guest session prime logon completed for '{SandboxId}', but GuestAgent did not confirm an interactive session within 5 seconds.",
+                    sandboxId);
+            }
+
+            return new StandalonePrimeResult(Primed: false, PrimedByUserSid: null, ExposedToUser: exposedToUser);
+        }
+    }
+
+    /// <summary>
+    /// Inspects the currently active interactive host desktop session and returns its user SID
+    /// only if it belongs to <paramref name="allowedUserSids"/> (an authenticated Sandvisor user).
+    /// </summary>
+    internal string? TryResolveActiveAllowedUserSid(IReadOnlyCollection<string>? allowedUserSids)
+    {
+        if (allowedUserSids is null || allowedUserSids.Count == 0)
+        {
+            return null;
+        }
+
+        if (IsCurrentProcessLocalSystem())
+        {
+            EnableLocalSystemCrossSessionPrivilegesBestEffort();
+
+            if (TryFindActiveAllowedSession(allowedUserSids, acquirePrimaryToken: false, out string? resolvedSid, out _))
+            {
+                return resolvedSid;
+            }
+
+            return null;
+        }
+
+        if (!ProcessIdToSessionId((uint)Environment.ProcessId, out uint currentSessionId) || currentSessionId == 0)
+        {
+            return null;
+        }
+
+        string currentSid = PipeSecurityHelper.GetCurrentUserSid();
+        return !PipeSecurityHelper.IsSystemAccountSid(currentSid) && ContainsSidOrdinalIgnoreCase(allowedUserSids, currentSid)
+            ? currentSid
+            : null;
+    }
+
+    private static async Task<bool> ConfirmInteractiveSessionAsync(
+        GuestControlClient guestControl,
+        Guid runtimeVmId,
+        CancellationToken cancellationToken)
+    {
+        long confirmStart = Stopwatch.GetTimestamp();
+        while (Stopwatch.GetElapsedTime(confirmStart) < s_postPrimeConfirmTimeout)
+        {
+            GuestAgentIdentity confirmIdentity = await guestControl
+                .PingIdentityAsync(runtimeVmId, cancellationToken)
+                .ConfigureAwait(false);
+
+            // Gate strictly on Ready == true so transient Ping timeouts (default struct with
+            // Ready=false, HasInteractiveUserSession=null) never trigger a false-positive pass.
+            if (confirmIdentity.Ready
+                && (confirmIdentity.HasInteractiveUserSession == true
+                    || confirmIdentity.HasInteractiveUserSession is null))
+            {
+                return true;
+            }
+
+            await Task.Delay(s_pollInterval, cancellationToken).ConfigureAwait(false);
+        }
+
+        return false;
     }
 
     internal static string? ResolveVerifiedAppExecutablePath(
@@ -306,6 +482,39 @@ internal sealed partial class GuestSessionPrimer
             throw CreatePrimeFailureException(session, $"Invalid caller SID '{caller.Sid}': {ex.Message}");
         }
 
+        using SafeKernelHandle? userPrimaryToken = AcquireHelperPrimaryTokenForCaller(
+            caller,
+            targetUserSid.Value,
+            session);
+
+        (GuestSessionPrimeResult result, int helperPid, _) = await ExecutePrimeHelperOnTunnelAsync(
+            sandboxId: session.SandboxId,
+            rdpTunnel: session.RdpTunnel,
+            guestUsername: session.GuestUsername,
+            protectedPasswordBase64: protectedPasswordBase64,
+            appPath: appPath,
+            targetUserSid: targetUserSid,
+            userPrimaryToken: userPrimaryToken,
+            useRailMode: false,
+            postLoginSettleMs: DefaultPostLoginSettleMs,
+            timeoutMs: DefaultPrimeHelperTimeoutMs,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+        return (result, helperPid);
+    }
+
+    private async Task<(GuestSessionPrimeResult Result, int HelperPid, bool ExposedToUser)> ExecutePrimeHelperOnTunnelAsync(
+        string sandboxId,
+        LoopbackHvSocketTunnel rdpTunnel,
+        string guestUsername,
+        string protectedPasswordBase64,
+        string appPath,
+        SecurityIdentifier targetUserSid,
+        SafeKernelHandle? userPrimaryToken,
+        bool useRailMode,
+        int postLoginSettleMs,
+        int timeoutMs,
+        CancellationToken cancellationToken)
+    {
         Span<byte> pipeEntropy = stackalloc byte[16];
         RandomNumberGenerator.Fill(pipeEntropy);
         string pipeName = $"{PrimePipePrefix}{Convert.ToHexStringLower(pipeEntropy)}";
@@ -318,6 +527,7 @@ internal sealed partial class GuestSessionPrimer
 
         int helperPid = 0;
         bool tunnelAllowed = false;
+        bool exposedToUser = false;
         using var jobTracker = new ProcessTreeJobTracker(killOnClose: true);
         SafeKernelHandle? processHandle = null;
         SafeKernelHandle? threadHandle = null;
@@ -329,25 +539,26 @@ internal sealed partial class GuestSessionPrimer
                 CultureInfo.InvariantCulture,
                 $"\"{appPath}\" --prime-session --pipe {pipeName} --parent-pid {Environment.ProcessId}");
 
-            (processHandle, threadHandle, helperPid) = SpawnSuspendedPrimeHelper(
-                appPath,
-                commandLine,
-                workingDirectory,
-                caller,
-                targetUserSid.Value,
-                session);
+            (processHandle, threadHandle, helperPid) = userPrimaryToken is not null
+                ? SpawnSuspendedProcessAsUser(userPrimaryToken, appPath, commandLine, workingDirectory)
+                : SpawnSuspendedProcessDirect(appPath, commandLine, workingDirectory);
 
             jobTracker.AssignProcessHandle(processHandle);
 
             long childCreationTicks = TryReadProcessCreationTimeTicks(processHandle);
-            tunnelAllowed = session.RdpTunnel.AllowProcessId(helperPid, allowedUserSid: targetUserSid.Value);
+            tunnelAllowed = rdpTunnel.AllowProcessId(helperPid, allowedUserSid: targetUserSid.Value);
             if (!tunnelAllowed)
             {
-                throw CreatePrimeFailureException(
-                    session,
-                    string.Create(CultureInfo.InvariantCulture, $"Unable to register prime helper PID {helperPid} with loopback RDP tunnel."));
+                return (new GuestSessionPrimeResult(
+                    Success: false,
+                    ErrorMessage: string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Unable to register prime helper PID {helperPid} with loopback RDP tunnel.")), helperPid, false);
             }
 
+            // Once the user-owned helper PID is authorized on the RDP tunnel and resumed, the VM
+            // is considered exposed to targetUserSid even if a later timeout or I/O error occurs.
+            exposedToUser = true;
             if (ResumeThread(threadHandle) == uint.MaxValue)
             {
                 int resumeErr = Marshal.GetLastPInvokeError();
@@ -365,15 +576,19 @@ internal sealed partial class GuestSessionPrimer
                 processHandle,
                 cancellationToken).ConfigureAwait(false);
 
+            int clampedTimeoutMs = Math.Clamp(timeoutMs, 10_000, 120_000);
+            int clampedSettleMs = Math.Clamp(postLoginSettleMs, 250, 10_000);
             var primeRequest = new GuestSessionPrimeRequest(
-                SandboxId: session.SandboxId,
-                LocalRdpTunnelPort: session.RdpTunnel.LocalPort,
-                GuestUsername: session.GuestUsername,
+                SandboxId: sandboxId,
+                LocalRdpTunnelPort: rdpTunnel.LocalPort,
+                GuestUsername: guestUsername,
                 ProtectedPasswordBase64: protectedPasswordBase64,
-                TimeoutMs: DefaultPrimeHelperTimeoutMs);
+                TimeoutMs: clampedTimeoutMs,
+                UseRailMode: useRailMode,
+                PostLoginSettleMs: clampedSettleMs);
 
             using var resultCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            resultCts.CancelAfter(s_helperResultTimeout);
+            resultCts.CancelAfter(TimeSpan.FromMilliseconds(clampedTimeoutMs + clampedSettleMs + ResultTimeoutHeadroomMs));
 
             await IpcFraming.SendAsync(
                 pipe,
@@ -390,28 +605,28 @@ internal sealed partial class GuestSessionPrimer
             {
                 return (new GuestSessionPrimeResult(
                     Success: false,
-                    ErrorMessage: "Prime helper closed the control pipe without returning a result."), helperPid);
+                    ErrorMessage: "Prime helper closed the control pipe without returning a result."), helperPid, exposedToUser);
             }
 
-            return (result, helperPid);
+            return (result, helperPid, exposedToUser);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             return (new GuestSessionPrimeResult(
                 Success: false,
-                ErrorMessage: "Timed out waiting for hidden RDP session prime helper."), helperPid);
+                ErrorMessage: "Timed out waiting for hidden RDP session prime helper."), helperPid, exposedToUser);
         }
         catch (Exception ex) when (ex is IOException or Win32Exception or UnauthorizedAccessException)
         {
             return (new GuestSessionPrimeResult(
                 Success: false,
-                ErrorMessage: ex.Message), helperPid);
+                ErrorMessage: ex.Message), helperPid, exposedToUser);
         }
         finally
         {
             if (tunnelAllowed && helperPid > 0)
             {
-                _ = session.RdpTunnel.RevokeProcessId(helperPid);
+                _ = rdpTunnel.RevokeProcessId(helperPid);
             }
 
             if (threadHandle is not null)
@@ -429,33 +644,25 @@ internal sealed partial class GuestSessionPrimer
         }
     }
 
-    private (SafeKernelHandle ProcessHandle, SafeKernelHandle ThreadHandle, int ProcessId) SpawnSuspendedPrimeHelper(
-        string appPath,
-        string commandLine,
-        string workingDirectory,
+    private SafeKernelHandle? AcquireHelperPrimaryTokenForCaller(
         CallerIdentityInfo caller,
         string expectedUserSid,
         ActiveSandboxSession session)
     {
-        bool isLocalSystem = false;
-        using (WindowsIdentity current = WindowsIdentity.GetCurrent())
-        {
-            isLocalSystem = current.User?.IsWellKnown(WellKnownSidType.LocalSystemSid) == true;
-        }
-
-        if (isLocalSystem)
+        if (IsCurrentProcessLocalSystem())
         {
             EnableLocalSystemCrossSessionPrivilegesBestEffort();
 
-            using SafeKernelHandle? userPrimaryToken = AcquireCallerInteractivePrimaryToken(caller, expectedUserSid);
+            SafeKernelHandle? userPrimaryToken = AcquireCallerInteractivePrimaryToken(caller, expectedUserSid);
             if (userPrimaryToken is null || userPrimaryToken.IsInvalid)
             {
+                userPrimaryToken?.Dispose();
                 throw CreatePrimeFailureException(
                     session,
                     $"No active or disconnected interactive host session was found for user SID '{expectedUserSid}'.");
             }
 
-            return SpawnSuspendedProcessAsUser(userPrimaryToken, appPath, commandLine, workingDirectory);
+            return userPrimaryToken;
         }
 
         // Local unsigned --console developer mode (non-LocalSystem): launch directly in the current
@@ -475,7 +682,370 @@ internal sealed partial class GuestSessionPrimer
                 $"Non-LocalSystem console service user SID '{currentUserSid}' does not match caller SID '{expectedUserSid}'.");
         }
 
-        return SpawnSuspendedProcessDirect(appPath, commandLine, workingDirectory);
+        return null;
+    }
+
+    private static bool TryAcquireStandaloneLaunchTarget(
+        CallerIdentityInfo? targetCaller,
+        IReadOnlyCollection<string>? allowedUserSids,
+        out SecurityIdentifier? targetUserSid,
+        out SafeKernelHandle? userPrimaryToken)
+    {
+        targetUserSid = null;
+        userPrimaryToken = null;
+
+        bool isLocalSystem = IsCurrentProcessLocalSystem();
+        if (isLocalSystem)
+        {
+            EnableLocalSystemCrossSessionPrivilegesBestEffort();
+
+            if (targetCaller is not null)
+            {
+                if (string.IsNullOrWhiteSpace(targetCaller.Sid) || PipeSecurityHelper.IsSystemAccountSid(targetCaller.Sid))
+                {
+                    return false;
+                }
+
+                try
+                {
+                    targetUserSid = new SecurityIdentifier(targetCaller.Sid.Trim());
+                }
+                catch (ArgumentException)
+                {
+                    return false;
+                }
+
+                SafeKernelHandle? token = AcquireCallerInteractivePrimaryToken(targetCaller, targetUserSid.Value);
+                if (token is null || token.IsInvalid)
+                {
+                    token?.Dispose();
+                    targetUserSid = null;
+                    return false;
+                }
+
+                userPrimaryToken = token;
+                return true;
+            }
+
+            if (allowedUserSids is null || allowedUserSids.Count == 0)
+            {
+                return false;
+            }
+
+            if (!TryFindActiveAllowedSession(
+                    allowedUserSids,
+                    acquirePrimaryToken: true,
+                    out string? activeSid,
+                    out SafeKernelHandle? activeToken)
+                || string.IsNullOrWhiteSpace(activeSid)
+                || activeToken is null
+                || activeToken.IsInvalid)
+            {
+                activeToken?.Dispose();
+                return false;
+            }
+
+            try
+            {
+                targetUserSid = new SecurityIdentifier(activeSid);
+                userPrimaryToken = activeToken;
+                return true;
+            }
+            catch (ArgumentException)
+            {
+                activeToken.Dispose();
+                return false;
+            }
+        }
+
+        // Non-LocalSystem (--console dev / elevated test harness): only prime directly when
+        // running inside an interactive host session (> 0) for the matching user SID.
+        if (!ProcessIdToSessionId((uint)Environment.ProcessId, out uint currentSessionId) || currentSessionId == 0)
+        {
+            return false;
+        }
+
+        string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
+        if (PipeSecurityHelper.IsSystemAccountSid(currentUserSid))
+        {
+            return false;
+        }
+
+        if (targetCaller is not null)
+        {
+            if (!string.Equals(currentUserSid, targetCaller.Sid, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+        else if (allowedUserSids is null || !ContainsSidOrdinalIgnoreCase(allowedUserSids, currentUserSid))
+        {
+            return false;
+        }
+
+        try
+        {
+            targetUserSid = new SecurityIdentifier(currentUserSid);
+            return true;
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsCurrentProcessLocalSystem()
+    {
+        using WindowsIdentity current = WindowsIdentity.GetCurrent();
+        return current.User?.IsWellKnown(WellKnownSidType.LocalSystemSid) == true;
+    }
+
+    private static bool TryFindActiveAllowedSession(
+        IReadOnlyCollection<string> allowedUserSids,
+        bool acquirePrimaryToken,
+        out string? matchedSid,
+        out SafeKernelHandle? primaryToken)
+    {
+        matchedSid = null;
+        primaryToken = null;
+
+        List<uint> activeSessions = [];
+        List<uint> disconnectedSessions = [];
+        EnumerateInteractiveHostSessions(activeSessions, disconnectedSessions);
+        if (activeSessions.Count == 0)
+        {
+            return false;
+        }
+
+        // Prefer the active physical console session first so multi-session hosts select the
+        // foreground desktop user rather than an arbitrary secondary session.
+        uint activeConsoleSession = WTSGetActiveConsoleSessionId();
+        if (activeConsoleSession != 0 && activeConsoleSession != InvalidSessionId)
+        {
+            int consoleIdx = activeSessions.IndexOf(activeConsoleSession);
+            if (consoleIdx > 0)
+            {
+                activeSessions.RemoveAt(consoleIdx);
+                activeSessions.Insert(0, activeConsoleSession);
+            }
+        }
+
+        for (int i = 0; i < activeSessions.Count; i++)
+        {
+            if (TryAcquireSessionToken(
+                    activeSessions[i],
+                    sid => !PipeSecurityHelper.IsSystemAccountSid(sid) && ContainsSidOrdinalIgnoreCase(allowedUserSids, sid),
+                    acquirePrimaryToken,
+                    requireElevatedToken: false,
+                    out matchedSid,
+                    out primaryToken))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryAcquireSessionToken(
+        uint sessionId,
+        Func<string, bool> isAllowedSid,
+        bool acquirePrimaryToken,
+        bool requireElevatedToken,
+        out string? matchedSid,
+        out SafeKernelHandle? primaryToken)
+    {
+        matchedSid = null;
+        primaryToken = null;
+
+        if (!WTSQueryUserToken(sessionId, out SafeKernelHandle wtsToken) || wtsToken.IsInvalid)
+        {
+            wtsToken.Dispose();
+            return false;
+        }
+
+        using (wtsToken)
+        {
+            if (!TryExtractTokenUserSid(wtsToken, out string? actualSid)
+                || string.IsNullOrWhiteSpace(actualSid)
+                || !isAllowedSid(actualSid))
+            {
+                return false;
+            }
+
+            if (acquirePrimaryToken)
+            {
+                if (!TryCreatePrimaryTokenForSession(
+                        wtsToken,
+                        sessionId,
+                        requireElevatedToken,
+                        out SafeKernelHandle? duplicated)
+                    || duplicated is null
+                    || duplicated.IsInvalid)
+                {
+                    duplicated?.Dispose();
+                    return false;
+                }
+
+                primaryToken = duplicated;
+            }
+
+            matchedSid = actualSid;
+            return true;
+        }
+    }
+
+    private static unsafe bool TryCreatePrimaryTokenForSession(
+        SafeKernelHandle wtsToken,
+        uint sessionId,
+        bool requireElevatedToken,
+        out SafeKernelHandle? primaryToken)
+    {
+        primaryToken = null;
+
+        if (!requireElevatedToken)
+        {
+            if (!DuplicateTokenEx(
+                    wtsToken,
+                    MaximumAllowed,
+                    nint.Zero,
+                    SecurityImpersonation,
+                    TokenPrimary,
+                    out SafeKernelHandle duplicated)
+                || duplicated.IsInvalid)
+            {
+                duplicated.Dispose();
+                return false;
+            }
+
+            primaryToken = duplicated;
+            return true;
+        }
+
+        // Preserve High-IL isolation when an elevated administrator triggered priming (e.g., template
+        // provisioning or maintenance): resolve the linked full admin token rather than spawning the
+        // helper at Medium IL where non-elevated processes in the same desktop session could tamper with it.
+        uint elevationType = 0;
+        if (!GetTokenInformation(
+                wtsToken,
+                TokenElevationTypeClass,
+                &elevationType,
+                sizeof(uint),
+                out _))
+        {
+            return false;
+        }
+
+        SafeKernelHandle? elevatedPrimary = null;
+        if (elevationType == TokenElevationTypeFull || IsTokenElevated(wtsToken))
+        {
+            if (!DuplicateTokenEx(
+                    wtsToken,
+                    MaximumAllowed,
+                    nint.Zero,
+                    SecurityImpersonation,
+                    TokenPrimary,
+                    out SafeKernelHandle duplicated)
+                || duplicated.IsInvalid)
+            {
+                duplicated.Dispose();
+                return false;
+            }
+
+            elevatedPrimary = duplicated;
+        }
+        else if (elevationType == TokenElevationTypeLimited)
+        {
+            TokenLinkedToken linked = default;
+            if (!GetTokenInformation(
+                    wtsToken,
+                    TokenLinkedTokenClass,
+                    &linked,
+                    (uint)sizeof(TokenLinkedToken),
+                    out _)
+                || linked.LinkedToken == nint.Zero)
+            {
+                return false;
+            }
+
+            using var rawLinkedHandle = new SafeKernelHandle(linked.LinkedToken, ownsHandle: true);
+            if (!DuplicateTokenEx(
+                    rawLinkedHandle,
+                    MaximumAllowed,
+                    nint.Zero,
+                    SecurityImpersonation,
+                    TokenPrimary,
+                    out SafeKernelHandle duplicated)
+                || duplicated.IsInvalid)
+            {
+                duplicated.Dispose();
+                return false;
+            }
+
+            elevatedPrimary = duplicated;
+        }
+        else
+        {
+            return false;
+        }
+
+        if (!IsTokenElevated(elevatedPrimary))
+        {
+            elevatedPrimary.Dispose();
+            return false;
+        }
+
+        uint tokenSessionId = 0;
+        if (!GetTokenInformation(
+                elevatedPrimary,
+                TokenSessionIdClass,
+                &tokenSessionId,
+                sizeof(uint),
+                out _)
+            || tokenSessionId != sessionId)
+        {
+            if (!SetTokenInformation(
+                    elevatedPrimary,
+                    TokenSessionIdClass,
+                    &sessionId,
+                    sizeof(uint)))
+            {
+                elevatedPrimary.Dispose();
+                return false;
+            }
+        }
+
+        primaryToken = elevatedPrimary;
+        return true;
+    }
+
+    private static unsafe bool IsTokenElevated(SafeKernelHandle tokenHandle)
+    {
+        TokenElevation elevation = default;
+        if (!GetTokenInformation(
+                tokenHandle,
+                TokenElevationClass,
+                &elevation,
+                (uint)sizeof(TokenElevation),
+                out _))
+        {
+            return false;
+        }
+
+        return elevation.TokenIsElevated != 0;
+    }
+
+    private static bool ContainsSidOrdinalIgnoreCase(IReadOnlyCollection<string> sids, string candidate)
+    {
+        foreach (string sid in sids)
+        {
+            if (string.Equals(sid, candidate, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static async Task WaitForVerifiedHelperPipeClientAsync(
@@ -607,10 +1177,20 @@ internal sealed partial class GuestSessionPrimer
         CallerIdentityInfo caller,
         string expectedUserSid)
     {
+        bool requireElevatedToken = caller.IsElevatedAdmin;
+        bool MatchesExpectedSid(string sid) =>
+            string.Equals(sid, expectedUserSid, StringComparison.OrdinalIgnoreCase);
+
         // Try caller's own session first when > 0, then fall through to all interactive WTS sessions
         // matching caller.Sid (handles SSH/Task Scheduler caller.SessionId == 0 and host RDP session switches).
         if (caller.SessionId > 0
-            && TryAcquireSessionPrimaryTokenForSid((uint)caller.SessionId, expectedUserSid, out SafeKernelHandle? directToken))
+            && TryAcquireSessionToken(
+                (uint)caller.SessionId,
+                MatchesExpectedSid,
+                acquirePrimaryToken: true,
+                requireElevatedToken: requireElevatedToken,
+                out _,
+                out SafeKernelHandle? directToken))
         {
             return directToken;
         }
@@ -627,7 +1207,13 @@ internal sealed partial class GuestSessionPrimer
                 continue;
             }
 
-            if (TryAcquireSessionPrimaryTokenForSid(sid, expectedUserSid, out SafeKernelHandle? token))
+            if (TryAcquireSessionToken(
+                    sid,
+                    MatchesExpectedSid,
+                    acquirePrimaryToken: true,
+                    requireElevatedToken: requireElevatedToken,
+                    out _,
+                    out SafeKernelHandle? token))
             {
                 return token;
             }
@@ -641,7 +1227,13 @@ internal sealed partial class GuestSessionPrimer
                 continue;
             }
 
-            if (TryAcquireSessionPrimaryTokenForSid(sid, expectedUserSid, out SafeKernelHandle? token))
+            if (TryAcquireSessionToken(
+                    sid,
+                    MatchesExpectedSid,
+                    acquirePrimaryToken: true,
+                    requireElevatedToken: requireElevatedToken,
+                    out _,
+                    out SafeKernelHandle? token))
             {
                 return token;
             }
@@ -687,44 +1279,6 @@ internal sealed partial class GuestSessionPrimer
         finally
         {
             WTSFreeMemory(sessionsPtr);
-        }
-    }
-
-    private static bool TryAcquireSessionPrimaryTokenForSid(
-        uint sessionId,
-        string expectedUserSid,
-        out SafeKernelHandle? primaryToken)
-    {
-        primaryToken = null;
-        if (!WTSQueryUserToken(sessionId, out SafeKernelHandle wtsToken) || wtsToken.IsInvalid)
-        {
-            wtsToken.Dispose();
-            return false;
-        }
-
-        using (wtsToken)
-        {
-            if (!TryExtractTokenUserSid(wtsToken, out string? actualSid)
-                || !string.Equals(actualSid, expectedUserSid, StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
-
-            if (!DuplicateTokenEx(
-                    wtsToken,
-                    MaximumAllowed,
-                    nint.Zero,
-                    SecurityImpersonation,
-                    TokenPrimary,
-                    out SafeKernelHandle duplicated)
-                || duplicated.IsInvalid)
-            {
-                duplicated.Dispose();
-                return false;
-            }
-
-            primaryToken = duplicated;
-            return true;
         }
     }
 
@@ -974,6 +1528,18 @@ internal sealed partial class GuestSessionPrimer
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    private struct TokenElevation
+    {
+        public uint TokenIsElevated;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TokenLinkedToken
+    {
+        public nint LinkedToken;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     private struct StartupInfoW
     {
         public uint Cb;
@@ -1079,6 +1645,15 @@ internal sealed partial class GuestSessionPrimer
         uint tokenInformationLength,
         out uint returnLength);
 
+    [LibraryImport("advapi32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static unsafe partial bool SetTokenInformation(
+        SafeKernelHandle tokenHandle,
+        int tokenInformationClass,
+        void* tokenInformation,
+        uint tokenInformationLength);
+
     [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -1158,6 +1733,10 @@ internal sealed partial class GuestSessionPrimer
         uint dwDesiredAccess,
         [MarshalAs(UnmanagedType.Bool)] bool inheritHandle,
         uint options);
+
+    [LibraryImport("kernel32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial uint WTSGetActiveConsoleSessionId();
 
     [LibraryImport("kernel32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
