@@ -1621,7 +1621,7 @@ internal sealed class SandboxExecCoordinator
                 ErrorCode: IpcErrorCodes.AccessDenied));
         }
 
-        if (session.AgentHealth == GuestAgentHealth.Unresponsive)
+        if (session.AgentHealth != GuestAgentHealth.Healthy)
         {
             return (null, new IpcResponse(
                 requestId,

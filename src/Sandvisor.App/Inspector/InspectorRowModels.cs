@@ -59,6 +59,16 @@ public enum NetworkSortColumn
     Status = 5,
 }
 
+public enum ApiSortColumn
+{
+    Timestamp = 0,
+    Process = 1,
+    Category = 2,
+    ApiName = 3,
+    Arguments = 4,
+    Result = 5,
+}
+
 public enum InspectorFilterFieldKind
 {
     Text = 0,
@@ -410,6 +420,70 @@ public sealed partial class InspectorNetworkRow : ObservableObject
     {
         OnPropertyChanged(nameof(StatusText));
         OnPropertyChanged(nameof(ProcessDisplay));
+    }
+}
+
+public sealed partial class InspectorApiRow : ObservableObject
+{
+    public InspectorApiRow(TelemetryApiEvent record, Bitmap? iconBitmap = null)
+    {
+        Record = record;
+        IconBitmap = iconBitmap;
+    }
+
+    public TelemetryApiEvent Record { get; }
+
+    public Bitmap? IconBitmap { get; }
+
+    public bool HasIcon => IconBitmap is not null;
+
+    public bool HasNoIcon => IconBitmap is null;
+
+    public long Sequence => Record.Sequence;
+
+    public string SequenceText => Record.Sequence.ToString(CultureInfo.InvariantCulture);
+
+    public DateTimeOffset TimestampUtc => Record.TimestampUtc;
+
+    public string TimestampDisplay => Record.TimestampUtc.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+
+    public string ProcessDisplay => InspectorViewModel.FormatSourceProcess(Record.ProcessName, Record.ProcessId, Record.Source);
+
+    public string RawCategory => Record.Category;
+
+    public string CategoryDisplay => InspectorViewModel.FormatApiCategory(Record.Category);
+
+    public string ApiName => Record.ApiName;
+
+    public string ArgumentsSummary => string.IsNullOrWhiteSpace(Record.ArgumentsSummary)
+        ? "—"
+        : Record.ArgumentsSummary;
+
+    public string ReturnStatusDisplay => InspectorViewModel.FormatApiReturnStatus(Record.ReturnStatus);
+
+    public uint CallerTrustTier => Record.CallerTrustTier;
+
+    public bool IsSuspiciousCaller => Record.CallerTrustTier >= 2;
+
+    public bool IsFailedResult => InspectorViewModel.IsApiFailedReturnStatus(Record.ReturnStatus);
+
+    public bool IsWarnResult => IsSuspiciousCaller || IsFailedResult;
+
+    public bool IsNormalResult => !IsWarnResult;
+
+    public string? ResultTooltip => IsSuspiciousCaller
+        ? Loc.Instance.InspectorApiCallerTierUnbacked
+        : null;
+
+    [ObservableProperty]
+    public partial bool IsSelected { get; set; }
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(ProcessDisplay));
+        OnPropertyChanged(nameof(CategoryDisplay));
+        OnPropertyChanged(nameof(ReturnStatusDisplay));
+        OnPropertyChanged(nameof(ResultTooltip));
     }
 }
 

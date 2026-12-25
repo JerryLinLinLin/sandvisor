@@ -29,6 +29,7 @@ public enum InspectorTab
     Files = 3,
     Registry = 4,
     Network = 5,
+    Api = 6,
 }
 
 public enum HomeTargetMode

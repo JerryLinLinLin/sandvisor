@@ -1111,6 +1111,39 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string AgentSkillToastTitle => GetApp("AgentSkill.ToastTitle");
     public string AgentSkillInvalidProjectDirTitle => GetApp("AgentSkill.InvalidProjectDirTitle");
 
+    public string InspectorTabApi => GetApp("Inspector.TabApi");
+    public string InspectorColApiCategory => GetApp("Inspector.ColApiCategory");
+    public string InspectorColApiName => GetApp("Inspector.ColApiName");
+    public string InspectorColApiArguments => GetApp("Inspector.ColApiArguments");
+    public string InspectorColApiResult => GetApp("Inspector.ColApiResult");
+    public string InspectorDetailApiTitle => GetApp("Inspector.DetailApiTitle");
+    public string InspectorDetailThreadIdLabel => GetApp("Inspector.DetailThreadIdLabel");
+    public string InspectorDetailModuleLabel => GetApp("Inspector.DetailModuleLabel");
+    public string InspectorDetailCallerLabel => GetApp("Inspector.DetailCallerLabel");
+    public string InspectorDetailCallerTierLabel => GetApp("Inspector.DetailCallerTierLabel");
+    public string InspectorDetailApiDetailLabel => GetApp("Inspector.DetailApiDetailLabel");
+    public string InspectorDetailApiArgsAndDetailLabel => GetApp("Inspector.DetailApiArgsAndDetailLabel");
+    public string InspectorApiCatProcess => GetApp("Inspector.ApiCatProcess");
+    public string InspectorApiCatFile => GetApp("Inspector.ApiCatFile");
+    public string InspectorApiCatRegistry => GetApp("Inspector.ApiCatRegistry");
+    public string InspectorApiCatMemory => GetApp("Inspector.ApiCatMemory");
+    public string InspectorApiCatCryptoTls => GetApp("Inspector.ApiCatCryptoTls");
+    public string InspectorApiCatNetwork => GetApp("Inspector.ApiCatNetwork");
+    public string InspectorApiCatScript => GetApp("Inspector.ApiCatScript");
+    public string InspectorApiCatAntiEvasion => GetApp("Inspector.ApiCatAntiEvasion");
+    public string InspectorApiCatIntegrity => GetApp("Inspector.ApiCatIntegrity");
+    public string InspectorApiCatComWmi => GetApp("Inspector.ApiCatComWmi");
+    public string InspectorApiCatInput => GetApp("Inspector.ApiCatInput");
+    public string InspectorApiCatService => GetApp("Inspector.ApiCatService");
+    public string InspectorApiCatLifecycle => GetApp("Inspector.ApiCatLifecycle");
+    public string InspectorApiCallerTierSystem => GetApp("Inspector.ApiCallerTierSystem");
+    public string InspectorApiCallerTierApp => GetApp("Inspector.ApiCallerTierApp");
+    public string InspectorApiCallerTierUnbacked => GetApp("Inspector.ApiCallerTierUnbacked");
+    public string InspectorFilterSourceApiHook => GetApp("Inspector.FilterSourceApiHook");
+    public string InspectorApiPresetProcessMemory => GetApp("Inspector.ApiPresetProcessMemory");
+    public string InspectorApiPresetAntiEvasionIntegrity => GetApp("Inspector.ApiPresetAntiEvasionIntegrity");
+    public string InspectorApiPresetUnbackedCaller => GetApp("Inspector.ApiPresetUnbackedCaller");
+
     public static bool HasAppKey(string? key) => AppStrings.HasKey(key);
 
     public static string GetApp(string key) => AppStrings.Get(key);

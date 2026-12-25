@@ -32,11 +32,15 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
     private sealed class SandboxDbSlot
     {
-        public Lock SyncLock { get; } = new();
+        public object SyncRoot { get; } = new();
 
         public SandboxTelemetryDatabase? Database;
 
         public long LastAccessedTimestamp;
+
+        public int ActiveUsers;
+
+        public bool IsClosing;
 
         public bool IsRetired;
     }
@@ -98,6 +102,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, SessionPollCursor> _pollCursors =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, byte> _activeStreamSandboxIds =
+        new(StringComparer.OrdinalIgnoreCase);
     private readonly Lock _idleTimerLock = new();
     private readonly Timer _idleEvictionTimer;
 
@@ -133,6 +139,11 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             state: null,
             dueTime: Timeout.InfiniteTimeSpan,
             period: Timeout.InfiniteTimeSpan);
+        _runtime.AttachTelemetryAuditReaders(
+            GetMaxGuestNetworkSequence,
+            CountGuestNetworkEventsAfterSequence,
+            TryGetCopiedInBaselineFiles,
+            CountUnreportedOfflineFiles);
     }
 
     internal TimeSpan IdleDatabaseTimeout
@@ -193,12 +204,15 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 slot = existing;
             }
 
-            lock (slot.SyncLock)
+            lock (slot.SyncRoot)
             {
                 if (slot.IsRetired)
                 {
                     continue;
                 }
+
+                slot.IsClosing = true;
+                WaitForActiveUsersDrainedLocked(slot);
 
                 slot.Database?.Dispose();
                 slot.Database = null;
@@ -207,6 +221,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 SandboxTelemetryDatabase.DeleteDatabaseFiles(dbPath);
 
                 slot.IsRetired = true;
+                Monitor.PulseAll(slot.SyncRoot);
                 lock (_dbMapLock)
                 {
                     if (_dbSlots.TryGetValue(trimmedId, out SandboxDbSlot? current)
@@ -256,7 +271,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 }
             }
 
-            lock (slot.SyncLock)
+            lock (slot.SyncRoot)
             {
                 if (slot.IsRetired)
                 {
@@ -268,12 +283,16 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     return;
                 }
 
+                slot.IsClosing = true;
+                WaitForActiveUsersDrainedLocked(slot);
+
                 if (slot.Database is null)
                 {
                     string dbPath = SandboxTelemetryDatabase.GetDatabasePath(_configStore.DataRootPath, trimmedId);
                     if (!File.Exists(dbPath))
                     {
                         RetireEmptySlotLocked(trimmedId, slot);
+                        Monitor.PulseAll(slot.SyncRoot);
                         _pollGates.TryRemove(trimmedId, out _);
                         _pollCursors.TryRemove(trimmedId, out _);
                         return;
@@ -306,6 +325,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 }
 
                 RetireEmptySlotLocked(trimmedId, slot);
+                Monitor.PulseAll(slot.SyncRoot);
                 _pollGates.TryRemove(trimmedId, out _);
                 _pollCursors.TryRemove(trimmedId, out _);
                 return;
@@ -370,7 +390,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
         if (!session.IsTelemetryEnabled
             || session.RuntimeVmId == Guid.Empty
-            || session.AgentHealth == GuestAgentHealth.Unresponsive
+            || session.AgentHealth != GuestAgentHealth.Healthy
+            || _activeStreamSandboxIds.ContainsKey(session.SandboxId)
             || Volatile.Read(ref _disposed) != 0)
         {
             return;
@@ -525,6 +546,9 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 || (batch.Files is { Count: > 0 })
                 || (batch.Registry is { Count: > 0 })
                 || (batch.Network is { Count: > 0 })
+                || (batch.ApiEvents is { Count: > 0 })
+                || (batch.SecuritySignals is { Count: > 0 })
+                || (batch.HealthMetrics is { Count: > 0 })
                 || (batch.ProcessIconsBase64 is { Count: > 0 });
             bool sequenceAdvanced = batch.LastSequence > cursor.LastGuestSequence;
 
@@ -575,6 +599,422 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         {
             pollGate.Release();
         }
+    }
+
+    public Task RunTelemetryStreamSessionAsync(
+        string sandboxId,
+        Guid runtimeVmId,
+        string sandboxName,
+        CancellationToken cancellationToken = default)
+    {
+        return RunTelemetryStreamSessionAsync(
+            sandboxId,
+            runtimeVmId,
+            sandboxName,
+            ownerSid: null,
+            cancellationToken);
+    }
+
+    public async Task RunTelemetryStreamSessionAsync(
+        string sandboxId,
+        Guid runtimeVmId,
+        string sandboxName,
+        string? ownerSid,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sandboxId);
+        if (runtimeVmId == Guid.Empty || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        string trimmedId = sandboxId.Trim();
+        string effectiveName = string.IsNullOrWhiteSpace(sandboxName) ? trimmedId : sandboxName.Trim();
+        string? effectiveOwnerSid = ownerSid;
+        ActiveSandboxSession? runningSession = null;
+        if (_runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? active) && active is not null)
+        {
+            runningSession = active;
+            effectiveOwnerSid ??= active.OwnerSid;
+        }
+
+        bool IsStreamStillActive() =>
+            IsSessionActiveForTelemetry(trimmedId, runtimeVmId)
+            && !cancellationToken.IsCancellationRequested;
+
+        if (!IsStreamStillActive())
+        {
+            return;
+        }
+
+        _activeStreamSandboxIds[trimmedId] = 0;
+        try
+        {
+            SessionPollCursor cursor = _pollCursors.GetOrAdd(trimmedId, static _ => new SessionPollCursor());
+            long initialGuestSeq = 0;
+            if (TryExecuteWithDatabase(
+                trimmedId,
+                effectiveName,
+                createIfMissing: false,
+                preOpenGuard: IsStreamStillActive,
+                db => db.PreparePollCursor(effectiveName, runtimeVmId, runningSession?.LastKnownAgentInstanceId, effectiveOwnerSid),
+                out long restoredSeq,
+                ownerSid: effectiveOwnerSid))
+            {
+                initialGuestSeq = restoredSeq;
+            }
+
+            if (!IsStreamStillActive())
+            {
+                return;
+            }
+
+            cursor.RuntimeVmId = runtimeVmId;
+            cursor.LastGuestSequence = initialGuestSeq;
+            cursor.LastProcessRevision = null;
+            cursor.DbInitializedForBoot = true;
+
+            await using Stream stream = await _guestControlClient
+                .OpenTelemetryStreamAsync(
+                    runtimeVmId,
+                    afterSequence: initialGuestSeq,
+                    afterProcessRevision: null,
+                    cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+
+            while (IsStreamStillActive())
+            {
+                TelemetryStreamFrame? frame = await TelemetryStreamProtocol
+                    .ReadFrameAsync(stream, cancellationToken)
+                    .ConfigureAwait(false);
+                if (frame is null || !IsStreamStillActive())
+                {
+                    break;
+                }
+
+                if (frame.Kind == TelemetryStreamFrameKind.Heartbeat)
+                {
+                    continue;
+                }
+
+                if ((frame.Kind == TelemetryStreamFrameKind.Batch || frame.Kind == TelemetryStreamFrameKind.DyingGasp)
+                    && frame.Batch is not null)
+                {
+                    GuestTelemetryBatch batch = frame.Batch;
+                    string batchAgentId = GuestControlClient.TryNormalizeAgentInstanceId(batch.AgentInstanceId, out string? safeBatchAgentId)
+                        && !string.IsNullOrEmpty(safeBatchAgentId)
+                        ? safeBatchAgentId
+                        : string.Empty;
+
+                    GuestTelemetryBatch effectiveBatch = batch;
+                    if (!string.IsNullOrEmpty(batchAgentId)
+                        && !string.IsNullOrEmpty(cursor.AgentInstanceId)
+                        && !string.Equals(cursor.AgentInstanceId, batchAgentId, StringComparison.Ordinal))
+                    {
+                        if (runningSession is null || runningSession.TryConsumeAgentRestartBudget(batchAgentId))
+                        {
+                            cursor.AgentInstanceId = batchAgentId;
+                            cursor.LastGuestSequence = 0;
+                            cursor.LastProcessRevision = null;
+                        }
+                        else
+                        {
+                            effectiveBatch = batch with { AgentInstanceId = null };
+                        }
+                    }
+                    else if (!string.IsNullOrEmpty(batchAgentId) && string.IsNullOrEmpty(cursor.AgentInstanceId))
+                    {
+                        cursor.AgentInstanceId = batchAgentId;
+                    }
+                    else if (string.IsNullOrEmpty(batchAgentId) && !string.IsNullOrWhiteSpace(batch.AgentInstanceId))
+                    {
+                        effectiveBatch = batch with { AgentInstanceId = null };
+                    }
+
+                    long committedGuestSeq = Math.Max(cursor.LastGuestSequence, effectiveBatch.LastSequence);
+                    if (HasSufficientTelemetryDiskSpace())
+                    {
+                        if (TryExecuteWithDatabase(
+                            trimmedId,
+                            effectiveName,
+                            createIfMissing: true,
+                            preOpenGuard: IsStreamStillActive,
+                            db =>
+                            {
+                                db.MergeGuestBatch(
+                                    effectiveName,
+                                    effectiveBatch,
+                                    runtimeVmId,
+                                    Volatile.Read(ref _maxStorageBytes),
+                                    effectiveOwnerSid);
+                                return db.LastGuestSequence;
+                            },
+                            out long dbSeq,
+                            ownerSid: effectiveOwnerSid))
+                        {
+                            committedGuestSeq = Math.Max(dbSeq, effectiveBatch.LastSequence);
+                            cursor.LastGuestSequence = committedGuestSeq;
+                            if (effectiveBatch.ProcessRevision.HasValue)
+                            {
+                                cursor.LastProcessRevision = effectiveBatch.ProcessRevision.Value;
+                            }
+                        }
+                    }
+
+                    if (!IsStreamStillActive())
+                    {
+                        break;
+                    }
+
+                    await TelemetryStreamProtocol.WriteFrameAsync(
+                        stream,
+                        new TelemetryStreamFrame(
+                            TelemetryStreamFrameKind.CreditAck,
+                            CreditAck: new TelemetryStreamCreditAck(
+                                AckedSequence: committedGuestSeq,
+                                GrantedCredits: 1)),
+                        cancellationToken).ConfigureAwait(false);
+                }
+            }
+        }
+        finally
+        {
+            _activeStreamSandboxIds.TryRemove(trimmedId, out _);
+        }
+    }
+
+    private bool IsSessionActiveForTelemetry(string sandboxId, Guid runtimeVmId)
+    {
+        return Volatile.Read(ref _disposed) == 0
+            && _runtime.TryGetRunningSession(sandboxId, out ActiveSandboxSession? active)
+            && active is not null
+            && active.RuntimeVmId == runtimeVmId
+            && active.IsTelemetryEnabled;
+    }
+
+    public Dictionary<string, CopiedInBaselineEntry>? TryGetCopiedInBaselineFiles(string sandboxId)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId) || Volatile.Read(ref _disposed) != 0)
+        {
+            return null;
+        }
+
+        string trimmedId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return null;
+        }
+
+        try
+        {
+            if (TryExecuteWithDatabase(
+                trimmedId,
+                fallbackName: null,
+                createIfMissing: false,
+                preOpenGuard: null,
+                static db => db.GetCopiedInBaselineFiles(),
+                out Dictionary<string, CopiedInBaselineEntry> loaded)
+                && loaded.Count > 0)
+            {
+                return loaded;
+            }
+        }
+        catch (Exception ex) when (ex is SqliteException or IOException or UnauthorizedAccessException or ObjectDisposedException)
+        {
+            // Best-effort read for offline forensic audit.
+        }
+
+        return null;
+    }
+
+    public long GetMaxGuestNetworkSequence(string sandboxId)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId) || Volatile.Read(ref _disposed) != 0)
+        {
+            return 0L;
+        }
+
+        string trimmedId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return 0L;
+        }
+
+        try
+        {
+            if (TryExecuteWithDatabase(
+                trimmedId,
+                fallbackName: null,
+                createIfMissing: false,
+                preOpenGuard: null,
+                static db => db.GetMaxGuestNetworkSequence(),
+                out long maxSeq))
+            {
+                return maxSeq;
+            }
+        }
+        catch (Exception ex) when (ex is SqliteException or IOException or UnauthorizedAccessException or ObjectDisposedException)
+        {
+            // Best-effort read for host network mismatch audit.
+        }
+
+        return 0L;
+    }
+
+    public long CountGuestNetworkEventsAfterSequence(string sandboxId, long afterSequence)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId) || Volatile.Read(ref _disposed) != 0)
+        {
+            return 0L;
+        }
+
+        string trimmedId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return 0L;
+        }
+
+        try
+        {
+            if (TryExecuteWithDatabase(
+                trimmedId,
+                fallbackName: null,
+                createIfMissing: false,
+                preOpenGuard: null,
+                db => db.CountGuestNetworkEventsAfterSequence(afterSequence),
+                out long count))
+            {
+                return count;
+            }
+        }
+        catch (Exception ex) when (ex is SqliteException or IOException or UnauthorizedAccessException or ObjectDisposedException)
+        {
+            // Best-effort read for host network mismatch audit.
+        }
+
+        return 0L;
+    }
+
+    public int CountUnreportedOfflineFiles(string sandboxId, IReadOnlyList<TelemetryFileEvent> offlineFiles)
+    {
+        ArgumentNullException.ThrowIfNull(offlineFiles);
+        if (offlineFiles.Count == 0)
+        {
+            return 0;
+        }
+
+        if (string.IsNullOrWhiteSpace(sandboxId) || Volatile.Read(ref _disposed) != 0)
+        {
+            return offlineFiles.Count;
+        }
+
+        string trimmedId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return offlineFiles.Count;
+        }
+
+        try
+        {
+            if (TryExecuteWithDatabase(
+                trimmedId,
+                fallbackName: null,
+                createIfMissing: false,
+                preOpenGuard: null,
+                db => db.CountUnreportedOfflineFiles(offlineFiles),
+                out int unreported))
+            {
+                return unreported;
+            }
+        }
+        catch (Exception ex) when (ex is SqliteException or IOException or UnauthorizedAccessException or ObjectDisposedException)
+        {
+            // If live DB is unreadable/empty, treat offline files as unreported.
+        }
+
+        return offlineFiles.Count;
+    }
+
+    public void RecordHostNetworkEvent(string sandboxId, TelemetryNetworkEvent ev)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId)
+            || ev is null
+            || Volatile.Read(ref _disposed) != 0
+            || !HasSufficientTelemetryDiskSpace())
+        {
+            return;
+        }
+
+        string trimmedId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return;
+        }
+
+        string? sandboxName = null;
+        string? ownerSid = null;
+        if (_runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? running) && running is not null)
+        {
+            sandboxName = running.Name;
+            ownerSid = running.OwnerSid;
+        }
+
+        TelemetryNetworkEvent hostEvent = ev with { Source = TelemetrySource.HostNetwork };
+        _ = TryExecuteWithDatabase(
+            trimmedId,
+            fallbackName: sandboxName,
+            createIfMissing: true,
+            preOpenGuard: null,
+            db =>
+            {
+                db.InsertHostNetworkEvent(hostEvent, Volatile.Read(ref _maxStorageBytes));
+                return true;
+            },
+            out _,
+            ownerSid: ownerSid);
+    }
+
+    public void RecordHostSecuritySignal(string sandboxId, TelemetrySecuritySignal signal)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId)
+            || signal is null
+            || Volatile.Read(ref _disposed) != 0
+            || !HasSufficientTelemetryDiskSpace())
+        {
+            return;
+        }
+
+        string trimmedId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return;
+        }
+
+        string? sandboxName = null;
+        string? ownerSid = null;
+        if (_runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? running) && running is not null)
+        {
+            sandboxName = running.Name;
+            ownerSid = running.OwnerSid;
+        }
+
+        TelemetrySecuritySignal hostSignal = signal with
+        {
+            TrustLevel = TelemetryTrustLevel.HostVerified,
+            Source = TelemetrySource.HostAudit,
+        };
+        _ = TryExecuteWithDatabase(
+            trimmedId,
+            fallbackName: sandboxName,
+            createIfMissing: true,
+            preOpenGuard: null,
+            db =>
+            {
+                db.InsertHostSecuritySignal(hostSignal);
+                return true;
+            },
+            out _,
+            ownerSid: ownerSid);
     }
 
     private bool HasSufficientTelemetryDiskSpace()
@@ -732,7 +1172,9 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             }
         }
 
-        if (isRunning && runningSession!.IsTelemetryEnabled)
+        if (isRunning
+            && runningSession!.IsTelemetryEnabled
+            && !_activeStreamSandboxIds.ContainsKey(trimmedId))
         {
             await PollRunningSessionAsync(runningSession, cancellationToken).ConfigureAwait(false);
         }
@@ -844,7 +1286,9 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             }
         }
 
-        if (isRunning && runningSession!.IsTelemetryEnabled)
+        if (isRunning
+            && runningSession!.IsTelemetryEnabled
+            && !_activeStreamSandboxIds.ContainsKey(trimmedId))
         {
             await PollRunningSessionAsync(runningSession, cancellationToken).ConfigureAwait(false);
         }
@@ -959,7 +1403,9 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             }
         }
 
-        if (isRunning && runningSession!.IsTelemetryEnabled)
+        if (isRunning
+            && runningSession!.IsTelemetryEnabled
+            && !_activeStreamSandboxIds.ContainsKey(trimmedId))
         {
             await PollRunningSessionAsync(runningSession, cancellationToken).ConfigureAwait(false);
         }
@@ -1245,7 +1691,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     return ElevationRequiredResponse(requestId);
                 }
 
-                if (runningSession.AgentHealth == GuestAgentHealth.Unresponsive)
+                if (runningSession.AgentHealth != GuestAgentHealth.Healthy)
                 {
                     return new IpcResponse(
                         requestId,
@@ -1641,7 +2087,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             return ElevationRequiredResponse(requestId);
         }
 
-        if (runningSession.AgentHealth == GuestAgentHealth.Unresponsive)
+        if (runningSession.AgentHealth != GuestAgentHealth.Healthy)
         {
             return new IpcResponse(
                 requestId,
@@ -1793,11 +2239,14 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         for (int i = 0; i < snapshot.Count; i++)
         {
             SandboxDbSlot slot = snapshot[i];
-            lock (slot.SyncLock)
+            lock (slot.SyncRoot)
             {
+                slot.IsClosing = true;
+                WaitForActiveUsersDrainedLocked(slot);
                 slot.Database?.Dispose();
                 slot.Database = null;
                 slot.IsRetired = true;
+                Monitor.PulseAll(slot.SyncRoot);
             }
         }
 
@@ -1805,6 +2254,14 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         // calls may still execute finally { pollGate.Release(); }. SemaphoreSlim without
         // AvailableWaitHandle allocates no OS kernel wait handles.
         _pollGates.Clear();
+    }
+
+    private static void WaitForActiveUsersDrainedLocked(SandboxDbSlot slot)
+    {
+        while (slot.ActiveUsers > 0)
+        {
+            _ = Monitor.Wait(slot.SyncRoot, 50);
+        }
     }
 
     private bool TryExecuteWithDatabase<T>(
@@ -1837,10 +2294,17 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 slot = existing;
             }
 
-            lock (slot.SyncLock)
+            SandboxTelemetryDatabase db;
+            lock (slot.SyncRoot)
             {
                 if (slot.IsRetired)
                 {
+                    continue;
+                }
+
+                if (slot.IsClosing)
+                {
+                    _ = Monitor.Wait(slot.SyncRoot, 50);
                     continue;
                 }
 
@@ -1852,7 +2316,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
                 if (preOpenGuard is not null && !preOpenGuard())
                 {
-                    if (slot.Database is null)
+                    if (slot.Database is null && slot.ActiveUsers == 0)
                     {
                         RetireEmptySlotLocked(trimmedId, slot);
                     }
@@ -1866,7 +2330,11 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     string dbPath = SandboxTelemetryDatabase.GetDatabasePath(_configStore.DataRootPath, trimmedId);
                     if (!createIfMissing && !File.Exists(dbPath))
                     {
-                        RetireEmptySlotLocked(trimmedId, slot);
+                        if (slot.ActiveUsers == 0)
+                        {
+                            RetireEmptySlotLocked(trimmedId, slot);
+                        }
+
                         result = default!;
                         return false;
                     }
@@ -1874,36 +2342,94 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     slot.Database = OpenOrRecoverDatabaseLocked(trimmedId, fallbackName ?? trimmedId, dbPath, ownerSid);
                 }
 
-                try
-                {
-                    result = action(slot.Database);
-                    Volatile.Write(ref slot.LastAccessedTimestamp, Stopwatch.GetTimestamp());
-                    if (!_runtime.IsRunning(trimmedId))
-                    {
-                        ScheduleIdleEvictionIfNeeded(IdleDatabaseTimeout);
-                    }
+                db = slot.Database;
+                slot.ActiveUsers++;
+            }
 
-                    return true;
+            // Execute DB work outside slot.SyncRoot so concurrent WAL ReadOnly queries never block behind writers.
+            bool activeUserReleased = false;
+            try
+            {
+                result = action(db);
+                Volatile.Write(ref slot.LastAccessedTimestamp, Stopwatch.GetTimestamp());
+                if (!_runtime.IsRunning(trimmedId))
+                {
+                    ScheduleIdleEvictionIfNeeded(IdleDatabaseTimeout);
                 }
-                catch (SqliteException ex)
+
+                return true;
+            }
+            catch (SqliteException ex)
+            {
+                bool shouldRetryLoop = false;
+                SandboxTelemetryDatabase? recoveredDb = null;
+                lock (slot.SyncRoot)
                 {
-                    string dbPath = slot.Database.DbPath;
-                    string? knownOwnerSid = !string.IsNullOrWhiteSpace(ownerSid) ? ownerSid : slot.Database.OwnerSid;
-                    slot.Database.Dispose();
-                    slot.Database = null;
-
-                    string quarantinedPath = SandboxTelemetryDatabase.QuarantineDatabaseFiles(dbPath);
-                    RecordTelemetryDatabaseQuarantined(trimmedId, fallbackName ?? trimmedId, dbPath, quarantinedPath, ex, knownOwnerSid);
-
-                    slot.Database = new SandboxTelemetryDatabase(trimmedId, fallbackName ?? trimmedId, dbPath, _logger);
-                    result = action(slot.Database);
-                    Volatile.Write(ref slot.LastAccessedTimestamp, Stopwatch.GetTimestamp());
-                    if (!_runtime.IsRunning(trimmedId))
+                    slot.ActiveUsers--;
+                    activeUserReleased = true;
+                    if (slot.IsClosing || slot.IsRetired || !ReferenceEquals(slot.Database, db))
                     {
-                        ScheduleIdleEvictionIfNeeded(IdleDatabaseTimeout);
-                    }
+                        if (slot.ActiveUsers == 0)
+                        {
+                            Monitor.PulseAll(slot.SyncRoot);
+                        }
 
-                    return true;
+                        shouldRetryLoop = true;
+                    }
+                    else
+                    {
+                        slot.IsClosing = true;
+                        try
+                        {
+                            WaitForActiveUsersDrainedLocked(slot);
+
+                            string dbPath = db.DbPath;
+                            string? knownOwnerSid = !string.IsNullOrWhiteSpace(ownerSid) ? ownerSid : db.OwnerSid;
+                            db.Dispose();
+                            slot.Database = null;
+
+                            string quarantinedPath = SandboxTelemetryDatabase.QuarantineDatabaseFiles(dbPath);
+                            RecordTelemetryDatabaseQuarantined(trimmedId, fallbackName ?? trimmedId, dbPath, quarantinedPath, ex, knownOwnerSid);
+
+                            recoveredDb = new SandboxTelemetryDatabase(trimmedId, fallbackName ?? trimmedId, dbPath, _logger);
+                            slot.Database = recoveredDb;
+                            slot.ActiveUsers++;
+                            activeUserReleased = false;
+                        }
+                        finally
+                        {
+                            slot.IsClosing = false;
+                            Monitor.PulseAll(slot.SyncRoot);
+                        }
+                    }
+                }
+
+                if (shouldRetryLoop)
+                {
+                    continue;
+                }
+
+                result = action(recoveredDb!);
+                Volatile.Write(ref slot.LastAccessedTimestamp, Stopwatch.GetTimestamp());
+                if (!_runtime.IsRunning(trimmedId))
+                {
+                    ScheduleIdleEvictionIfNeeded(IdleDatabaseTimeout);
+                }
+
+                return true;
+            }
+            finally
+            {
+                if (!activeUserReleased)
+                {
+                    lock (slot.SyncRoot)
+                    {
+                        slot.ActiveUsers--;
+                        if (slot.ActiveUsers == 0)
+                        {
+                            Monitor.PulseAll(slot.SyncRoot);
+                        }
+                    }
                 }
             }
         }
@@ -2037,7 +2563,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 continue;
             }
 
-            if (!slot.SyncLock.TryEnter())
+            if (!Monitor.TryEnter(slot.SyncRoot))
             {
                 TimeSpan retry = timeout < TimeSpan.FromSeconds(5) ? timeout : TimeSpan.FromSeconds(5);
                 if (!earliestRemaining.HasValue || retry < earliestRemaining.Value)
@@ -2050,8 +2576,23 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
             try
             {
-                if (Volatile.Read(ref _disposed) != 0 || slot.IsRetired || slot.Database is null || _runtime.IsRunning(sandboxId))
+                if (Volatile.Read(ref _disposed) != 0
+                    || slot.IsRetired
+                    || slot.IsClosing
+                    || slot.Database is null
+                    || _runtime.IsRunning(sandboxId))
                 {
+                    continue;
+                }
+
+                if (slot.ActiveUsers > 0)
+                {
+                    TimeSpan retry = timeout < TimeSpan.FromSeconds(5) ? timeout : TimeSpan.FromSeconds(5);
+                    if (!earliestRemaining.HasValue || retry < earliestRemaining.Value)
+                    {
+                        earliestRemaining = retry;
+                    }
+
                     continue;
                 }
 
@@ -2075,11 +2616,12 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 slot.Database.Dispose();
                 slot.Database = null;
                 RetireEmptySlotLocked(sandboxId, slot);
+                Monitor.PulseAll(slot.SyncRoot);
                 _pollGates.TryRemove(sandboxId, out _);
             }
             finally
             {
-                slot.SyncLock.Exit();
+                Monitor.Exit(slot.SyncRoot);
             }
         }
 

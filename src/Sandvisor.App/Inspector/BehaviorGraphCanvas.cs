@@ -13,6 +13,7 @@ public enum BehaviorGraphNodeKind
     File = 1,
     Registry = 2,
     Network = 3,
+    Api = 4,
 }
 
 public sealed class BehaviorGraphNode

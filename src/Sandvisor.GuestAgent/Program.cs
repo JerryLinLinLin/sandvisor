@@ -5,6 +5,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Console;
 using Sandvisor.Core.Models;
 using Sandvisor.GuestAgent.Gui;
+using Sandvisor.GuestAgent.Hooks;
 using Sandvisor.GuestAgent.Services;
 using Sandvisor.GuestAgent.WinFsp;
 
@@ -120,6 +121,9 @@ internal static class Program
                         sessionName: string.IsNullOrWhiteSpace(options.EtwSessionName)
                             ? KernelTelemetryCollector.TraceSessionName
                             : options.EtwSessionName));
+                    services.AddSingleton(sp => new GuestApiHookManager(
+                        sp.GetRequiredService<KernelTelemetryCollector>(),
+                        sp.GetRequiredService<ILogger<GuestApiHookManager>>()));
                     services.AddSingleton(sp => new GuestVpnTunnelService(
                         sp.GetRequiredService<KernelTelemetryCollector>(),
                         sp.GetRequiredService<ILogger<GuestVpnTunnelService>>(),
@@ -134,6 +138,7 @@ internal static class Program
                         options,
                         sp.GetRequiredService<Plan9MountManager>(),
                         sp.GetRequiredService<KernelTelemetryCollector>(),
+                        sp.GetRequiredService<GuestApiHookManager>(),
                         sp.GetRequiredService<GuestVpnTunnelService>(),
                         sp.GetRequiredService<GuestDiagnosticRingBuffer>(),
                         sp.GetRequiredService<GuestSessionKeyStore>(),
@@ -176,6 +181,7 @@ internal static class Program
         GuestAgentOptions options,
         Plan9MountManager mountManager,
         KernelTelemetryCollector telemetryCollector,
+        GuestApiHookManager apiHookManager,
         GuestVpnTunnelService vpnTunnelService,
         GuestDiagnosticRingBuffer diagnosticRingBuffer,
         GuestSessionKeyStore sessionKeyStore,
@@ -193,7 +199,9 @@ internal static class Program
                 diagnosticRingBuffer: diagnosticRingBuffer,
                 vpnTunnelService: vpnTunnelService,
                 ownsVpnTunnelService: false,
-                sessionKeyStore: sessionKeyStore)
+                sessionKeyStore: sessionKeyStore,
+                apiHookManager: apiHookManager,
+                ownsApiHookManager: false)
             : new GuestControlServer(
                 mountManager,
                 ownsMountManager: false,
@@ -209,7 +217,9 @@ internal static class Program
                 enforceRailCallerImagePath: !options.ConsoleMode,
                 vpnExecutablePathForAcl: options.VpnTunnelExecutablePath,
                 serviceName: options.ServiceName,
-                rdpTargetPort: options.RdpTargetPort);
+                rdpTargetPort: options.RdpTargetPort,
+                apiHookManager: apiHookManager,
+                ownsApiHookManager: false);
     }
 
     private static void PrintUsage()
@@ -498,6 +508,7 @@ internal sealed class GuestAgentHostedService : IHostedService
     private readonly GuestControlServer _controlServer;
     private readonly GuestVpnTunnelService _vpnTunnelService;
     private readonly Plan9MountManager _mountManager;
+    private readonly GuestApiHookManager _apiHookManager;
     private readonly KernelTelemetryCollector _telemetryCollector;
     private readonly GuestAgentOptions _options;
     private readonly ILogger<GuestAgentHostedService> _logger;
@@ -507,6 +518,7 @@ internal sealed class GuestAgentHostedService : IHostedService
         GuestControlServer controlServer,
         GuestVpnTunnelService vpnTunnelService,
         Plan9MountManager mountManager,
+        GuestApiHookManager apiHookManager,
         KernelTelemetryCollector telemetryCollector,
         GuestAgentOptions options,
         ILogger<GuestAgentHostedService> logger)
@@ -515,6 +527,7 @@ internal sealed class GuestAgentHostedService : IHostedService
         _controlServer = controlServer;
         _vpnTunnelService = vpnTunnelService;
         _mountManager = mountManager;
+        _apiHookManager = apiHookManager;
         _telemetryCollector = telemetryCollector;
         _options = options;
         _logger = logger;
@@ -553,6 +566,7 @@ internal sealed class GuestAgentHostedService : IHostedService
         await _vpnTunnelService.DisposeAsync().ConfigureAwait(false);
         await _rdpBridge.DisposeAsync().ConfigureAwait(false);
         await _mountManager.DisposeAsync().ConfigureAwait(false);
+        _apiHookManager.Dispose();
         _telemetryCollector.Dispose();
 
         GuestAgentHostLog.Stopped(_logger);

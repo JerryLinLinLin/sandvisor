@@ -1,34 +1,68 @@
 using System.Buffers.Binary;
+using System.Globalization;
 using System.Net;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
+using Sandvisor.Core.Models;
 
 namespace Sandvisor.GuestAgent.Services;
 
 public sealed partial class KernelTelemetryCollector
 {
+    private enum EtwSessionKind : byte
+    {
+        Critical = 0,
+        SysProc = 1,
+        Bulk = 2,
+        Watchdog = 3,
+    }
+
+    private sealed class EtwCallbackContext(
+        KernelTelemetryCollector collector,
+        EtwUnmanagedRingBuffer ring,
+        EtwSessionKind kind)
+    {
+        public KernelTelemetryCollector Collector { get; } = collector;
+
+        public EtwUnmanagedRingBuffer Ring { get; } = ring;
+
+        public EtwSessionKind Kind { get; } = kind;
+    }
+
     private const uint ErrorSuccess = 0u;
     private const uint ErrorAccessDenied = 5u;
     private const uint ErrorAlreadyExists = 183u;
     private const ulong InvalidProcessTraceHandle = ulong.MaxValue;
 
     private const uint WnodeFlagTracedGuid = 0x00020000u;
-    private const uint WnodeClientContextSystemTime = 2u;
+    private const uint WnodeClientContextQpc = 1u;
     private const uint EventTraceRealTimeMode = 0x00000100u;
+    private const uint EventTraceSystemLoggerMode = 0x02000000u;
+    private const uint EventTraceIndependentSessionMode = 0x08000000u;
     private const uint EventTraceControlQuery = 0u;
     private const uint EventTraceControlStop = 1u;
     private const uint EventControlCodeEnableProvider = 1u;
     private const byte TraceLevelInformation = 4;
+    private const byte TraceLevelVerbose = 5;
     private const uint ProcessTraceModeRealTime = 0x00000100u;
     private const uint ProcessTraceModeEventRecord = 0x10000000u;
     private const ushort EventHeaderFlag32BitHeader = 0x0020;
 
     private const uint EnableTraceParametersVersion2 = 2u;
+    private const uint EventEnablePropertyProcessStartKey = 0x00000080u;
+    private const ushort EventHeaderExtTypeProcessStartKey = 0x000D;
     private const uint EventFilterTypeEventId = 0x80000200u;
 
+    private const int ThreadPriorityTimeCritical = 15;
+    private const int CriticalRingCapacityBytes = 4 * 1024 * 1024;
+    private const int SysProcRingCapacityBytes = 4 * 1024 * 1024;
+    private const int BulkRingCapacityBytes = 16 * 1024 * 1024;
+    private const int WatchdogRingCapacityBytes = 256 * 1024;
+
     private const ulong KeywordKernelProcess = 0x10ul | 0x20ul; // Process + Thread
-    private const ulong KeywordKernelFile = 0x10ul | 0x80ul | 0x200ul | 0x400ul | 0x800ul | 0x1000ul;
+    private const ulong KeywordKernelFileCreate = 0x80ul;
+    private const ulong KeywordKernelFile = 0x10ul | KeywordKernelFileCreate | 0x200ul | 0x400ul | 0x800ul | 0x1000ul;
     private const ulong KeywordKernelRegistry = 0x1ul | 0x100ul | 0x200ul | 0x1000ul | 0x2000ul | 0x4000ul;
     private const ulong KeywordKernelNetwork = 0x10ul | 0x20ul;
     private const ulong KeywordDnsClientAll = 0ul;
@@ -37,6 +71,9 @@ public sealed partial class KernelTelemetryCollector
     private const ulong KeywordTaskSchedulerAll = 0ul;
     private const ulong KeywordShellCoreExec = 0x04010000ul;
     private const ulong KeywordAppModelRuntimeProcess = 0x1ul;
+    private const ulong KeywordAuditApiCallsAll = 0ul;
+    private const ulong KeywordSystemProcessGeneral = 0x1ul;
+    private const ulong KeywordEventTracingWatchdog = 0x10ul | 0x20ul; // ETW_KEYWORD_SESSION | ETW_KEYWORD_PROVIDER
 
     private const uint RegCreatedNewKeyDisposition = 1u;
 
@@ -50,29 +87,135 @@ public sealed partial class KernelTelemetryCollector
     private static readonly Guid s_taskSchedulerProviderId = new("DE7B24EA-73C8-4A09-985D-5BDADCFA9017");
     private static readonly Guid s_shellCoreProviderId = new("30336ED4-E327-447C-9DE0-51B652C86108");
     private static readonly Guid s_appModelRuntimeProviderId = new("F1EF270A-0D32-4352-BA52-DBAB41E1D859");
+    private static readonly Guid s_kernelAuditApiCallsProviderId = new("E02A841C-75A3-4FA7-AFC8-AE09CF9B7F23");
+    private static readonly Guid s_systemProcessProviderId = new("151F55DC-467D-471F-83B5-5F889D46FF66");
+    private static readonly Guid s_classicProcessGuid = new("3D6FA8D0-FE05-11D0-9DDA-00C04FD7BA7C");
+    private static readonly Guid s_kernelEventTracingProviderId = new("B675EC37-BDB6-4648-BC92-F3FDC74D3CA2");
 
     private static ReadOnlySpan<ushort> KernelProcessEventIds => [1, 2, 3];
     private static ReadOnlySpan<ushort> KernelFileEventIds => [10, 11, 12, 16, 26, 27, 30];
     private static ReadOnlySpan<ushort> KernelRegistryEventIds => [1, 2, 3, 5, 6, 13];
     private static ReadOnlySpan<ushort> KernelNetworkEventIds => [12, 28, 42, 58];
     private static ReadOnlySpan<ushort> DnsClientEventIds => [3008, 3020];
-    private static ReadOnlySpan<ushort> WmiActivityEventIds => [23];
+    private static ReadOnlySpan<ushort> WmiActivityEventIds => [11, 23];
     private static ReadOnlySpan<ushort> ServicesEventIds => [105, 200, 201, 202, 203, 204, 205];
     private static ReadOnlySpan<ushort> TaskSchedulerEventIds => [106, 129, 140, 200];
     private static ReadOnlySpan<ushort> ShellCoreEventIds => [9707, 9708, 9709, 9710];
     private static ReadOnlySpan<ushort> AppModelRuntimeEventIds => [1];
+    private static ReadOnlySpan<ushort> KernelAuditApiCallsEventIds => [2, 5, 6];
+    private static ReadOnlySpan<ushort> KernelEventTracingEventIds => [11, 12, 15, 17];
+
+    private EtwUnmanagedRingBuffer? _criticalRing;
+    private EtwUnmanagedRingBuffer? _sysProcRing;
+    private EtwUnmanagedRingBuffer? _bulkRing;
+    private EtwUnmanagedRingBuffer? _watchdogRing;
+
+    private ulong _criticalConsumerHandle = InvalidProcessTraceHandle;
+    private ulong _sysProcConsumerHandle = InvalidProcessTraceHandle;
+    private ulong _bulkConsumerHandle = InvalidProcessTraceHandle;
+    private ulong _watchdogConsumerHandle = InvalidProcessTraceHandle;
+
+    private Thread? _criticalConsumerThread;
+    private Thread? _sysProcConsumerThread;
+    private Thread? _bulkConsumerThread;
+    private Thread? _watchdogConsumerThread;
+
+    private void EnsureUnmanagedRingsAllocatedLocked()
+    {
+        _criticalRing ??= new EtwUnmanagedRingBuffer(CriticalRingCapacityBytes);
+        _sysProcRing ??= new EtwUnmanagedRingBuffer(SysProcRingCapacityBytes);
+        _bulkRing ??= new EtwUnmanagedRingBuffer(BulkRingCapacityBytes);
+        _watchdogRing ??= new EtwUnmanagedRingBuffer(WatchdogRingCapacityBytes);
+    }
+
+    private void ResetUnmanagedRingsWhenStoppedLocked()
+    {
+        // Only safe when all ETW producer threads and the Correlator thread are completely stopped.
+        if (IsCorrelatorActive
+            || _criticalConsumerThread?.IsAlive == true
+            || _sysProcConsumerThread?.IsAlive == true
+            || _bulkConsumerThread?.IsAlive == true
+            || _watchdogConsumerThread?.IsAlive == true)
+        {
+            return;
+        }
+
+        _criticalRing?.Reset();
+        _sysProcRing?.Reset();
+        _bulkRing?.Reset();
+        _watchdogRing?.Reset();
+    }
+
+    private void DisposeUnmanagedRingsLocked()
+    {
+        _criticalRing?.Dispose();
+        _criticalRing = null;
+
+        _sysProcRing?.Dispose();
+        _sysProcRing = null;
+
+        _bulkRing?.Dispose();
+        _bulkRing = null;
+
+        _watchdogRing?.Dispose();
+        _watchdogRing = null;
+    }
 
     private unsafe bool StartEtwSessionCore()
     {
-        // Stop any stale session left over from a prior abnormal termination.
-        StopTraceSessionBestEffort(0ul, _sessionName);
-        ResetSingleThreadEtwCaches();
+        Volatile.Write(ref _stoppingEtw, 0);
+        Volatile.Write(ref _bulkSheddingActive, 0);
+        _bulkHighWaterSinceTimestamp = 0;
 
-        uint status = StartTraceSession(out ulong sessionHandle);
+        // Stop any stale sessions left over from a prior abnormal termination.
+        StopTraceSessionBestEffort(0ul, _sessionName);
+        StopTraceSessionBestEffort(0ul, _sysProcSessionName);
+        StopTraceSessionBestEffort(0ul, _bulkSessionName);
+        StopTraceSessionBestEffort(0ul, _watchdogSessionName);
+        ResetSingleThreadEtwCaches();
+        ResetUnmanagedRingsWhenStoppedLocked();
+
+        // Start Critical session first; if insufficient privileges, fail cleanly without allocating unmanaged rings.
+        if (!StartCriticalSessionLocked())
+        {
+            return false;
+        }
+
+        // Start the single dedicated Correlator thread before opening secondary sessions.
+        StartCorrelatorThread();
+
+        // Best-effort secondary sessions: SysProc (kernel CommandLine), Bulk (File+Registry), Watchdog (ETW tamper).
+        _ = StartSysProcSessionLocked();
+        _ = StartBulkSessionLocked();
+        _ = StartWatchdogSessionLocked();
+
+        if (_logger is not null)
+        {
+            KernelTelemetryLog.EtwStarted(_logger, _sessionName);
+        }
+
+        return true;
+    }
+
+    private unsafe bool StartCriticalSessionLocked()
+    {
+        uint status = StartTraceSession(
+            _sessionName,
+            bufferSizeKb: 64u,
+            minBuffers: 16u,
+            maxBuffers: 64u,
+            logFileMode: EventTraceRealTimeMode | EventTraceIndependentSessionMode,
+            out ulong sessionHandle);
         if (status == ErrorAlreadyExists)
         {
             StopTraceSessionBestEffort(0ul, _sessionName);
-            status = StartTraceSession(out sessionHandle);
+            status = StartTraceSession(
+                _sessionName,
+                bufferSizeKb: 64u,
+                minBuffers: 16u,
+                maxBuffers: 64u,
+                logFileMode: EventTraceRealTimeMode | EventTraceIndependentSessionMode,
+                out sessionHandle);
         }
 
         if (status != ErrorSuccess)
@@ -93,7 +236,34 @@ public sealed partial class KernelTelemetryCollector
         }
 
         Volatile.Write(ref _sessionHandle, sessionHandle);
+        EnsureUnmanagedRingsAllocatedLocked();
+        EnableCriticalSessionProviders(sessionHandle);
 
+        if (!OpenAndStartConsumerThread(
+            _sessionName,
+            _criticalRing!,
+            EtwSessionKind.Critical,
+            "SysTraceCritical",
+            ThreadPriority.Highest,
+            setTimeCritical: true,
+            ref _criticalConsumerHandle,
+            ref _criticalConsumerThread))
+        {
+            ulong toStop = Interlocked.Exchange(ref _sessionHandle, 0ul);
+            if (toStop != 0ul)
+            {
+                StopTraceSessionBestEffort(toStop, _sessionName);
+            }
+
+            return false;
+        }
+
+        Volatile.Write(ref _etwActive, 1);
+        return true;
+    }
+
+    private void EnableCriticalSessionProviders(ulong sessionHandle)
+    {
         EnableProviderWithEventFilterBestEffort(
             sessionHandle,
             s_kernelProcessProviderId,
@@ -102,22 +272,11 @@ public sealed partial class KernelTelemetryCollector
             optionalProvider: false);
         EnableProviderWithEventFilterBestEffort(
             sessionHandle,
-            s_kernelFileProviderId,
-            KeywordKernelFile,
-            KernelFileEventIds,
-            optionalProvider: false);
-        EnableProviderWithEventFilterBestEffort(
-            sessionHandle,
-            s_kernelRegistryProviderId,
-            KeywordKernelRegistry,
-            KernelRegistryEventIds,
-            optionalProvider: false);
-        EnableProviderWithEventFilterBestEffort(
-            sessionHandle,
             s_kernelNetworkProviderId,
             KeywordKernelNetwork,
             KernelNetworkEventIds,
-            optionalProvider: false);
+            optionalProvider: false,
+            enableProperty: EventEnablePropertyProcessStartKey);
         EnableProviderWithEventFilterBestEffort(
             sessionHandle,
             s_dnsClientProviderId,
@@ -125,7 +284,7 @@ public sealed partial class KernelTelemetryCollector
             DnsClientEventIds,
             optionalProvider: false);
 
-        // Low-volume public ETW breakaway & shell correlation providers degrade gracefully on older/stripped SKUs.
+        // Low-volume public ETW breakaway, WMI query, and Tier A audit providers degrade gracefully on stripped SKUs.
         EnableProviderWithEventFilterBestEffort(
             sessionHandle,
             s_wmiActivityProviderId,
@@ -156,21 +315,248 @@ public sealed partial class KernelTelemetryCollector
             KeywordAppModelRuntimeProcess,
             AppModelRuntimeEventIds,
             optionalProvider: true);
+        EnableProviderWithEventFilterBestEffort(
+            sessionHandle,
+            s_kernelAuditApiCallsProviderId,
+            KeywordAuditApiCallsAll,
+            KernelAuditApiCallsEventIds,
+            optionalProvider: true,
+            enableProperty: EventEnablePropertyProcessStartKey);
+    }
 
-        GCHandle selfHandle = GCHandle.Alloc(this, GCHandleType.Normal);
+    private unsafe bool StartSysProcSessionLocked()
+    {
+        uint mode = EventTraceRealTimeMode | EventTraceSystemLoggerMode | EventTraceIndependentSessionMode;
+        uint status = StartTraceSession(
+            _sysProcSessionName,
+            bufferSizeKb: 64u,
+            minBuffers: 8u,
+            maxBuffers: 32u,
+            logFileMode: mode,
+            out ulong sessionHandle);
+        if (status == ErrorAlreadyExists)
+        {
+            StopTraceSessionBestEffort(0ul, _sysProcSessionName);
+            status = StartTraceSession(
+                _sysProcSessionName,
+                bufferSizeKb: 64u,
+                minBuffers: 8u,
+                maxBuffers: 32u,
+                logFileMode: mode,
+                out sessionHandle);
+        }
+
+        if (status != ErrorSuccess)
+        {
+            Volatile.Write(ref _sysProcActive, 0);
+            if (_logger is not null)
+            {
+                KernelTelemetryLog.EtwOptionalProviderSkipped(_logger, s_systemProcessProviderId, status);
+            }
+
+            return false;
+        }
+
+        Volatile.Write(ref _sysProcSessionHandle, sessionHandle);
+        EnableProviderWithEventFilterBestEffort(
+            sessionHandle,
+            s_systemProcessProviderId,
+            KeywordSystemProcessGeneral,
+            ReadOnlySpan<ushort>.Empty,
+            optionalProvider: true);
+
+        if (!OpenAndStartConsumerThread(
+            _sysProcSessionName,
+            _sysProcRing!,
+            EtwSessionKind.SysProc,
+            "SysTraceSysProc",
+            ThreadPriority.Highest,
+            setTimeCritical: true,
+            ref _sysProcConsumerHandle,
+            ref _sysProcConsumerThread))
+        {
+            ulong toStop = Interlocked.Exchange(ref _sysProcSessionHandle, 0ul);
+            if (toStop != 0ul)
+            {
+                StopTraceSessionBestEffort(toStop, _sysProcSessionName);
+            }
+
+            Volatile.Write(ref _sysProcActive, 0);
+            return false;
+        }
+
+        Volatile.Write(ref _sysProcActive, 1);
+        return true;
+    }
+
+    private unsafe bool StartBulkSessionLocked()
+    {
+        uint mode = EventTraceRealTimeMode | EventTraceIndependentSessionMode;
+        uint status = StartTraceSession(
+            _bulkSessionName,
+            bufferSizeKb: 256u,
+            minBuffers: 32u,
+            maxBuffers: 128u,
+            logFileMode: mode,
+            out ulong sessionHandle);
+        if (status == ErrorAlreadyExists)
+        {
+            StopTraceSessionBestEffort(0ul, _bulkSessionName);
+            status = StartTraceSession(
+                _bulkSessionName,
+                bufferSizeKb: 256u,
+                minBuffers: 32u,
+                maxBuffers: 128u,
+                logFileMode: mode,
+                out sessionHandle);
+        }
+
+        if (status != ErrorSuccess)
+        {
+            if (_logger is not null)
+            {
+                KernelTelemetryLog.EtwStartFailed(_logger, _bulkSessionName, status);
+            }
+
+            return false;
+        }
+
+        Volatile.Write(ref _bulkSessionHandle, sessionHandle);
+        EnableBulkSessionProviders(sessionHandle);
+
+        if (!OpenAndStartConsumerThread(
+            _bulkSessionName,
+            _bulkRing!,
+            EtwSessionKind.Bulk,
+            "SysTraceBulk",
+            ThreadPriority.AboveNormal,
+            setTimeCritical: false,
+            ref _bulkConsumerHandle,
+            ref _bulkConsumerThread))
+        {
+            ulong toStop = Interlocked.Exchange(ref _bulkSessionHandle, 0ul);
+            if (toStop != 0ul)
+            {
+                StopTraceSessionBestEffort(toStop, _bulkSessionName);
+            }
+
+            return false;
+        }
+
+        return true;
+    }
+
+    private void EnableBulkSessionProviders(ulong sessionHandle)
+    {
+        ulong fileKeywords = Volatile.Read(ref _bulkSheddingActive) != 0
+            ? (KeywordKernelFile & ~KeywordKernelFileCreate)
+            : KeywordKernelFile;
+        EnableProviderWithEventFilterBestEffort(
+            sessionHandle,
+            s_kernelFileProviderId,
+            fileKeywords,
+            KernelFileEventIds,
+            optionalProvider: false,
+            enableProperty: EventEnablePropertyProcessStartKey);
+        EnableProviderWithEventFilterBestEffort(
+            sessionHandle,
+            s_kernelRegistryProviderId,
+            KeywordKernelRegistry,
+            KernelRegistryEventIds,
+            optionalProvider: false,
+            enableProperty: EventEnablePropertyProcessStartKey);
+    }
+
+    private unsafe bool StartWatchdogSessionLocked()
+    {
+        uint mode = EventTraceRealTimeMode | EventTraceIndependentSessionMode;
+        uint status = StartTraceSession(
+            _watchdogSessionName,
+            bufferSizeKb: 16u,
+            minBuffers: 4u,
+            maxBuffers: 8u,
+            logFileMode: mode,
+            out ulong sessionHandle);
+        if (status == ErrorAlreadyExists)
+        {
+            StopTraceSessionBestEffort(0ul, _watchdogSessionName);
+            status = StartTraceSession(
+                _watchdogSessionName,
+                bufferSizeKb: 16u,
+                minBuffers: 4u,
+                maxBuffers: 8u,
+                logFileMode: mode,
+                out sessionHandle);
+        }
+
+        if (status != ErrorSuccess)
+        {
+            if (_logger is not null)
+            {
+                KernelTelemetryLog.EtwOptionalProviderSkipped(_logger, s_kernelEventTracingProviderId, status);
+            }
+
+            return false;
+        }
+
+        Volatile.Write(ref _watchdogSessionHandle, sessionHandle);
+        // MUST use TRACE_LEVEL_VERBOSE (5) with ETW_KEYWORD_SESSION | ETW_KEYWORD_PROVIDER (0x10 | 0x20).
+        EnableProviderWithEventFilterBestEffort(
+            sessionHandle,
+            s_kernelEventTracingProviderId,
+            KeywordEventTracingWatchdog,
+            KernelEventTracingEventIds,
+            optionalProvider: true,
+            level: TraceLevelVerbose);
+
+        if (!OpenAndStartConsumerThread(
+            _watchdogSessionName,
+            _watchdogRing!,
+            EtwSessionKind.Watchdog,
+            "SysTraceWatchdog",
+            ThreadPriority.AboveNormal,
+            setTimeCritical: false,
+            ref _watchdogConsumerHandle,
+            ref _watchdogConsumerThread))
+        {
+            ulong toStop = Interlocked.Exchange(ref _watchdogSessionHandle, 0ul);
+            if (toStop != 0ul)
+            {
+                StopTraceSessionBestEffort(toStop, _watchdogSessionName);
+            }
+
+            return false;
+        }
+
+        return true;
+    }
+
+    private unsafe bool OpenAndStartConsumerThread(
+        string sessionName,
+        EtwUnmanagedRingBuffer ring,
+        EtwSessionKind kind,
+        string threadName,
+        ThreadPriority threadPriority,
+        bool setTimeCritical,
+        ref ulong consumerHandleSlot,
+        ref Thread? consumerThreadSlot)
+    {
+        var callbackContext = new EtwCallbackContext(this, ring, kind);
+        GCHandle contextHandle = GCHandle.Alloc(callbackContext, GCHandleType.Normal);
         ulong consumerHandle = InvalidProcessTraceHandle;
         bool threadStarted = false;
 
         try
         {
-            fixed (char* sessionNamePtr = _sessionName)
+            fixed (char* sessionNamePtr = sessionName)
             {
                 EtwNative.EventTraceLogfileW logfile = default;
                 logfile.LoggerName = sessionNamePtr;
+                // Deliberately omit PROCESS_TRACE_MODE_RAW_TIMESTAMP so ProcessTrace converts QPC to UTC FILETIME.
                 logfile.ProcessTraceMode = ProcessTraceModeRealTime | ProcessTraceModeEventRecord;
                 logfile.BufferCallback = &OnBufferCallback;
                 logfile.EventRecordCallback = &OnEventRecordCallback;
-                logfile.Context = GCHandle.ToIntPtr(selfHandle);
+                logfile.Context = GCHandle.ToIntPtr(contextHandle);
 
                 consumerHandle = EtwNative.OpenTraceW(ref logfile);
             }
@@ -180,56 +566,43 @@ public sealed partial class KernelTelemetryCollector
                 int openError = Marshal.GetLastPInvokeError();
                 if (_logger is not null)
                 {
-                    KernelTelemetryLog.EtwOpenTraceFailed(_logger, _sessionName, (uint)openError);
+                    KernelTelemetryLog.EtwOpenTraceFailed(_logger, sessionName, (uint)openError);
                 }
 
                 return false;
             }
 
-            Volatile.Write(ref _consumerHandle, consumerHandle);
-            Volatile.Write(ref _etwActive, 1);
+            Volatile.Write(ref consumerHandleSlot, consumerHandle);
 
             ulong capturedHandle = consumerHandle;
-            var consumerThread = new Thread(() => RunProcessTraceLoop(capturedHandle, selfHandle))
+            var consumerThread = new Thread(() => RunProcessTraceLoop(capturedHandle, kind, contextHandle, setTimeCritical))
             {
                 IsBackground = true,
-                Name = "SysTraceConsumer",
+                Name = threadName,
+                Priority = threadPriority,
             };
-            _consumerThread = consumerThread;
+            consumerThreadSlot = consumerThread;
             consumerThread.Start();
             threadStarted = true;
-
-            if (_logger is not null)
-            {
-                KernelTelemetryLog.EtwStarted(_logger, _sessionName);
-            }
-
             return true;
         }
         finally
         {
             if (!threadStarted)
             {
-                _consumerThread = null;
-                Volatile.Write(ref _etwActive, 0);
+                consumerThreadSlot = null;
                 if (consumerHandle != InvalidProcessTraceHandle)
                 {
-                    ulong toClose = Interlocked.Exchange(ref _consumerHandle, InvalidProcessTraceHandle);
+                    ulong toClose = Interlocked.Exchange(ref consumerHandleSlot, InvalidProcessTraceHandle);
                     if (toClose != InvalidProcessTraceHandle)
                     {
                         _ = EtwNative.CloseTrace(toClose);
                     }
                 }
 
-                if (selfHandle.IsAllocated)
+                if (contextHandle.IsAllocated)
                 {
-                    selfHandle.Free();
-                }
-
-                ulong toStop = Interlocked.Exchange(ref _sessionHandle, 0ul);
-                if (toStop != 0ul)
-                {
-                    StopTraceSessionBestEffort(toStop, _sessionName);
+                    contextHandle.Free();
                 }
             }
         }
@@ -237,28 +610,139 @@ public sealed partial class KernelTelemetryCollector
 
     private void StopEtwSessionCore()
     {
+        Volatile.Write(ref _stoppingEtw, 1);
         Volatile.Write(ref _etwActive, 0);
+        Volatile.Write(ref _sysProcActive, 0);
+        Volatile.Write(ref _bulkSheddingActive, 0);
 
-        ulong sessionHandle = Interlocked.Exchange(ref _sessionHandle, 0ul);
+        try
+        {
+            _ = StopSessionHandleAndConsumer(ref _watchdogSessionHandle, _watchdogSessionName, ref _watchdogConsumerHandle, ref _watchdogConsumerThread);
+            _ = StopSessionHandleAndConsumer(ref _bulkSessionHandle, _bulkSessionName, ref _bulkConsumerHandle, ref _bulkConsumerThread);
+            _ = StopSessionHandleAndConsumer(ref _sysProcSessionHandle, _sysProcSessionName, ref _sysProcConsumerHandle, ref _sysProcConsumerThread);
+            _ = StopSessionHandleAndConsumer(ref _sessionHandle, _sessionName, ref _criticalConsumerHandle, ref _criticalConsumerThread);
+
+            StopCorrelatorThread();
+            ResetSingleThreadEtwCaches();
+        }
+        finally
+        {
+            Volatile.Write(ref _stoppingEtw, 0);
+        }
+    }
+
+    private static bool StopSessionHandleAndConsumer(
+        ref ulong sessionHandleSlot,
+        string sessionName,
+        ref ulong consumerHandleSlot,
+        ref Thread? consumerThreadSlot)
+    {
+        ulong sessionHandle = Interlocked.Exchange(ref sessionHandleSlot, 0ul);
         if (sessionHandle != 0ul)
         {
-            StopTraceSessionBestEffort(sessionHandle, _sessionName);
+            StopTraceSessionBestEffort(sessionHandle, sessionName);
         }
 
-        ulong consumerHandle = Interlocked.Exchange(ref _consumerHandle, InvalidProcessTraceHandle);
+        ulong consumerHandle = Interlocked.Exchange(ref consumerHandleSlot, InvalidProcessTraceHandle);
         if (consumerHandle != InvalidProcessTraceHandle)
         {
             _ = EtwNative.CloseTrace(consumerHandle);
         }
 
-        Thread? thread = _consumerThread;
-        _consumerThread = null;
+        Thread? thread = consumerThreadSlot;
         if (thread is not null && thread.IsAlive && thread != Thread.CurrentThread)
         {
-            _ = thread.Join(TimeSpan.FromSeconds(3));
+            if (!thread.Join(TimeSpan.FromSeconds(3)))
+            {
+                return false;
+            }
         }
 
-        ResetSingleThreadEtwCaches();
+        consumerThreadSlot = null;
+        return true;
+    }
+
+    private void RecoverTamperedEtwSessionBestEffort(string sessionName, Guid disabledProviderId)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || !IsTelemetryEnabled)
+        {
+            return;
+        }
+
+        lock (_etwLifecycleLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0 || !IsTelemetryEnabled || !_started)
+            {
+                return;
+            }
+
+            if (disabledProviderId != Guid.Empty)
+            {
+                if (string.Equals(sessionName, _sessionName, StringComparison.OrdinalIgnoreCase))
+                {
+                    ulong handle = Volatile.Read(ref _sessionHandle);
+                    if (handle != 0ul)
+                    {
+                        EnableCriticalSessionProviders(handle);
+                    }
+                }
+                else if (string.Equals(sessionName, _bulkSessionName, StringComparison.OrdinalIgnoreCase))
+                {
+                    ulong handle = Volatile.Read(ref _bulkSessionHandle);
+                    if (handle != 0ul)
+                    {
+                        EnableBulkSessionProviders(handle);
+                    }
+                }
+                else if (string.Equals(sessionName, _sysProcSessionName, StringComparison.OrdinalIgnoreCase))
+                {
+                    ulong handle = Volatile.Read(ref _sysProcSessionHandle);
+                    if (handle != 0ul)
+                    {
+                        EnableProviderWithEventFilterBestEffort(
+                            handle,
+                            s_systemProcessProviderId,
+                            KeywordSystemProcessGeneral,
+                            ReadOnlySpan<ushort>.Empty,
+                            optionalProvider: true);
+                    }
+                }
+
+                return;
+            }
+
+            // Never reset any SPSC ring during live watchdog recovery: the Correlator and sibling
+            // session producer threads remain active. Only restart a session after its prior producer
+            // thread has exited cleanly so each ring maintains a strict single producer.
+            if (string.Equals(sessionName, _sessionName, StringComparison.OrdinalIgnoreCase))
+            {
+                if (StopSessionHandleAndConsumer(ref _sessionHandle, _sessionName, ref _criticalConsumerHandle, ref _criticalConsumerThread))
+                {
+                    _ = StartCriticalSessionLocked();
+                }
+            }
+            else if (string.Equals(sessionName, _bulkSessionName, StringComparison.OrdinalIgnoreCase))
+            {
+                if (StopSessionHandleAndConsumer(ref _bulkSessionHandle, _bulkSessionName, ref _bulkConsumerHandle, ref _bulkConsumerThread))
+                {
+                    _ = StartBulkSessionLocked();
+                }
+            }
+            else if (string.Equals(sessionName, _sysProcSessionName, StringComparison.OrdinalIgnoreCase))
+            {
+                if (StopSessionHandleAndConsumer(ref _sysProcSessionHandle, _sysProcSessionName, ref _sysProcConsumerHandle, ref _sysProcConsumerThread))
+                {
+                    _ = StartSysProcSessionLocked();
+                }
+            }
+            else if (string.Equals(sessionName, _watchdogSessionName, StringComparison.OrdinalIgnoreCase))
+            {
+                if (StopSessionHandleAndConsumer(ref _watchdogSessionHandle, _watchdogSessionName, ref _watchdogConsumerHandle, ref _watchdogConsumerThread))
+                {
+                    _ = StartWatchdogSessionLocked();
+                }
+            }
+        }
     }
 
     private void ResetSingleThreadEtwCaches()
@@ -269,8 +753,17 @@ public sealed partial class KernelTelemetryCollector
         _recentFileWriteTicks.Clear();
     }
 
-    private unsafe void RunProcessTraceLoop(ulong consumerHandle, GCHandle selfHandle)
+    private unsafe void RunProcessTraceLoop(
+        ulong consumerHandle,
+        EtwSessionKind kind,
+        GCHandle contextHandle,
+        bool setTimeCritical)
     {
+        if (setTimeCritical)
+        {
+            _ = EtwNative.SetThreadPriority(EtwNative.GetCurrentThread(), ThreadPriorityTimeCritical);
+        }
+
         try
         {
             ulong handle = consumerHandle;
@@ -278,23 +771,57 @@ public sealed partial class KernelTelemetryCollector
         }
         finally
         {
-            if (Interlocked.CompareExchange(ref _consumerHandle, InvalidProcessTraceHandle, consumerHandle) == consumerHandle)
+            switch (kind)
             {
-                Volatile.Write(ref _etwActive, 0);
-                _ = EtwNative.CloseTrace(consumerHandle);
+                case EtwSessionKind.Critical:
+                    if (Interlocked.CompareExchange(ref _criticalConsumerHandle, InvalidProcessTraceHandle, consumerHandle) == consumerHandle)
+                    {
+                        Volatile.Write(ref _etwActive, 0);
+                        _ = EtwNative.CloseTrace(consumerHandle);
+                    }
+
+                    break;
+                case EtwSessionKind.SysProc:
+                    if (Interlocked.CompareExchange(ref _sysProcConsumerHandle, InvalidProcessTraceHandle, consumerHandle) == consumerHandle)
+                    {
+                        Volatile.Write(ref _sysProcActive, 0);
+                        _ = EtwNative.CloseTrace(consumerHandle);
+                    }
+
+                    break;
+                case EtwSessionKind.Bulk:
+                    if (Interlocked.CompareExchange(ref _bulkConsumerHandle, InvalidProcessTraceHandle, consumerHandle) == consumerHandle)
+                    {
+                        _ = EtwNative.CloseTrace(consumerHandle);
+                    }
+
+                    break;
+                case EtwSessionKind.Watchdog:
+                    if (Interlocked.CompareExchange(ref _watchdogConsumerHandle, InvalidProcessTraceHandle, consumerHandle) == consumerHandle)
+                    {
+                        _ = EtwNative.CloseTrace(consumerHandle);
+                    }
+
+                    break;
             }
 
-            if (selfHandle.IsAllocated)
+            if (contextHandle.IsAllocated)
             {
-                selfHandle.Free();
+                contextHandle.Free();
             }
         }
     }
 
-    private unsafe uint StartTraceSession(out ulong sessionHandle)
+    private static unsafe uint StartTraceSession(
+        string sessionName,
+        uint bufferSizeKb,
+        uint minBuffers,
+        uint maxBuffers,
+        uint logFileMode,
+        out ulong sessionHandle)
     {
         uint propsSize = (uint)sizeof(EtwNative.EventTraceProperties);
-        uint extraBytes = Math.Max(2048u, (uint)((_sessionName.Length + 1) * sizeof(char) * 2));
+        uint extraBytes = Math.Max(2048u, (uint)((sessionName.Length + 1) * sizeof(char) * 2));
         uint totalBytes = propsSize + extraBytes;
 
         byte* buffer = (byte*)NativeMemory.AllocZeroed(totalBytes);
@@ -303,15 +830,15 @@ public sealed partial class KernelTelemetryCollector
             EtwNative.EventTraceProperties* props = (EtwNative.EventTraceProperties*)buffer;
             props->Wnode.BufferSize = totalBytes;
             props->Wnode.Flags = WnodeFlagTracedGuid;
-            props->Wnode.ClientContext = WnodeClientContextSystemTime;
-            props->BufferSize = 128u;
-            props->MinimumBuffers = 8u;
-            props->MaximumBuffers = 96u;
-            props->LogFileMode = EventTraceRealTimeMode;
+            props->Wnode.ClientContext = WnodeClientContextQpc;
+            props->BufferSize = bufferSizeKb;
+            props->MinimumBuffers = minBuffers;
+            props->MaximumBuffers = maxBuffers;
+            props->LogFileMode = logFileMode;
             props->FlushTimer = 1u;
             props->LoggerNameOffset = propsSize;
 
-            return EtwNative.StartTraceW(out sessionHandle, _sessionName, buffer);
+            return EtwNative.StartTraceW(out sessionHandle, sessionName, buffer);
         }
         finally
         {
@@ -324,7 +851,9 @@ public sealed partial class KernelTelemetryCollector
         Guid providerId,
         ulong matchAnyKeyword,
         ReadOnlySpan<ushort> eventIds,
-        bool optionalProvider)
+        bool optionalProvider,
+        byte level = TraceLevelInformation,
+        uint enableProperty = 0u)
     {
         uint status;
         if (!eventIds.IsEmpty)
@@ -354,7 +883,7 @@ public sealed partial class KernelTelemetryCollector
             var enableParams = new EtwNative.EnableTraceParameters
             {
                 Version = EnableTraceParametersVersion2,
-                EnableProperty = 0u,
+                EnableProperty = enableProperty,
                 ControlFlags = 0u,
                 SourceId = Guid.Empty,
                 EnableFilterDesc = (nint)(&filterDescriptor),
@@ -365,7 +894,29 @@ public sealed partial class KernelTelemetryCollector
                 sessionHandle,
                 in providerId,
                 EventControlCodeEnableProvider,
-                TraceLevelInformation,
+                level,
+                matchAnyKeyword,
+                matchAllKeyword: 0ul,
+                timeout: 0u,
+                enableParameters: &enableParams);
+        }
+        else if (enableProperty != 0u)
+        {
+            var enableParams = new EtwNative.EnableTraceParameters
+            {
+                Version = EnableTraceParametersVersion2,
+                EnableProperty = enableProperty,
+                ControlFlags = 0u,
+                SourceId = Guid.Empty,
+                EnableFilterDesc = nint.Zero,
+                FilterDescCount = 0u,
+            };
+
+            status = EtwNative.EnableTraceEx2(
+                sessionHandle,
+                in providerId,
+                EventControlCodeEnableProvider,
+                level,
                 matchAnyKeyword,
                 matchAllKeyword: 0ul,
                 timeout: 0u,
@@ -377,7 +928,7 @@ public sealed partial class KernelTelemetryCollector
                 sessionHandle,
                 in providerId,
                 EventControlCodeEnableProvider,
-                TraceLevelInformation,
+                level,
                 matchAnyKeyword,
                 matchAllKeyword: 0ul,
                 timeout: 0u,
@@ -397,6 +948,54 @@ public sealed partial class KernelTelemetryCollector
         }
     }
 
+    private unsafe void QueryAndRecordSessionHealth(
+        ulong handle,
+        string sessionName,
+        long ringDropped,
+        long hookRingDropped,
+        bool bulkSheddingActive,
+        DateTimeOffset timestampUtc)
+    {
+        if (handle == 0ul)
+        {
+            return;
+        }
+
+        uint propsSize = (uint)sizeof(EtwNative.EventTraceProperties);
+        uint extraBytes = Math.Max(2048u, (uint)((sessionName.Length + 1) * sizeof(char) * 2));
+        uint totalBytes = propsSize + extraBytes;
+
+        byte* buffer = (byte*)NativeMemory.AllocZeroed(totalBytes);
+        try
+        {
+            EtwNative.EventTraceProperties* props = (EtwNative.EventTraceProperties*)buffer;
+            props->Wnode.BufferSize = totalBytes;
+            props->LoggerNameOffset = propsSize;
+
+            uint status = EtwNative.ControlTraceW(handle, sessionName, buffer, EventTraceControlQuery);
+            if (status != ErrorSuccess)
+            {
+                return;
+            }
+
+            RecordHealthMetric(new TelemetryHealthMetric(
+                TimestampUtc: timestampUtc,
+                SessionName: sessionName,
+                EventsLost: props->EventsLost,
+                RealTimeBuffersLost: props->RealTimeBuffersLost,
+                RingDropped: ringDropped,
+                HookRingDropped: hookRingDropped,
+                BulkSheddingActive: bulkSheddingActive,
+                Detail: string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Buffers={props->NumberOfBuffers}, Free={props->FreeBuffers}, Written={props->BuffersWritten}")));
+        }
+        finally
+        {
+            NativeMemory.Free(buffer);
+        }
+    }
+
     public unsafe string BuildDiagnosticSummary()
     {
         bool enabled = IsTelemetryEnabled;
@@ -404,7 +1003,7 @@ public sealed partial class KernelTelemetryCollector
         if (handle == 0ul)
         {
             return string.Create(
-                System.Globalization.CultureInfo.InvariantCulture,
+                CultureInfo.InvariantCulture,
                 $"Enabled={enabled}, Session='{_sessionName}', Active=false, TrackShellChildren={TrackInteractiveShellChildren}");
         }
 
@@ -423,13 +1022,13 @@ public sealed partial class KernelTelemetryCollector
             if (status != ErrorSuccess)
             {
                 return string.Create(
-                    System.Globalization.CultureInfo.InvariantCulture,
+                    CultureInfo.InvariantCulture,
                     $"Enabled={enabled}, Session='{_sessionName}', Active=true, QueryStatus={status}");
             }
 
             return string.Create(
-                System.Globalization.CultureInfo.InvariantCulture,
-                $"Enabled={enabled}, Session='{_sessionName}', Active=true, Buffers={props->NumberOfBuffers}, FreeBuffers={props->FreeBuffers}, BuffersWritten={props->BuffersWritten}, EventsLost={props->EventsLost}, LogBuffersLost={props->LogBuffersLost}, RealTimeBuffersLost={props->RealTimeBuffersLost}");
+                CultureInfo.InvariantCulture,
+                $"Enabled={enabled}, Session='{_sessionName}', Active=true, SysProc={IsSysProcSessionActive}, BulkShed={IsBulkSheddingActive}, Buffers={props->NumberOfBuffers}, FreeBuffers={props->FreeBuffers}, BuffersWritten={props->BuffersWritten}, EventsLost={props->EventsLost}, RealTimeBuffersLost={props->RealTimeBuffersLost}, RingDrop(C/S/B)={_criticalRing?.DroppedCount ?? 0}/{_sysProcRing?.DroppedCount ?? 0}/{_bulkRing?.DroppedCount ?? 0}");
         }
         finally
         {
@@ -458,6 +1057,27 @@ public sealed partial class KernelTelemetryCollector
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe ulong ExtractProcessStartKey(EtwNative.EventRecord* record)
+    {
+        if (record->ExtendedDataCount > 0 && record->ExtendedData != nint.Zero)
+        {
+            EtwNative.EventHeaderExtendedDataItem* items = (EtwNative.EventHeaderExtendedDataItem*)record->ExtendedData;
+            int count = record->ExtendedDataCount;
+            for (int i = 0; i < count; i++)
+            {
+                if (items[i].ExtType == EventHeaderExtTypeProcessStartKey
+                    && items[i].DataSize >= sizeof(ulong)
+                    && items[i].DataPtr != 0ul)
+                {
+                    return *(ulong*)(nuint)items[i].DataPtr;
+                }
+            }
+        }
+
+        return 0ul;
+    }
+
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static unsafe uint OnBufferCallback(nint logfilePtr)
     {
@@ -473,10 +1093,14 @@ public sealed partial class KernelTelemetryCollector
         }
 
         GCHandle handle = GCHandle.FromIntPtr(logfile->Context);
-        if (!handle.IsAllocated || handle.Target is not KernelTelemetryCollector collector)
+        if (!handle.IsAllocated || handle.Target is not EtwCallbackContext context)
         {
             return 0u;
         }
+
+        KernelTelemetryCollector collector = context.Collector;
+        // Edge-wakeup Correlator once per ETW buffer (amortized <1 ns per event).
+        collector.WakeCorrelator();
 
         return Volatile.Read(ref collector._disposed) == 0
             && Volatile.Read(ref collector._telemetryEnabled) != 0
@@ -493,39 +1117,117 @@ public sealed partial class KernelTelemetryCollector
         }
 
         GCHandle handle = GCHandle.FromIntPtr(record->UserContext);
-        if (!handle.IsAllocated || handle.Target is not KernelTelemetryCollector collector)
+        if (!handle.IsAllocated || handle.Target is not EtwCallbackContext context)
         {
             return;
         }
 
+        KernelTelemetryCollector collector = context.Collector;
         if (Volatile.Read(ref collector._disposed) != 0
             || Volatile.Read(ref collector._telemetryEnabled) == 0)
         {
             return;
         }
 
-        try
+        uint rawPid = record->EventHeader.ProcessId;
+
+        // Zero-allocation ~15 ns L1/L2 PID bitmap pre-filter inside Bulk callback rejects untracked OS chatter.
+        if (context.Kind == EtwSessionKind.Bulk
+            && !collector._trackedPidBitmap.Contains(unchecked((int)rawPid)))
         {
-            collector.HandleEventRecord(record);
+            return;
         }
-        catch (Exception)
+
+        ushort eventId = record->EventHeader.EventDescriptor.Id;
+        byte version = record->EventHeader.EventDescriptor.Version;
+        bool wakeCorrelatorImmediately = context.Kind == EtwSessionKind.Watchdog;
+
+        // Eliminate cross-session Bulk ETW child-process blindness during the 1s Critical flush window:
+        // speculatively pre-set the child PID bit in _trackedPidBitmap inside the Critical ProcessStart
+        // callback (zero allocations, zero locks) and wake the Correlator right after enqueueing.
+        if (context.Kind == EtwSessionKind.Critical
+            && eventId == 1
+            && record->EventHeader.ProviderId == s_kernelProcessProviderId)
         {
-            // Never allow managed exceptions to unwind across the native ETW callback boundary.
+            wakeCorrelatorImmediately = TryPreTrackChildProcessInCallback(
+                collector,
+                rawPid,
+                version,
+                record->UserData,
+                record->UserDataLength);
+        }
+
+        byte pointerSize = (record->EventHeader.Flags & EventHeaderFlag32BitHeader) != 0 ? (byte)4 : (byte)8;
+        ulong processStartKey = ExtractProcessStartKey(record);
+
+        _ = context.Ring.TryEnqueue(
+            in record->EventHeader.ProviderId,
+            eventId,
+            version,
+            record->EventHeader.EventDescriptor.Opcode,
+            pointerSize,
+            flags: 0,
+            rawPid,
+            record->EventHeader.TimeStamp,
+            processStartKey,
+            record->UserData,
+            record->UserDataLength);
+
+        if (wakeCorrelatorImmediately)
+        {
+            collector.WakeCorrelator();
         }
     }
 
-    private unsafe void HandleEventRecord(EtwNative.EventRecord* record)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe bool TryPreTrackChildProcessInCallback(
+        KernelTelemetryCollector collector,
+        uint headerPid,
+        byte version,
+        byte* userData,
+        ushort userDataLength)
     {
-        Guid providerId = record->EventHeader.ProviderId;
-        ushort eventId = record->EventHeader.EventDescriptor.Id;
-        byte version = record->EventHeader.EventDescriptor.Version;
-        int headerPid = unchecked((int)record->EventHeader.ProcessId);
-        int pointerSize = (record->EventHeader.Flags & EventHeaderFlag32BitHeader) != 0 ? 4 : 8;
-        long rawTimestamp = record->EventHeader.TimeStamp;
+        // Microsoft-Windows-Kernel-Process EventId 1 (ProcessStart) layout (matches HandleKernelProcessEvent):
+        //   v0..v2: ProcessID(4) + CreateTime(8) + ParentProcessID(4)                          -> offset 12 (len >= 16)
+        //   v3..v4: ProcessID(4) + ProcessSequenceNumber(8) + CreateTime(8) + ParentProcessID(4) -> offset 20 (len >= 24)
+        int parentPidOffset = version >= 3 ? 20 : 12;
+        int minLength = parentPidOffset + sizeof(uint);
+        if (userData is null || userDataLength < minLength)
+        {
+            return false;
+        }
 
-        ReadOnlySpan<byte> payload = record->UserData is not null && record->UserDataLength > 0
-            ? new ReadOnlySpan<byte>(record->UserData, record->UserDataLength)
-            : ReadOnlySpan<byte>.Empty;
+        var payload = new ReadOnlySpan<byte>(userData, minLength);
+        uint childPid = BinaryPrimitives.ReadUInt32LittleEndian(payload);
+        int childPidInt = unchecked((int)childPid);
+        if (childPidInt <= 4 || childPidInt == collector._currentProcessId)
+        {
+            return false;
+        }
+
+        uint parentPid = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(parentPidOffset, sizeof(uint)));
+        int parentPidInt = unchecked((int)parentPid);
+        int headerPidInt = unchecked((int)headerPid);
+
+        if ((parentPidInt > 4 && collector._trackedPidBitmap.Contains(parentPidInt))
+            || (headerPidInt > 4 && collector._trackedPidBitmap.Contains(headerPidInt))
+            || Volatile.Read(ref collector._trackInteractiveShellChildren) != 0)
+        {
+            collector._trackedPidBitmap.Set(childPidInt);
+            return true;
+        }
+
+        return false;
+    }
+
+    private void DispatchCorrelatedEtwRecord(in EtwRingRecordHeader header, ReadOnlySpan<byte> payload)
+    {
+        Guid providerId = header.ProviderId;
+        ushort eventId = header.EventId;
+        byte version = header.Version;
+        int headerPid = unchecked((int)header.ProcessId);
+        int pointerSize = header.PointerSize == 4 ? 4 : 8;
+        long rawTimestamp = header.TimeStamp;
 
         if (providerId == s_kernelProcessProviderId)
         {
@@ -533,11 +1235,11 @@ public sealed partial class KernelTelemetryCollector
         }
         else if (providerId == s_kernelFileProviderId)
         {
-            HandleKernelFileEvent(eventId, version, headerPid, pointerSize, payload, rawTimestamp);
+            HandleKernelFileEvent(eventId, version, headerPid, header.ProcessStartKey, pointerSize, payload, rawTimestamp);
         }
         else if (providerId == s_kernelRegistryProviderId)
         {
-            HandleKernelRegistryEvent(eventId, headerPid, pointerSize, payload, rawTimestamp);
+            HandleKernelRegistryEvent(eventId, headerPid, header.ProcessStartKey, pointerSize, payload, rawTimestamp);
         }
         else if (providerId == s_kernelNetworkProviderId)
         {
@@ -549,7 +1251,7 @@ public sealed partial class KernelTelemetryCollector
         }
         else if (providerId == s_wmiActivityProviderId)
         {
-            HandleWmiActivityEvent(eventId, payload);
+            HandleWmiActivityEvent(eventId, payload, rawTimestamp);
         }
         else if (providerId == s_servicesProviderId)
         {
@@ -566,6 +1268,10 @@ public sealed partial class KernelTelemetryCollector
         else if (providerId == s_appModelRuntimeProviderId)
         {
             HandleAppModelRuntimeEvent(eventId, payload);
+        }
+        else if (providerId == s_kernelAuditApiCallsProviderId)
+        {
+            HandleAuditApiCallsEvent(eventId, version, headerPid, header.ProcessStartKey, payload, rawTimestamp);
         }
     }
 
@@ -585,72 +1291,79 @@ public sealed partial class KernelTelemetryCollector
                 return;
             }
 
-            ulong processStartKey = 0ul;
-            ulong parentProcessStartKey = 0ul;
-            uint rawParentPid;
-            uint rawSessionId;
-
-            if (version >= 3)
-            {
-                // ProcessSequenceNumber (8) + CreateTime (8)
-                if (!reader.TryReadUInt64(out processStartKey)
-                    || !reader.TrySkip(8)
-                    || !reader.TryReadUInt32(out rawParentPid))
-                {
-                    return;
-                }
-
-                // ParentProcessSequenceNumber (8) + SessionID (4) + Flags (4) + ElevationType (4) + IsElevated (4) + MandatoryLabel (SID)
-                if (!reader.TryReadUInt64(out parentProcessStartKey)
-                    || !reader.TryReadUInt32(out rawSessionId)
-                    || !reader.TrySkip(12)
-                    || !reader.TrySkipSid())
-                {
-                    return;
-                }
-            }
-            else
-            {
-                // CreateTime (8)
-                if (!reader.TrySkip(8) || !reader.TryReadUInt32(out rawParentPid))
-                {
-                    return;
-                }
-
-                // SessionID (4) + optional Flags (4 for version >= 1)
-                if (!reader.TryReadUInt32(out rawSessionId))
-                {
-                    return;
-                }
-
-                if (version >= 1 && !reader.TrySkip(4))
-                {
-                    return;
-                }
-            }
-
-            _ = reader.TryReadUnicodeString(out string imageName);
-            string? packageFullName = null;
-            if (version >= 2 && reader.TrySkip(8))
-            {
-                _ = reader.TryReadUnicodeString(out packageFullName);
-            }
-
             int processId = unchecked((int)rawPid);
-            int parentProcessId = unchecked((int)rawParentPid);
-            int sessionId = unchecked((int)rawSessionId);
-            int creatorProcessId = headerPid > 0 ? headerPid : 0;
+            try
+            {
+                ulong processStartKey = 0ul;
+                ulong parentProcessStartKey = 0ul;
+                uint rawParentPid;
+                uint rawSessionId;
 
-            RecordEtwProcessStart(
-                processId,
-                parentProcessId,
-                imageName,
-                packageFullName,
-                sessionId,
-                processStartKey,
-                parentProcessStartKey,
-                creatorProcessId,
-                rawTimestamp);
+                if (version >= 3)
+                {
+                    // ProcessSequenceNumber (8) + CreateTime (8)
+                    if (!reader.TryReadUInt64(out processStartKey)
+                        || !reader.TrySkip(8)
+                        || !reader.TryReadUInt32(out rawParentPid))
+                    {
+                        return;
+                    }
+
+                    // ParentProcessSequenceNumber (8) + SessionID (4) + Flags (4) + ElevationType (4) + IsElevated (4) + MandatoryLabel (SID)
+                    if (!reader.TryReadUInt64(out parentProcessStartKey)
+                        || !reader.TryReadUInt32(out rawSessionId)
+                        || !reader.TrySkip(12)
+                        || !reader.TrySkipSid())
+                    {
+                        return;
+                    }
+                }
+                else
+                {
+                    // CreateTime (8)
+                    if (!reader.TrySkip(8) || !reader.TryReadUInt32(out rawParentPid))
+                    {
+                        return;
+                    }
+
+                    // SessionID (4) + optional Flags (4 for version >= 1)
+                    if (!reader.TryReadUInt32(out rawSessionId))
+                    {
+                        return;
+                    }
+
+                    if (version >= 1 && !reader.TrySkip(4))
+                    {
+                        return;
+                    }
+                }
+
+                _ = reader.TryReadUnicodeString(out string imageName);
+                string? packageFullName = null;
+                if (version >= 2 && reader.TrySkip(8))
+                {
+                    _ = reader.TryReadUnicodeString(out packageFullName);
+                }
+
+                int parentProcessId = unchecked((int)rawParentPid);
+                int sessionId = unchecked((int)rawSessionId);
+                int creatorProcessId = headerPid > 0 ? headerPid : 0;
+
+                RecordEtwProcessStart(
+                    processId,
+                    parentProcessId,
+                    imageName,
+                    packageFullName,
+                    sessionId,
+                    processStartKey,
+                    parentProcessStartKey,
+                    creatorProcessId,
+                    rawTimestamp);
+            }
+            finally
+            {
+                ClearSpeculativeTrackedBitIfUntracked(processId);
+            }
         }
         else if (eventId == 2)
         {
@@ -691,10 +1404,29 @@ public sealed partial class KernelTelemetryCollector
         }
     }
 
+    private void ClearSpeculativeTrackedBitIfUntracked(int processId)
+    {
+        if (processId <= 4
+            || _trackedPidSet.ContainsKey(processId)
+            || !_trackedPidBitmap.Contains(processId))
+        {
+            return;
+        }
+
+        lock (_stateLock)
+        {
+            if (!_trackedPidSet.ContainsKey(processId))
+            {
+                _trackedPidBitmap.Clear(processId);
+            }
+        }
+    }
+
     private void HandleKernelFileEvent(
         ushort eventId,
         byte version,
         int headerPid,
+        ulong processStartKey,
         int pointerSize,
         ReadOnlySpan<byte> payload,
         long rawTimestamp)
@@ -756,13 +1488,21 @@ public sealed partial class KernelTelemetryCollector
                     return;
                 }
 
+                // CRITICAL ORDERING (B4): Evaluate Tier A reverse-monitoring probes BEFORE
+                // s_noisyDevicePrefixes, isDirectory, and FILE_OPEN (disposition == 1) filters!
+                bool isTrackedPid = headerPid > 0 && !IsExcludedProcessId(headerPid) && _trackedPidSet.ContainsKey(headerPid);
+                if (isTrackedPid)
+                {
+                    InspectTierAFileProbe(headerPid, processStartKey, rawFileName, rawTimestamp);
+                }
+
                 bool isNoisyPrefix = ShouldFilterRawDevicePrefix(rawFileName);
                 if (!isNoisyPrefix)
                 {
                     CacheFilePath(_fileObjects, fileObject, rawFileName);
                 }
 
-                if (isNoisyPrefix || headerPid <= 0 || IsExcludedProcessId(headerPid) || !_trackedPidSet.ContainsKey(headerPid))
+                if (isNoisyPrefix || !isTrackedPid)
                 {
                     return;
                 }
@@ -957,6 +1697,7 @@ public sealed partial class KernelTelemetryCollector
     private void HandleKernelRegistryEvent(
         ushort eventId,
         int headerPid,
+        ulong processStartKey,
         int pointerSize,
         ReadOnlySpan<byte> payload,
         long rawTimestamp)
@@ -976,15 +1717,24 @@ public sealed partial class KernelTelemetryCollector
                     return;
                 }
 
+                _ = reader.TryReadUnicodeString(out string baseName);
+                _ = reader.TryReadUnicodeString(out string relativeName);
+
+                string fullKeyPath = CombineRegistryKeyPath(baseObject, baseName, relativeName);
+
+                // Evaluate Tier A reverse-monitoring probes BEFORE rejecting non-zero status
+                // (e.g. STATUS_OBJECT_NAME_NOT_FOUND on VBoxGuest/VMware/SbieDrv or ACCESS_DENIED on agent service key).
+                bool isTrackedPid = headerPid > 0 && !IsExcludedProcessId(headerPid) && _trackedPidSet.ContainsKey(headerPid);
+                if (isTrackedPid && !string.IsNullOrEmpty(fullKeyPath))
+                {
+                    InspectTierARegistryProbe(headerPid, processStartKey, fullKeyPath, status, rawTimestamp);
+                }
+
                 if (status != 0)
                 {
                     return;
                 }
 
-                _ = reader.TryReadUnicodeString(out string baseName);
-                _ = reader.TryReadUnicodeString(out string relativeName);
-
-                string fullKeyPath = CombineRegistryKeyPath(baseObject, baseName, relativeName);
                 if (keyObject != 0 && !string.IsNullOrEmpty(fullKeyPath))
                 {
                     _registryKeyObjects.Set(keyObject, fullKeyPath);
@@ -992,9 +1742,7 @@ public sealed partial class KernelTelemetryCollector
 
                 if (eventId == 1
                     && disposition == RegCreatedNewKeyDisposition
-                    && headerPid > 0
-                    && !IsExcludedProcessId(headerPid)
-                    && _trackedPidSet.ContainsKey(headerPid)
+                    && isTrackedPid
                     && !string.IsNullOrEmpty(fullKeyPath))
                 {
                     RecordRegistryEvent(
@@ -1226,8 +1974,30 @@ public sealed partial class KernelTelemetryCollector
         }
     }
 
-    private void HandleWmiActivityEvent(ushort eventId, ReadOnlySpan<byte> payload)
+    private void HandleWmiActivityEvent(ushort eventId, ReadOnlySpan<byte> payload, long rawTimestamp)
     {
+        if (eventId == 11)
+        {
+            // Event 11 (IWbemServices::ExecQuery):
+            // CorrelationId(str), GroupOperationId(4), OperationId(4), Operation(str),
+            // ClientMachine(str), ClientMachineFQDN(str), User(str), ClientProcessId(4), ...
+            // MUST filter by payload ClientProcessId, NEVER EventHeader.ProcessId (svchost.exe)!
+            var reader11 = new EtwPayloadReader(payload);
+            if (!reader11.TryReadUnicodeString(out _)
+                || !reader11.TrySkip(8)
+                || !reader11.TryReadUnicodeString(out string operation)
+                || !reader11.TryReadUnicodeString(out _)
+                || !reader11.TryReadUnicodeString(out _)
+                || !reader11.TryReadUnicodeString(out _)
+                || !reader11.TryReadUInt32(out uint rawQueryClientPid))
+            {
+                return;
+            }
+
+            InspectTierAWmiQuery(unchecked((int)rawQueryClientPid), operation, rawTimestamp);
+            return;
+        }
+
         if (eventId != 23)
         {
             return;
@@ -1459,6 +2229,11 @@ public sealed partial class KernelTelemetryCollector
             throw new InvalidOperationException($"EventFilterDescriptor size mismatch: {sizeof(EtwNative.EventFilterDescriptor)} != 16.");
         }
 
+        if (sizeof(EtwNative.EventHeaderExtendedDataItem) != 16)
+        {
+            throw new InvalidOperationException($"EventHeaderExtendedDataItem size mismatch: {sizeof(EtwNative.EventHeaderExtendedDataItem)} != 16.");
+        }
+
         if (sizeof(nint) == 8)
         {
             if (sizeof(EtwNative.EnableTraceParameters) != 48)
@@ -1608,6 +2383,67 @@ public sealed partial class KernelTelemetryCollector
             return false;
         }
 
+        public bool TryReadGuid(out Guid value)
+        {
+            if (Remaining < 16)
+            {
+                value = Guid.Empty;
+                return false;
+            }
+
+            value = new Guid(_data.Slice(_offset, 16));
+            _offset += 16;
+            return true;
+        }
+
+        public bool TrySkipWbemSid(int pointerSize)
+        {
+            if (Remaining >= 4 && BinaryPrimitives.ReadUInt32LittleEndian(_data.Slice(_offset, 4)) == 0u)
+            {
+                _offset += 4;
+                return true;
+            }
+
+            int tokenUserPrefix = pointerSize * 2;
+            if (Remaining >= tokenUserPrefix + 8
+                && _data[_offset + tokenUserPrefix] == 1)
+            {
+                byte subAuth = _data[_offset + tokenUserPrefix + 1];
+                int sidBytes = 8 + (subAuth * 4);
+                if (subAuth <= 15 && Remaining >= tokenUserPrefix + sidBytes)
+                {
+                    _offset += tokenUserPrefix + sidBytes;
+                    return true;
+                }
+            }
+
+            return TrySkipSid();
+        }
+
+        public bool TryReadAnsiString(out string value)
+        {
+            if (Remaining < 1)
+            {
+                value = string.Empty;
+                return false;
+            }
+
+            int start = _offset;
+            int terminator = _data[start..].IndexOf((byte)0);
+            if (terminator >= 0)
+            {
+                value = terminator > 0
+                    ? Encoding.ASCII.GetString(_data.Slice(start, terminator))
+                    : string.Empty;
+                _offset = start + terminator + 1;
+                return true;
+            }
+
+            value = Encoding.ASCII.GetString(_data[start..]);
+            _offset = _data.Length;
+            return true;
+        }
+
         public bool TryReadUnicodeString(out string value)
         {
             if (Remaining < sizeof(char))
@@ -1732,6 +2568,16 @@ internal static unsafe partial class EtwNative
     {
         public ushort ProcessorIndex;
         public ushort LoggerId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct EventHeaderExtendedDataItem
+    {
+        public ushort Reserved1;
+        public ushort ExtType;
+        public ushort Linkage;
+        public ushort DataSize;
+        public ulong DataPtr;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -1880,4 +2726,13 @@ internal static unsafe partial class EtwNative
     [LibraryImport("advapi32.dll", EntryPoint = "CloseTrace")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial uint CloseTrace(ulong traceHandle);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "GetCurrentThread")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial nint GetCurrentThread();
+
+    [LibraryImport("kernel32.dll", EntryPoint = "SetThreadPriority")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool SetThreadPriority(nint threadHandle, int priority);
 }

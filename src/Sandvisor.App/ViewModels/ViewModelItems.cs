@@ -419,7 +419,7 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
 
     public bool IsNotOutdated => !IsOutdated;
 
-    public bool IsAgentUnresponsive => IsRunning && !IsOutdated && AgentHealth == GuestAgentHealth.Unresponsive;
+    public bool IsAgentUnresponsive => IsRunning && !IsOutdated && AgentHealth != GuestAgentHealth.Healthy;
 
     public bool ShowAgentOfflineIcon => !IsBusy && IsAgentUnresponsive;
 
@@ -736,7 +736,7 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
 
     public bool IsNotOutdated => !IsOutdated;
 
-    public bool IsAgentUnresponsive => IsRunning && !IsOutdated && AgentHealth == GuestAgentHealth.Unresponsive;
+    public bool IsAgentUnresponsive => IsRunning && !IsOutdated && AgentHealth != GuestAgentHealth.Healthy;
 
     public bool ShowAgentOfflineIcon => !IsBusy && IsAgentUnresponsive;
 

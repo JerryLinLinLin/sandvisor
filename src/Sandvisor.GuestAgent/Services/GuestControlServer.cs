@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO.Pipes;
 using System.Net;
@@ -20,6 +21,7 @@ using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Storage;
 using Sandvisor.GuestAgent.Gui;
+using Sandvisor.GuestAgent.Hooks;
 using Sandvisor.GuestAgent.WinFsp;
 
 namespace Sandvisor.GuestAgent.Services;
@@ -134,6 +136,8 @@ public sealed class GuestControlServer : IAsyncDisposable
     private readonly bool _ownsMountManager;
     private readonly KernelTelemetryCollector _telemetryCollector;
     private readonly bool _ownsTelemetryCollector;
+    private readonly GuestApiHookManager _apiHookManager;
+    private readonly bool _ownsApiHookManager;
     private readonly GuestVpnTunnelService _vpnTunnelService;
     private readonly bool _ownsVpnTunnelService;
     private readonly GuestPathInspector _pathInspector;
@@ -210,7 +214,9 @@ public sealed class GuestControlServer : IAsyncDisposable
         string? allowedUpgradeDirectory = null,
         bool launchProcessesWithoutWindow = false,
         string? serviceName = null,
-        int rdpTargetPort = GuestRdpBridge.DefaultRdpPort)
+        int rdpTargetPort = GuestRdpBridge.DefaultRdpPort,
+        GuestApiHookManager? apiHookManager = null,
+        bool ownsApiHookManager = true)
         : this(
             mountManager,
             ownsMountManager,
@@ -233,7 +239,9 @@ public sealed class GuestControlServer : IAsyncDisposable
             ensureUserProfileForPathOverride: null,
             resolveGuestUserProfilePathOverride: null,
             serviceName: serviceName,
-            rdpTargetPort: rdpTargetPort)
+            rdpTargetPort: rdpTargetPort,
+            apiHookManager: apiHookManager,
+            ownsApiHookManager: ownsApiHookManager)
     {
     }
 
@@ -302,12 +310,16 @@ public sealed class GuestControlServer : IAsyncDisposable
         TimeSpan? guiLeaseTtlOverride = null,
         Func<bool?>? interactiveSessionProbeOverride = null,
         Func<uint, IReadOnlyList<int>>? guiConsentPidDiscoveryOverride = null,
-        int rdpTargetPort = GuestRdpBridge.DefaultRdpPort)
+        int rdpTargetPort = GuestRdpBridge.DefaultRdpPort,
+        GuestApiHookManager? apiHookManager = null,
+        bool ownsApiHookManager = true)
     {
         _mountManager = mountManager ?? new Plan9MountManager();
         _ownsMountManager = mountManager is null || ownsMountManager;
         _telemetryCollector = telemetryCollector ?? new KernelTelemetryCollector();
         _ownsTelemetryCollector = telemetryCollector is null || ownsTelemetryCollector;
+        _apiHookManager = apiHookManager ?? new GuestApiHookManager(_telemetryCollector);
+        _ownsApiHookManager = apiHookManager is null || ownsApiHookManager;
         _vpnTunnelService = vpnTunnelService ?? new GuestVpnTunnelService(_telemetryCollector, sessionKeyStore: sessionKeyStore);
         _ownsVpnTunnelService = vpnTunnelService is null || ownsVpnTunnelService;
         _sessionKeyStore = sessionKeyStore;
@@ -337,6 +349,10 @@ public sealed class GuestControlServer : IAsyncDisposable
         _railTrackerPipeName = string.IsNullOrWhiteSpace(railTrackerPipeName)
             ? null
             : railTrackerPipeName.Trim();
+        string? agentDir = !string.IsNullOrWhiteSpace(Environment.ProcessPath)
+            ? Path.GetDirectoryName(Environment.ProcessPath)
+            : null;
+        _telemetryCollector.ConfigureReverseMonitoringIdentity(_serviceName, _railTrackerPipeName, agentDir);
         _pathInspector = new GuestPathInspector(
             guestAgentExecutablePath: Environment.ProcessPath,
             guestVpnExecutablePath: _vpnExecutablePathForAcl);
@@ -346,7 +362,8 @@ public sealed class GuestControlServer : IAsyncDisposable
             () => IsGuestServiceRuntime,
             ResolveGuestUserProfilePathForPing,
             OnActiveExecCountBecameZero,
-            _logger);
+            _logger,
+            _apiHookManager);
         _softwareManager = new GuestSoftwareManager(
             _commandExecutor,
             () => IsGuestServiceRuntime,
@@ -425,7 +442,9 @@ public sealed class GuestControlServer : IAsyncDisposable
         GuestSessionKeyStore? sessionKeyStore = null,
         bool enforceRailCallerImagePath = false,
         string? allowedUpgradeDirectory = null,
-        bool launchProcessesWithoutWindow = false)
+        bool launchProcessesWithoutWindow = false,
+        GuestApiHookManager? apiHookManager = null,
+        bool ownsApiHookManager = true)
         : this(
             mountManager,
             ownsMountManager,
@@ -443,7 +462,9 @@ public sealed class GuestControlServer : IAsyncDisposable
             sessionKeyStore: sessionKeyStore,
             enforceRailCallerImagePath: enforceRailCallerImagePath,
             allowedUpgradeDirectory: allowedUpgradeDirectory,
-            launchProcessesWithoutWindow: launchProcessesWithoutWindow)
+            launchProcessesWithoutWindow: launchProcessesWithoutWindow,
+            apiHookManager: apiHookManager,
+            ownsApiHookManager: ownsApiHookManager)
     {
         ArgumentNullException.ThrowIfNull(tcpListener);
         _tcpListener = tcpListener;
@@ -503,6 +524,8 @@ public sealed class GuestControlServer : IAsyncDisposable
 
     public KernelTelemetryCollector TelemetryCollector => _telemetryCollector;
 
+    public GuestApiHookManager ApiHookManager => _apiHookManager;
+
     public int? LocalListenPort { get; private set; }
 
     public string? RailTrackerPipeName => _railTrackerPipeName;
@@ -539,7 +562,9 @@ public sealed class GuestControlServer : IAsyncDisposable
         GuestSessionKeyStore? sessionKeyStore = null,
         bool enforceRailCallerImagePath = false,
         string? allowedUpgradeDirectory = null,
-        bool launchProcessesWithoutWindow = false)
+        bool launchProcessesWithoutWindow = false,
+        GuestApiHookManager? apiHookManager = null,
+        bool ownsApiHookManager = true)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(listenPort);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(listenPort, ushort.MaxValue);
@@ -563,7 +588,9 @@ public sealed class GuestControlServer : IAsyncDisposable
             sessionKeyStore: sessionKeyStore,
             enforceRailCallerImagePath: enforceRailCallerImagePath,
             allowedUpgradeDirectory: allowedUpgradeDirectory,
-            launchProcessesWithoutWindow: launchProcessesWithoutWindow);
+            launchProcessesWithoutWindow: launchProcessesWithoutWindow,
+            apiHookManager: apiHookManager,
+            ownsApiHookManager: ownsApiHookManager);
     }
 
     internal static bool ApplyGuestSessionHardeningBestEffort(
@@ -988,13 +1015,15 @@ public sealed class GuestControlServer : IAsyncDisposable
                 string incomingCommand = request.Command?.Trim() ?? string.Empty;
                 bool requiresAuthenticatedSession =
                     incomingCommand.Equals(GuestControlCommands.ExecCommandStream, StringComparison.OrdinalIgnoreCase)
+                    || incomingCommand.Equals(GuestControlCommands.TelemetryStream, StringComparison.OrdinalIgnoreCase)
                     || incomingCommand.Equals(GuestControlCommands.ExecJobControl, StringComparison.OrdinalIgnoreCase)
                     || incomingCommand.Equals(GuestControlCommands.InspectPath, StringComparison.OrdinalIgnoreCase)
                     || incomingCommand.Equals(GuestControlCommands.EnsureWinGetReady, StringComparison.OrdinalIgnoreCase)
                     || incomingCommand.Equals(GuestControlCommands.RunWinGetPackageOp, StringComparison.OrdinalIgnoreCase)
                     || incomingCommand.Equals(GuestControlCommands.ScanInstalledSoftware, StringComparison.OrdinalIgnoreCase)
                     || incomingCommand.Equals(GuestControlCommands.GuiCommand, StringComparison.OrdinalIgnoreCase)
-                    || incomingCommand.Equals(GuestControlCommands.PrepareForSaveState, StringComparison.OrdinalIgnoreCase);
+                    || incomingCommand.Equals(GuestControlCommands.PrepareForSaveState, StringComparison.OrdinalIgnoreCase)
+                    || incomingCommand.Equals(GuestControlCommands.DeployHookBinaries, StringComparison.OrdinalIgnoreCase);
 
                 if (requiresAuthenticatedSession
                     && !connectionAuthenticated
@@ -1028,6 +1057,12 @@ public sealed class GuestControlServer : IAsyncDisposable
                 if (incomingCommand.Equals(GuestControlCommands.ExecCommandStream, StringComparison.OrdinalIgnoreCase))
                 {
                     await _commandExecutor.HandleExecStreamAsync(request, stream, effectiveToken).ConfigureAwait(false);
+                    break;
+                }
+
+                if (incomingCommand.Equals(GuestControlCommands.TelemetryStream, StringComparison.OrdinalIgnoreCase))
+                {
+                    await HandleTelemetryStreamAsync(request, stream, effectiveToken).ConfigureAwait(false);
                     break;
                 }
 
@@ -1216,6 +1251,8 @@ public sealed class GuestControlServer : IAsyncDisposable
                     await HandleGuiCommandAsync(request, cancellationToken).ConfigureAwait(false),
                 string c when c.Equals(GuestControlCommands.PrepareForSaveState, StringComparison.OrdinalIgnoreCase) =>
                     await HandlePrepareForSaveStateAsync(requestId, cancellationToken).ConfigureAwait(false),
+                string c when c.Equals(GuestControlCommands.DeployHookBinaries, StringComparison.OrdinalIgnoreCase) =>
+                    HandleDeployHookBinaries(request),
                 _ => new GuestControlResponse(
                     requestId,
                     Success: false,
@@ -1332,6 +1369,11 @@ public sealed class GuestControlServer : IAsyncDisposable
             await _vpnTunnelService.DisposeAsync().ConfigureAwait(false);
         }
 
+        if (_ownsApiHookManager)
+        {
+            _apiHookManager.Dispose();
+        }
+
         if (_ownsTelemetryCollector)
         {
             _telemetryCollector.Dispose();
@@ -1401,7 +1443,9 @@ public sealed class GuestControlServer : IAsyncDisposable
             SupportsGuiAutomation: true,
             HasInteractiveUserSession: hasInteractiveUserSession,
             RdpListenerReady: rdpListenerReady,
-            InteractiveSessionDisconnected: interactiveSessionDisconnected);
+            InteractiveSessionDisconnected: interactiveSessionDisconnected,
+            SupportsTelemetryStream: true,
+            SupportsApiHooking: true);
     }
 
     private static bool IsWindowsSetupInProgress()
@@ -2609,7 +2653,14 @@ public sealed class GuestControlServer : IAsyncDisposable
                     request.Arguments,
                     forceSeparateExplorer: false,
                     onProcessCreatedSuspended: onCreatedSuspended,
-                    createNoWindow: _launchProcessesWithoutWindow);
+                    createNoWindow: _launchProcessesWithoutWindow,
+                    onProcessCreatedSuspendedWithHandles: (pid, hProc, hThread) =>
+                    {
+                        if (!IsExplorerOrDirectoryTarget(targetPath, pid))
+                        {
+                            _ = _apiHookManager.TryInjectSuspendedProcess(pid, hProc, hThread);
+                        }
+                    });
                 launchedPid = launch.ProcessId;
 
                 if (launchedPid > 0 && launchedPid != Environment.ProcessId)
@@ -2858,6 +2909,74 @@ public sealed class GuestControlServer : IAsyncDisposable
             AgentInstanceId: _agentInstanceId);
     }
 
+    private GuestControlResponse HandleDeployHookBinaries(GuestControlRequest request)
+    {
+        if (string.IsNullOrWhiteSpace(request.HookArchitecture))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "HookArchitecture ('x64' or 'x86') is required for DeployHookBinaries.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        if (string.IsNullOrWhiteSpace(request.ContentBase64))
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "ContentBase64 is required for DeployHookBinaries.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        byte[] binaryBytes;
+        try
+        {
+            binaryBytes = Convert.FromBase64String(request.ContentBase64);
+        }
+        catch (FormatException ex)
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: $"Invalid ContentBase64 payload: {ex.Message}",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        try
+        {
+            StagedHookBinaryInfo? staged = _apiHookManager.StageHookBinaryChunk(
+                request.HookArchitecture,
+                binaryBytes,
+                request.FileOffset,
+                request.IsFinalChunk,
+                request.ExpectedSha256);
+
+            if (staged is null)
+            {
+                return new GuestControlResponse(
+                    RequestId: request.RequestId,
+                    Success: true,
+                    TotalFileBytes: request.FileOffset + binaryBytes.Length);
+            }
+
+            return new GuestControlResponse(
+                RequestId: request.RequestId,
+                Success: true,
+                ResolvedGuestPath: staged.StagedPath,
+                FileSha256: staged.Sha256,
+                TotalFileBytes: staged.SizeBytes);
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidDataException)
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: ex.Message,
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+    }
+
     private GuestControlResponse HandleConfigureTelemetry(GuestControlRequest request)
     {
         if (request.WatchLaunchPaths is { Count: > 0 })
@@ -2873,6 +2992,11 @@ public sealed class GuestControlServer : IAsyncDisposable
         if (request.TelemetryEnabled.HasValue)
         {
             _telemetryCollector.SetTelemetryEnabled(request.TelemetryEnabled.Value);
+        }
+
+        if (request.EnableApiHooking.HasValue)
+        {
+            _apiHookManager.SetEnabled(request.EnableApiHooking.Value);
         }
 
         if (request.DebugLoggingEnabled is bool debugLoggingEnabled)
@@ -2891,6 +3015,230 @@ public sealed class GuestControlServer : IAsyncDisposable
         }
 
         return new GuestControlResponse(request.RequestId, Success: true);
+    }
+
+    private async Task HandleTelemetryStreamAsync(
+        GuestControlRequest request,
+        Stream stream,
+        CancellationToken cancellationToken)
+    {
+        const int StreamBatchEventCap = 1_000;
+        TimeSpan flushInterval = TimeSpan.FromMilliseconds(150);
+        TimeSpan heartbeatInterval = TimeSpan.FromSeconds(10);
+
+        using var streamCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using var creditAvailable = new SemaphoreSlim(0, TelemetryStreamProtocol.DefaultMaxCredits * 4);
+
+        int availableCredits = TelemetryStreamProtocol.DefaultMaxCredits;
+        long sentEventSeq = Math.Max(0L, request.AfterSequence ?? 0L);
+        long sentSignalSeq = 0L;
+        long? sentProcessRev = request.AfterProcessRevision;
+        var inFlightSignalSeqs = new ConcurrentQueue<long>();
+
+        Task readerTask = Task.Run(async () =>
+        {
+            try
+            {
+                while (!streamCts.IsCancellationRequested)
+                {
+                    TelemetryStreamFrame? inbound = await TelemetryStreamProtocol
+                        .ReadFrameAsync(stream, streamCts.Token)
+                        .ConfigureAwait(false);
+                    if (inbound is null)
+                    {
+                        break;
+                    }
+
+                    if (inbound.Kind == TelemetryStreamFrameKind.CreditAck && inbound.CreditAck is not null)
+                    {
+                        TelemetryStreamCreditAck ack = inbound.CreditAck;
+                        long ackedSignalSeq = inFlightSignalSeqs.TryDequeue(out long dequeuedSigSeq)
+                            ? dequeuedSigSeq
+                            : 0L;
+                        _telemetryCollector.AcknowledgeStreamEvents(ack.AckedSequence, ackedSignalSeq);
+                        _telemetryCollector.ApplyStreamAckFlags(ack.KillSwitchActive);
+
+                        int grant = Math.Max(0, ack.GrantedCredits);
+                        if (grant > 0)
+                        {
+                            while (true)
+                            {
+                                int current = Volatile.Read(ref availableCredits);
+                                int next = Math.Min(TelemetryStreamProtocol.DefaultMaxCredits, current + grant);
+                                if (Interlocked.CompareExchange(ref availableCredits, next, current) == current)
+                                {
+                                    break;
+                                }
+                            }
+
+                            try
+                            {
+                                _ = creditAvailable.Release();
+                            }
+                            catch (SemaphoreFullException)
+                            {
+                            }
+                            catch (ObjectDisposedException)
+                            {
+                            }
+                        }
+                    }
+                    else if (inbound.Kind == TelemetryStreamFrameKind.Control && inbound.Control is not null)
+                    {
+                        TelemetryStreamControlUpdate ctrl = inbound.Control;
+                        _telemetryCollector.ApplyStreamControlUpdate(
+                            ctrl.TelemetryEnabled,
+                            ctrl.ApiHookingEnabled,
+                            ctrl.KillSwitchActive);
+                        _apiHookManager.SetEnabled(ctrl.ApiHookingEnabled);
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (streamCts.IsCancellationRequested)
+            {
+            }
+            catch (Exception ex) when (ex is IOException or SocketException or InvalidDataException or ObjectDisposedException)
+            {
+            }
+            finally
+            {
+                try
+                {
+                    await streamCts.CancelAsync().ConfigureAwait(false);
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }, CancellationToken.None);
+
+        try
+        {
+            long lastWriteTimestamp = Stopwatch.GetTimestamp();
+
+            while (!streamCts.IsCancellationRequested)
+            {
+                int credits = Volatile.Read(ref availableCredits);
+                if (credits <= 0)
+                {
+                    // Wait for host CreditAck while keeping heartbeat liveness.
+                    bool gotCredit = await creditAvailable.WaitAsync(flushInterval, streamCts.Token).ConfigureAwait(false);
+                    if (!gotCredit && Stopwatch.GetElapsedTime(lastWriteTimestamp) >= heartbeatInterval)
+                    {
+                        await TelemetryStreamProtocol.WriteFrameAsync(
+                            stream,
+                            new TelemetryStreamFrame(TelemetryStreamFrameKind.Heartbeat),
+                            streamCts.Token).ConfigureAwait(false);
+                        lastWriteTimestamp = Stopwatch.GetTimestamp();
+                    }
+
+                    continue;
+                }
+
+                // Always preserve ReservedCriticalCredits (1) exclusively for SecuritySignals / Process / DyingGasp frames.
+                bool criticalOnly = credits <= TelemetryStreamProtocol.ReservedCriticalCredits;
+
+                if (!criticalOnly)
+                {
+                    await _telemetryCollector
+                        .WaitForStreamDataAsync(flushInterval, streamCts.Token)
+                        .ConfigureAwait(false);
+                }
+                else if (!_telemetryCollector.HasUrgentStreamEvents)
+                {
+                    await _telemetryCollector
+                        .WaitForStreamDataAsync(flushInterval, streamCts.Token)
+                        .ConfigureAwait(false);
+                }
+
+                int[]? activeJobPids = null;
+                lock (_processLock)
+                {
+                    if (_jobTracker is not null)
+                    {
+                        activeJobPids = _jobTracker.GetActiveProcessIds();
+                    }
+                }
+
+                if (activeJobPids is { Length: > 0 })
+                {
+                    _telemetryCollector.ReconcileJobTrackedProcesses(activeJobPids);
+                }
+
+                // Re-read credits in case host granted more while waiting.
+                credits = Volatile.Read(ref availableCredits);
+                if (credits <= 0)
+                {
+                    continue;
+                }
+
+                criticalOnly = credits <= TelemetryStreamProtocol.ReservedCriticalCredits;
+
+                if (_telemetryCollector.TryBuildStreamBatch(
+                    sentEventSeq,
+                    sentSignalSeq,
+                    sentProcessRev,
+                    criticalOnly,
+                    _agentInstanceId,
+                    StreamBatchEventCap,
+                    out GuestTelemetryBatch? batch,
+                    out TelemetryStreamBatchFlags flags,
+                    out long nextEventSeq,
+                    out long nextSignalSeq,
+                    out long? nextProcRev)
+                    && batch is not null)
+                {
+                    _ = Interlocked.Decrement(ref availableCredits);
+                    inFlightSignalSeqs.Enqueue(nextSignalSeq);
+
+                    TelemetryStreamFrameKind kind = (flags & TelemetryStreamBatchFlags.DyingGasp) != 0
+                        ? TelemetryStreamFrameKind.DyingGasp
+                        : TelemetryStreamFrameKind.Batch;
+
+                    await TelemetryStreamProtocol.WriteFrameAsync(
+                        stream,
+                        new TelemetryStreamFrame(kind, flags, Batch: batch),
+                        streamCts.Token).ConfigureAwait(false);
+
+                    sentEventSeq = nextEventSeq;
+                    sentSignalSeq = nextSignalSeq;
+                    sentProcessRev = nextProcRev;
+                    lastWriteTimestamp = Stopwatch.GetTimestamp();
+                }
+                else if (Stopwatch.GetElapsedTime(lastWriteTimestamp) >= heartbeatInterval)
+                {
+                    await TelemetryStreamProtocol.WriteFrameAsync(
+                        stream,
+                        new TelemetryStreamFrame(TelemetryStreamFrameKind.Heartbeat),
+                        streamCts.Token).ConfigureAwait(false);
+                    lastWriteTimestamp = Stopwatch.GetTimestamp();
+                }
+            }
+        }
+        catch (OperationCanceledException) when (streamCts.IsCancellationRequested || cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+        {
+        }
+        finally
+        {
+            try
+            {
+                await streamCts.CancelAsync().ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            try
+            {
+                await readerTask.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
     }
 
     private GuestControlResponse HandleGetDiagnostics(string requestId)
@@ -4562,6 +4910,7 @@ public sealed class GuestControlServer : IAsyncDisposable
         CancellationTokenSource? previousGraceCts = null;
         CancellationTokenSource? previousMonitorCts = null;
         ProcessTreeJobTracker? retiredJobTracker = null;
+        int suspendedPidToInject = 0;
         int totalActive;
         int session0Active;
 
@@ -4594,19 +4943,26 @@ public sealed class GuestControlServer : IAsyncDisposable
                     {
                         _telemetryCollector.RegisterExplorerProcess(message.ProcessId);
                     }
-                    else if (ShouldTrackRailProcessAsRoot(message.TargetPath, message.ProcessId)
-                        && !_telemetryCollector.IsPidTracked(message.ProcessId))
+                    else if (ShouldTrackRailProcessAsRoot(message.TargetPath, message.ProcessId))
                     {
-                        ResolveTelemetryLaunchMetadata(
-                            explicitExecutablePath: null,
-                            message.TargetPath,
-                            rawArguments: null,
-                            out string? rootImagePath,
-                            out string? rootCommandLine);
-                        _telemetryCollector.RegisterTrackedRootProcess(
-                            message.ProcessId,
-                            rootImagePath,
-                            rootCommandLine);
+                        if (!_telemetryCollector.IsPidTracked(message.ProcessId))
+                        {
+                            ResolveTelemetryLaunchMetadata(
+                                explicitExecutablePath: null,
+                                message.TargetPath,
+                                rawArguments: null,
+                                out string? rootImagePath,
+                                out string? rootCommandLine);
+                            _telemetryCollector.RegisterTrackedRootProcess(
+                                message.ProcessId,
+                                rootImagePath,
+                                rootCommandLine);
+                        }
+
+                        if (action.Equals(RailTrackerActions.RegisterSuspended, StringComparison.OrdinalIgnoreCase))
+                        {
+                            suspendedPidToInject = message.ProcessId;
+                        }
                     }
                 }
 
@@ -4698,6 +5054,11 @@ public sealed class GuestControlServer : IAsyncDisposable
         {
             retiredJobTracker.ProcessAdded -= OnJobTrackerProcessAdded;
             retiredJobTracker.Dispose();
+        }
+
+        if (suspendedPidToInject > 0)
+        {
+            _ = _apiHookManager.TryInjectSuspendedProcessByPid(suspendedPidToInject);
         }
 
         if (_logger is not null)
@@ -5366,4 +5727,68 @@ internal static partial class GuestControlServerLog
         Level = LogLevel.Information,
         Message = "Applied guest session and background optimization policy hardening.")]
     internal static partial void GuestSessionHardeningApplied(ILogger logger);
+}
+
+public sealed partial class KernelTelemetryCollector
+{
+    internal (string? ProcessName, ulong ProcessStartKey) TryGetHookProcessContext(int processId)
+    {
+        if (processId <= 0 || Volatile.Read(ref _disposed) != 0)
+        {
+            return (null, 0ul);
+        }
+
+        string? processName = ResolveProcessName(processId);
+        ulong startKey = 0ul;
+        lock (_stateLock)
+        {
+            _ = _activeStartKeyByPid.TryGetValue(processId, out startKey);
+        }
+
+        return (processName, startKey);
+    }
+
+    internal void RecordHookCapturedFileEvent(
+        string action,
+        string path,
+        int processId,
+        long sizeBytes,
+        string? sha256,
+        DateTimeOffset timestampUtc)
+    {
+        if (!IsTelemetryEnabled
+            || Volatile.Read(ref _disposed) != 0
+            || processId <= 0
+            || IsExcludedProcessId(processId)
+            || string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+
+        string? processName = ResolveProcessName(processId);
+        int pending;
+        lock (_stateLock)
+        {
+            long seq = ++_sequence;
+            EnqueueBounded(
+                _fileEvents,
+                new TelemetryFileEvent(
+                    Sequence: seq,
+                    TimestampUtc: timestampUtc,
+                    Action: action,
+                    Path: path,
+                    ProcessName: processName,
+                    ProcessId: processId,
+                    SizeBytes: Math.Max(0L, sizeBytes),
+                    Sha256: string.IsNullOrWhiteSpace(sha256) ? null : sha256,
+                    CanExtract: true,
+                    Source: TelemetrySource.UserApiHook));
+            pending = Interlocked.Increment(ref _pendingStreamEventsCount);
+        }
+
+        if (pending >= StreamFlushBatchSizeThreshold)
+        {
+            SignalStreamWakeup();
+        }
+    }
 }

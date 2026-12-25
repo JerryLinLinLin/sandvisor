@@ -44,7 +44,9 @@ internal sealed record CliRunningSandboxDto(
     IReadOnlyList<SessionMountInfo>? ActiveSessionMounts,
     string? GuestUserProfilePath = null,
     IReadOnlyList<string>? CopiedGuestPaths = null,
-    int ActiveExecCount = 0)
+    int ActiveExecCount = 0,
+    bool IsApiHookingEnabled = false,
+    bool IsForensicHoldActive = false)
 {
     public static CliRunningSandboxDto FromRunningInfo(RunningSandboxInfo info) => new(
         SandboxId: info.SandboxId,
@@ -71,7 +73,9 @@ internal sealed record CliRunningSandboxDto(
         ActiveSessionMounts: info.ActiveSessionMounts,
         GuestUserProfilePath: info.GuestUserProfilePath,
         CopiedGuestPaths: info.CopiedGuestPaths,
-        ActiveExecCount: info.ActiveExecCount);
+        ActiveExecCount: info.ActiveExecCount,
+        IsApiHookingEnabled: info.IsApiHookingEnabled,
+        IsForensicHoldActive: info.IsForensicHoldActive);
 }
 
 internal sealed record CliBaseImageDto(
@@ -176,7 +180,8 @@ internal sealed record CliSandboxDto(
     string? OwnerSid,
     DateTimeOffset CreatedAtUtc,
     DateTimeOffset LastUsedAtUtc,
-    CliRunningSandboxDto? Runtime = null)
+    CliRunningSandboxDto? Runtime = null,
+    bool? EnableApiHooking = null)
 {
     public static CliSandboxDto FromProfile(
         SandboxProfile profile,
@@ -216,7 +221,10 @@ internal sealed record CliSandboxDto(
             OwnerSid: profile.OwnerSid,
             CreatedAtUtc: profile.CreatedAtUtc,
             LastUsedAtUtc: profile.LastUsedAtUtc,
-            Runtime: running is not null ? CliRunningSandboxDto.FromRunningInfo(running) : null);
+            Runtime: running is not null ? CliRunningSandboxDto.FromRunningInfo(running) : null,
+            EnableApiHooking: preferProfileState
+                ? profile.EnableApiHooking
+                : (running is not null ? running.IsApiHookingEnabled : profile.EnableApiHooking));
     }
 
     public static CliSandboxDto FromTransientRunning(RunningSandboxInfo running) => new(
@@ -243,7 +251,8 @@ internal sealed record CliSandboxDto(
         OwnerSid: null,
         CreatedAtUtc: running.StartedAtUtc,
         LastUsedAtUtc: running.StartedAtUtc,
-        Runtime: CliRunningSandboxDto.FromRunningInfo(running));
+        Runtime: CliRunningSandboxDto.FromRunningInfo(running),
+        EnableApiHooking: running.IsApiHookingEnabled);
 }
 
 internal sealed record CliStatusDto(
@@ -347,7 +356,20 @@ internal sealed record CliTelemetrySummaryDto(
     IReadOnlyList<TelemetryFileEvent>? GraphFiles = null,
     IReadOnlyList<TelemetryRegistryEvent>? GraphRegistry = null,
     IReadOnlyList<TelemetryNetworkEvent>? GraphNetwork = null,
-    IReadOnlyDictionary<string, string>? ProcessIconsBase64 = null);
+    IReadOnlyDictionary<string, string>? ProcessIconsBase64 = null,
+    int ApiCount = 0,
+    int SecuritySignalCount = 0,
+    IReadOnlyList<TelemetrySecuritySignal>? SecuritySignals = null,
+    IReadOnlyList<TelemetryHealthMetric>? LatestHealthMetrics = null);
+
+internal sealed record CliTelemetrySignalsDto(
+    string SandboxId,
+    string SandboxName,
+    bool IsRunning,
+    GuestAgentHealth AgentHealth,
+    int SecuritySignalCount,
+    IReadOnlyList<TelemetrySecuritySignal> Signals,
+    IReadOnlyList<TelemetryHealthMetric>? LatestHealthMetrics = null);
 
 internal sealed record CliTelemetryEventsDto(
     string SandboxId,
@@ -365,7 +387,10 @@ internal sealed record CliTelemetryEventsDto(
     IReadOnlyList<TelemetryRegistryEvent> Registry,
     IReadOnlyList<TelemetryNetworkEvent> Network,
     IReadOnlyList<TelemetryArtifactRecord>? OfflineArtifacts,
-    IReadOnlyDictionary<string, string>? ProcessIconsBase64 = null);
+    IReadOnlyDictionary<string, string>? ProcessIconsBase64 = null,
+    IReadOnlyList<TelemetryApiEvent>? ApiEvents = null,
+    IReadOnlyList<TelemetrySecuritySignal>? SecuritySignals = null,
+    IReadOnlyList<TelemetryHealthMetric>? HealthMetrics = null);
 
 internal sealed record CliArtifactExtractDto(
     string SandboxId,

@@ -90,6 +90,7 @@ public enum GuestAgentHealth
 {
     Healthy = 0,
     Unresponsive = 1,
+    Tampered = 2,
 }
 
 [JsonConverter(typeof(ResilientJsonStringEnumConverter<SandboxInstanceState>))]
@@ -328,7 +329,8 @@ public sealed record SandboxProfile(
     DateTimeOffset LastUsedAtUtc,
     bool? EnableBehaviorMonitoring = null,
     string? OwnerSid = null,
-    long? FileSizeBytes = null);
+    long? FileSizeBytes = null,
+    bool? EnableApiHooking = null);
 
 public sealed record GuestLaunchDescriptor(
     string? ExecutablePath = null,
@@ -368,7 +370,9 @@ public sealed record RunningSandboxInfo(
     string? GuestUserProfilePath = null,
     IReadOnlyList<string>? CopiedGuestPaths = null,
     int ActiveExecCount = 0,
-    DeviceRedirectionSettings? EffectiveRedirection = null);
+    DeviceRedirectionSettings? EffectiveRedirection = null,
+    bool IsApiHookingEnabled = false,
+    bool IsForensicHoldActive = false);
 
 public sealed record WarmStandbyStatus(
     bool Enabled,
@@ -425,7 +429,8 @@ public sealed record SandvisorGlobalSettings(
     string? HomeSelectedSandboxId = null,
     bool EnableSidebarMica = true,
     FileDeliveryMode HomeFileDeliveryMode = FileDeliveryMode.Auto,
-    int MaxActivityStorageMb = 1024);
+    int MaxActivityStorageMb = 1024,
+    bool EnableApiHooking = false);
 
 public sealed record UserSettingsOverride(
     string? DefaultTemplateId = null,

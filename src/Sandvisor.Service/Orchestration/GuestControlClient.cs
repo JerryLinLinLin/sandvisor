@@ -27,7 +27,9 @@ internal readonly record struct GuestAgentIdentity(
     bool SupportsGuiAutomation = false,
     bool? HasInteractiveUserSession = null,
     bool? RdpListenerReady = null,
-    bool? InteractiveSessionDisconnected = null);
+    bool? InteractiveSessionDisconnected = null,
+    bool SupportsTelemetryStream = false,
+    bool SupportsApiHooking = false);
 
 internal sealed class GuestControlErrorException : InvalidOperationException
 {
@@ -40,10 +42,26 @@ internal sealed class GuestControlErrorException : InvalidOperationException
     public string? ErrorCode { get; }
 }
 
+public enum GuestProbeFailureKind
+{
+    None = 0,
+    Sva1MacMismatch = 1,
+    HvSocketConnectFailed = 2,
+    TimeoutOrFrozen = 3,
+    ProtocolError = 4,
+}
+
+public sealed record GuestActiveProcessProbeResult(
+    GuestControlResponse? Response,
+    GuestProbeFailureKind FailureKind,
+    string? Detail = null);
+
 internal readonly record struct GuestAgentUpgradeResult(
     bool UpToDate,
     string? AgentInstanceId,
-    string? GuestUserProfilePath = null);
+    string? GuestUserProfilePath = null,
+    bool SupportsTelemetryStream = false,
+    bool SupportsApiHooking = false);
 
 internal sealed partial class GuestControlClient
 {
@@ -177,6 +195,16 @@ internal sealed partial class GuestControlClient
     public static string ExpectedGuestAgentVersion { get; } = ResolveExpectedGuestAgentVersion();
 
     internal string? ServiceSignerThumbprint => _serviceSignerThumbprint;
+
+    internal string HostBinaryDirectory => _hostBinaryDirectory;
+
+    internal bool VerifyHostBinaryPublisherForHook(string fullPath, string displayName) =>
+        VerifyHostBinaryPublisherIfServiceSigned(fullPath, displayName);
+
+    internal Task<string?> TryGetExpectedHostAgentSha256Async(CancellationToken cancellationToken = default) =>
+        TryGetCachedHostAgentSha256Async(
+            Path.Combine(_hostBinaryDirectory, "Sandvisor.GuestAgent.exe"),
+            cancellationToken);
 
     public void RegisterVmSessionKey(Guid runtimeVmId, byte[]? sessionKey)
     {
@@ -606,11 +634,12 @@ internal sealed partial class GuestControlClient
     private const int MaxBulkTotalArrayElements = 65_536;
     // Allow slightly higher bulk ceilings specifically for GetTelemetry so a resumed
     // hibernated .vmrs running a pre-update GuestAgent (up to 20,000 events/category
-    // before hot-update pagination kicks in) never livelocks telemetry polling.
-    private const int MaxTelemetryJsonContainers = 45_000;
-    private const int MaxTelemetryJsonProperties = 450_000;
+    // before hot-update pagination kicks in) or batches carrying apiEvents/securitySignals/healthMetrics
+    // never livelock telemetry polling.
+    private const int MaxTelemetryJsonContainers = 60_000;
+    private const int MaxTelemetryJsonProperties = 600_000;
     private const int MaxTelemetryArrayElements = 24_000;
-    private const int MaxTelemetryTotalArrayElements = 120_000;
+    private const int MaxTelemetryTotalArrayElements = 160_000;
 
     private static readonly HashSet<string> s_allowedGuestErrorCodes = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -638,6 +667,9 @@ internal sealed partial class GuestControlClient
     private static readonly HashSet<string> s_heavyTopLevelResponseProperties = new(StringComparer.OrdinalIgnoreCase)
     {
         "telemetry",
+        "apiEvents",
+        "securitySignals",
+        "healthMetrics",
         "pathInspect",
         "contentBase64",
         "diagnosticsLog",
@@ -891,7 +923,9 @@ internal sealed partial class GuestControlClient
                 response.SupportsGuiAutomation == true,
                 response.HasInteractiveUserSession,
                 response.RdpListenerReady,
-                response.InteractiveSessionDisconnected);
+                response.InteractiveSessionDisconnected,
+                response.SupportsTelemetryStream == true,
+                response.SupportsApiHooking == true);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1169,37 +1203,155 @@ internal sealed partial class GuestControlClient
         }
     }
 
+    public async Task<GuestActiveProcessProbeResult> ProbeActiveProcessesAsync(
+        Guid runtimeVmId,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            GuestControlResponse response = await SendRequestAsync(
+                runtimeVmId,
+                new GuestControlRequest(Guid.NewGuid().ToString("N"), GuestControlCommands.GetActiveProcesses),
+                s_pingTimeout,
+                cancellationToken).ConfigureAwait(false);
+
+            if (!response.Success)
+            {
+                return new GuestActiveProcessProbeResult(
+                    response,
+                    GuestProbeFailureKind.ProtocolError,
+                    response.ErrorMessage ?? "GuestAgent returned an unsuccessful GetActiveProcesses response.");
+            }
+
+            if (!TryNormalizeAgentInstanceId(response.AgentInstanceId, out _))
+            {
+                return new GuestActiveProcessProbeResult(
+                    response,
+                    GuestProbeFailureKind.ProtocolError,
+                    "GuestAgent returned a malformed AgentInstanceId.");
+            }
+
+            return new GuestActiveProcessProbeResult(response, GuestProbeFailureKind.None);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            return new GuestActiveProcessProbeResult(null, GuestProbeFailureKind.Sva1MacMismatch, ex.Message);
+        }
+        catch (SocketException ex)
+        {
+            return new GuestActiveProcessProbeResult(null, GuestProbeFailureKind.HvSocketConnectFailed, ex.Message);
+        }
+        catch (TimeoutException ex)
+        {
+            return new GuestActiveProcessProbeResult(null, GuestProbeFailureKind.TimeoutOrFrozen, ex.Message);
+        }
+        catch (OperationCanceledException ex)
+        {
+            return new GuestActiveProcessProbeResult(null, GuestProbeFailureKind.TimeoutOrFrozen, ex.Message);
+        }
+        catch (IOException ex)
+        {
+            return new GuestActiveProcessProbeResult(null, GuestProbeFailureKind.ProtocolError, ex.Message);
+        }
+    }
+
     public async Task<GuestControlResponse?> TryGetActiveProcessesAsync(
         Guid runtimeVmId,
         CancellationToken cancellationToken = default)
     {
         try
         {
-            return await SendRequestAsync(
-                runtimeVmId,
-                new GuestControlRequest(Guid.NewGuid().ToString("N"), GuestControlCommands.GetActiveProcesses),
-                s_pingTimeout,
-                cancellationToken).ConfigureAwait(false);
+            GuestActiveProcessProbeResult result = await ProbeActiveProcessesAsync(runtimeVmId, cancellationToken)
+                .ConfigureAwait(false);
+            return result.Response;
         }
         catch (OperationCanceledException)
         {
             return null;
         }
-        catch (TimeoutException)
+    }
+
+    public async Task<bool> DeployHookBinaryAsync(
+        Guid runtimeVmId,
+        string architecture,
+        ReadOnlyMemory<byte> strippedDllBytes,
+        string expectedSha256,
+        CancellationToken cancellationToken = default)
+    {
+        if (runtimeVmId == Guid.Empty
+            || string.IsNullOrWhiteSpace(architecture)
+            || strippedDllBytes.IsEmpty
+            || string.IsNullOrWhiteSpace(expectedSha256))
         {
-            return null;
+            return false;
         }
-        catch (SocketException)
+
+        string normalizedArch = architecture.Trim().ToLowerInvariant();
+        if (normalizedArch is not ("x64" or "x86"))
         {
-            return null;
+            throw new ArgumentException($"Unsupported hook architecture '{architecture}'. Expected 'x64' or 'x86'.", nameof(architecture));
         }
-        catch (IOException)
+
+        try
         {
-            return null;
+            await using Stream stream = await ConnectControlStreamAsync(
+                runtimeVmId,
+                requireAuthentication: HasVmSessionKey(runtimeVmId),
+                cancellationToken).ConfigureAwait(false);
+
+            int totalBytes = strippedDllBytes.Length;
+            int offset = 0;
+            while (offset < totalBytes)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                int chunkLength = Math.Min(FileTransferChunkBytes, totalBytes - offset);
+                bool isFinal = offset + chunkLength >= totalBytes;
+                string chunkBase64 = Convert.ToBase64String(strippedDllBytes.Span.Slice(offset, chunkLength));
+
+                var request = new GuestControlRequest(
+                    RequestId: Guid.NewGuid().ToString("N"),
+                    Command: GuestControlCommands.DeployHookBinaries,
+                    ContentBase64: chunkBase64,
+                    IsFinalChunk: isFinal,
+                    FileOffset: offset,
+                    ExpectedSha256: isFinal ? expectedSha256.Trim() : null,
+                    HookArchitecture: normalizedArch);
+
+                using var chunkTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                chunkTimeoutCts.CancelAfter(s_defaultRequestTimeout);
+
+                await IpcFraming.SendAsync(
+                    stream,
+                    request,
+                    SandvisorIpcJsonContext.Default.GuestControlRequest,
+                    chunkTimeoutCts.Token).ConfigureAwait(false);
+
+                GuestControlResponse? response = await ReceiveGuestResponseAsync(
+                    stream,
+                    chunkTimeoutCts.Token,
+                    GuestControlCommands.DeployHookBinaries).ConfigureAwait(false);
+
+                if (response is not { Success: true })
+                {
+                    return false;
+                }
+
+                offset += chunkLength;
+            }
+
+            return true;
         }
-        catch (UnauthorizedAccessException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            return null;
+            throw;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or SocketException or IOException or UnauthorizedAccessException)
+        {
+            return false;
         }
     }
 
@@ -1255,6 +1407,7 @@ internal sealed partial class GuestControlClient
         bool? trackInteractiveShellChildren = null,
         IReadOnlyList<string>? watchLaunchPaths = null,
         bool? debugLoggingEnabled = null,
+        bool? enableApiHooking = null,
         CancellationToken cancellationToken = default)
     {
         if (runtimeVmId == Guid.Empty)
@@ -1272,7 +1425,8 @@ internal sealed partial class GuestControlClient
                     TelemetryEnabled: telemetryEnabled,
                     TrackInteractiveShellChildren: trackInteractiveShellChildren,
                     WatchLaunchPaths: watchLaunchPaths is { Count: > 0 } ? watchLaunchPaths : null,
-                    DebugLoggingEnabled: debugLoggingEnabled),
+                    DebugLoggingEnabled: debugLoggingEnabled,
+                    EnableApiHooking: enableApiHooking),
                 s_telemetryTimeout,
                 cancellationToken).ConfigureAwait(false);
 
@@ -1749,7 +1903,9 @@ internal sealed partial class GuestControlClient
             return new GuestAgentUpgradeResult(
                 UpToDate: true,
                 AgentInstanceId: identity.AgentInstanceId,
-                GuestUserProfilePath: identity.GuestUserProfilePath);
+                GuestUserProfilePath: identity.GuestUserProfilePath,
+                SupportsTelemetryStream: identity.SupportsTelemetryStream,
+                SupportsApiHooking: identity.SupportsApiHooking);
         }
 
         if (string.IsNullOrWhiteSpace(hostSha256) || !File.Exists(hostAgentPath))
@@ -1758,7 +1914,9 @@ internal sealed partial class GuestControlClient
             return new GuestAgentUpgradeResult(
                 UpToDate: false,
                 AgentInstanceId: identity.AgentInstanceId,
-                GuestUserProfilePath: identity.GuestUserProfilePath);
+                GuestUserProfilePath: identity.GuestUserProfilePath,
+                SupportsTelemetryStream: identity.SupportsTelemetryStream,
+                SupportsApiHooking: identity.SupportsApiHooking);
         }
 
         string oldVersion = TryNormalizeGuestAgentVersion(currentVersion, out string? safeOldVersion)
@@ -1804,7 +1962,9 @@ internal sealed partial class GuestControlClient
                     return new GuestAgentUpgradeResult(
                         UpToDate: false,
                         AgentInstanceId: identity.AgentInstanceId,
-                        GuestUserProfilePath: identity.GuestUserProfilePath);
+                        GuestUserProfilePath: identity.GuestUserProfilePath,
+                        SupportsTelemetryStream: identity.SupportsTelemetryStream,
+                        SupportsApiHooking: identity.SupportsApiHooking);
                 }
             }
             catch (IOException)
@@ -1822,7 +1982,9 @@ internal sealed partial class GuestControlClient
                 return new GuestAgentUpgradeResult(
                     UpToDate: false,
                     AgentInstanceId: identity.AgentInstanceId,
-                    GuestUserProfilePath: identity.GuestUserProfilePath);
+                    GuestUserProfilePath: identity.GuestUserProfilePath,
+                    SupportsTelemetryStream: identity.SupportsTelemetryStream,
+                    SupportsApiHooking: identity.SupportsApiHooking);
             }
 
             using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -1866,7 +2028,9 @@ internal sealed partial class GuestControlClient
                     return new GuestAgentUpgradeResult(
                         UpToDate: true,
                         AgentInstanceId: upgradedIdentity.AgentInstanceId,
-                        GuestUserProfilePath: upgradedIdentity.GuestUserProfilePath);
+                        GuestUserProfilePath: upgradedIdentity.GuestUserProfilePath,
+                        SupportsTelemetryStream: upgradedIdentity.SupportsTelemetryStream,
+                        SupportsApiHooking: upgradedIdentity.SupportsApiHooking);
                 }
             }
 
@@ -1874,7 +2038,9 @@ internal sealed partial class GuestControlClient
             return new GuestAgentUpgradeResult(
                 UpToDate: false,
                 AgentInstanceId: identity.AgentInstanceId,
-                GuestUserProfilePath: identity.GuestUserProfilePath);
+                GuestUserProfilePath: identity.GuestUserProfilePath,
+                SupportsTelemetryStream: identity.SupportsTelemetryStream,
+                SupportsApiHooking: identity.SupportsApiHooking);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1891,7 +2057,9 @@ internal sealed partial class GuestControlClient
             return new GuestAgentUpgradeResult(
                 UpToDate: false,
                 AgentInstanceId: identity.AgentInstanceId,
-                GuestUserProfilePath: identity.GuestUserProfilePath);
+                GuestUserProfilePath: identity.GuestUserProfilePath,
+                SupportsTelemetryStream: identity.SupportsTelemetryStream,
+                SupportsApiHooking: identity.SupportsApiHooking);
         }
     }
 
@@ -2800,6 +2968,48 @@ internal sealed partial class GuestControlClient
         CancellationToken cancellationToken = default)
     {
         return ConnectControlStreamAsync(runtimeVmId, requireAuthentication: true, cancellationToken);
+    }
+
+    public Task<Stream> OpenTelemetryStreamAsync(
+        Guid runtimeVmId,
+        CancellationToken cancellationToken = default)
+    {
+        return OpenTelemetryStreamAsync(
+            runtimeVmId,
+            afterSequence: 0,
+            afterProcessRevision: null,
+            cancellationToken);
+    }
+
+    public async Task<Stream> OpenTelemetryStreamAsync(
+        Guid runtimeVmId,
+        long afterSequence,
+        long? afterProcessRevision = null,
+        CancellationToken cancellationToken = default)
+    {
+        Stream stream = await ConnectControlStreamAsync(
+            runtimeVmId,
+            requireAuthentication: true,
+            cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var request = new GuestControlRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: GuestControlCommands.TelemetryStream,
+                AfterSequence: afterSequence > 0 ? afterSequence : null,
+                AfterProcessRevision: afterProcessRevision);
+            await IpcFraming.SendAsync(
+                stream,
+                request,
+                SandvisorIpcJsonContext.Default.GuestControlRequest,
+                cancellationToken).ConfigureAwait(false);
+            return stream;
+        }
+        catch
+        {
+            await stream.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
     }
 
     public Task<GuestControlResponse> ExecJobControlAsync(

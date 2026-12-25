@@ -97,9 +97,25 @@ internal sealed class ActiveSandboxSession
     private string? _lastAdmittedRestartInstanceId;
     private DateTimeOffset? _lastAdmittedRestartUtc;
     private int _consecutiveProbeFailures;
+    private int _consecutiveTamperProbes;
     private bool _trackInteractiveShellChildren;
     private bool _hasPendingHardwareRestart;
     private int _isTelemetryEnabled;
+    private int _isApiHookingEnabled;
+    private int _isForensicHoldActive;
+    private int _supportsTelemetryStream;
+    private int _isTelemetryStreamActive;
+    private long _hostNetworkObservedCount;
+    private long _hostUserDomainNetworkObservedCount;
+    private long _baselineGuestNetworkSequence;
+    private long _guestNetworkReportedCount;
+    private Task? _telemetryStreamTask;
+    private string? _forensicHoldReason;
+    private bool _hasHcnTrafficBaseline;
+    private ulong _hcnBaselineBytesSent;
+    private int _consecutiveNetworkMismatchChecks;
+    private int _networkMismatchSignalEmitted;
+    private int _emergencyVmrsCaptured;
     private int _activeWindowCount;
     private int _activeProcessCount;
     private int _activeExecCount;
@@ -151,7 +167,9 @@ internal sealed class ActiveSandboxSession
         SoftwareTemplateRecord? template = null,
         string? gpuDriverDiffVhdxPath = null,
         string? guestUserProfilePath = null,
-        DeviceRedirectionSettings? effectiveRedirection = null)
+        DeviceRedirectionSettings? effectiveRedirection = null,
+        bool initialApiHookingEnabled = false,
+        bool supportsTelemetryStream = false)
     {
         SandboxId = sandboxId;
         ComputeSystemId = computeSystemId;
@@ -182,6 +200,8 @@ internal sealed class ActiveSandboxSession
         _canSaveVmState = canSaveVmState;
         _state = initialState;
         _isTelemetryEnabled = initialTelemetryEnabled ? 1 : 0;
+        _isApiHookingEnabled = initialApiHookingEnabled ? 1 : 0;
+        _supportsTelemetryStream = supportsTelemetryStream ? 1 : 0;
         StartedAtUtc = startedAtUtc;
         _lastLaunchCommand = initialLaunchCommand;
         GuestAgentExecutablePath = guestAgentExecutablePath;
@@ -276,6 +296,147 @@ internal sealed class ActiveSandboxSession
         set => Volatile.Write(ref _isTelemetryEnabled, value ? 1 : 0);
     }
 
+    public bool IsApiHookingEnabled
+    {
+        get => Volatile.Read(ref _isApiHookingEnabled) != 0;
+        set => Volatile.Write(ref _isApiHookingEnabled, value ? 1 : 0);
+    }
+
+    public bool IsForensicHoldActive
+    {
+        get => Volatile.Read(ref _isForensicHoldActive) != 0;
+        set => Volatile.Write(ref _isForensicHoldActive, value ? 1 : 0);
+    }
+
+    public string? ForensicHoldReason
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _forensicHoldReason;
+            }
+        }
+        set
+        {
+            lock (_stateLock)
+            {
+                _forensicHoldReason = value;
+            }
+        }
+    }
+
+    public bool SupportsTelemetryStream
+    {
+        get => Volatile.Read(ref _supportsTelemetryStream) != 0;
+        set => Volatile.Write(ref _supportsTelemetryStream, value ? 1 : 0);
+    }
+
+    public bool IsTelemetryStreamActive
+    {
+        get => Volatile.Read(ref _isTelemetryStreamActive) != 0;
+        set => Volatile.Write(ref _isTelemetryStreamActive, value ? 1 : 0);
+    }
+
+    public long HostNetworkObservedCount => Interlocked.Read(ref _hostNetworkObservedCount);
+
+    public long HostUserDomainNetworkObservedCount => Interlocked.Read(ref _hostUserDomainNetworkObservedCount);
+
+    public long BaselineGuestNetworkSequence
+    {
+        get => Interlocked.Read(ref _baselineGuestNetworkSequence);
+        set => Interlocked.Exchange(ref _baselineGuestNetworkSequence, Math.Max(0L, value));
+    }
+
+    public long GuestNetworkReportedCount
+    {
+        get => Interlocked.Read(ref _guestNetworkReportedCount);
+        set => Interlocked.Exchange(ref _guestNetworkReportedCount, Math.Max(0L, value));
+    }
+
+    public long IncrementHostNetworkObservedCount() => Interlocked.Increment(ref _hostNetworkObservedCount);
+
+    public long IncrementHostUserDomainNetworkObservedCount() =>
+        Interlocked.Increment(ref _hostUserDomainNetworkObservedCount);
+
+    public int ConsecutiveTamperProbes
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _consecutiveTamperProbes;
+            }
+        }
+        set
+        {
+            lock (_stateLock)
+            {
+                _consecutiveTamperProbes = Math.Max(0, value);
+            }
+        }
+    }
+
+    public int IncrementConsecutiveTamperProbes()
+    {
+        lock (_stateLock)
+        {
+            _consecutiveTamperProbes++;
+            return _consecutiveTamperProbes;
+        }
+    }
+
+    public bool TryActivateForensicHold(string reason)
+    {
+        lock (_stateLock)
+        {
+            if (string.IsNullOrWhiteSpace(_forensicHoldReason) && !string.IsNullOrWhiteSpace(reason))
+            {
+                _forensicHoldReason = reason;
+            }
+        }
+
+        return Interlocked.Exchange(ref _isForensicHoldActive, 1) == 0;
+    }
+
+    public bool TryMarkNetworkMismatchSignalEmitted() =>
+        Interlocked.Exchange(ref _networkMismatchSignalEmitted, 1) == 0;
+
+    public bool TryMarkEmergencyVmrsCaptured() =>
+        Interlocked.Exchange(ref _emergencyVmrsCaptured, 1) == 0;
+
+    public int RecordNetworkMismatchObservation(bool isMismatch)
+    {
+        lock (_stateLock)
+        {
+            if (isMismatch)
+            {
+                _consecutiveNetworkMismatchChecks++;
+                return _consecutiveNetworkMismatchChecks;
+            }
+
+            _consecutiveNetworkMismatchChecks = 0;
+            return 0;
+        }
+    }
+
+    public ulong ComputeHcnEgressDeltaBytes(ulong currentBytesSent)
+    {
+        lock (_stateLock)
+        {
+            if (!_hasHcnTrafficBaseline)
+            {
+                _hasHcnTrafficBaseline = true;
+                _hcnBaselineBytesSent = currentBytesSent;
+                return 0;
+            }
+
+            return currentBytesSent >= _hcnBaselineBytesSent
+                ? currentBytesSent - _hcnBaselineBytesSent
+                : currentBytesSent;
+        }
+    }
+
     public bool HasPendingHardwareRestart
     {
         get
@@ -324,6 +485,12 @@ internal sealed class ActiveSandboxSession
     public SemaphoreSlim RdpPrimeGate { get; }
 
     public Task? WatcherTask { get; set; }
+
+    public Task? TelemetryStreamTask
+    {
+        get => Volatile.Read(ref _telemetryStreamTask);
+        set => Volatile.Write(ref _telemetryStreamTask, value);
+    }
 
     public string BorderAccentHex
     {
@@ -1157,7 +1324,9 @@ internal sealed class ActiveSandboxSession
                 GuestUserProfilePath: GuestUserProfilePath,
                 CopiedGuestPaths: _deliveredDropPaths.Count > 0 ? [.. _deliveredDropPaths] : null,
                 ActiveExecCount: _activeExecCount,
-                EffectiveRedirection: EffectiveRedirection);
+                EffectiveRedirection: EffectiveRedirection,
+                IsApiHookingEnabled: IsApiHookingEnabled,
+                IsForensicHoldActive: IsForensicHoldActive);
         }
     }
 }

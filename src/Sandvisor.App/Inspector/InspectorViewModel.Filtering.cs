@@ -24,6 +24,7 @@ public sealed partial class InspectorViewModel
         [InspectorTab.Files] = new TabFilterState(),
         [InspectorTab.Registry] = new TabFilterState(),
         [InspectorTab.Network] = new TabFilterState(),
+        [InspectorTab.Api] = new TabFilterState(),
     };
 
     private readonly Dictionary<InspectorTab, IReadOnlyList<InspectorFilterFieldOption>> _tabFilterFields = [];
@@ -98,6 +99,16 @@ public sealed partial class InspectorViewModel
     public bool IsNetColProcessFiltered => IsColumnActivelyFiltered(InspectorTab.Network, "Process");
 
     public bool IsNetColStatusFiltered => IsColumnActivelyFiltered(InspectorTab.Network, "Status");
+
+    public bool IsApiColProcessFiltered => IsColumnActivelyFiltered(InspectorTab.Api, "Process");
+
+    public bool IsApiColCategoryFiltered => IsColumnActivelyFiltered(InspectorTab.Api, "Category");
+
+    public bool IsApiColApiFiltered => IsColumnActivelyFiltered(InspectorTab.Api, "Api");
+
+    public bool IsApiColArgumentsFiltered => IsColumnActivelyFiltered(InspectorTab.Api, "Arguments");
+
+    public bool IsApiColResultFiltered => IsColumnActivelyFiltered(InspectorTab.Api, "Result");
 
     // ---------- Single-Column Filter Popover State ----------
 
@@ -832,6 +843,89 @@ public sealed partial class InspectorViewModel
                 TelemetryFilterLogic.And,
                 [new TelemetryFilterCondition("Protocol", TelemetryFilterOperator.Equals, "DNS")]),
         ];
+
+        // 6. API fields & presets
+        _tabFilterFields[InspectorTab.Api] =
+        [
+            new InspectorFilterFieldOption(
+                "Category",
+                InspectorFilterFieldKind.Enum,
+                () => Loc.Instance.InspectorColApiCategory,
+                [
+                    new InspectorFilterEnumOption("Process", () => Loc.Instance.InspectorApiCatProcess),
+                    new InspectorFilterEnumOption("File", () => Loc.Instance.InspectorApiCatFile),
+                    new InspectorFilterEnumOption("Registry", () => Loc.Instance.InspectorApiCatRegistry),
+                    new InspectorFilterEnumOption("Memory", () => Loc.Instance.InspectorApiCatMemory),
+                    new InspectorFilterEnumOption("CryptoTls", () => Loc.Instance.InspectorApiCatCryptoTls),
+                    new InspectorFilterEnumOption("Network", () => Loc.Instance.InspectorApiCatNetwork),
+                    new InspectorFilterEnumOption("Script", () => Loc.Instance.InspectorApiCatScript),
+                    new InspectorFilterEnumOption("AntiEvasion", () => Loc.Instance.InspectorApiCatAntiEvasion),
+                    new InspectorFilterEnumOption("Integrity", () => Loc.Instance.InspectorApiCatIntegrity),
+                    new InspectorFilterEnumOption("ComWmi", () => Loc.Instance.InspectorApiCatComWmi),
+                    new InspectorFilterEnumOption("Input", () => Loc.Instance.InspectorApiCatInput),
+                    new InspectorFilterEnumOption("Service", () => Loc.Instance.InspectorApiCatService),
+                    new InspectorFilterEnumOption("Lifecycle", () => Loc.Instance.InspectorApiCatLifecycle),
+                ]),
+            new InspectorFilterFieldOption("Api", InspectorFilterFieldKind.Text, () => Loc.Instance.InspectorColApiName),
+            new InspectorFilterFieldOption("Process", InspectorFilterFieldKind.Text, () => Loc.Instance.InspectorColSourceProcess),
+            new InspectorFilterFieldOption("Pid", InspectorFilterFieldKind.Numeric, () => Loc.Instance.InspectorColPid),
+            new InspectorFilterFieldOption("Arguments", InspectorFilterFieldKind.Text, () => Loc.Instance.InspectorColApiArguments),
+            new InspectorFilterFieldOption("Result", InspectorFilterFieldKind.Text, () => Loc.Instance.InspectorColApiResult),
+            new InspectorFilterFieldOption("Module", InspectorFilterFieldKind.Text, () => Loc.Instance.InspectorDetailModuleLabel),
+            new InspectorFilterFieldOption("Caller", InspectorFilterFieldKind.Text, () => Loc.Instance.InspectorDetailCallerLabel),
+            new InspectorFilterFieldOption(
+                "CallerTier",
+                InspectorFilterFieldKind.Enum,
+                () => Loc.Instance.InspectorDetailCallerTierLabel,
+                [
+                    new InspectorFilterEnumOption("0", () => Loc.Instance.InspectorApiCallerTierSystem),
+                    new InspectorFilterEnumOption("1", () => Loc.Instance.InspectorApiCallerTierApp),
+                    new InspectorFilterEnumOption("2", () => Loc.Instance.InspectorApiCallerTierUnbacked),
+                ]),
+            new InspectorFilterFieldOption(
+                "Source",
+                InspectorFilterFieldKind.Enum,
+                () => Loc.Instance.InspectorFilterFieldSource,
+                [
+                    new InspectorFilterEnumOption("UserApiHook", () => Loc.Instance.InspectorFilterSourceApiHook),
+                    new InspectorFilterEnumOption("LiveKernel", () => Loc.Instance.InspectorFilterSourceLive),
+                ]),
+            new InspectorFilterFieldOption("Time", InspectorFilterFieldKind.Text, () => Loc.Instance.InspectorColTime),
+        ];
+
+        _tabFilterPresets[InspectorTab.Api] =
+        [
+            new InspectorFilterPresetItem(
+                "CryptoTls",
+                IconKind.Lock,
+                () => Loc.Instance.InspectorApiCatCryptoTls,
+                TelemetryFilterLogic.And,
+                [new TelemetryFilterCondition("Category", TelemetryFilterOperator.Equals, "CryptoTls")]),
+            new InspectorFilterPresetItem(
+                "ProcessMemory",
+                IconKind.Activity,
+                () => Loc.Instance.InspectorApiPresetProcessMemory,
+                TelemetryFilterLogic.Or,
+                [
+                    new TelemetryFilterCondition("Category", TelemetryFilterOperator.Equals, "Process"),
+                    new TelemetryFilterCondition("Category", TelemetryFilterOperator.Equals, "Memory"),
+                ]),
+            new InspectorFilterPresetItem(
+                "AntiEvasionIntegrity",
+                IconKind.Shield,
+                () => Loc.Instance.InspectorApiPresetAntiEvasionIntegrity,
+                TelemetryFilterLogic.Or,
+                [
+                    new TelemetryFilterCondition("Category", TelemetryFilterOperator.Equals, "AntiEvasion"),
+                    new TelemetryFilterCondition("Category", TelemetryFilterOperator.Equals, "Integrity"),
+                ]),
+            new InspectorFilterPresetItem(
+                "UnbackedCaller",
+                IconKind.AlertTriangle,
+                () => Loc.Instance.InspectorApiPresetUnbackedCaller,
+                TelemetryFilterLogic.And,
+                [new TelemetryFilterCondition("CallerTier", TelemetryFilterOperator.Equals, "2")]),
+        ];
     }
 
     private void RefreshFilteringLocalizedText()
@@ -988,7 +1082,8 @@ public sealed partial class InspectorViewModel
 
     private static bool IsClosedEnumField(string fieldKey)
     {
-        return !string.Equals(fieldKey, "CreationMethod", StringComparison.OrdinalIgnoreCase);
+        return !string.Equals(fieldKey, "CreationMethod", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(fieldKey, "Category", StringComparison.OrdinalIgnoreCase);
     }
 
     private string FormatFilterChipDisplay(InspectorTab tab, TelemetryFilterCondition condition)
@@ -1061,5 +1156,10 @@ public sealed partial class InspectorViewModel
         OnPropertyChanged(nameof(IsNetColDestFiltered));
         OnPropertyChanged(nameof(IsNetColProcessFiltered));
         OnPropertyChanged(nameof(IsNetColStatusFiltered));
+        OnPropertyChanged(nameof(IsApiColProcessFiltered));
+        OnPropertyChanged(nameof(IsApiColCategoryFiltered));
+        OnPropertyChanged(nameof(IsApiColApiFiltered));
+        OnPropertyChanged(nameof(IsApiColArgumentsFiltered));
+        OnPropertyChanged(nameof(IsApiColResultFiltered));
     }
 }

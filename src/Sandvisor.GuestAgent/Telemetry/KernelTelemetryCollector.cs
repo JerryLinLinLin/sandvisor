@@ -163,6 +163,9 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     private static long s_lastDeviceMapRefreshTimestamp;
 
     private readonly string _sessionName;
+    private readonly string _sysProcSessionName;
+    private readonly string _bulkSessionName;
+    private readonly string _watchdogSessionName;
     private readonly bool _enableEtwSession;
     private readonly int _currentProcessId;
     private readonly string? _currentProcessFileName;
@@ -225,8 +228,9 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     private long _lastPruneTimestamp;
     private long _sequence;
     private ulong _sessionHandle;
-    private ulong _consumerHandle = InvalidProcessTraceHandle;
-    private Thread? _consumerThread;
+    private ulong _sysProcSessionHandle;
+    private ulong _bulkSessionHandle;
+    private ulong _watchdogSessionHandle;
     private bool _started;
     private int _telemetryEnabled = 1;
     private int _trackInteractiveShellChildren;
@@ -234,6 +238,8 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     private int _recentSchtasksCreatorPid;
     private long _recentSchtasksTimestamp;
     private int _etwActive;
+    private int _sysProcActive;
+    private int _stoppingEtw;
     private int _disposed;
 
     static KernelTelemetryCollector()
@@ -250,12 +256,23 @@ public sealed partial class KernelTelemetryCollector : IDisposable
 
         _logger = logger;
         _sessionName = sessionName;
+        _sysProcSessionName = string.Concat(sessionName, "_SysProc");
+        _bulkSessionName = string.Concat(sessionName, "_Bulk");
+        _watchdogSessionName = string.Concat(sessionName, "_Watchdog");
         _enableEtwSession = enableEtwSession;
         _currentProcessId = Environment.ProcessId;
         string? processPath = Environment.ProcessPath;
         _currentProcessFileName = string.IsNullOrWhiteSpace(processPath)
             ? null
             : Path.GetFileName(processPath);
+        string? processDir = string.IsNullOrWhiteSpace(processPath)
+            ? null
+            : Path.GetDirectoryName(processPath);
+        if (!string.IsNullOrWhiteSpace(processDir))
+        {
+            _agentDirectory = NormalizeWatchPath(processDir).TrimEnd('\\');
+        }
+
         if (!string.IsNullOrWhiteSpace(_currentProcessFileName))
         {
             _excludedInfraProcessNames[_currentProcessFileName] = 0;
@@ -263,6 +280,8 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     }
 
     public bool IsEtwSessionActive => Volatile.Read(ref _etwActive) != 0;
+
+    internal bool IsSysProcSessionActive => Volatile.Read(ref _sysProcActive) != 0;
 
     public bool IsTelemetryEnabled => Volatile.Read(ref _telemetryEnabled) != 0;
 
@@ -272,9 +291,9 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     {
         get
         {
+            PruneExitedTrackedProcessesLockFree();
             lock (_stateLock)
             {
-                PruneExitedTrackedProcessesLocked();
                 return _aliveTrackedPids.Count;
             }
         }
@@ -284,9 +303,9 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     {
         get
         {
+            PruneExitedTrackedProcessesLockFree();
             lock (_stateLock)
             {
-                PruneExitedTrackedProcessesLocked();
                 return CountNonExecAliveTrackedPidsLocked();
             }
         }
@@ -378,76 +397,17 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         string? agentInstanceId = null,
         long? afterProcessRevision = null)
     {
-        List<string>? pathsToExtract = null;
-        lock (_stateLock)
+        ExtractPendingProcessIconsBestEffort();
+
+        // Never hold _stateLock across OpenProcess/GetExitCodeProcess calls.
+        // When the Correlator thread is active, it handles periodic pruning in the background.
+        if (!IsCorrelatorActive)
         {
-            if (_pendingIconPaths.Count > 0
-                && _iconPngByPath.Count < MaxIconCacheEntries
-                && _attemptedIconPaths.Count < MaxAttemptedIconPaths)
-            {
-                foreach (string imagePath in _pendingIconPaths)
-                {
-                    if (_attemptedIconPaths.Contains(imagePath))
-                    {
-                        continue;
-                    }
-
-                    pathsToExtract ??= new List<string>(MaxIconExtractionsPerDrain);
-                    pathsToExtract.Add(imagePath);
-                    if (pathsToExtract.Count >= MaxIconExtractionsPerDrain
-                        || _attemptedIconPaths.Count + pathsToExtract.Count >= MaxAttemptedIconPaths)
-                    {
-                        break;
-                    }
-                }
-
-                if (pathsToExtract is not null)
-                {
-                    for (int i = 0; i < pathsToExtract.Count; i++)
-                    {
-                        _ = _pendingIconPaths.Remove(pathsToExtract[i]);
-                    }
-                }
-                else
-                {
-                    _pendingIconPaths.Clear();
-                }
-            }
-        }
-
-        List<(string Path, string? PngBase64)>? extractedIcons = null;
-        if (pathsToExtract is not null)
-        {
-            extractedIcons = new List<(string Path, string? PngBase64)>(pathsToExtract.Count);
-            for (int i = 0; i < pathsToExtract.Count; i++)
-            {
-                string path = pathsToExtract[i];
-                string? pngBase64 = ProcessIconExtractor.TryExtractIconPngBase64(path);
-                extractedIcons.Add((path, pngBase64));
-            }
+            PruneExitedTrackedProcessesLockFree();
         }
 
         lock (_stateLock)
         {
-            if (extractedIcons is not null)
-            {
-                for (int i = 0; i < extractedIcons.Count; i++)
-                {
-                    (string path, string? pngBase64) = extractedIcons[i];
-                    if (_attemptedIconPaths.Count < MaxAttemptedIconPaths)
-                    {
-                        _ = _attemptedIconPaths.Add(path);
-                    }
-
-                    if (!string.IsNullOrEmpty(pngBase64) && _iconPngByPath.Count < MaxIconCacheEntries)
-                    {
-                        _ = _iconPngByPath.TryAdd(path, pngBase64);
-                    }
-                }
-            }
-
-            PruneExitedTrackedProcessesLocked();
-
             if (afterSequence > 0)
             {
                 while (_fileEvents.Count > 0 && _fileEvents.Peek().Sequence <= afterSequence)
@@ -464,29 +424,26 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 {
                     _ = _networkEvents.Dequeue();
                 }
+
+                while (_apiEvents.Count > 0 && _apiEvents.Peek().Sequence <= afterSequence)
+                {
+                    _ = _apiEvents.Dequeue();
+                }
+
+                if (_lastPolledSignalSequence > 0)
+                {
+                    while (_securitySignals.Count > 0 && _securitySignals.Peek().Sequence <= _lastPolledSignalSequence)
+                    {
+                        _ = _securitySignals.Dequeue();
+                    }
+                }
             }
             else if (!afterProcessRevision.HasValue)
             {
                 _sentIconPaths.Clear();
             }
 
-            if (_processesDirty)
-            {
-                var sorted = new TelemetryProcessRecord[_processesByInstanceKey.Count];
-                int index = 0;
-                foreach (TelemetryProcessRecord record in _processesByInstanceKey.Values)
-                {
-                    sorted[index++] = record;
-                }
-
-                Array.Sort(sorted, CompareProcessRecordOrder);
-                _cachedSortedProcesses = sorted;
-                _processesDirty = false;
-                if (_processRevision > 0 || sorted.Length > 0)
-                {
-                    _processRevision++;
-                }
-            }
+            EnsureSortedProcessesLocked();
 
             bool omitUnchangedProcesses = afterProcessRevision.HasValue
                 && afterProcessRevision.Value == _processRevision;
@@ -498,6 +455,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
             pageWatermark = ComputeCategoryPageWatermark(_fileEvents, static e => e.Sequence, afterSequence, MaxDrainEventsPerCategory, pageWatermark);
             pageWatermark = ComputeCategoryPageWatermark(_registryEvents, static e => e.Sequence, afterSequence, MaxDrainEventsPerCategory, pageWatermark);
             pageWatermark = ComputeCategoryPageWatermark(_networkEvents, static e => e.Sequence, afterSequence, MaxDrainEventsPerCategory, pageWatermark);
+            pageWatermark = ComputeCategoryPageWatermark(_apiEvents, static e => e.Sequence, afterSequence, MaxDrainEventsPerCategory, pageWatermark);
 
             var files = new List<TelemetryFileEvent>(Math.Min(_fileEvents.Count, MaxDrainEventsPerCategory));
             foreach (TelemetryFileEvent fileEvent in _fileEvents)
@@ -526,23 +484,71 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 }
             }
 
-            Dictionary<string, string>? iconsToSend = null;
-            if (_iconPngByPath.Count > 0)
+            List<TelemetryApiEvent>? apiEvents = null;
+            if (_apiEvents.Count > 0)
             {
-                foreach (KeyValuePair<string, string> entry in _iconPngByPath)
+                foreach (TelemetryApiEvent apiEvent in _apiEvents)
                 {
-                    if (iconsToSend is { Count: >= MaxDrainIconsPerBatch })
+                    if (apiEvent.Sequence > afterSequence && apiEvent.Sequence <= pageWatermark)
                     {
-                        break;
-                    }
-
-                    if (_sentIconPaths.Add(entry.Key))
-                    {
-                        iconsToSend ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                        iconsToSend[entry.Key] = entry.Value;
+                        apiEvents ??= new List<TelemetryApiEvent>(Math.Min(_apiEvents.Count, MaxDrainEventsPerCategory));
+                        apiEvents.Add(apiEvent);
                     }
                 }
             }
+
+            List<TelemetrySecuritySignal>? signals = null;
+            if (_securitySignals.Count > 0)
+            {
+                long signalFloor = afterSequence > 0 ? _lastPolledSignalSequence : 0L;
+                long highestSignalSeq = signalFloor;
+                foreach (TelemetrySecuritySignal sig in _securitySignals)
+                {
+                    if (sig.Sequence <= signalFloor)
+                    {
+                        continue;
+                    }
+
+                    signals ??= new List<TelemetrySecuritySignal>(Math.Min(_securitySignals.Count, MaxDrainEventsPerCategory));
+                    signals.Add(sig);
+                    if (sig.Sequence > highestSignalSeq)
+                    {
+                        highestSignalSeq = sig.Sequence;
+                    }
+
+                    if (signals.Count >= MaxDrainEventsPerCategory)
+                    {
+                        break;
+                    }
+                }
+
+                if (afterSequence > 0 && highestSignalSeq > _lastPolledSignalSequence)
+                {
+                    _lastPolledSignalSequence = highestSignalSeq;
+                }
+            }
+
+            List<TelemetryHealthMetric>? healthMetrics = null;
+            if (_healthMetrics.Count > 0)
+            {
+                healthMetrics = new List<TelemetryHealthMetric>(_healthMetrics.Count);
+                if (afterSequence > 0)
+                {
+                    while (_healthMetrics.Count > 0)
+                    {
+                        healthMetrics.Add(_healthMetrics.Dequeue());
+                    }
+                }
+                else
+                {
+                    foreach (TelemetryHealthMetric metric in _healthMetrics)
+                    {
+                        healthMetrics.Add(metric);
+                    }
+                }
+            }
+
+            Dictionary<string, string>? iconsToSend = CollectUnsentIconsLocked();
 
             return new GuestTelemetryBatch(
                 LastSequence: pageWatermark,
@@ -550,9 +556,12 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 Files: files,
                 Registry: registry,
                 Network: network,
-                ProcessIconsBase64: iconsToSend is { Count: > 0 } ? iconsToSend : null,
+                ProcessIconsBase64: iconsToSend,
                 AgentInstanceId: string.IsNullOrWhiteSpace(agentInstanceId) ? null : agentInstanceId.Trim(),
-                ProcessRevision: _processRevision);
+                ProcessRevision: _processRevision,
+                ApiEvents: apiEvents,
+                SecuritySignals: signals,
+                HealthMetrics: healthMetrics);
         }
     }
 
@@ -604,8 +613,11 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         lock (_etwLifecycleLock)
         {
             StopEtwSessionCore();
+            DisposeUnmanagedRingsLocked();
             _started = false;
         }
+
+        _trackedPidBitmap.ClearAll();
 
         lock (s_deviceMapLock)
         {
@@ -617,7 +629,10 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         }
 
         SignalActiveTrackedZero();
+        SignalStreamWakeup();
         _activeZeroWakeup.Dispose();
+        _streamWakeup.Dispose();
+        _correlatorWakeEvent.Dispose();
     }
 
     public void AddExcludedInfraPid(int processId)
@@ -635,7 +650,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
             _ = _headlessExecTrackedPids.Remove(processId);
             _ = _recentlyExitedHeadlessExecPids.Remove(processId);
             _ = _trackedPids.Remove(processId);
-            _ = _trackedPidSet.TryRemove(processId, out _);
+            RemoveTrackedPid(processId);
             _ = _explorerPids.Remove(processId);
             _ = _packageByPid.Remove(processId);
             _ = _pendingBreakawayHints.Remove(processId);
@@ -791,6 +806,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         string? processName = ResolveProcessName(processId);
         DateTimeOffset timestamp = timestampUtc ?? DateTimeOffset.UtcNow;
 
+        int pending;
         lock (_stateLock)
         {
             if (canExtract)
@@ -813,6 +829,12 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                     Sha256: null,
                     CanExtract: canExtract,
                     Source: TelemetrySource.LiveKernel));
+            pending = Interlocked.Increment(ref _pendingStreamEventsCount);
+        }
+
+        if (pending >= StreamFlushBatchSizeThreshold)
+        {
+            SignalStreamWakeup();
         }
     }
 
@@ -843,6 +865,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         string? processName = ResolveProcessName(processId);
         DateTimeOffset timestamp = timestampUtc ?? DateTimeOffset.UtcNow;
 
+        int pending;
         lock (_stateLock)
         {
             if (isPersistence
@@ -866,6 +889,12 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                     ProcessId: processId,
                     IsPersistence: isPersistence,
                     Source: TelemetrySource.LiveKernel));
+            pending = Interlocked.Increment(ref _pendingStreamEventsCount);
+        }
+
+        if (pending >= StreamFlushBatchSizeThreshold)
+        {
+            SignalStreamWakeup();
         }
     }
 
@@ -890,6 +919,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         string? processName = ResolveProcessName(processId);
         DateTimeOffset timestamp = timestampUtc ?? DateTimeOffset.UtcNow;
 
+        int pending;
         lock (_stateLock)
         {
             long seq = ++_sequence;
@@ -907,6 +937,12 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                     IsBlocked: false,
                     BytesSent: Math.Max(0L, bytesSent),
                     Source: TelemetrySource.LiveKernel));
+            pending = Interlocked.Increment(ref _pendingStreamEventsCount);
+        }
+
+        if (pending >= StreamFlushBatchSizeThreshold)
+        {
+            SignalStreamWakeup();
         }
     }
 

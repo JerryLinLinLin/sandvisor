@@ -804,7 +804,11 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 GraphNetwork: graphNet,
                 GraphProcessImagePathsByPid: imagePathsByPid.Count > 0 ? imagePathsByPid : null,
                 ProcessIconsBase64: snap.ProcessIconsBase64,
-                AgentHealth: running?.AgentHealth ?? snap.AgentHealth);
+                AgentHealth: running?.AgentHealth ?? snap.AgentHealth,
+                ApiCount: snap.ApiEvents?.Count ?? 0,
+                SecuritySignalCount: snap.SecuritySignals?.Count ?? 0,
+                SecuritySignals: snap.SecuritySignals,
+                LatestHealthMetrics: snap.HealthMetrics);
         }
 
         private enum FilterBoolDomain
@@ -1230,6 +1234,75 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                         Network: rows.GetRange(skip, take),
                         ProcessImagePathsByPid: imagePathsByPid);
                 }
+
+                case TelemetryPageTab.Api:
+                {
+                    IReadOnlyList<TelemetryApiEvent> allApis = snap.ApiEvents ?? [];
+                    List<TelemetryApiEvent> rows = [];
+                    for (int i = 0; i < allApis.Count; i++)
+                    {
+                        TelemetryApiEvent ev = allApis[i];
+                        string procDisplay = InspectorViewModel.FormatSourceProcess(ev.ProcessName, ev.ProcessId, ev.Source);
+                        bool matchesQuery = string.IsNullOrEmpty(search)
+                            || ev.ApiName.Contains(search, StringComparison.OrdinalIgnoreCase)
+                            || ev.Category.Contains(search, StringComparison.OrdinalIgnoreCase)
+                            || (ev.ModuleName?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                            || (ev.ArgumentsSummary?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                            || (ev.ReturnStatus?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                            || (ev.CallerModule?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                            || (ev.Detail?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                            || procDisplay.Contains(search, StringComparison.OrdinalIgnoreCase);
+                        bool matchesGroup = EvaluateFilterGroup(ev, query.FilterGroup, MatchesApiCondition);
+                        if (matchesQuery && matchesGroup)
+                        {
+                            rows.Add(ev);
+                        }
+                    }
+
+                    int dir = desc ? -1 : 1;
+                    rows.Sort((a, b) =>
+                    {
+                        int cmp = (sortCol ?? "TIMESTAMP").ToUpperInvariant() switch
+                        {
+                            "TIMESTAMP" or "TIME" => a.TimestampUtc.CompareTo(b.TimestampUtc),
+                            "PROCESS" => StringComparer.OrdinalIgnoreCase.Compare(
+                                InspectorViewModel.FormatSourceProcess(a.ProcessName, a.ProcessId, a.Source),
+                                InspectorViewModel.FormatSourceProcess(b.ProcessName, b.ProcessId, b.Source)),
+                            "CATEGORY" => StringComparer.OrdinalIgnoreCase.Compare(a.Category, b.Category),
+                            "API" or "APINAME" => StringComparer.OrdinalIgnoreCase.Compare(a.ApiName, b.ApiName),
+                            "ARGUMENTS" => StringComparer.OrdinalIgnoreCase.Compare(a.ArgumentsSummary ?? string.Empty, b.ArgumentsSummary ?? string.Empty),
+                            "RESULT" or "RETURNSTATUS" => StringComparer.OrdinalIgnoreCase.Compare(a.ReturnStatus ?? string.Empty, b.ReturnStatus ?? string.Empty),
+                            _ => a.Sequence.CompareTo(b.Sequence),
+                        };
+                        return (cmp == 0 ? a.Sequence.CompareTo(b.Sequence) : cmp) * dir;
+                    });
+
+                    int? locateIdx = null;
+                    if (!string.IsNullOrWhiteSpace(query.LocateItemKey)
+                        && query.LocateItemKey.StartsWith("api:", StringComparison.Ordinal)
+                        && long.TryParse(query.LocateItemKey.AsSpan(4), NumberStyles.Integer, CultureInfo.InvariantCulture, out long targetSeq))
+                    {
+                        int found = rows.FindIndex(r => r.Sequence == targetSeq);
+                        if (found >= 0)
+                        {
+                            locateIdx = found;
+                        }
+                    }
+
+                    (int page, int totalPages, int skip, int take, int? rowOnPage) = ComputeSlice(rows.Count, query.Page, pageSize, locateIdx);
+                    return new TelemetryPageResponse(
+                        snap.SandboxId,
+                        TelemetryPageTab.Api,
+                        page,
+                        pageSize,
+                        rows.Count,
+                        totalPages,
+                        snap.LastSequence,
+                        rowOnPage,
+                        ProcessImagePathsByPid: imagePathsByPid,
+                        ProcessIconsBase64: query.IncludeIcons ? snap.ProcessIconsBase64 : null,
+                        ApiEvents: rows.GetRange(skip, take));
+                }
             }
         }
 
@@ -1369,6 +1442,27 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 "process" => EvaluateTextFilter(ev.ProcessName, op, value),
                 "pid" => EvaluateNumericFilter(ev.ProcessId, op, value, isByteSize: false),
                 "status" => EvaluateBoolEnumFilter(ev.IsBlocked, FilterBoolDomain.NetworkStatus, op, value),
+                _ => false,
+            };
+        }
+
+        private static bool MatchesApiCondition(TelemetryApiEvent ev, string field, TelemetryFilterOperator op, string value)
+        {
+            return field.ToLowerInvariant() switch
+            {
+                "seq" or "sequence" => EvaluateNumericFilter(ev.Sequence, op, value, isByteSize: false),
+                "time" or "timestamp" => EvaluateTextFilter(ev.TimestampUtc.ToString("O", CultureInfo.InvariantCulture), op, value),
+                "process" => EvaluateTextFilter(ev.ProcessName, op, value),
+                "pid" => EvaluateNumericFilter(ev.ProcessId, op, value, isByteSize: false),
+                "tid" => EvaluateNumericFilter(ev.ThreadId, op, value, isByteSize: false),
+                "category" => EvaluateTextFilter(ev.Category, op, value),
+                "api" or "apiname" => EvaluateTextFilter(ev.ApiName, op, value),
+                "module" => EvaluateTextFilter(ev.ModuleName, op, value),
+                "arguments" => EvaluateTextFilter(ev.ArgumentsSummary, op, value),
+                "result" or "returnstatus" => EvaluateTextFilter(ev.ReturnStatus, op, value),
+                "caller" or "callermodule" => EvaluateTextFilter(ev.CallerModule, op, value),
+                "trust_tier" or "trusttier" or "callertier" or "callertrusttier" => EvaluateNumericFilter(ev.CallerTrustTier, op, value, isByteSize: false),
+                "source" => EvaluateTextFilter(ev.Source.ToString(), op, value),
                 _ => false,
             };
         }
@@ -5171,7 +5265,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.True(viewModel.IsInspectorSelected);
             Assert.Equal(ReviewSandboxId, viewModel.Inspector.SelectedSandbox?.SandboxId);
 
-            // 3. Inspector exact 6-tab order (Graph, ProcessTree, Artifacts, Files, Registry, Network) + plain sandbox dropdown names.
+            // 3. Inspector exact 7-tab order (Graph, ProcessTree, Artifacts, Files, Registry, Network, API) + plain sandbox dropdown names.
             InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
             List<string> inspectorTabLabels = inspectorView
                 .GetVisualDescendants()
@@ -5187,6 +5281,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                     Loc.Instance.InspectorTabFiles,
                     Loc.Instance.InspectorTabRegistry,
                     Loc.Instance.InspectorTabNetwork,
+                    Loc.Instance.InspectorTabApi,
                 ],
                 inspectorTabLabels);
 
@@ -20412,6 +20507,374 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 {
                 }
             }
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task InspectorApiTabRendersSortsFiltersOpensDetailDrawerSwitchesLanguageAndCapturesScreenshots()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+
+        DateTimeOffset t0 = new(2026, 12, 20, 14, 22, 10, TimeSpan.Zero);
+        SandvisorStateDocument seedState = CreateSeedState(SandvisorLocalizer.EnglishLanguageCode);
+        List<RunningSandboxInfo> seedRunning = CreateSeedRunning();
+
+        var backend = new RecordingBackendClient(seedState, seedRunning);
+        backend.SetTelemetry(
+            ReviewSandboxId,
+            new SandboxTelemetrySnapshot(
+                SandboxId: ReviewSandboxId,
+                SandboxName: "7-Zip Review Lab",
+                IsRunning: true,
+                CanOfflineScan: false,
+                HasOfflineScan: false,
+                LastOfflineScanUtc: null,
+                Processes:
+                [
+                    new TelemetryProcessRecord(
+                        ProcessId: 3180,
+                        ParentProcessId: 400,
+                        ImageName: "payload.exe",
+                        ImagePath: @"C:\Users\admin\Downloads\payload.exe",
+                        CommandLine: "\"C:\\Users\\admin\\Downloads\\payload.exe\" --stage",
+                        StartedAtUtc: t0,
+                        IsAlive: true,
+                        IsTrackedRoot: true,
+                        ProcessStartKey: 55101ul),
+                    new TelemetryProcessRecord(
+                        ProcessId: 4812,
+                        ParentProcessId: 3180,
+                        ImageName: "helper.exe",
+                        ImagePath: @"C:\Users\admin\AppData\Local\Temp\helper.exe",
+                        CommandLine: "helper.exe --probe",
+                        StartedAtUtc: t0.AddSeconds(2),
+                        IsAlive: true,
+                        IsTrackedRoot: false,
+                        ProcessStartKey: 55102ul,
+                        ParentProcessStartKey: 55101ul),
+                ],
+                Files: [],
+                Registry: [],
+                Network: [],
+                LastSequence: 106,
+                ApiEvents:
+                [
+                    new TelemetryApiEvent(
+                        Sequence: 101,
+                        TimestampUtc: t0.AddSeconds(1),
+                        ApiId: 0x0514u,
+                        Category: "CryptoTls",
+                        ApiName: "SSL_write",
+                        ModuleName: "libssl",
+                        ArgumentsSummary: "POST /api/v2/checkin HTTP/1.1 Host: api.sandvisor.test",
+                        ReturnStatus: "0x0000012A",
+                        ProcessName: "payload.exe",
+                        ProcessId: 3180,
+                        ThreadId: 3184,
+                        ProcessStartKey: 55101ul,
+                        CallerTrustTier: 1u,
+                        CallerModule: "RVA+0x14A20",
+                        Flags: 0x0080u,
+                        Detail: "SNI=api.sandvisor.test; plaintext_bytes=298",
+                        Source: TelemetrySource.UserApiHook),
+                    new TelemetryApiEvent(
+                        Sequence: 102,
+                        TimestampUtc: t0.AddSeconds(2),
+                        ApiId: 0x0503u,
+                        Category: "CryptoTls",
+                        ApiName: "BCryptDeriveKey",
+                        ModuleName: "bcrypt.dll",
+                        ArgumentsSummary: "KDF=TLS1_3_HANDSHAKE_TRAFFIC_SECRET (32 B)",
+                        ReturnStatus: "0x00000000",
+                        ProcessName: "payload.exe",
+                        ProcessId: 3180,
+                        ThreadId: 3184,
+                        ProcessStartKey: 55101ul,
+                        CallerTrustTier: 1u,
+                        CallerModule: "RVA+0x08910",
+                        Flags: 0x0080u,
+                        Detail: "ClientRandom=4f9c2810a7e4b2c1d8f30519",
+                        Source: TelemetrySource.UserApiHook),
+                    new TelemetryApiEvent(
+                        Sequence: 103,
+                        TimestampUtc: t0.AddSeconds(3),
+                        ApiId: 0x0405u,
+                        Category: "Memory",
+                        ApiName: "NtProtectVirtualMemory",
+                        ModuleName: "ntdll.dll",
+                        ArgumentsSummary: "base=0x0000021A00400000 size=0x10000 PAGE_READWRITE -> PAGE_EXECUTE_READ",
+                        ReturnStatus: "0x00000000",
+                        ProcessName: "payload.exe",
+                        ProcessId: 3180,
+                        ThreadId: 3188,
+                        ProcessStartKey: 55101ul,
+                        CallerTrustTier: 2u,
+                        CallerModule: "<unbacked>",
+                        Flags: 0x0100u,
+                        Detail: "Unpacked MZ PE payload extracted (mem_pid3180_rw2rx_0x21A00400000_1.pe.bin)",
+                        Source: TelemetrySource.UserApiHook),
+                    new TelemetryApiEvent(
+                        Sequence: 104,
+                        TimestampUtc: t0.AddSeconds(4),
+                        ApiId: 0x080Eu,
+                        Category: "AntiEvasion",
+                        ApiName: "GetSystemMetrics",
+                        ModuleName: "user32.dll",
+                        ArgumentsSummary: "index=SM_REMOTESESSION (0x1000)",
+                        ReturnStatus: "0x00000001",
+                        ProcessName: "payload.exe",
+                        ProcessId: 3180,
+                        ThreadId: 3184,
+                        ProcessStartKey: 55101ul,
+                        CallerTrustTier: 1u,
+                        CallerModule: "RVA+0x03F00",
+                        Flags: 0x0001u,
+                        Detail: "Anti-RDP remote session probe",
+                        Source: TelemetrySource.UserApiHook),
+                    new TelemetryApiEvent(
+                        Sequence: 105,
+                        TimestampUtc: t0.AddSeconds(5),
+                        ApiId: 0x0101u,
+                        Category: "Process",
+                        ApiName: "NtCreateUserProcess",
+                        ModuleName: "ntdll.dll",
+                        ArgumentsSummary: @"C:\Users\admin\AppData\Local\Temp\helper.exe --probe",
+                        ReturnStatus: "0x00000000",
+                        ProcessName: "payload.exe",
+                        ProcessId: 3180,
+                        ThreadId: 3184,
+                        ProcessStartKey: 55101ul,
+                        CallerTrustTier: 1u,
+                        CallerModule: "RVA+0x02A18",
+                        Flags: 0x0008u,
+                        Detail: "Child PID 4812 hooked via Early-Bird APC",
+                        Source: TelemetrySource.UserApiHook),
+                    new TelemetryApiEvent(
+                        Sequence: 106,
+                        TimestampUtc: t0.AddSeconds(6),
+                        ApiId: 0x0903u,
+                        Category: "Integrity",
+                        ApiName: "NtOpenSection",
+                        ModuleName: "ntdll.dll",
+                        ArgumentsSummary: @"\KnownDlls\ntdll.dll (SECTION_QUERY)",
+                        ReturnStatus: "0xC0000022",
+                        ProcessName: "helper.exe",
+                        ProcessId: 4812,
+                        ThreadId: 4816,
+                        ProcessStartKey: 55102ul,
+                        CallerTrustTier: 2u,
+                        CallerModule: "<unbacked>",
+                        Flags: 0x0004u,
+                        Detail: "Potential ntdll.dll unhooking remap attempt",
+                        Source: TelemetrySource.UserApiHook),
+                ]));
+
+        using var rail = new RecordingRailSessionController();
+        var viewModel = new MainViewModel(backend, rail);
+        viewModel.Inspector.SearchDebounceDelay = TimeSpan.Zero;
+        var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+        string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        try
+        {
+            window.Width = 1160;
+            window.Height = 700;
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // 1. Navigate to Inspector and select the API tab.
+            viewModel.NavigateInspectorCommand.Execute(null);
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            viewModel.Inspector.SelectTabApiCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+
+            Assert.True(viewModel.Inspector.IsTabApi);
+            Assert.Equal(6, viewModel.Inspector.PagedApiEvents.Count);
+            Assert.True(viewModel.Inspector.HasPagedApiEvents);
+            Assert.False(viewModel.Inspector.HasDetailDrawer);
+
+            InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
+            ItemsControl apiItemsControl = Assert.IsType<ItemsControl>(inspectorView.FindControl<ItemsControl>("ApiItemsControl"));
+            Assert.True(apiItemsControl.IsVisible);
+            List<Border> renderedRows = apiItemsControl
+                .GetVisualDescendants()
+                .OfType<Border>()
+                .Where(b => b.Classes.Contains("InspectorRow"))
+                .ToList();
+            Assert.Equal(6, renderedRows.Count);
+
+            InspectorApiRow unbackedRow = Assert.Single(
+                viewModel.Inspector.PagedApiEvents,
+                r => r.ApiName == "NtProtectVirtualMemory");
+            Assert.True(unbackedRow.IsSuspiciousCaller);
+            Assert.True(unbackedRow.IsWarnResult);
+            Assert.False(unbackedRow.IsNormalResult);
+
+            InspectorApiRow failedRow = Assert.Single(
+                viewModel.Inspector.PagedApiEvents,
+                r => r.ApiName == "NtOpenSection");
+            Assert.True(failedRow.IsFailedResult);
+            Assert.True(failedRow.IsWarnResult);
+
+            // Capture Light & Dark table-only screenshots (drawer closed).
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                viewModel.Notifications.Clear();
+                CaptureIfRequested(window, captureDir, "inspector-api-table-en-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "inspector-api-table-en-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+            }
+
+            // 2. Column sort (ApiName ascending & descending, Category ascending).
+            viewModel.Inspector.SortApiByCommand.Execute("ApiName");
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.IsApiSortName);
+            Assert.False(viewModel.Inspector.ApiSortDescending);
+            Assert.Equal("BCryptDeriveKey", viewModel.Inspector.PagedApiEvents[0].ApiName);
+            Assert.Equal("SSL_write", viewModel.Inspector.PagedApiEvents[^1].ApiName);
+
+            viewModel.Inspector.SortApiByCommand.Execute("ApiName");
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.ApiSortDescending);
+            Assert.Equal("SSL_write", viewModel.Inspector.PagedApiEvents[0].ApiName);
+
+            viewModel.Inspector.SortApiByCommand.Execute("Timestamp");
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+
+            // 3. Search box filtering.
+            viewModel.Inspector.ApiSearchText = "SSL_write";
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+            InspectorApiRow onlySslWrite = Assert.Single(viewModel.Inspector.PagedApiEvents);
+            Assert.Equal("SSL_write", onlySslWrite.ApiName);
+
+            viewModel.Inspector.ApiSearchText = string.Empty;
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+            Assert.Equal(6, viewModel.Inspector.PagedApiEvents.Count);
+
+            // 4. Filter presets (UnbackedCaller & CryptoTls) via Global Filter Dialog.
+            viewModel.Inspector.OpenGlobalFilterDialogCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.IsFilterDialogOpen);
+            InspectorFilterPresetItem unbackedPreset = Assert.Single(
+                viewModel.Inspector.ActiveTabPresets,
+                p => string.Equals(p.Key, "UnbackedCaller", StringComparison.Ordinal));
+            viewModel.Inspector.ApplyFilterPresetCommand.Execute(unbackedPreset);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+            Assert.Equal(2, viewModel.Inspector.PagedApiEvents.Count);
+            Assert.All(viewModel.Inspector.PagedApiEvents, r => Assert.Equal(2u, r.CallerTrustTier));
+            Assert.Single(viewModel.Inspector.ActiveTabFilterChips);
+
+            InspectorFilterPresetItem cryptoPreset = Assert.Single(
+                viewModel.Inspector.ActiveTabPresets,
+                p => string.Equals(p.Key, "CryptoTls", StringComparison.Ordinal));
+            viewModel.Inspector.ApplyFilterPresetCommand.Execute(cryptoPreset);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+            Assert.Equal(2, viewModel.Inspector.PagedApiEvents.Count);
+            Assert.All(viewModel.Inspector.PagedApiEvents, r => Assert.Equal("CryptoTls", r.RawCategory));
+
+            viewModel.Inspector.ClearActiveTabFiltersCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+            Assert.Equal(6, viewModel.Inspector.PagedApiEvents.Count);
+            Assert.Empty(viewModel.Inspector.ActiveTabFilterChips);
+
+            // 5. Click the unbacked NtProtectVirtualMemory row in the rendered UI to open the right-side detail drawer!
+            Border targetRowBorder = apiItemsControl
+                .GetVisualDescendants()
+                .OfType<Border>()
+                .Single(b => b.Classes.Contains("InspectorRow")
+                    && b.DataContext is InspectorApiRow row
+                    && row.ApiName == "NtProtectVirtualMemory");
+            Point? rowClickPoint = targetRowBorder.TranslatePoint(
+                new Point(targetRowBorder.Bounds.Width / 2.0, targetRowBorder.Bounds.Height / 2.0),
+                window);
+            Assert.NotNull(rowClickPoint);
+            window.MouseDown(rowClickPoint.Value, MouseButton.Left, RawInputModifiers.None);
+            window.MouseUp(rowClickPoint.Value, MouseButton.Left, RawInputModifiers.None);
+            PumpUi(window);
+
+            Assert.True(viewModel.Inspector.HasDetailDrawer);
+            InspectorDetailViewModel detail = viewModel.Inspector.SelectedDetail!;
+            Assert.Equal(BehaviorGraphNodeKind.Api, detail.Kind);
+            Assert.Equal("ntdll.dll!NtProtectVirtualMemory", detail.Title);
+            Assert.Equal(StatusIconState.Warning, detail.IconState);
+
+            Assert.Contains(detail.Metadata, f => f.Label == Loc.Instance.InspectorColApiName && f.Value == "NtProtectVirtualMemory");
+            Assert.Contains(detail.Metadata, f => f.Label == Loc.Instance.InspectorColApiCategory && f.Value == Loc.Instance.InspectorApiCatMemory);
+            Assert.Contains(detail.Metadata, f => f.Label == Loc.Instance.InspectorDetailCallerLabel && f.Value == "<unbacked>");
+            Assert.Contains(detail.Metadata, f => f.Label == Loc.Instance.InspectorDetailCallerTierLabel && f.Value == Loc.Instance.InspectorApiCallerTierUnbacked);
+            Assert.Contains(detail.Metadata, f => f.Label == Loc.Instance.InspectorColApiResult && f.Value == "0x00000000");
+            Assert.Contains("PAGE_EXECUTE_READ", detail.MonospaceText!, StringComparison.Ordinal);
+            Assert.Contains("mem_pid3180_rw2rx", detail.MonospaceText!, StringComparison.Ordinal);
+
+            Border detailDrawer = Assert.IsType<Border>(inspectorView.FindControl<Border>("InspectorDetailDrawer"));
+            Assert.True(detailDrawer.IsVisible);
+
+            // Capture Light & Dark screenshots with detail drawer open (English).
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                viewModel.Notifications.Clear();
+                CaptureIfRequested(window, captureDir, "inspector-api-detail-en-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "inspector-api-detail-en-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+            }
+
+            // 6. Live language switch en-US -> zh-CN -> en-US updates table headers, category labels, and open detail drawer live!
+            string enHeaderCategory = viewModel.Inspector.ApiHeaderCategory;
+            string enDetailHeader = viewModel.Inspector.SelectedDetail!.HeaderTitle;
+
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            viewModel.Inspector.RefreshLocalizedText();
+            PumpUi(window);
+
+            Assert.NotEqual(enHeaderCategory, viewModel.Inspector.ApiHeaderCategory);
+            Assert.Equal(Loc.Instance.InspectorColApiCategory, viewModel.Inspector.ApiHeaderCategory);
+            Assert.NotEqual(enDetailHeader, viewModel.Inspector.SelectedDetail!.HeaderTitle);
+            Assert.Contains(
+                viewModel.Inspector.SelectedDetail!.Metadata,
+                f => f.Label == Loc.Instance.InspectorColApiCategory && f.Value == Loc.Instance.InspectorApiCatMemory);
+            Assert.Contains(
+                viewModel.Inspector.SelectedDetail!.Metadata,
+                f => f.Label == Loc.Instance.InspectorDetailCallerTierLabel && f.Value == Loc.Instance.InspectorApiCallerTierUnbacked);
+
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                CaptureIfRequested(window, captureDir, "inspector-api-detail-zh-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "inspector-api-detail-zh-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+            }
+
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            viewModel.Inspector.RefreshLocalizedText();
+            PumpUi(window);
+            Assert.Equal(enHeaderCategory, viewModel.Inspector.ApiHeaderCategory);
+            Assert.Equal(enDetailHeader, viewModel.Inspector.SelectedDetail!.HeaderTitle);
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
         }
     }
 

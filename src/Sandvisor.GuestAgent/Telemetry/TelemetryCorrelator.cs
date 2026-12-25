@@ -1,0 +1,2067 @@
+using System.Diagnostics;
+using System.Globalization;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Protocols;
+
+namespace Sandvisor.GuestAgent.Services;
+
+public sealed partial class KernelTelemetryCollector
+{
+    private readonly record struct PendingSysProcCommandLine(
+        string CommandLine,
+        DateTimeOffset EventTimestampUtc,
+        long ReceivedTimestamp);
+
+    private readonly record struct PendingProcessCmdJoin(
+        ulong InstanceKey,
+        ulong ProcessStartKey,
+        string ImageName,
+        bool WasTracked,
+        DateTimeOffset StartedAtUtc,
+        long ReceivedTimestamp);
+
+    private readonly record struct SignalDedupeKey(ulong ProcessInstanceKey, string SignalCode) : IEquatable<SignalDedupeKey>
+    {
+        public bool Equals(SignalDedupeKey other) =>
+            ProcessInstanceKey == other.ProcessInstanceKey
+            && string.Equals(SignalCode, other.SignalCode, StringComparison.OrdinalIgnoreCase);
+
+        public override int GetHashCode() =>
+            HashCode.Combine(ProcessInstanceKey, StringComparer.OrdinalIgnoreCase.GetHashCode(SignalCode));
+    }
+
+    private readonly record struct SignalCategoryKey(ulong ProcessInstanceKey, string Category) : IEquatable<SignalCategoryKey>
+    {
+        public bool Equals(SignalCategoryKey other) =>
+            ProcessInstanceKey == other.ProcessInstanceKey
+            && string.Equals(Category, other.Category, StringComparison.OrdinalIgnoreCase);
+
+        public override int GetHashCode() =>
+            HashCode.Combine(ProcessInstanceKey, StringComparer.OrdinalIgnoreCase.GetHashCode(Category));
+    }
+
+    private const int MaxSecuritySignalQueueEntries = 4_000;
+    private const int MaxHealthMetricQueueEntries = 512;
+    private const int MaxPendingJoinEntries = 4_096;
+    private const int MaxSignalDedupeEntries = 8_192;
+    private const int ProbingCategoryScoreCap = 40;
+    private const int StreamFlushBatchSizeThreshold = 1_000;
+    private const int CorrelatorDrainSlicePerRing = 256;
+    private const double BulkSheddingHighWaterRatio = 0.85;
+    private const uint StatusObjectNameNotFound = 0xC0000034u;
+    private const uint StatusAccessDeniedNt = 0xC0000022u;
+
+    // Dangerous Process/Thread access masks for Microsoft-Windows-Kernel-Audit-API-Calls
+    private const uint ProcessDangerousAccessMask =
+        0x0001u // PROCESS_TERMINATE
+        | 0x0008u // PROCESS_VM_OPERATION
+        | 0x0010u // PROCESS_VM_READ
+        | 0x0020u // PROCESS_VM_WRITE
+        | 0x0040u // PROCESS_DUP_HANDLE
+        | 0x0800u // PROCESS_SUSPEND_RESUME
+        | 0x00040000u // WRITE_DAC
+        | 0x00080000u; // WRITE_OWNER
+
+    private const uint ThreadDangerousAccessMask =
+        0x0001u // THREAD_TERMINATE
+        | 0x0002u // THREAD_SUSPEND_RESUME
+        | 0x0008u // THREAD_GET_CONTEXT
+        | 0x0010u // THREAD_SET_CONTEXT
+        | 0x0020u // THREAD_SET_INFORMATION
+        | 0x0100u; // THREAD_IMPERSONATE
+
+    private static readonly TimeSpan s_sysProcJoinWindow = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan s_healthQueryInterval = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan s_bulkSheddingSustainWindow = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan s_bulkSheddingDuration = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan s_watchdogRecoveryCooldown = TimeSpan.FromSeconds(3);
+
+    private static readonly string[] s_foreignVmPipePrefixes =
+    [
+        @"\Device\NamedPipe\VBox",
+        @"\Device\NamedPipe\Sbie",
+        @"\Device\NamedPipe\Sandboxie",
+    ];
+
+    private static readonly string[] s_foreignVmDriverFileSuffixes =
+    [
+        @"\VBoxMouse.sys",
+        @"\VBoxGuest.sys",
+        @"\VBoxSF.sys",
+        @"\VBoxVideo.sys",
+        @"\VBoxWddm.sys",
+        @"\VBoxNetLwf.sys",
+        @"\vmhgfs.sys",
+        @"\vmmouse.sys",
+        @"\vmci.sys",
+        @"\SbieDrv.sys",
+        @"\prl_fs.sys",
+        @"\prl_mouse.sys",
+    ];
+
+    private static readonly string[] s_foreignVmRegistryMarkers =
+    [
+        "VBoxGuest",
+        "VBoxService",
+        "VBoxSF",
+        "VBoxMouse",
+        "VMware Tools",
+        "SbieDrv",
+        "SbieSvc",
+        @"ACPI\DSDT\VBOX__",
+        @"ACPI\FADT\VBOX__",
+        @"ACPI\RSDT\VBOX__",
+    ];
+
+    private static readonly string[] s_wmiAntiVmQueryMarkers =
+    [
+        "MSAcpi_ThermalZoneTemperature",
+        "Win32_Fan",
+        "Win32_BIOS",
+        "Win32_ComputerSystem",
+    ];
+
+    private static readonly string[] s_tamperCommandMarkers =
+    [
+        "logman stop",
+        "logman delete",
+        "logman update",
+        "wevtutil cl",
+        "wevtutil sl",
+        "sc stop",
+        "sc delete",
+        "sc config",
+        "fltmc unload",
+        "Remove-EtwTraceProvider",
+        "Set-EtwTraceProvider",
+        "Stop-EtwTraceSession",
+    ];
+
+    private static readonly string[] s_reconCommandMarkers =
+    [
+        "qwinsta",
+        "query session",
+        "wmic bios",
+        "wmic computersystem",
+    ];
+
+    private readonly AtomicPidBitmap _trackedPidBitmap = new();
+    private readonly AutoResetEvent _correlatorWakeEvent = new(initialState: false);
+    private readonly SemaphoreSlim _streamWakeup = new(0, 1);
+
+    private readonly Queue<TelemetryApiEvent> _apiEvents = new();
+    private readonly Queue<TelemetrySecuritySignal> _securitySignals = new();
+    private readonly Queue<TelemetryHealthMetric> _healthMetrics = new();
+    private readonly HashSet<SignalDedupeKey> _hookSignalDedupe = [];
+
+    // Correlator-owned single-threaded join & reverse-monitoring tables (never touched from ETW callbacks).
+    private readonly Dictionary<int, PendingSysProcCommandLine> _pendingSysProcCommandLines = [];
+    private readonly Dictionary<int, PendingProcessCmdJoin> _pendingProcessCmdJoins = [];
+    private readonly HashSet<SignalDedupeKey> _emittedSignals = [];
+    private readonly Dictionary<SignalCategoryKey, int> _categoryScores = [];
+
+    private string _agentServiceName = SandvisorConstants.GuestAgentServiceName;
+    private string _railTrackerPipeName = SandvisorConstants.GuestRailTrackerPipeName;
+    private string? _agentDirectory;
+
+    private Thread? _correlatorThread;
+    private int _correlatorStopRequested;
+    private int _correlatorRunning;
+    private int _correlatorWakePending;
+    private int _urgentStreamPending;
+    private int _pendingStreamEventsCount;
+    private int _apiHookingEnabled;
+    private int _killSwitchActive;
+    private int _bulkSheddingActive;
+    private int _bulkSheddingToggleInProgress;
+    private long _signalSequence;
+    private long _lastPolledSignalSequence;
+    private long _hookRingDropped;
+    private long _bulkHighWaterSinceTimestamp;
+    private long _bulkSheddingUntilTimestamp;
+    private long _lastHealthQueryTimestamp;
+    private long _lastJoinPruneTimestamp;
+    private long _lastWatchdogRecoveryTimestamp;
+
+    public event Action<bool>? KillSwitchChanged;
+
+    public bool IsApiHookingEnabled => Volatile.Read(ref _apiHookingEnabled) != 0;
+
+    public bool IsKillSwitchActive => Volatile.Read(ref _killSwitchActive) != 0;
+
+    public bool IsBulkSheddingActive => Volatile.Read(ref _bulkSheddingActive) != 0;
+
+    internal bool HasUrgentStreamEvents => Volatile.Read(ref _urgentStreamPending) != 0;
+
+    internal bool IsCorrelatorActive => Volatile.Read(ref _correlatorRunning) != 0;
+
+    public void ConfigureReverseMonitoringIdentity(
+        string? serviceName,
+        string? railTrackerPipeName,
+        string? agentDirectory)
+    {
+        if (!string.IsNullOrWhiteSpace(serviceName))
+        {
+            Volatile.Write(ref _agentServiceName, serviceName.Trim());
+        }
+
+        if (!string.IsNullOrWhiteSpace(railTrackerPipeName))
+        {
+            Volatile.Write(ref _railTrackerPipeName, railTrackerPipeName.Trim());
+        }
+
+        if (!string.IsNullOrWhiteSpace(agentDirectory))
+        {
+            Volatile.Write(ref _agentDirectory, NormalizeWatchPath(agentDirectory).TrimEnd('\\'));
+        }
+    }
+
+    public void SetApiHookingEnabled(bool enabled)
+    {
+        Volatile.Write(ref _apiHookingEnabled, enabled ? 1 : 0);
+    }
+
+    public void ApplyStreamControlUpdate(bool telemetryEnabled, bool apiHookingEnabled, bool killSwitchActive)
+    {
+        SetTelemetryEnabled(telemetryEnabled);
+        SetApiHookingEnabled(apiHookingEnabled);
+
+        int nextKillSwitch = killSwitchActive ? 1 : 0;
+        int prevKillSwitch = Interlocked.Exchange(ref _killSwitchActive, nextKillSwitch);
+        if (prevKillSwitch != nextKillSwitch)
+        {
+            KillSwitchChanged?.Invoke(killSwitchActive);
+        }
+    }
+
+    public void ApplyStreamAckFlags(bool killSwitchActive)
+    {
+        if (!killSwitchActive)
+        {
+            return;
+        }
+
+        if (Interlocked.Exchange(ref _killSwitchActive, 1) == 0)
+        {
+            KillSwitchChanged?.Invoke(true);
+        }
+    }
+
+    public void RecordHookRingDropped(long droppedDelta)
+    {
+        if (droppedDelta > 0)
+        {
+            _ = Interlocked.Add(ref _hookRingDropped, droppedDelta);
+        }
+    }
+
+    public void RecordApiEvent(TelemetryApiEvent apiEvent)
+    {
+        ArgumentNullException.ThrowIfNull(apiEvent);
+
+        if (!IsTelemetryEnabled || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        if (apiEvent.ProcessId > 0 && IsExcludedProcessId(apiEvent.ProcessId))
+        {
+            return;
+        }
+
+        int pending;
+        lock (_stateLock)
+        {
+            long seq = ++_sequence;
+            TelemetryApiEvent sequenced = apiEvent with { Sequence = seq };
+            EnqueueBounded(_apiEvents, sequenced);
+            pending = Interlocked.Increment(ref _pendingStreamEventsCount);
+        }
+
+        if (pending >= StreamFlushBatchSizeThreshold)
+        {
+            SignalStreamWakeup();
+        }
+    }
+
+    public void RecordSecuritySignal(TelemetrySecuritySignal signal, bool isUrgent = false)
+    {
+        ArgumentNullException.ThrowIfNull(signal);
+
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        bool triggerUrgent = isUrgent || signal.Severity == TelemetrySignalSeverity.Critical;
+
+        lock (_stateLock)
+        {
+            // Deduplicate repetitive per-process hook signals (e.g., tight anti-VM/unhook loops or
+            // third-party security hooks) so a single noisy signal never floods the signal cap or
+            // evicts distinct signals from GetSummary()'s top-100.
+            if (signal.Source == TelemetrySource.UserApiHook
+                && !string.IsNullOrWhiteSpace(signal.SignalCode))
+            {
+                ulong instanceKey = signal.ProcessStartKey != 0
+                    ? signal.ProcessStartKey
+                    : (signal.ProcessId > 0 ? GetSyntheticInstanceKey(signal.ProcessId) : 0ul);
+                if (instanceKey != 0)
+                {
+                    if (_hookSignalDedupe.Count >= MaxSignalDedupeEntries)
+                    {
+                        _hookSignalDedupe.Clear();
+                    }
+
+                    if (!_hookSignalDedupe.Add(new SignalDedupeKey(instanceKey, signal.SignalCode)))
+                    {
+                        return;
+                    }
+                }
+            }
+
+            long sigSeq = ++_signalSequence;
+            TelemetrySecuritySignal sequenced = signal with { Sequence = sigSeq };
+            _securitySignals.Enqueue(sequenced);
+            while (_securitySignals.Count > MaxSecuritySignalQueueEntries)
+            {
+                _ = _securitySignals.Dequeue();
+            }
+        }
+
+        if (triggerUrgent)
+        {
+            Volatile.Write(ref _urgentStreamPending, 1);
+            SignalStreamWakeup();
+        }
+    }
+
+    public void RecordHealthMetric(TelemetryHealthMetric metric)
+    {
+        ArgumentNullException.ThrowIfNull(metric);
+
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        lock (_stateLock)
+        {
+            _healthMetrics.Enqueue(metric);
+            while (_healthMetrics.Count > MaxHealthMetricQueueEntries)
+            {
+                _ = _healthMetrics.Dequeue();
+            }
+        }
+    }
+
+    internal async Task WaitForStreamDataAsync(TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        if (Volatile.Read(ref _urgentStreamPending) != 0
+            || Volatile.Read(ref _pendingStreamEventsCount) >= StreamFlushBatchSizeThreshold)
+        {
+            return;
+        }
+
+        try
+        {
+            _ = await _streamWakeup.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            // Collector disposed during stream shutdown.
+        }
+    }
+
+    internal bool TryBuildStreamBatch(
+        long afterEventSequence,
+        long afterSignalSequence,
+        long? afterProcessRevision,
+        bool criticalOnly,
+        string? agentInstanceId,
+        int maxEventsPerFrame,
+        out GuestTelemetryBatch? batch,
+        out TelemetryStreamBatchFlags flags,
+        out long nextEventSequence,
+        out long nextSignalSequence,
+        out long? nextProcessRevision)
+    {
+        batch = null;
+        flags = TelemetryStreamBatchFlags.None;
+        nextEventSequence = afterEventSequence;
+        nextSignalSequence = afterSignalSequence;
+        nextProcessRevision = afterProcessRevision;
+
+        int perCategoryCap = Math.Clamp(maxEventsPerFrame, 64, MaxDrainEventsPerCategory);
+        ExtractPendingProcessIconsBestEffort();
+
+        lock (_stateLock)
+        {
+            EnsureSortedProcessesLocked();
+
+            bool omitUnchangedProcesses = afterProcessRevision.HasValue
+                && afterProcessRevision.Value == _processRevision;
+            IReadOnlyList<TelemetryProcessRecord> processesToSend = omitUnchangedProcesses
+                ? []
+                : _cachedSortedProcesses;
+            nextProcessRevision = _processRevision;
+
+            List<TelemetrySecuritySignal>? signalsToSend = null;
+            bool hasCriticalSignal = false;
+            long highestSignalSeq = afterSignalSequence;
+            foreach (TelemetrySecuritySignal sig in _securitySignals)
+            {
+                if (sig.Sequence <= afterSignalSequence)
+                {
+                    continue;
+                }
+
+                signalsToSend ??= [];
+                signalsToSend.Add(sig);
+                if (sig.Sequence > highestSignalSeq)
+                {
+                    highestSignalSeq = sig.Sequence;
+                }
+
+                if (sig.Severity == TelemetrySignalSeverity.Critical)
+                {
+                    hasCriticalSignal = true;
+                }
+
+                if (signalsToSend.Count >= TelemetryStreamProtocol.MaxSignalsPerBatch)
+                {
+                    break;
+                }
+            }
+
+            List<TelemetryHealthMetric>? healthToSend = null;
+            if (!criticalOnly && _healthMetrics.Count > 0)
+            {
+                healthToSend = new List<TelemetryHealthMetric>(Math.Min(_healthMetrics.Count, TelemetryStreamProtocol.MaxHealthMetricsPerBatch));
+                while (_healthMetrics.Count > 0 && healthToSend.Count < TelemetryStreamProtocol.MaxHealthMetricsPerBatch)
+                {
+                    healthToSend.Add(_healthMetrics.Dequeue());
+                }
+            }
+
+            if (criticalOnly)
+            {
+                bool hasCriticalContent = (signalsToSend is { Count: > 0 }) || processesToSend.Count > 0;
+                if (!hasCriticalContent)
+                {
+                    return false;
+                }
+
+                if (hasCriticalSignal || Volatile.Read(ref _urgentStreamPending) != 0)
+                {
+                    flags = TelemetryStreamBatchFlags.ContainsCriticalEvents | TelemetryStreamBatchFlags.DyingGasp;
+                    Volatile.Write(ref _urgentStreamPending, 0);
+                }
+                else
+                {
+                    flags = TelemetryStreamBatchFlags.ContainsCriticalEvents;
+                }
+
+                nextSignalSequence = highestSignalSeq;
+                batch = new GuestTelemetryBatch(
+                    LastSequence: afterEventSequence,
+                    Processes: processesToSend,
+                    Files: [],
+                    Registry: [],
+                    Network: [],
+                    ProcessIconsBase64: null,
+                    AgentInstanceId: string.IsNullOrWhiteSpace(agentInstanceId) ? null : agentInstanceId.Trim(),
+                    ProcessRevision: _processRevision,
+                    ApiEvents: null,
+                    SecuritySignals: signalsToSend,
+                    HealthMetrics: null);
+                return true;
+            }
+
+            long pageWatermark = _sequence;
+            pageWatermark = ComputeCategoryPageWatermark(_fileEvents, static e => e.Sequence, afterEventSequence, perCategoryCap, pageWatermark);
+            pageWatermark = ComputeCategoryPageWatermark(_registryEvents, static e => e.Sequence, afterEventSequence, perCategoryCap, pageWatermark);
+            pageWatermark = ComputeCategoryPageWatermark(_networkEvents, static e => e.Sequence, afterEventSequence, perCategoryCap, pageWatermark);
+            pageWatermark = ComputeCategoryPageWatermark(_apiEvents, static e => e.Sequence, afterEventSequence, perCategoryCap, pageWatermark);
+
+            var files = new List<TelemetryFileEvent>(Math.Min(_fileEvents.Count, perCategoryCap));
+            foreach (TelemetryFileEvent fileEvent in _fileEvents)
+            {
+                if (fileEvent.Sequence > afterEventSequence && fileEvent.Sequence <= pageWatermark)
+                {
+                    files.Add(fileEvent);
+                }
+            }
+
+            var registry = new List<TelemetryRegistryEvent>(Math.Min(_registryEvents.Count, perCategoryCap));
+            foreach (TelemetryRegistryEvent regEvent in _registryEvents)
+            {
+                if (regEvent.Sequence > afterEventSequence && regEvent.Sequence <= pageWatermark)
+                {
+                    registry.Add(regEvent);
+                }
+            }
+
+            var network = new List<TelemetryNetworkEvent>(Math.Min(_networkEvents.Count, perCategoryCap));
+            foreach (TelemetryNetworkEvent netEvent in _networkEvents)
+            {
+                if (netEvent.Sequence > afterEventSequence && netEvent.Sequence <= pageWatermark)
+                {
+                    network.Add(netEvent);
+                }
+            }
+
+            List<TelemetryApiEvent>? apiEvents = null;
+            if (_apiEvents.Count > 0)
+            {
+                foreach (TelemetryApiEvent apiEvent in _apiEvents)
+                {
+                    if (apiEvent.Sequence > afterEventSequence && apiEvent.Sequence <= pageWatermark)
+                    {
+                        apiEvents ??= new List<TelemetryApiEvent>(Math.Min(_apiEvents.Count, perCategoryCap));
+                        apiEvents.Add(apiEvent);
+                    }
+                }
+            }
+
+            Dictionary<string, string>? iconsToSend = CollectUnsentIconsLocked();
+
+            bool hasAnyPayload = processesToSend.Count > 0
+                || files.Count > 0
+                || registry.Count > 0
+                || network.Count > 0
+                || (apiEvents is { Count: > 0 })
+                || (signalsToSend is { Count: > 0 })
+                || (healthToSend is { Count: > 0 })
+                || (iconsToSend is { Count: > 0 });
+
+            if (!hasAnyPayload)
+            {
+                return false;
+            }
+
+            if (hasCriticalSignal || Volatile.Read(ref _urgentStreamPending) != 0)
+            {
+                flags = TelemetryStreamBatchFlags.ContainsCriticalEvents | TelemetryStreamBatchFlags.DyingGasp;
+                Volatile.Write(ref _urgentStreamPending, 0);
+            }
+            else if (processesToSend.Count > 0 || (signalsToSend is { Count: > 0 }))
+            {
+                flags = TelemetryStreamBatchFlags.ContainsCriticalEvents;
+            }
+
+            int drainedEventCount = files.Count + registry.Count + network.Count + (apiEvents?.Count ?? 0);
+            int remainingPending = Interlocked.Add(ref _pendingStreamEventsCount, -drainedEventCount);
+            if (remainingPending < 0)
+            {
+                Volatile.Write(ref _pendingStreamEventsCount, 0);
+            }
+
+            nextEventSequence = pageWatermark;
+            nextSignalSequence = highestSignalSeq;
+            batch = new GuestTelemetryBatch(
+                LastSequence: pageWatermark,
+                Processes: processesToSend,
+                Files: files,
+                Registry: registry,
+                Network: network,
+                ProcessIconsBase64: iconsToSend,
+                AgentInstanceId: string.IsNullOrWhiteSpace(agentInstanceId) ? null : agentInstanceId.Trim(),
+                ProcessRevision: _processRevision,
+                ApiEvents: apiEvents,
+                SecuritySignals: signalsToSend,
+                HealthMetrics: healthToSend);
+            return true;
+        }
+    }
+
+    internal void AcknowledgeStreamEvents(long ackedEventSequence, long ackedSignalSequence)
+    {
+        lock (_stateLock)
+        {
+            if (ackedEventSequence > 0)
+            {
+                while (_fileEvents.Count > 0 && _fileEvents.Peek().Sequence <= ackedEventSequence)
+                {
+                    _ = _fileEvents.Dequeue();
+                }
+
+                while (_registryEvents.Count > 0 && _registryEvents.Peek().Sequence <= ackedEventSequence)
+                {
+                    _ = _registryEvents.Dequeue();
+                }
+
+                while (_networkEvents.Count > 0 && _networkEvents.Peek().Sequence <= ackedEventSequence)
+                {
+                    _ = _networkEvents.Dequeue();
+                }
+
+                while (_apiEvents.Count > 0 && _apiEvents.Peek().Sequence <= ackedEventSequence)
+                {
+                    _ = _apiEvents.Dequeue();
+                }
+            }
+
+            if (ackedSignalSequence > 0)
+            {
+                while (_securitySignals.Count > 0 && _securitySignals.Peek().Sequence <= ackedSignalSequence)
+                {
+                    _ = _securitySignals.Dequeue();
+                }
+            }
+        }
+    }
+
+    private void WakeCorrelator()
+    {
+        if (Interlocked.Exchange(ref _correlatorWakePending, 1) == 0)
+        {
+            try
+            {
+                _ = _correlatorWakeEvent.Set();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Collector already disposed.
+            }
+        }
+    }
+
+    private void SignalStreamWakeup()
+    {
+        try
+        {
+            _ = _streamWakeup.Release();
+        }
+        catch (SemaphoreFullException)
+        {
+            // Already signaled.
+        }
+        catch (ObjectDisposedException)
+        {
+            // Collector already disposed.
+        }
+    }
+
+    private void AddTrackedPid(int pid)
+    {
+        _trackedPidSet[pid] = 0;
+        _trackedPidBitmap.Set(pid);
+    }
+
+    private void RemoveTrackedPid(int pid)
+    {
+        _ = _trackedPidSet.TryRemove(pid, out _);
+        _trackedPidBitmap.Clear(pid);
+    }
+
+    private void StartCorrelatorThread()
+    {
+        Volatile.Write(ref _correlatorStopRequested, 0);
+        Volatile.Write(ref _correlatorRunning, 1);
+
+        var thread = new Thread(RunCorrelatorLoop)
+        {
+            IsBackground = true,
+            Name = "SysTraceCorrelator",
+            Priority = ThreadPriority.AboveNormal,
+        };
+        _correlatorThread = thread;
+        thread.Start();
+    }
+
+    private void StopCorrelatorThread()
+    {
+        Volatile.Write(ref _correlatorStopRequested, 1);
+        WakeCorrelator();
+
+        Thread? thread = _correlatorThread;
+        if (thread is not null && thread.IsAlive && thread != Thread.CurrentThread)
+        {
+            if (!thread.Join(TimeSpan.FromSeconds(3)))
+            {
+                return;
+            }
+        }
+
+        _correlatorThread = null;
+        Volatile.Write(ref _correlatorRunning, 0);
+        _pendingSysProcCommandLines.Clear();
+        _pendingProcessCmdJoins.Clear();
+    }
+
+    private void RunCorrelatorLoop()
+    {
+        try
+        {
+            long now = Stopwatch.GetTimestamp();
+            _lastHealthQueryTimestamp = now;
+            _lastJoinPruneTimestamp = now;
+
+            while (Volatile.Read(ref _correlatorStopRequested) == 0
+                && Volatile.Read(ref _disposed) == 0)
+            {
+                Volatile.Write(ref _correlatorWakePending, 0);
+
+                bool processedAny = DrainAllRingsPrioritized();
+                RunCorrelatorPeriodicMaintenance();
+
+                if (!processedAny)
+                {
+                    if (_watchdogRing?.HasData == true
+                        || _criticalRing?.HasData == true
+                        || _sysProcRing?.HasData == true
+                        || _bulkRing?.HasData == true)
+                    {
+                        continue;
+                    }
+
+                    _ = _correlatorWakeEvent.WaitOne(150);
+                }
+            }
+
+            // Final best-effort drain on clean stop so buffered Critical/Watchdog events are not dropped.
+            _ = DrainAllRingsPrioritized();
+        }
+        finally
+        {
+            Volatile.Write(ref _correlatorRunning, 0);
+        }
+    }
+
+    private bool DrainAllRingsPrioritized()
+    {
+        bool any = false;
+
+        // Strict priority: Watchdog > Critical > SysProc > Bulk.
+        if (_watchdogRing is not null)
+        {
+            any |= DrainRingSlice(_watchdogRing, CorrelatorDrainSlicePerRing, isSysProc: false, isWatchdog: true);
+        }
+
+        if (_criticalRing is not null)
+        {
+            any |= DrainRingSlice(_criticalRing, CorrelatorDrainSlicePerRing, isSysProc: false, isWatchdog: false);
+        }
+
+        if (_sysProcRing is not null)
+        {
+            any |= DrainRingSlice(_sysProcRing, CorrelatorDrainSlicePerRing, isSysProc: true, isWatchdog: false);
+        }
+
+        if (_bulkRing is not null)
+        {
+            any |= DrainRingSlice(_bulkRing, CorrelatorDrainSlicePerRing, isSysProc: false, isWatchdog: false);
+        }
+
+        return any;
+    }
+
+    private bool DrainRingSlice(
+        EtwUnmanagedRingBuffer ring,
+        int maxRecords,
+        bool isSysProc,
+        bool isWatchdog)
+    {
+        int processed = 0;
+        while (processed < maxRecords
+            && Volatile.Read(ref _disposed) == 0
+            && ring.TryPeek(out EtwRingRecordHeader header, out ReadOnlySpan<byte> payload, out int advanceBytes))
+        {
+            try
+            {
+                if (isWatchdog)
+                {
+                    HandleWatchdogEvent(in header, payload);
+                }
+                else if (isSysProc)
+                {
+                    HandleSysProcEvent(in header, payload);
+                }
+                else
+                {
+                    DispatchCorrelatedEtwRecord(in header, payload);
+                }
+            }
+            catch (Exception)
+            {
+                // Isolate malformed ETW payloads so the Correlator thread never crashes.
+            }
+            finally
+            {
+                ring.Advance(advanceBytes);
+            }
+
+            processed++;
+        }
+
+        return processed > 0;
+    }
+
+    private void RunCorrelatorPeriodicMaintenance()
+    {
+        long now = Stopwatch.GetTimestamp();
+
+        // 1. Prune exited tracked processes OUTSIDE _stateLock (eliminating OpenProcess under lock!).
+        PruneExitedTrackedProcessesLockFree();
+
+        // 2. Adaptive Bulk Shedding (>85% ring full for >2s -> disable Kernel-File 0x80 for 10s).
+        EvaluateAdaptiveBulkShedding(now);
+
+        // 3. Expire stale 2-second SysProc <-> Kernel-Process join entries.
+        if (Stopwatch.GetElapsedTime(_lastJoinPruneTimestamp) >= s_sysProcJoinWindow)
+        {
+            _lastJoinPruneTimestamp = now;
+            PruneExpiredCommandLineJoins();
+        }
+
+        // 4. Periodic 2-second ControlTraceW(QUERY) health metrics.
+        if (Stopwatch.GetElapsedTime(_lastHealthQueryTimestamp) >= s_healthQueryInterval)
+        {
+            _lastHealthQueryTimestamp = now;
+            CollectSessionHealthMetrics();
+        }
+    }
+
+    private void EvaluateAdaptiveBulkShedding(long nowTimestamp)
+    {
+        EtwUnmanagedRingBuffer? bulkRing = _bulkRing;
+        ulong bulkSessionHandle = Volatile.Read(ref _bulkSessionHandle);
+        if (bulkRing is null || bulkSessionHandle == 0ul)
+        {
+            return;
+        }
+
+        bool sheddingActive = Volatile.Read(ref _bulkSheddingActive) != 0;
+        if (!sheddingActive)
+        {
+            if (bulkRing.FillRatio > BulkSheddingHighWaterRatio)
+            {
+                if (_bulkHighWaterSinceTimestamp == 0)
+                {
+                    _bulkHighWaterSinceTimestamp = nowTimestamp;
+                }
+                else if (Stopwatch.GetElapsedTime(_bulkHighWaterSinceTimestamp) >= s_bulkSheddingSustainWindow)
+                {
+                    ActivateBulkShedding(bulkSessionHandle, nowTimestamp);
+                }
+            }
+            else
+            {
+                _bulkHighWaterSinceTimestamp = 0;
+            }
+        }
+        else if (Stopwatch.GetElapsedTime(_bulkSheddingUntilTimestamp) >= s_bulkSheddingDuration)
+        {
+            RestoreBulkShedding(bulkSessionHandle);
+        }
+    }
+
+    private void ActivateBulkShedding(ulong bulkSessionHandle, long nowTimestamp)
+    {
+        Volatile.Write(ref _bulkSheddingToggleInProgress, 1);
+        try
+        {
+            ulong shedKeyword = KeywordKernelFile & ~KeywordKernelFileCreate;
+            EnableProviderWithEventFilterBestEffort(
+                bulkSessionHandle,
+                s_kernelFileProviderId,
+                shedKeyword,
+                KernelFileEventIds,
+                optionalProvider: false,
+                level: TraceLevelInformation,
+                enableProperty: EventEnablePropertyProcessStartKey);
+            Volatile.Write(ref _bulkSheddingActive, 1);
+            _bulkSheddingUntilTimestamp = nowTimestamp;
+            _bulkHighWaterSinceTimestamp = 0;
+
+            RecordHealthMetric(new TelemetryHealthMetric(
+                TimestampUtc: DateTimeOffset.UtcNow,
+                SessionName: _bulkSessionName,
+                EventsLost: 0,
+                RealTimeBuffersLost: 0,
+                RingDropped: _bulkRing?.DroppedCount ?? 0,
+                HookRingDropped: Volatile.Read(ref _hookRingDropped),
+                BulkSheddingActive: true,
+                Detail: "Adaptive bulk shedding enabled: disabled Kernel-File Create (0x80) for 10s."));
+        }
+        finally
+        {
+            Volatile.Write(ref _bulkSheddingToggleInProgress, 0);
+        }
+    }
+
+    private void RestoreBulkShedding(ulong bulkSessionHandle)
+    {
+        Volatile.Write(ref _bulkSheddingToggleInProgress, 1);
+        try
+        {
+            EnableProviderWithEventFilterBestEffort(
+                bulkSessionHandle,
+                s_kernelFileProviderId,
+                KeywordKernelFile,
+                KernelFileEventIds,
+                optionalProvider: false,
+                level: TraceLevelInformation,
+                enableProperty: EventEnablePropertyProcessStartKey);
+            Volatile.Write(ref _bulkSheddingActive, 0);
+            _bulkHighWaterSinceTimestamp = 0;
+
+            RecordHealthMetric(new TelemetryHealthMetric(
+                TimestampUtc: DateTimeOffset.UtcNow,
+                SessionName: _bulkSessionName,
+                EventsLost: 0,
+                RealTimeBuffersLost: 0,
+                RingDropped: _bulkRing?.DroppedCount ?? 0,
+                HookRingDropped: Volatile.Read(ref _hookRingDropped),
+                BulkSheddingActive: false,
+                Detail: "Adaptive bulk shedding restored: re-enabled Kernel-File Create (0x80)."));
+        }
+        finally
+        {
+            Volatile.Write(ref _bulkSheddingToggleInProgress, 0);
+        }
+    }
+
+    private void CollectSessionHealthMetrics()
+    {
+        DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
+        long hookDropped = Volatile.Read(ref _hookRingDropped);
+        bool bulkShedding = Volatile.Read(ref _bulkSheddingActive) != 0;
+
+        QueryAndRecordSessionHealth(
+            Volatile.Read(ref _sessionHandle),
+            _sessionName,
+            _criticalRing?.DroppedCount ?? 0,
+            hookDropped,
+            bulkSheddingActive: false,
+            nowUtc);
+
+        QueryAndRecordSessionHealth(
+            Volatile.Read(ref _sysProcSessionHandle),
+            _sysProcSessionName,
+            _sysProcRing?.DroppedCount ?? 0,
+            hookRingDropped: 0,
+            bulkSheddingActive: false,
+            nowUtc);
+
+        QueryAndRecordSessionHealth(
+            Volatile.Read(ref _bulkSessionHandle),
+            _bulkSessionName,
+            _bulkRing?.DroppedCount ?? 0,
+            hookRingDropped: 0,
+            bulkSheddingActive: bulkShedding,
+            nowUtc);
+    }
+
+    private void HandleSysProcEvent(in EtwRingRecordHeader header, ReadOnlySpan<byte> payload)
+    {
+        // Classic SystemProcessProvider Process_V4_TypeGroup1: Opcode 1 = Start, 3 = DCStart.
+        if (header.ProviderId != s_classicProcessGuid || header.Opcode is not (1 or 3))
+        {
+            return;
+        }
+
+        int pointerSize = header.PointerSize == 4 ? 4 : 8;
+        var reader = new EtwPayloadReader(payload);
+
+        // UniqueProcessKey (ptr) + ProcessId (4) + ParentId (4) + SessionId (4) + ExitStatus (4) + DirectoryTableBase (ptr)
+        if (!reader.TrySkip(pointerSize)
+            || !reader.TryReadUInt32(out uint rawPid)
+            || !reader.TrySkip(12 + pointerSize))
+        {
+            return;
+        }
+
+        // Version >= 4 adds Flags (4 bytes) before UserSID.
+        if (header.Version >= 4 && !reader.TrySkip(4))
+        {
+            return;
+        }
+
+        if (!reader.TrySkipWbemSid(pointerSize))
+        {
+            return;
+        }
+
+        // ImageFileName is ANSI null-terminated; CommandLine is UTF-16 null-terminated.
+        if (!reader.TryReadAnsiString(out string imageFileName)
+            || !reader.TryReadUnicodeString(out string commandLine))
+        {
+            return;
+        }
+
+        int pid = unchecked((int)rawPid);
+        if (pid <= 4 || IsExcludedProcessId(pid) || string.IsNullOrWhiteSpace(commandLine))
+        {
+            return;
+        }
+
+        string trimmedCmd = commandLine.Trim();
+        DateTimeOffset eventTime = ConvertFileTimeTimestamp(header.TimeStamp);
+        CorrelateSysProcCommandLine(pid, imageFileName, trimmedCmd, eventTime);
+    }
+
+    private void CorrelateSysProcCommandLine(
+        int processId,
+        string imageFileName,
+        string commandLine,
+        DateTimeOffset eventTimeUtc)
+    {
+        long nowStamp = Stopwatch.GetTimestamp();
+
+        if (_pendingProcessCmdJoins.TryGetValue(processId, out PendingProcessCmdJoin pending)
+            && Stopwatch.GetElapsedTime(pending.ReceivedTimestamp) <= s_sysProcJoinWindow
+            && Math.Abs((eventTimeUtc - pending.StartedAtUtc).TotalSeconds) <= s_sysProcJoinWindow.TotalSeconds)
+        {
+            _ = _pendingProcessCmdJoins.Remove(processId);
+
+            bool shouldPromoteWatched = false;
+            string? untrackedImagePath = null;
+            string? untrackedPackage = null;
+            int untrackedParentPid = 0;
+            int untrackedCreatorPid = 0;
+            string? untrackedCreationMethod = null;
+            ulong untrackedStartKey = 0ul;
+            ulong untrackedParentStartKey = 0ul;
+            DateTimeOffset untrackedStartedAt = eventTimeUtc;
+
+            lock (_stateLock)
+            {
+                if (pending.WasTracked
+                    && _processesByInstanceKey.TryGetValue(pending.InstanceKey, out TelemetryProcessRecord? existing))
+                {
+                    if (string.IsNullOrWhiteSpace(existing.CommandLine))
+                    {
+                        _processesByInstanceKey[pending.InstanceKey] = existing with { CommandLine = commandLine };
+                        _processesDirty = true;
+                        TryRecordSchtasksCommandLineLocked(processId, existing.ImageName, commandLine);
+                    }
+                }
+                else if (_knownUntrackedMetadata.TryGetValue(processId, out UntrackedProcessSnapshot? snap))
+                {
+                    UntrackedProcessSnapshot updated = snap with { CommandLine = commandLine };
+                    _knownUntrackedMetadata[processId] = updated;
+                    _ = _packageByPid.TryGetValue(processId, out untrackedPackage);
+
+                    if (MatchesWatchedLaunchTargetLocked(
+                        updated.ImagePath ?? string.Empty,
+                        updated.ImageName,
+                        commandLine,
+                        untrackedPackage))
+                    {
+                        shouldPromoteWatched = true;
+                        untrackedImagePath = updated.ImagePath;
+                        untrackedParentPid = updated.ParentProcessId;
+                        untrackedCreatorPid = updated.CreatorProcessId;
+                        untrackedCreationMethod = updated.CreationMethod;
+                        untrackedStartKey = updated.ProcessStartKey;
+                        untrackedParentStartKey = updated.ParentProcessStartKey;
+                        untrackedStartedAt = updated.StartedAtUtc;
+                    }
+                }
+            }
+
+            if (pending.WasTracked)
+            {
+                InspectTierACommandLine(
+                    processId,
+                    pending.ProcessStartKey,
+                    pending.ImageName,
+                    commandLine,
+                    eventTimeUtc);
+            }
+            else if (shouldPromoteWatched)
+            {
+                _ = RecordProcessStartCore(
+                    processId,
+                    untrackedParentPid,
+                    untrackedImagePath,
+                    commandLine,
+                    untrackedStartedAt,
+                    untrackedPackage,
+                    untrackedStartKey,
+                    untrackedParentStartKey,
+                    untrackedCreatorPid,
+                    untrackedCreationMethod,
+                    out _);
+                InspectTierACommandLine(
+                    processId,
+                    untrackedStartKey,
+                    imageFileName,
+                    commandLine,
+                    eventTimeUtc);
+            }
+
+            return;
+        }
+
+        // SysProc arrived before Kernel-Process ProcessStart: stash for up to 2 seconds.
+        if (_pendingSysProcCommandLines.Count >= MaxPendingJoinEntries)
+        {
+            PruneExpiredCommandLineJoins();
+            if (_pendingSysProcCommandLines.Count >= MaxPendingJoinEntries)
+            {
+                _pendingSysProcCommandLines.Clear();
+            }
+        }
+
+        _pendingSysProcCommandLines[processId] = new PendingSysProcCommandLine(
+            commandLine,
+            eventTimeUtc,
+            nowStamp);
+    }
+
+    private string? TryConsumeJoinedSysProcCommandLine(int processId, DateTimeOffset processStartUtc)
+    {
+        if (_pendingSysProcCommandLines.Remove(processId, out PendingSysProcCommandLine joined)
+            && Stopwatch.GetElapsedTime(joined.ReceivedTimestamp) <= s_sysProcJoinWindow
+            && Math.Abs((processStartUtc - joined.EventTimestampUtc).TotalSeconds) <= s_sysProcJoinWindow.TotalSeconds)
+        {
+            return joined.CommandLine;
+        }
+
+        return null;
+    }
+
+    private void RegisterPendingProcessCommandLineJoin(
+        int processId,
+        ulong instanceKey,
+        ulong processStartKey,
+        string imageName,
+        bool wasTracked,
+        DateTimeOffset startedAtUtc)
+    {
+        if (_pendingProcessCmdJoins.Count >= MaxPendingJoinEntries)
+        {
+            PruneExpiredCommandLineJoins();
+            if (_pendingProcessCmdJoins.Count >= MaxPendingJoinEntries)
+            {
+                _pendingProcessCmdJoins.Clear();
+            }
+        }
+
+        _pendingProcessCmdJoins[processId] = new PendingProcessCmdJoin(
+            instanceKey,
+            processStartKey,
+            imageName,
+            wasTracked,
+            startedAtUtc,
+            Stopwatch.GetTimestamp());
+    }
+
+    private void PruneExpiredCommandLineJoins()
+    {
+        if (_pendingSysProcCommandLines.Count > 0)
+        {
+            List<int>? expired = null;
+            foreach (KeyValuePair<int, PendingSysProcCommandLine> entry in _pendingSysProcCommandLines)
+            {
+                if (Stopwatch.GetElapsedTime(entry.Value.ReceivedTimestamp) > s_sysProcJoinWindow)
+                {
+                    expired ??= [];
+                    expired.Add(entry.Key);
+                }
+            }
+
+            if (expired is not null)
+            {
+                for (int i = 0; i < expired.Count; i++)
+                {
+                    _ = _pendingSysProcCommandLines.Remove(expired[i]);
+                }
+            }
+        }
+
+        if (_pendingProcessCmdJoins.Count > 0)
+        {
+            List<int>? expired = null;
+            foreach (KeyValuePair<int, PendingProcessCmdJoin> entry in _pendingProcessCmdJoins)
+            {
+                if (Stopwatch.GetElapsedTime(entry.Value.ReceivedTimestamp) > s_sysProcJoinWindow)
+                {
+                    expired ??= [];
+                    expired.Add(entry.Key);
+                }
+            }
+
+            if (expired is not null)
+            {
+                for (int i = 0; i < expired.Count; i++)
+                {
+                    _ = _pendingProcessCmdJoins.Remove(expired[i]);
+                }
+            }
+        }
+    }
+
+    // ---------- Tier A Reverse-Monitoring & Tamper Detection ----------
+
+    private void HandleAuditApiCallsEvent(
+        ushort eventId,
+        byte version,
+        int callerPid,
+        ulong callerStartKey,
+        ReadOnlySpan<byte> payload,
+        long rawTimestamp)
+    {
+        if (callerPid <= 4 || callerPid == _currentProcessId || IsExcludedProcessId(callerPid))
+        {
+            return;
+        }
+
+        var reader = new EtwPayloadReader(payload);
+        if (!reader.TryReadUInt32(out uint rawTargetPid))
+        {
+            return;
+        }
+
+        int targetPid = unchecked((int)rawTargetPid);
+        if (targetPid != _currentProcessId)
+        {
+            return;
+        }
+
+        DateTimeOffset timestamp = ConvertFileTimeTimestamp(rawTimestamp);
+        string? callerName = ResolveProcessName(callerPid);
+
+        switch (eventId)
+        {
+            case 2: // TerminateProcess
+            {
+                _ = reader.TryReadUInt32(out uint returnCode);
+                _ = version;
+                EmitTierASignal(
+                    callerPid,
+                    callerStartKey,
+                    callerName,
+                    signalCode: "AgentTerminateProcessAttempt",
+                    category: "AgentTamper",
+                    severity: TelemetrySignalSeverity.Critical,
+                    score: 100,
+                    summary: "Tracked process attempted TerminateProcess against GuestAgent.",
+                    detail: string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"TargetPid={targetPid}, ReturnCode=0x{returnCode:X8}"),
+                    timestamp,
+                    isUrgent: true);
+                break;
+            }
+
+            case 5: // OpenProcess
+            {
+                if (!reader.TryReadUInt32(out uint desiredAccess)
+                    || !reader.TryReadUInt32(out uint returnCode))
+                {
+                    return;
+                }
+
+                bool dangerous = (desiredAccess & ProcessDangerousAccessMask) != 0u
+                    || returnCode == StatusAccessDeniedNt;
+                if (!dangerous)
+                {
+                    return;
+                }
+
+                EmitTierASignal(
+                    callerPid,
+                    callerStartKey,
+                    callerName,
+                    signalCode: "AgentOpenProcessTamperAttempt",
+                    category: "AgentTamper",
+                    severity: TelemetrySignalSeverity.Critical,
+                    score: 95,
+                    summary: "Process requested invasive OpenProcess access to GuestAgent.",
+                    detail: string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"TargetPid={targetPid}, DesiredAccess=0x{desiredAccess:X8}, ReturnCode=0x{returnCode:X8}"),
+                    timestamp,
+                    isUrgent: true);
+                break;
+            }
+
+            case 6: // OpenThread
+            {
+                if (!reader.TryReadUInt32(out uint targetThreadId)
+                    || !reader.TryReadUInt32(out uint desiredAccess)
+                    || !reader.TryReadUInt32(out uint returnCode))
+                {
+                    return;
+                }
+
+                bool dangerous = (desiredAccess & ThreadDangerousAccessMask) != 0u
+                    || returnCode == StatusAccessDeniedNt;
+                if (!dangerous)
+                {
+                    return;
+                }
+
+                EmitTierASignal(
+                    callerPid,
+                    callerStartKey,
+                    callerName,
+                    signalCode: "AgentOpenThreadTamperAttempt",
+                    category: "AgentTamper",
+                    severity: TelemetrySignalSeverity.Critical,
+                    score: 95,
+                    summary: "Process requested invasive OpenThread access to GuestAgent.",
+                    detail: string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"TargetPid={targetPid}, TargetTid={targetThreadId}, DesiredAccess=0x{desiredAccess:X8}, ReturnCode=0x{returnCode:X8}"),
+                    timestamp,
+                    isUrgent: true);
+                break;
+            }
+        }
+    }
+
+    private void HandleWatchdogEvent(in EtwRingRecordHeader header, ReadOnlySpan<byte> payload)
+    {
+        if (header.ProviderId != s_kernelEventTracingProviderId)
+        {
+            return;
+        }
+
+        int actorPid = unchecked((int)header.ProcessId);
+        if (actorPid == _currentProcessId || Volatile.Read(ref _stoppingEtw) != 0)
+        {
+            return;
+        }
+
+        var reader = new EtwPayloadReader(payload);
+        DateTimeOffset timestamp = ConvertFileTimeTimestamp(header.TimeStamp);
+        string? actorName = actorPid > 4 ? ResolveProcessName(actorPid) : null;
+
+        switch (header.EventId)
+        {
+            case 11: // Session stopped
+            case 12: // Session modified
+            case 17: // Session security descriptor modified
+            {
+                // SessionGuid (16) + LoggerMode (4) + SessionName (UnicodeString)
+                if (!reader.TrySkip(20) || !reader.TryReadUnicodeString(out string sessionName))
+                {
+                    return;
+                }
+
+                if (!IsOwnedEtwSessionName(sessionName))
+                {
+                    return;
+                }
+
+                string code = header.EventId == 11
+                    ? "EtwSessionStoppedExternally"
+                    : "EtwProviderSilentlyBlinded";
+                string summary = header.EventId == 11
+                    ? $"ETW session '{sessionName}' was stopped externally."
+                    : $"ETW session '{sessionName}' configuration or security descriptor was modified externally.";
+
+                EmitTierASignal(
+                    actorPid,
+                    header.ProcessStartKey,
+                    actorName,
+                    signalCode: code,
+                    category: "EtwTamper",
+                    severity: TelemetrySignalSeverity.Critical,
+                    score: 100,
+                    summary: summary,
+                    detail: string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"EventId={header.EventId}, Session={sessionName}, ActorPid={actorPid}"),
+                    timestamp,
+                    isUrgent: true);
+
+                TryScheduleWatchdogSelfRecovery(sessionName, disabledProviderId: Guid.Empty);
+                break;
+            }
+
+            case 15: // Provider disabled from session
+            {
+                // ProviderName (Guid: 16) + SessionName (UnicodeString)
+                if (!reader.TryReadGuid(out Guid disabledProviderId)
+                    || !reader.TryReadUnicodeString(out string sessionName))
+                {
+                    return;
+                }
+
+                if (!IsOwnedEtwSessionName(sessionName))
+                {
+                    return;
+                }
+
+                if (disabledProviderId == s_kernelFileProviderId
+                    && string.Equals(sessionName, _bulkSessionName, StringComparison.OrdinalIgnoreCase)
+                    && Volatile.Read(ref _bulkSheddingToggleInProgress) != 0)
+                {
+                    return;
+                }
+
+                EmitTierASignal(
+                    actorPid,
+                    header.ProcessStartKey,
+                    actorName,
+                    signalCode: "EtwProviderSilentlyBlinded",
+                    category: "EtwTamper",
+                    severity: TelemetrySignalSeverity.Critical,
+                    score: 100,
+                    summary: $"ETW provider {disabledProviderId:D} was disabled from session '{sessionName}'.",
+                    detail: string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Provider={disabledProviderId:D}, Session={sessionName}, ActorPid={actorPid}"),
+                    timestamp,
+                    isUrgent: true);
+
+                TryScheduleWatchdogSelfRecovery(sessionName, disabledProviderId);
+                break;
+            }
+        }
+    }
+
+    private void TryScheduleWatchdogSelfRecovery(string sessionName, Guid disabledProviderId)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || !IsTelemetryEnabled)
+        {
+            return;
+        }
+
+        long now = Stopwatch.GetTimestamp();
+        long lastRecovery = Volatile.Read(ref _lastWatchdogRecoveryTimestamp);
+        if (lastRecovery != 0 && Stopwatch.GetElapsedTime(lastRecovery) < s_watchdogRecoveryCooldown)
+        {
+            return;
+        }
+
+        Volatile.Write(ref _lastWatchdogRecoveryTimestamp, now);
+        _ = Task.Run(() => RecoverTamperedEtwSessionBestEffort(sessionName, disabledProviderId));
+    }
+
+    private bool IsOwnedEtwSessionName(string? sessionName)
+    {
+        if (string.IsNullOrWhiteSpace(sessionName))
+        {
+            return false;
+        }
+
+        string trimmed = sessionName.Trim();
+        return string.Equals(trimmed, _sessionName, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, _sysProcSessionName, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, _bulkSessionName, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, _watchdogSessionName, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Tier A file/pipe probe check that MUST run BEFORE noisy device prefix, directory,
+    /// and FILE_OPEN (disposition == 1) filters so pipe enumeration and VM-artifact probes are captured.
+    /// </summary>
+    internal void InspectTierAFileProbe(
+        int processId,
+        ulong processStartKey,
+        string rawFileName,
+        long rawTimestamp)
+    {
+        if (string.IsNullOrWhiteSpace(rawFileName))
+        {
+            return;
+        }
+
+        ReadOnlySpan<char> rawSpan = rawFileName.AsSpan().Trim();
+        DateTimeOffset timestamp = ConvertFileTimeTimestamp(rawTimestamp);
+        string? processName = ResolveProcessName(processId);
+
+        // 1. Direct probe against randomized GuestRailTrackerPipeName or GuestAgentDirectory.
+        string railPipe = Volatile.Read(ref _railTrackerPipeName);
+        if (!string.IsNullOrEmpty(railPipe)
+            && rawSpan.StartsWith(@"\Device\NamedPipe\".AsSpan(), StringComparison.OrdinalIgnoreCase)
+            && rawSpan[18..].TrimEnd('\\').Equals(railPipe.AsSpan(), StringComparison.OrdinalIgnoreCase))
+        {
+            EmitTierASignal(
+                processId,
+                processStartKey,
+                processName,
+                signalCode: "AgentPipeOrPathProbed",
+                category: "AgentTamper",
+                severity: TelemetrySignalSeverity.Critical,
+                score: 95,
+                summary: "Tracked process probed GuestAgent RAIL tracker named pipe.",
+                detail: rawFileName,
+                timestamp,
+                isUrgent: true);
+            return;
+        }
+
+        string? agentDir = Volatile.Read(ref _agentDirectory);
+        if (!string.IsNullOrEmpty(agentDir))
+        {
+            string normalizedCandidate = NormalizeDevicePath(rawFileName);
+            if (normalizedCandidate.StartsWith(agentDir, StringComparison.OrdinalIgnoreCase)
+                && (normalizedCandidate.Length == agentDir.Length || normalizedCandidate[agentDir.Length] == '\\'))
+            {
+                EmitTierASignal(
+                    processId,
+                    processStartKey,
+                    processName,
+                    signalCode: "AgentPipeOrPathProbed",
+                    category: "AgentTamper",
+                    severity: TelemetrySignalSeverity.Critical,
+                    score: 95,
+                    summary: "Tracked process probed GuestAgent installation directory.",
+                    detail: normalizedCandidate,
+                    timestamp,
+                    isUrgent: true);
+                return;
+            }
+        }
+
+        // 2. NamedPipe root enumeration (\Device\NamedPipe or \Device\NamedPipe\).
+        if (rawSpan.Equals(@"\Device\NamedPipe".AsSpan(), StringComparison.OrdinalIgnoreCase)
+            || rawSpan.Equals(@"\Device\NamedPipe\".AsSpan(), StringComparison.OrdinalIgnoreCase))
+        {
+            EmitTierASignal(
+                processId,
+                processStartKey,
+                processName,
+                signalCode: "NamedPipeDirectoryEnumerated",
+                category: "PipeProbe",
+                severity: TelemetrySignalSeverity.Medium,
+                score: 35,
+                summary: "Tracked process enumerated the NamedPipe device directory.",
+                detail: rawFileName,
+                timestamp,
+                isUrgent: false);
+            return;
+        }
+
+        // 3. Foreign VM/sandbox named pipe or volume driver file probes (VBox*, Sbie*, vmhgfs.sys, etc.).
+        for (int i = 0; i < s_foreignVmPipePrefixes.Length; i++)
+        {
+            if (rawSpan.StartsWith(s_foreignVmPipePrefixes[i].AsSpan(), StringComparison.OrdinalIgnoreCase))
+            {
+                EmitTierASignal(
+                    processId,
+                    processStartKey,
+                    processName,
+                    signalCode: "ForeignVmArtifactProbed",
+                    category: "VmFileProbe",
+                    severity: TelemetrySignalSeverity.High,
+                    score: 45,
+                    summary: "Tracked process probed a foreign VM/sandbox named pipe.",
+                    detail: rawFileName,
+                    timestamp,
+                    isUrgent: false);
+                return;
+            }
+        }
+
+        for (int i = 0; i < s_foreignVmDriverFileSuffixes.Length; i++)
+        {
+            if (rawSpan.EndsWith(s_foreignVmDriverFileSuffixes[i].AsSpan(), StringComparison.OrdinalIgnoreCase))
+            {
+                EmitTierASignal(
+                    processId,
+                    processStartKey,
+                    processName,
+                    signalCode: "ForeignVmArtifactProbed",
+                    category: "VmFileProbe",
+                    severity: TelemetrySignalSeverity.High,
+                    score: 45,
+                    summary: "Tracked process probed a foreign VM/sandbox driver file.",
+                    detail: rawFileName,
+                    timestamp,
+                    isUrgent: false);
+                return;
+            }
+        }
+
+        // Catch any VBox*.sys driver probe generically as well.
+        int lastSlash = rawSpan.LastIndexOf('\\');
+        ReadOnlySpan<char> leafName = lastSlash >= 0 ? rawSpan[(lastSlash + 1)..] : rawSpan;
+        if (leafName.StartsWith("VBox".AsSpan(), StringComparison.OrdinalIgnoreCase)
+            && leafName.EndsWith(".sys".AsSpan(), StringComparison.OrdinalIgnoreCase))
+        {
+            EmitTierASignal(
+                processId,
+                processStartKey,
+                processName,
+                signalCode: "ForeignVmArtifactProbed",
+                category: "VmFileProbe",
+                severity: TelemetrySignalSeverity.High,
+                score: 45,
+                summary: "Tracked process probed a foreign VM/sandbox driver file.",
+                detail: rawFileName,
+                timestamp,
+                isUrgent: false);
+        }
+    }
+
+    internal void InspectTierARegistryProbe(
+        int processId,
+        ulong processStartKey,
+        string rawKeyPath,
+        uint ntStatus,
+        long rawTimestamp)
+    {
+        if (string.IsNullOrWhiteSpace(rawKeyPath))
+        {
+            return;
+        }
+
+        DateTimeOffset timestamp = ConvertFileTimeTimestamp(rawTimestamp);
+        string? processName = ResolveProcessName(processId);
+        string agentService = Volatile.Read(ref _agentServiceName);
+
+        // 1. Access to GuestAgent service key or WMI\Autologger (ETW persistence/tamper target).
+        bool touchesAgentService = !string.IsNullOrEmpty(agentService)
+            && rawKeyPath.Contains(@"\Services\", StringComparison.OrdinalIgnoreCase)
+            && rawKeyPath.Contains(agentService, StringComparison.OrdinalIgnoreCase);
+        bool touchesAutologger = rawKeyPath.Contains(@"WMI\Autologger", StringComparison.OrdinalIgnoreCase);
+
+        if (touchesAgentService || touchesAutologger)
+        {
+            EmitTierASignal(
+                processId,
+                processStartKey,
+                processName,
+                signalCode: "AgentOrEtwRegistryTamperProbe",
+                category: "AgentTamper",
+                severity: TelemetrySignalSeverity.Critical,
+                score: 95,
+                summary: touchesAgentService
+                    ? "Tracked process accessed GuestAgent service registry key."
+                    : "Tracked process accessed ETW WMI\\Autologger registry key.",
+                detail: string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Key={NormalizeRegistryPath(rawKeyPath)}, Status=0x{ntStatus:X8}"),
+                timestamp,
+                isUrgent: true);
+            return;
+        }
+
+        // 2. STATUS_OBJECT_NAME_NOT_FOUND probe on foreign VM/sandbox registry keys.
+        if (ntStatus == StatusObjectNameNotFound)
+        {
+            for (int i = 0; i < s_foreignVmRegistryMarkers.Length; i++)
+            {
+                if (rawKeyPath.Contains(s_foreignVmRegistryMarkers[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    EmitTierASignal(
+                        processId,
+                        processStartKey,
+                        processName,
+                        signalCode: "ForeignVmRegistryProbed",
+                        category: "VmRegistryProbe",
+                        severity: TelemetrySignalSeverity.High,
+                        score: 45,
+                        summary: "Tracked process probed a missing foreign VM/sandbox registry key.",
+                        detail: NormalizeRegistryPath(rawKeyPath),
+                        timestamp,
+                        isUrgent: false);
+                    return;
+                }
+            }
+        }
+    }
+
+    internal void InspectTierAWmiQuery(
+        int clientPid,
+        string operation,
+        long rawTimestamp)
+    {
+        if (clientPid <= 4
+            || IsExcludedProcessId(clientPid)
+            || !_trackedPidSet.ContainsKey(clientPid)
+            || string.IsNullOrWhiteSpace(operation))
+        {
+            return;
+        }
+
+        for (int i = 0; i < s_wmiAntiVmQueryMarkers.Length; i++)
+        {
+            if (operation.Contains(s_wmiAntiVmQueryMarkers[i], StringComparison.OrdinalIgnoreCase))
+            {
+                ulong startKey = ResolveActiveStartKey(clientPid);
+                EmitTierASignal(
+                    clientPid,
+                    startKey,
+                    ResolveProcessName(clientPid),
+                    signalCode: "WmiAntiVmQuery",
+                    category: "WmiRecon",
+                    severity: TelemetrySignalSeverity.Medium,
+                    score: 35,
+                    summary: "Tracked process issued an anti-VM WMI query.",
+                    detail: operation.Length > 512 ? operation[..512] : operation,
+                    ConvertFileTimeTimestamp(rawTimestamp),
+                    isUrgent: false);
+                return;
+            }
+        }
+    }
+
+    internal void InspectTierACommandLine(
+        int processId,
+        ulong processStartKey,
+        string? imageName,
+        string? commandLine,
+        DateTimeOffset timestampUtc)
+    {
+        if (processId <= 4
+            || IsExcludedProcessId(processId)
+            || string.IsNullOrWhiteSpace(commandLine))
+        {
+            return;
+        }
+
+        for (int i = 0; i < s_tamperCommandMarkers.Length; i++)
+        {
+            if (commandLine.Contains(s_tamperCommandMarkers[i], StringComparison.OrdinalIgnoreCase))
+            {
+                EmitTierASignal(
+                    processId,
+                    processStartKey,
+                    imageName ?? ResolveProcessName(processId),
+                    signalCode: "TamperCommandExecuted",
+                    category: "AgentTamper",
+                    severity: TelemetrySignalSeverity.Critical,
+                    score: 90,
+                    summary: "Tracked process executed a telemetry or service tampering command.",
+                    detail: commandLine.Length > 512 ? commandLine[..512] : commandLine,
+                    timestampUtc,
+                    isUrgent: true);
+                return;
+            }
+        }
+
+        for (int i = 0; i < s_reconCommandMarkers.Length; i++)
+        {
+            if (commandLine.Contains(s_reconCommandMarkers[i], StringComparison.OrdinalIgnoreCase))
+            {
+                EmitTierASignal(
+                    processId,
+                    processStartKey,
+                    imageName ?? ResolveProcessName(processId),
+                    signalCode: "ReconCommandExecuted",
+                    category: "CommandLineRecon",
+                    severity: TelemetrySignalSeverity.Medium,
+                    score: 35,
+                    summary: "Tracked process executed an environment or session reconnaissance command.",
+                    detail: commandLine.Length > 512 ? commandLine[..512] : commandLine,
+                    timestampUtc,
+                    isUrgent: false);
+                return;
+            }
+        }
+    }
+
+    private void EmitTierASignal(
+        int processId,
+        ulong processStartKey,
+        string? processName,
+        string signalCode,
+        string category,
+        TelemetrySignalSeverity severity,
+        int score,
+        string summary,
+        string? detail,
+        DateTimeOffset timestampUtc,
+        bool isUrgent)
+    {
+        ulong effectiveKey = processStartKey != 0
+            ? processStartKey
+            : (processId > 0 ? ResolveActiveStartKeyOrSynthetic(processId) : 0ul);
+
+        int effectiveScore = score;
+        lock (_stateLock)
+        {
+            if (_emittedSignals.Count >= MaxSignalDedupeEntries)
+            {
+                _emittedSignals.Clear();
+                _categoryScores.Clear();
+            }
+
+            var dedupeKey = new SignalDedupeKey(effectiveKey, signalCode);
+            if (!_emittedSignals.Add(dedupeKey))
+            {
+                return;
+            }
+
+            // Enforce per-category score cap of 40 points on probing/recon categories to eliminate spam loops,
+            // while allowing direct Critical tamper attacks and preserving the first High signal's score.
+            if (severity < TelemetrySignalSeverity.Critical)
+            {
+                var catKey = new SignalCategoryKey(effectiveKey, category);
+                _ = _categoryScores.TryGetValue(catKey, out int currentCatScore);
+                if (currentCatScore >= ProbingCategoryScoreCap)
+                {
+                    return;
+                }
+
+                if (currentCatScore > 0)
+                {
+                    int remaining = ProbingCategoryScoreCap - currentCatScore;
+                    effectiveScore = Math.Min(score, remaining);
+                    if (effectiveScore <= 0)
+                    {
+                        return;
+                    }
+                }
+
+                _categoryScores[catKey] = currentCatScore + effectiveScore;
+            }
+        }
+
+        RecordSecuritySignal(
+            new TelemetrySecuritySignal(
+                Sequence: 0,
+                TimestampUtc: timestampUtc,
+                SignalCode: signalCode,
+                Category: category,
+                Severity: severity,
+                TrustLevel: TelemetryTrustLevel.GuestReported,
+                Score: effectiveScore,
+                Summary: summary,
+                Detail: detail,
+                ProcessName: processName,
+                ProcessId: processId,
+                ProcessStartKey: processStartKey,
+                Source: TelemetrySource.LiveKernel),
+            isUrgent: isUrgent);
+    }
+
+    private ulong ResolveActiveStartKey(int processId)
+    {
+        lock (_stateLock)
+        {
+            return _activeStartKeyByPid.TryGetValue(processId, out ulong key) ? key : 0ul;
+        }
+    }
+
+    private ulong ResolveActiveStartKeyOrSynthetic(int processId)
+    {
+        ulong key = ResolveActiveStartKey(processId);
+        return key != 0 ? key : GetSyntheticInstanceKey(processId);
+    }
+
+    private void ExtractPendingProcessIconsBestEffort()
+    {
+        List<string>? pathsToExtract = null;
+        lock (_stateLock)
+        {
+            if (_pendingIconPaths.Count > 0
+                && _iconPngByPath.Count < MaxIconCacheEntries
+                && _attemptedIconPaths.Count < MaxAttemptedIconPaths)
+            {
+                foreach (string imagePath in _pendingIconPaths)
+                {
+                    if (_attemptedIconPaths.Contains(imagePath))
+                    {
+                        continue;
+                    }
+
+                    pathsToExtract ??= new List<string>(MaxIconExtractionsPerDrain);
+                    pathsToExtract.Add(imagePath);
+                    if (pathsToExtract.Count >= MaxIconExtractionsPerDrain
+                        || _attemptedIconPaths.Count + pathsToExtract.Count >= MaxAttemptedIconPaths)
+                    {
+                        break;
+                    }
+                }
+
+                if (pathsToExtract is not null)
+                {
+                    for (int i = 0; i < pathsToExtract.Count; i++)
+                    {
+                        _ = _pendingIconPaths.Remove(pathsToExtract[i]);
+                    }
+                }
+                else
+                {
+                    _pendingIconPaths.Clear();
+                }
+            }
+        }
+
+        if (pathsToExtract is null)
+        {
+            return;
+        }
+
+        var extractedIcons = new List<(string Path, string? PngBase64)>(pathsToExtract.Count);
+        for (int i = 0; i < pathsToExtract.Count; i++)
+        {
+            string path = pathsToExtract[i];
+            string? pngBase64 = ProcessIconExtractor.TryExtractIconPngBase64(path);
+            extractedIcons.Add((path, pngBase64));
+        }
+
+        lock (_stateLock)
+        {
+            for (int i = 0; i < extractedIcons.Count; i++)
+            {
+                (string path, string? pngBase64) = extractedIcons[i];
+                if (_attemptedIconPaths.Count < MaxAttemptedIconPaths)
+                {
+                    _ = _attemptedIconPaths.Add(path);
+                }
+
+                if (!string.IsNullOrEmpty(pngBase64) && _iconPngByPath.Count < MaxIconCacheEntries)
+                {
+                    _ = _iconPngByPath.TryAdd(path, pngBase64);
+                }
+            }
+        }
+    }
+
+    private void EnsureSortedProcessesLocked()
+    {
+        if (!_processesDirty)
+        {
+            return;
+        }
+
+        var sorted = new TelemetryProcessRecord[_processesByInstanceKey.Count];
+        int index = 0;
+        foreach (TelemetryProcessRecord record in _processesByInstanceKey.Values)
+        {
+            sorted[index++] = record;
+        }
+
+        Array.Sort(sorted, CompareProcessRecordOrder);
+        _cachedSortedProcesses = sorted;
+        _processesDirty = false;
+        if (_processRevision > 0 || sorted.Length > 0)
+        {
+            _processRevision++;
+        }
+    }
+
+    private Dictionary<string, string>? CollectUnsentIconsLocked()
+    {
+        if (_iconPngByPath.Count == 0)
+        {
+            return null;
+        }
+
+        Dictionary<string, string>? iconsToSend = null;
+        foreach (KeyValuePair<string, string> entry in _iconPngByPath)
+        {
+            if (iconsToSend is { Count: >= MaxDrainIconsPerBatch })
+            {
+                break;
+            }
+
+            if (_sentIconPaths.Add(entry.Key))
+            {
+                iconsToSend ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                iconsToSend[entry.Key] = entry.Value;
+            }
+        }
+
+        return iconsToSend is { Count: > 0 } ? iconsToSend : null;
+    }
+
+    /// <summary>
+    /// Prunes expired exited-parent grace entries and dead tracked PIDs WITHOUT holding
+    /// <see cref="_stateLock"/> across Win32 <c>OpenProcess</c>/<c>GetExitCodeProcess</c> calls.
+    /// </summary>
+    private void PruneExitedTrackedProcessesLockFree()
+    {
+        bool etwActive = IsEtwSessionActive;
+        long lastPrune = Volatile.Read(ref _lastPruneTimestamp);
+        if (etwActive && lastPrune != 0 && Stopwatch.GetElapsedTime(lastPrune) < s_etwPruneRateLimit)
+        {
+            return;
+        }
+
+        Volatile.Write(ref _lastPruneTimestamp, Stopwatch.GetTimestamp());
+
+        List<int>? aliveSnapshot = null;
+        lock (_stateLock)
+        {
+            PruneExpiredExitedParentsLocked();
+            if (_aliveTrackedPids.Count > 0)
+            {
+                aliveSnapshot = new List<int>(_aliveTrackedPids.Count);
+                foreach (int pid in _aliveTrackedPids)
+                {
+                    aliveSnapshot.Add(pid);
+                }
+            }
+        }
+
+        if (aliveSnapshot is null)
+        {
+            return;
+        }
+
+        List<int>? exited = null;
+        for (int i = 0; i < aliveSnapshot.Count; i++)
+        {
+            int pid = aliveSnapshot[i];
+            if (!IsProcessAlive(pid))
+            {
+                exited ??= [];
+                exited.Add(pid);
+            }
+        }
+
+        if (exited is null)
+        {
+            return;
+        }
+
+        bool signaledZero = false;
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        lock (_stateLock)
+        {
+            for (int i = 0; i < exited.Count; i++)
+            {
+                int pid = exited[i];
+                if (!_aliveTrackedPids.Remove(pid))
+                {
+                    continue;
+                }
+
+                bool wasHeadless = _headlessExecTrackedPids.Remove(pid);
+                _ = _trackedPids.Remove(pid);
+                RemoveTrackedPid(pid);
+                _ = _explorerPids.Remove(pid);
+                _ = _packageByPid.Remove(pid);
+                _ = _processNameCache.TryRemove(pid, out _);
+
+                ulong instKey = _activeInstanceKeyByPid.Remove(pid, out ulong activeKey)
+                    ? activeKey
+                    : GetSyntheticInstanceKey(pid);
+                ulong startKey = _activeStartKeyByPid.Remove(pid, out ulong activeStart)
+                    ? activeStart
+                    : 0ul;
+
+                RecordRecentlyExitedTrackedParentLocked(pid, startKey);
+                if (wasHeadless)
+                {
+                    _recentlyExitedHeadlessExecPids.Add(pid);
+                }
+
+                MarkStoppedPidLocked(pid);
+
+                if (_processesByInstanceKey.TryGetValue(instKey, out TelemetryProcessRecord? existing) && existing.IsAlive)
+                {
+                    _processesByInstanceKey[instKey] = existing with
+                    {
+                        IsAlive = false,
+                        ExitedAtUtc = existing.ExitedAtUtc ?? now,
+                    };
+                    _processesDirty = true;
+                }
+            }
+
+            if (_aliveTrackedPids.Count == 0 || CountNonExecAliveTrackedPidsLocked() == 0)
+            {
+                signaledZero = true;
+            }
+        }
+
+        if (signaledZero)
+        {
+            SignalActiveTrackedZero();
+        }
+    }
+}

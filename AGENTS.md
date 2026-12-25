@@ -12,6 +12,7 @@ Condensed index, codebase map, and engineering rules for coding agents working o
 | Task / Area | Read First |
 | --- | --- |
 | Any C# code, MSBuild, `.editorconfig`, Native AOT, P/Invoke, COM, HCS/HCN | `.claude/skills/dotnet10-coding-standards/SKILL.md` |
+| Native C17 hook DLL (`src/Sandvisor.Hook`), Zydis, SEH, CFG/CET/SAFESEH | `.claude/skills/msvc-c17-coding-standards/SKILL.md` |
 | Desktop or installer UI (`Sandvisor.UI`, `Sandvisor.App`, `Sandvisor.Setup`), styles, icons, UX copy, locales | `.claude/skills/sandvisor-ui/SKILL.md` + `.claude/skills/ui-icons/SKILL.md` (add `.claude/skills/impeccable/SKILL.md` only for requested visual critique or redesign) |
 | Automated tests (`tests/Sandvisor.Tests`) | `.claude/skills/sandvisor-testing/SKILL.md` |
 | Versioning, GitHub Release notes, `state.json`, SQLite telemetry schema, VHDX chains, GuestAgent updates, `.vmrs` saved state, `Sandvisor.Setup` upgrades | `.claude/skills/sandvisor-upgrade-lifecycle/SKILL.md` |

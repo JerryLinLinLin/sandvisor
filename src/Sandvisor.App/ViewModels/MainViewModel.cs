@@ -5069,7 +5069,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             RunningSandboxInfo running = runningSandboxes[i];
             if (running.State == SandboxInstanceState.Maintenance
-                || running.AgentHealth != GuestAgentHealth.Unresponsive)
+                || running.AgentHealth == GuestAgentHealth.Healthy)
             {
                 continue;
             }

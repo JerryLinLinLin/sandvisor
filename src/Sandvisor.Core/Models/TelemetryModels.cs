@@ -5,6 +5,8 @@ public enum TelemetrySource
     LiveKernel = 0,
     HostNetwork = 1,
     DiskDiff = 2,
+    HostAudit = 3,
+    UserApiHook = 4,
 }
 
 public enum TelemetryPageTab
@@ -14,6 +16,22 @@ public enum TelemetryPageTab
     Files = 2,
     Registry = 3,
     Network = 4,
+    Api = 5,
+}
+
+public enum TelemetryTrustLevel
+{
+    HostVerified = 0,
+    GuestReported = 1,
+}
+
+public enum TelemetrySignalSeverity
+{
+    Info = 0,
+    Low = 1,
+    Medium = 2,
+    High = 3,
+    Critical = 4,
 }
 
 public sealed record TelemetryProcessRecord(
@@ -86,6 +104,50 @@ public sealed record TelemetryNetworkEvent(
     long BytesSent = 0,
     TelemetrySource Source = TelemetrySource.LiveKernel);
 
+public sealed record TelemetryApiEvent(
+    long Sequence,
+    DateTimeOffset TimestampUtc,
+    uint ApiId,
+    string Category,
+    string ApiName,
+    string? ModuleName,
+    string? ArgumentsSummary,
+    string? ReturnStatus,
+    string? ProcessName,
+    int ProcessId,
+    int ThreadId = 0,
+    ulong ProcessStartKey = 0,
+    uint CallerTrustTier = 1,
+    string? CallerModule = null,
+    uint Flags = 0,
+    string? Detail = null,
+    TelemetrySource Source = TelemetrySource.UserApiHook);
+
+public sealed record TelemetrySecuritySignal(
+    long Sequence,
+    DateTimeOffset TimestampUtc,
+    string SignalCode,
+    string Category,
+    TelemetrySignalSeverity Severity,
+    TelemetryTrustLevel TrustLevel,
+    int Score,
+    string Summary,
+    string? Detail = null,
+    string? ProcessName = null,
+    int ProcessId = 0,
+    ulong ProcessStartKey = 0,
+    TelemetrySource Source = TelemetrySource.HostAudit);
+
+public sealed record TelemetryHealthMetric(
+    DateTimeOffset TimestampUtc,
+    string SessionName,
+    long EventsLost,
+    long RealTimeBuffersLost,
+    long RingDropped,
+    long HookRingDropped = 0,
+    bool BulkSheddingActive = false,
+    string? Detail = null);
+
 public sealed record SandboxTelemetrySnapshot(
     string SandboxId,
     string SandboxName,
@@ -102,7 +164,10 @@ public sealed record SandboxTelemetrySnapshot(
     IReadOnlyDictionary<string, string>? ProcessIconsBase64 = null,
     long DatabaseSizeBytes = 0,
     bool IsMonitoringEnabled = true,
-    GuestAgentHealth AgentHealth = GuestAgentHealth.Healthy);
+    GuestAgentHealth AgentHealth = GuestAgentHealth.Healthy,
+    IReadOnlyList<TelemetryApiEvent>? ApiEvents = null,
+    IReadOnlyList<TelemetrySecuritySignal>? SecuritySignals = null,
+    IReadOnlyList<TelemetryHealthMetric>? HealthMetrics = null);
 
 public sealed record TelemetrySummaryResponse(
     string SandboxId,
@@ -126,7 +191,11 @@ public sealed record TelemetrySummaryResponse(
     IReadOnlyList<TelemetryNetworkEvent> GraphNetwork,
     IReadOnlyDictionary<int, string>? GraphProcessImagePathsByPid = null,
     IReadOnlyDictionary<string, string>? ProcessIconsBase64 = null,
-    GuestAgentHealth AgentHealth = GuestAgentHealth.Healthy);
+    GuestAgentHealth AgentHealth = GuestAgentHealth.Healthy,
+    int ApiCount = 0,
+    int SecuritySignalCount = 0,
+    IReadOnlyList<TelemetrySecuritySignal>? SecuritySignals = null,
+    IReadOnlyList<TelemetryHealthMetric>? LatestHealthMetrics = null);
 
 public sealed record TelemetryPageQueryRequest(
     string SandboxId,
@@ -157,7 +226,8 @@ public sealed record TelemetryPageResponse(
     IReadOnlyList<TelemetryRegistryEvent>? Registry = null,
     IReadOnlyList<TelemetryNetworkEvent>? Network = null,
     IReadOnlyDictionary<int, string>? ProcessImagePathsByPid = null,
-    IReadOnlyDictionary<string, string>? ProcessIconsBase64 = null);
+    IReadOnlyDictionary<string, string>? ProcessIconsBase64 = null,
+    IReadOnlyList<TelemetryApiEvent>? ApiEvents = null);
 
 public sealed record GuestTelemetryBatch(
     long LastSequence,
@@ -167,7 +237,10 @@ public sealed record GuestTelemetryBatch(
     IReadOnlyList<TelemetryNetworkEvent> Network,
     IReadOnlyDictionary<string, string>? ProcessIconsBase64 = null,
     string? AgentInstanceId = null,
-    long? ProcessRevision = null);
+    long? ProcessRevision = null,
+    IReadOnlyList<TelemetryApiEvent>? ApiEvents = null,
+    IReadOnlyList<TelemetrySecuritySignal>? SecuritySignals = null,
+    IReadOnlyList<TelemetryHealthMetric>? HealthMetrics = null);
 
 public sealed record ExtractArtifactsRequest(
     string SandboxId,

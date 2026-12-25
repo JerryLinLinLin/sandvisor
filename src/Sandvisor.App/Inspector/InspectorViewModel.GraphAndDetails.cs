@@ -613,6 +613,92 @@ public sealed partial class InspectorViewModel
         UpdateRowSelectionFlags();
     }
 
+    private void OpenApiDetail(TelemetryApiEvent api)
+    {
+        string key = $"api:{api.Sequence}";
+        _selectedDetailSourceRecord = api;
+
+        List<InspectorDetailField> fields =
+        [
+            new(Loc.Instance.InspectorColTime, api.TimestampUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture), IsMonospace: true),
+            new(Loc.Instance.InspectorColSourceProcess, FormatSourceProcess(api.ProcessName, api.ProcessId, api.Source)),
+        ];
+
+        string? apiProcessPath = ResolveProcessImagePath(api.ProcessId);
+        if (!string.IsNullOrWhiteSpace(apiProcessPath))
+        {
+            fields.Add(new(Loc.Instance.InspectorDetailProcessPathLabel, apiProcessPath, IsMonospace: true));
+        }
+
+        fields.Add(new(
+            Loc.Instance.InspectorDetailThreadIdLabel,
+            api.ThreadId > 0 ? api.ThreadId.ToString(CultureInfo.InvariantCulture) : "—",
+            IsMonospace: true));
+        fields.Add(new(Loc.Instance.InspectorColApiCategory, FormatApiCategory(api.Category)));
+        fields.Add(new(Loc.Instance.InspectorColApiName, api.ApiName, IsMonospace: true));
+        fields.Add(new(
+            Loc.Instance.InspectorDetailModuleLabel,
+            string.IsNullOrWhiteSpace(api.ModuleName) ? "—" : api.ModuleName,
+            IsMonospace: !string.IsNullOrWhiteSpace(api.ModuleName)));
+        fields.Add(new(
+            Loc.Instance.InspectorDetailCallerLabel,
+            string.IsNullOrWhiteSpace(api.CallerModule) ? "—" : api.CallerModule,
+            IsMonospace: !string.IsNullOrWhiteSpace(api.CallerModule)));
+        fields.Add(new(
+            Loc.Instance.InspectorDetailCallerTierLabel,
+            FormatCallerTrustTier(api.CallerTrustTier)));
+        fields.Add(new(
+            Loc.Instance.InspectorColApiResult,
+            FormatApiReturnStatus(api.ReturnStatus),
+            IsMonospace: true));
+
+        bool hasArgs = !string.IsNullOrWhiteSpace(api.ArgumentsSummary);
+        bool hasDetail = !string.IsNullOrWhiteSpace(api.Detail);
+        string? monoLabel = null;
+        string? monoText = null;
+        if (hasArgs && hasDetail)
+        {
+            monoLabel = Loc.Instance.InspectorDetailApiArgsAndDetailLabel;
+            monoText = $"{api.ArgumentsSummary}\n\n{api.Detail}";
+        }
+        else if (hasArgs)
+        {
+            monoLabel = Loc.Instance.InspectorColApiArguments;
+            monoText = api.ArgumentsSummary;
+        }
+        else if (hasDetail)
+        {
+            monoLabel = Loc.Instance.InspectorDetailApiDetailLabel;
+            monoText = api.Detail;
+        }
+
+        string title = string.IsNullOrWhiteSpace(api.ModuleName)
+            ? api.ApiName
+            : $"{api.ModuleName}!{api.ApiName}";
+
+        StatusIconState iconState = api.CallerTrustTier >= 2
+            ? StatusIconState.Warning
+            : IsApiFailedReturnStatus(api.ReturnStatus)
+                ? StatusIconState.Error
+                : StatusIconState.Neutral;
+
+        SelectedGraphNodeId = null;
+        SelectedDetail = new InspectorDetailViewModel
+        {
+            Kind = BehaviorGraphNodeKind.Api,
+            ItemKey = key,
+            HeaderTitle = Loc.Instance.InspectorDetailApiTitle,
+            Title = title,
+            HeaderIcon = IconKind.Code,
+            IconState = iconState,
+            Metadata = fields,
+            MonospaceLabel = monoLabel,
+            MonospaceText = monoText,
+        };
+
+        UpdateRowSelectionFlags();
+    }
+
     private void RebuildSelectedDetailIfOpen()
     {
         if (SelectedDetail is null || _selectedDetailSourceRecord is null)
@@ -641,6 +727,10 @@ public sealed partial class InspectorViewModel
 
             case TelemetryNetworkEvent net:
                 OpenNetworkDetail(net, setGraphSelection: isGraph);
+                break;
+
+            case TelemetryApiEvent api:
+                OpenApiDetail(api);
                 break;
         }
     }
@@ -671,6 +761,11 @@ public sealed partial class InspectorViewModel
         for (int i = 0; i < PagedNetwork.Count; i++)
         {
             PagedNetwork[i].IsSelected = string.Equals($"net:{PagedNetwork[i].Sequence}", key, StringComparison.Ordinal);
+        }
+
+        for (int i = 0; i < PagedApiEvents.Count; i++)
+        {
+            PagedApiEvents[i].IsSelected = string.Equals($"api:{PagedApiEvents[i].Sequence}", key, StringComparison.Ordinal);
         }
     }
 

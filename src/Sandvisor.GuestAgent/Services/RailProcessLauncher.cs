@@ -41,6 +41,7 @@ internal static partial class RailProcessLauncher
     private static readonly UTF8Encoding s_utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private static readonly TimeSpan s_pipeIoTimeout = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan s_suspendedHookAckTimeout = TimeSpan.FromMilliseconds(1500);
     private static readonly TimeSpan s_pollInterval = TimeSpan.FromMilliseconds(350);
     private static readonly TimeSpan s_defaultStartupActivationGrace = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan s_directExeStartupActivationGrace = TimeSpan.FromSeconds(5);
@@ -114,22 +115,28 @@ internal static partial class RailProcessLauncher
                     options.WorkingDirectory,
                     options.Arguments,
                     forceSeparateExplorer: true,
-                    onProcessCreatedSuspended: suspendedPid =>
+                    onProcessCreatedSuspendedWithHandles: (suspendedPid, _, _) =>
                     {
-                        if (suspendedPid <= 0 || trackerPipe is null || !trackerPipe.IsConnected)
+                        if (suspendedPid <= 0
+                            || string.IsNullOrWhiteSpace(options.PipeName)
+                            || trackerPipe is null
+                            || !trackerPipe.IsConnected)
                         {
                             return;
                         }
 
+                        // Send RegisterSuspended over a dedicated short-lived pipe with a transient
+                        // session ID so a 1500 ms Fail-Open timeout can never leave a stale ack in
+                        // trackerPipe or desynchronize subsequent AttachPid/Start/Update/Exited frames.
                         var suspendedMessage = new RailTrackerMessage(
                             Action: RailTrackerActions.RegisterSuspended,
-                            SessionId: sessionId,
+                            SessionId: $"{sessionId}-hook",
                             ProcessId: suspendedPid,
                             ActiveProcessCount: 1,
                             GracePeriodSeconds: graceSeconds,
                             TargetPath: targetPath);
-                        _ = Task.Run(
-                            () => TrySendTrackerMessageAsync(trackerPipe, pipeWriteLock, suspendedMessage, cancellationToken),
+                        Task.Run(
+                            () => TrySendSuspendedRegistrationAsync(options.PipeName, suspendedMessage, cancellationToken),
                             CancellationToken.None).GetAwaiter().GetResult();
                     },
                     createNoWindow: options.CreateNoWindow);
@@ -638,6 +645,60 @@ internal static partial class RailProcessLauncher
             {
                 pipeWriteLock.Release();
             }
+        }
+    }
+
+    private static async Task TrySendSuspendedRegistrationAsync(
+        string pipeName,
+        RailTrackerMessage message,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(pipeName))
+        {
+            return;
+        }
+
+        using var hookCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        hookCts.CancelAfter(s_suspendedHookAckTimeout);
+
+        var dedicatedPipe = new NamedPipeClientStream(
+            ".",
+            pipeName,
+            PipeDirection.InOut,
+            PipeOptions.Asynchronous,
+            TokenImpersonationLevel.Identification);
+
+        try
+        {
+            await using (dedicatedPipe.ConfigureAwait(false))
+            {
+                await dedicatedPipe.ConnectAsync(hookCts.Token).ConfigureAwait(false);
+                await IpcFraming.SendAsync(
+                    dedicatedPipe,
+                    message,
+                    RailTrackerJsonContext.Default.RailTrackerMessage,
+                    hookCts.Token).ConfigureAwait(false);
+                _ = await IpcFraming.ReceiveAsync(
+                    dedicatedPipe,
+                    RailTrackerJsonContext.Default.RailTrackerAck,
+                    hookCts.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Fail-Open: 1500 ms suspended handoff timeout MUST NEVER block or fail launch.
+        }
+        catch (TimeoutException)
+        {
+            // Fail-Open: transient connect timeout MUST NEVER block or fail launch.
+        }
+        catch (IOException)
+        {
+            // Fail-Open: transient pipe error MUST NEVER block or fail launch.
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Fail-Open: pipe ACL error MUST NEVER block or fail launch.
         }
     }
 

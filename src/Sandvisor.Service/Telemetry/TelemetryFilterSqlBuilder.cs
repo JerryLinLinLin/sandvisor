@@ -19,6 +19,7 @@ internal static class TelemetryFilterSqlBuilder
         ByteSize = 2,
         BooleanEnum = 3,
         NetworkDestination = 4,
+        TelemetrySource = 5,
     }
 
     private enum BoolDomain
@@ -100,6 +101,31 @@ internal static class TelemetryFilterSqlBuilder
         ["process"] = new("process_name", FieldKind.Text),
         ["pid"] = new("process_id", FieldKind.Integer),
         ["status"] = new("is_blocked", FieldKind.BooleanEnum, BoolDomain.NetworkStatus),
+    };
+
+    private static readonly Dictionary<string, FieldSpec> s_apiFields = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["seq"] = new("sequence", FieldKind.Integer),
+        ["sequence"] = new("sequence", FieldKind.Integer),
+        ["time"] = new("timestamp_utc", FieldKind.Text),
+        ["timestamp"] = new("timestamp_utc", FieldKind.Text),
+        ["process"] = new("process_name", FieldKind.Text),
+        ["pid"] = new("process_id", FieldKind.Integer),
+        ["tid"] = new("thread_id", FieldKind.Integer),
+        ["category"] = new("category", FieldKind.Text),
+        ["api"] = new("api_name", FieldKind.Text),
+        ["apiname"] = new("api_name", FieldKind.Text),
+        ["module"] = new("module_name", FieldKind.Text),
+        ["arguments"] = new("arguments_summary", FieldKind.Text),
+        ["result"] = new("return_status", FieldKind.Text),
+        ["returnstatus"] = new("return_status", FieldKind.Text),
+        ["caller"] = new("caller_module", FieldKind.Text),
+        ["callermodule"] = new("caller_module", FieldKind.Text),
+        ["trust_tier"] = new("caller_trust_tier", FieldKind.Integer),
+        ["trusttier"] = new("caller_trust_tier", FieldKind.Integer),
+        ["callertier"] = new("caller_trust_tier", FieldKind.Integer),
+        ["callertrusttier"] = new("caller_trust_tier", FieldKind.Integer),
+        ["source"] = new("source", FieldKind.TelemetrySource),
     };
 
     /// <summary>
@@ -261,6 +287,7 @@ internal static class TelemetryFilterSqlBuilder
             TelemetryPageTab.Files => s_fileFields,
             TelemetryPageTab.Registry => s_registryFields,
             TelemetryPageTab.Network => s_networkFields,
+            TelemetryPageTab.Api => s_apiFields,
             _ => null,
         };
     }
@@ -279,6 +306,7 @@ internal static class TelemetryFilterSqlBuilder
             FieldKind.ByteSize => BuildNumericClause(spec.ColumnExpression, op, value, isByteSize: true, paramName, parameters),
             FieldKind.BooleanEnum => BuildBooleanEnumClause(spec.ColumnExpression, spec.BoolDomain, op, value, paramName, parameters),
             FieldKind.NetworkDestination => BuildNetworkDestinationClause(spec.ColumnExpression, op, value, paramName, parameters),
+            FieldKind.TelemetrySource => BuildTelemetrySourceClause(spec.ColumnExpression, op, value, paramName, parameters),
             _ => "1 = 0",
         };
     }
@@ -523,6 +551,71 @@ internal static class TelemetryFilterSqlBuilder
 
                 return false;
 
+            default:
+                return false;
+        }
+    }
+
+    private static string BuildTelemetrySourceClause(
+        string column,
+        TelemetryFilterOperator op,
+        string value,
+        string paramName,
+        List<SqliteParameter> parameters)
+    {
+        if (!TryParseTelemetrySourceValue(value, out int sourceValue))
+        {
+            return op is TelemetryFilterOperator.NotEquals or TelemetryFilterOperator.NotContains
+                ? "1 = 1"
+                : "1 = 0";
+        }
+
+        parameters.Add(new SqliteParameter(paramName, sourceValue));
+        return op switch
+        {
+            TelemetryFilterOperator.Equals
+                or TelemetryFilterOperator.Contains
+                or TelemetryFilterOperator.StartsWith => $"{column} = {paramName}",
+            TelemetryFilterOperator.NotEquals
+                or TelemetryFilterOperator.NotContains => $"{column} <> {paramName}",
+            TelemetryFilterOperator.GreaterThan => $"{column} > {paramName}",
+            TelemetryFilterOperator.LessThan => $"{column} < {paramName}",
+            _ => "1 = 0",
+        };
+    }
+
+    private static bool TryParseTelemetrySourceValue(string rawValue, out int sourceValue)
+    {
+        sourceValue = 0;
+        string trimmed = rawValue.Trim();
+        if (trimmed.Length == 0)
+        {
+            return false;
+        }
+
+        if (int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out int numeric))
+        {
+            sourceValue = numeric;
+            return true;
+        }
+
+        switch (trimmed.ToLowerInvariant())
+        {
+            case "livekernel" or "live" or "etw":
+                sourceValue = (int)TelemetrySource.LiveKernel;
+                return true;
+            case "hostnetwork" or "network":
+                sourceValue = (int)TelemetrySource.HostNetwork;
+                return true;
+            case "diskdiff" or "offline":
+                sourceValue = (int)TelemetrySource.DiskDiff;
+                return true;
+            case "hostaudit" or "audit":
+                sourceValue = (int)TelemetrySource.HostAudit;
+                return true;
+            case "userapihook" or "apihook" or "hook":
+                sourceValue = (int)TelemetrySource.UserApiHook;
+                return true;
             default:
                 return false;
         }

@@ -348,7 +348,9 @@ jobs:
           )
           $guestNeutralSignAllowlist = @(
             'Sandvisor.GuestAgent.exe',
-            'hev-socks5-tunnel.exe'
+            'hev-socks5-tunnel.exe',
+            'Sandvisor.Hook.x64.dll',
+            'Sandvisor.Hook.x86.dll'
           )
           $signableExtensions = @('.exe', '.dll', '.msi', '.msix', '.sys')
 

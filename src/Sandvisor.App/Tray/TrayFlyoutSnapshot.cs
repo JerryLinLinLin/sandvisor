@@ -46,7 +46,7 @@ internal sealed record TrayFlyoutSandboxItem(
 
     public bool IsPersistent => LifecycleMode == LifecycleMode.Persistent;
 
-    public bool IsAgentUnresponsive => AgentHealth == GuestAgentHealth.Unresponsive;
+    public bool IsAgentUnresponsive => AgentHealth != GuestAgentHealth.Healthy;
 
     public bool IsBusy => LocalBusyKind != TraySandboxBusyKind.None
         || State is SandboxInstanceState.Starting or SandboxInstanceState.Draining;

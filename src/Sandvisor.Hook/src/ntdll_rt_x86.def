@@ -1,0 +1,3 @@
+LIBRARY ntdll.dll
+EXPORTS
+    _except_handler4_common
