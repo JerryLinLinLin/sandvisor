@@ -9379,6 +9379,303 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Assert.True(floorElapsed < TimeSpan.FromMilliseconds(900), $"Expected abortable remainder skipped (<900ms), got {floorElapsed.TotalMilliseconds:F0}ms.");
     }
 
+    [Fact]
+    public async Task WarmStandbyFollowsActiveNonAdminUserSettingsReconcilesOnEditAndHandlesIneligibleConfigsAndUserSwitch()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const string UserASid = "S-1-5-21-1000000001-2000000002-3000000003-6001";
+        const string UserBSid = "S-1-5-21-1000000001-2000000002-3000000003-6002";
+
+        BaseImageRecord baseImage = await SeedBaseImageAsync("base-user-standby", "Windows 11 Pro", ct);
+        string templatePath = Path.Combine(_configStore.TemplatesDirectory, "tpl-user-standby.vhdx");
+        _vhdxManager.CreateDifferencingVhdx(templatePath, baseImage.VhdxPath);
+        _vhdxManager.SetReadOnlyLock(templatePath, readOnly: true);
+
+        var templateRecord = new SoftwareTemplateRecord(
+            Id: "tpl-user-standby",
+            Name: "Per-User Standby Template",
+            Description: "Non-admin per-user standby alignment tests",
+            BaseImageId: baseImage.Id,
+            VhdxPath: templatePath,
+            InstalledSoftware: [],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: DateTimeOffset.UtcNow,
+            UpdatedAtUtc: DateTimeOffset.UtcNow,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
+
+        await _configStore.UpsertTemplateAsync(templateRecord, ct);
+        SandvisorGlobalSettings machineDefaults = (await _configStore.GetSettingsAsync(ct)) with
+        {
+            EnableWarmStandby = true,
+            DefaultTemplateId = templateRecord.Id,
+            DefaultNetworkMode = NetworkIsolationMode.InternetOnly,
+            DefaultGpuMode = GpuMode.Disabled,
+            DefaultProcessorCount = 4,
+            DefaultMemoryLimitMb = 4096,
+        };
+        await _configStore.UpdateSettingsAsync(machineDefaults, ct);
+
+        int bootCount = 0;
+        int teardownCount = 0;
+        WarmStandbyPool.ReplenishBootContext? lastBootCtx = null;
+        string? activeDesktopUserSid = null;
+
+        await using var pool = new WarmStandbyPool(
+            _configStore,
+            new HcsComputeManager(),
+            new HcnNetworkManager(),
+            new VhdxManager())
+        {
+            PostClaimCooldown = TimeSpan.Zero,
+            RetryBackoffDelays = [],
+            TotalHostMemoryBytesOverride = () => 16L * 1024 * 1024 * 1024,
+            ActiveSettingsUserSidOverride = () => Volatile.Read(ref activeDesktopUserSid),
+            CustomPauseVmAsync = (_, _) => Task.CompletedTask,
+            CustomResumeVmAsync = (_, _) => Task.CompletedTask,
+            CustomTeardownVmAsync = _ =>
+            {
+                Interlocked.Increment(ref teardownCount);
+                return Task.CompletedTask;
+            },
+        };
+
+        pool.CustomReplenishBootAsync = (ctx, _) =>
+        {
+            int seq = Interlocked.Increment(ref bootCount);
+            Volatile.Write(ref lastBootCtx, ctx);
+            string diffPath = Path.Combine(_configStore.EphemeralDirectory, $"user-standby-{seq}.vhdx");
+            return Task.FromResult(new ActiveVmHandle(
+                computeSystemId: $"user-standby-vm-{seq}",
+                runtimeVmId: Guid.NewGuid(),
+                systemHandle: new SafeHcsSystemHandle(new nint(seq + 900), ownsHandle: false),
+                templateId: ctx.Template.Id,
+                templateName: ctx.Template.Name,
+                baseImageId: ctx.BaseImage.Id,
+                guestUsername: SandvisorConstants.DefaultGuestUsername,
+                protectedPasswordBase64: string.Empty,
+                ephemeralVhdxPath: diffPath,
+                vmgsPath: Path.ChangeExtension(diffPath, ".vmgs"),
+                networkEndpoint: null,
+                networkMode: ctx.NetworkMode,
+                seedPlan9Share: null,
+                bootedAtUtc: DateTimeOffset.UtcNow,
+                guestAgentReady: true,
+                templateVhdxPath: ctx.Template.VhdxPath,
+                gpuMode: ctx.GpuMode,
+                hasGpuPv: false,
+                processorCount: ctx.ProcessorCount,
+                memoryLimitMb: ctx.MemoryLimitMb,
+                vpnTunnelPrewarmed: ctx.NetworkMode == NetworkIsolationMode.VpnTunnel,
+                guestAgentInstanceId: $"user-standby-agent-{seq}",
+                guestAgentUpToDate: true,
+                configuredClipboardRestricted: false));
+        };
+        pool.CustomStandbySessionPrimeAsync = (_, _, _) => Task.FromResult(true);
+
+        var hcs = new HcsComputeManager();
+        var hcn = new HcnNetworkManager();
+        var vhdx = new VhdxManager();
+        await using var orchestrator = new SandboxOrchestrator(
+            _configStore,
+            hcs,
+            hcn,
+            vhdx,
+            new BaseImageBuilder(vhdx),
+            pool,
+            templateProvisioningHook: null,
+            ownsDependencies: false,
+            hostPrerequisiteProbe: FakeHostPrerequisiteProbe.CreateReady());
+
+        var userACaller = new CallerIdentityInfo(ProcessId: 2001, Sid: UserASid, IsElevatedAdmin: false, SessionId: 1);
+        var userBCaller = new CallerIdentityInfo(ProcessId: 2002, Sid: UserBSid, IsElevatedAdmin: false, SessionId: 2);
+
+        // 1. Lock-screen boot (no active desktop user): boots machine-default InternetOnly standby.
+        await orchestrator.InitializeAsync(ct);
+        await pool.StartAsync(ct);
+        await WaitForConditionAsync(() => pool.GetStatus().Ready && Volatile.Read(ref bootCount) == 1, TimeSpan.FromSeconds(5), ct);
+        Assert.Equal(NetworkIsolationMode.InternetOnly, Volatile.Read(ref lastBootCtx)?.NetworkMode);
+
+        // 2. Non-admin active User A switches DefaultNetworkMode to VpnTunnel + 2 vCPU:
+        //    machine state.Settings stays InternetOnly, while WarmStandby immediately reconciles to VpnTunnel.
+        Volatile.Write(ref activeDesktopUserSid, UserASid);
+        IpcResponse vpnUpdateResp = await orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: machineDefaults with
+                {
+                    DefaultNetworkMode = NetworkIsolationMode.VpnTunnel,
+                    DefaultProcessorCount = 2,
+                }),
+            userACaller,
+            ct);
+        Assert.True(vpnUpdateResp.Success, vpnUpdateResp.ErrorMessage);
+        Assert.NotNull(vpnUpdateResp.StandbyStatus);
+        Assert.True(vpnUpdateResp.StandbyStatus.IsPreparing || vpnUpdateResp.StandbyStatus.Ready);
+
+        await WaitForConditionAsync(() => pool.GetStatus().Ready && Volatile.Read(ref bootCount) == 2, TimeSpan.FromSeconds(5), ct);
+        Assert.Equal(NetworkIsolationMode.VpnTunnel, Volatile.Read(ref lastBootCtx)?.NetworkMode);
+        Assert.Equal(2, Volatile.Read(ref lastBootCtx)?.ProcessorCount);
+        Assert.Equal(NetworkIsolationMode.InternetOnly, (await _configStore.GetStateAsync(ct)).Settings.DefaultNetworkMode);
+
+        // Non-admin still cannot toggle machine-wide EnableWarmStandby.
+        IpcResponse toggleStandbyDenied = await orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: machineDefaults with { EnableWarmStandby = false }),
+            userACaller,
+            ct);
+        Assert.False(toggleStandbyDenied.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, toggleStandbyDenied.ErrorCode);
+
+        // 3. Background non-active User B saves AirGapped: must NOT disrupt active User A's VpnTunnel standby.
+        int teardownsBeforeUserB = Volatile.Read(ref teardownCount);
+        IpcResponse userBUpdateResp = await orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: machineDefaults with { DefaultNetworkMode = NetworkIsolationMode.AirGapped }),
+            userBCaller,
+            ct);
+        Assert.True(userBUpdateResp.Success, userBUpdateResp.ErrorMessage);
+        Assert.Equal(2, Volatile.Read(ref bootCount));
+        Assert.Equal(teardownsBeforeUserB, Volatile.Read(ref teardownCount));
+        Assert.True(pool.GetStatus().Ready);
+
+        // 4. Ineligible user defaults (Transparent, StandardNat + WhitelistRules, SpecificDevice GPU):
+        //    must tear down cleanly with zero errors/retries and NeedsRecovery() == false, then resume on eligible config.
+        Assert.False(WarmStandbyPool.IsStandbyConfigurationEligible(machineDefaults with { DefaultGpuMode = GpuMode.SpecificDevice }));
+        Assert.False(WarmStandbyPool.IsStandbyConfigurationEligible(machineDefaults with { DefaultNetworkMode = NetworkIsolationMode.Transparent }));
+
+        IpcResponse transparentResp = await orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: machineDefaults with { DefaultNetworkMode = NetworkIsolationMode.Transparent }),
+            userACaller,
+            ct);
+        Assert.True(transparentResp.Success, transparentResp.ErrorMessage);
+        WarmStandbyStatus transparentStatus = pool.GetStatus();
+        Assert.False(transparentStatus.Ready);
+        Assert.False(transparentStatus.IsPreparing);
+        Assert.Null(transparentStatus.LastError);
+        Assert.False(pool.NeedsRecovery());
+        Assert.Equal(2, Volatile.Read(ref bootCount));
+
+        IpcResponse natAclResp = await orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: machineDefaults with
+                {
+                    DefaultNetworkMode = NetworkIsolationMode.StandardNat,
+                    DefaultCustomNetworkProfile = new NetworkProfileConfig(
+                        NetworkIsolationMode.StandardNat,
+                        WhitelistRules: [new NetworkWhitelistRule("rule-1", "Allow HTTPS", "1.1.1.1/32", "TCP", "443")]),
+                }),
+            userACaller,
+            ct);
+        Assert.True(natAclResp.Success, natAclResp.ErrorMessage);
+        Assert.False(pool.GetStatus().Ready);
+        Assert.False(pool.GetStatus().IsPreparing);
+        Assert.Equal(2, Volatile.Read(ref bootCount));
+
+        // Clearing WhitelistRules while staying in StandardNat flips eligibility -> reconciles immediately.
+        IpcResponse plainNatResp = await orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: machineDefaults with
+                {
+                    DefaultNetworkMode = NetworkIsolationMode.StandardNat,
+                    DefaultCustomNetworkProfile = new NetworkProfileConfig(NetworkIsolationMode.StandardNat),
+                }),
+            userACaller,
+            ct);
+        Assert.True(plainNatResp.Success, plainNatResp.ErrorMessage);
+        await WaitForConditionAsync(() => pool.GetStatus().Ready && Volatile.Read(ref bootCount) == 3, TimeSpan.FromSeconds(5), ct);
+        Assert.Equal(NetworkIsolationMode.StandardNat, Volatile.Read(ref lastBootCtx)?.NetworkMode);
+
+        // 5. Reverting back to machine defaults (deleting UserSettings[UserA]) even from SessionId == 0
+        //    must still match active User A and reconcile standby back to InternetOnly.
+        var userASession0Caller = new CallerIdentityInfo(ProcessId: 2003, Sid: UserASid, IsElevatedAdmin: false, SessionId: 0);
+        IpcResponse revertResp = await orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: machineDefaults),
+            userASession0Caller,
+            ct);
+        Assert.True(revertResp.Success, revertResp.ErrorMessage);
+        await WaitForConditionAsync(() => pool.GetStatus().Ready && Volatile.Read(ref bootCount) == 4, TimeSpan.FromSeconds(5), ct);
+        Assert.Equal(NetworkIsolationMode.InternetOnly, Volatile.Read(ref lastBootCtx)?.NetworkMode);
+
+        // 6. Lock-screen boot -> User A sign-in & Fast User Switching to User B via GetStatus observation.
+        // Pre-save User A's VpnTunnel override and switch to lock screen BEFORE claiming the reverted standby
+        // so the post-claim replenish deterministically executes under lock-screen state (boot #5 = InternetOnly, unprimed).
+        await _configStore.UpdateUserSettingsAsync(
+            UserASid,
+            machineDefaults with { DefaultNetworkMode = NetworkIsolationMode.VpnTunnel },
+            ct);
+        Volatile.Write(ref activeDesktopUserSid, null);
+
+        ActiveVmHandle? claimedReverted = await pool.TryClaimStandbyAsync(
+            templateRecord.Id,
+            NetworkIsolationMode.InternetOnly,
+            GpuMode.Disabled,
+            processorCount: 4,
+            memoryLimitMb: 4096,
+            callerSid: UserASid,
+            cancellationToken: ct);
+        Assert.NotNull(claimedReverted);
+        Assert.Equal(NetworkIsolationMode.InternetOnly, claimedReverted.NetworkMode);
+
+        await WaitForConditionAsync(() => pool.GetStatus().Ready && Volatile.Read(ref bootCount) == 5, TimeSpan.FromSeconds(5), ct);
+        Assert.Equal(NetworkIsolationMode.InternetOnly, Volatile.Read(ref lastBootCtx)?.NetworkMode);
+
+        // User A signs in and calls GetStatus -> ObserveInteractiveUserSid reconciles to User A's VpnTunnel.
+        Volatile.Write(ref activeDesktopUserSid, UserASid);
+        IpcResponse userAStatusResp = await orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetStatus),
+            userACaller,
+            ct);
+        Assert.True(userAStatusResp.Success, userAStatusResp.ErrorMessage);
+        await WaitForConditionAsync(() => pool.GetStatus().Ready && Volatile.Read(ref bootCount) == 6, TimeSpan.FromSeconds(5), ct);
+        Assert.Equal(NetworkIsolationMode.VpnTunnel, Volatile.Read(ref lastBootCtx)?.NetworkMode);
+
+        // Fast User Switching to User B -> GetStatus reconciles standby to User B's AirGapped and replaces User A's primed VM.
+        Volatile.Write(ref activeDesktopUserSid, UserBSid);
+        IpcResponse userBStatusResp = await orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetStatus),
+            userBCaller,
+            ct);
+        Assert.True(userBStatusResp.Success, userBStatusResp.ErrorMessage);
+        await WaitForConditionAsync(() => pool.GetStatus().Ready && Volatile.Read(ref bootCount) == 7, TimeSpan.FromSeconds(5), ct);
+        Assert.Equal(NetworkIsolationMode.AirGapped, Volatile.Read(ref lastBootCtx)?.NetworkMode);
+
+        // Steady-state repeated GetStatus as User B must NOT trigger redundant reconciles.
+        IpcResponse userBSteadyResp = await orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetStatus),
+            userBCaller,
+            ct);
+        Assert.True(userBSteadyResp.Success, userBSteadyResp.ErrorMessage);
+        await Task.Delay(120, ct);
+        Assert.Equal(7, Volatile.Read(ref bootCount));
+
+        ActiveVmHandle? claimedByUserB = await pool.TryClaimStandbyAsync(
+            templateRecord.Id,
+            NetworkIsolationMode.AirGapped,
+            GpuMode.Disabled,
+            processorCount: 4,
+            memoryLimitMb: 4096,
+            callerSid: UserBSid,
+            cancellationToken: ct);
+        Assert.NotNull(claimedByUserB);
+        Assert.Equal(NetworkIsolationMode.AirGapped, claimedByUserB.NetworkMode);
+        Assert.Equal(UserBSid, claimedByUserB.PrimedByUserSid);
+    }
+
     [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "StageTemplateGuestEnvironmentToRootAsync")]
     private static extern Task<StagedTemplateGuestEnvironment> InvokeStageTemplateGuestEnvironmentToRootAsync(
         BaseImageBuilder? target,
