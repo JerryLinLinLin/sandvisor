@@ -2540,7 +2540,9 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
             while (DateTime.UtcNow < confirmDeadline)
             {
                 GuestAgentIdentity postPrimeId = await guestClient.PingIdentityAsync(activeRuntimeVmId, ct);
-                if (postPrimeId.Ready && postPrimeId.HasInteractiveUserSession == true)
+                if (postPrimeId.Ready
+                    && postPrimeId.HasInteractiveUserSession == true
+                    && postPrimeId.InteractiveSessionDisconnected == true)
                 {
                     interactiveAfterPrime = true;
                     break;
@@ -2549,7 +2551,7 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
                 await Task.Delay(250, ct);
             }
 
-            Assert.True(interactiveAfterPrime, "GuestAgent did not confirm HasInteractiveUserSession=true after Tier 3 prime.");
+            Assert.True(interactiveAfterPrime, "GuestAgent did not confirm HasInteractiveUserSession=true and InteractiveSessionDisconnected=true after Tier 3 prime.");
 
             // 3. PauseVm("Suspend") for 32s (> 20s default rdpinit timeout), then ResumeVm,
             //    hot-plug GPU-PV, and wait 22s before reconnecting to verify RemoteAppLogoffTimeLimit=3600000.
@@ -2646,6 +2648,9 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
             Assert.Contains("POLICY_REMOTEAPP_LOGOFF_LIMIT=3600000", session1Report, StringComparison.Ordinal);
             Assert.Contains("POLICY_EMPTY_SESSION_PRE_APP_TIMEOUT=3600", session1Report, StringComparison.Ordinal);
             Assert.Contains("SESSION_ID_GT_ZERO=True", session1Report, StringComparison.Ordinal);
+            Assert.Contains("APP_POPUP_26_COUNT=0", session1Report, StringComparison.Ordinal);
+            Assert.DoesNotContain("RGNUPDT_RUN_STATE=Ready", session1Report, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("RGNUPDT_CLEANUP_STATE=Ready", session1Report, StringComparison.OrdinalIgnoreCase);
             if (testGpuPv)
             {
                 Assert.Contains("DXGI_HARDWARE_ADAPTER_FOUND=True", session1Report, StringComparison.Ordinal);
@@ -2832,31 +2837,54 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
             authChannel: HvSocketAuthChannel.Rdp);
         _ = tunnel.Start();
 
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = appExePath,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            WorkingDirectory = Path.GetDirectoryName(appExePath) ?? AppContext.BaseDirectory,
-        };
-        startInfo.ArgumentList.Add("--prime-session");
-        startInfo.ArgumentList.Add("--pipe");
-        startInfo.ArgumentList.Add(pipeName);
-        startInfo.ArgumentList.Add("--parent-pid");
-        startInfo.ArgumentList.Add(Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
-
-        using Process proc = Process.Start(startInfo)
-            ?? throw new InvalidOperationException("Failed to start Sandvisor.App.exe --prime-session.");
+        using var p1Job = new ProcessTreeJobTracker(killOnClose: true);
+        string p1Args = string.Create(
+            CultureInfo.InvariantCulture,
+            $"--prime-session --pipe {pipeName} --parent-pid {Environment.ProcessId}");
+        int p1Pid = p1Job.LaunchAndTrackProcess(
+            appExePath,
+            p1Args,
+            workingDirectory: Path.GetDirectoryName(appExePath) ?? AppContext.BaseDirectory,
+            createNoWindow: true);
+        using Process proc = Process.GetProcessById(p1Pid);
+        int workerPid = 0;
         try
         {
-            Assert.True(tunnel.AllowProcessId(proc.Id, allowedUserSid: userSid));
-
             using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             connectCts.CancelAfter(TimeSpan.FromSeconds(10));
             await pipe.WaitForConnectionAsync(connectCts.Token);
 
             CallerIdentityInfo caller = PipeSecurityHelper.VerifyClientCaller(pipe, sid);
             Assert.Equal(proc.Id, caller.ProcessId);
+
+            GuestSessionPrimeBootstrap? bootstrap = await IpcFraming.ReceiveAsync(
+                pipe,
+                SandvisorIpcJsonContext.Default.GuestSessionPrimeBootstrap,
+                connectCts.Token);
+            Assert.NotNull(bootstrap);
+            Assert.True(string.IsNullOrWhiteSpace(bootstrap.ErrorMessage), bootstrap.ErrorMessage);
+
+            using (var parentHandle = new SafeKernelHandle(proc.Handle, ownsHandle: false))
+            {
+                bool verifiedWorker = GuestSessionPrimer.TryVerifyPrimeWorkerProcess(
+                    workerPid: bootstrap.WorkerProcessId,
+                    expectedWorkerCreationTicks: bootstrap.WorkerCreationTimeUtcTicks,
+                    expectedParentPid: proc.Id,
+                    parentProcessHandle: parentHandle,
+                    expectedUserSid: userSid,
+                    expectedAppPath: appExePath,
+                    requiredJobHandle: p1Job.JobHandle,
+                    out SafeKernelHandle? verifiedWorkerHandle,
+                    out string? verifyFailure);
+                Assert.True(verifiedWorker, verifyFailure);
+                Assert.NotNull(verifiedWorkerHandle);
+
+                using (verifiedWorkerHandle)
+                {
+                    workerPid = bootstrap.WorkerProcessId;
+                    Assert.True(tunnel.AllowProcessId(workerPid, allowedUserSid: userSid));
+                }
+            }
 
             var request = new GuestSessionPrimeRequest(
                 SandboxId: sandboxId,
@@ -2865,10 +2893,11 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
                 ProtectedPasswordBase64: protectedPasswordBase64,
                 TimeoutMs: timeoutMs,
                 UseRailMode: useRailMode,
-                PostLoginSettleMs: postLoginSettleMs);
+                PostLoginSettleMs: postLoginSettleMs,
+                RailReadyDisconnectDelayMs: useRailMode ? 350 : null);
 
             using var ioCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            ioCts.CancelAfter(TimeSpan.FromMilliseconds(timeoutMs + postLoginSettleMs + 15_000));
+            ioCts.CancelAfter(TimeSpan.FromMilliseconds(timeoutMs + postLoginSettleMs + 25_000));
             await IpcFraming.SendAsync(pipe, request, SandvisorIpcJsonContext.Default.GuestSessionPrimeRequest, ioCts.Token);
 
             GuestSessionPrimeResult? result = await IpcFraming.ReceiveAsync(
@@ -2881,7 +2910,11 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
         }
         finally
         {
-            _ = tunnel.RevokeProcessId(proc.Id);
+            if (workerPid > 0)
+            {
+                _ = tunnel.RevokeProcessId(workerPid);
+            }
+
             if (!proc.HasExited)
             {
                 try
@@ -3048,6 +3081,26 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
             $lines.Add("RDPCLIP_COUNT=$($rdpclip.Count)")
             $rdpinit = @(Get-Process -Name 'rdpinit' -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $curProc.SessionId })
             $lines.Add("RDPINIT_COUNT=$($rdpinit.Count)")
+            foreach ($pName in @('rdpinit','rdpshell','ctfmon')) {
+                $pList = @(Get-Process -Name $pName -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $curProc.SessionId })
+                foreach ($p in $pList) {
+                    $lines.Add("PROC_$($pName.ToUpperInvariant())=pid=$($p.Id)|start=$($p.StartTime.ToUniversalTime().ToString('HH:mm:ss.fff'))")
+                }
+            }
+            $popups = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Application Popup'; Id = 26 } -ErrorAction SilentlyContinue)
+            $lines.Add("APP_POPUP_26_COUNT=$($popups.Count)")
+            foreach ($pop in $popups) {
+                $lines.Add("APP_POPUP_26=$($pop.TimeCreated.ToUniversalTime().ToString('HH:mm:ss.fff'))|$($pop.Message -replace '\r?\n',' ')")
+            }
+            $lsmEvents = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational'; Id = @(21,23,24,25,40) } -ErrorAction SilentlyContinue | Sort-Object TimeCreated)
+            foreach ($ev in $lsmEvents) {
+                $lines.Add("LSM_ID$($ev.Id)=$($ev.TimeCreated.ToUniversalTime().ToString('HH:mm:ss.fff'))")
+            }
+            foreach ($tn in @('rgnupdt-run','rgnupdt-cleanup')) {
+                $task = Get-ScheduledTask -TaskPath '\Microsoft\Windows\Registry\' -TaskName $tn -ErrorAction SilentlyContinue
+                $state = if ($null -eq $task) { 'Missing' } else { $task.State.ToString() }
+                $lines.Add("$($tn.ToUpperInvariant().Replace('-','_'))_STATE=$state")
+            }
 
             $cs = @'
             {{DxgiD3d11ProbeCSharpSource}}

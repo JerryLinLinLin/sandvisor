@@ -612,7 +612,19 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
 
-        // 1. Verify GuestSessionPrimeRequest AOT JSON round-trip with RAIL mode fields.
+        // 1. Verify GuestSessionPrimeRequest & GuestSessionPrimeBootstrap AOT JSON round-trip with RAIL & hidden-desktop fields.
+        var bootstrap = new GuestSessionPrimeBootstrap(
+            WorkerProcessId: 9876,
+            WorkerCreationTimeUtcTicks: 639_000_000_000_000_000L,
+            ErrorMessage: null);
+        string bootstrapJson = JsonSerializer.Serialize(bootstrap, SandvisorIpcJsonContext.Default.GuestSessionPrimeBootstrap);
+        GuestSessionPrimeBootstrap? roundTrippedBootstrap = JsonSerializer.Deserialize(
+            bootstrapJson,
+            SandvisorIpcJsonContext.Default.GuestSessionPrimeBootstrap);
+        Assert.NotNull(roundTrippedBootstrap);
+        Assert.Equal(9876, roundTrippedBootstrap.WorkerProcessId);
+        Assert.Equal(639_000_000_000_000_000L, roundTrippedBootstrap.WorkerCreationTimeUtcTicks);
+
         var primeReq = new GuestSessionPrimeRequest(
             SandboxId: "standby-tpl-1",
             LocalRdpTunnelPort: 54321,
@@ -620,7 +632,12 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
             ProtectedPasswordBase64: "AQID",
             TimeoutMs: 20_000,
             UseRailMode: true,
-            PostLoginSettleMs: 5_000);
+            PostLoginSettleMs: 5_000,
+            RailReadyDisconnectDelayMs: 350,
+            DesktopWidth: 2560,
+            DesktopHeight: 1440,
+            DesktopScalePercent: 150u,
+            DeviceScalePercent: 140u);
         string primeJson = JsonSerializer.Serialize(primeReq, SandvisorIpcJsonContext.Default.GuestSessionPrimeRequest);
         GuestSessionPrimeRequest? roundTripped = JsonSerializer.Deserialize(
             primeJson,
@@ -628,6 +645,52 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         Assert.NotNull(roundTripped);
         Assert.True(roundTripped.UseRailMode);
         Assert.Equal(5_000, roundTripped.PostLoginSettleMs);
+        Assert.Equal(350, roundTripped.RailReadyDisconnectDelayMs);
+        Assert.Equal(2560, roundTripped.DesktopWidth);
+        Assert.Equal(1440, roundTripped.DesktopHeight);
+        Assert.Equal(150u, roundTripped.DesktopScalePercent);
+        Assert.Equal(140u, roundTripped.DeviceScalePercent);
+
+        GuestSessionPrimeRequest enriched = GuestSessionPrimeHost.BuildWorkerPrimeRequest(
+            new GuestSessionPrimeRequest("standby-tpl-1", 54321, "admin", "AQID", UseRailMode: true),
+            new VirtualDesktopSize(3840, 2160),
+            hostScalePercent: 175u);
+        Assert.Equal(3840, enriched.DesktopWidth);
+        Assert.Equal(2160, enriched.DesktopHeight);
+        Assert.Equal(175u, enriched.DesktopScalePercent);
+        Assert.Equal(180u, enriched.DeviceScalePercent);
+
+        // Prime disconnect success gate MUST require LoginCompleted + initiated Disconnect + zero error + benign reason.
+        Assert.True(GuestSessionPrimeHost.IsCleanPrimeDisconnectOutcome(
+            loginCompleted: true,
+            disconnectStarted: true,
+            errorMessage: null,
+            disconnectReason: 1,
+            extendedDisconnectReason: 0));
+        Assert.False(GuestSessionPrimeHost.IsCleanPrimeDisconnectOutcome(
+            loginCompleted: true,
+            disconnectStarted: false,
+            errorMessage: null,
+            disconnectReason: 1,
+            extendedDisconnectReason: 0));
+        Assert.False(GuestSessionPrimeHost.IsCleanPrimeDisconnectOutcome(
+            loginCompleted: true,
+            disconnectStarted: true,
+            errorMessage: "RDP fatal error 100.",
+            disconnectReason: 1,
+            extendedDisconnectReason: 0));
+        Assert.False(GuestSessionPrimeHost.IsCleanPrimeDisconnectOutcome(
+            loginCompleted: true,
+            disconnectStarted: true,
+            errorMessage: null,
+            disconnectReason: 2308,
+            extendedDisconnectReason: 0));
+        Assert.False(GuestSessionPrimeHost.IsCleanPrimeDisconnectOutcome(
+            loginCompleted: true,
+            disconnectStarted: true,
+            errorMessage: null,
+            disconnectReason: null,
+            extendedDisconnectReason: null));
 
         // 2. Verify Win32StaDispatcher on a real STA thread: cross-thread InvokeAsync, burst Post
         //    coalescing, nested modal-loop RequestShutdown deferral to depth 0, and post-shutdown TCS cancel.

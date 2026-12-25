@@ -513,6 +513,10 @@ public sealed class GuestControlServer : IAsyncDisposable
 
     internal Func<bool?>? RdpListenerProbeOverride { get; set; }
 
+    internal Func<bool?>? InteractiveSessionProbeOverride { get; set; }
+
+    internal Func<bool?>? InteractiveSessionDisconnectedProbeOverride { get; set; }
+
     private bool IsGuestServiceRuntime =>
         _applyGuestSessionHardening
         && OperatingSystem.IsWindows()
@@ -1351,11 +1355,29 @@ public sealed class GuestControlServer : IAsyncDisposable
         _guiBroker.ResetActiveLeaseClockOnPing();
         (int activeCount, bool exited) = ReadProcessState();
         string? guestUserProfilePath = ResolveGuestUserProfilePathForPing();
-        bool? hasInteractiveUserSession = _interactiveSessionProbeOverride is not null
-            ? _interactiveSessionProbeOverride()
-            : (IsGuestServiceRuntime
-                ? GuestWtsSessionHelper.TryFindLoggedOnUserSession(expectedUsername: null, out _)
-                : null);
+        Func<bool?>? interactiveSessionProbe = InteractiveSessionProbeOverride ?? _interactiveSessionProbeOverride;
+        bool? hasInteractiveUserSession;
+        bool? interactiveSessionDisconnected;
+        if (interactiveSessionProbe is not null)
+        {
+            hasInteractiveUserSession = interactiveSessionProbe();
+            interactiveSessionDisconnected = InteractiveSessionDisconnectedProbeOverride?.Invoke();
+        }
+        else if (IsGuestServiceRuntime)
+        {
+            bool found = GuestWtsSessionHelper.TryFindLoggedOnUserSession(
+                expectedUsername: null,
+                out _,
+                out bool isActive);
+            hasInteractiveUserSession = found;
+            interactiveSessionDisconnected = found && !isActive;
+        }
+        else
+        {
+            hasInteractiveUserSession = null;
+            interactiveSessionDisconnected = InteractiveSessionDisconnectedProbeOverride?.Invoke();
+        }
+
         bool? rdpListenerReady = RdpListenerProbeOverride is not null
             ? RdpListenerProbeOverride()
             : (IsGuestServiceRuntime
@@ -1378,7 +1400,8 @@ public sealed class GuestControlServer : IAsyncDisposable
             ActiveExecCount: _commandExecutor.ActiveExecCount,
             SupportsGuiAutomation: true,
             HasInteractiveUserSession: hasInteractiveUserSession,
-            RdpListenerReady: rdpListenerReady);
+            RdpListenerReady: rdpListenerReady,
+            InteractiveSessionDisconnected: interactiveSessionDisconnected);
     }
 
     private static bool IsWindowsSetupInProgress()

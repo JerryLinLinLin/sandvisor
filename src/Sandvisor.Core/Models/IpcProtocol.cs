@@ -595,7 +595,13 @@ public sealed record GuestControlResponse(
     bool? SupportsGuiAutomation = null,
     GuiCommandResponse? GuiResult = null,
     bool? HasInteractiveUserSession = null,
-    bool? RdpListenerReady = null);
+    bool? RdpListenerReady = null,
+    bool? InteractiveSessionDisconnected = null);
+
+public sealed record GuestSessionPrimeBootstrap(
+    int WorkerProcessId,
+    long WorkerCreationTimeUtcTicks,
+    string? ErrorMessage = null);
 
 public sealed record GuestSessionPrimeRequest(
     string SandboxId,
@@ -604,7 +610,12 @@ public sealed record GuestSessionPrimeRequest(
     string ProtectedPasswordBase64,
     int TimeoutMs = 60_000,
     bool UseRailMode = false,
-    int PostLoginSettleMs = 2_000);
+    int PostLoginSettleMs = 2_000,
+    int? RailReadyDisconnectDelayMs = null,
+    int? DesktopWidth = null,
+    int? DesktopHeight = null,
+    uint? DesktopScalePercent = null,
+    uint? DeviceScalePercent = null);
 
 public sealed record GuestSessionPrimeResult(
     bool Success,
@@ -707,6 +718,7 @@ public sealed record GuestSessionPrimeResult(
 [JsonSerializable(typeof(GuiUacPromptInfo))]
 [JsonSerializable(typeof(GuiCommandRequest))]
 [JsonSerializable(typeof(GuiCommandResponse))]
+[JsonSerializable(typeof(GuestSessionPrimeBootstrap))]
 [JsonSerializable(typeof(GuestSessionPrimeRequest))]
 [JsonSerializable(typeof(GuestSessionPrimeResult))]
 public sealed partial class SandvisorIpcJsonContext : JsonSerializerContext;

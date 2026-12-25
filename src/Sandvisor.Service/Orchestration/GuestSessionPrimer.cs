@@ -34,8 +34,13 @@ internal sealed partial class GuestSessionPrimer
 
     private const int DefaultPrimeHelperTimeoutMs = 60_000;
     private const int DefaultPostLoginSettleMs = 2_000;
-    private const int ResultTimeoutHeadroomMs = 10_000;
+    private const int DefaultRailReadyDisconnectDelayMs = 350;
+    // Must strictly exceed P1's WorkerPipeConnectTimeoutMs (10s) + WorkerResultHeadroomMs (10s)
+    // + WorkerGracefulExitWaitMs/Reap (2.5s) so P1 always completes structured teardown first.
+    private const int ResultTimeoutHeadroomMs = 25_000;
     private static readonly TimeSpan s_pipeConnectTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan s_bootstrapTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan s_helperGracefulExitTimeout = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan s_activeAttachWaitTimeout = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan s_postPrimeConfirmTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan s_pollInterval = TimeSpan.FromMilliseconds(250);
@@ -66,6 +71,10 @@ internal sealed partial class GuestSessionPrimer
     private const uint StartfUseShowWindow = 0x00000001u;
     private const ushort SwHide = 0;
     private const uint SynchronizeAccess = 0x00100000u;
+    private const uint ProcessQueryLimitedInformation = 0x1000u;
+    private const int ProcessBasicInformationClass = 0;
+    private const uint StillActiveExitCode = 259u;
+    private const int ErrorInsufficientBuffer = 122;
 
     private readonly SandboxRuntimeCoordinator _runtime;
     private readonly GuestControlClient _guestControl;
@@ -155,7 +164,11 @@ internal sealed partial class GuestSessionPrimer
                     }
 
                     // Confirm UserMgrSvc/WTS registered the interactive session before proceeding to WinGet.
-                    if (await ConfirmInteractiveSessionAsync(_guestControl, session.RuntimeVmId, scopeToken).ConfigureAwait(false))
+                    if (await ConfirmInteractiveSessionAsync(
+                            _guestControl,
+                            session.RuntimeVmId,
+                            requireDisconnected: false,
+                            scopeToken).ConfigureAwait(false))
                     {
                         return;
                     }
@@ -271,8 +284,13 @@ internal sealed partial class GuestSessionPrimer
                 return new StandalonePrimeResult(Primed: false, PrimedByUserSid: null, ExposedToUser: exposedToUser);
             }
 
-            // Confirm via the caller-supplied GuestControlClient (which holds the VM's K_vm).
-            if (await ConfirmInteractiveSessionAsync(guestControl, runtimeVmId, cancellationToken).ConfigureAwait(false))
+            // Confirm via the caller-supplied GuestControlClient (which holds the VM's K_vm) that
+            // Session 1 is logged on AND has completed transition to WTSDisconnected.
+            if (await ConfirmInteractiveSessionAsync(
+                    guestControl,
+                    runtimeVmId,
+                    requireDisconnected: true,
+                    cancellationToken).ConfigureAwait(false))
             {
                 return new StandalonePrimeResult(
                     Primed: true,
@@ -283,7 +301,7 @@ internal sealed partial class GuestSessionPrimer
             if (_logger.IsEnabled(LogLevel.Warning))
             {
                 _logger.LogWarning(
-                    "Standalone guest session prime logon completed for '{SandboxId}', but GuestAgent did not confirm an interactive session within 5 seconds.",
+                    "Standalone guest session prime logon completed for '{SandboxId}', but GuestAgent did not confirm a disconnected interactive session within 5 seconds.",
                     sandboxId);
             }
 
@@ -325,9 +343,10 @@ internal sealed partial class GuestSessionPrimer
             : null;
     }
 
-    private static async Task<bool> ConfirmInteractiveSessionAsync(
+    internal static async Task<bool> ConfirmInteractiveSessionAsync(
         GuestControlClient guestControl,
         Guid runtimeVmId,
+        bool requireDisconnected,
         CancellationToken cancellationToken)
     {
         long confirmStart = Stopwatch.GetTimestamp();
@@ -339,9 +358,15 @@ internal sealed partial class GuestSessionPrimer
 
             // Gate strictly on Ready == true so transient Ping timeouts (default struct with
             // Ready=false, HasInteractiveUserSession=null) never trigger a false-positive pass.
+            // When requireDisconnected is true (standalone Warm Standby / Template priming),
+            // wait until WTS has completed transition to WTSDisconnected (still tolerating null
+            // from older pre-hot-update GuestAgents).
             if (confirmIdentity.Ready
                 && (confirmIdentity.HasInteractiveUserSession == true
-                    || confirmIdentity.HasInteractiveUserSession is null))
+                    || confirmIdentity.HasInteractiveUserSession is null)
+                && (!requireDisconnected
+                    || confirmIdentity.InteractiveSessionDisconnected == true
+                    || confirmIdentity.InteractiveSessionDisconnected is null))
             {
                 return true;
             }
@@ -526,8 +551,10 @@ internal sealed partial class GuestSessionPrimer
             firstPipeInstance: true);
 
         int helperPid = 0;
+        int workerPid = 0;
         bool tunnelAllowed = false;
         bool exposedToUser = false;
+        bool waitGracefulHelperExit = false;
         using var jobTracker = new ProcessTreeJobTracker(killOnClose: true);
         SafeKernelHandle? processHandle = null;
         SafeKernelHandle? threadHandle = null;
@@ -546,19 +573,6 @@ internal sealed partial class GuestSessionPrimer
             jobTracker.AssignProcessHandle(processHandle);
 
             long childCreationTicks = TryReadProcessCreationTimeTicks(processHandle);
-            tunnelAllowed = rdpTunnel.AllowProcessId(helperPid, allowedUserSid: targetUserSid.Value);
-            if (!tunnelAllowed)
-            {
-                return (new GuestSessionPrimeResult(
-                    Success: false,
-                    ErrorMessage: string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"Unable to register prime helper PID {helperPid} with loopback RDP tunnel.")), helperPid, false);
-            }
-
-            // Once the user-owned helper PID is authorized on the RDP tunnel and resumed, the VM
-            // is considered exposed to targetUserSid even if a later timeout or I/O error occurs.
-            exposedToUser = true;
             if (ResumeThread(threadHandle) == uint.MaxValue)
             {
                 int resumeErr = Marshal.GetLastPInvokeError();
@@ -576,6 +590,69 @@ internal sealed partial class GuestSessionPrimer
                 processHandle,
                 cancellationToken).ConfigureAwait(false);
 
+            GuestSessionPrimeBootstrap? bootstrap;
+            using (var bootstrapCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+            {
+                bootstrapCts.CancelAfter(s_bootstrapTimeout);
+                bootstrap = await IpcFraming.ReceiveAsync(
+                    pipe,
+                    SandvisorIpcJsonContext.Default.GuestSessionPrimeBootstrap,
+                    bootstrapCts.Token).ConfigureAwait(false);
+            }
+
+            if (bootstrap is null)
+            {
+                return (new GuestSessionPrimeResult(
+                    Success: false,
+                    ErrorMessage: "Prime helper closed the control pipe before reporting its hidden-desktop worker."), 0, false);
+            }
+
+            if (!string.IsNullOrWhiteSpace(bootstrap.ErrorMessage))
+            {
+                waitGracefulHelperExit = true;
+                return (new GuestSessionPrimeResult(
+                    Success: false,
+                    ErrorMessage: bootstrap.ErrorMessage), 0, false);
+            }
+
+            if (!TryVerifyPrimeWorkerProcess(
+                    workerPid: bootstrap.WorkerProcessId,
+                    expectedWorkerCreationTicks: bootstrap.WorkerCreationTimeUtcTicks,
+                    expectedParentPid: helperPid,
+                    parentProcessHandle: processHandle,
+                    expectedUserSid: targetUserSid.Value,
+                    expectedAppPath: appPath,
+                    requiredJobHandle: jobTracker.JobHandle,
+                    out SafeKernelHandle? verifiedWorkerHandle,
+                    out string? verifyFailure))
+            {
+                return (new GuestSessionPrimeResult(
+                    Success: false,
+                    ErrorMessage: verifyFailure ?? "Failed to verify hidden-desktop prime worker process."), 0, false);
+            }
+
+            // Keep verifiedWorkerHandle open across AllowProcessId so the kernel pins the exact
+            // EPROCESS to workerPid and prevents PID reuse between verification and allowlisting.
+            using (verifiedWorkerHandle)
+            {
+                workerPid = bootstrap.WorkerProcessId;
+                tunnelAllowed = rdpTunnel.AllowProcessId(workerPid, allowedUserSid: targetUserSid.Value);
+            }
+
+            if (!tunnelAllowed)
+            {
+                return (new GuestSessionPrimeResult(
+                    Success: false,
+                    ErrorMessage: string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Unable to register hidden-desktop prime worker PID {workerPid} with loopback RDP tunnel.")), workerPid, false);
+            }
+
+            // Once the verified hidden-desktop worker PID is authorized on the RDP tunnel and the
+            // request is dispatched (causing the coordinator to resume the worker), the VM is
+            // considered exposed to targetUserSid even if a later timeout or I/O error occurs.
+            exposedToUser = true;
+
             int clampedTimeoutMs = Math.Clamp(timeoutMs, 10_000, 120_000);
             int clampedSettleMs = Math.Clamp(postLoginSettleMs, 250, 10_000);
             var primeRequest = new GuestSessionPrimeRequest(
@@ -585,7 +662,8 @@ internal sealed partial class GuestSessionPrimer
                 ProtectedPasswordBase64: protectedPasswordBase64,
                 TimeoutMs: clampedTimeoutMs,
                 UseRailMode: useRailMode,
-                PostLoginSettleMs: clampedSettleMs);
+                PostLoginSettleMs: clampedSettleMs,
+                RailReadyDisconnectDelayMs: useRailMode ? DefaultRailReadyDisconnectDelayMs : null);
 
             using var resultCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             resultCts.CancelAfter(TimeSpan.FromMilliseconds(clampedTimeoutMs + clampedSettleMs + ResultTimeoutHeadroomMs));
@@ -605,28 +683,44 @@ internal sealed partial class GuestSessionPrimer
             {
                 return (new GuestSessionPrimeResult(
                     Success: false,
-                    ErrorMessage: "Prime helper closed the control pipe without returning a result."), helperPid, exposedToUser);
+                    ErrorMessage: "Prime helper closed the control pipe without returning a result."), workerPid, exposedToUser);
             }
 
-            return (result, helperPid, exposedToUser);
+            waitGracefulHelperExit = true;
+            return (result, workerPid, exposedToUser);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             return (new GuestSessionPrimeResult(
                 Success: false,
-                ErrorMessage: "Timed out waiting for hidden RDP session prime helper."), helperPid, exposedToUser);
+                ErrorMessage: "Timed out waiting for hidden RDP session prime helper."), workerPid, exposedToUser);
         }
         catch (Exception ex) when (ex is IOException or Win32Exception or UnauthorizedAccessException)
         {
             return (new GuestSessionPrimeResult(
                 Success: false,
-                ErrorMessage: ex.Message), helperPid, exposedToUser);
+                ErrorMessage: ex.Message), workerPid, exposedToUser);
         }
         finally
         {
-            if (tunnelAllowed && helperPid > 0)
+            if (tunnelAllowed && workerPid > 0)
             {
-                _ = rdpTunnel.RevokeProcessId(helperPid);
+                _ = rdpTunnel.RevokeProcessId(workerPid);
+            }
+
+            if (waitGracefulHelperExit
+                && processHandle is not null
+                && !processHandle.IsInvalid
+                && !processHandle.IsClosed)
+            {
+                try
+                {
+                    using var exitWaitCts = new CancellationTokenSource(s_helperGracefulExitTimeout);
+                    await WaitForKernelHandleExitAsync(processHandle, exitWaitCts.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or Win32Exception or ObjectDisposedException)
+                {
+                }
             }
 
             if (threadHandle is not null)
@@ -1455,6 +1549,218 @@ internal sealed partial class GuestSessionPrimer
         }
     }
 
+    internal static unsafe bool TryVerifyPrimeWorkerProcess(
+        int workerPid,
+        long expectedWorkerCreationTicks,
+        int expectedParentPid,
+        SafeKernelHandle parentProcessHandle,
+        string expectedUserSid,
+        string expectedAppPath,
+        SafeKernelHandle? requiredJobHandle,
+        out SafeKernelHandle? verifiedWorkerHandle,
+        out string? failureReason)
+    {
+        verifiedWorkerHandle = null;
+        failureReason = null;
+        if (workerPid <= 0
+            || expectedParentPid <= 0
+            || workerPid == expectedParentPid
+            || expectedWorkerCreationTicks <= 0
+            || parentProcessHandle is null
+            || parentProcessHandle.IsInvalid
+            || parentProcessHandle.IsClosed
+            || string.IsNullOrWhiteSpace(expectedUserSid)
+            || string.IsNullOrWhiteSpace(expectedAppPath))
+        {
+            failureReason = "Invalid hidden-desktop prime worker bootstrap parameters.";
+            return false;
+        }
+
+        SafeKernelHandle? workerHandle = OpenProcess(
+            ProcessQueryLimitedInformation,
+            bInheritHandle: false,
+            (uint)workerPid);
+        try
+        {
+            if (workerHandle.IsInvalid)
+            {
+                int openErr = Marshal.GetLastPInvokeError();
+                failureReason = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"OpenProcess failed for hidden-desktop prime worker PID {workerPid} (Win32 error {openErr}).");
+                return false;
+            }
+
+            if (!GetExitCodeProcess(workerHandle, out uint exitCode) || exitCode != StillActiveExitCode)
+            {
+                failureReason = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Hidden-desktop prime worker PID {workerPid} is not active.");
+                return false;
+            }
+
+            if (requiredJobHandle is not null)
+            {
+                if (requiredJobHandle.IsInvalid
+                    || requiredJobHandle.IsClosed
+                    || !IsProcessInJob(workerHandle, requiredJobHandle, out bool inRequiredJob)
+                    || !inRequiredJob)
+                {
+                    failureReason = string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Hidden-desktop prime worker PID {workerPid} is not a member of the coordinator job object.");
+                    return false;
+                }
+            }
+
+            long observedCreationTicks = TryReadProcessCreationTimeTicks(workerHandle);
+            if (observedCreationTicks <= 0 || observedCreationTicks != expectedWorkerCreationTicks)
+            {
+                failureReason = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Hidden-desktop prime worker PID {workerPid} creation timestamp mismatch.");
+                return false;
+            }
+
+            ProcessBasicInformation basicInfo = default;
+            int ntStatus = NtQueryInformationProcess(
+                workerHandle,
+                ProcessBasicInformationClass,
+                &basicInfo,
+                (uint)sizeof(ProcessBasicInformation),
+                out _);
+            if (ntStatus != 0
+                || basicInfo.UniqueProcessId != (nuint)workerPid
+                || basicInfo.InheritedFromUniqueProcessId != (nuint)expectedParentPid)
+            {
+                failureReason = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Hidden-desktop prime worker PID {workerPid} is not a verified child of coordinator PID {expectedParentPid}.");
+                return false;
+            }
+
+            if (!ProcessIdToSessionId((uint)workerPid, out uint workerSessionId)
+                || !ProcessIdToSessionId((uint)expectedParentPid, out uint parentSessionId)
+                || workerSessionId == 0
+                || workerSessionId != parentSessionId)
+            {
+                failureReason = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Hidden-desktop prime worker PID {workerPid} session mismatch.");
+                return false;
+            }
+
+            if (!OpenProcessTokenHandle(workerHandle, TokenQuery, out SafeKernelHandle workerToken)
+                || workerToken.IsInvalid)
+            {
+                workerToken.Dispose();
+                failureReason = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"OpenProcessToken failed for hidden-desktop prime worker PID {workerPid}.");
+                return false;
+            }
+
+            using (workerToken)
+            {
+                if (!TryExtractTokenUserSid(workerToken, out string? actualWorkerSid)
+                    || !string.Equals(actualWorkerSid, expectedUserSid.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    failureReason = string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Hidden-desktop prime worker PID {workerPid} SID does not match authorized user SID.");
+                    return false;
+                }
+
+                if (!OpenProcessTokenHandle(parentProcessHandle, TokenQuery, out SafeKernelHandle parentToken)
+                    || parentToken.IsInvalid)
+                {
+                    parentToken.Dispose();
+                    failureReason = string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"OpenProcessToken failed for coordinator PID {expectedParentPid}.");
+                    return false;
+                }
+
+                using (parentToken)
+                {
+                    if (IsTokenElevated(workerToken) != IsTokenElevated(parentToken))
+                    {
+                        failureReason = string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"Hidden-desktop prime worker PID {workerPid} elevation level does not match coordinator PID {expectedParentPid}.");
+                        return false;
+                    }
+                }
+            }
+
+            string? actualImagePath = TryQueryFullProcessImageName(workerHandle);
+            if (string.IsNullOrWhiteSpace(actualImagePath))
+            {
+                failureReason = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"QueryFullProcessImageNameW failed for hidden-desktop prime worker PID {workerPid}.");
+                return false;
+            }
+
+            string normalizedActual;
+            string normalizedExpected;
+            try
+            {
+                normalizedActual = Path.GetFullPath(actualImagePath);
+                normalizedExpected = Path.GetFullPath(expectedAppPath);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                failureReason = $"Invalid image path while verifying hidden-desktop prime worker PID {workerPid}: {ex.Message}";
+                return false;
+            }
+
+            if (!string.Equals(normalizedActual, normalizedExpected, StringComparison.OrdinalIgnoreCase))
+            {
+                failureReason = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Hidden-desktop prime worker PID {workerPid} image path does not match verified Sandvisor.App.exe.");
+                return false;
+            }
+
+            // Transfer open handle ownership to caller so the PID stays pinned until allowlisted.
+            verifiedWorkerHandle = workerHandle;
+            workerHandle = null;
+            return true;
+        }
+        finally
+        {
+            workerHandle?.Dispose();
+        }
+    }
+
+    private static unsafe string? TryQueryFullProcessImageName(SafeKernelHandle processHandle)
+    {
+        int capacity = 512;
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            char[] buffer = new char[capacity];
+            uint length = (uint)buffer.Length;
+            fixed (char* bufPtr = buffer)
+            {
+                if (QueryFullProcessImageNameW(processHandle, 0u, bufPtr, ref length))
+                {
+                    return length > 0 ? new string(bufPtr, 0, checked((int)length)) : null;
+                }
+            }
+
+            int err = Marshal.GetLastPInvokeError();
+            if (err != ErrorInsufficientBuffer || capacity >= 32_768)
+            {
+                return null;
+            }
+
+            capacity *= 2;
+        }
+
+        return null;
+    }
+
     internal static long TryReadProcessCreationTimeTicks(SafeKernelHandle processHandle)
     {
         if (GetProcessTimes(processHandle, out NativeFileTime creationTime, out _, out _, out _))
@@ -1578,6 +1884,17 @@ internal sealed partial class GuestSessionPrimer
         public uint DwHighDateTime;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessBasicInformation
+    {
+        public int ExitStatus;
+        public nint PebBaseAddress;
+        public nuint AffinityMask;
+        public int BasePriority;
+        public nuint UniqueProcessId;
+        public nuint InheritedFromUniqueProcessId;
+    }
+
     [LibraryImport("wtsapi32.dll", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -1604,6 +1921,54 @@ internal sealed partial class GuestSessionPrimer
         nint processHandle,
         uint desiredAccess,
         out SafeKernelHandle tokenHandle);
+
+    [LibraryImport("advapi32.dll", EntryPoint = "OpenProcessToken", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool OpenProcessTokenHandle(
+        SafeKernelHandle processHandle,
+        uint desiredAccess,
+        out SafeKernelHandle tokenHandle);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial SafeKernelHandle OpenProcess(
+        uint dwDesiredAccess,
+        [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle,
+        uint dwProcessId);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetExitCodeProcess(
+        SafeKernelHandle hProcess,
+        out uint lpExitCode);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool IsProcessInJob(
+        SafeKernelHandle processHandle,
+        SafeKernelHandle jobHandle,
+        [MarshalAs(UnmanagedType.Bool)] out bool result);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static unsafe partial bool QueryFullProcessImageNameW(
+        SafeKernelHandle hProcess,
+        uint dwFlags,
+        char* lpExeName,
+        ref uint lpdwSize);
+
+    [LibraryImport("ntdll.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static unsafe partial int NtQueryInformationProcess(
+        SafeKernelHandle processHandle,
+        int processInformationClass,
+        void* processInformation,
+        uint processInformationLength,
+        out uint returnLength);
 
     [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

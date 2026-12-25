@@ -9344,6 +9344,39 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             callerSid: UserASid,
             cancellationToken: ct);
         Assert.Null(taintedUserAMiss);
+
+        // 6. Post-prime disconnect settle MUST respect the non-abortable floor even when an adopter
+        //    is already attached, while still skipping the abortable remainder for fast handoff.
+        using var settleCts = new CancellationTokenSource();
+        var inFlightWithAdopter = new WarmStandbyPool.InFlightReplenish(
+            generation: 1,
+            templateId: templateRecord.Id,
+            templateVhdxPath: templateRecord.VhdxPath,
+            networkMode: NetworkIsolationMode.AirGapped,
+            gpuMode: GpuMode.Disabled,
+            gpuDriverCacheHash: null,
+            processorCount: 4,
+            memoryLimitMb: 4096,
+            cts: settleCts);
+        var adopterReq = new WarmStandbyPool.AdoptionRequest(
+            templateRecord.Id,
+            NetworkIsolationMode.AirGapped,
+            GpuMode.Disabled,
+            processorCount: 4,
+            memoryLimitMb: 4096,
+            expectedGpuDriverCacheHash: null,
+            callerSid: UserASid);
+        Assert.True(inFlightWithAdopter.TryAttachAdopter(adopterReq));
+
+        long floorStart = Stopwatch.GetTimestamp();
+        await WarmStandbyPool.WaitPostPrimeDisconnectSettleAsync(
+            inFlightWithAdopter,
+            nonAbortableFloor: TimeSpan.FromMilliseconds(200),
+            totalSettleDelay: TimeSpan.FromMilliseconds(1500),
+            ct);
+        TimeSpan floorElapsed = Stopwatch.GetElapsedTime(floorStart);
+        Assert.True(floorElapsed >= TimeSpan.FromMilliseconds(170), $"Expected non-abortable floor >=170ms, got {floorElapsed.TotalMilliseconds:F0}ms.");
+        Assert.True(floorElapsed < TimeSpan.FromMilliseconds(900), $"Expected abortable remainder skipped (<900ms), got {floorElapsed.TotalMilliseconds:F0}ms.");
     }
 
     [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "StageTemplateGuestEnvironmentToRootAsync")]
