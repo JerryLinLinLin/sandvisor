@@ -113,8 +113,7 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
         {
             lock (_buildStateLock)
             {
-                return _startingManualBuild
-                    || (_activeBuildTask is not null && !_activeBuildTask.IsCompleted);
+                return HasActiveBuildUnlocked();
             }
         }
     }
@@ -159,11 +158,16 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
         }
     }
 
+    private bool HasActiveBuildUnlocked()
+    {
+        return _startingManualBuild
+            || _activeOperationId is not null
+            || (_activeBuildTask is not null && !_activeBuildTask.IsCompleted);
+    }
+
     private bool IsBuildingOnBaseImageUnlocked(string trimmedBaseImageId)
     {
-        bool active = _startingManualBuild
-            || (_activeBuildTask is not null && !_activeBuildTask.IsCompleted);
-        return active
+        return HasActiveBuildUnlocked()
             && string.Equals(_activeBaseImageId, trimmedBaseImageId, StringComparison.OrdinalIgnoreCase);
     }
 
@@ -405,8 +409,7 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-            if (_startingManualBuild
-                || (_activeBuildTask is not null && !_activeBuildTask.IsCompleted))
+            if (HasActiveBuildUnlocked())
             {
                 return new IpcResponse(
                     requestId,
@@ -529,7 +532,7 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                 lock (_buildStateLock)
                 {
                     _startingManualBuild = false;
-                    if (_activeBuildTask is null || _activeBuildTask.IsCompleted)
+                    if (_activeOperationId is null && (_activeBuildTask is null || _activeBuildTask.IsCompleted))
                     {
                         _activeBaseImageId = null;
                     }
@@ -753,9 +756,7 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
         void ReportProgress(
             string stageKey,
             int percent,
-            IReadOnlyList<string>? stageArgs = null,
-            bool isCompleted = false,
-            string? error = null)
+            IReadOnlyList<string>? stageArgs = null)
         {
             string stage = SandvisorLocalizer.FormatOrFallback(stageKey, stageArgs, stageKey);
             IReadOnlyList<BuildStepProgress> snapshot;
@@ -776,8 +777,8 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                     OperationId: operationId,
                     Stage: stage,
                     PercentComplete: percent,
-                    IsCompleted: isCompleted,
-                    ErrorMessage: error,
+                    IsCompleted: false,
+                    ErrorMessage: null,
                     StageKey: stageKey,
                     StageArgs: stageArgs,
                     CompletedSteps: snapshot,
@@ -785,41 +786,20 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                     TargetId: templateId);
             }
 
-            if (isCompleted)
-            {
-                bool succeeded = string.IsNullOrWhiteSpace(error);
-                string titleKey = succeeded ? "Activity.TemplateBuildReady" : "Activity.TemplateBuildFailed";
-                string completedTrace = succeeded
-                    ? string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"operationId={operationId}\ntemplateId={templateId}\nbaseImageId={baseImage.Id}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(templateVhdxPath)}\nvhdx={templateVhdxPath}")
-                    : string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"operationId={operationId}\ntemplateId={templateId}\nbaseImageId={baseImage.Id}\nerror={error}");
-                _activityLog?.CompleteOperation(
-                    buildActivityId,
-                    succeeded ? ActivitySeverity.Success : ActivitySeverity.Error,
-                    SandvisorLocalizer.Format(titleKey, templateName),
-                    succeeded ? stage : error,
-                    titleKey: titleKey,
-                    titleArgs: [templateName],
-                    detailKey: succeeded ? stageKey : null,
-                    detailArgs: succeeded ? stageArgs : null,
-                    diagnosticTrace: completedTrace);
-            }
-            else
-            {
-                string pctText = percent.ToString(CultureInfo.InvariantCulture);
-                _activityLog?.UpdateOperationProgress(
-                    buildActivityId,
-                    SandvisorLocalizer.Format("Activity.TemplateBuildProgress", templateName, pctText),
-                    stage,
-                    titleKey: "Activity.TemplateBuildProgress",
-                    titleArgs: [templateName, pctText],
-                    detailKey: stageKey,
-                    detailArgs: stageArgs);
-            }
+            string pctText = percent.ToString(CultureInfo.InvariantCulture);
+            _activityLog?.UpdateOperationProgress(
+                buildActivityId,
+                SandvisorLocalizer.Format("Activity.TemplateBuildProgress", templateName, pctText),
+                stage,
+                titleKey: "Activity.TemplateBuildProgress",
+                titleArgs: [templateName, pctText],
+                detailKey: stageKey,
+                detailArgs: stageArgs);
         }
+
+        string? terminalStageKey = null;
+        string? terminalError = null;
+        SoftwareTemplateRecord? builtTemplate = null;
 
         try
         {
@@ -906,15 +886,11 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
 
             await EnsureDefaultTemplateSettingAsync(template.Id, cancellationToken).ConfigureAwait(false);
 
-            lock (_buildStateLock)
-            {
-                _lastBuiltTemplate = template;
-            }
-
             AddCompletedStep("TemplateStep.Ready");
-            ReportProgress("TemplateStep.Ready", 100, isCompleted: true);
             LogTemplateBuilt(_logger, template.Id, baseImage.Id, template.IsSealedReadOnly);
             InvokeTemplateSealedCallbackBestEffort(template);
+            builtTemplate = template;
+            terminalStageKey = "TemplateStep.Ready";
         }
         catch (OperationCanceledException)
         {
@@ -927,8 +903,8 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                     _logger);
             }
 
-            string canceledText = SandvisorLocalizer.Get("BuildStep.Canceled");
-            ReportProgress("BuildStep.Canceled", 100, isCompleted: true, error: canceledText);
+            terminalStageKey = "BuildStep.Canceled";
+            terminalError = SandvisorLocalizer.Get("BuildStep.Canceled");
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -941,18 +917,91 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
             }
 
             LogTemplateBuildFailed(_logger, operationId, templateName, ex);
-            ReportProgress("BuildStep.Failed", 100, isCompleted: true, error: ex.Message);
+            terminalStageKey = "BuildStep.Failed";
+            terminalError = ex.Message;
         }
         finally
         {
-            HostEnvironmentService.TryDeleteDirectoryBestEffort(workDir, _logger);
-            lock (_buildStateLock)
+            BuildProgressInfo? terminalProgress = null;
+            CancellationTokenSource? ctsToDispose = null;
+            try
             {
-                if (string.Equals(_activeOperationId, operationId, StringComparison.Ordinal))
+                HostEnvironmentService.TryDeleteDirectoryBestEffort(workDir, _logger);
+
+                if (terminalStageKey is not null)
                 {
-                    _activeOperationId = null;
-                    _activeBaseImageId = null;
+                    string terminalStage = SandvisorLocalizer.FormatOrFallback(terminalStageKey, null, terminalStageKey);
+                    IReadOnlyList<BuildStepProgress> finalSteps;
+                    lock (stepsLock)
+                    {
+                        finalSteps = [.. completedSteps];
+                    }
+
+                    terminalProgress = new BuildProgressInfo(
+                        OperationId: operationId,
+                        Stage: terminalStage,
+                        PercentComplete: 100,
+                        IsCompleted: true,
+                        ErrorMessage: terminalError,
+                        StageKey: terminalStageKey,
+                        StageArgs: null,
+                        CompletedSteps: finalSteps,
+                        TargetName: templateName,
+                        TargetId: templateId);
+
+                    bool succeeded = string.IsNullOrWhiteSpace(terminalError);
+                    string titleKey = succeeded ? "Activity.TemplateBuildReady" : "Activity.TemplateBuildFailed";
+                    string completedTrace = succeeded
+                        ? string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"operationId={operationId}\ntemplateId={templateId}\nbaseImageId={baseImage.Id}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(templateVhdxPath)}\nvhdx={templateVhdxPath}")
+                        : string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"operationId={operationId}\ntemplateId={templateId}\nbaseImageId={baseImage.Id}\nerror={terminalError}");
+                    _activityLog?.CompleteOperation(
+                        buildActivityId,
+                        succeeded ? ActivitySeverity.Success : ActivitySeverity.Error,
+                        SandvisorLocalizer.Format(titleKey, templateName),
+                        succeeded ? terminalStage : terminalError,
+                        titleKey: titleKey,
+                        titleArgs: [templateName],
+                        detailKey: succeeded ? terminalStageKey : null,
+                        detailArgs: null,
+                        diagnosticTrace: completedTrace);
                 }
+            }
+            finally
+            {
+                // Atomically publish terminal completion and release active-build ownership
+                // so a caller polling GetTemplateBuildProgress can immediately start another build
+                // without racing post-completion cleanup or async Task state transition.
+                lock (_buildStateLock)
+                {
+                    if (terminalProgress is not null)
+                    {
+                        if (builtTemplate is not null)
+                        {
+                            _lastBuiltTemplate = builtTemplate;
+                        }
+
+                        if (!(_latestBuildProgress is { IsCompleted: true } existing
+                            && string.Equals(existing.OperationId, operationId, StringComparison.Ordinal)))
+                        {
+                            _latestBuildProgress = terminalProgress;
+                        }
+                    }
+
+                    if (string.Equals(_activeOperationId, operationId, StringComparison.Ordinal))
+                    {
+                        _activeOperationId = null;
+                        _activeBaseImageId = null;
+                        _activeBuildTask = null;
+                        ctsToDispose = _activeBuildCts;
+                        _activeBuildCts = null;
+                    }
+                }
+
+                ctsToDispose?.Dispose();
             }
         }
     }

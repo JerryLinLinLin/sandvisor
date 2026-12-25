@@ -5896,6 +5896,8 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         var sealedCallbacks = new ConcurrentQueue<SoftwareTemplateRecord>();
         TaskCompletionSource<SoftwareTemplateRecord> nextSealTcs =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var allowFirstCallbackExit = new ManualResetEventSlim(initialState: false);
+        int callbackCount = 0;
 
         await using var provisioningService = new TemplateProvisioningService(
             _configStore,
@@ -5911,18 +5913,14 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             {
                 sealedCallbacks.Enqueue(sealedTemplate);
                 Volatile.Read(ref nextSealTcs).TrySetResult(sealedTemplate);
+                if (Interlocked.Increment(ref callbackCount) == 1)
+                {
+                    allowFirstCallbackExit.Wait(ct);
+                }
             });
 
-        async Task<SoftwareTemplateRecord> CreateAndAwaitTemplateAsync(string name)
+        async Task<SoftwareTemplateRecord> WaitForTemplateCompletionAsync(string name, string operationId)
         {
-            IpcResponse startResp = await provisioningService.HandleCreateTemplateAsync(
-                Guid.NewGuid().ToString("N"),
-                new CreateTemplateRequest(name, "Auto-seal integration test", baseImage.Id),
-                ct);
-            Assert.True(startResp.Success, startResp.ErrorMessage);
-            Assert.NotNull(startResp.TemplateBuildProgress);
-            string operationId = startResp.TemplateBuildProgress.OperationId;
-
             DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(15);
             while (DateTimeOffset.UtcNow < deadline)
             {
@@ -5949,25 +5947,69 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             throw new UnreachableException();
         }
 
-        // 1. First template auto-seals read-only, sets DefaultTemplateId from null, and invokes onTemplateSealed.
-        SoftwareTemplateRecord firstTemplate = await CreateAndAwaitTemplateAsync("Auto-Sealed First");
-        SoftwareTemplateRecord firstCallbackTemplate = await nextSealTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        // 1. First template auto-seals read-only, sets DefaultTemplateId from null, and invokes onTemplateSealed
+        //    BEFORE publishing IsCompleted=true and releasing active-build ownership atomically.
+        SoftwareTemplateRecord firstTemplate;
+        SoftwareTemplateRecord firstCallbackTemplate;
+        try
+        {
+            IpcResponse firstStartResp = await provisioningService.HandleCreateTemplateAsync(
+                Guid.NewGuid().ToString("N"),
+                new CreateTemplateRequest("Auto-Sealed First", "Auto-seal integration test", baseImage.Id),
+                ct);
+            Assert.True(firstStartResp.Success, firstStartResp.ErrorMessage);
+            Assert.NotNull(firstStartResp.TemplateBuildProgress);
+            string firstOpId = firstStartResp.TemplateBuildProgress.OperationId;
+
+            firstCallbackTemplate = await nextSealTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            // While post-seal callback/cleanup is still running, progress must NOT report IsCompleted=true yet.
+            IpcResponse midCallbackProgress = await provisioningService.HandleGetTemplateBuildProgressAsync(
+                Guid.NewGuid().ToString("N"),
+                ct);
+            Assert.True(midCallbackProgress.Success, midCallbackProgress.ErrorMessage);
+            Assert.NotNull(midCallbackProgress.TemplateBuildProgress);
+            Assert.Equal(firstOpId, midCallbackProgress.TemplateBuildProgress.OperationId);
+            Assert.False(midCallbackProgress.TemplateBuildProgress.IsCompleted);
+            Assert.True(provisioningService.IsBuildRunning);
+            Assert.True(provisioningService.IsBuildingOnBaseImage(baseImage.Id));
+
+            allowFirstCallbackExit.Set();
+            firstTemplate = await WaitForTemplateCompletionAsync("Auto-Sealed First", firstOpId);
+        }
+        finally
+        {
+            allowFirstCallbackExit.Set();
+        }
+
+        // The instant IsCompleted=true is observed, active-build ownership must already be released
+        // so an immediate back-to-back CreateTemplate cannot race ServiceErr.TemplateBuildAlreadyRunning.
+        Assert.False(provisioningService.IsBuildRunning);
+        Assert.False(provisioningService.IsBuildingOnBaseImage(baseImage.Id));
+
+        // 2. Immediately start second template right after first completion; also auto-seals and keeps DefaultTemplateId pinned.
+        var secondSealTcs = new TaskCompletionSource<SoftwareTemplateRecord>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Volatile.Write(ref nextSealTcs, secondSealTcs);
+
+        IpcResponse secondStartResp = await provisioningService.HandleCreateTemplateAsync(
+            Guid.NewGuid().ToString("N"),
+            new CreateTemplateRequest("Auto-Sealed Second", "Auto-seal integration test", baseImage.Id),
+            ct);
+        Assert.True(secondStartResp.Success, secondStartResp.ErrorMessage);
+        Assert.NotNull(secondStartResp.TemplateBuildProgress);
+        SoftwareTemplateRecord secondTemplate = await WaitForTemplateCompletionAsync(
+            "Auto-Sealed Second",
+            secondStartResp.TemplateBuildProgress.OperationId);
+        SoftwareTemplateRecord secondCallbackTemplate = await secondSealTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        Assert.False(provisioningService.IsBuildRunning);
+        Assert.False(provisioningService.IsBuildingOnBaseImage(baseImage.Id));
 
         Assert.True(firstTemplate.IsSealedReadOnly);
         Assert.True(File.Exists(firstTemplate.VhdxPath));
         Assert.True((File.GetAttributes(firstTemplate.VhdxPath) & FileAttributes.ReadOnly) != 0);
         Assert.Equal(firstTemplate.Id, firstCallbackTemplate.Id);
         Assert.True(firstCallbackTemplate.IsSealedReadOnly);
-
-        SandvisorStateDocument stateAfterFirst = await _configStore.ReloadAsync(ct);
-        Assert.Equal(firstTemplate.Id, stateAfterFirst.Settings.DefaultTemplateId);
-
-        // 2. Second template also auto-seals and fires onTemplateSealed, while keeping DefaultTemplateId pinned to first.
-        var secondSealTcs = new TaskCompletionSource<SoftwareTemplateRecord>(TaskCreationOptions.RunContinuationsAsynchronously);
-        Volatile.Write(ref nextSealTcs, secondSealTcs);
-
-        SoftwareTemplateRecord secondTemplate = await CreateAndAwaitTemplateAsync("Auto-Sealed Second");
-        SoftwareTemplateRecord secondCallbackTemplate = await secondSealTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
 
         Assert.True(secondTemplate.IsSealedReadOnly);
         Assert.True((File.GetAttributes(secondTemplate.VhdxPath) & FileAttributes.ReadOnly) != 0);
@@ -5976,6 +6018,62 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
 
         SandvisorStateDocument stateAfterSecond = await _configStore.ReloadAsync(ct);
         Assert.Equal(firstTemplate.Id, stateAfterSecond.Settings.DefaultTemplateId);
+
+        // 3. BaseImageProvisioningService also releases active-build ownership atomically on terminal completion
+        //    so a caller polling GetBuildProgress can immediately issue another build without Conflict.
+        string dummyIsoPath = Path.Combine(_tempRoot, "invalid-test.iso");
+        await File.WriteAllBytesAsync(dummyIsoPath, [0x00, 0x01, 0x02, 0x03], ct);
+        var currentCaller = new CallerIdentityInfo(
+            ProcessId: Environment.ProcessId,
+            Sid: PipeSecurityHelper.GetCurrentUserSid(),
+            IsElevatedAdmin: true);
+
+        await using var baseProvisioningService = new BaseImageProvisioningService(
+            _configStore,
+            _vhdxManager,
+            new BaseImageBuilder(_vhdxManager),
+            NullLogger.Instance,
+            orchestratorToken: ct,
+            activityLog: new ActivityLogStore());
+
+        IpcResponse firstBaseStart = await baseProvisioningService.HandleBuildBaseImageAsync(
+            Guid.NewGuid().ToString("N"),
+            new BuildBaseImageRequest(dummyIsoPath, ImageIndex: 1, Name: "First Base Attempt"),
+            currentCaller,
+            ct);
+        Assert.True(firstBaseStart.Success, firstBaseStart.ErrorMessage);
+        Assert.NotNull(firstBaseStart.BuildProgress);
+        string firstBaseOpId = firstBaseStart.BuildProgress.OperationId;
+
+        DateTimeOffset baseDeadline = DateTimeOffset.UtcNow.AddSeconds(15);
+        BuildProgressInfo? completedBaseProgress = null;
+        while (DateTimeOffset.UtcNow < baseDeadline)
+        {
+            IpcResponse baseProgressResp = await baseProvisioningService.HandleGetBuildProgressAsync(
+                Guid.NewGuid().ToString("N"),
+                ct);
+            Assert.True(baseProgressResp.Success, baseProgressResp.ErrorMessage);
+            if (baseProgressResp.BuildProgress is { IsCompleted: true } progress
+                && string.Equals(progress.OperationId, firstBaseOpId, StringComparison.Ordinal))
+            {
+                completedBaseProgress = progress;
+                break;
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(20), ct);
+        }
+
+        Assert.NotNull(completedBaseProgress);
+        Assert.False(string.IsNullOrWhiteSpace(completedBaseProgress.ErrorMessage));
+
+        // Immediate follow-up HandleBuildBaseImageAsync must never fail with ServiceErr.IsoBuildAlreadyRunning.
+        IpcResponse secondBaseStart = await baseProvisioningService.HandleBuildBaseImageAsync(
+            Guid.NewGuid().ToString("N"),
+            new BuildBaseImageRequest(dummyIsoPath, ImageIndex: 1, Name: "Second Base Attempt"),
+            currentCaller,
+            ct);
+        Assert.True(secondBaseStart.Success, secondBaseStart.ErrorMessage);
+        Assert.NotEqual(IpcErrorCodes.Conflict, secondBaseStart.ErrorCode);
     }
 
     public async ValueTask DisposeAsync()
