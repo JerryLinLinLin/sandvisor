@@ -26,6 +26,7 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
 
     private CancellationTokenSource? _activeBuildCts;
     private Task? _activeBuildTask;
+    private string? _activeOperationId;
     private BuildProgressInfo? _latestBuildProgress;
     private BaseImageRecord? _lastBuiltBaseImage;
     private int _disposed;
@@ -59,6 +60,12 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
         }
     }
 
+    private bool HasActiveBuildUnlocked()
+    {
+        return _activeOperationId is not null
+            || (_activeBuildTask is not null && !_activeBuildTask.IsCompleted);
+    }
+
     public async Task<IpcResponse> HandleInspectIsoAsync(
         string requestId,
         string? isoPath,
@@ -77,7 +84,7 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
 
         lock (_buildStateLock)
         {
-            if (_activeBuildTask is { IsCompleted: false })
+            if (HasActiveBuildUnlocked())
             {
                 return new IpcResponse(
                     requestId,
@@ -229,7 +236,7 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
             {
                 ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-                if (_activeBuildTask is not null && !_activeBuildTask.IsCompleted)
+                if (HasActiveBuildUnlocked())
                 {
                     return Task.FromResult(new IpcResponse(
                         requestId,
@@ -241,6 +248,7 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
 
                 _activeBuildCts?.Dispose();
                 _activeBuildCts = CancellationTokenSource.CreateLinkedTokenSource(_orchestratorToken);
+                _activeOperationId = operationId;
                 _latestBuildProgress = initialProgress;
                 _lastBuiltBaseImage = null;
 
@@ -305,6 +313,7 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
             buildTask = _activeBuildTask;
             _activeBuildCts = null;
             _activeBuildTask = null;
+            _activeOperationId = null;
         }
 
         if (buildCts is not null)
@@ -371,23 +380,13 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
         void ReportProgress(
             string stageKey,
             int percent,
-            IReadOnlyList<string>? stageArgs = null,
-            bool isCompleted = false,
-            string? error = null,
-            IReadOnlyList<BuildStepProgress>? completedStepsOverride = null)
+            IReadOnlyList<string>? stageArgs = null)
         {
             string stage = SandvisorLocalizer.FormatOrFallback(stageKey, stageArgs, stageKey);
             IReadOnlyList<BuildStepProgress> snapshot;
-            if (completedStepsOverride is not null)
+            lock (stepsLock)
             {
-                snapshot = [.. completedStepsOverride];
-            }
-            else
-            {
-                lock (stepsLock)
-                {
-                    snapshot = [.. completedSteps];
-                }
+                snapshot = [.. completedSteps];
             }
 
             lock (_buildStateLock)
@@ -402,47 +401,22 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
                     OperationId: operationId,
                     Stage: stage,
                     PercentComplete: percent,
-                    IsCompleted: isCompleted,
-                    ErrorMessage: error,
+                    IsCompleted: false,
+                    ErrorMessage: null,
                     StageKey: stageKey,
                     StageArgs: stageArgs,
                     CompletedSteps: snapshot);
             }
 
-            if (isCompleted)
-            {
-                bool succeeded = string.IsNullOrWhiteSpace(error);
-                string titleKey = succeeded ? "Activity.BuildReady" : "Activity.BuildFailed";
-                string completedTrace = succeeded
-                    ? string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"operationId={operationId}\nimageIndex={buildRequest.ImageIndex}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(outputVhdxPath)}\nvhdx={outputVhdxPath}")
-                    : string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"operationId={operationId}\nimageIndex={buildRequest.ImageIndex}\niso={buildRequest.IsoPath}\nerror={error}");
-                _activityLog?.CompleteOperation(
-                    buildActivityId,
-                    succeeded ? ActivitySeverity.Success : ActivitySeverity.Error,
-                    SandvisorLocalizer.Format(titleKey, buildRequest.Name),
-                    succeeded ? stage : error,
-                    titleKey: titleKey,
-                    titleArgs: [buildRequest.Name],
-                    detailKey: succeeded ? stageKey : null,
-                    detailArgs: succeeded ? stageArgs : null,
-                    diagnosticTrace: completedTrace);
-            }
-            else
-            {
-                string pctText = percent.ToString(CultureInfo.InvariantCulture);
-                _activityLog?.UpdateOperationProgress(
-                    buildActivityId,
-                    SandvisorLocalizer.Format("Activity.BuildProgress", buildRequest.Name, pctText),
-                    stage,
-                    titleKey: "Activity.BuildProgress",
-                    titleArgs: [buildRequest.Name, pctText],
-                    detailKey: stageKey,
-                    detailArgs: stageArgs);
-            }
+            string pctText = percent.ToString(CultureInfo.InvariantCulture);
+            _activityLog?.UpdateOperationProgress(
+                buildActivityId,
+                SandvisorLocalizer.Format("Activity.BuildProgress", buildRequest.Name, pctText),
+                stage,
+                titleKey: "Activity.BuildProgress",
+                titleArgs: [buildRequest.Name, pctText],
+                detailKey: stageKey,
+                detailArgs: stageArgs);
         }
 
         // Pure BaseImage import maps BaseImageBuilder 0..100% into 5..94%, leaving 96..100% for sealing.
@@ -470,9 +444,12 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
             ReportProgress(
                 report.StageKey ?? "BuildStep.Preparing",
                 Math.Clamp(mappedPercent, 5, MaxBaseBuilderPercent),
-                stageArgs: report.StageArgs,
-                isCompleted: false);
+                stageArgs: report.StageArgs);
         });
+
+        string? terminalStageKey = null;
+        string? terminalError = null;
+        BaseImageRecord? builtBaseImage = null;
 
         try
         {
@@ -497,14 +474,10 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
             await _configStore.UpsertBaseImageAsync(baseImage, cancellationToken).ConfigureAwait(false);
             buildPersisted = true;
 
-            lock (_buildStateLock)
-            {
-                _lastBuiltBaseImage = baseImage;
-            }
-
             AddCompletedStep("BuildStep.SealBaseImageDone");
-            ReportProgress("BuildStep.BaseImageReady", 100, isCompleted: true);
             LogBaseImageSealed(_logger, baseImage.Id);
+            builtBaseImage = baseImage;
+            terminalStageKey = "BuildStep.BaseImageReady";
         }
         catch (OperationCanceledException)
         {
@@ -514,8 +487,8 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
                 HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, outputVhdxPath, _logger);
             }
 
-            string canceledText = SandvisorLocalizer.Get("BuildStep.Canceled");
-            ReportProgress("BuildStep.Canceled", 100, isCompleted: true, error: canceledText);
+            terminalStageKey = "BuildStep.Canceled";
+            terminalError = SandvisorLocalizer.Get("BuildStep.Canceled");
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -525,11 +498,89 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
             }
 
             LogBaseImageBuildFailed(_logger, operationId, ex);
-            ReportProgress("BuildStep.Failed", 100, isCompleted: true, error: ex.Message);
+            terminalStageKey = "BuildStep.Failed";
+            terminalError = ex.Message;
         }
         finally
         {
-            HostEnvironmentService.TryDeleteDirectoryBestEffort(workDir, _logger);
+            BuildProgressInfo? terminalProgress = null;
+            CancellationTokenSource? ctsToDispose = null;
+            try
+            {
+                isoHandle.Dispose();
+                HostEnvironmentService.TryDeleteDirectoryBestEffort(workDir, _logger);
+
+                if (terminalStageKey is not null)
+                {
+                    string terminalStage = SandvisorLocalizer.FormatOrFallback(terminalStageKey, null, terminalStageKey);
+                    IReadOnlyList<BuildStepProgress> finalSteps;
+                    lock (stepsLock)
+                    {
+                        finalSteps = [.. completedSteps];
+                    }
+
+                    terminalProgress = new BuildProgressInfo(
+                        OperationId: operationId,
+                        Stage: terminalStage,
+                        PercentComplete: 100,
+                        IsCompleted: true,
+                        ErrorMessage: terminalError,
+                        StageKey: terminalStageKey,
+                        StageArgs: null,
+                        CompletedSteps: finalSteps);
+
+                    bool succeeded = string.IsNullOrWhiteSpace(terminalError);
+                    string titleKey = succeeded ? "Activity.BuildReady" : "Activity.BuildFailed";
+                    string completedTrace = succeeded
+                        ? string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"operationId={operationId}\nimageIndex={buildRequest.ImageIndex}\ndiskSize={HostEnvironmentService.FormatFileSizeForTrace(outputVhdxPath)}\nvhdx={outputVhdxPath}")
+                        : string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"operationId={operationId}\nimageIndex={buildRequest.ImageIndex}\niso={buildRequest.IsoPath}\nerror={terminalError}");
+                    _activityLog?.CompleteOperation(
+                        buildActivityId,
+                        succeeded ? ActivitySeverity.Success : ActivitySeverity.Error,
+                        SandvisorLocalizer.Format(titleKey, buildRequest.Name),
+                        succeeded ? terminalStage : terminalError,
+                        titleKey: titleKey,
+                        titleArgs: [buildRequest.Name],
+                        detailKey: succeeded ? terminalStageKey : null,
+                        detailArgs: null,
+                        diagnosticTrace: completedTrace);
+                }
+            }
+            finally
+            {
+                // Atomically publish terminal completion and release active-build ownership
+                // so a caller polling GetBuildProgress can immediately inspect or start another build.
+                lock (_buildStateLock)
+                {
+                    if (terminalProgress is not null)
+                    {
+                        if (builtBaseImage is not null)
+                        {
+                            _lastBuiltBaseImage = builtBaseImage;
+                        }
+
+                        if (!(_latestBuildProgress is { IsCompleted: true } existing
+                            && string.Equals(existing.OperationId, operationId, StringComparison.Ordinal)))
+                        {
+                            _latestBuildProgress = terminalProgress;
+                        }
+                    }
+
+                    if (string.Equals(_activeOperationId, operationId, StringComparison.Ordinal))
+                    {
+                        _activeOperationId = null;
+                        _activeBuildTask = null;
+                        ctsToDispose = _activeBuildCts;
+                        _activeBuildCts = null;
+                    }
+                }
+
+                ctsToDispose?.Dispose();
+            }
         }
     }
 
