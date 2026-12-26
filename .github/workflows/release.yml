@@ -1015,6 +1015,7 @@ jobs:
       tag: v${{ needs.verify-ci.outputs.version }}
       package_url: ${{ needs.publish-r2-mirror.outputs.package_url }}
       expected_sha256: ${{ needs.build-and-release.outputs.installer_sha256 }}
+      skip_if_ongoing_submission: true
     secrets: inherit
 
   build-unsigned:
