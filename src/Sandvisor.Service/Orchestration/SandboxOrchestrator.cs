@@ -1330,11 +1330,21 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 return ElevationRequiredResponse(requestId);
             }
 
+            SandvisorGlobalSettings previousUserSettings = currentState.GetEffectiveSettingsForUser(caller.Sid);
             SandvisorGlobalSettings updatedUserSettings = await _configStore
                 .UpdateUserSettingsAsync(caller.Sid, sanitizedSettings, cancellationToken)
                 .ConfigureAwait(false);
 
             SandvisorStateDocument userState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+            if ((HasStandbyTargetSettingChanged(previousUserSettings, updatedUserSettings)
+                    || _warmStandbyPool.NeedsTargetReconcileForSettings(userState, updatedUserSettings))
+                && userState.Settings.EnableWarmStandby
+                && (HostEnvironmentService.IsRunningElevated() || _warmStandbyPool.CustomReplenishBootAsync is not null)
+                && _warmStandbyPool.MatchesActiveStandbySettingsUser(userState, caller.Sid))
+            {
+                await _warmStandbyPool.ReconcileAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             WarmStandbyStatus userStandby = await _warmStandbyPool.GetStatusAsync(cancellationToken).ConfigureAwait(false);
 
             _activityLog.RecordDebug(
@@ -1409,7 +1419,9 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             updated.MaxTelemetryStorageMb,
             updated.MaxActivityStorageMb);
 
-        if (HostEnvironmentService.IsRunningElevated() || !updated.EnableWarmStandby)
+        if (HostEnvironmentService.IsRunningElevated()
+            || !updated.EnableWarmStandby
+            || _warmStandbyPool.CustomReplenishBootAsync is not null)
         {
             await _warmStandbyPool.ReconcileAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -2208,6 +2220,25 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         {
             LogInstallOwnerBackfillWarning(_logger, sidFilePath, ex);
         }
+    }
+
+    internal static bool HasStandbyTargetSettingChanged(
+        SandvisorGlobalSettings previous,
+        SandvisorGlobalSettings updated)
+    {
+        ArgumentNullException.ThrowIfNull(previous);
+        ArgumentNullException.ThrowIfNull(updated);
+
+        return previous.DefaultNetworkMode != updated.DefaultNetworkMode
+            || previous.DefaultGpuMode != updated.DefaultGpuMode
+            || !string.Equals(
+                previous.DefaultTemplateId?.Trim() ?? string.Empty,
+                updated.DefaultTemplateId?.Trim() ?? string.Empty,
+                StringComparison.OrdinalIgnoreCase)
+            || previous.DefaultProcessorCount != updated.DefaultProcessorCount
+            || previous.DefaultMemoryLimitMb != updated.DefaultMemoryLimitMb
+            || WarmStandbyPool.IsStandbyConfigurationEligible(previous)
+                != WarmStandbyPool.IsStandbyConfigurationEligible(updated);
     }
 
     internal static bool HasAdminSettingChanged(

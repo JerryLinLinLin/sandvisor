@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO.Compression;
@@ -195,7 +196,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
 
             # 5. Signal readiness and hold alive briefly so host can verify parent PID + take a real MiniDumpWriteDump.
             [System.IO.File]::WriteAllText('{{readySentinelPath}}', $PID.ToString())
-            $deadline = (Get-Date).AddSeconds(20)
+            $deadline = (Get-Date).AddSeconds(60)
             while (-not (Test-Path -LiteralPath '{{releaseSentinelPath}}') -and (Get-Date) -lt $deadline) {
                 Start-Sleep -Milliseconds 50
             }
@@ -204,6 +205,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
 
         string dataRoot = Path.Combine(workspace, "sandvisor-data");
         string? guestDumpPath = null;
+        Process? payloadProcess = null;
         string hostStreamedDumpPath = Path.Combine(workspace, "host-streamed-payload.dmp");
         string outputZipPath = Path.Combine(workspace, "extracted-artifacts.zip");
 
@@ -278,13 +280,19 @@ public sealed partial class BehaviorTelemetryEndToEndTests
             Assert.True(payloadPid > 0);
 
             // Wait for the real payload to finish all 4 actions and signal readiness.
-            DateTimeOffset readyDeadline = DateTimeOffset.UtcNow.AddSeconds(20);
+            DateTimeOffset readyDeadline = DateTimeOffset.UtcNow.AddSeconds(30);
             while (!File.Exists(readySentinelPath) && DateTimeOffset.UtcNow < readyDeadline)
             {
                 await Task.Delay(50, ct);
             }
 
             Assert.True(File.Exists(readySentinelPath), "Real test payload did not reach its ready state in time.");
+
+            // Pin an OS process handle while the payload is held at its readiness barrier
+            // so waiting for exit cannot race with termination after releaseSentinelPath is written.
+            payloadProcess = Process.GetProcessById(payloadPid);
+            _ = payloadProcess.SafeHandle;
+
             await acceptBeaconTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
             Assert.Equal("SANDVISOR-E2E-PING", receivedBeaconBanner);
             Assert.True(File.Exists(grandchildMarkerPath));
@@ -295,7 +303,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
             int? explorerPid = GuestProcessStarter.TryFindInteractiveExplorerProcessId();
             if (explorerPid is int expectedExplorerPid)
             {
-                int actualParentPid = QueryParentProcessId(payloadPid);
+                int actualParentPid = QueryParentProcessId(payloadProcess);
                 Assert.Equal(expectedExplorerPid, actualParentPid);
             }
 
@@ -348,13 +356,23 @@ public sealed partial class BehaviorTelemetryEndToEndTests
             Assert.Equal("MDMP", Encoding.ASCII.GetString(headerBytes, 0, 4));
             await File.WriteAllBytesAsync(hostStreamedDumpPath, headerBytes, ct);
 
-            // Release the test payload and wait for clean process exit!
+            // Release the test payload and wait for clean process exit on the pre-acquired handle.
             await File.WriteAllTextAsync(releaseSentinelPath, "release", ct);
-            using (Process liveProc = Process.GetProcessById(payloadPid))
+            using (var exitTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
-                bool exited = liveProc.WaitForExit(10_000);
-                Assert.True(exited, "Test payload process did not exit cleanly after release.");
+                exitTimeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
+                try
+                {
+                    await payloadProcess.WaitForExitAsync(exitTimeoutCts.Token);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    Assert.Fail("Test payload process did not exit cleanly after release.");
+                }
             }
+
+            payloadProcess.Dispose();
+            payloadProcess = null;
 
             // Now run the REAL offline file-only diff via VhdxOfflineDiffer!
             var differ = new VhdxOfflineDiffer();
@@ -503,6 +521,27 @@ public sealed partial class BehaviorTelemetryEndToEndTests
         }
         finally
         {
+            if (payloadProcess is not null)
+            {
+                try
+                {
+                    if (!payloadProcess.HasExited)
+                    {
+                        payloadProcess.Kill(entireProcessTree: true);
+                    }
+                }
+                catch (InvalidOperationException)
+                {
+                }
+                catch (Win32Exception)
+                {
+                }
+                finally
+                {
+                    payloadProcess.Dispose();
+                }
+            }
+
             if (!string.IsNullOrWhiteSpace(guestDumpPath) && File.Exists(guestDumpPath))
             {
                 try { File.Delete(guestDumpPath); } catch { /* best effort */ }
@@ -2873,9 +2912,8 @@ public sealed partial class BehaviorTelemetryEndToEndTests
         }
     }
 
-    private static int QueryParentProcessId(int processId)
+    private static int QueryParentProcessId(Process process)
     {
-        using Process process = Process.GetProcessById(processId);
         ProcessBasicInformation info = default;
         int status = NtQueryInformationProcess(
             process.Handle,

@@ -2279,8 +2279,9 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
     }
 
     [Fact]
-    public void KernelTelemetryPidReusePruningEvictionAndStaleParentCleanupWorkEndToEnd()
+    public async Task KernelTelemetryPidReusePruningEvictionAndStaleParentCleanupWorkEndToEnd()
     {
+        CancellationToken ct = TestContext.Current.CancellationToken;
         string cmdPath = Path.Combine(Environment.SystemDirectory, "cmd.exe");
 
         // 1. PruneExitedTrackedProcessesLocked clears _trackedPids/_trackedPidSet so reused PIDs are not hijacked.
@@ -2295,10 +2296,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                 spoofExplorerParent: false,
                 createNoWindow: true);
 
-            using (Process exitedProc = Process.GetProcessById(exitedPid))
-            {
-                Assert.True(exitedProc.WaitForExit(5000));
-            }
+            await fastTracker.WaitForAllProcessesExitedAsync(TimeSpan.Zero, ct)
+                .WaitAsync(TimeSpan.FromSeconds(5), ct);
 
             telemetry.RegisterTrackedRootProcess(exitedPid, cmdPath, "/c exit 0");
             telemetry.RecordProcessStart(exitedPid, 1000, cmdPath, "/c exit 0");
