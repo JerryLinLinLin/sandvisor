@@ -1282,34 +1282,34 @@ public sealed class ServiceLifecycleAndStorageIntegrationTests : ServiceOrchestr
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
 
-        // 1. SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren enables Mode C for
+        // 1. SandboxDeliveryPlanner.ShouldTrackInteractiveShellChildren enables Mode C for
         //    empty interactive desktop/restart Explorer launches, folders, multi-target batches,
         //    and non-direct-executable documents/packages (.msix, .pdf), while keeping direct executables scoped.
-        Assert.True(SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren(
+        Assert.True(SandboxDeliveryPlanner.ShouldTrackInteractiveShellChildren(
             targetPaths: [],
             new GuestLaunchDescriptor(ExecutablePath: @"C:\Windows\explorer.exe")));
-        Assert.False(SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren(
+        Assert.False(SandboxDeliveryPlanner.ShouldTrackInteractiveShellChildren(
             targetPaths: [@"C:\drop\sample.exe"],
             new GuestLaunchDescriptor(ExecutablePath: @"C:\Users\admin\Desktop\sample.exe")));
-        Assert.False(SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren(
+        Assert.False(SandboxDeliveryPlanner.ShouldTrackInteractiveShellChildren(
             targetPaths: [@"C:\drop\setup.msi"],
             new GuestLaunchDescriptor(FilePath: @"C:\Users\admin\Desktop\setup.msi")));
-        Assert.False(SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren(
+        Assert.False(SandboxDeliveryPlanner.ShouldTrackInteractiveShellChildren(
             targetPaths: [@"C:\drop\script.ps1"],
             new GuestLaunchDescriptor(FilePath: @"C:\Users\admin\Desktop\script.ps1")));
 
-        Assert.True(SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren(
+        Assert.True(SandboxDeliveryPlanner.ShouldTrackInteractiveShellChildren(
             targetPaths: [TempRoot],
             new GuestLaunchDescriptor(
                 ExecutablePath: @"C:\Windows\explorer.exe",
                 Arguments: "\"C:\\Users\\admin\\Desktop\\Incoming\"")));
-        Assert.True(SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren(
+        Assert.True(SandboxDeliveryPlanner.ShouldTrackInteractiveShellChildren(
             targetPaths: [@"C:\drop\installer.msix"],
             new GuestLaunchDescriptor(FilePath: @"C:\Users\admin\Desktop\installer.msix")));
-        Assert.True(SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren(
+        Assert.True(SandboxDeliveryPlanner.ShouldTrackInteractiveShellChildren(
             targetPaths: [@"C:\drop\report.pdf"],
             new GuestLaunchDescriptor(FilePath: @"C:\Users\admin\Desktop\report.pdf")));
-        Assert.True(SandboxRuntimeCoordinator.ShouldTrackInteractiveShellChildren(
+        Assert.True(SandboxDeliveryPlanner.ShouldTrackInteractiveShellChildren(
             targetPaths: [@"C:\drop\a.exe", @"C:\drop\b.exe"],
             new GuestLaunchDescriptor(
                 ExecutablePath: @"C:\Windows\explorer.exe",
@@ -2285,7 +2285,7 @@ public sealed class ServiceLifecycleAndStorageIntegrationTests : ServiceOrchestr
 
         // 4. R3-20: LaunchSandbox rejects > 64 targets with InvalidArgument.
         List<string> tooManyTargets = [];
-        for (int i = 0; i < SandboxRuntimeCoordinator.MaxLaunchTargets + 1; i++)
+        for (int i = 0; i < SandboxDeliveryPlanner.MaxLaunchTargets + 1; i++)
         {
             tooManyTargets.Add(Path.Combine(TempRoot, $"target-{i:D3}.txt"));
         }

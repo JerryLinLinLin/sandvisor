@@ -517,17 +517,17 @@ public sealed class VpnTunnelIntegrationTests : IAsyncDisposable
             throw new InvalidOperationException("Non-VPN modes must not probe host VPN adapters.");
 
         // 1. Non-VPN modes (and null network) never warn and never probe VPN adapters.
-        Assert.Null(SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(null, ThrowIfCalled));
-        Assert.Null(SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+        Assert.Null(SessionVpnManager.EvaluateAvailabilityWarning(null, ThrowIfCalled));
+        Assert.Null(SessionVpnManager.EvaluateAvailabilityWarning(
             new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
             ThrowIfCalled));
-        Assert.Null(SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+        Assert.Null(SessionVpnManager.EvaluateAvailabilityWarning(
             new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
             ThrowIfCalled));
-        Assert.Null(SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+        Assert.Null(SessionVpnManager.EvaluateAvailabilityWarning(
             new NetworkProfileConfig(NetworkIsolationMode.StandardNat),
             ThrowIfCalled));
-        Assert.Null(SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+        Assert.Null(SessionVpnManager.EvaluateAvailabilityWarning(
             new NetworkProfileConfig(NetworkIsolationMode.Transparent, ExternalAdapterName: "Ethernet"),
             ThrowIfCalled));
 
@@ -538,24 +538,24 @@ public sealed class VpnTunnelIntegrationTests : IAsyncDisposable
         var unconfiguredVpn = new NetworkProfileConfig(Mode: NetworkIsolationMode.VpnTunnel);
 
         // 2. VpnTunnel with a resolved Up adapter produces no warning.
-        Assert.Null(SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+        Assert.Null(SessionVpnManager.EvaluateAvailabilityWarning(
             configuredWg0,
             (_, _) => CreateAdapter(isUp: true)));
 
         // 3. EN localized warnings for unconfigured, missing, and disconnected VPN adapters.
         using (SandvisorLocalizer.BeginScope(SandvisorLocalizer.EnglishLanguageCode))
         {
-            string? unconfiguredWarning = SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+            string? unconfiguredWarning = SessionVpnManager.EvaluateAvailabilityWarning(
                 unconfiguredVpn,
                 ThrowIfCalled);
             Assert.Equal(SandvisorLocalizer.Get("ServiceWarn.VpnNotConfiguredBlocked"), unconfiguredWarning);
 
-            string? missingWarning = SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+            string? missingWarning = SessionVpnManager.EvaluateAvailabilityWarning(
                 configuredWg0,
                 (_, _) => null);
             Assert.Equal(SandvisorLocalizer.Format("ServiceWarn.VpnUnavailableBlocked", "wg0"), missingWarning);
 
-            string? downWarning = SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+            string? downWarning = SessionVpnManager.EvaluateAvailabilityWarning(
                 configuredWg0,
                 (_, _) => CreateAdapter(isUp: false));
             Assert.Equal(SandvisorLocalizer.Format("ServiceWarn.VpnUnavailableBlocked", "wg0"), downWarning);
@@ -564,21 +564,21 @@ public sealed class VpnTunnelIntegrationTests : IAsyncDisposable
         // 4. ZH localized warnings for unconfigured, missing, and disconnected VPN adapters.
         using (SandvisorLocalizer.BeginScope(SandvisorLocalizer.SimplifiedChineseLanguageCode))
         {
-            string? unconfiguredZh = SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+            string? unconfiguredZh = SessionVpnManager.EvaluateAvailabilityWarning(
                 unconfiguredVpn,
                 ThrowIfCalled);
             Assert.NotNull(unconfiguredZh);
             Assert.Contains("未选择 VPN 网卡", unconfiguredZh, StringComparison.Ordinal);
             Assert.Equal(SandvisorLocalizer.Get("ServiceWarn.VpnNotConfiguredBlocked"), unconfiguredZh);
 
-            string? missingZh = SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+            string? missingZh = SessionVpnManager.EvaluateAvailabilityWarning(
                 configuredWg0,
                 (_, _) => null);
             Assert.NotNull(missingZh);
             Assert.Contains("VPN「wg0」不可用", missingZh, StringComparison.Ordinal);
             Assert.Equal(SandvisorLocalizer.Format("ServiceWarn.VpnUnavailableBlocked", "wg0"), missingZh);
 
-            string? downZh = SandboxRuntimeCoordinator.EvaluateVpnAvailabilityWarning(
+            string? downZh = SessionVpnManager.EvaluateAvailabilityWarning(
                 configuredWg0,
                 (_, _) => CreateAdapter(isUp: false));
             Assert.NotNull(downZh);

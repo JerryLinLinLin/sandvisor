@@ -76,35 +76,35 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
         //    and safely falls back to "admin" when the username is blank or contains invalid path characters.
         Assert.Equal(
             @"C:\Users\admin\Downloads",
-            SandboxRuntimeCoordinator.ResolveGuestDropFolder("downloads"));
+            SandboxDeliveryPlanner.ResolveGuestDropFolder("downloads"));
         Assert.Equal(
             @"C:\Users\admin\Desktop",
-            SandboxRuntimeCoordinator.ResolveGuestDropFolder("desktop"));
+            SandboxDeliveryPlanner.ResolveGuestDropFolder("desktop"));
         Assert.Equal(
             @"C:\Users\admin\Desktop",
-            SandboxRuntimeCoordinator.ResolveGuestDropFolder(null));
+            SandboxDeliveryPlanner.ResolveGuestDropFolder(null));
         Assert.Equal(
             @"C:\Users\customuser\Desktop",
-            SandboxRuntimeCoordinator.ResolveGuestDropFolder("desktop", "customuser"));
+            SandboxDeliveryPlanner.ResolveGuestDropFolder("desktop", "customuser"));
         Assert.Equal(
             @"C:\Users\customuser\Downloads",
-            SandboxRuntimeCoordinator.ResolveGuestDropFolder("downloads", "  customuser  "));
+            SandboxDeliveryPlanner.ResolveGuestDropFolder("downloads", "  customuser  "));
         Assert.Equal(
             @"C:\Users\admin\Desktop",
-            SandboxRuntimeCoordinator.ResolveGuestDropFolder("desktop", ".."));
+            SandboxDeliveryPlanner.ResolveGuestDropFolder("desktop", ".."));
         Assert.Equal(
             @"C:\Users\admin\Desktop",
-            SandboxRuntimeCoordinator.ResolveGuestDropFolder("desktop", "."));
+            SandboxDeliveryPlanner.ResolveGuestDropFolder("desktop", "."));
         Assert.Equal(
             @"C:\Users\admin\Downloads",
-            SandboxRuntimeCoordinator.ResolveGuestDropFolder("downloads", @"bad\user"));
+            SandboxDeliveryPlanner.ResolveGuestDropFolder("downloads", @"bad\user"));
         Assert.Equal(
             @"C:\Users\admin\Desktop",
-            SandboxRuntimeCoordinator.ResolveGuestDropFolder("desktop", "   "));
+            SandboxDeliveryPlanner.ResolveGuestDropFolder("desktop", "   "));
 
         // 3. PlanDeliveryAndLaunch stages colliding files and mounts colliding folders into the drop folder,
         //    then launches explorer.exe targeting the drop folder.
-        string desktopDrop = SandboxRuntimeCoordinator.ResolveGuestDropFolder("desktop");
+        string desktopDrop = SandboxDeliveryPlanner.ResolveGuestDropFolder("desktop");
         DateTimeOffset now = DateTimeOffset.UtcNow;
         var profile = new SandboxProfile(
             Id: "sbx-batch-plan",
@@ -124,11 +124,11 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
             CreatedAtUtc: now,
             LastUsedAtUtc: now);
 
-        List<SandboxRuntimeCoordinator.PlannedShareMount> plannedMounts = [];
-        List<SandboxRuntimeCoordinator.PlannedSingleCopyFile> plannedCopies = [];
+        List<PlannedShareMount> plannedMounts = [];
+        List<PlannedSingleCopyFile> plannedCopies = [];
         IReadOnlyList<string> mixedBatch = [fileA, fileB, folderA, folderB];
 
-        GuestLaunchDescriptor launchDescriptor = SandboxRuntimeCoordinator.PlanDeliveryAndLaunch(
+        GuestLaunchDescriptor launchDescriptor = SandboxDeliveryPlanner.PlanDeliveryAndLaunch(
             profile: profile,
             targetPaths: mixedBatch,
             arguments: null,
@@ -141,7 +141,7 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
         Assert.Equal(@"C:\Windows\explorer.exe", launchDescriptor.ExecutablePath);
         Assert.Equal(desktopDrop, launchDescriptor.WorkingDirectory);
         Assert.Equal($"\"{desktopDrop}\"", launchDescriptor.Arguments);
-        Assert.Equal("report.txt (+3)", SandboxRuntimeCoordinator.DeriveDisplayName(mixedBatch, "Clean System"));
+        Assert.Equal("report.txt (+3)", SandboxDeliveryPlanner.DeriveDisplayName(mixedBatch, "Clean System"));
 
         Assert.Equal(2, plannedCopies.Count);
         Assert.Equal(Path.Combine(desktopDrop, "report.txt"), plannedCopies[0].GuestDestinationPath);
@@ -156,7 +156,7 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
         using (SandvisorLocalizer.BeginScope(SandvisorLocalizer.EnglishLanguageCode))
         {
             InvalidOperationException restoreDirEx = Assert.Throws<InvalidOperationException>(() =>
-                SandboxRuntimeCoordinator.PlanDeliveryAndLaunch(
+                SandboxDeliveryPlanner.PlanDeliveryAndLaunch(
                     profile: profile,
                     targetPaths: mixedBatch,
                     arguments: null,
@@ -168,9 +168,9 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
             Assert.Contains("saved state", restoreDirEx.Message, StringComparison.OrdinalIgnoreCase);
         }
 
-        List<SandboxRuntimeCoordinator.PlannedShareMount> savedStateMounts = [];
-        List<SandboxRuntimeCoordinator.PlannedSingleCopyFile> savedStateCopies = [];
-        GuestLaunchDescriptor fileOnlyDescriptor = SandboxRuntimeCoordinator.PlanDeliveryAndLaunch(
+        List<PlannedShareMount> savedStateMounts = [];
+        List<PlannedSingleCopyFile> savedStateCopies = [];
+        GuestLaunchDescriptor fileOnlyDescriptor = SandboxDeliveryPlanner.PlanDeliveryAndLaunch(
             profile: profile,
             targetPaths: [fileA, fileB],
             arguments: null,
@@ -196,9 +196,9 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
             string hostFile = Path.Combine(isolatedDir, fileName);
             await File.WriteAllTextAsync(hostFile, $"payload:{fileName}", ct);
 
-            List<SandboxRuntimeCoordinator.PlannedShareMount> singleMounts = [];
-            List<SandboxRuntimeCoordinator.PlannedSingleCopyFile> singleCopies = [];
-            GuestLaunchDescriptor singleDesc = SandboxRuntimeCoordinator.PlanDeliveryAndLaunch(
+            List<PlannedShareMount> singleMounts = [];
+            List<PlannedSingleCopyFile> singleCopies = [];
+            GuestLaunchDescriptor singleDesc = SandboxDeliveryPlanner.PlanDeliveryAndLaunch(
                 profile: profile,
                 targetPaths: [hostFile],
                 arguments: null,
@@ -209,15 +209,15 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
                 plannedCopies: singleCopies);
 
             Assert.Empty(singleMounts);
-            SandboxRuntimeCoordinator.PlannedSingleCopyFile copy = Assert.Single(singleCopies);
+            PlannedSingleCopyFile copy = Assert.Single(singleCopies);
             Assert.Equal(hostFile, copy.HostFilePath);
             Assert.Equal(Path.Combine(desktopDrop, fileName), copy.GuestDestinationPath);
             Assert.Equal(desktopDrop, singleDesc.WorkingDirectory);
         }
 
-        List<SandboxRuntimeCoordinator.PlannedShareMount> dirMounts = [];
-        List<SandboxRuntimeCoordinator.PlannedSingleCopyFile> dirCopies = [];
-        GuestLaunchDescriptor dirDesc = SandboxRuntimeCoordinator.PlanDeliveryAndLaunch(
+        List<PlannedShareMount> dirMounts = [];
+        List<PlannedSingleCopyFile> dirCopies = [];
+        GuestLaunchDescriptor dirDesc = SandboxDeliveryPlanner.PlanDeliveryAndLaunch(
             profile: profile,
             targetPaths: [folderA],
             arguments: null,
@@ -228,7 +228,7 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
             plannedCopies: dirCopies);
 
         Assert.Empty(dirCopies);
-        SandboxRuntimeCoordinator.PlannedShareMount dirMount = Assert.Single(dirMounts);
+        PlannedShareMount dirMount = Assert.Single(dirMounts);
         Assert.Equal(folderA, dirMount.Share.Path);
         Assert.Equal("incoming", dirMount.Share.Name);
         Assert.Equal("Incoming", dirMount.Share.AccessName);
@@ -241,7 +241,7 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
         HcsPlan9Share defaultExtraShare = HcsComputeManager.CreatePlan9Share(defaultMountRule, SandvisorConstants.Plan9Port);
         Assert.Equal(
             $@"C:\Shared\{defaultExtraShare.AccessName}",
-            SandboxRuntimeCoordinator.ResolveGuestMountPoint(defaultMountRule, defaultExtraShare));
+            SandboxDeliveryPlanner.ResolveGuestMountPoint(defaultMountRule, defaultExtraShare));
     }
 
     [Fact]
@@ -285,11 +285,11 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
                 }
             }
 
-            Assert.Equal("SETUP (2).EXE", SandboxRuntimeCoordinator.AllocateUniqueDropEntryName(@"C:\host\SETUP.EXE", isDirectory: false, usedNames));
-            Assert.Equal("setup (3).exe", SandboxRuntimeCoordinator.AllocateUniqueDropEntryName(@"C:\host\setup.exe", isDirectory: false, usedNames));
-            Assert.Equal("archive.zip", SandboxRuntimeCoordinator.AllocateUniqueDropEntryName(@"C:\host\archive.zip", isDirectory: false, usedNames));
-            Assert.Equal("ASSETS (2)", SandboxRuntimeCoordinator.AllocateUniqueDropEntryName(@"C:\host\ASSETS", isDirectory: true, usedNames));
-            Assert.Equal("Docs", SandboxRuntimeCoordinator.AllocateUniqueDropEntryName(@"C:\host\Docs", isDirectory: true, usedNames));
+            Assert.Equal("SETUP (2).EXE", SandboxDeliveryPlanner.AllocateUniqueDropEntryName(@"C:\host\SETUP.EXE", isDirectory: false, usedNames));
+            Assert.Equal("setup (3).exe", SandboxDeliveryPlanner.AllocateUniqueDropEntryName(@"C:\host\setup.exe", isDirectory: false, usedNames));
+            Assert.Equal("archive.zip", SandboxDeliveryPlanner.AllocateUniqueDropEntryName(@"C:\host\archive.zip", isDirectory: false, usedNames));
+            Assert.Equal("ASSETS (2)", SandboxDeliveryPlanner.AllocateUniqueDropEntryName(@"C:\host\ASSETS", isDirectory: true, usedNames));
+            Assert.Equal("Docs", SandboxDeliveryPlanner.AllocateUniqueDropEntryName(@"C:\host\Docs", isDirectory: true, usedNames));
         }
         finally
         {
@@ -853,23 +853,23 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
             expectedGpuDriverCacheHash: "abcdef0123456789"));
 
         // 2c. BuildWatchLaunchPaths excludes explorer.exe, and collects delivered files, extra & profile mounts, and guestDropFolder.
-        List<string> watchPaths = SandboxRuntimeCoordinator.BuildWatchLaunchPaths(
+        List<string> watchPaths = SandboxDeliveryPlanner.BuildWatchLaunchPaths(
             new GuestLaunchDescriptor(
                 ExecutablePath: @"C:\Windows\explorer.exe",
                 FilePath: @"C:\Users\admin\Desktop\sample.pdf"),
             [
-                new SandboxRuntimeCoordinator.PlannedSingleCopyFile(@"C:\host\sample.pdf", @"C:\Users\admin\Desktop\sample.pdf"),
-                new SandboxRuntimeCoordinator.PlannedSingleCopyFile(@"C:\host\tool.exe", @"C:\Users\admin\Downloads\tool.exe"),
+                new PlannedSingleCopyFile(@"C:\host\sample.pdf", @"C:\Users\admin\Desktop\sample.pdf"),
+                new PlannedSingleCopyFile(@"C:\host\tool.exe", @"C:\Users\admin\Downloads\tool.exe"),
             ],
             [
-                new SandboxRuntimeCoordinator.PlannedShareMount(
+                new PlannedShareMount(
                     RuleId: null,
                     Share: seedShare,
                     GuestMountPoint: @"C:\Users\admin\Desktop\Incoming",
                     ReadOnly: true,
                     AddAtRuntime: false,
                     IsExtraShare: true),
-                new SandboxRuntimeCoordinator.PlannedShareMount(
+                new PlannedShareMount(
                     RuleId: "sf-profile",
                     Share: seedShare,
                     GuestMountPoint: @"C:\Shared\ProfileDocs",
@@ -2247,8 +2247,8 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
                 sandboxDisplayName: "Copy Box",
                 looseCopies:
                 [
-                    new SandboxRuntimeCoordinator.PlannedSingleCopyFile(largeFile, batchDest1),
-                    new SandboxRuntimeCoordinator.PlannedSingleCopyFile(secondFile, batchDest2),
+                    new PlannedSingleCopyFile(largeFile, batchDest1),
+                    new PlannedSingleCopyFile(secondFile, batchDest2),
                 ],
                 directoryCopies: [],
                 caller: caller,
@@ -2302,8 +2302,8 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
                 looseCopies: [],
                 directoryCopies:
                 [
-                    new SandboxRuntimeCoordinator.PlannedDirectoryCopy(dirA, destDirA),
-                    new SandboxRuntimeCoordinator.PlannedDirectoryCopy(dirB, destDirB),
+                    new PlannedDirectoryCopy(dirA, destDirA),
+                    new PlannedDirectoryCopy(dirB, destDirB),
                 ],
                 caller: caller,
                 callerUserProfilePath: null,
@@ -2373,17 +2373,17 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
 
         // 1. Host security validation accepts legitimate standard and ProfSvc-disambiguated profile paths,
         //    and rejects injection, traversal, UNC, ADS, built-in folders, wrong users, and overlong paths.
-        Assert.Equal(@"C:\Users\admin", SandboxRuntimeCoordinator.TryValidateGuestUserProfilePath(@"C:\Users\admin", "admin"));
-        Assert.Equal(@"C:\Users\admin", SandboxRuntimeCoordinator.TryValidateGuestUserProfilePath(@"C:\Users\admin\", "admin"));
+        Assert.Equal(@"C:\Users\admin", SandboxDeliveryPlanner.TryValidateGuestUserProfilePath(@"C:\Users\admin", "admin"));
+        Assert.Equal(@"C:\Users\admin", SandboxDeliveryPlanner.TryValidateGuestUserProfilePath(@"C:\Users\admin\", "admin"));
         Assert.Equal(
             @"C:\Users\admin.DESKTOP-DMN4YNR",
-            SandboxRuntimeCoordinator.TryValidateGuestUserProfilePath(@"C:\Users\admin.DESKTOP-DMN4YNR", "admin"));
+            SandboxDeliveryPlanner.TryValidateGuestUserProfilePath(@"C:\Users\admin.DESKTOP-DMN4YNR", "admin"));
         Assert.Equal(
             @"C:\Users\admin.DESKTOP-DMN4YNR.000",
-            SandboxRuntimeCoordinator.TryValidateGuestUserProfilePath(@"C:\Users\admin.DESKTOP-DMN4YNR.000", "admin"));
+            SandboxDeliveryPlanner.TryValidateGuestUserProfilePath(@"C:\Users\admin.DESKTOP-DMN4YNR.000", "admin"));
         Assert.Equal(
             @"D:\Users\admin.WORKSTATION_01",
-            SandboxRuntimeCoordinator.TryValidateGuestUserProfilePath(@"D:\Users\admin.WORKSTATION_01", "admin"));
+            SandboxDeliveryPlanner.TryValidateGuestUserProfilePath(@"D:\Users\admin.WORKSTATION_01", "admin"));
 
         string[] rejectedProfilePaths =
         [
@@ -2411,19 +2411,19 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
         ];
         for (int i = 0; i < rejectedProfilePaths.Length; i++)
         {
-            Assert.Null(SandboxRuntimeCoordinator.TryValidateGuestUserProfilePath(rejectedProfilePaths[i], "admin"));
+            Assert.Null(SandboxDeliveryPlanner.TryValidateGuestUserProfilePath(rejectedProfilePaths[i], "admin"));
         }
 
         // 2. ResolveGuestDropFolder honors validated disambiguated profile paths and falls back cleanly when invalid.
         Assert.Equal(
             @"C:\Users\admin.DESKTOP-DMN4YNR\Desktop",
-            SandboxRuntimeCoordinator.ResolveGuestDropFolder("desktop", "admin", @"C:\Users\admin.DESKTOP-DMN4YNR"));
+            SandboxDeliveryPlanner.ResolveGuestDropFolder("desktop", "admin", @"C:\Users\admin.DESKTOP-DMN4YNR"));
         Assert.Equal(
             @"C:\Users\admin.DESKTOP-DMN4YNR\Downloads",
-            SandboxRuntimeCoordinator.ResolveGuestDropFolder("downloads", "admin", @"C:\Users\admin.DESKTOP-DMN4YNR"));
+            SandboxDeliveryPlanner.ResolveGuestDropFolder("downloads", "admin", @"C:\Users\admin.DESKTOP-DMN4YNR"));
         Assert.Equal(
             @"C:\Users\admin\Desktop",
-            SandboxRuntimeCoordinator.ResolveGuestDropFolder("desktop", "admin", @"C:\Users\otheruser"));
+            SandboxDeliveryPlanner.ResolveGuestDropFolder("desktop", "admin", @"C:\Users\otheruser"));
 
         // 3. RebasePlannedDeliveryAndLaunch updates drop-folder targets and Explorer folder Arguments,
         //    preserves HCS Share objects, enforces strict path boundaries, and never mutates custom .exe CLI args.
@@ -2431,23 +2431,23 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
         const string NewDrop = @"C:\Users\admin.DESKTOP-DMN4YNR\Desktop";
 
         var originalShare = new HcsPlan9Share("incoming", "Incoming", @"C:\Host\workbuddy2api-hub", SandvisorConstants.Plan9Port, 1);
-        List<SandboxRuntimeCoordinator.PlannedShareMount> plannedMounts =
+        List<PlannedShareMount> plannedMounts =
         [
-            new SandboxRuntimeCoordinator.PlannedShareMount(
+            new PlannedShareMount(
                 RuleId: null,
                 Share: originalShare,
                 GuestMountPoint: $@"{OldDrop}\workbuddy2api-hub",
                 ReadOnly: true,
                 AddAtRuntime: true,
                 IsExtraShare: true),
-            new SandboxRuntimeCoordinator.PlannedShareMount(
+            new PlannedShareMount(
                 RuleId: "sf-1",
                 Share: new HcsPlan9Share("sf-1", "Docs", @"C:\Host\Docs", SandvisorConstants.Plan9Port, 1),
                 GuestMountPoint: @"C:\Shared\Docs",
                 ReadOnly: true,
                 AddAtRuntime: true,
                 IsExtraShare: false),
-            new SandboxRuntimeCoordinator.PlannedShareMount(
+            new PlannedShareMount(
                 RuleId: "sf-explicit-desktop",
                 Share: new HcsPlan9Share("sf-explicit-desktop", "ExplicitWork", @"C:\Host\ExplicitWork", SandvisorConstants.Plan9Port, 1),
                 GuestMountPoint: $@"{OldDrop}\ExplicitWork",
@@ -2455,34 +2455,34 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
                 AddAtRuntime: true,
                 IsExtraShare: false),
         ];
-        List<SandboxRuntimeCoordinator.PlannedSingleCopyFile> plannedCopies =
+        List<PlannedSingleCopyFile> plannedCopies =
         [
-            new SandboxRuntimeCoordinator.PlannedSingleCopyFile(@"C:\Host\a.txt", $@"{OldDrop}\a.txt"),
-            new SandboxRuntimeCoordinator.PlannedSingleCopyFile(@"C:\Host\sibling.txt", @"C:\Users\admin\Desktop2\sibling.txt"),
-            new SandboxRuntimeCoordinator.PlannedSingleCopyFile(@"C:\Host\explicit.txt", $@"{OldDrop}\PinnedCopy\explicit.txt", HasExplicitGuestPath: true),
+            new PlannedSingleCopyFile(@"C:\Host\a.txt", $@"{OldDrop}\a.txt"),
+            new PlannedSingleCopyFile(@"C:\Host\sibling.txt", @"C:\Users\admin\Desktop2\sibling.txt"),
+            new PlannedSingleCopyFile(@"C:\Host\explicit.txt", $@"{OldDrop}\PinnedCopy\explicit.txt", HasExplicitGuestPath: true),
         ];
-        List<SandboxRuntimeCoordinator.PlannedDirectoryCopy> plannedDirCopies =
+        List<PlannedDirectoryCopy> plannedDirCopies =
         [
-            new SandboxRuntimeCoordinator.PlannedDirectoryCopy(@"C:\Host\Proj", $@"{OldDrop}\Proj"),
-            new SandboxRuntimeCoordinator.PlannedDirectoryCopy(@"C:\Host\PinnedDir", $@"{OldDrop}\PinnedDir", HasExplicitGuestPath: true),
+            new PlannedDirectoryCopy(@"C:\Host\Proj", $@"{OldDrop}\Proj"),
+            new PlannedDirectoryCopy(@"C:\Host\PinnedDir", $@"{OldDrop}\PinnedDir", HasExplicitGuestPath: true),
         ];
-        List<SandboxRuntimeCoordinator.PlannedVirtualFileMount> plannedVirtualMounts =
+        List<PlannedVirtualFileMount> plannedVirtualMounts =
         [
-            new SandboxRuntimeCoordinator.PlannedVirtualFileMount(
+            new PlannedVirtualFileMount(
                 ShareId: "vmap-1",
-                ShareAccessName: SandboxRuntimeCoordinator.AggregatedMappedFilesShareAccessName,
+                ShareAccessName: SandboxDeliveryPlanner.AggregatedMappedFilesShareAccessName,
                 VirtualFileName: "spec.pdf",
                 HostFilePath: @"C:\Host\spec.pdf",
                 GuestMountPoint: $@"{OldDrop}\Mapped Files",
                 IsProfileRule: false),
-            new SandboxRuntimeCoordinator.PlannedVirtualFileMount(
+            new PlannedVirtualFileMount(
                 ShareId: "vmap-2",
                 ShareAccessName: "vfile-abc",
                 VirtualFileName: "single.pdf",
                 HostFilePath: @"C:\Host\single.pdf",
                 GuestMountPoint: @"C:\Shared\Mapped\abc",
                 IsProfileRule: false),
-            new SandboxRuntimeCoordinator.PlannedVirtualFileMount(
+            new PlannedVirtualFileMount(
                 ShareId: "vprof-explicit",
                 ShareAccessName: "vprof-1234",
                 VirtualFileName: "pinned.pdf",
@@ -2497,7 +2497,7 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
             WorkingDirectory: $@"{OldDrop}\workbuddy2api-hub",
             Arguments: $"\"{OldDrop}\\workbuddy2api-hub\"");
 
-        GuestLaunchDescriptor rebasedExplorer = SandboxRuntimeCoordinator.RebasePlannedDeliveryAndLaunch(
+        GuestLaunchDescriptor rebasedExplorer = SandboxDeliveryPlanner.RebasePlannedDeliveryAndLaunch(
             OldDrop,
             NewDrop,
             plannedMounts,
@@ -2527,7 +2527,7 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
             FilePath: null,
             WorkingDirectory: OldDrop,
             Arguments: $"--config \"{OldDrop}\\custom.ini\"");
-        GuestLaunchDescriptor rebasedExe = SandboxRuntimeCoordinator.RebasePlannedDeliveryAndLaunch(
+        GuestLaunchDescriptor rebasedExe = SandboxDeliveryPlanner.RebasePlannedDeliveryAndLaunch(
             OldDrop,
             NewDrop,
             [],
