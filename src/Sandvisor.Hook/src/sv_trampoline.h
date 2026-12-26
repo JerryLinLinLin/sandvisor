@@ -65,6 +65,9 @@ NTSTATUS SvTrampolineEngineInit(void);
 // so peer threads executing in already-loaded modules can never resume mid-instruction).
 void SvTrampolineSetLateAttachMode(_In_ bool late_attach);
 
+// Returns whether live Late-Attach single-instruction patching guards are currently active.
+bool SvTrampolineGetLateAttachMode(void);
+
 // Transitions slab allocation from 16 KiB initial startup slabs to 4 KiB lazy slabs
 // (capped at 64 lazy slabs / 256 KiB per process).
 void SvTrampolineMarkInitialPhaseComplete(void);

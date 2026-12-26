@@ -48,6 +48,21 @@ void SvSyscallIcInitProcessIdentity(void);
 // rogue third-party DLLs inside Chromium processes).
 bool SvSyscallIcIsTrustedChromiumCaller(_In_opt_ const void* caller_addr);
 
+// Returns true when the x64 ProcessInstrumentationCallback monitor is active.
+bool SvSyscallIcIsEnabled(void);
+
+// Fast lock-free check whether any CLR JIT AllocationBase is currently registered.
+bool SvSyscallIcHasClrJitAllocBases(void);
+
+// Registers a verified CLR JIT / P/Invoke stub AllocationBase (MEM_PRIVATE or MEM_MAPPED)
+// so legitimate managed P/Invokes to unhooked syscalls do not false-positive Layer 2 while
+// still enforcing CALL-site, mid-stub gadget, and raw syscall-setup validation.
+void SvSyscallIcRegisterClrJitAllocBase(_In_opt_ const void* alloc_base);
+
+// Atomically revokes an AllocationBase from the CLR JIT table on section unmap or fresh
+// MEM_RESERVE / section mapping at the same address (defeats VAD-reuse bypasses).
+void SvSyscallIcRevokeClrJitAllocBase(_In_opt_ const void* alloc_base);
+
 // Registers an inline-hooked ntdll!Nt* stub target address into the 16-byte granularity
 // hooked-stub bitmap. Must be called strictly AFTER WriteCodePatchAtomic succeeds.
 // Safe to invoke before SvSyscallIcInit(); entries are buffered and replayed on init.

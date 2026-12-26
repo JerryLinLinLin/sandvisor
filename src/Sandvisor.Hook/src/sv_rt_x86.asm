@@ -6,7 +6,7 @@
 
 EXTERN ___security_cookie:DWORD
 EXTERN ___guard_check_icall_fptr:DWORD
-EXTERN _SvClrCompileMethodCoreClrX86@28:PROC
+EXTERN _SvClrCompileMethodCoreClrSlotX86@32:PROC
 
 .code
 
@@ -175,7 +175,8 @@ sv_udiv_shift_q:
     ret 16
 __aulldiv ENDP
 
-; x86 CoreCLR ICorJitCompiler::compileMethod __thiscall detour bridge.
+; x86 CoreCLR ICorJitCompiler::compileMethod 4-slot __thiscall detour bridges.
+; Each slot pushes its slot_idx (0..3) and delegates to SvClrCompileMethodCoreClrSlotX86.
 ; Entry:
 ;   ECX      = this_ptr
 ;   [esp+00] = caller return address (ret_addr)
@@ -186,21 +187,76 @@ __aulldiv ENDP
 ;   [esp+20] = native_size_of_code
 ; Preserves EBX, ESI, EDI, EBP; cleans 20 bytes (ret 14h).
 ALIGN 16
-PUBLIC _SvClrCompileMethodThiscallX86
-_SvClrCompileMethodThiscallX86 PROC
+PUBLIC _SvClrCompileMethodThiscallSlot0X86
+_SvClrCompileMethodThiscallSlot0X86 PROC
     push ebp
     mov ebp, esp
-    push dword ptr [ebp+4]      ; arg7: ret_addr
-    push dword ptr [ebp+24]     ; arg6: native_size_of_code
-    push dword ptr [ebp+20]     ; arg5: entry_address
-    push dword ptr [ebp+16]     ; arg4: flags
-    push dword ptr [ebp+12]     ; arg3: method_info
-    push dword ptr [ebp+8]      ; arg2: comp_hnd
-    push ecx                    ; arg1: this_ptr
-    call _SvClrCompileMethodCoreClrX86@28
+    push dword ptr [ebp+4]      ; arg8: ret_addr
+    push dword ptr [ebp+24]     ; arg7: native_size_of_code
+    push dword ptr [ebp+20]     ; arg6: entry_address
+    push dword ptr [ebp+16]     ; arg5: flags
+    push dword ptr [ebp+12]     ; arg4: method_info
+    push dword ptr [ebp+8]      ; arg3: comp_hnd
+    push ecx                    ; arg2: this_ptr
+    push 0                      ; arg1: slot_idx
+    call _SvClrCompileMethodCoreClrSlotX86@32
     pop ebp
     ret 14h
-_SvClrCompileMethodThiscallX86 ENDP
+_SvClrCompileMethodThiscallSlot0X86 ENDP
+
+ALIGN 16
+PUBLIC _SvClrCompileMethodThiscallSlot1X86
+_SvClrCompileMethodThiscallSlot1X86 PROC
+    push ebp
+    mov ebp, esp
+    push dword ptr [ebp+4]
+    push dword ptr [ebp+24]
+    push dword ptr [ebp+20]
+    push dword ptr [ebp+16]
+    push dword ptr [ebp+12]
+    push dword ptr [ebp+8]
+    push ecx
+    push 1
+    call _SvClrCompileMethodCoreClrSlotX86@32
+    pop ebp
+    ret 14h
+_SvClrCompileMethodThiscallSlot1X86 ENDP
+
+ALIGN 16
+PUBLIC _SvClrCompileMethodThiscallSlot2X86
+_SvClrCompileMethodThiscallSlot2X86 PROC
+    push ebp
+    mov ebp, esp
+    push dword ptr [ebp+4]
+    push dword ptr [ebp+24]
+    push dword ptr [ebp+20]
+    push dword ptr [ebp+16]
+    push dword ptr [ebp+12]
+    push dword ptr [ebp+8]
+    push ecx
+    push 2
+    call _SvClrCompileMethodCoreClrSlotX86@32
+    pop ebp
+    ret 14h
+_SvClrCompileMethodThiscallSlot2X86 ENDP
+
+ALIGN 16
+PUBLIC _SvClrCompileMethodThiscallSlot3X86
+_SvClrCompileMethodThiscallSlot3X86 PROC
+    push ebp
+    mov ebp, esp
+    push dword ptr [ebp+4]
+    push dword ptr [ebp+24]
+    push dword ptr [ebp+20]
+    push dword ptr [ebp+16]
+    push dword ptr [ebp+12]
+    push dword ptr [ebp+8]
+    push ecx
+    push 3
+    call _SvClrCompileMethodCoreClrSlotX86@32
+    pop ebp
+    ret 14h
+_SvClrCompileMethodThiscallSlot3X86 ENDP
 
 ; int __stdcall SvCallThiscall5X86(void* fn, void* this_ptr, void* comp_hnd,
 ;                                  void* method_info, unsigned int flags,

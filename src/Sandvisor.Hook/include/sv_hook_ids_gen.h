@@ -9,11 +9,11 @@
 extern "C" {
 #endif
 
-#define kSvGeneratedAbiHash ((uint64_t)0x4E6460EFB074DBC7ULL)
+#define kSvGeneratedAbiHash ((uint64_t)0x76A3D0BBB4EB6208ULL)
 
 enum {
   kSvSpecCategoryCount = 15u,
-  kSvSpecApiCount = 273u,
+  kSvSpecApiCount = 279u,
   kSvSpecSignalCount = 38u,
 };
 
@@ -235,6 +235,11 @@ typedef enum SvApiId {
   kSvApiJsRunScript = 0x0707u,
   kSvApiJsParseScript = 0x0708u,
   kSvApiJsRunSerializedScript = 0x0709u,
+  kSvApiClrCreateInstance = 0x070Au,
+  kSvApiCorBindToRuntimeEx = 0x070Bu,
+  kSvApiCoreClrInitialize = 0x070Cu,
+  kSvApiHostFxrInitForRuntimeConfig = 0x070Du,
+  kSvApiHostFxrInitForCommandLine = 0x070Eu,
   kSvApiNtQuerySystemInformation = 0x0801u,
   kSvApiNtQueryInformationProcess = 0x0802u,
   kSvApiNtSetInformationThread = 0x0803u,
@@ -270,6 +275,7 @@ typedef enum SvApiId {
   kSvApiEnumWindows = 0x0821u,
   kSvApiGetPhysicallyInstalledSystemMemory = 0x0822u,
   kSvApiRtlGetVersion = 0x0823u,
+  kSvApiRtlSetEnvironmentVar = 0x0824u,
   kSvApiUnhookAttempt = 0x0901u,
   kSvApiUnhookIntegrityViolation = 0x0902u,
   kSvApiNtOpenSectionKnownDlls = 0x0903u,

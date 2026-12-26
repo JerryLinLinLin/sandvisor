@@ -97,6 +97,10 @@ _Use_decl_annotations_ void SvTrampolineSetLateAttachMode(bool late_attach) {
   SvAtomicStoreU32(&g_late_attach_mode, late_attach ? 1u : 0u);
 }
 
+bool SvTrampolineGetLateAttachMode(void) {
+  return SvAtomicLoadU32(&g_late_attach_mode) != 0u;
+}
+
 static LONG PatchMemoryExceptionFilter(_In_ DWORD exception_code) {
   return (exception_code == EXCEPTION_ACCESS_VIOLATION ||
           exception_code == EXCEPTION_IN_PAGE_ERROR)

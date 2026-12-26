@@ -22,9 +22,9 @@ internal readonly record struct HookSignalManifestEntry(
 
 internal static class HookCoverageManifestGenerated
 {
-    public const ulong GeneratedAbiHash = 0x4E6460EFB074DBC7UL;
+    public const ulong GeneratedAbiHash = 0x76A3D0BBB4EB6208UL;
     public const int TotalCategoryCount = 15;
-    public const int TotalApiCount = 273;
+    public const int TotalApiCount = 279;
     public const int TotalSignalCount = 38;
 
     public static readonly HookSpecManifestEntry[] AllApis =
@@ -228,6 +228,11 @@ internal static class HookCoverageManifestGenerated
         new HookSpecManifestEntry(0x0707u, "JsRunScript", "JsRunScript", "chakra.dll", "Script", 2),
         new HookSpecManifestEntry(0x0708u, "JsParseScript", "JsParseScript", "chakra.dll", "Script", 2),
         new HookSpecManifestEntry(0x0709u, "JsRunSerializedScript", "JsRunSerializedScript", "chakra.dll", "Script", 2),
+        new HookSpecManifestEntry(0x070Au, "ClrCreateInstance", "CLRCreateInstance", "mscoree.dll", "Script", 2),
+        new HookSpecManifestEntry(0x070Bu, "CorBindToRuntimeEx", "CorBindToRuntimeEx", "mscoree.dll", "Script", 3),
+        new HookSpecManifestEntry(0x070Cu, "CoreClrInitialize", "coreclr_initialize", "coreclr.dll", "Script", 3),
+        new HookSpecManifestEntry(0x070Du, "HostFxrInitForRuntimeConfig", "hostfxr_initialize_for_runtime_config", "hostfxr.dll", "Script", 1),
+        new HookSpecManifestEntry(0x070Eu, "HostFxrInitForCommandLine", "hostfxr_initialize_for_dotnet_command_line", "hostfxr.dll", "Script", 2),
         new HookSpecManifestEntry(0x0801u, "NtQuerySystemInformation", "NtQuerySystemInformation", "ntdll.dll", "AntiEvasion", 2),
         new HookSpecManifestEntry(0x0802u, "NtQueryInformationProcess", "NtQueryInformationProcess", "ntdll.dll", "AntiEvasion", 3),
         new HookSpecManifestEntry(0x0803u, "NtSetInformationThread", "NtSetInformationThread", "ntdll.dll", "AntiEvasion", 4),
@@ -263,6 +268,7 @@ internal static class HookCoverageManifestGenerated
         new HookSpecManifestEntry(0x0821u, "EnumWindows", "EnumWindows", "user32.dll", "AntiEvasion", 2),
         new HookSpecManifestEntry(0x0822u, "GetPhysicallyInstalledSystemMemory", "GetPhysicallyInstalledSystemMemory", "kernel32.dll", "AntiEvasion", 1),
         new HookSpecManifestEntry(0x0823u, "RtlGetVersion", "RtlGetVersion", "ntdll.dll", "AntiEvasion", 3),
+        new HookSpecManifestEntry(0x0824u, "RtlSetEnvironmentVar", "RtlSetEnvironmentVar", "ntdll.dll", "AntiEvasion", 2),
         new HookSpecManifestEntry(0x0901u, "UnhookAttempt", "UnhookAttempt", "ntdll.dll", "Unhook", 2),
         new HookSpecManifestEntry(0x0902u, "UnhookIntegrityViolation", "UnhookIntegrityViolation", "ntdll.dll", "Unhook", 2),
         new HookSpecManifestEntry(0x0903u, "NtOpenSectionKnownDlls", "NtOpenSection", "ntdll.dll", "Unhook", 2),
