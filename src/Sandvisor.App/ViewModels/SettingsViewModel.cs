@@ -13,6 +13,7 @@ using Sandvisor.App.Services;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
 using Sandvisor.Core.Skills;
 
@@ -62,17 +63,18 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     public SettingsViewModel(
         ISandvisorBackendClient backend,
         Func<Task> refreshStateAsync,
-        Action<string, string> showToast,
-        Action<string> showErrorDialog,
+        ShellUiCallbacks ui,
         IModernContextMenuService? contextMenuService = null,
         IAutoStartService? autoStartService = null,
         IShellLanguagePreferenceService? shellLanguageService = null,
         Func<AgentSkillEnvironment>? agentSkillEnvironmentFactory = null)
     {
+        ArgumentNullException.ThrowIfNull(ui);
+
         _backend = backend;
         _refreshStateAsync = refreshStateAsync;
-        _showToast = showToast;
-        _showErrorDialog = showErrorDialog;
+        _showToast = ui.ShowInfoToast;
+        _showErrorDialog = ui.ShowErrorDialog;
         _contextMenuService = contextMenuService ?? new ModernContextMenuService();
         _autoStartService = autoStartService ?? new AutoStartService();
         _shellLanguageService = shellLanguageService ?? ShellLanguagePreferenceService.NoOp;
@@ -1935,8 +1937,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             ProcessExitGracePeriodSeconds = Math.Clamp((int)Math.Round(ProcessExitGracePeriodSeconds), 10, 300),
             UiLanguage = uiLanguage,
             UiTheme = uiTheme,
-            DefaultProcessorCount = Math.Clamp(cpuCores, 1, Environment.ProcessorCount),
-            DefaultMemoryLimitMb = Math.Clamp(memoryGb, 2, 64) * 1024,
+            DefaultProcessorCount = Math.Clamp(cpuCores, SandvisorSettingsBounds.MinProcessorCount, Environment.ProcessorCount),
+            DefaultMemoryLimitMb = Math.Clamp(memoryGb, 2, SandvisorSettingsBounds.MaxMemoryLimitMb / 1024) * 1024,
             DefaultGpuMode = DefaultGpuEnabled ? GpuMode.Default : GpuMode.Disabled,
             DefaultClipboardMode = SelectedDefaultClipboard?.Value ?? ClipboardMode.Disabled,
             DefaultDropLocation = NormalizeDropLocation(DefaultDropLocation),
@@ -1947,10 +1949,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
                 : _loadedSettings.LogLevel,
             EnableAnimations = EnableAnimations,
             TemplateProcessorCount = editedFields.Contains(nameof(SandvisorGlobalSettings.TemplateProcessorCount))
-                ? Math.Clamp(templateCpuCores, 1, Environment.ProcessorCount)
+                ? Math.Clamp(templateCpuCores, SandvisorSettingsBounds.MinProcessorCount, Environment.ProcessorCount)
                 : _loadedSettings.TemplateProcessorCount,
             TemplateMemoryLimitMb = editedFields.Contains(nameof(SandvisorGlobalSettings.TemplateMemoryLimitMb))
-                ? Math.Clamp(templateMemoryGb, 2, 64) * 1024
+                ? Math.Clamp(templateMemoryGb, 2, SandvisorSettingsBounds.MaxMemoryLimitMb / 1024) * 1024
                 : _loadedSettings.TemplateMemoryLimitMb,
             TemplateNetworkMode = editedFields.Contains(nameof(SandvisorGlobalSettings.TemplateNetworkMode))
                 ? TemplateNetworkMode

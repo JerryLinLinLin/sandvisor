@@ -479,18 +479,19 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         Func<string, Task> openEditorDesktopAsync,
         Func<string, Task<SoftwareTemplateRecord?>> cloneTemplateForEditAsync,
         Func<string, string, Task> sealTemplateAsync,
-        Action<string, string, ToastSeverity> showToast,
-        Action<string> showErrorDialog,
+        ShellUiCallbacks ui,
         Action closeModal)
     {
+        ArgumentNullException.ThrowIfNull(ui);
+
         _backend = backend;
         _catalog = catalog;
         _refreshStateAsync = refreshStateAsync;
         _openEditorDesktopAsync = openEditorDesktopAsync;
         _cloneTemplateForEditAsync = cloneTemplateForEditAsync;
         _sealTemplateAsync = sealTemplateAsync;
-        _showToast = showToast;
-        _showErrorDialog = showErrorDialog;
+        _showToast = ui.ShowToast;
+        _showErrorDialog = ui.ShowErrorDialog;
         _closeModal = closeModal;
 
         CategoryTabs =

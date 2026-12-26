@@ -2448,8 +2448,11 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
                     openEditorDesktopAsync: static _ => Task.CompletedTask,
                     cloneTemplateForEditAsync: static _ => Task.FromResult<SoftwareTemplateRecord?>(null),
                     sealTemplateAsync: static (_, _) => Task.CompletedTask,
-                    showToast: static (_, _, _) => { },
-                    showErrorDialog: static _ => { },
+                    ui: new ShellUiCallbacks(
+                        ShowToast: static (_, _, _) => { },
+                        ShowErrorDialog: static _ => { },
+                        ShowDialog: static _ => { },
+                        CloseDialog: static () => { }),
                     closeModal: static () => { });
                 modalVm.OpenForTemplate(
                     templateA with { Id = "tpl-b-other", SoftwareInventory = [] },

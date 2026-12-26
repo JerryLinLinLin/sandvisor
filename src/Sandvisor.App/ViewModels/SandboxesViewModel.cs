@@ -112,22 +112,21 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         IRailSessionController railController,
         Func<Task> refreshStateAsync,
         Func<RunningSandboxInfo, DeviceRedirectionSettings, CancellationToken, Task<bool>> attachRailAsync,
-        Action<string, string, ToastSeverity> showToast,
-        Action<string> showErrorDialog,
-        Action<ModalDialogViewModel> showDialog,
-        Action closeDialog,
+        ShellUiCallbacks ui,
         Action openNewSandboxWizard,
         Action<string> openInInspector,
         Func<Task>? requestAdminViewAsync = null)
     {
+        ArgumentNullException.ThrowIfNull(ui);
+
         _backend = backend;
         _railController = railController;
         _refreshStateAsync = refreshStateAsync;
         _attachRailAsync = attachRailAsync;
-        _showToast = showToast;
-        _showErrorDialog = showErrorDialog;
-        _showDialog = showDialog;
-        _closeDialog = closeDialog;
+        _showToast = ui.ShowToast;
+        _showErrorDialog = ui.ShowErrorDialog;
+        _showDialog = ui.ShowDialog;
+        _closeDialog = ui.CloseDialog;
         _openNewSandboxWizard = openNewSandboxWizard;
         _openInInspector = openInInspector;
         _requestAdminViewAsync = requestAdminViewAsync;
@@ -1075,8 +1074,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             ActiveVhdxPath: string.Empty,
             SavedStateFilePath: null,
             Resources: new ResourceQuotaSettings(
-                ProcessorCount: Math.Clamp(settings.DefaultProcessorCount, 1, Environment.ProcessorCount),
-                MemoryLimitMb: Math.Clamp(settings.DefaultMemoryLimitMb, 1024, 65536)),
+                ProcessorCount: Math.Clamp(settings.DefaultProcessorCount, SandvisorSettingsBounds.MinProcessorCount, Environment.ProcessorCount),
+                MemoryLimitMb: Math.Clamp(settings.DefaultMemoryLimitMb, SandvisorSettingsBounds.MinSettingsMemoryLimitMb, SandvisorSettingsBounds.MaxMemoryLimitMb)),
             Gpu: new GpuSettings(running.HasGpuPv ? GpuMode.Default : GpuMode.Disabled),
             Network: running.EffectiveNetwork ?? new NetworkProfileConfig(running.NetworkMode),
             Redirection: running.EffectiveRedirection ?? new DeviceRedirectionSettings(Clipboard: settings.DefaultClipboardMode),
@@ -2677,8 +2676,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             TemplateId = EditSelectedTemplate?.TemplateId ?? string.Empty,
             LifecycleMode = EditLifecycleMode,
             Resources = new ResourceQuotaSettings(
-                ProcessorCount: Math.Clamp((int)Math.Round(EditProcessorCount), 1, 64),
-                MemoryLimitMb: Math.Clamp((int)Math.Round(EditMemoryLimitMb), 1024, 131072),
+                ProcessorCount: Math.Clamp((int)Math.Round(EditProcessorCount), SandvisorSettingsBounds.MinProcessorCount, 64),
+                MemoryLimitMb: Math.Clamp((int)Math.Round(EditMemoryLimitMb), SandvisorSettingsBounds.MinSettingsMemoryLimitMb, SandvisorSettingsBounds.MaxMemoryLimitMb),
                 AllowMemoryOvercommit: EditAllowMemoryOvercommit,
                 EnableColdDiscardHint: EditEnableColdDiscardHint),
             Gpu = resolvedGpu,

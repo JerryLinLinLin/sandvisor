@@ -245,11 +245,8 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         Func<bool, NavigationSection, Task> onExitOnboardingAsync,
         Action toggleTheme,
         Func<bool> isDarkTheme,
-        Action<string, string> showToast,
-        Action<string> showErrorDialog,
+        ShellUiCallbacks ui,
         Action? dismissEnvironmentStepForSession = null,
-        Action<ModalDialogViewModel>? showDialog = null,
-        Action? closeDialog = null,
         Func<CancellationToken, Task<UpdateStateSnapshot>>? refreshUpdateStatusAsync = null,
         Func<bool, CancellationToken, Task<UpdateStateSnapshot>>? checkForOnboardingUpdateAsync = null,
         Func<Task<UpdateStateSnapshot>>? downloadUpdateAsync = null,
@@ -257,16 +254,18 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         Func<bool, Task<UpdateApplyLaunchResult?>>? applyUpdateAndRestartAsync = null,
         Action? advanceFromUpdateCheck = null)
     {
+        ArgumentNullException.ThrowIfNull(ui);
+
         _backend = backend;
         _refreshStateAsync = refreshStateAsync;
         _onExitOnboardingAsync = onExitOnboardingAsync;
         _toggleTheme = toggleTheme;
         _isDarkTheme = isDarkTheme;
-        _showToast = showToast;
-        _showErrorDialog = showErrorDialog;
+        _showToast = ui.ShowInfoToast;
+        _showErrorDialog = ui.ShowErrorDialog;
         _dismissEnvironmentStepForSession = dismissEnvironmentStepForSession;
-        _showDialog = showDialog;
-        _closeDialog = closeDialog;
+        _showDialog = ui.ShowDialog;
+        _closeDialog = ui.CloseDialog;
         _refreshUpdateStatusAsync = refreshUpdateStatusAsync;
         _checkForOnboardingUpdateAsync = checkForOnboardingUpdateAsync;
         _downloadUpdateAsync = downloadUpdateAsync;

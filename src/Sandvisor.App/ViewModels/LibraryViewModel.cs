@@ -43,19 +43,18 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         Func<Task> refreshStateAsync,
         Func<RunningSandboxInfo, DeviceRedirectionSettings, CancellationToken, Task<bool>> attachRailAsync,
         Func<RunningSandboxInfo, DeviceRedirectionSettings> resolveRedirection,
-        Action<string, string, ToastSeverity> showToast,
-        Action<string> showErrorDialog,
-        Action<ModalDialogViewModel> showDialog,
-        Action closeDialog)
+        ShellUiCallbacks ui)
     {
+        ArgumentNullException.ThrowIfNull(ui);
+
         _backend = backend;
         _refreshStateAsync = refreshStateAsync;
         _attachRailAsync = attachRailAsync;
         _resolveRedirection = resolveRedirection;
-        _showToast = showToast;
-        _showErrorDialog = showErrorDialog;
-        _showDialog = showDialog;
-        _closeDialog = closeDialog;
+        _showToast = ui.ShowToast;
+        _showErrorDialog = ui.ShowErrorDialog;
+        _showDialog = ui.ShowDialog;
+        _closeDialog = ui.CloseDialog;
 
         NewTemplateName = string.Empty;
         NewTemplateDescription = string.Empty;

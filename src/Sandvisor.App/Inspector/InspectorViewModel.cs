@@ -73,16 +73,17 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
     public InspectorViewModel(
         ISandvisorBackendClient backend,
-        Action<string, string, bool> showToast,
-        Action<string> showErrorDialog,
+        ShellUiCallbacks ui,
         Action? openSettings = null,
         Action? openHome = null,
         Action<string>? openSelectedSandboxGeneral = null,
         SandboxLaunchIconCache? launchIconCache = null)
     {
+        ArgumentNullException.ThrowIfNull(ui);
+
         _backend = backend;
-        _showToast = showToast;
-        _showErrorDialog = showErrorDialog;
+        _showToast = ui.ShowToastWithErrorFlag;
+        _showErrorDialog = ui.ShowErrorDialog;
         _openSettings = openSettings;
         _openHome = openHome;
         _openSelectedSandboxGeneral = openSelectedSandboxGeneral;
