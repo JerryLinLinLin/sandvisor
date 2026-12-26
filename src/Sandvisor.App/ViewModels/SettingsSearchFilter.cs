@@ -89,7 +89,6 @@ public sealed partial class SettingsSearchFilter : ObservableObject
 
     public void Apply(
         string? query,
-        string contextMenuSubtitle,
         string dataRootPath,
         string versionDisplay,
         string? updateStatusTitle = null)
@@ -108,10 +107,10 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         string secGeneral = $"{loc.SettingsSectionGeneral} general appearance 通用 外观";
         ShowLanguage = Matches(terms, secGeneral, loc.SettingsLanguage, "language locale english chinese 显示语言 中文 英文");
         ShowAppearance = Matches(terms, secGeneral, loc.SettingsAppearanceLabel, $"{loc.SettingsThemeSystem} {loc.SettingsThemeLight} {loc.SettingsThemeDark} theme light dark system 主题 浅色 深色 跟随系统");
-        ShowSidebarMica = Matches(terms, secGeneral, loc.SettingsSidebarMicaLabel, $"{loc.SettingsSidebarMicaSub} mica backdrop sidebar translucent 侧边栏 材质 半透明");
+        ShowSidebarMica = Matches(terms, secGeneral, loc.SettingsSidebarMicaLabel, "mica backdrop effect sidebar translucent 侧边栏 材质 半透明 側邊欄 サイドバー");
         ShowToastPosition = Matches(terms, secGeneral, loc.SettingsToastPositionLabel, $"{loc.SettingsToastPosBottomRight} {loc.SettingsToastPosTopRight} {loc.SettingsToastPosBottomLeft} {loc.SettingsToastPosTopLeft} toast notification position corner 通知 弹窗 位置");
-        ShowAnimations = Matches(terms, secGeneral, loc.SettingsAnimationsLabel, $"{loc.SettingsAnimationsSub} animation transition motion 界面动画 过渡");
-        ShowAutoStart = Matches(terms, secGeneral, loc.SettingsAutoStartLabel, $"{loc.SettingsAutoStartSub} startup autostart auto-start auto start sign in login tray boot 开机 自启 启动 托盘 登录 スタートアップ 自動起動 サインイン");
+        ShowAnimations = Matches(terms, secGeneral, loc.SettingsAnimationsLabel, $"{loc.TipSettingsAnimations} animation transition motion 界面动画 过渡");
+        ShowAutoStart = Matches(terms, secGeneral, loc.SettingsAutoStartLabel, $"{loc.TipSettingsAutoStart} startup autostart auto-start auto start sign in login tray boot 开机 自启 启动 托盘 登录 スタートアップ 自動起動 サインイン");
         ShowSectionGeneral = ShowLanguage || ShowAppearance || ShowSidebarMica || ShowToastPosition || ShowAnimations || ShowAutoStart;
 
         // Section 1B: Integrations
@@ -121,7 +120,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
             secIntegrations,
             $"{loc.SettingsAgentSkillLabel} {loc.SettingsAgentSkillInstallTo} {loc.SettingsAgentSkillManage}",
             "ai agent skill skills manage harness claude cursor codex copilot antigravity gemini opencode devin windsurf openclaw cline kilocode kiro trae agents 技能 代理 管理 エージェント スキル");
-        ShowExplorerMenu = Matches(terms, secIntegrations, loc.SettingsExplorerMenuLabel, $"{contextMenuSubtitle} explorer context menu right click shell 资源管理器 右键菜单 檔案總管 右鍵選單 エクスプローラー");
+        ShowExplorerMenu = Matches(terms, secIntegrations, loc.SettingsExplorerMenuLabel, $"{loc.TipSettingsContextMenu} explorer context menu right click shell 资源管理器 右键菜单 檔案總管 右鍵選單 エクスプローラー");
         ShowSectionIntegrations = ShowAgentSkills || ShowExplorerMenu;
 
         // Section 2: Sandbox Defaults
@@ -129,7 +128,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         ShowDefaultLifecycle = Matches(terms, secSandbox, loc.SettingsDefaultLifecycleLabel, $"{loc.HomePrefAutoClean} {loc.HomePrefKeepData} {loc.TipHomeLifecycle} lifecycle ephemeral disposable persistent auto clean keep data 关闭后 自动清理 保留数据 一次性 持久 自動清除 保留資料 自動消去 データ保持");
         ShowDefaultNetwork = Matches(terms, secSandbox, loc.SettingsDefaultNetworkLabel, $"{loc.HomePrefOffline} {loc.HomePrefInternetOnly} {loc.TipHomeNetwork} network offline internet nat vpn bridge 网络 断网 仅外网 自定义");
         ShowDefaultTemplate = Matches(terms, secSandbox, loc.SettingsDefaultTemplateLabel, "template software 软件模板 模板");
-        ShowDefaultDropLocation = Matches(terms, secSandbox, loc.SettingsDefaultDropLocationLabel, $"{loc.SettingsDefaultDropLocationSub} {loc.SettingsDropLocationDownloads} {loc.SettingsDropLocationDesktop} drop location folder downloads desktop 文件放入 下载 桌面");
+        ShowDefaultDropLocation = Matches(terms, secSandbox, loc.SettingsDefaultDropLocationLabel, $"{loc.TipSettingsDefaultDropLocation} {loc.SettingsDropLocationDownloads} {loc.SettingsDropLocationDesktop} drop location folder downloads desktop 文件放入 下载 桌面");
         ShowDefaultResources = Matches(terms, secSandbox, loc.SettingsDefaultResourcesLabel, "cpu memory ram cores resources 内存 核 资源");
         ShowDefaultGpu = Matches(terms, secSandbox, loc.SettingsDefaultGpuLabel, $"{loc.SettingsDefaultGpuTooltip} gpu graphics acceleration 显卡 加速");
         ShowDefaultClipboard = Matches(terms, secSandbox, loc.SettingsDefaultClipboardLabel, $"{loc.SandboxesClipboardDisabled} {loc.SandboxesClipboardHostToGuest} {loc.SandboxesClipboardBidirectional} clipboard copy paste 剪贴板");
@@ -160,7 +159,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
 
         // Section 6: Logging & Diagnostics
         string secDiag = $"{loc.SettingsSectionDiagnostics} logging diagnostics 日志 诊断";
-        ShowLogLevel = Matches(terms, secDiag, loc.SettingsLogLevelLabel, $"{loc.SettingsLogLevelSub} {loc.SettingsLogLevelStandard} {loc.SettingsLogLevelDebug} log level debug standard 日志级别 标准 调试");
+        ShowLogLevel = Matches(terms, secDiag, loc.SettingsLogLevelLabel, $"{loc.TipSettingsLogLevel} {loc.SettingsLogLevelStandard} {loc.SettingsLogLevelDebug} log level debug standard 日志级别 标准 调试");
         ShowMaxActivityStorage = Matches(terms, secDiag, loc.SettingsMaxActivityStorageLabel, $"{loc.TipSettingsMaxActivityStorage} activity history retention storage limit size quota 活动记录 历史 容量 上限 留存 保留 アクティビティ 履歴 上限");
         ShowDiagnosticsBundle = Matches(terms, secDiag, loc.SettingsDiagnosticsBundleLabel, $"{loc.SettingsDiagnosticsBundleSub} {loc.SettingsExportDiagnosticsButton} diagnostics export zip bundle 诊断日志包 打包");
         ShowSectionDiagnostics = ShowLogLevel || ShowMaxActivityStorage || ShowDiagnosticsBundle;

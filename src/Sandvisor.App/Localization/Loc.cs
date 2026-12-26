@@ -312,16 +312,14 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string SettingsDefaultLifecycleLabel => GetApp("Settings.DefaultLifecycleLabel");
     public string SettingsDefaultTemplateLabel => GetApp("Settings.DefaultTemplateLabel");
     public string SettingsDefaultDropLocationLabel => GetApp("Settings.DefaultDropLocationLabel");
-    public string SettingsDefaultDropLocationSub => GetApp("Settings.DefaultDropLocationSub");
+    public string TipSettingsDefaultDropLocation => GetApp("Tip.SettingsDefaultDropLocation");
     public string SettingsDropLocationDownloads => GetApp("Settings.DropLocationDownloads");
     public string SettingsDropLocationDesktop => GetApp("Settings.DropLocationDesktop");
     public string SettingsGracePeriodLabel => GetApp("Settings.GracePeriodLabel");
     public string SettingsStorageLocationLabel => GetApp("Settings.StorageLocationLabel");
     public string SettingsChangeFolderTooltip => GetApp("Settings.ChangeFolderTooltip");
     public string SettingsExplorerMenuLabel => GetApp("Settings.ExplorerMenuLabel");
-    public string SettingsContextMenuEnabledSub => GetApp("Settings.ContextMenuEnabledSub");
-    public string SettingsContextMenuDisabledSub => GetApp("Settings.ContextMenuDisabledSub");
-    public string SettingsContextMenuUnavailableSub => GetApp("Settings.ContextMenuUnavailableSub");
+    public string SettingsContextMenuUnavailable => GetApp("Settings.ContextMenuUnavailable");
     public string SettingsContextMenuEnabledStatus => GetApp("Settings.ContextMenuEnabledStatus");
     public string SettingsContextMenuDisabledStatus => GetApp("Settings.ContextMenuDisabledStatus");
     public string SettingsContextMenuUpdateFailed => GetApp("Settings.ContextMenuUpdateFailed");
@@ -496,7 +494,7 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string SettingsToastPosBottomLeft => GetApp("Settings.ToastPosBottomLeft");
     public string SettingsToastPosTopLeft => GetApp("Settings.ToastPosTopLeft");
     public string SettingsAnimationsLabel => GetApp("Settings.AnimationsLabel");
-    public string SettingsAnimationsSub => GetApp("Settings.AnimationsSub");
+    public string TipSettingsAnimations => GetApp("Tip.SettingsAnimations");
 
     public string SandboxesApplyingSettings => GetApp("Sandboxes.ApplyingSettings");
     public string SandboxesApplyingNetwork => GetApp("Sandboxes.ApplyingNetwork");
@@ -532,7 +530,7 @@ public sealed partial class Loc : INotifyPropertyChanged
 
     public string SettingsSectionDiagnostics => GetApp("Settings.SectionDiagnostics");
     public string SettingsLogLevelLabel => GetApp("Settings.LogLevelLabel");
-    public string SettingsLogLevelSub => GetApp("Settings.LogLevelSub");
+    public string TipSettingsLogLevel => GetApp("Tip.SettingsLogLevel");
     public string SettingsLogLevelStandard => GetApp("Settings.LogLevelStandard");
     public string SettingsLogLevelDebug => GetApp("Settings.LogLevelDebug");
     public string SettingsMaxActivityStorageLabel => GetApp("Settings.MaxActivityStorageLabel");
@@ -835,7 +833,6 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string CommonElevationCancelled => GetApp("Common.ElevationCancelled");
 
     public string SettingsSidebarMicaLabel => GetApp("Settings.SidebarMicaLabel");
-    public string SettingsSidebarMicaSub => GetApp("Settings.SidebarMicaSub");
     public string TipHomeClipboard => GetApp("Tip.HomeClipboard");
     public string StatusPopoverQuickLaunchLabel => GetApp("StatusPopover.QuickLaunchLabel");
     public string StatusPopoverServiceLabel => GetApp("StatusPopover.ServiceLabel");
@@ -874,7 +871,7 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string SettingsSearchClearButton => GetApp("Settings.SearchClearButton");
     public string SettingsAboutRepoTooltip => GetApp("Settings.AboutRepoTooltip");
     public string SettingsAutoStartLabel => GetApp("Settings.AutoStartLabel");
-    public string SettingsAutoStartSub => GetApp("Settings.AutoStartSub");
+    public string TipSettingsAutoStart => GetApp("Tip.SettingsAutoStart");
     public string SettingsAutoStartEnabledStatus => GetApp("Settings.AutoStartEnabledStatus");
     public string SettingsAutoStartDisabledStatus => GetApp("Settings.AutoStartDisabledStatus");
     public string SettingsPrivacyPolicyButton => GetApp("Settings.PrivacyPolicyButton");

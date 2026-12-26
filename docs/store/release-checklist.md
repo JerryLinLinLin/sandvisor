@@ -17,7 +17,7 @@
 3. Local clean-VM smoke test (Windows 11 x64):
    - Run `Sandvisor-Setup-<version>-win-x64.exe --silent --no-launch --no-autostart --no-desktop-shortcut` and assert exit code `0`.
    - Verify `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Sandvisor` contains `DisplayName`, `DisplayVersion`, `Publisher`, `InstallLocation`, `DisplayIcon`, `UninstallString`, `QuietUninstallString`, `URLInfoAbout`, `HelpLink`, `InstallDate`, `EstimatedSize`, and `NoModify`.
-   - Verify `HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\Sandvisor` is NOT set on fresh Store install, and toggling **Settings → General → Start in system tray at Windows sign-in** writes/removes it without UAC.
+   - Verify `HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\Sandvisor` is NOT set on fresh Store install, and toggling **Settings → General → Launch at sign-in** writes/removes it without UAC.
    - Run `"C:\Program Files\Sandvisor\Sandvisor-Setup.exe" --uninstall --silent`, assert the command blocks until complete, returns exit code `0`, leaves zero remnants in `C:\Program Files\Sandvisor`, `%LOCALAPPDATA%\Sandvisor`, `C:\ProgramData\Sandvisor` (when empty), `C:\Windows\Temp\Sandvisor-Setup-Lock`, and `PendingFileRenameOperations`.
 
 ## 3. Partner Center Package Configuration (First Manual Submission)

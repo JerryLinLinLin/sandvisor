@@ -167,16 +167,15 @@
                   </Grid>
                 </Border>
 
-                <!-- Sidebar Mica Backdrop (Default ON) -->
-                <Border Classes="PropRow" IsVisible="{Binding Search.ShowSidebarMica}">
+                <!-- Mica Backdrop (Default ON) -->
+                <Border x:Name="SidebarMicaSettingsRow"
+                        Classes="PropRow"
+                        IsVisible="{Binding Search.ShowSidebarMica}">
                   <Grid ColumnDefinitions="*,Auto">
-                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
-                      <TextBlock Classes="PropKey"
-                                 Text="{Binding SettingsSidebarMicaLabel, Source={x:Static loc:Loc.Instance}}"
-                                 VerticalAlignment="Center" />
-                      <TextBlock Classes="PropSub"
-                                 Text="{Binding SettingsSidebarMicaSub, Source={x:Static loc:Loc.Instance}}" />
-                    </StackPanel>
+                    <TextBlock Grid.Column="0"
+                               Classes="PropKey"
+                               Text="{Binding SettingsSidebarMicaLabel, Source={x:Static loc:Loc.Instance}}"
+                               VerticalAlignment="Center" />
                     <ToggleButton x:Name="SidebarMicaToggle"
                                   Grid.Column="1"
                                   Classes="FlatToggle"
@@ -206,14 +205,16 @@
                 </Border>
 
                 <!-- UI Animations -->
-                <Border Classes="PropRow" IsVisible="{Binding Search.ShowAnimations}">
+                <Border x:Name="AnimationsSettingsRow"
+                        Classes="PropRow"
+                        IsVisible="{Binding Search.ShowAnimations}">
                   <Grid ColumnDefinitions="*,Auto">
-                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                       <TextBlock Classes="PropKey"
                                  Text="{Binding SettingsAnimationsLabel, Source={x:Static loc:Loc.Instance}}"
                                  VerticalAlignment="Center" />
-                      <TextBlock Classes="PropSub"
-                                 Text="{Binding SettingsAnimationsSub, Source={x:Static loc:Loc.Instance}}" />
+                      <controls:InfoTip x:Name="AnimationsInfoTip"
+                                        Tip="{Binding TipSettingsAnimations, Source={x:Static loc:Loc.Instance}}" />
                     </StackPanel>
                     <ToggleButton Grid.Column="1"
                                   Classes="FlatToggle"
@@ -221,16 +222,17 @@
                   </Grid>
                 </Border>
 
-                <!-- Start in System Tray at Windows Sign-In (Per-user HKCU\...\Run, no UAC) -->
-                <Border Classes="PropRow" IsVisible="{Binding Search.ShowAutoStart}">
+                <!-- Launch at Windows Sign-In (Per-user HKCU\...\Run, no UAC) -->
+                <Border x:Name="AutoStartSettingsRow"
+                        Classes="PropRow"
+                        IsVisible="{Binding Search.ShowAutoStart}">
                   <Grid ColumnDefinitions="*,Auto">
-                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center" Margin="0,0,12,0">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="0,0,12,0">
                       <TextBlock Classes="PropKey"
                                  Text="{Binding SettingsAutoStartLabel, Source={x:Static loc:Loc.Instance}}"
                                  VerticalAlignment="Center" />
-                      <TextBlock Classes="PropSub"
-                                 Text="{Binding SettingsAutoStartSub, Source={x:Static loc:Loc.Instance}}"
-                                 TextWrapping="Wrap" />
+                      <controls:InfoTip x:Name="AutoStartInfoTip"
+                                        Tip="{Binding TipSettingsAutoStart, Source={x:Static loc:Loc.Instance}}" />
                     </StackPanel>
                     <ToggleButton x:Name="AutoStartToggle"
                                   Grid.Column="1"
@@ -348,15 +350,16 @@
                 </Border>
 
                 <!-- Explorer Context Menu (Single Clean Enable/Disable Switch) -->
-                <Border Classes="PropRow" IsVisible="{Binding Search.ShowExplorerMenu}">
+                <Border x:Name="ExplorerContextMenuSettingsRow"
+                        Classes="PropRow"
+                        IsVisible="{Binding Search.ShowExplorerMenu}">
                   <Grid ColumnDefinitions="*,Auto">
-                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                       <TextBlock Classes="PropKey"
                                  Text="{Binding SettingsExplorerMenuLabel, Source={x:Static loc:Loc.Instance}}"
                                  VerticalAlignment="Center" />
-                      <TextBlock x:Name="ExplorerContextMenuSubtitle"
-                                 Classes="PropSub"
-                                 Text="{Binding ContextMenuSubtitle}" />
+                      <controls:InfoTip x:Name="ExplorerContextMenuInfoTip"
+                                        Tip="{Binding TipSettingsContextMenu, Source={x:Static loc:Loc.Instance}}" />
                     </StackPanel>
                     <ToggleButton x:Name="ExplorerContextMenuToggle"
                                   Grid.Column="1"
@@ -454,14 +457,16 @@
                 </Border>
 
                 <!-- Default Drop Location -->
-                <Border Classes="PropRow" IsVisible="{Binding Search.ShowDefaultDropLocation}">
+                <Border x:Name="DefaultDropLocationSettingsRow"
+                        Classes="PropRow"
+                        IsVisible="{Binding Search.ShowDefaultDropLocation}">
                   <Grid ColumnDefinitions="*,Auto">
-                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                       <TextBlock Classes="PropKey"
                                  Text="{Binding SettingsDefaultDropLocationLabel, Source={x:Static loc:Loc.Instance}}"
                                  VerticalAlignment="Center" />
-                      <TextBlock Classes="PropSub"
-                                 Text="{Binding SettingsDefaultDropLocationSub, Source={x:Static loc:Loc.Instance}}" />
+                      <controls:InfoTip x:Name="DefaultDropLocationInfoTip"
+                                        Tip="{Binding TipSettingsDefaultDropLocation, Source={x:Static loc:Loc.Instance}}" />
                     </StackPanel>
                     <Border Grid.Column="1" Classes="SegTrack" VerticalAlignment="Center">
                       <StackPanel Orientation="Horizontal" Spacing="2">
@@ -853,14 +858,16 @@
                     IsVisible="{Binding Search.ShowSectionDiagnostics}">
               <StackPanel Spacing="0">
                 <!-- Log Level -->
-                <Border Classes="PropRow" IsVisible="{Binding Search.ShowLogLevel}">
+                <Border x:Name="LogLevelSettingsRow"
+                        Classes="PropRow"
+                        IsVisible="{Binding Search.ShowLogLevel}">
                   <Grid ColumnDefinitions="*,Auto">
-                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                       <TextBlock Classes="PropKey"
                                  Text="{Binding SettingsLogLevelLabel, Source={x:Static loc:Loc.Instance}}"
                                  VerticalAlignment="Center" />
-                      <TextBlock Classes="PropSub"
-                                 Text="{Binding SettingsLogLevelSub, Source={x:Static loc:Loc.Instance}}" />
+                      <controls:InfoTip x:Name="LogLevelInfoTip"
+                                        Tip="{Binding TipSettingsLogLevel, Source={x:Static loc:Loc.Instance}}" />
                     </StackPanel>
                     <Border Grid.Column="1" Classes="SegTrack" VerticalAlignment="Center">
                       <StackPanel Orientation="Horizontal" Spacing="2">

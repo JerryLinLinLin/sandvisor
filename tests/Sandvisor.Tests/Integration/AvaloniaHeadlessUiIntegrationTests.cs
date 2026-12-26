@@ -12795,18 +12795,23 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             PumpUi(unsignedWindow);
 
             SettingsView settingsView = FindSingleDescendant<SettingsView>(unsignedWindow);
+            Border explorerRow = Assert.IsType<Border>(settingsView.FindControl<Border>("ExplorerContextMenuSettingsRow"));
             ToggleButton? toggle = settingsView.FindControl<ToggleButton>("ExplorerContextMenuToggle");
-            TextBlock? subtitle = settingsView.FindControl<TextBlock>("ExplorerContextMenuSubtitle");
+            InfoTip? infoTip = settingsView.FindControl<InfoTip>("ExplorerContextMenuInfoTip");
 
             Assert.NotNull(toggle);
-            Assert.NotNull(subtitle);
+            Assert.NotNull(infoTip);
+            Assert.Null(settingsView.FindControl<TextBlock>("ExplorerContextMenuSubtitle"));
+            Assert.DoesNotContain(
+                explorerRow.GetVisualDescendants().OfType<TextBlock>(),
+                static tb => tb.Classes.Contains("PropSub"));
             Assert.False(unsignedVm.Settings.IsContextMenuAvailable);
             Assert.False(unsignedVm.Settings.IsContextMenuInstalled);
             Assert.False(toggle.IsEnabled);
             Assert.Equal(false, toggle.IsChecked);
             Assert.True(ToolTip.GetShowOnDisabled(toggle));
             Assert.Equal("Requires a signed release build", ToolTip.GetTip(toggle));
-            Assert.Equal("Requires a signed release build", subtitle.Text);
+            Assert.Equal(Loc.Instance.TipSettingsContextMenu, infoTip.Tip);
             Assert.Single(
                 settingsView.GetVisualDescendants().OfType<TextBlock>(),
                 static tb => string.Equals(tb.Text, "Explorer context menu", StringComparison.Ordinal));
@@ -12827,10 +12832,10 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 PumpUi(unsignedWindow);
 
                 Assert.Equal(expectedTitle, Loc.Instance.SettingsExplorerMenuLabel);
-                Assert.Equal(expectedUnavailable, subtitle.Text);
+                Assert.Equal(Loc.Instance.TipSettingsContextMenu, infoTip.Tip);
                 Assert.Equal(expectedUnavailable, ToolTip.GetTip(toggle));
                 Assert.DoesNotContain('·', Loc.Instance.SettingsExplorerMenuLabel);
-                Assert.DoesNotContain('·', subtitle.Text ?? string.Empty);
+                Assert.DoesNotContain('·', infoTip.Tip ?? string.Empty);
                 Assert.DoesNotContain("Classic", Loc.Instance.SettingsExplorerMenuLabel, StringComparison.OrdinalIgnoreCase);
                 Assert.DoesNotContain("旧版", Loc.Instance.SettingsExplorerMenuLabel, StringComparison.Ordinal);
             }
@@ -12862,18 +12867,22 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             PumpUi(signedWindow);
 
             SettingsView settingsView = FindSingleDescendant<SettingsView>(signedWindow);
+            Border explorerRow = Assert.IsType<Border>(settingsView.FindControl<Border>("ExplorerContextMenuSettingsRow"));
             ToggleButton toggle = Assert.IsType<ToggleButton>(settingsView.FindControl<ToggleButton>("ExplorerContextMenuToggle"));
-            TextBlock subtitle = Assert.IsType<TextBlock>(settingsView.FindControl<TextBlock>("ExplorerContextMenuSubtitle"));
+            InfoTip infoTip = Assert.IsType<InfoTip>(settingsView.FindControl<InfoTip>("ExplorerContextMenuInfoTip"));
 
             Assert.True(signedVm.Settings.IsContextMenuAvailable);
             Assert.True(toggle.IsEnabled);
             Assert.Equal(false, toggle.IsChecked);
             Assert.Null(ToolTip.GetTip(toggle));
-            Assert.Equal(Loc.Instance.SettingsContextMenuDisabledSub, subtitle.Text);
+            Assert.Equal(Loc.Instance.TipSettingsContextMenu, infoTip.Tip);
+            Assert.DoesNotContain(
+                explorerRow.GetVisualDescendants().OfType<TextBlock>(),
+                static tb => tb.Classes.Contains("PropSub"));
 
             int uiThreadId = Environment.CurrentManagedThreadId;
 
-            // Enable via the bound ToggleButton.
+            // Enable via the bound ToggleButton: left-hand label and InfoTip remain state-invariant.
             toggle.IsChecked = true;
             PumpUi(signedWindow);
             await signedVm.Settings.WaitForPendingSaveAsync();
@@ -12885,7 +12894,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.True(signedVm.Settings.IsContextMenuInstalled);
             Assert.Equal(true, toggle.IsChecked);
             Assert.True(toggle.IsEnabled);
-            Assert.Equal(Loc.Instance.SettingsContextMenuEnabledSub, subtitle.Text);
+            Assert.Equal(Loc.Instance.TipSettingsContextMenu, infoTip.Tip);
             Assert.Contains(
                 signedVm.Notifications,
                 n => string.Equals(n.Body, Loc.Instance.SettingsContextMenuEnabledStatus, StringComparison.Ordinal));
@@ -12917,7 +12926,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             PumpUi(signedWindow);
             Assert.False(signedVm.HasActiveDialog);
 
-            // Successful disable persists ModernContextMenuInstalled = false.
+            // Successful disable persists ModernContextMenuInstalled = false while left copy stays invariant.
             signedService.NextUninstallResult = new ContextMenuOperationResult(Success: true);
             toggle.IsChecked = false;
             PumpUi(signedWindow);
@@ -12928,7 +12937,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.Equal(false, signedService.LastUninstallAllUsers);
             Assert.False(signedVm.Settings.IsContextMenuInstalled);
             Assert.Equal(false, toggle.IsChecked);
-            Assert.Equal(Loc.Instance.SettingsContextMenuDisabledSub, subtitle.Text);
+            Assert.Equal(Loc.Instance.TipSettingsContextMenu, infoTip.Tip);
             SandvisorGlobalSettings persistedAfterDisable = signedBackend.SentRequests
                 .Last(static r => r.Command == IpcCommands.UpdateSettings)
                 .Settings!;
@@ -12967,7 +12976,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         Assert.Equal(1, autoService.InstallCallCount);
         Assert.Equal(AppContext.BaseDirectory, autoService.LastInstallDirectory);
         Assert.True(autoVm.Settings.IsContextMenuInstalled);
-        Assert.Equal(Loc.Instance.SettingsContextMenuEnabledSub, autoVm.Settings.ContextMenuSubtitle);
+        Assert.Null(autoVm.Settings.ContextMenuDisabledTooltip);
 
         // Subsequent poll ticks must NOT re-run the once-per-launch self-check.
         await autoVm.RefreshStateAsync();
@@ -16524,6 +16533,38 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             ToggleButton autoStartToggle = Assert.IsType<ToggleButton>(settingsView.FindControl<ToggleButton>("AutoStartToggle"));
             Button privacyButton = Assert.IsType<Button>(settingsView.FindControl<Button>("PrivacyPolicyButton"));
 
+            // 0. Verify Proposal B progressive-disclosure tiers on refactored Settings rows:
+            //    - Mica effect: Tier 0 (Title only — no PropSub, no InfoTip).
+            //    - Animations, Launch at sign-in, Explorer context menu, Default drop location, Log level:
+            //      Tier 1 (Title + InfoTip — zero PropSub).
+            //    - Diagnostic bundle: Tier 2 (keeps static action-preview PropSub).
+            Border micaRow = Assert.IsType<Border>(settingsView.FindControl<Border>("SidebarMicaSettingsRow"));
+            Assert.DoesNotContain(micaRow.GetVisualDescendants().OfType<TextBlock>(), static tb => tb.Classes.Contains("PropSub"));
+            Assert.Empty(micaRow.GetVisualDescendants().OfType<InfoTip>());
+            Assert.Equal("Mica effect", Loc.Instance.SettingsSidebarMicaLabel);
+            Assert.Equal("Launch at sign-in", Loc.Instance.SettingsAutoStartLabel);
+
+            (string RowName, string TipName, Func<string> ExpectedTip)[] tier1Rows =
+            [
+                ("AnimationsSettingsRow", "AnimationsInfoTip", static () => Loc.Instance.TipSettingsAnimations),
+                ("AutoStartSettingsRow", "AutoStartInfoTip", static () => Loc.Instance.TipSettingsAutoStart),
+                ("ExplorerContextMenuSettingsRow", "ExplorerContextMenuInfoTip", static () => Loc.Instance.TipSettingsContextMenu),
+                ("DefaultDropLocationSettingsRow", "DefaultDropLocationInfoTip", static () => Loc.Instance.TipSettingsDefaultDropLocation),
+                ("LogLevelSettingsRow", "LogLevelInfoTip", static () => Loc.Instance.TipSettingsLogLevel),
+            ];
+            foreach ((string rowName, string tipName, Func<string> expectedTip) in tier1Rows)
+            {
+                Border row = Assert.IsType<Border>(settingsView.FindControl<Border>(rowName));
+                InfoTip tip = Assert.IsType<InfoTip>(settingsView.FindControl<InfoTip>(tipName));
+                Assert.DoesNotContain(row.GetVisualDescendants().OfType<TextBlock>(), static tb => tb.Classes.Contains("PropSub"));
+                Assert.Equal(expectedTip(), tip.Tip);
+            }
+
+            Assert.Contains(
+                settingsView.GetVisualDescendants().OfType<TextBlock>(),
+                tb => tb.Classes.Contains("PropSub")
+                    && string.Equals(tb.Text, Loc.Instance.SettingsDiagnosticsBundleSub, StringComparison.Ordinal));
+
             // 1. Per-user sign-in toggle updates IAutoStartService directly without UpdateSettings IPC.
             Assert.True(autoStartToggle.IsEffectivelyVisible);
             Assert.False(viewModel.Settings.EnableAutoStart);
@@ -16541,13 +16582,57 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 viewModel.Notifications.Clear();
                 settingsScroll.Offset = new Vector(0, 0);
                 PumpUi(window);
-                CaptureIfRequested(window, captureDir, "pr2-settings-general-en-light.png");
+                CaptureIfRequested(window, captureDir, "settings-redesign-01-top-en-light.png");
 
                 global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
                 PumpUi(window);
-                CaptureIfRequested(window, captureDir, "pr2-settings-general-en-dark.png");
+                CaptureIfRequested(window, captureDir, "settings-redesign-01-top-en-dark.png");
+
+                settingsScroll.Offset = new Vector(0, 560);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "settings-redesign-02-mid-en-dark.png");
 
                 global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "settings-redesign-02-mid-en-light.png");
+
+                settingsScroll.Offset = new Vector(0, 1280);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "settings-redesign-03-bottom-en-light.png");
+
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "settings-redesign-03-bottom-en-dark.png");
+
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                settingsScroll.Offset = new Vector(0, 0);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "settings-redesign-01-top-zh-light.png");
+
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "settings-redesign-01-top-zh-dark.png");
+
+                settingsScroll.Offset = new Vector(0, 560);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "settings-redesign-02-mid-zh-dark.png");
+
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "settings-redesign-02-mid-zh-light.png");
+
+                settingsScroll.Offset = new Vector(0, 1280);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "settings-redesign-03-bottom-zh-light.png");
+
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "settings-redesign-03-bottom-zh-dark.png");
+
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                settingsScroll.Offset = new Vector(0, 0);
                 PumpUi(window);
             }
 
@@ -16556,12 +16641,27 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             Assert.False(autoStart.Enabled);
             Assert.Equal(2, autoStart.SetCallCount);
 
-            // 2. Settings search indexes both Auto-Start and Privacy Policy across languages.
+            // 2. Settings search indexes refactored InfoTip/title rows and Privacy Policy across languages.
             viewModel.Settings.SearchQuery = "autostart";
             PumpUi(window);
             Assert.Equal(1, viewModel.Settings.Search.MatchCount);
             Assert.True(viewModel.Settings.Search.ShowSectionGeneral);
             Assert.True(viewModel.Settings.Search.ShowAutoStart);
+
+            viewModel.Settings.SearchQuery = "mica";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowSidebarMica);
+
+            viewModel.Settings.SearchQuery = "transitions";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowAnimations);
+
+            viewModel.Settings.SearchQuery = "troubleshooting";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowLogLevel);
 
             viewModel.Settings.SearchQuery = "privacy";
             PumpUi(window);
