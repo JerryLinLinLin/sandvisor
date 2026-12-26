@@ -37,7 +37,10 @@ public sealed partial class KernelTelemetryCollector
     private const ulong InvalidProcessTraceHandle = ulong.MaxValue;
 
     private const uint WnodeFlagTracedGuid = 0x00020000u;
-    private const uint WnodeClientContextQpc = 1u;
+    // SystemTime (2) uses KeQuerySystemTime directly so ETW event timestamps stay aligned with live
+    // guest UTC across Hyper-V Warm Standby pauses and time-sync jumps (unlike QPC = 1, which stays
+    // anchored to the pre-pause session start offset).
+    private const uint WnodeClientContextSystemTime = 2u;
     private const uint EventTraceRealTimeMode = 0x00000100u;
     private const uint EventTraceSystemLoggerMode = 0x02000000u;
     private const uint EventTraceIndependentSessionMode = 0x08000000u;
@@ -855,7 +858,7 @@ public sealed partial class KernelTelemetryCollector
             EtwNative.EventTraceProperties* props = (EtwNative.EventTraceProperties*)buffer;
             props->Wnode.BufferSize = totalBytes;
             props->Wnode.Flags = WnodeFlagTracedGuid;
-            props->Wnode.ClientContext = WnodeClientContextQpc;
+            props->Wnode.ClientContext = WnodeClientContextSystemTime;
             props->BufferSize = bufferSizeKb;
             props->MinimumBuffers = minBuffers;
             props->MaximumBuffers = maxBuffers;
@@ -1003,6 +1006,14 @@ public sealed partial class KernelTelemetryCollector
                 return;
             }
 
+            string detail = string.Equals(sessionName, _sessionName, StringComparison.Ordinal)
+                ? string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Buffers={props->NumberOfBuffers}, Free={props->FreeBuffers}, Written={props->BuffersWritten}, NetObs={Interlocked.Read(ref _totalKernelNetworkEventsObserved)}")
+                : string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Buffers={props->NumberOfBuffers}, Free={props->FreeBuffers}, Written={props->BuffersWritten}");
+
             RecordHealthMetric(new TelemetryHealthMetric(
                 TimestampUtc: timestampUtc,
                 SessionName: sessionName,
@@ -1011,9 +1022,7 @@ public sealed partial class KernelTelemetryCollector
                 RingDropped: ringDropped,
                 HookRingDropped: hookRingDropped,
                 BulkSheddingActive: bulkSheddingActive,
-                Detail: string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"Buffers={props->NumberOfBuffers}, Free={props->FreeBuffers}, Written={props->BuffersWritten}")));
+                Detail: detail));
         }
         finally
         {
@@ -1083,7 +1092,7 @@ public sealed partial class KernelTelemetryCollector
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe ulong ExtractProcessStartKey(EtwNative.EventRecord* record)
+    private unsafe ulong ExtractProcessStartKey(EtwNative.EventRecord* record)
     {
         if (record->ExtendedDataCount > 0 && record->ExtendedData != nint.Zero)
         {
@@ -1095,12 +1104,47 @@ public sealed partial class KernelTelemetryCollector
                     && items[i].DataSize >= sizeof(ulong)
                     && items[i].DataPtr != 0ul)
                 {
-                    return *(ulong*)(nuint)items[i].DataPtr;
+                    ulong key = *(ulong*)(nuint)items[i].DataPtr;
+                    ulong prefix = key & 0xFFFF_0000_0000_0000UL;
+                    if (prefix != 0ul && Volatile.Read(ref _bootProcessStartKeyPrefix) == 0L)
+                    {
+                        _ = Interlocked.CompareExchange(
+                            ref _bootProcessStartKeyPrefix,
+                            unchecked((long)prefix),
+                            0L);
+                    }
+
+                    return key;
                 }
             }
         }
 
         return 0ul;
+    }
+
+    private ulong NormalizeKernelProcessStartKey(ulong rawKeyOrSeq)
+    {
+        if (rawKeyOrSeq == 0ul || (rawKeyOrSeq & 0xFFFF_0000_0000_0000UL) != 0ul)
+        {
+            return rawKeyOrSeq;
+        }
+
+        long cached = Volatile.Read(ref _bootProcessStartKeyPrefix);
+        if (cached == 0L)
+        {
+            ulong selfKey = Hooks.ApiHookInjector.TryQueryCurrentProcessStartKey();
+            ulong selfPrefix = selfKey & 0xFFFF_0000_0000_0000UL;
+            if (selfPrefix != 0ul)
+            {
+                _ = Interlocked.CompareExchange(
+                    ref _bootProcessStartKeyPrefix,
+                    unchecked((long)selfPrefix),
+                    0L);
+                cached = unchecked((long)selfPrefix);
+            }
+        }
+
+        return cached != 0L ? (unchecked((ulong)cached) | rawKeyOrSeq) : rawKeyOrSeq;
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
@@ -1192,7 +1236,7 @@ public sealed partial class KernelTelemetryCollector
         }
 
         byte pointerSize = (record->EventHeader.Flags & EventHeaderFlag32BitHeader) != 0 ? (byte)4 : (byte)8;
-        ulong processStartKey = ExtractProcessStartKey(record);
+        ulong processStartKey = collector.ExtractProcessStartKey(record);
 
         _ = context.Ring.TryEnqueue(
             in record->EventHeader.ProviderId,
@@ -1388,6 +1432,9 @@ public sealed partial class KernelTelemetryCollector
                 int sessionId = unchecked((int)rawSessionId);
                 int creatorProcessId = headerPid > 0 ? headerPid : 0;
 
+                processStartKey = NormalizeKernelProcessStartKey(processStartKey);
+                parentProcessStartKey = NormalizeKernelProcessStartKey(parentProcessStartKey);
+
                 RecordEtwProcessStart(
                     processId,
                     parentProcessId,
@@ -1428,6 +1475,8 @@ public sealed partial class KernelTelemetryCollector
             {
                 return;
             }
+
+            processStartKey = NormalizeKernelProcessStartKey(processStartKey);
 
             // CreateTime (8) + ExitTime (8)
             int? exitCode = null;
@@ -1966,6 +2015,11 @@ public sealed partial class KernelTelemetryCollector
         }
 
         int effectivePid = payloadPid > 0 ? unchecked((int)payloadPid) : headerPid;
+        if (effectivePid > 0)
+        {
+            _ = Interlocked.Increment(ref _totalKernelNetworkEventsObserved);
+        }
+
         if (effectivePid <= 0 || IsExcludedProcessId(effectivePid) || !_trackedPidSet.ContainsKey(effectivePid))
         {
             return;
@@ -2008,6 +2062,7 @@ public sealed partial class KernelTelemetryCollector
                 return;
             }
 
+            _ = Interlocked.Increment(ref _totalKernelNetworkEventsObserved);
             RecordDnsResolution(queryName, queryResults);
         }
         else if (eventId == 3020)
@@ -2020,6 +2075,7 @@ public sealed partial class KernelTelemetryCollector
                 return;
             }
 
+            _ = Interlocked.Increment(ref _totalKernelNetworkEventsObserved);
             RecordDnsResolution(queryName, queryResults);
         }
     }

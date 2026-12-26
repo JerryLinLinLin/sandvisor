@@ -140,6 +140,10 @@ internal sealed partial class SandboxRuntimeCoordinator
 
     private Func<string, long, long>? _countGuestNetworkEventsAfterSequence;
 
+    private Func<string, long>? _getMaxHealthMetricId;
+
+    private Func<string, long, long>? _getLatestGuestKernelNetworkObservedCount;
+
     private Func<string, Dictionary<string, CopiedInBaselineEntry>?>? _tryGetCopiedInBaselineFiles;
 
     private Func<string, IReadOnlyList<TelemetryFileEvent>, int>? _countUnreportedOfflineFiles;
@@ -292,16 +296,22 @@ internal sealed partial class SandboxRuntimeCoordinator
     internal void AttachTelemetryAuditReaders(
         Func<string, long> getMaxGuestNetworkSequence,
         Func<string, long, long> countGuestNetworkEventsAfterSequence,
+        Func<string, long> getMaxHealthMetricId,
+        Func<string, long, long> getLatestGuestKernelNetworkObservedCount,
         Func<string, Dictionary<string, CopiedInBaselineEntry>?> tryGetCopiedInBaselineFiles,
         Func<string, IReadOnlyList<TelemetryFileEvent>, int> countUnreportedOfflineFiles,
         Func<string, PersistentTelemetryWatchSeed?>? tryGetPersistentWatchlistSeed = null)
     {
         ArgumentNullException.ThrowIfNull(getMaxGuestNetworkSequence);
         ArgumentNullException.ThrowIfNull(countGuestNetworkEventsAfterSequence);
+        ArgumentNullException.ThrowIfNull(getMaxHealthMetricId);
+        ArgumentNullException.ThrowIfNull(getLatestGuestKernelNetworkObservedCount);
         ArgumentNullException.ThrowIfNull(tryGetCopiedInBaselineFiles);
         ArgumentNullException.ThrowIfNull(countUnreportedOfflineFiles);
         _getMaxGuestNetworkSequence = getMaxGuestNetworkSequence;
         _countGuestNetworkEventsAfterSequence = countGuestNetworkEventsAfterSequence;
+        _getMaxHealthMetricId = getMaxHealthMetricId;
+        _getLatestGuestKernelNetworkObservedCount = getLatestGuestKernelNetworkObservedCount;
         _tryGetCopiedInBaselineFiles = tryGetCopiedInBaselineFiles;
         _countUnreportedOfflineFiles = countUnreportedOfflineFiles;
         _tryGetPersistentWatchlistSeed = tryGetPersistentWatchlistSeed;

@@ -34,7 +34,13 @@ enum {
   kSvMaxReloadCycleEntries = 64u,
   kSvMaxReloadCyclesPerBasename = 32u,
   kSvReloadBasenameMaxLen = 48u,
+  kSvMaxNtdllDataSections = 8u,
 };
+
+typedef struct SvAddressRange {
+  uintptr_t start;
+  uintptr_t end;
+} SvAddressRange;
 
 typedef struct SvReloadCycleEntry {
   char basename[kSvReloadBasenameMaxLen];
@@ -52,6 +58,8 @@ typedef struct SvDeferredHookItem {
 static PVOID g_self_module_base = NULL;
 static size_t g_self_module_size = 0u;
 static SvModuleRange g_core_modules[3];  // 0=ntdll, 1=kernel32, 2=kernelbase
+static SvAddressRange g_ntdll_data_sections[kSvMaxNtdllDataSections];
+static volatile uint32_t g_ntdll_data_section_count = 0u;
 static PVOID g_etw_event_write_addr = NULL;
 static uint8_t g_etw_event_write_orig[8] = {0};
 static bool g_etw_snapshot_valid = false;
@@ -500,6 +508,73 @@ static SvModuleId IdentifyModule(_In_ PVOID module_base, _In_opt_ const uint16_t
   return kSvModUnknown;
 }
 
+__declspec(noinline) static void SnapshotNtdllDataSections(_In_ PVOID ntdll_base,
+                                                           _In_ uint32_t image_size) {
+  if (ntdll_base == NULL || image_size < 0x1000u) {
+    return;
+  }
+
+  IMAGE_DOS_HEADER dos = {0};
+  if (!SvSafeCopyBytes(&dos, ntdll_base, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE ||
+      dos.e_lfanew < (LONG)sizeof(IMAGE_DOS_HEADER) || dos.e_lfanew > 0x4000) {
+    return;
+  }
+
+  const uint8_t* base = (const uint8_t*)ntdll_base;
+  IMAGE_NT_HEADERS nt = {0};
+  if (!SvSafeCopyBytes(&nt, base + dos.e_lfanew, sizeof(nt)) ||
+      nt.Signature != IMAGE_NT_SIGNATURE) {
+    return;
+  }
+
+  const uint32_t first_sec_off = (uint32_t)dos.e_lfanew + (uint32_t)sizeof(DWORD) +
+                                 (uint32_t)sizeof(IMAGE_FILE_HEADER) +
+                                 (uint32_t)nt.FileHeader.SizeOfOptionalHeader;
+  const uint32_t num_sections =
+      (nt.FileHeader.NumberOfSections <= 32u) ? (uint32_t)nt.FileHeader.NumberOfSections : 32u;
+
+  uint32_t recorded = 0u;
+  for (uint32_t i = 0u; i < num_sections && recorded < kSvMaxNtdllDataSections; ++i) {
+    const uint32_t sec_off = first_sec_off + (i * (uint32_t)sizeof(IMAGE_SECTION_HEADER));
+    if (sec_off + (uint32_t)sizeof(IMAGE_SECTION_HEADER) > image_size) {
+      break;
+    }
+
+    IMAGE_SECTION_HEADER sec = {0};
+    if (!SvSafeCopyBytes(&sec, base + sec_off, sizeof(sec))) {
+      break;
+    }
+
+    const bool is_exec = (sec.Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0u;
+    const bool is_data = (sec.Characteristics & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_CNT_INITIALIZED_DATA |
+                                                 IMAGE_SCN_CNT_UNINITIALIZED_DATA)) != 0u;
+    if (is_exec || !is_data || sec.VirtualAddress == 0u || sec.VirtualAddress >= image_size) {
+      continue;
+    }
+
+    uint32_t sec_size =
+        (sec.Misc.VirtualSize > sec.SizeOfRawData) ? sec.Misc.VirtualSize : sec.SizeOfRawData;
+    if (sec_size == 0u) {
+      continue;
+    }
+    const uint32_t max_avail = image_size - sec.VirtualAddress;
+    if (sec_size > max_avail) {
+      sec_size = max_avail;
+    }
+
+    const uintptr_t start = (uintptr_t)(base + sec.VirtualAddress);
+    const uintptr_t end = start + (uintptr_t)sec_size;
+    if (end > start) {
+      g_ntdll_data_sections[recorded].start = start;
+      g_ntdll_data_sections[recorded].end = end;
+      ++recorded;
+    }
+  }
+
+  SvAtomicMemoryBarrier();
+  SvAtomicStoreU32(&g_ntdll_data_section_count, recorded);
+}
+
 static void RecordCoreModuleIfRelevant(_In_ SvModuleId mod_id, _In_ PVOID module_base,
                                        _In_ const SvPeExportInfo* exp) {
   if (mod_id == kSvModNtdll && g_core_modules[0].base == 0u) {
@@ -507,6 +582,7 @@ static void RecordCoreModuleIfRelevant(_In_ SvModuleId mod_id, _In_ PVOID module
     g_core_modules[0].size = exp->size_of_image;
     g_core_modules[0].name = "ntdll.dll";
     g_core_modules[0].name_len = 9u;
+    SnapshotNtdllDataSections(module_base, exp->size_of_image);
 
     // Snapshot initial 8-byte prologues of all 5 ntdll ETW exports for tamper detection.
     static const char* const kEtwExportNames[kSvMaxEtwGuardSlots] = {
@@ -981,12 +1057,25 @@ _Use_decl_annotations_ bool SvModuleIsSystemCoreAddress(const void* addr, const 
   return false;
 }
 
-_Use_decl_annotations_ bool SvModuleIsNtdllAddress(const void* addr) {
+_Use_decl_annotations_ bool SvModuleIsNtdllDataAddress(const void* addr) {
   if (addr == NULL || g_core_modules[0].base == 0u || g_core_modules[0].size == 0u) {
     return false;
   }
   const uintptr_t va = (uintptr_t)addr;
-  return va >= g_core_modules[0].base && (va - g_core_modules[0].base) < g_core_modules[0].size;
+  if (va < g_core_modules[0].base || (va - g_core_modules[0].base) >= g_core_modules[0].size) {
+    return false;
+  }
+
+  uint32_t count = SvAtomicLoadU32(&g_ntdll_data_section_count);
+  if (count > kSvMaxNtdllDataSections) {
+    count = kSvMaxNtdllDataSections;
+  }
+  for (uint32_t i = 0u; i < count; ++i) {
+    if (va >= g_ntdll_data_sections[i].start && va < g_ntdll_data_sections[i].end) {
+      return true;
+    }
+  }
+  return false;
 }
 
 _Use_decl_annotations_ bool SvModuleGetEtwEventWriteInfo(PVOID* out_addr,

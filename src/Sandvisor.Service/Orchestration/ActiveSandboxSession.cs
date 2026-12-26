@@ -116,6 +116,9 @@ internal sealed class ActiveSandboxSession
     private long _hostNetworkObservedCount;
     private long _hostUserDomainNetworkObservedCount;
     private long _baselineGuestNetworkSequence;
+    private long _baselineHealthMetricId;
+    private long _lastAuditHostUserDomainCount;
+    private long _lastAuditGuestKernelNetObs;
     private long _guestNetworkReportedCount;
     private Task? _telemetryStreamTask;
     private string? _forensicHoldReason;
@@ -419,6 +422,37 @@ internal sealed class ActiveSandboxSession
     {
         get => Interlocked.Read(ref _baselineGuestNetworkSequence);
         set => Interlocked.Exchange(ref _baselineGuestNetworkSequence, Math.Max(0L, value));
+    }
+
+    public long BaselineHealthMetricId
+    {
+        get => Interlocked.Read(ref _baselineHealthMetricId);
+        set => Interlocked.Exchange(ref _baselineHealthMetricId, Math.Max(0L, value));
+    }
+
+    /// <summary>
+    /// Tracks progression of GuestAgent's all-process kernel ETW network/DNS observation counter
+    /// alongside host-observed user-domain VPN traffic so both warm-standby claims and delayed
+    /// mid-session ETW blinding are detected accurately without false positives on idle apps.
+    /// </summary>
+    public bool IsGuestKernelNetObsStalled(long hostUserDomainObserved, long latestGuestKernelNetObs)
+    {
+        lock (_stateLock)
+        {
+            if (latestGuestKernelNetObs > 0 && latestGuestKernelNetObs != _lastAuditGuestKernelNetObs)
+            {
+                _lastAuditGuestKernelNetObs = latestGuestKernelNetObs;
+                if (hostUserDomainObserved > _lastAuditHostUserDomainCount)
+                {
+                    _lastAuditHostUserDomainCount = hostUserDomainObserved;
+                }
+
+                return false;
+            }
+
+            // No new host user-domain traffic since last healthy observation -> not stalled.
+            return hostUserDomainObserved > _lastAuditHostUserDomainCount;
+        }
     }
 
     public long GuestNetworkReportedCount

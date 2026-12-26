@@ -126,8 +126,10 @@ bool SvModuleIsSystemCoreAddress(_In_opt_ const void* addr,
                                  _Outptr_opt_result_maybenull_ const char** out_dll_name,
                                  _Out_opt_ uint16_t* out_name_len);
 
-// Checks whether an address falls specifically within ntdll.dll (Early Cascade detection).
-bool SvModuleIsNtdllAddress(_In_opt_ const void* addr);
+// Checks whether an address falls within a non-executable data section (.mrdata / .data)
+// of ntdll.dll (Early Cascade targets g_ShimsEnabled / g_pfnSE_DllLoaded in data sections,
+// whereas Chromium sandbox patches executable .text stubs).
+bool SvModuleIsNtdllDataAddress(_In_opt_ const void* addr);
 
 // Retrieves captured ntdll!EtwEventWrite address and initial 8-byte prologue snapshot.
 bool SvModuleGetEtwEventWriteInfo(_Outptr_result_maybenull_ PVOID* out_addr,

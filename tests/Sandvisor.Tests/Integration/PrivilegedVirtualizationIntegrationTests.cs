@@ -27,6 +27,8 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
     private const string TestTemplateVhdxEnvVar = "SANDVISOR_TEST_TEMPLATE_VHDX";
     private const string TestAotGuestAgentEnvVar = "SANDVISOR_TEST_AOT_GUEST_AGENT";
     private const string TestAotAppEnvVar = "SANDVISOR_TEST_AOT_APP";
+    private const string TestE2eExeEnvVar = "SANDVISOR_TEST_E2E_EXE";
+    private const string TestE2eReportEnvVar = "SANDVISOR_E2E_REPORT_PATH";
     private const string BenchmarkOutputEnvVar = "SANDVISOR_BENCHMARK_OUTPUT";
 
     private static readonly string s_hcnDefaultQueryJson =
@@ -2798,6 +2800,595 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
 
             TryDeleteDirectoryWithReadOnlyReset(tempRoot);
         }
+    }
+
+    [Fact]
+    public async Task LiveVmApiHookingNonExeAndVpnTamperFreeEndToEndAsync()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        (SoftwareTemplateRecord? template, BaseImageRecord? baseImage, string? templateVhdxPath) =
+            TryResolveHostTemplate();
+        string? aotGuestAgentPath = TryResolveAotGuestAgentPath();
+        string? appExePath = TryResolveTestAppExecutablePath();
+        string? hookReleaseDir = TryLocateBuiltHookReleaseDirectory();
+
+        if (string.IsNullOrWhiteSpace(templateVhdxPath)
+            || template is null
+            || baseImage is null
+            || string.IsNullOrWhiteSpace(aotGuestAgentPath)
+            || string.IsNullOrWhiteSpace(appExePath)
+            || string.IsNullOrWhiteSpace(hookReleaseDir))
+        {
+            Assert.Skip(
+                $"Requires sealed host template, {TestAotGuestAgentEnvVar}, {TestAotAppEnvVar}, and built native Sandvisor.Hook DLLs.");
+        }
+
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"sandvisor-hook-e2e-{Guid.NewGuid():N}");
+        string dataRoot = Path.Combine(tempRoot, "data");
+        string hostBinDir = Path.Combine(tempRoot, "bin");
+        string dropSamplesDir = Path.Combine(tempRoot, "samples");
+        Directory.CreateDirectory(dataRoot);
+        Directory.CreateDirectory(hostBinDir);
+        Directory.CreateDirectory(dropSamplesDir);
+
+        // Stage freshly built Native AOT GuestAgent, native C17 hook DLLs, and VPN runtime binaries
+        // into an isolated host bin directory without touching C:\Program Files\Sandvisor or host ProgramData.
+        File.Copy(aotGuestAgentPath, Path.Combine(hostBinDir, "Sandvisor.GuestAgent.exe"), overwrite: true);
+        File.Copy(
+            Path.Combine(hookReleaseDir, SandvisorConstants.HookX64DllFileName),
+            Path.Combine(hostBinDir, SandvisorConstants.HookX64DllFileName),
+            overwrite: true);
+        File.Copy(
+            Path.Combine(hookReleaseDir, SandvisorConstants.HookX86DllFileName),
+            Path.Combine(hostBinDir, SandvisorConstants.HookX86DllFileName),
+            overwrite: true);
+
+        string? vpnRuntimeDir = TryResolveHostVpnRuntimeDirectory();
+        bool hasVpnRuntime = !string.IsNullOrWhiteSpace(vpnRuntimeDir);
+        if (hasVpnRuntime)
+        {
+            // Installed Program Files copies of hev-socks5-tunnel.exe are CI Authenticode-signed
+            // (with a Certum signature table and PE CheckSum), while unsigned local test runs verify
+            // the upstream unsigned SHA-256 directly. Restore the unsigned upstream bytes when needed.
+            string srcHevPath = Path.Combine(vpnRuntimeDir!, SandvisorConstants.HevSocks5TunnelFileName);
+            byte[] hevBytes = await File.ReadAllBytesAsync(srcHevPath, ct);
+            if (!string.Equals(
+                Convert.ToHexStringLower(SHA256.HashData(hevBytes)),
+                SandvisorConstants.HevSocks5TunnelExpectedSha256,
+                StringComparison.OrdinalIgnoreCase))
+            {
+                hevBytes = PeAuthenticodeStripper.StripToBytes(hevBytes);
+                int peOffset = BitConverter.ToInt32(hevBytes, 0x3C);
+                Array.Clear(hevBytes, peOffset + 24 + 64, 4);
+            }
+
+            await File.WriteAllBytesAsync(
+                Path.Combine(hostBinDir, SandvisorConstants.HevSocks5TunnelFileName),
+                hevBytes,
+                ct);
+            File.Copy(
+                Path.Combine(vpnRuntimeDir!, SandvisorConstants.WintunDllFileName),
+                Path.Combine(hostBinDir, SandvisorConstants.WintunDllFileName),
+                overwrite: true);
+        }
+
+        HostVpnAdapterInfo? liveVpnAdapter = hasVpnRuntime
+            ? HostVpnAdapterDiscovery.EnumerateHostVpnAdapters()
+                .FirstOrDefault(static a => a.IsUp && a.IsLikelyVpn)
+            : null;
+
+        NetworkProfileConfig networkConfig = liveVpnAdapter is not null
+            ? new NetworkProfileConfig(
+                NetworkIsolationMode.VpnTunnel,
+                VpnAdapterId: liveVpnAdapter.Id,
+                VpnAdapterName: liveVpnAdapter.Name)
+            : new NetworkProfileConfig(NetworkIsolationMode.InternetOnly);
+
+        // Prepare target executable (optional SANDVISOR_TEST_E2E_EXE or built-in Windows calc/notepad fallback),
+        // a valid minimal PDF (launches Microsoft Edge), and a plain TXT file (launches Notepad / Store Notepad).
+        string? envExePath = Environment.GetEnvironmentVariable(TestE2eExeEnvVar);
+        string hostTargetExePath;
+        if (!string.IsNullOrWhiteSpace(envExePath) && File.Exists(envExePath))
+        {
+            hostTargetExePath = envExePath;
+        }
+        else
+        {
+            string fallbackExe = Path.Combine(Environment.SystemDirectory, "notepad.exe");
+            hostTargetExePath = Path.Combine(dropSamplesDir, "sample-app.exe");
+            File.Copy(fallbackExe, hostTargetExePath, overwrite: true);
+        }
+
+        string targetExeFileName = Path.GetFileName(hostTargetExePath);
+        string hostPdfPath = Path.Combine(dropSamplesDir, "sandvisor-e2e-doc.pdf");
+        const string MinimalValidPdf =
+            "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n3 0 obj<</Type/Page/MediaBox[0 0 300 144]/Parent 2 0 R/Resources<<>>>>endobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000054 00000 n \n0000000109 00000 n \ntrailer<</Size 4/Root 1 0 R>>\nstartxref\n183\n%%EOF\n";
+        await File.WriteAllTextAsync(hostPdfPath, MinimalValidPdf, new UTF8Encoding(false), ct);
+
+        string hostTxtPath = Path.Combine(dropSamplesDir, "sandvisor-e2e-note.txt");
+        await File.WriteAllTextAsync(hostTxtPath, "Sandvisor live E2E non-EXE hook check.\r\n", new UTF8Encoding(false), ct);
+
+        var report = new List<string>
+        {
+            $"NETWORK_MODE={networkConfig.Mode} (VPN={liveVpnAdapter?.Name ?? "none"})",
+            $"TARGET_EXE={targetExeFileName}",
+        };
+
+        using var configStore = new SandvisorConfigStore(dataRoot);
+        configStore.EnsureDirectoryStructure();
+        _ = await configStore.UpsertBaseImageAsync(baseImage, ct);
+        _ = await configStore.UpsertTemplateAsync(template, ct);
+
+        var hcsManager = new HcsComputeManager();
+        using var hcnManager = new HcnNetworkManager(wfpSubLayerKey: Guid.NewGuid());
+        var vhdxManager = new VhdxManager();
+        await using var standbyPool = new WarmStandbyPool(configStore, hcsManager, hcnManager, vhdxManager);
+        var guestClient = new GuestControlClient(NullLogger.Instance, hostBinaryDirectory: hostBinDir);
+        var runtime = new SandboxRuntimeCoordinator(
+            configStore,
+            hcsManager,
+            hcnManager,
+            vhdxManager,
+            standbyPool,
+            guestClient,
+            NullLogger.Instance);
+        using var telemetry = new SandboxTelemetryCoordinator(
+            configStore,
+            guestClient,
+            runtime,
+            new VhdxOfflineDiffer(),
+            logger: NullLogger.Instance);
+
+        runtime.SetDefaultBehaviorMonitoringEnabled(true);
+        runtime.SetDefaultApiHookingEnabled(true);
+        runtime.AttachTelemetryPoller(telemetry.PollRunningSessionAsync);
+        runtime.AttachTelemetryStreamRunner(telemetry.RunTelemetryStreamSessionAsync);
+        runtime.AttachHostTelemetrySinks(telemetry.RecordHostNetworkEvent, telemetry.RecordHostSecuritySignal);
+        runtime.AttachTelemetryCleanup(telemetry.DeleteSandboxTelemetry);
+        runtime.AttachTelemetrySessionLifecycleHooks(telemetry.MarkSandboxStopped, telemetry.NotifyAgentRestarted);
+        runtime.AttachTelemetryCopiedInFilesHook(telemetry.RecordCopiedInFiles);
+        _ = hcnManager.TryStartWfpNetEventAudit(runtime.OnHostWfpBlockedPacket);
+
+        string currentSid = ProcessTokenHelper.GetCurrentUserSid();
+        var caller = new CallerIdentityInfo(
+            ProcessId: Environment.ProcessId,
+            Sid: currentSid,
+            IsElevatedAdmin: true,
+            SessionId: Process.GetCurrentProcess().SessionId);
+
+        string? sandboxId = null;
+        using var railController = new OutOfProcessRailController(workerExecutablePath: appExePath);
+        try
+        {
+            // 1. Launch Persistent sandbox (so active.vhdx remains for offline scan after stop) with
+            //    API Hooking + Behavior Monitoring + VpnTunnel (or InternetOnly) and primary target EXE.
+            IpcResponse launchResp = await runtime.HandleLaunchSandboxAsync(
+                requestId: Guid.NewGuid().ToString("N"),
+                launchRequest: new LaunchSandboxRequest(
+                    TargetPath: hostTargetExePath,
+                    Arguments: null,
+                    LifecycleMode: LifecycleMode.Persistent,
+                    TemplateId: template.Id,
+                    CustomNetworkProfile: networkConfig,
+                    AdditionalTargetPaths: null,
+                    BehaviorMonitoringOverride: true,
+                    GpuModeOverride: GpuMode.Disabled,
+                    DeliveryMode: FileDeliveryMode.Copy,
+                    ApiHookingOverride: true),
+                caller: caller,
+                cancellationToken: ct);
+            Assert.True(launchResp.Success, $"HandleLaunchSandboxAsync failed: {launchResp.ErrorMessage}");
+            RunningSandboxInfo sandbox = Assert.IsType<RunningSandboxInfo>(launchResp.LaunchedSandbox);
+            sandboxId = sandbox.SandboxId;
+            Assert.True(sandbox.IsApiHookingEnabled, "Expected API hooking enabled on live sandbox.");
+            Assert.NotNull(sandbox.LaunchCommand);
+
+            string? guestTargetExe = sandbox.LaunchCommand.ExecutablePath ?? sandbox.LaunchCommand.FilePath;
+            Assert.False(string.IsNullOrWhiteSpace(guestTargetExe));
+            Assert.True(
+                runtime.TryGetRunningSession(sandboxId, out ActiveSandboxSession? activeSession)
+                && activeSession is not null,
+                "Expected active runtime session after launch.");
+            Guid runtimeVmId = activeSession.RuntimeVmId;
+
+            string guestDropDir = Path.GetDirectoryName(guestTargetExe) ?? @"C:\Users\admin\Desktop";
+            string guestPdfPath = Path.Combine(guestDropDir, Path.GetFileName(hostPdfPath));
+            string guestTxtPath = Path.Combine(guestDropDir, Path.GetFileName(hostTxtPath));
+
+            report.Add($"SANDBOX_ID={sandboxId}");
+            report.Add($"GUEST_EXE={guestTargetExe}");
+            report.Add($"GUEST_PDF={guestPdfPath}");
+            report.Add($"GUEST_TXT={guestTxtPath}");
+
+            // Wait until Windows TermService inside the cold-booted VM reports RdpListenerReady=true.
+            DateTimeOffset rdpDeadline = DateTimeOffset.UtcNow.AddSeconds(45);
+            bool rdpReady = false;
+            while (DateTimeOffset.UtcNow < rdpDeadline)
+            {
+                GuestAgentIdentity id = await guestClient.PingIdentityAsync(runtimeVmId, ct);
+                if (id.Ready && id.RdpListenerReady == true)
+                {
+                    rdpReady = true;
+                    break;
+                }
+
+                await Task.Delay(300, ct);
+            }
+
+            Assert.True(rdpReady, "GuestAgent did not report RdpListenerReady=true within 45s.");
+
+            // 2. Connect real headless RAIL worker via a test-scoped mutually authenticated RDP tunnel
+            //    (runtime's own RDP tunnel restricts peers to Sandvisor.App.exe sibling of Sandvisor.Service.exe)
+            //    and launch primary target EXE inside interactive Session 1.
+            byte[]? vmSessionKey = guestClient.TryGetVmSessionKey(runtimeVmId);
+            Assert.NotNull(vmSessionKey);
+            await using var testRdpTunnel = LoopbackHvSocketTunnel.CreateForHvSocket(
+                runtimeVmId,
+                SandvisorConstants.RdpTunnelServiceId,
+                allowedProcessIds: null,
+                authorizedUserSid: currentSid,
+                allowSameUserSid: true,
+                peerProcessValidator: null,
+                sessionKeyProvider: () => vmSessionKey,
+                authChannel: HvSocketAuthChannel.Rdp);
+            _ = testRdpTunnel.Start();
+            RunningSandboxInfo railSandbox = sandbox with { LocalRdpTunnelPort = testRdpTunnel.LocalPort };
+
+            var redirection = new DeviceRedirectionSettings();
+            Exception? lastConnectErr = null;
+            for (int connectAttempt = 0; connectAttempt < 3; connectAttempt++)
+            {
+                try
+                {
+                    using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    connectCts.CancelAfter(TimeSpan.FromSeconds(60));
+                    await railController.ConnectAndLaunchAsync(
+                        railSandbox,
+                        redirection,
+                        guestExecutablePath: guestTargetExe,
+                        guestFilePath: null,
+                        guestWorkingDirectory: sandbox.LaunchCommand.WorkingDirectory,
+                        arguments: sandbox.LaunchCommand.Arguments,
+                        gracePeriodSeconds: 15,
+                        cancellationToken: connectCts.Token);
+                    lastConnectErr = null;
+                    break;
+                }
+                catch (InvalidOperationException ex) when (connectAttempt < 2)
+                {
+                    lastConnectErr = ex;
+                    await railController.DisconnectSandboxAsync(sandboxId);
+                    await Task.Delay(TimeSpan.FromSeconds(2), ct);
+                }
+            }
+
+            if (lastConnectErr is not null)
+            {
+                throw lastConnectErr;
+            }
+
+            // Wait 38 seconds (past the 15s boot grace + >= 2 periodic 10s network mismatch/tamper audits)
+            // so any false-positive TelemetryMismatchTampering or AgentUnresponsive alert would trigger!
+            await Task.Delay(TimeSpan.FromSeconds(38), ct);
+
+            // 3. Deliver .pdf and .txt into the running sandbox, register them in WatchLaunchPaths
+            //    (matching drag-and-drop into a running sandbox), and launch BOTH via RAIL Session 1!
+            await guestClient.SendFileAsync(runtimeVmId, hostPdfPath, guestPdfPath, grantUserAccess: true, cancellationToken: ct);
+            await guestClient.SendFileAsync(runtimeVmId, hostTxtPath, guestTxtPath, grantUserAccess: true, cancellationToken: ct);
+            Assert.True(await guestClient.ConfigureTelemetryAsync(
+                runtimeVmId,
+                watchLaunchPaths: [guestPdfPath, guestTxtPath],
+                cancellationToken: ct));
+
+            await railController.ConnectAndLaunchAsync(
+                railSandbox,
+                redirection,
+                guestExecutablePath: null,
+                guestFilePath: guestPdfPath,
+                guestWorkingDirectory: Path.GetDirectoryName(guestPdfPath),
+                arguments: null,
+                gracePeriodSeconds: 15,
+                cancellationToken: ct);
+
+            await railController.ConnectAndLaunchAsync(
+                railSandbox,
+                redirection,
+                guestExecutablePath: null,
+                guestFilePath: guestTxtPath,
+                guestWorkingDirectory: Path.GetDirectoryName(guestTxtPath),
+                arguments: null,
+                gracePeriodSeconds: 15,
+                cancellationToken: ct);
+
+            // Helper to query API events filtered strictly to a single process image name (since
+            // TelemetryPageResponse clamps PageSize to 200 while Edge+Notepad produce tens of thousands).
+            async Task<(int TotalCount, IReadOnlyList<TelemetryApiEvent> Events)> QueryApisForProcessAsync(string processName)
+            {
+                IpcResponse resp = await telemetry.HandleQuerySandboxTelemetryPageAsync(
+                    Guid.NewGuid().ToString("N"),
+                    new TelemetryPageQueryRequest(
+                        sandboxId,
+                        TelemetryPageTab.Api,
+                        Page: 1,
+                        PageSize: 200,
+                        FilterGroup: new TelemetryFilterGroup(
+                            TelemetryFilterLogic.And,
+                            [new TelemetryFilterCondition("Process", TelemetryFilterOperator.Equals, processName)])),
+                    caller,
+                    ct);
+                return (resp.TelemetryPage?.TotalCount ?? 0, resp.TelemetryPage?.ApiEvents ?? []);
+            }
+
+            // Poll up to 25s until Target EXE + Edge + Notepad telemetry all stream into SQLite.
+            DateTimeOffset nonExeDeadline = DateTimeOffset.UtcNow.AddSeconds(25);
+            IReadOnlyList<TelemetryProcessRecord> allProcs = [];
+            (int TargetTotal, IReadOnlyList<TelemetryApiEvent> TargetEvents) targetApis = (0, []);
+            (int EdgeTotal, IReadOnlyList<TelemetryApiEvent> EdgeEvents) edgeApis = (0, []);
+            (int NotepadTotal, IReadOnlyList<TelemetryApiEvent> NotepadEvents) notepadApis = (0, []);
+            while (DateTimeOffset.UtcNow < nonExeDeadline)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(2), ct);
+
+                IpcResponse procPageResp = await telemetry.HandleQuerySandboxTelemetryPageAsync(
+                    Guid.NewGuid().ToString("N"),
+                    new TelemetryPageQueryRequest(sandboxId, TelemetryPageTab.ProcessTree, Page: 1, PageSize: 200),
+                    caller,
+                    ct);
+                allProcs = procPageResp.TelemetryPage?.Processes ?? [];
+                targetApis = await QueryApisForProcessAsync(targetExeFileName);
+                edgeApis = await QueryApisForProcessAsync("msedge.exe");
+                notepadApis = await QueryApisForProcessAsync("Notepad.exe");
+
+                if (targetApis.TargetTotal > 1 && edgeApis.EdgeTotal > 1 && notepadApis.NotepadTotal > 1)
+                {
+                    break;
+                }
+            }
+
+            // 4. Inspect full live telemetry summary, signals, network events, processes, and API traces.
+            IpcResponse summaryResp = await telemetry.HandleGetSandboxTelemetrySummaryAsync(
+                Guid.NewGuid().ToString("N"),
+                sandboxId,
+                caller,
+                ct);
+            Assert.True(summaryResp.Success, $"GetSummary failed: {summaryResp.ErrorMessage}");
+            TelemetrySummaryResponse summary = Assert.IsType<TelemetrySummaryResponse>(summaryResp.TelemetrySummary);
+
+            IpcResponse netPageResp = await telemetry.HandleQuerySandboxTelemetryPageAsync(
+                Guid.NewGuid().ToString("N"),
+                new TelemetryPageQueryRequest(sandboxId, TelemetryPageTab.Network, Page: 1, PageSize: 200),
+                caller,
+                ct);
+            IReadOnlyList<TelemetryNetworkEvent> allNet = netPageResp.TelemetryPage?.Network ?? [];
+            IReadOnlyList<TelemetrySecuritySignal> liveSignals = summary.SecuritySignals ?? [];
+
+            RunningSandboxInfo? liveStatus = runtime.GetRunningSandboxesSnapshot()
+                .FirstOrDefault(s => string.Equals(s.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase));
+
+            report.Add($"AGENT_HEALTH={liveStatus?.AgentHealth} (summary={summary.AgentHealth})");
+            report.Add($"FORENSIC_HOLD={liveStatus?.IsForensicHoldActive}");
+            report.Add($"COUNTS: Procs={summary.ProcessCount}, Api={summary.ApiCount}, Net={summary.NetworkCount}, Signals={summary.SecuritySignalCount}");
+            foreach (TelemetryProcessRecord p in allProcs)
+            {
+                report.Add($"  PROC pid={p.ProcessId} ppid={p.ParentProcessId} startKey=0x{p.ProcessStartKey:X} alive={p.IsAlive} root={p.IsTrackedRoot} name={p.ImageName}");
+            }
+
+            void ReportProcessApiSummary(string label, int total, IReadOnlyList<TelemetryApiEvent> sample)
+            {
+                string? sampleCaller = sample.Select(e => e.CallerModule)
+                    .FirstOrDefault(m => !string.IsNullOrWhiteSpace(m) && !m.StartsWith("RVA+0x", StringComparison.Ordinal));
+                report.Add($"  API_BY_PROC {label}: total={total} sampleInit={sample.Count(e => e.ApiName == "HookInitialized")} sampleCaller={sampleCaller ?? "(none)"}");
+            }
+
+            ReportProcessApiSummary(targetExeFileName, targetApis.TargetTotal, targetApis.TargetEvents);
+            ReportProcessApiSummary("msedge.exe", edgeApis.EdgeTotal, edgeApis.EdgeEvents);
+            ReportProcessApiSummary("Notepad.exe", notepadApis.NotepadTotal, notepadApis.NotepadEvents);
+
+            foreach (TelemetrySecuritySignal sig in liveSignals)
+            {
+                report.Add($"  SIGNAL code={sig.SignalCode} sev={sig.Severity} trust={sig.TrustLevel} proc={sig.ProcessName}({sig.ProcessId}) detail={sig.Detail}");
+            }
+
+            foreach (TelemetryNetworkEvent net in allNet.Take(20))
+            {
+                report.Add($"  NET proto={net.Protocol} ep={net.RemoteEndpoint}:{net.RemotePort} domain={net.DomainName} blocked={net.IsBlocked} pid={net.ProcessId} proc={net.ProcessName} src={net.Source}");
+            }
+
+            if (summary.LatestHealthMetrics is { Count: > 0 })
+            {
+                report.Add($"  LATEST_HEALTH={summary.LatestHealthMetrics[0].Detail}");
+            }
+
+            // Assertions on live sandbox state!
+            Assert.NotNull(liveStatus);
+            Assert.Equal(GuestAgentHealth.Healthy, liveStatus.AgentHealth);
+            Assert.False(liveStatus.IsForensicHoldActive, "Healthy sandbox must NOT enter Forensic Hold.");
+
+            // Core protected OS processes like lsass.exe must never be pulled into ProcessTree.
+            Assert.DoesNotContain(
+                allProcs,
+                p => string.Equals(p.ImageName, "lsass.exe", StringComparison.OrdinalIgnoreCase));
+
+            // Target EXE hooked + deduplicated + formatted CallerModule + zero signals on target EXE
+            int targetProcRows = allProcs.Count(p =>
+                string.Equals(p.ImageName, targetExeFileName, StringComparison.OrdinalIgnoreCase));
+            Assert.Equal(1, targetProcRows);
+            Assert.True(targetApis.TargetTotal >= 2, $"Expected >= 2 API events for {targetExeFileName}, got {targetApis.TargetTotal}.");
+            Assert.Contains(targetApis.TargetEvents, e => e.ApiName == "HookInitialized");
+            Assert.Contains(targetApis.TargetEvents, e => e.ApiName != "HookInitialized");
+            Assert.Contains(
+                targetApis.TargetEvents,
+                e => !string.IsNullOrWhiteSpace(e.CallerModule)
+                    && !e.CallerModule.StartsWith("RVA+0x", StringComparison.Ordinal)
+                    && e.CallerModule.Contains("+0x", StringComparison.Ordinal));
+            Assert.DoesNotContain(
+                liveSignals,
+                s => string.Equals(s.ProcessName, targetExeFileName, StringComparison.OrdinalIgnoreCase));
+
+            // .pdf -> msedge.exe hooked AND zero DirectSyscallDetected/ProcessHollowing/ChromiumAbeAttempt FPs!
+            Assert.True(edgeApis.EdgeTotal >= 2, $"Expected >= 2 API events for msedge.exe, got {edgeApis.EdgeTotal}.");
+            Assert.Contains(edgeApis.EdgeEvents, e => e.ApiName == "HookInitialized");
+            Assert.Contains(edgeApis.EdgeEvents, e => e.ApiName != "HookInitialized");
+
+            // .txt -> Notepad hooked AND zero AgentPipeOrPathProbed/ProcessHollowing/AntiVmFirmware FPs!
+            Assert.True(notepadApis.NotepadTotal >= 2, $"Expected >= 2 API events for Notepad.exe, got {notepadApis.NotepadTotal}.");
+            Assert.Contains(notepadApis.NotepadEvents, e => e.ApiName == "HookInitialized");
+            Assert.Contains(notepadApis.NotepadEvents, e => e.ApiName != "HookInitialized");
+
+            // Zero false-positive Critical/High tamper or hook signals across the entire live sandbox!
+            string[] forbiddenLiveSignals =
+            [
+                "TelemetryMismatchTampering",
+                "GuestAgentUnresponsive",
+                "HookTamperedOrUnhooked",
+                "ApiHookCircuitBreakerTripped",
+                "AgentProcessHandleProbed",
+                "AgentPipeOrPathProbed",
+                "DirectSyscallDetected",
+                "PoolPartyInjection",
+                "EarlyCascadeInjection",
+                "ComWmiLateralOrExec",
+                "ProcessHollowing",
+                "ChromiumAbeAttempt",
+                "AntiVmFirmware",
+            ];
+            foreach (string forbidden in forbiddenLiveSignals)
+            {
+                Assert.DoesNotContain(
+                    liveSignals,
+                    s => string.Equals(s.SignalCode, forbidden, StringComparison.Ordinal));
+            }
+
+            // Zero multicast / broadcast / local-discovery blocked network noise!
+            Assert.DoesNotContain(
+                allNet,
+                n => SandboxRuntimeCoordinator.IsOsDiscoveryOrBroadcastNoiseNetworkEvent(n));
+
+            // 5. Disconnect RAIL, stop VM cleanly, and run real Offline VHDX + REGF forensic diff!
+            await railController.DisconnectSandboxAsync(sandboxId);
+            IpcResponse stopResp = await runtime.HandleStopSandboxAsync(
+                Guid.NewGuid().ToString("N"),
+                sandboxId,
+                caller,
+                ct);
+            Assert.True(stopResp.Success, $"HandleStopSandboxAsync failed: {stopResp.ErrorMessage}");
+
+            SandboxProfile? stoppedProfile = await configStore.GetSandboxAsync(sandboxId, ct);
+            Assert.NotNull(stoppedProfile);
+            Assert.True(File.Exists(stoppedProfile.ActiveVhdxPath), $"Missing stopped active VHDX: {stoppedProfile.ActiveVhdxPath}");
+
+            string guestAgentExePath = GuestEnvironmentLayout.ResolveGuestAgentExecutablePath(template, baseImage);
+            string guestAgentServiceName = GuestEnvironmentLayout.ResolveGuestAgentServiceName(template, baseImage);
+            string? expectedAgentSha256 = await guestClient.TryGetExpectedHostAgentSha256Async(ct);
+            IReadOnlyList<string> exclusionPrefixes =
+                GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(
+                    template,
+                    baseImage,
+                    stoppedProfile.HookStagingDirectory);
+
+            var offlineDiffer = new VhdxOfflineDiffer();
+            OfflineDiffResult offlineDiff = await offlineDiffer.ScanVhdxDiffAsync(
+                activeVhdxPath: stoppedProfile.ActiveVhdxPath,
+                templateVhdxPath: template.VhdxPath,
+                createdAfterUtc: sandbox.StartedAtUtc,
+                additionalExcludedPrefixes: exclusionPrefixes,
+                copiedInBaselineFiles: null,
+                guestAgentExecutablePath: guestAgentExePath,
+                expectedGuestAgentSha256: expectedAgentSha256,
+                guestAgentServiceName: guestAgentServiceName,
+                includeRegistryDiff: true,
+                cancellationToken: ct);
+
+            List<TelemetryFileEvent> highSignalOfflineFiles = offlineDiff.Files
+                .Where(f => SandboxRuntimeCoordinator.IsHighSignalOfflineArtifactPath(f.Path))
+                .ToList();
+            IReadOnlyList<OfflineRegistryDiffEntry> offlineReg = offlineDiff.RegistryChanges ?? [];
+
+            report.Add($"OFFLINE_DIFF: Files={offlineDiff.Files.Count}, HighSignalFiles={highSignalOfflineFiles.Count}, RegChanges={offlineReg.Count}, AgentBinTampered={offlineDiff.GuestAgentBinaryTampered}, AgentSvcTampered={offlineDiff.GuestAgentServiceTampered}");
+            foreach (OfflineRegistryDiffEntry regEntry in offlineReg.Take(20))
+            {
+                report.Add($"  OFFLINE_REG [{regEntry.Action}] {regEntry.KeyPath}\\{regEntry.ValueName} persist={regEntry.IsPersistence} agentTamper={regEntry.IsAgentServiceTamper}");
+            }
+
+            Assert.False(offlineDiff.GuestAgentBinaryTampered, $"Unexpected offline GuestAgent binary tamper: {offlineDiff.GuestAgentBinaryTamperDetail}");
+            Assert.False(offlineDiff.GuestAgentServiceTampered, $"Unexpected offline GuestAgent service tamper: {offlineDiff.GuestAgentServiceTamperDetail}");
+            Assert.DoesNotContain(
+                offlineReg,
+                e => e.IsPersistence && e.KeyPath.Contains(@"\Services\", StringComparison.OrdinalIgnoreCase) && e.KeyPath.Contains('_', StringComparison.Ordinal));
+            Assert.DoesNotContain(
+                highSignalOfflineFiles,
+                f => f.Path.EndsWith(@"Windows\Tasks\SA.DAT", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            string reportText = string.Join(Environment.NewLine, report);
+            TestContext.Current.TestOutputHelper?.WriteLine(reportText);
+            string? reportPath = Environment.GetEnvironmentVariable(TestE2eReportEnvVar);
+            if (!string.IsNullOrWhiteSpace(reportPath))
+            {
+                try
+                {
+                    string? reportDir = Path.GetDirectoryName(reportPath);
+                    if (!string.IsNullOrWhiteSpace(reportDir))
+                    {
+                        Directory.CreateDirectory(reportDir);
+                    }
+
+                    await File.WriteAllTextAsync(reportPath, reportText, new UTF8Encoding(false), CancellationToken.None);
+                }
+                catch
+                {
+                    // Best-effort diagnostic dump; never abort VM teardown.
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(sandboxId))
+            {
+                try
+                {
+                    await railController.DisconnectSandboxAsync(sandboxId);
+                }
+                catch
+                {
+                }
+
+                try
+                {
+                    _ = await runtime.HandleStopSandboxAsync(
+                        Guid.NewGuid().ToString("N"),
+                        sandboxId,
+                        caller,
+                        CancellationToken.None);
+                }
+                catch
+                {
+                }
+
+                telemetry.DeleteSandboxTelemetry(sandboxId);
+            }
+
+            await runtime.StopAllSessionsBestEffortAsync();
+            TryDeleteDirectoryWithReadOnlyReset(tempRoot);
+        }
+    }
+
+    private static string? TryLocateBuiltHookReleaseDirectory()
+    {
+        string? dir = AppContext.BaseDirectory;
+        for (int depth = 0; depth < 8 && !string.IsNullOrWhiteSpace(dir); depth++)
+        {
+            string candidate = Path.Combine(dir, "src", "Sandvisor.Hook", "out", "Release");
+            if (File.Exists(Path.Combine(candidate, SandvisorConstants.HookX64DllFileName))
+                && File.Exists(Path.Combine(candidate, SandvisorConstants.HookX86DllFileName)))
+            {
+                return candidate;
+            }
+
+            dir = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(dir));
+        }
+
+        return null;
     }
 
     private static string? TryResolveTestAppExecutablePath()

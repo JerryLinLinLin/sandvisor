@@ -105,6 +105,38 @@ static bool IsRemoteDupHandle(_In_opt_ HANDLE handle) {
   return false;
 }
 
+// Filters remote-duplicated handles strictly to kernel object types abused by PoolParty
+// (TpWorkerFactory, IoCompletion, IRTimer, Job, ALPC Port) so routine browser/IPC File/Event/
+// Section handle duplications and subsequent handle-value reuse never trigger false positives.
+__declspec(noinline) static bool IsPoolPartyKernelObjectType(_In_opt_ HANDLE handle) {
+  if (handle == NULL || handle == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  // PUBLIC_OBJECT_TYPE_INFORMATION is 104 bytes on x64 (96 on x86) before the appended
+  // UTF-16LE type name string; reserve 64 extra WCHARs (128 bytes) so TpWorkerFactory,
+  // IoCompletion, IRTimer, Job, and ALPC Port always fit without STATUS_INFO_LENGTH_MISMATCH.
+  struct {
+    PUBLIC_OBJECT_TYPE_INFORMATION info;
+    uint16_t name_storage[64];
+  } type_info = {0};
+  ULONG ret_len = 0u;
+  if (!NT_SUCCESS(NtQueryObject(handle, (OBJECT_INFORMATION_CLASS)2 /* ObjectTypeInformation */,
+                                &type_info, (ULONG)sizeof(type_info), &ret_len))) {
+    return false;
+  }
+  uint16_t wide_type[48] = {0};
+  size_t wide_chars = 0u;
+  if (!SvSafeReadUnicodeString(&type_info.info.TypeName, wide_type, 48u, &wide_chars, NULL) ||
+      wide_chars == 0u) {
+    return false;
+  }
+  return SvWideEqualsAsciiIgnoreCase(wide_type, wide_chars, "TpWorkerFactory", 15u) ||
+         SvWideEqualsAsciiIgnoreCase(wide_type, wide_chars, "IoCompletion", 12u) ||
+         SvWideEqualsAsciiIgnoreCase(wide_type, wide_chars, "IRTimer", 7u) ||
+         SvWideEqualsAsciiIgnoreCase(wide_type, wide_chars, "Job", 3u) ||
+         SvWideEqualsAsciiIgnoreCase(wide_type, wide_chars, "ALPC Port", 9u);
+}
+
 static void RecordWthContextPid(_In_ uint32_t pid) {
   if (pid == 0u || pid == SvGetCurrentProcessId()) {
     return;
@@ -927,7 +959,7 @@ static NTSTATUS NTAPI HookNtWriteVirtualMemory(_In_ HANDLE process_handle,
   const void* ret_addr = _ReturnAddress();
   const uint32_t target_pid = SvHookQueryPidFromProcessHandle(process_handle);
   const bool is_remote = (target_pid != 0u && target_pid != SvGetCurrentProcessId());
-  const bool is_early_cascade = is_remote && SvModuleIsNtdllAddress(base_address);
+  const bool is_early_cascade = is_remote && SvModuleIsNtdllDataAddress(base_address);
 
   uint8_t header_probe[64] = {0};
   bool looks_like_pe = false;
@@ -1190,26 +1222,33 @@ static NTSTATUS NTAPI HookNtProtectVirtualMemory(_In_opt_ HANDLE process_handle,
     }
   }
 
-  uint32_t out_old_protect = have_pre_mbi ? (uint32_t)pre_mbi.Protect : 0u;
-  if (old_protect != NULL) {
-    uint32_t captured_old = 0u;
-    if (SvSafeReadU32(old_protect, &captured_old)) {
-      out_old_protect = captured_old;
+  if (event_flags != 0u || !is_self_proc || IsExecProtection(new_protect) ||
+      caller.trust_tier >= kSvCallerTrustApp) {
+    uint32_t out_old_protect = have_pre_mbi ? (uint32_t)pre_mbi.Protect : 0u;
+    if (old_protect != NULL) {
+      uint32_t captured_old = 0u;
+      if (SvSafeReadU32(old_protect, &captured_old)) {
+        out_old_protect = captured_old;
+      }
     }
+    const uint32_t target_pid = SvHookQueryPidFromProcessHandle(process_handle);
+    if (!is_self_proc && NT_SUCCESS(status) && target_pid != 0u && IsExecProtection(new_protect)) {
+      // Catch two-stage remote hollowing (map PAGE_READWRITE section, then flip to executable).
+      RecordHollowSuspectPid(target_pid);
+    }
+    const uint64_t aux = ((uint64_t)new_protect << 32) | (uint64_t)(captured_size & 0xFFFFFFFFu);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddHandlePid(&tlv, 0u, process_handle, target_pid);
+    (void)SvTlvAddPtr(&tlv, 1u, captured_base);
+    (void)SvTlvAddU64(&tlv, 2u, (uint64_t)captured_size);
+    (void)SvTlvAddU32(&tlv, 3u, (uint32_t)new_protect);
+    if (out_old_protect != 0u) {
+      (void)SvTlvAddU32(&tlv, 4u, out_old_protect);
+    }
+    SvHookPublishTlvWithCaller(kSvApiNtProtectVirtualMemory, kSvApiCatMemory, event_flags,
+                               (int32_t)status, &caller, aux, &tlv);
   }
-  const uint32_t target_pid = SvHookQueryPidFromProcessHandle(process_handle);
-  const uint64_t aux = ((uint64_t)new_protect << 32) | (uint64_t)(captured_size & 0xFFFFFFFFu);
-  SvTlvBuilder tlv;
-  SvTlvInit(&tlv);
-  (void)SvTlvAddHandlePid(&tlv, 0u, process_handle, target_pid);
-  (void)SvTlvAddPtr(&tlv, 1u, captured_base);
-  (void)SvTlvAddU64(&tlv, 2u, (uint64_t)captured_size);
-  (void)SvTlvAddU32(&tlv, 3u, (uint32_t)new_protect);
-  if (out_old_protect != 0u) {
-    (void)SvTlvAddU32(&tlv, 4u, out_old_protect);
-  }
-  SvHookPublishTlvWithCaller(kSvApiNtProtectVirtualMemory, kSvApiCatMemory, event_flags,
-                             (int32_t)status, &caller, aux, &tlv);
 
   SvReentrancyLeave(slot);
   return status;
@@ -1218,6 +1257,26 @@ static NTSTATUS NTAPI HookNtProtectVirtualMemory(_In_opt_ HANDLE process_handle,
 // ---------------------------------------------------------------------------
 // Sections: NtMapViewOfSection, NtUnmapViewOfSection, NtCreateSection, NtOpenSection
 // ---------------------------------------------------------------------------
+
+// Distinguishes suspicious remote section mappings (executable views OR SEC_IMAGE PE mappings
+// such as Transacted Hollowing / Process Doppelganging, which pass PAGE_READONLY and map as
+// MEM_IMAGE) from routine non-executable MEM_MAPPED IPC shared memory (Chromium Mojo, UWP/MSIX
+// AppActivation, COM).
+__declspec(noinline) static bool IsRemoteSectionMapHollowSuspect(_In_ HANDLE process_handle,
+                                                                 _In_opt_ PVOID mapped_base,
+                                                                 _In_ ULONG win32_protect) {
+  if (IsExecProtection(win32_protect)) {
+    return true;
+  }
+  if (mapped_base == NULL) {
+    return false;
+  }
+  MEMORY_BASIC_INFORMATION mbi = {0};
+  SIZE_T ret_len = 0u;
+  return NT_SUCCESS(NtQueryVirtualMemory(process_handle, mapped_base, kSvMemoryBasicInformation,
+                                         &mbi, sizeof(mbi), &ret_len)) &&
+         mbi.Type == MEM_IMAGE;
+}
 
 static NTSTATUS NTAPI HookNtMapViewOfSection(_In_ HANDLE section_handle, _In_ HANDLE process_handle,
                                              _Inout_ PVOID* base_address, _In_ ULONG_PTR zero_bits,
@@ -1243,10 +1302,8 @@ static NTSTATUS NTAPI HookNtMapViewOfSection(_In_ HANDLE section_handle, _In_ HA
   const bool is_remote = (target_pid != 0u && target_pid != SvGetCurrentProcessId());
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
-  if (is_remote || IsExecProtection(win32_protect) || caller.trust_tier >= kSvCallerTrustApp) {
-    if (is_remote) {
-      RecordHollowSuspectPid(target_pid);
-    }
+  if (is_remote || (win32_protect & 0xFFu) == PAGE_EXECUTE_READWRITE ||
+      caller.trust_tier >= kSvCallerTrustApp) {
     PVOID mapped_base = NULL;
     SIZE_T mapped_size = 0u;
     if (base_address != NULL) {
@@ -1254,6 +1311,10 @@ static NTSTATUS NTAPI HookNtMapViewOfSection(_In_ HANDLE section_handle, _In_ HA
     }
     if (view_size != NULL) {
       (void)SvSafeCopyBytes(&mapped_size, view_size, sizeof(mapped_size));
+    }
+    if (is_remote && NT_SUCCESS(status) &&
+        IsRemoteSectionMapHollowSuspect(process_handle, mapped_base, win32_protect)) {
+      RecordHollowSuspectPid(target_pid);
     }
     const uint64_t aux = ((uint64_t)target_pid << 32) | (uint64_t)win32_protect;
     SvTlvBuilder tlv;
@@ -1758,7 +1819,7 @@ static NTSTATUS NTAPI HookNtDuplicateObject(_In_ HANDLE src_process, _In_ HANDLE
     if (NT_SUCCESS(status) && src_pid != 0u && src_pid != cur_pid &&
         (dst_pid == cur_pid || dst_process == SV_NT_CURRENT_PROCESS) && dst_handle != NULL) {
       HANDLE dup_h = NULL;
-      if (SvSafeReadPtr(dst_handle, &dup_h)) {
+      if (SvSafeReadPtr(dst_handle, &dup_h) && IsPoolPartyKernelObjectType(dup_h)) {
         RecordRemoteDupHandle(dup_h);
       }
     }
@@ -2680,7 +2741,8 @@ static NTSTATUS NTAPI HookTpAllocIoCompletion(_Out_ PVOID* io_return, _In_ HANDL
       (void)SvTlvAddPtr(&tlv, 2u, context);
       SvHookPublishTlvWithCaller(kSvApiTpAllocIoCompletion, kSvApiCatProcess, 0u, (int32_t)status,
                                  &caller, (uint64_t)(uintptr_t)callback, &tlv);
-      if (unbacked_cb || remote_dup || caller.trust_tier == kSvCallerTrustUnbackedExec) {
+      if (unbacked_cb || caller.trust_tier == kSvCallerTrustUnbackedExec ||
+          (remote_dup && caller.trust_tier >= kSvCallerTrustApp)) {
         (void)SvRingPublishSecuritySignal(kSvSignalPoolPartyInjection, kSvSeverityCritical, 95u,
                                           caller.trust_tier, caller.caller_rva,
                                           (uint64_t)(uintptr_t)callback, NULL, 0u);
@@ -2709,8 +2771,8 @@ static NTSTATUS NTAPI HookTpAllocAlpcCompletion(_Out_ PVOID* alpc_return, _In_ H
     SvClassifyCallerAddress(ret_addr, &caller);
     const bool remote_dup = IsRemoteDupHandle(alpc_port);
     const bool unbacked_cb = IsAddressUnbackedExec(callback);
-    const bool high_conf =
-        remote_dup || unbacked_cb || caller.trust_tier == kSvCallerTrustUnbackedExec;
+    const bool high_conf = unbacked_cb || caller.trust_tier == kSvCallerTrustUnbackedExec ||
+                           (remote_dup && caller.trust_tier >= kSvCallerTrustApp);
     if (high_conf || caller.trust_tier >= kSvCallerTrustApp) {
       SvTlvBuilder tlv;
       SvTlvInit(&tlv);
@@ -2748,8 +2810,8 @@ static NTSTATUS NTAPI HookTpAllocAlpcCompletionEx(_Out_ PVOID* alpc_return, _In_
     SvClassifyCallerAddress(ret_addr, &caller);
     const bool remote_dup = IsRemoteDupHandle(alpc_port);
     const bool unbacked_cb = IsAddressUnbackedExec(callback);
-    const bool high_conf =
-        remote_dup || unbacked_cb || caller.trust_tier == kSvCallerTrustUnbackedExec;
+    const bool high_conf = unbacked_cb || caller.trust_tier == kSvCallerTrustUnbackedExec ||
+                           (remote_dup && caller.trust_tier >= kSvCallerTrustApp);
     if (high_conf || caller.trust_tier >= kSvCallerTrustApp) {
       SvTlvBuilder tlv;
       SvTlvInit(&tlv);
@@ -2787,8 +2849,8 @@ static NTSTATUS NTAPI HookTpAllocJobNotification(_Out_ PVOID* job_return, _In_ H
     SvClassifyCallerAddress(ret_addr, &caller);
     const bool remote_dup = IsRemoteDupHandle(job_handle);
     const bool unbacked_cb = IsAddressUnbackedExec(callback);
-    const bool high_conf =
-        remote_dup || unbacked_cb || caller.trust_tier == kSvCallerTrustUnbackedExec;
+    const bool high_conf = unbacked_cb || caller.trust_tier == kSvCallerTrustUnbackedExec ||
+                           (remote_dup && caller.trust_tier >= kSvCallerTrustApp);
     if (high_conf || caller.trust_tier >= kSvCallerTrustApp) {
       SvTlvBuilder tlv;
       SvTlvInit(&tlv);
@@ -3069,10 +3131,8 @@ static NTSTATUS NTAPI HookNtMapViewOfSectionEx(
   const bool is_remote = (target_pid != 0u && target_pid != SvGetCurrentProcessId());
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
-  if (is_remote || IsExecProtection(win32_protect) || caller.trust_tier >= kSvCallerTrustApp) {
-    if (is_remote) {
-      RecordHollowSuspectPid(target_pid);
-    }
+  if (is_remote || (win32_protect & 0xFFu) == PAGE_EXECUTE_READWRITE ||
+      caller.trust_tier >= kSvCallerTrustApp) {
     PVOID mapped_base = NULL;
     SIZE_T mapped_size = 0u;
     if (base_address != NULL) {
@@ -3080,6 +3140,10 @@ static NTSTATUS NTAPI HookNtMapViewOfSectionEx(
     }
     if (view_size != NULL) {
       (void)SvSafeCopyBytes(&mapped_size, view_size, sizeof(mapped_size));
+    }
+    if (is_remote && NT_SUCCESS(status) &&
+        IsRemoteSectionMapHollowSuspect(process_handle, mapped_base, win32_protect)) {
+      RecordHollowSuspectPid(target_pid);
     }
     const uint64_t aux = ((uint64_t)target_pid << 32) | (uint64_t)win32_protect;
     SvTlvBuilder tlv;

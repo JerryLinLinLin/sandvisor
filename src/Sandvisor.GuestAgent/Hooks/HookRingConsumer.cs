@@ -687,7 +687,7 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         }
 
         string returnStatus = string.Create(CultureInfo.InvariantCulture, $"0x{unchecked((uint)rec.NtStatusOrRet):X8}");
-        string? callerModule = FormatCallerModule(rec.CallerTrustTier, rec.CallerRva);
+        string? callerModule = FormatCallerModule(rec.CallerTrustTier, rec.CallerRva, detail);
         DateTimeOffset timestamp = ConvertFileTimeUtc(rec.TimestampFileTime);
         (string? processName, ulong processStartKey) = ResolveProcessContext(session);
 
@@ -1150,7 +1150,7 @@ internal sealed unsafe class HookRingConsumer : IDisposable
             ThreadId: unchecked((int)memRec.Tid),
             ProcessStartKey: processStartKey,
             CallerTrustTier: memRec.CallerTrustTier,
-            CallerModule: FormatCallerModule(memRec.CallerTrustTier, memRec.CallerRva),
+            CallerModule: FormatCallerModule(memRec.CallerTrustTier, memRec.CallerRva, detail: null),
             Flags: HookAbiConstants.EventFlagMemoryPayloadExtracted,
             Detail: detail,
             Source: TelemetrySource.UserApiHook));
@@ -1932,16 +1932,48 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         return !string.IsNullOrEmpty(arg1) ? arg1 : arg2;
     }
 
-    private static string? FormatCallerModule(uint trustTier, uint callerRva)
+    private static string? FormatCallerModule(uint trustTier, uint callerRva, string? detail)
     {
         if (trustTier == (uint)SvCallerTrustTier.UnbackedExec)
         {
             return "<unbacked>";
         }
 
+        if (LooksLikeModuleBasename(detail))
+        {
+            return callerRva != 0u
+                ? string.Create(CultureInfo.InvariantCulture, $"{detail}+0x{callerRva:X}")
+                : detail;
+        }
+
         return callerRva != 0u
             ? string.Create(CultureInfo.InvariantCulture, $"RVA+0x{callerRva:X}")
             : null;
+    }
+
+    private static bool LooksLikeModuleBasename(string? candidate)
+    {
+        if (string.IsNullOrWhiteSpace(candidate) || candidate.Length > 64)
+        {
+            return false;
+        }
+
+        int dotIndex = candidate.IndexOf('.');
+        if (dotIndex <= 0 || dotIndex >= candidate.Length - 1)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < candidate.Length; i++)
+        {
+            char c = candidate[i];
+            if (char.IsWhiteSpace(c) || c is '=' or ':' or ',' or '/' or '\\' or '<' or '>')
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static DateTimeOffset ConvertFileTimeUtc(ulong rawFileTime)

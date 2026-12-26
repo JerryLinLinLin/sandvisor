@@ -1,6 +1,8 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
+using System.Net;
 using System.Net.Sockets;
 using System.Security;
 using System.Security.Cryptography;
@@ -728,10 +730,28 @@ internal sealed partial class SandboxRuntimeCoordinator
             return;
         }
 
-        InvokeHostNetworkEventSinkBestEffort(sandboxId, ev);
+        // Always drop OS multicast/broadcast/discovery noise (224.0.0.0/4, 239.x, SSDP, LLMNR,
+        // mDNS, NetBIOS, DHCP) before persisting so the Behavior Graph and Network tab stay clean.
+        if (IsOsDiscoveryOrBroadcastNoiseNetworkEvent(ev))
+        {
+            return;
+        }
 
-        if (!IsOsNoiseNetworkEvent(ev)
-            && _runningSessions.TryGetValue(sandboxId, out ActiveSandboxSession? session))
+        _ = _runningSessions.TryGetValue(sandboxId, out ActiveSandboxSession? session);
+        bool isOsBackgroundNoise = IsOsNoiseNetworkEvent(ev);
+
+        // When GuestAgent is healthy, tracked processes already report their own allowed connections
+        // via GuestAgent ETW (with exact PID/process attribution). Persist host VPN events to SQLite
+        // only when blocked by VPN policy OR when GuestAgent is unhealthy/tampered (zero-trust fallback).
+        if (ev.IsBlocked || session is null || session.AgentHealth != GuestAgentHealth.Healthy)
+        {
+            if (ev.IsBlocked || !isOsBackgroundNoise)
+            {
+                InvokeHostNetworkEventSinkBestEffort(sandboxId, ev);
+            }
+        }
+
+        if (!isOsBackgroundNoise && session is not null)
         {
             _ = session.IncrementHostNetworkObservedCount();
             if (!string.IsNullOrWhiteSpace(ev.DomainName))
@@ -763,8 +783,17 @@ internal sealed partial class SandboxRuntimeCoordinator
             return;
         }
 
+        // Drop OS multicast/broadcast/local-discovery noise (224.0.0.0/4, 239.x, subnet broadcast
+        // NetBIOS 137/138, DHCP 67/68, mDNS 5353, LLMNR 5355, SSDP 1900, WSD 3702, IGMP) so routine
+        // Windows background discovery packets do not flood blocked network alerts or the Behavior Graph.
+        string? subnetCidr = _hcnNetworkManager.TryGetManagedEndpointSubnet(endpointId);
+        if (IsOsDiscoveryOrBroadcastNoiseNetworkEvent(ev, subnetCidr))
+        {
+            return;
+        }
+
         InvokeHostNetworkEventSinkBestEffort(matchedSession.SandboxId, ev);
-        if (!IsOsNoiseNetworkEvent(ev))
+        if (!IsOsNoiseNetworkEvent(ev, subnetCidr))
         {
             _ = matchedSession.IncrementHostNetworkObservedCount();
         }
@@ -871,7 +900,18 @@ internal sealed partial class SandboxRuntimeCoordinator
         long guestReportedCount = _countGuestNetworkEventsAfterSequence?.Invoke(session.SandboxId, baselineSequence) ?? 0L;
         session.GuestNetworkReportedCount = guestReportedCount;
 
-        if (guestReportedCount == 0)
+        // Also check the all-process kernel ETW network/DNS liveness counter reported in GuestAgent
+        // health metrics strictly after this boot's host-monotonic BaselineHealthMetricId. In
+        // VpnTunnel mode, untracked Windows background services generate host-visible VPN traffic
+        // while tracked-PID network_events legitimately stay at 0. Scoping by SQLite auto-increment
+        // id avoids guest-vs-host clock skew (e.g. lagging Warm Standby resume clocks) while still
+        // preventing boot-1 counters from leaking across persistent sandbox restarts.
+        long latestGuestKernelNetObs =
+            _getLatestGuestKernelNetworkObservedCount?.Invoke(session.SandboxId, session.BaselineHealthMetricId) ?? 0L;
+        bool guestKernelNetObsStalled =
+            session.IsGuestKernelNetObsStalled(hostUserDomainObserved, latestGuestKernelNetObs);
+
+        if (guestReportedCount == 0 && guestKernelNetObsStalled)
         {
             int consecutiveMismatches = session.RecordNetworkMismatchObservation(isMismatch: true);
             if (consecutiveMismatches >= 2 && session.TryMarkNetworkMismatchSignalEmitted())
@@ -882,7 +922,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                     summary: "Host observed user domain network traffic unreported by GuestAgent ETW",
                     detail: string.Create(
                         CultureInfo.InvariantCulture,
-                        $"HostUserDomainEvents={hostUserDomainObserved}, HostObservedEvents={hostObserved}, BaselineGuestNetworkSeq={baselineSequence}, GuestReportedNetworkEventsAfterBaseline=0."),
+                        $"HostUserDomainEvents={hostUserDomainObserved}, HostObservedEvents={hostObserved}, BaselineGuestNetworkSeq={baselineSequence}, GuestReportedNetworkEventsAfterBaseline=0, LatestGuestKernelNetObs={latestGuestKernelNetObs}."),
                     score: 100);
             }
         }
@@ -1151,28 +1191,35 @@ internal sealed partial class SandboxRuntimeCoordinator
 
             if (diff.Files.Count > 0)
             {
-                int unreportedCount = _countUnreportedOfflineFiles?.Invoke(session.SandboxId, diff.Files)
-                    ?? diff.Files.Count;
-                if (unreportedCount > 0)
+                // Restrict SilentArtifactMismatchTampering to high-signal executable, script, or
+                // persistence artifacts so routine untracked Windows OS writes (cache/housekeeping
+                // files like SA.DAT or AppData\Local\Microsoft) do not fabricate Critical tamper alerts.
+                List<TelemetryFileEvent> highSignalFiles = FilterHighSignalOfflineArtifacts(diff.Files);
+                if (highSignalFiles.Count > 0)
                 {
-                    InvokeHostSecuritySignalSinkBestEffort(
-                        session.SandboxId,
-                        new TelemetrySecuritySignal(
-                            Sequence: 0,
-                            TimestampUtc: DateTimeOffset.UtcNow,
-                            SignalCode: "SilentArtifactMismatchTampering",
-                            Category: "Tamper",
-                            Severity: TelemetrySignalSeverity.Critical,
-                            TrustLevel: TelemetryTrustLevel.HostVerified,
-                            Score: 95,
-                            Summary: "Offline VHDX diff detected disk artifacts never reported by GuestAgent telemetry",
-                            Detail: string.Create(
-                                CultureInfo.InvariantCulture,
-                                $"Offline diff found {unreportedCount} unreported file(s) out of {diff.Files.Count} disk change(s) (sample: {diff.Files[0].Path})."),
-                            ProcessName: null,
-                            ProcessId: 0,
-                            ProcessStartKey: 0,
-                            Source: TelemetrySource.HostAudit));
+                    int unreportedCount = _countUnreportedOfflineFiles?.Invoke(session.SandboxId, highSignalFiles)
+                        ?? highSignalFiles.Count;
+                    if (unreportedCount > 0)
+                    {
+                        InvokeHostSecuritySignalSinkBestEffort(
+                            session.SandboxId,
+                            new TelemetrySecuritySignal(
+                                Sequence: 0,
+                                TimestampUtc: DateTimeOffset.UtcNow,
+                                SignalCode: "SilentArtifactMismatchTampering",
+                                Category: "Tamper",
+                                Severity: TelemetrySignalSeverity.Critical,
+                                TrustLevel: TelemetryTrustLevel.HostVerified,
+                                Score: 95,
+                                Summary: "Offline VHDX diff detected disk artifacts never reported by GuestAgent telemetry",
+                                Detail: string.Create(
+                                    CultureInfo.InvariantCulture,
+                                    $"Offline diff found {unreportedCount} unreported high-signal file(s) out of {highSignalFiles.Count} candidate(s) (sample: {highSignalFiles[0].Path})."),
+                                ProcessName: null,
+                                ProcessId: 0,
+                                ProcessStartKey: 0,
+                                Source: TelemetrySource.HostAudit));
+                    }
                 }
             }
         }
@@ -1293,9 +1340,17 @@ internal sealed partial class SandboxRuntimeCoordinator
         return total;
     }
 
-    internal static bool IsOsNoiseNetworkEvent(TelemetryNetworkEvent ev)
+    internal static bool IsOsDiscoveryOrBroadcastNoiseNetworkEvent(
+        TelemetryNetworkEvent ev,
+        string? sandboxSubnetCidr = null)
     {
-        if (ev.RemotePort is 67 or 68 or 123 or 5353 or 5355)
+        if (ev is null)
+        {
+            return false;
+        }
+
+        if (string.Equals(ev.Protocol, "IGMP", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(ev.Protocol, "ICMPv6", StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
@@ -1303,28 +1358,105 @@ internal sealed partial class SandboxRuntimeCoordinator
         if (!string.IsNullOrWhiteSpace(ev.RemoteEndpoint))
         {
             string ep = ev.RemoteEndpoint.Trim();
-            if (ep.Equals("255.255.255.255", StringComparison.Ordinal)
+            if (IPAddress.TryParse(ep, out IPAddress? ip))
+            {
+                if (ip.IsIPv4MappedToIPv6)
+                {
+                    ip = ip.MapToIPv4();
+                }
+
+                if (ip.AddressFamily == AddressFamily.InterNetwork)
+                {
+                    Span<byte> b = stackalloc byte[4];
+                    if (ip.TryWriteBytes(b, out int written) && written == 4)
+                    {
+                        uint addr = BinaryPrimitives.ReadUInt32BigEndian(b);
+                        // 0.0.0.0/8, 127.0.0.0/8 (loopback), 169.254.0.0/16 (APIPA),
+                        // 224.0.0.0/4 (multicast 224.x-239.x), 240.0.0.0/4 (reserved & 255.255.255.255 broadcast).
+                        if (b[0] is 0 or 127
+                            || (b[0] == 169 && b[1] == 254)
+                            || (b[0] & 0xF0) == 0xE0
+                            || (b[0] & 0xF0) == 0xF0)
+                        {
+                            return true;
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(sandboxSubnetCidr)
+                            && TryComputeIpv4BroadcastAddress(sandboxSubnetCidr, out uint broadcastAddr)
+                            && addr == broadcastAddr)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                else if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+                {
+                    if (IPAddress.IPv6Any.Equals(ip)
+                        || IPAddress.IPv6Loopback.Equals(ip)
+                        || ip.IsIPv6LinkLocal
+                        || ip.IsIPv6Multicast)
+                    {
+                        return true;
+                    }
+                }
+            }
+            else if (ep.Equals("255.255.255.255", StringComparison.Ordinal)
                 || ep.StartsWith("127.", StringComparison.Ordinal)
                 || ep.Equals("::1", StringComparison.Ordinal)
+                || ep.StartsWith("169.254.", StringComparison.Ordinal)
                 || ep.StartsWith("224.", StringComparison.Ordinal)
                 || ep.StartsWith("239.", StringComparison.Ordinal)
+                || ep.StartsWith("fe80:", StringComparison.OrdinalIgnoreCase)
                 || ep.StartsWith("ff", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
         }
 
+        return false;
+    }
+
+    internal static bool IsOsNoiseNetworkEvent(
+        TelemetryNetworkEvent ev,
+        string? sandboxSubnetCidr = null)
+    {
+        if (IsOsDiscoveryOrBroadcastNoiseNetworkEvent(ev, sandboxSubnetCidr))
+        {
+            return true;
+        }
+
+        // Unicast UDP 123 (Windows NTP time sync) is OS background noise for audit counting,
+        // without hiding blocked outbound/LAN probes on port 123 or any TCP traffic.
+        if (!ev.IsBlocked
+            && string.Equals(ev.Protocol, "UDP", StringComparison.OrdinalIgnoreCase)
+            && ev.RemotePort == 123)
+        {
+            return true;
+        }
+
         if (!string.IsNullOrWhiteSpace(ev.DomainName))
         {
             string domain = ev.DomainName.Trim().TrimEnd('.');
-            if (domain.Equals("www.msftconnecttest.com", StringComparison.OrdinalIgnoreCase)
-                || domain.Equals("msftconnecttest.com", StringComparison.OrdinalIgnoreCase)
-                || domain.Equals("dns.msftncsi.com", StringComparison.OrdinalIgnoreCase)
-                || domain.Equals("www.msftncsi.com", StringComparison.OrdinalIgnoreCase)
+            if (domain.Equals("msftconnecttest.com", StringComparison.OrdinalIgnoreCase)
+                || domain.EndsWith(".msftconnecttest.com", StringComparison.OrdinalIgnoreCase)
+                || domain.Equals("msftncsi.com", StringComparison.OrdinalIgnoreCase)
+                || domain.EndsWith(".msftncsi.com", StringComparison.OrdinalIgnoreCase)
                 || domain.Equals("time.windows.com", StringComparison.OrdinalIgnoreCase)
-                || domain.EndsWith(".windowsupdate.com", StringComparison.OrdinalIgnoreCase)
                 || domain.Equals("windowsupdate.com", StringComparison.OrdinalIgnoreCase)
-                || domain.Equals("ctldl.windowsupdate.com", StringComparison.OrdinalIgnoreCase)
+                || domain.EndsWith(".windowsupdate.com", StringComparison.OrdinalIgnoreCase)
+                || domain.EndsWith(".update.microsoft.com", StringComparison.OrdinalIgnoreCase)
+                || domain.EndsWith(".dl.delivery.mp.microsoft.com", StringComparison.OrdinalIgnoreCase)
+                || domain.Equals("licensing.mp.microsoft.com", StringComparison.OrdinalIgnoreCase)
+                || domain.Equals("storeedgefd.dsx.mp.microsoft.com", StringComparison.OrdinalIgnoreCase)
+                || domain.EndsWith(".storeedgefd.dsx.mp.microsoft.com", StringComparison.OrdinalIgnoreCase)
+                || domain.EndsWith(".events.data.microsoft.com", StringComparison.OrdinalIgnoreCase)
+                || domain.Equals("wdcp.microsoft.com", StringComparison.OrdinalIgnoreCase)
+                || domain.Equals("wdcpalt.microsoft.com", StringComparison.OrdinalIgnoreCase)
+                || domain.Equals("oneocsp.microsoft.com", StringComparison.OrdinalIgnoreCase)
+                || domain.Equals("crl.microsoft.com", StringComparison.OrdinalIgnoreCase)
+                || domain.Equals("ocsp.digicert.com", StringComparison.OrdinalIgnoreCase)
+                || domain.Equals("ocsp.sectigo.com", StringComparison.OrdinalIgnoreCase)
+                || domain.Equals("crt.sectigo.com", StringComparison.OrdinalIgnoreCase)
                 || domain.Equals("wpad", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
@@ -1332,6 +1464,83 @@ internal sealed partial class SandboxRuntimeCoordinator
         }
 
         return false;
+    }
+
+    private static bool TryComputeIpv4BroadcastAddress(string cidr, out uint broadcastAddr)
+    {
+        broadcastAddr = 0u;
+        int slash = cidr.IndexOf('/');
+        if (slash <= 0 || slash >= cidr.Length - 1)
+        {
+            return false;
+        }
+
+        if (!IPAddress.TryParse(cidr.AsSpan(0, slash), out IPAddress? networkIp)
+            || networkIp.AddressFamily != AddressFamily.InterNetwork
+            || !int.TryParse(cidr.AsSpan(slash + 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out int prefixLen)
+            || prefixLen is < 1 or > 30)
+        {
+            return false;
+        }
+
+        Span<byte> bytes = stackalloc byte[4];
+        if (!networkIp.TryWriteBytes(bytes, out int written) || written != 4)
+        {
+            return false;
+        }
+
+        uint ipVal = BinaryPrimitives.ReadUInt32BigEndian(bytes);
+        uint hostMask = prefixLen == 32 ? 0u : (0xFFFF_FFFFu >> prefixLen);
+        broadcastAddr = ipVal | hostMask;
+        return true;
+    }
+
+    private static List<TelemetryFileEvent> FilterHighSignalOfflineArtifacts(
+        IReadOnlyList<TelemetryFileEvent> files)
+    {
+        var result = new List<TelemetryFileEvent>();
+        for (int i = 0; i < files.Count; i++)
+        {
+            TelemetryFileEvent file = files[i];
+            if (IsHighSignalOfflineArtifactPath(file.Path))
+            {
+                result.Add(file);
+            }
+        }
+
+        return result;
+    }
+
+    internal static bool IsHighSignalOfflineArtifactPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        string normalized = path.Replace('/', '\\').Trim();
+        string rooted = normalized.StartsWith('\\') ? normalized : string.Concat(@"\", normalized);
+        if (rooted.Contains(@"\Windows\System32\Tasks\", StringComparison.OrdinalIgnoreCase)
+            || rooted.Contains(@"\Windows\System32\drivers\", StringComparison.OrdinalIgnoreCase)
+            || rooted.Contains(@"\Start Menu\Programs\Startup\", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        string ext = Path.GetExtension(normalized);
+        return ext.Equals(".exe", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".dll", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".sys", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".scr", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".com", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".msi", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".bat", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".cmd", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".ps1", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".vbs", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".js", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".hta", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".lnk", StringComparison.OrdinalIgnoreCase);
     }
 
     private void InvokeHostNetworkEventSinkBestEffort(string sandboxId, TelemetryNetworkEvent ev)

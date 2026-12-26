@@ -346,7 +346,12 @@ internal static unsafe partial class GuestSystemNative
     internal const int StatusBufferOverflow = unchecked((int)0x80000005);
     internal const int StatusBufferTooSmall = unchecked((int)0xC0000023);
     internal const uint AssocFNoTruncate = 0x00000020u;
+    internal const uint AssocFInitIgnoreUnknown = 0x00000400u;
+    internal const int AssocStrCommand = 1;
     internal const int AssocStrExecutable = 2;
+    internal const int AssocStrDdeCommand = 7;
+    internal const int AssocStrDdeIfExec = 8;
+    internal const int AssocStrDelegateExecute = 18;
     internal const int EPointer = unchecked((int)0x80004003);
 
     internal const uint MoveFileReplaceExisting = 0x00000001u;
@@ -1269,11 +1274,78 @@ internal static unsafe partial class GuestSystemNative
             return null;
         }
 
-        return QueryAssocStringForVerb(normalizedExtension, "open")
-            ?? QueryAssocStringForVerb(normalizedExtension, verb: null);
+        return QueryAssocString(normalizedExtension, AssocStrExecutable, "open", AssocFNoTruncate)
+            ?? QueryAssocString(normalizedExtension, AssocStrExecutable, verb: null, AssocFNoTruncate);
     }
 
-    private static string? QueryAssocStringForVerb(string extension, string? verb)
+    internal static bool TryResolveAssociatedOpenCommand(
+        string extension,
+        out string executablePath,
+        out string commandTemplate)
+    {
+        executablePath = string.Empty;
+        commandTemplate = string.Empty;
+
+        if (string.IsNullOrWhiteSpace(extension))
+        {
+            return false;
+        }
+
+        string normalizedExtension = extension.Trim();
+        if (!normalizedExtension.StartsWith('.'))
+        {
+            return false;
+        }
+
+        const uint Flags = AssocFNoTruncate | AssocFInitIgnoreUnknown;
+        string? verb = "open";
+        string? rawCommand = QueryAssocString(normalizedExtension, AssocStrCommand, verb, Flags);
+        if (string.IsNullOrWhiteSpace(rawCommand))
+        {
+            verb = null;
+            rawCommand = QueryAssocString(normalizedExtension, AssocStrCommand, verb: null, Flags);
+            if (string.IsNullOrWhiteSpace(rawCommand))
+            {
+                return false;
+            }
+        }
+
+        // Skip DelegateExecute (MSIX/UWP/COM handlers such as Windows 11 Store Notepad or Photos)
+        // and DDE handlers so ShellExecuteExW preserves full shell activation semantics; ETW-driven
+        // live-process injection handles those processes immediately after activation.
+        if (!string.IsNullOrWhiteSpace(QueryAssocString(normalizedExtension, AssocStrDelegateExecute, verb, Flags))
+            || !string.IsNullOrWhiteSpace(QueryAssocString(normalizedExtension, AssocStrDdeCommand, verb, Flags))
+            || !string.IsNullOrWhiteSpace(QueryAssocString(normalizedExtension, AssocStrDdeIfExec, verb, Flags)))
+        {
+            return false;
+        }
+
+        string? rawExecutable = QueryAssocString(normalizedExtension, AssocStrExecutable, verb, Flags);
+        if (string.IsNullOrWhiteSpace(rawExecutable))
+        {
+            return false;
+        }
+
+        string expandedExecutable = Environment.ExpandEnvironmentVariables(rawExecutable.Trim()).Trim().Trim('"');
+        if (string.IsNullOrWhiteSpace(expandedExecutable)
+            || !expandedExecutable.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string exeFileName = Path.GetFileName(expandedExecutable);
+        if (string.Equals(exeFileName, "OpenWith.exe", StringComparison.OrdinalIgnoreCase)
+            || !File.Exists(expandedExecutable))
+        {
+            return false;
+        }
+
+        executablePath = expandedExecutable;
+        commandTemplate = rawCommand.Trim();
+        return true;
+    }
+
+    private static string? QueryAssocString(string extension, int assocStr, string? verb, uint flags)
     {
         const uint StackChars = 512;
         const uint MaxAssocChars = 32768;
@@ -1281,8 +1353,8 @@ internal static unsafe partial class GuestSystemNative
         uint charCount = StackChars;
 
         int hr = AssocQueryStringW(
-            AssocFNoTruncate,
-            AssocStrExecutable,
+            flags,
+            assocStr,
             extension,
             verb,
             stackBuffer,
@@ -1301,8 +1373,8 @@ internal static unsafe partial class GuestSystemNative
             {
                 uint queryChars = heapChars;
                 hr = AssocQueryStringW(
-                    AssocFNoTruncate,
-                    AssocStrExecutable,
+                    flags,
+                    assocStr,
                     extension,
                     verb,
                     heapBuffer,

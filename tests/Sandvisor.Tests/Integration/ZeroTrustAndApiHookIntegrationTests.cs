@@ -3212,6 +3212,547 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         Assert.False(collector.IsProtectedInfraPid(vpnPid));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LiveRunningProcessInjectionHooksRunningProcessViaEtwAndFormatsCallerModule(bool isWow64)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string hookReleaseDir = LocateHookReleaseDirectory();
+        string hookX64Path = Path.Combine(hookReleaseDir, SandvisorConstants.HookX64DllFileName);
+        string hookX86Path = Path.Combine(hookReleaseDir, SandvisorConstants.HookX86DllFileName);
+        Assert.True(File.Exists(hookX64Path), $"Missing {hookX64Path}");
+        Assert.True(File.Exists(hookX86Path), $"Missing {hookX86Path}");
+
+        string cmdPath = isWow64
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"SysWOW64\cmd.exe")
+            : Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        Assert.True(File.Exists(cmdPath), $"Missing {cmdPath}");
+
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"sv-live-inject-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        _tempDirectories.Add(tempRoot);
+
+        Process? liveProcess = null;
+        try
+        {
+            using var collector = new KernelTelemetryCollector(enableEtwSession: false);
+            using var hookManager = new GuestApiHookManager(
+                collector,
+                hookStagingDirectory: Path.Combine(tempRoot, "hooks"),
+                memoryCaptureDirectory: Path.Combine(tempRoot, "memcaptures"));
+
+            _ = hookManager.StageHookBinary("x64", await File.ReadAllBytesAsync(hookX64Path, ct));
+            _ = hookManager.StageHookBinary("x86", await File.ReadAllBytesAsync(hookX86Path, ct));
+            hookManager.SetEnabled(true);
+
+            // Launch an ALREADY-RUNNING (not suspended) x64 or x86 WoW64 process and verify
+            // TrackedProcessPromoted -> GuestApiHookManager late-attach worker attaches via NtCreateThreadEx.
+            liveProcess = new Process
+            {
+                StartInfo = new ProcessStartInfo
+                {
+                    FileName = cmdPath,
+                    Arguments = "/Q",
+                    UseShellExecute = false,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true,
+                },
+            };
+            Assert.True(liveProcess.Start());
+
+            // Wait until cmd.exe has initialized its Win32/WoW64 loader (PEB64->Ldr & PEB32->Ldr)
+            // before exercising StartKey mismatch and late-attach promotion.
+            await liveProcess.StandardInput.WriteLineAsync("echo READY_FOR_LIVE_HOOK");
+            await liveProcess.StandardInput.FlushAsync(ct);
+            string? readyLine = null;
+            DateTimeOffset readyDeadline = DateTimeOffset.UtcNow.AddSeconds(10);
+            while (DateTimeOffset.UtcNow < readyDeadline)
+            {
+                string? line = await liveProcess.StandardOutput.ReadLineAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+                if (line is null)
+                {
+                    break;
+                }
+
+                if (line.Contains("READY_FOR_LIVE_HOOK", StringComparison.Ordinal))
+                {
+                    readyLine = line;
+                    break;
+                }
+            }
+
+            Assert.NotNull(readyLine);
+
+            // Verify PID-reuse protection: a mismatched ProcessStartKey must fail closed cleanly.
+            HookInjectionResult reusedSkip = hookManager.TryAttachRunningProcessByPid(
+                liveProcess.Id,
+                expectedProcessStartKey: 0xDEAD_BEEF_1234_5678ul);
+            Assert.Equal(HookInjectionStatus.Skipped, reusedSkip.Status);
+            Assert.Equal("ProcessStartKeyMismatch", reusedSkip.Reason);
+
+            collector.PromotePidToTracked(liveProcess.Id, cmdPath, $"{cmdPath} /Q", isTrackedRoot: true);
+
+            long deadline = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * 8L);
+            while (hookManager.ActiveSessionCount == 0 && Stopwatch.GetTimestamp() < deadline)
+            {
+                await Task.Delay(50, ct);
+            }
+
+            Assert.Equal(1, hookManager.ActiveSessionCount);
+
+            // Wait for HookInitialized to arrive on the ring, then trigger real Win32/NT activity.
+            List<TelemetryApiEvent> observedApis = [];
+            long seq = 0;
+            bool sawHookInit = false;
+            long initDeadline = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * 6L);
+            while (!sawHookInit && Stopwatch.GetTimestamp() < initDeadline)
+            {
+                GuestTelemetryBatch b = collector.DrainOrGetSince(seq);
+                seq = b.LastSequence;
+                if (b.ApiEvents is { Count: > 0 })
+                {
+                    observedApis.AddRange(b.ApiEvents);
+                    if (observedApis.Any(e => e.ProcessId == liveProcess.Id && e.ApiName == "HookInitialized"))
+                    {
+                        sawHookInit = true;
+                        break;
+                    }
+                }
+
+                await Task.Delay(50, ct);
+            }
+
+            Assert.True(sawHookInit, $"[Wow64={isWow64}] Expected HookInitialized from live NtCreateThreadEx injection.");
+
+            string probeFile = Path.Combine(tempRoot, $"live_probe_{(isWow64 ? "x86" : "x64")}.txt");
+            await liveProcess.StandardInput.WriteLineAsync($"echo live_hook_ok > \"{probeFile}\"");
+            await liveProcess.StandardInput.WriteLineAsync("exit 0");
+            await liveProcess.StandardInput.FlushAsync(ct);
+
+            await liveProcess.WaitForExitAsync(ct).WaitAsync(TimeSpan.FromSeconds(10), ct);
+            Assert.Equal(0, liveProcess.ExitCode);
+            Assert.True(File.Exists(probeFile), "Live hooked process should execute commands normally.");
+
+            // Drain tail events after clean exit.
+            long drainDeadline = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * 3L);
+            while (Stopwatch.GetTimestamp() < drainDeadline)
+            {
+                GuestTelemetryBatch b = collector.DrainOrGetSince(seq);
+                seq = b.LastSequence;
+                if (b.ApiEvents is { Count: > 0 })
+                {
+                    observedApis.AddRange(b.ApiEvents);
+                }
+
+                if (observedApis.Any(e =>
+                        e.ProcessId == liveProcess.Id
+                        && e.ApiName != "HookInitialized"
+                        && e.CallerModule is not null
+                        && !e.CallerModule.StartsWith("RVA+0x", StringComparison.Ordinal)
+                        && e.CallerModule.Contains("+0x", StringComparison.Ordinal)))
+                {
+                    break;
+                }
+
+                await Task.Delay(50, ct);
+            }
+
+            Assert.False(hookManager.IsCircuitBreakerTripped);
+            Assert.Contains(
+                observedApis,
+                e => e.ProcessId == liveProcess.Id
+                    && e.ApiName != "HookInitialized");
+            Assert.Contains(
+                observedApis,
+                e => e.ProcessId == liveProcess.Id
+                    && e.CallerModule is not null
+                    && !e.CallerModule.StartsWith("RVA+0x", StringComparison.Ordinal)
+                    && e.CallerModule.Contains("+0x", StringComparison.Ordinal));
+        }
+        finally
+        {
+            if (liveProcess is not null)
+            {
+                try
+                {
+                    if (!liveProcess.HasExited)
+                    {
+                        liveProcess.Kill(entireProcessTree: true);
+                    }
+                }
+                catch (InvalidOperationException)
+                {
+                }
+
+                liveProcess.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public void AssociatedOpenCommandTemplateExpansionHandlesEdgeSublimeNotepadAndRejectsUnsafePlaceholders()
+    {
+        // 1. Edge / Chrome --single-argument %1 must keep the trailing file path unquoted.
+        Assert.True(GuestProcessStarter.TryBuildCommandArgumentsFromAssocTemplate(
+            @"""C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"" --single-argument %1",
+            @"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            @"C:\Users\Sandbox\Desktop\Q4 Report.pdf",
+            extraArguments: null,
+            out string edgeArgs));
+        Assert.Equal(@"--single-argument C:\Users\Sandbox\Desktop\Q4 Report.pdf", edgeArgs);
+
+        // 2. Unquoted executable with spaces (e.g. Sublime Text registry command).
+        Assert.True(GuestProcessStarter.TryBuildCommandArgumentsFromAssocTemplate(
+            @"C:\Program Files\Sublime Text\sublime_text.exe ""%1""",
+            @"C:\Program Files\Sublime Text\sublime_text.exe",
+            @"C:\Users\Sandbox\Desktop\notes 1.txt",
+            extraArguments: null,
+            out string sublimeArgs));
+        Assert.Equal(@"""C:\Users\Sandbox\Desktop\notes 1.txt""", sublimeArgs);
+
+        // 3. Classic Notepad unquoted %1 quotes paths with spaces and preserves literal '%' in filenames.
+        Assert.True(GuestProcessStarter.TryBuildCommandArgumentsFromAssocTemplate(
+            @"%SystemRoot%\system32\NOTEPAD.EXE %1",
+            Path.Combine(Environment.SystemDirectory, "notepad.exe"),
+            @"C:\Users\Sandbox\Desktop\100%SystemRoot%_report.txt",
+            extraArguments: null,
+            out string notepadArgs));
+        Assert.Equal(@"""C:\Users\Sandbox\Desktop\100%SystemRoot%_report.txt""", notepadArgs);
+
+        // 4. Unsupported shell placeholders (%u, %I) bail out cleanly so ShellExecuteExW + live injection handles them.
+        Assert.False(GuestProcessStarter.TryBuildCommandArgumentsFromAssocTemplate(
+            @"""C:\Program Files\Microsoft Office\Root\Office16\WINWORD.EXE"" /n ""%1"" /o ""%u""",
+            @"C:\Program Files\Microsoft Office\Root\Office16\WINWORD.EXE",
+            @"C:\Users\Sandbox\Desktop\doc.docx",
+            extraArguments: null,
+            out _));
+        Assert.False(GuestProcessStarter.TryBuildCommandArgumentsFromAssocTemplate(
+            @"""C:\Windows\System32\rundll32.exe"" shimgvw.dll,ImageView_Fullscreen %I",
+            @"C:\Windows\System32\rundll32.exe",
+            @"C:\Users\Sandbox\Desktop\pic.png",
+            extraArguments: null,
+            out _));
+
+        // 5. Live Windows association query sanity: if a classic .exe open command is resolved, file must exist.
+        if (GuestSystemNative.TryResolveAssociatedOpenCommand(".pdf", out string resolvedExe, out string resolvedTemplate))
+        {
+            Assert.True(File.Exists(resolvedExe), $"Resolved .pdf handler does not exist: {resolvedExe}");
+            Assert.False(string.IsNullOrWhiteSpace(resolvedTemplate));
+        }
+    }
+
+    [Fact]
+    public void NetworkNoiseFilterAndTelemetryDatabasePromotionDropMulticastNoiseAndDeduplicateProcesses()
+    {
+        DateTimeOffset t0 = DateTimeOffset.UtcNow;
+        const string Subnet = "172.31.80.0/20";
+
+        // 1. OS multicast, broadcast, loopback, link-local, and discovery ports are dropped.
+        TelemetryNetworkEvent[] noiseEvents =
+        [
+            new(1, t0, "UDP", "224.0.0.251", null, 5353, null, 0, IsBlocked: true, Source: TelemetrySource.HostNetwork),
+            new(2, t0, "UDP", "224.0.0.252", null, 5355, null, 0, IsBlocked: true, Source: TelemetrySource.HostNetwork),
+            new(3, t0, "UDP", "239.255.255.250", null, 1900, null, 0, IsBlocked: true, Source: TelemetrySource.HostNetwork),
+            new(4, t0, "UDP", "172.31.95.255", null, 137, null, 0, IsBlocked: true, Source: TelemetrySource.HostNetwork),
+            new(5, t0, "UDP", "255.255.255.255", null, 68, null, 0, IsBlocked: true, Source: TelemetrySource.HostNetwork),
+            new(6, t0, "UDP", "ff02::fb", null, 5353, null, 0, IsBlocked: true, Source: TelemetrySource.HostNetwork),
+            new(7, t0, "TCP", "127.0.0.1", null, 8080, null, 0, IsBlocked: true, Source: TelemetrySource.HostNetwork),
+            new(8, t0, "TCP", "169.254.10.20", null, 80, null, 0, IsBlocked: true, Source: TelemetrySource.HostNetwork),
+            new(9, t0, "IGMP", "224.0.0.22", null, 0, null, 0, IsBlocked: true, Source: TelemetrySource.HostNetwork),
+        ];
+
+        foreach (TelemetryNetworkEvent ev in noiseEvents)
+        {
+            Assert.True(
+                SandboxRuntimeCoordinator.IsOsDiscoveryOrBroadcastNoiseNetworkEvent(ev, Subnet),
+                $"Expected OS discovery/broadcast noise for {ev.Protocol} {ev.RemoteEndpoint}:{ev.RemotePort}");
+        }
+
+        // Genuine LAN/host blocked connections, unicast port probes on discovery/NTP ports,
+        // and external traffic must NOT be filtered as multicast/broadcast discovery noise.
+        TelemetryNetworkEvent[] realEvents =
+        [
+            new(10, t0, "TCP", "192.168.1.10", null, 445, null, 0, IsBlocked: true, Source: TelemetrySource.HostNetwork),
+            new(11, t0, "TCP", "10.0.0.5", null, 3389, null, 0, IsBlocked: true, Source: TelemetrySource.HostNetwork),
+            new(12, t0, "TCP", "93.184.216.34", "example.com", 443, "app.exe", 1234, IsBlocked: false, Source: TelemetrySource.HostNetwork),
+            new(13, t0, "TCP", "192.168.1.50", null, 137, null, 0, IsBlocked: true, Source: TelemetrySource.HostNetwork),
+            new(14, t0, "UDP", "192.168.1.1", null, 1900, null, 0, IsBlocked: true, Source: TelemetrySource.HostNetwork),
+            new(15, t0, "TCP", "93.184.216.34", null, 123, null, 0, IsBlocked: true, Source: TelemetrySource.HostNetwork),
+            new(16, t0, "UDP", "10.0.0.5", null, 5353, null, 0, IsBlocked: true, Source: TelemetrySource.HostNetwork),
+        ];
+
+        foreach (TelemetryNetworkEvent ev in realEvents)
+        {
+            Assert.False(
+                SandboxRuntimeCoordinator.IsOsDiscoveryOrBroadcastNoiseNetworkEvent(ev, Subnet),
+                $"Did not expect discovery filter on {ev.Protocol} {ev.RemoteEndpoint}:{ev.RemotePort}");
+        }
+
+        // 2. OS background PKI/connectivity domains and non-blocked UDP NTP are classified as OS noise;
+        //    app domains and blocked/TCP port 123 probes are preserved.
+        Assert.True(SandboxRuntimeCoordinator.IsOsNoiseNetworkEvent(
+            new(17, t0, "TCP", "93.184.220.29", "ocsp.digicert.com", 80, null, 0, Source: TelemetrySource.HostNetwork)));
+        Assert.True(SandboxRuntimeCoordinator.IsOsNoiseNetworkEvent(
+            new(18, t0, "TCP", "20.190.151.68", "licensing.mp.microsoft.com", 443, null, 0, Source: TelemetrySource.HostNetwork)));
+        Assert.True(SandboxRuntimeCoordinator.IsOsNoiseNetworkEvent(
+            new(19, t0, "TCP", "13.107.4.52", "ipv6.msftconnecttest.com", 80, null, 0, Source: TelemetrySource.HostNetwork)));
+        Assert.True(SandboxRuntimeCoordinator.IsOsNoiseNetworkEvent(
+            new(20, t0, "UDP", "162.159.200.1", "time.windows.com", 123, null, 0, IsBlocked: false, Source: TelemetrySource.HostNetwork)));
+        Assert.False(SandboxRuntimeCoordinator.IsOsNoiseNetworkEvent(
+            new(21, t0, "UDP", "192.168.1.5", null, 123, null, 0, IsBlocked: true, Source: TelemetrySource.HostNetwork)));
+        Assert.False(SandboxRuntimeCoordinator.IsOsNoiseNetworkEvent(
+            new(22, t0, "TCP", "93.184.216.34", null, 123, null, 0, IsBlocked: false, Source: TelemetrySource.HostNetwork)));
+        Assert.False(SandboxRuntimeCoordinator.IsOsNoiseNetworkEvent(
+            new(23, t0, "TCP", "93.184.216.34", "api.example.com", 443, null, 0, Source: TelemetrySource.HostNetwork)));
+
+        // 3. Provisional p:<pid>:<ticks> process row promotes cleanly to canonical k:<startKey> with 0 duplicates,
+        //    and health metric NetObs counter parses accurately for zero-trust mismatch auditing.
+        string tempDir = Path.Combine(Path.GetTempPath(), $"sv-db-promote-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        _tempDirectories.Add(tempDir);
+        string dbPath = Path.Combine(tempDir, "telemetry.db");
+        _tempDbPaths.Add(dbPath);
+
+        using var db = new SandboxTelemetryDatabase("sb-dedup", "Dedup Test", dbPath, NullLogger.Instance);
+        db.MergeGuestBatch(
+            "Dedup Test",
+            new GuestTelemetryBatch(
+                LastSequence: 1,
+                Processes: [new(4800, 1200, "magpie.exe", @"C:\magpie.exe", "magpie.exe", t0, IsAlive: true, ProcessStartKey: 0ul)],
+                Files: [],
+                Registry: [],
+                Network: [],
+                HealthMetrics:
+                [
+                    new(t0, "SysDiagTrace", 0, 0, 0, 0, false, "Active=True, Buffers=64, NetObs=17"),
+                ]));
+
+        db.MergeGuestBatch(
+            "Dedup Test",
+            new GuestTelemetryBatch(
+                LastSequence: 2,
+                Processes: [new(4800, 1200, "magpie.exe", @"C:\magpie.exe", "magpie.exe", t0.AddMilliseconds(50), IsAlive: true, ProcessStartKey: 844424930132050ul)],
+                Files: [],
+                Registry: [],
+                Network: [],
+                HealthMetrics:
+                [
+                    new(t0.AddSeconds(2), "SysDiagTrace", 0, 0, 0, 0, false, "Active=True, Buffers=64, NetObs=42"),
+                ]));
+
+        TelemetryPageResponse procPage = db.QueryPage(new TelemetryPageQueryRequest("sb-dedup", TelemetryPageTab.ProcessTree));
+        TelemetryProcessRecord singleProc = Assert.Single(procPage.Processes!);
+        Assert.Equal(4800, singleProc.ProcessId);
+        Assert.Equal(844424930132050ul, singleProc.ProcessStartKey);
+        Assert.Equal(42L, db.GetLatestGuestKernelNetworkObservedCount());
+
+        // Host-monotonic BaselineHealthMetricId ignores boot-1 health metrics AND remains immune to
+        // lagging guest clocks (e.g., Warm Standby resume before Hyper-V time-sync steps forward).
+        long boot2BaselineId = db.GetMaxHealthMetricId();
+        Assert.True(boot2BaselineId > 0L);
+        Assert.Equal(0L, db.GetLatestGuestKernelNetworkObservedCount(afterHealthMetricId: boot2BaselineId));
+        db.MergeGuestBatch(
+            "Dedup Test",
+            new GuestTelemetryBatch(
+                LastSequence: 2,
+                Processes: [],
+                Files: [],
+                Registry: [],
+                Network: [],
+                HealthMetrics:
+                [
+                    new(t0.AddMinutes(-5), "SysDiagTrace", 0, 0, 0, 0, false, "Active=True, Buffers=64, NetObs=9"),
+                ]));
+        Assert.Equal(9L, db.GetLatestGuestKernelNetworkObservedCount(afterHealthMetricId: boot2BaselineId));
+
+        // 4. PID reuse after canonical process exit must NOT overwrite the exited row,
+        //    AND even if a prior process missed ProcessStop (is_alive = 1), a reused PID with a
+        //    different image_name stays separate; meanwhile case-insensitive fast-exit promotion
+        //    merges cleanly without losing provisional command_line/image_path metadata.
+        db.MergeGuestBatch(
+            "Dedup Test",
+            new GuestTelemetryBatch(
+                LastSequence: 3,
+                Processes: [new(4800, 1200, "magpie.exe", @"C:\magpie.exe", "magpie.exe", t0.AddMilliseconds(50), ExitedAtUtc: t0.AddSeconds(12), ExitCode: 0, IsAlive: false, ProcessStartKey: 844424930132050ul)],
+                Files: [],
+                Registry: [],
+                Network: []));
+
+        db.MergeGuestBatch(
+            "Dedup Test",
+            new GuestTelemetryBatch(
+                LastSequence: 4,
+                Processes:
+                [
+                    new(4800, 1200, "reused.exe", @"C:\reused.exe", "reused.exe", t0.AddSeconds(20), IsAlive: true, ProcessStartKey: 0ul),
+                    // Fast-exited provisional row with uppercase image name + richer command line
+                    new(5200, 1200, "CMD.EXE", @"C:\Windows\System32\cmd.exe", "cmd.exe /c whoami", t0.AddSeconds(25), ExitedAtUtc: t0.AddSeconds(26), ExitCode: 0, IsAlive: false, IsTrackedRoot: true, ProcessStartKey: 0ul),
+                ],
+                Files: [],
+                Registry: [],
+                Network: []));
+
+        db.MergeGuestBatch(
+            "Dedup Test",
+            new GuestTelemetryBatch(
+                LastSequence: 5,
+                Processes:
+                [
+                    new(4800, 1200, "reused.exe", @"C:\reused.exe", "reused.exe", t0.AddSeconds(20), IsAlive: true, ProcessStartKey: 844424930199999ul),
+                    // Different image on still-alive PID 4800 (missed stop) must NOT overwrite reused.exe
+                    new(4800, 1200, "other.exe", @"C:\other.exe", "other.exe", t0.AddSeconds(30), IsAlive: true, ProcessStartKey: 0ul),
+                    // Placeholder pid-4800 arriving after real image name must NOT overwrite reused.exe
+                    new(4800, 1200, "pid-4800", null, null, t0.AddSeconds(20), IsAlive: true, ProcessStartKey: 0ul),
+                    // Lowercase canonical row arriving for fast-exited CMD.EXE -> must promote & preserve metadata
+                    new(5200, 1200, "cmd.exe", null, null, t0.AddSeconds(25), ExitedAtUtc: t0.AddSeconds(26), ExitCode: 0, IsAlive: false, IsTrackedRoot: false, ProcessStartKey: 844424930255555ul),
+                ],
+                Files: [],
+                Registry: [],
+                Network: []));
+
+        TelemetryPageResponse reusedPage = db.QueryPage(new TelemetryPageQueryRequest("sb-dedup", TelemetryPageTab.ProcessTree));
+        Assert.Equal(4, reusedPage.Processes!.Count);
+        Assert.Contains(reusedPage.Processes, p => p.ProcessStartKey == 844424930132050ul && p.ImageName == "magpie.exe" && !p.IsAlive);
+        Assert.Contains(reusedPage.Processes, p => p.ProcessStartKey == 844424930199999ul && p.ImageName == "reused.exe" && p.IsAlive);
+        Assert.Contains(reusedPage.Processes, p => p.ProcessStartKey == 0ul && p.ImageName == "other.exe" && p.IsAlive);
+        TelemetryProcessRecord promotedCmd = Assert.Single(reusedPage.Processes, p => p.ProcessId == 5200);
+        Assert.Equal(844424930255555ul, promotedCmd.ProcessStartKey);
+        Assert.True(promotedCmd.IsTrackedRoot);
+        Assert.Equal("cmd.exe /c whoami", promotedCmd.CommandLine);
+    }
+
+    [Fact]
+    public void WarmStandbyResetAndOfflineForensicFiltersSuppressOsHousekeepingWhilePreservingRealTampering()
+    {
+        DateTimeOffset t0 = DateTimeOffset.UtcNow;
+
+        // 1. Warm Standby reset clears pre-claim buffered signals and API events cleanly.
+        using (var collector = new KernelTelemetryCollector(enableEtwSession: false))
+        {
+            collector.RecordSecuritySignal(
+                new TelemetrySecuritySignal(
+                    Sequence: 0,
+                    TimestampUtc: t0,
+                    SignalCode: "AgentProcessHandleProbed",
+                    Category: "AgentTamper",
+                    Severity: TelemetrySignalSeverity.High,
+                    TrustLevel: TelemetryTrustLevel.GuestReported,
+                    Score: 85,
+                    Summary: "Pre-claim standby signal",
+                    Detail: "Caller=ShellAppRuntime.exe",
+                    ProcessName: "ShellAppRuntime.exe",
+                    ProcessId: 999,
+                    ProcessStartKey: 0ul,
+                    Source: TelemetrySource.LiveKernel),
+                isUrgent: false);
+
+            collector.ResetBufferedTelemetryForNewSession();
+
+            GuestTelemetryBatch postReset = collector.DrainOrGetSince(0);
+            Assert.Empty(postReset.SecuritySignals ?? []);
+            Assert.Empty(postReset.ApiEvents ?? []);
+        }
+
+        // 2. OfflineRegistryHiveDiffer ignores unmodified Windows per-user session service instances
+        //    (e.g. AarSvc_4f99a matching baseline AarSvc template) while still flagging tampered
+        //    ImagePath or rogue _4f99a services lacking a baseline SERVICE_USER_SERVICE template.
+        static void PutVal(
+            Dictionary<string, OfflineRegistryHiveDiffer.SnapshotValueRecord> map,
+            string keyPath,
+            string valueName,
+            string preview)
+        {
+            map[string.Concat(keyPath, "\0", valueName)] = new OfflineRegistryHiveDiffer.SnapshotValueRecord(
+                HiveName: "SYSTEM",
+                KeyPath: keyPath,
+                ValueName: valueName,
+                ValuePreview: preview,
+                IsPersistence: true,
+                IsAgentServiceKey: false);
+        }
+
+        var baselineValues = new Dictionary<string, OfflineRegistryHiveDiffer.SnapshotValueRecord>(StringComparer.OrdinalIgnoreCase);
+        const string AarTemplate = @"HKLM\SYSTEM\ControlSet001\Services\AarSvc";
+        PutVal(baselineValues, AarTemplate, "Type", "0x00000060");
+        PutVal(baselineValues, AarTemplate, "ImagePath", @"%SystemRoot%\system32\svchost.exe -k AarSvcGroup -p");
+        PutVal(baselineValues, AarTemplate + @"\Parameters", "ServiceDll", @"%SystemRoot%\System32\AarSvc.dll");
+
+        var activeValues = new Dictionary<string, OfflineRegistryHiveDiffer.SnapshotValueRecord>(baselineValues, StringComparer.OrdinalIgnoreCase);
+        // Benign unmodified per-user instance created on interactive logon -> MUST be skipped.
+        const string AarInstance = @"HKLM\SYSTEM\ControlSet001\Services\AarSvc_4f99a";
+        PutVal(activeValues, AarInstance, "Type", "0x000000E0");
+        PutVal(activeValues, AarInstance, "ImagePath", @"%SystemRoot%\system32\svchost.exe -k AarSvcGroup -p");
+        PutVal(activeValues, AarInstance + @"\Parameters", "ServiceDll", @"%SystemRoot%\System32\AarSvc.dll");
+
+        // Tampered per-user instance with hijacked ImagePath -> MUST be reported.
+        const string TamperedInstance = @"HKLM\SYSTEM\ControlSet001\Services\AarSvc_9a12b";
+        PutVal(activeValues, TamperedInstance, "Type", "0x000000E0");
+        PutVal(activeValues, TamperedInstance, "ImagePath", @"C:\Users\Sandbox\evil.exe");
+
+        // Tampered per-user instance with injected FailureCommand persistence -> MUST be reported.
+        const string FailureCmdInstance = @"HKLM\SYSTEM\ControlSet001\Services\AarSvc_7c33d";
+        PutVal(activeValues, FailureCmdInstance, "Type", "0x000000E0");
+        PutVal(activeValues, FailureCmdInstance, "ImagePath", @"%SystemRoot%\system32\svchost.exe -k AarSvcGroup -p");
+        PutVal(activeValues, FailureCmdInstance, "FailureCommand", @"C:\Users\Sandbox\recovery_backdoor.exe");
+
+        // Tampered per-user instance with altered Type bits (0xE1 != 0x60|0x80) -> MUST be reported.
+        const string BadTypeInstance = @"HKLM\SYSTEM\ControlSet001\Services\AarSvc_8d44e";
+        PutVal(activeValues, BadTypeInstance, "Type", "0x000000E1");
+        PutVal(activeValues, BadTypeInstance, "ImagePath", @"%SystemRoot%\system32\svchost.exe -k AarSvcGroup -p");
+
+        // Rogue service mimicking LUID suffix with no baseline template -> MUST be reported.
+        const string RogueService = @"HKLM\SYSTEM\ControlSet001\Services\EvilSvc_4f99a";
+        PutVal(activeValues, RogueService, "Type", "0x000000E0");
+        PutVal(activeValues, RogueService, "ImagePath", @"C:\Users\Sandbox\backdoor.exe");
+
+        OfflineRegistryDiffResult diff = OfflineRegistryHiveDiffer.DiffSnapshots(
+            new OfflineRegistryHiveDiffer.VolumeRegistrySnapshot(baselineValues, [AarTemplate], 0),
+            new OfflineRegistryHiveDiffer.VolumeRegistrySnapshot(
+                activeValues,
+                [AarTemplate, AarInstance, TamperedInstance, FailureCmdInstance, BadTypeInstance, RogueService],
+                0));
+
+        Assert.DoesNotContain(diff.Entries, e => e.KeyPath.StartsWith(AarInstance, StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(diff.Entries, e => e.KeyPath.StartsWith(TamperedInstance, StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(diff.Entries, e => e.KeyPath.StartsWith(FailureCmdInstance, StringComparison.OrdinalIgnoreCase) && e.ValueName == "FailureCommand");
+        Assert.Contains(diff.Entries, e => e.KeyPath.StartsWith(BadTypeInstance, StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(diff.Entries, e => e.KeyPath.StartsWith(RogueService, StringComparison.OrdinalIgnoreCase));
+
+        // 3. Offline high-signal artifact filter drops Windows OS housekeeping files while keeping real drops,
+        //    and VhdxOfflineDiffer does not blindly prune malware dropped directly under AppData\Local\Microsoft\Windows\.
+        Assert.False(SandboxRuntimeCoordinator.IsHighSignalOfflineArtifactPath(@"Windows\Tasks\SA.DAT"));
+        Assert.False(SandboxRuntimeCoordinator.IsHighSignalOfflineArtifactPath(@"Users\Sandbox\AppData\Local\Microsoft\Windows\Caches\settings.db"));
+        Assert.True(SandboxRuntimeCoordinator.IsHighSignalOfflineArtifactPath(@"Users\Sandbox\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\persist.lnk"));
+        Assert.True(SandboxRuntimeCoordinator.IsHighSignalOfflineArtifactPath(@"Windows\System32\Tasks\BackdoorTask"));
+        Assert.True(SandboxRuntimeCoordinator.IsHighSignalOfflineArtifactPath(@"Users\Sandbox\Downloads\dropped_payload.exe"));
+        Assert.True(SandboxRuntimeCoordinator.IsHighSignalOfflineArtifactPath(@"Windows\System32\drivers\rootkit.sys"));
+
+        string diffRoot = Path.Combine(Path.GetTempPath(), $"sv-vhdx-diff-{Guid.NewGuid():N}");
+        string templateRoot = Path.Combine(diffRoot, "template");
+        string activeRoot = Path.Combine(diffRoot, "active");
+        Directory.CreateDirectory(templateRoot);
+        string activeWinDir = Path.Combine(activeRoot, @"Users\Sandbox\AppData\Local\Microsoft\Windows");
+        string activeCacheDir = Path.Combine(activeWinDir, "WebCache");
+        Directory.CreateDirectory(activeCacheDir);
+        _tempDirectories.Add(diffRoot);
+
+        string droppedExe = Path.Combine(activeWinDir, "update.exe");
+        string noisyCache = Path.Combine(activeCacheDir, "WebCacheV01.dat");
+        File.WriteAllText(droppedExe, "MZ-test-drop");
+        File.WriteAllText(noisyCache, "cache-noise");
+
+        OfflineDiffResult dirDiff = VhdxOfflineDiffer.DiffDirectories(
+            templateRootDir: templateRoot,
+            activeRootDir: activeRoot,
+            createdAfterUtc: t0.AddMinutes(-5),
+            cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Contains(dirDiff.Files, f => f.Path.EndsWith(@"\AppData\Local\Microsoft\Windows\update.exe", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(dirDiff.Files, f => f.Path.Contains(@"\WebCache\", StringComparison.OrdinalIgnoreCase));
+    }
+
     private static (string ExportName, uint NumberOfFunctions, uint NumberOfNames, uint CheckSum, int CheckSumOffset, bool IsPe32Plus)
         InspectPeExportAndHeader(byte[] peBytes)
     {

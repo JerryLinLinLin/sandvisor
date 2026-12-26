@@ -1332,18 +1332,8 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
         }
     }
 
-    private static ulong TryQueryProcessStartKey(nint processHandle)
-    {
-        HookNative.ProcessTelemetryIdInformation info = default;
-        info.HeaderSize = (uint)sizeof(HookNative.ProcessTelemetryIdInformation);
-        int status = HookNative.NtQueryInformationProcess(
-            processHandle,
-            HookNative.ProcessTelemetryIdInformationClass,
-            &info,
-            (uint)sizeof(HookNative.ProcessTelemetryIdInformation),
-            out _);
-        return status >= 0 ? info.ProcessStartKey : 0ul;
-    }
+    private static ulong TryQueryProcessStartKey(nint processHandle) =>
+        ApiHookInjector.TryQueryProcessStartKey(processHandle);
 
     private static bool IsPseudoHandle(ulong rawHandle)
     {

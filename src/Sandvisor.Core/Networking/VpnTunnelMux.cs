@@ -917,7 +917,11 @@ public sealed class VpnMuxStream : Stream
     internal void FailFromMux(Exception error, bool preserveCleanRemoteEof = false)
     {
         Interlocked.CompareExchange(ref _fault, error, null);
-        _openAckTcs.TrySetException(error);
+        if (_openAckTcs.TrySetException(error))
+        {
+            ObserveFaultedTask(_openAckTcs.Task);
+        }
+
         _mux.DetachPendingWindowUpdate(this);
 
         lock (_receiveQueueLock)
@@ -926,14 +930,21 @@ public sealed class VpnMuxStream : Stream
             {
                 Interlocked.CompareExchange(ref _readFault, error, null);
                 Interlocked.Exchange(ref _remoteClosed, 1);
-                _receiveQueue.Writer.TryComplete(error);
+                if (_receiveQueue.Writer.TryComplete(error))
+                {
+                    ObserveFaultedTask(_receiveQueue.Reader.Completion);
+                }
+
                 DrainPendingReceiveChunksLocked();
             }
         }
 
         lock (_sendWindowLock)
         {
-            _sendWindowAvailable.TrySetException(error);
+            if (_sendWindowAvailable.TrySetException(error))
+            {
+                ObserveFaultedTask(_sendWindowAvailable.Task);
+            }
         }
 
         try
@@ -944,6 +955,21 @@ public sealed class VpnMuxStream : Stream
         {
             // Already disposed.
         }
+    }
+
+    private static void ObserveFaultedTask(Task task)
+    {
+        if (task.IsFaulted)
+        {
+            _ = task.Exception;
+            return;
+        }
+
+        _ = task.ContinueWith(
+            static t => _ = t.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     internal void DisposeUnregistered()

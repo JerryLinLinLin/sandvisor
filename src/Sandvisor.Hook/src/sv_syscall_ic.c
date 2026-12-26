@@ -9,18 +9,195 @@
 #include <sal.h>
 #include <winternl.h>
 
+#include "sv_atomics.h"
+#include "sv_crt_runtime.h"
 #include "sv_ntapi.h"
+#include "sv_seh.h"
+
+// ---------------------------------------------------------------------------
+// Cross-Architecture Kernel-Immutable Trusted Chromium Process & Caller Check
+// ---------------------------------------------------------------------------
+
+static volatile uint32_t g_ic_proc_id_once = 0u;
+static volatile uint32_t g_ic_is_trusted_chromium_proc = 0u;
+static uint16_t g_ic_os_vol_prefix[48] = {0};
+static size_t g_ic_os_vol_prefix_chars = 0u;
+
+static bool IsOnTrustedOsVolumeSubdir(_In_reads_(chars) const uint16_t* path, _In_ size_t chars,
+                                      _In_ bool allow_system32) {
+  const size_t vol_chars = g_ic_os_vol_prefix_chars;
+  if (path == NULL || vol_chars == 0u || chars <= vol_chars || path[vol_chars] != L'\\') {
+    return false;
+  }
+  if (SvWideContainsAsciiIgnoreCase(path, chars, "..", 2u)) {
+    return false;
+  }
+  for (size_t i = 0u; i < vol_chars; ++i) {
+    uint16_t a = path[i];
+    uint16_t b = g_ic_os_vol_prefix[i];
+    if (a >= L'A' && a <= L'Z') {
+      a = (uint16_t)(a + (L'a' - L'A'));
+    }
+    if (b >= L'A' && b <= L'Z') {
+      b = (uint16_t)(b + (L'a' - L'A'));
+    }
+    if (a != b) {
+      return false;
+    }
+  }
+
+  const uint16_t* rest = path + vol_chars;
+  const size_t rest_chars = chars - vol_chars;
+  if (allow_system32 &&
+      (SvWideStartsWithAsciiIgnoreCase(rest, rest_chars, "\\Windows\\System32\\", 18u) ||
+       SvWideStartsWithAsciiIgnoreCase(rest, rest_chars, "\\Windows\\SysWOW64\\", 18u))) {
+    return true;
+  }
+  return SvWideStartsWithAsciiIgnoreCase(rest, rest_chars, "\\Program Files (x86)\\Microsoft\\Edge\\",
+                                         36u) ||
+         SvWideStartsWithAsciiIgnoreCase(rest, rest_chars,
+                                         "\\Program Files (x86)\\Microsoft\\EdgeWebView\\", 43u) ||
+         SvWideStartsWithAsciiIgnoreCase(rest, rest_chars,
+                                         "\\Program Files (x86)\\Microsoft\\EdgeCore\\", 40u) ||
+         SvWideStartsWithAsciiIgnoreCase(rest, rest_chars, "\\Program Files\\Microsoft\\Edge\\",
+                                         30u) ||
+         SvWideStartsWithAsciiIgnoreCase(rest, rest_chars,
+                                         "\\Program Files\\Microsoft\\EdgeWebView\\", 37u) ||
+         SvWideStartsWithAsciiIgnoreCase(rest, rest_chars, "\\Program Files\\Microsoft\\EdgeCore\\",
+                                         34u) ||
+         SvWideStartsWithAsciiIgnoreCase(rest, rest_chars, "\\Program Files\\Google\\Chrome\\",
+                                         29u) ||
+         SvWideStartsWithAsciiIgnoreCase(rest, rest_chars, "\\Program Files (x86)\\Google\\Chrome\\",
+                                         35u);
+}
+
+// Queries the kernel-immutable NT device path (\Device\HarddiskVolumeN\...) of an image base
+// via MemoryMappedFilenameInformation (immune to subst drives and user-mode PEB tampering).
+_Success_(return > 0) __declspec(noinline) static size_t
+QueryKernelMappedImagePath(_In_opt_ PVOID addr,
+                           _Out_writes_to_(cap, return) uint16_t* out_path,
+                           _In_ size_t cap) {
+  if (addr == NULL || out_path == NULL || cap == 0u) {
+    return 0u;
+  }
+  struct {
+    UNICODE_STRING name;
+    uint16_t chars[260];
+  } mapped = {0};
+  SIZE_T ret_len = 0u;
+  if (!NT_SUCCESS(NtQueryVirtualMemory(SV_NT_CURRENT_PROCESS, addr,
+                                       kSvMemoryMappedFilenameInformation, &mapped, sizeof(mapped),
+                                       &ret_len)) ||
+      mapped.name.Buffer == NULL || mapped.name.Length == 0u) {
+    return 0u;
+  }
+  size_t copy_chars = (size_t)(mapped.name.Length / sizeof(uint16_t));
+  if (copy_chars > cap) {
+    copy_chars = cap;
+  }
+  if (!SvSafeCopyBytes(out_path, mapped.name.Buffer, copy_chars * sizeof(uint16_t))) {
+    return 0u;
+  }
+  return copy_chars;
+}
+
+// Detects legitimate Edge / WebView2 / Chrome executables strictly by comparing the kernel-immutable
+// ProcessImageFileName (EPROCESS->SeAuditProcessCreationInfo.ImageFileName) against ntdll.dll's OS
+// volume prefix + Program Files (immune to subst drives and user-mode PEB tampering).
+__declspec(noinline) static bool DetectTrustedChromiumInstallProcess(_In_opt_ PVOID ntdll_base) {
+  if (ntdll_base == NULL) {
+    return false;
+  }
+
+  uint16_t nt_path[260] = {0};
+  const size_t nt_chars = QueryKernelMappedImagePath(ntdll_base, nt_path, 260u);
+  const size_t kVolPrefixLen = 22u;  // "\Device\HarddiskVolume"
+  if (nt_chars <= kVolPrefixLen ||
+      !SvWideStartsWithAsciiIgnoreCase(nt_path, nt_chars, "\\Device\\HarddiskVolume",
+                                       kVolPrefixLen)) {
+    return false;
+  }
+  size_t vol_end = kVolPrefixLen;
+  while (vol_end < nt_chars && nt_path[vol_end] >= L'0' && nt_path[vol_end] <= L'9') {
+    ++vol_end;
+  }
+  if (vol_end == kVolPrefixLen || vol_end >= nt_chars || nt_path[vol_end] != L'\\' ||
+      vol_end > 48u) {
+    return false;
+  }
+  memcpy(g_ic_os_vol_prefix, nt_path, vol_end * sizeof(uint16_t));
+  g_ic_os_vol_prefix_chars = vol_end;
+
+  struct {
+    UNICODE_STRING name;
+    uint16_t chars[320];
+  } proc_img = {0};
+  ULONG ret_len = 0u;
+  if (!NT_SUCCESS(NtQueryInformationProcess(SV_NT_CURRENT_PROCESS,
+                                            (PROCESSINFOCLASS)kSvProcessImageFileNameClass,
+                                            &proc_img, (ULONG)sizeof(proc_img), &ret_len)) ||
+      proc_img.name.Buffer == NULL || proc_img.name.Length == 0u ||
+      (proc_img.name.Length % sizeof(uint16_t)) != 0u) {
+    return false;
+  }
+
+  const uintptr_t buf_start = (uintptr_t)&proc_img;
+  const uintptr_t buf_end = (uintptr_t)(&proc_img + 1);
+  const uintptr_t str_start = (uintptr_t)proc_img.name.Buffer;
+  const uintptr_t str_len = (uintptr_t)proc_img.name.Length;
+  if (str_start < buf_start || str_start > buf_end || str_len > (buf_end - str_start)) {
+    return false;
+  }
+
+  const uint16_t* img_path = (const uint16_t*)proc_img.name.Buffer;
+  const size_t img_chars = (size_t)(proc_img.name.Length / sizeof(uint16_t));
+  if (img_chars == 0u || !IsOnTrustedOsVolumeSubdir(img_path, img_chars, false)) {
+    return false;
+  }
+
+  return SvWideEndsWithAsciiIgnoreCase(img_path, img_chars, "\\msedge.exe", 11u) ||
+         SvWideEndsWithAsciiIgnoreCase(img_path, img_chars, "\\msedgewebview2.exe", 19u) ||
+         SvWideEndsWithAsciiIgnoreCase(img_path, img_chars, "\\chrome.exe", 11u);
+}
+
+void SvSyscallIcInitProcessIdentity(void) {
+  if (SvAtomicCompareExchangeU32(&g_ic_proc_id_once, 1u, 0u) != 0u) {
+    return;
+  }
+  PVOID ntdll_base = NULL;
+  UNICODE_STRING ntdll_us = {0};
+  RtlInitUnicodeString(&ntdll_us, L"ntdll.dll");
+  (void)LdrGetDllHandle(NULL, NULL, &ntdll_us, &ntdll_base);
+  const bool is_trusted = DetectTrustedChromiumInstallProcess(ntdll_base);
+  SvAtomicStoreU32(&g_ic_is_trusted_chromium_proc, is_trusted ? 1u : 0u);
+}
+
+_Use_decl_annotations_ bool SvSyscallIcIsTrustedChromiumCaller(const void* caller_addr) {
+  if (caller_addr == NULL || SvAtomicLoadU32(&g_ic_is_trusted_chromium_proc) == 0u ||
+      g_ic_os_vol_prefix_chars == 0u) {
+    return false;
+  }
+
+  MEMORY_BASIC_INFORMATION mbi = {0};
+  SIZE_T ret_len = 0u;
+  if (!NT_SUCCESS(NtQueryVirtualMemory(SV_NT_CURRENT_PROCESS, (PVOID)caller_addr,
+                                       kSvMemoryBasicInformation, &mbi, sizeof(mbi), &ret_len)) ||
+      mbi.State != MEM_COMMIT || mbi.Type != MEM_IMAGE) {
+    return false;
+  }
+
+  uint16_t mod_path[260] = {0};
+  const size_t mod_chars = QueryKernelMappedImagePath((PVOID)caller_addr, mod_path, 260u);
+  return mod_chars > 0u && IsOnTrustedOsVolumeSubdir(mod_path, mod_chars, true);
+}
 
 #if defined(_M_AMD64)
 
 #include "../include/sv_hook_abi.h"
-#include "sv_atomics.h"
 #include "sv_caller.h"
-#include "sv_crt_runtime.h"
 #include "sv_module_hooks.h"
 #include "sv_reentrancy.h"
 #include "sv_ring.h"
-#include "sv_seh.h"
 #include "sv_tlv_encoder.h"
 
 // ---------------------------------------------------------------------------
@@ -551,6 +728,104 @@ static void SvSyscallIcReleaseTidSlot(_In_ uint32_t tid_slot) {
   }
 }
 
+// Verifies the exact Chromium ServiceResolverThunk / ntdll x64 syscall stub opcode structure:
+// `4C 8B D1 B8 <ssn:u16> 00 00 ... (0F 05 | CD 2E) C3` (`mov r10, rcx; mov eax, ssn; ...; syscall; ret`).
+static bool HasValidChromiumSyscallStubOpcodes(_In_ uint64_t r10_rip) {
+  if (r10_rip < 0x10020ULL) {
+    return false;
+  }
+
+  // Require immediate `C3` (ret) right at r10_rip so execution MUST return to [orig_rsp]
+  // (blocks MEM_PRIVATE shellcode that pushes a fake caller return address and runs `add rsp, 8`).
+  uint8_t post_op = 0u;
+  if (!SvSafeCopyBytes(&post_op, (const void*)(uintptr_t)r10_rip, sizeof(post_op)) ||
+      post_op != 0xC3u) {
+    return false;
+  }
+
+  // Clamp the pre-syscall lookback to the current 4 KiB page so a valid ServiceResolverThunk
+  // placed at offset +0x00 of a committed page never reads into an unmapped preceding page.
+  const uint64_t syscall_va = r10_rip - 2u;
+  const uint64_t page_off = syscall_va & 0xFFFu;
+  const size_t lookback = (page_off < 24u) ? (size_t)page_off : 24u;
+  if (lookback < 8u) {
+    return false;
+  }
+
+  // Require the standard `4C 8B D1 B8 <ssn:u16> 00 00` prologue preceding `0F 05`.
+  uint8_t pre[24] = {0};
+  if (!SvSafeCopyBytes(pre, (const void*)(uintptr_t)(syscall_va - lookback), lookback)) {
+    return false;
+  }
+  for (int i = (int)lookback - 8; i >= 0; --i) {
+    if (pre[i] == 0x4Cu && pre[i + 1] == 0x8Bu && pre[i + 2] == 0xD1u && pre[i + 3] == 0xB8u &&
+        pre[i + 6] == 0x00u && pre[i + 7] == 0x00u) {
+      uint32_t ssn = 0u;
+      memcpy(&ssn, pre + i + 4, sizeof(ssn));
+      if (ssn > 0u && ssn < kSvIcMaxValidSsn) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+__declspec(noinline) static bool IsChromiumServiceResolverThunk(_In_ uint64_t r10_rip,
+                                                                _In_ uint64_t orig_rsp) {
+  if (SvAtomicLoadU32(&g_ic_is_trusted_chromium_proc) == 0u || g_ic_os_vol_prefix_chars == 0u) {
+    return false;
+  }
+
+  // 1. Chromium's ServiceResolverThunk pages are locked to non-writable PAGE_EXECUTE_READ and
+  //    reside either in MEM_PRIVATE (InterceptionManager::PatchClientFunctions) or inside a
+  //    trusted Chromium Program Files image section (e.g., msedge_elf.dll / chrome_elf.dll
+  //    `.crthunk`), emitting `4C 8B D1 B8 <ssn> ... 0F 05 C3`.
+  MEMORY_BASIC_INFORMATION thunk_mbi = {0};
+  SIZE_T ret_len = 0u;
+  if (!NT_SUCCESS(NtQueryVirtualMemory(SV_NT_CURRENT_PROCESS, (PVOID)(uintptr_t)r10_rip,
+                                       kSvMemoryBasicInformation, &thunk_mbi, sizeof(thunk_mbi),
+                                       &ret_len)) ||
+      thunk_mbi.Protect != PAGE_EXECUTE_READ) {
+    return false;
+  }
+
+  uint16_t path_buf[260] = {0};
+  if (thunk_mbi.Type == MEM_IMAGE) {
+    const size_t thunk_chars =
+        QueryKernelMappedImagePath((PVOID)(uintptr_t)r10_rip, path_buf, 260u);
+    if (thunk_chars == 0u || !IsOnTrustedOsVolumeSubdir(path_buf, thunk_chars, false)) {
+      return false;
+    }
+  } else if (thunk_mbi.Type != MEM_PRIVATE) {
+    return false;
+  }
+
+  if (!HasValidChromiumSyscallStubOpcodes(r10_rip)) {
+    return false;
+  }
+
+  // 2. Caller return address must have a legitimate preceding CALL opcode (and since r10_rip is
+  //    verified `C3` ret, control MUST return there) and reside in a real PE image backed by
+  //    System32 or the trusted Chromium Program Files install tree.
+  uint64_t caller_rip = 0u;
+  if (!SvSafeReadU64((const void*)(uintptr_t)orig_rsp, &caller_rip) || caller_rip < 0x10000ULL ||
+      !HasLegitimatePrecedingCall(caller_rip)) {
+    return false;
+  }
+
+  MEMORY_BASIC_INFORMATION caller_mbi = {0};
+  if (!NT_SUCCESS(NtQueryVirtualMemory(SV_NT_CURRENT_PROCESS, (PVOID)(uintptr_t)caller_rip,
+                                       kSvMemoryBasicInformation, &caller_mbi, sizeof(caller_mbi),
+                                       &ret_len)) ||
+      caller_mbi.Type != MEM_IMAGE) {
+    return false;
+  }
+
+  const size_t caller_chars =
+      QueryKernelMappedImagePath((PVOID)(uintptr_t)caller_rip, path_buf, 260u);
+  return caller_chars > 0u && IsOnTrustedOsVolumeSubdir(path_buf, caller_chars, true);
+}
+
 __declspec(noinline) static void SvOnSyscallIcSlowPath(_In_ uint64_t r10_rip,
                                                        _In_ uint64_t orig_rsp,
                                                        _In_ uint64_t rax_status,
@@ -570,6 +845,10 @@ __declspec(noinline) static void SvOnSyscallIcSlowPath(_In_ uint64_t r10_rip,
       return;
     }
     if (op != 0x050Fu && op != 0x2ECDu) {
+      return;
+    }
+
+    if (IsChromiumServiceResolverThunk(r10_rip, orig_rsp)) {
       return;
     }
 
@@ -975,6 +1254,7 @@ NTSTATUS SvSyscallIcInit(void) {
   }
 
   SvSyscallIcNotifyModuleLoaded(ntdll_base, nt_exp.size_of_image, "ntdll.dll", 9u);
+  SvSyscallIcInitProcessIdentity();
 
   PVOID ki_user_exc = SvPeResolveExport(ntdll_base, &nt_exp, "KiUserExceptionDispatcher");
   SvNtSetInfoProcIcFn fn_set_info_proc =

@@ -2970,6 +2970,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 watchServiceNames: watchServiceNames,
                 watchScheduledTaskNames: watchScheduledTaskNames,
                 watchPersistentPaths: watchPersistentPaths,
+                resetTelemetry: fromStandby ? true : null,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             // Enforce guest-side native Windows 11 SCClipLevel policy for HostToGuestOnly clipboard isolation.
@@ -3161,6 +3162,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             if (!isTemplateMaintenance)
             {
                 session.BaselineGuestNetworkSequence = _getMaxGuestNetworkSequence?.Invoke(profile.Id) ?? 0L;
+                session.BaselineHealthMetricId = _getMaxHealthMetricId?.Invoke(profile.Id) ?? 0L;
             }
             if (!string.IsNullOrWhiteSpace(aggregatedShareName) && !string.IsNullOrWhiteSpace(aggregatedGuestMountPoint))
             {
