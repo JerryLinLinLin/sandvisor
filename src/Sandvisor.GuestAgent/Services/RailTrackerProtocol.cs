@@ -23,7 +23,8 @@ internal sealed record RailTrackerMessage(
     string? TargetPath = null,
     bool TerminateOrphanedElevated = false,
     string? DiagnosticLevel = null,
-    string? DiagnosticMessage = null);
+    string? DiagnosticMessage = null,
+    bool ProcessIsSuspended = false);
 
 internal sealed record RailTrackerAck(
     bool Success,

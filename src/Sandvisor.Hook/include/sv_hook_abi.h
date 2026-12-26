@@ -125,6 +125,7 @@ enum {
 
 enum {
   kSvBootstrapFlagNone = 0u,
+  kSvBootstrapFlagLateAttach = 0x0001u,
 };
 
 // Mapped GuestAgent RW / Target PAGE_READONLY (4096 bytes).

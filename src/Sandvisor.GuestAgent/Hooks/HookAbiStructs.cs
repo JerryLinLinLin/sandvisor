@@ -42,6 +42,7 @@ internal static class HookAbiConstants
     public const uint ControlFlagEnableUser32Hook = 0x0001u;
     public const uint ControlFlagEnableSyscallInstrumentation = 0x0002u;
     public const uint BootstrapFlagNone = 0u;
+    public const uint BootstrapFlagLateAttach = 0x0001u;
 
     public const uint NoisePolicyNone = 0u;
     public const uint NoisePolicySuppressSystemUi = 0x0001u;

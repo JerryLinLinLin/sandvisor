@@ -255,6 +255,13 @@ NTSYSAPI NTSTATUS NTAPI NtUnmapViewOfSection(_In_ HANDLE process_handle,
 NTSYSAPI NTSTATUS NTAPI NtCompareObjects(_In_ HANDLE first_object_handle,
                                          _In_ HANDLE second_object_handle);
 
+NTSYSAPI NTSTATUS NTAPI NtDuplicateObject(_In_ HANDLE source_process_handle,
+                                          _In_ HANDLE source_handle,
+                                          _In_opt_ HANDLE target_process_handle,
+                                          _Out_opt_ PHANDLE target_handle,
+                                          _In_ ACCESS_MASK desired_access,
+                                          _In_ ULONG handle_attributes, _In_ ULONG options);
+
 NTSYSAPI NTSTATUS NTAPI NtSetEvent(_In_ HANDLE event_handle, _Out_opt_ PLONG previous_state);
 
 NTSYSAPI NTSTATUS NTAPI NtResumeThread(_In_ HANDLE thread_handle,

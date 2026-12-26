@@ -9,6 +9,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
+using Sandvisor.App.ViewModels;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
@@ -1672,6 +1673,8 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                     p => string.Equals(p.ImageName, "boot2-worker.exe", StringComparison.Ordinal));
                 Assert.False(storedBoot1.IsAlive);
                 Assert.True(storedBoot2.IsAlive);
+                Assert.Equal(1, storedBoot1.BootSeq);
+                Assert.Equal(2, storedBoot2.BootSeq);
                 Assert.Equal(9999UL, storedBoot1.ProcessStartKey);
                 Assert.Equal(9999UL, storedBoot2.ProcessStartKey);
 
@@ -1689,7 +1692,8 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                     IsTrackedRoot: false,
                     Source: TelemetrySource.LiveKernel,
                     ProcessStartKey: 10001UL,
-                    ParentProcessStartKey: 9999UL);
+                    ParentProcessStartKey: 9999UL,
+                    BootSeq: 1);
                 var boot2Child = new TelemetryProcessRecord(
                     ProcessId: 2002,
                     ParentProcessId: 1234,
@@ -1703,7 +1707,8 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                     IsTrackedRoot: false,
                     Source: TelemetrySource.LiveKernel,
                     ProcessStartKey: 10002UL,
-                    ParentProcessStartKey: 9999UL);
+                    ParentProcessStartKey: 9999UL,
+                    BootSeq: 2);
 
                 List<(TelemetryProcessRecord Process, int Depth)> indented = SandboxTelemetryDatabase.BuildIndentedProcessRows(
                     [boot2Child, boot1Child, storedBoot2, storedBoot1]);
@@ -4274,5 +4279,489 @@ public sealed partial class BehaviorTelemetryEndToEndTests
         bitmap.ClearAll();
         Assert.False(bitmap.Contains(1234));
         Assert.False(bitmap.Contains(overflowA));
+    }
+
+    [Fact]
+    public void PersistentSandboxBootSeqMigrationHibernationAndCrossBootTreeIsolation()
+    {
+        string workspace = Path.Combine(Path.GetTempPath(), $"SandvisorBootSeq_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+        string dbPath = Path.Combine(workspace, "persistent-bootseq.db");
+        const string SandboxId = "sb-persistent-bootseq";
+        const string SandboxName = "Persistent BootSeq Lab";
+
+        Guid vm1 = Guid.NewGuid();
+        Guid vm2Resumed = Guid.NewGuid();
+        Guid vm3ColdBoot = Guid.NewGuid();
+        const string AgentBoot1 = "agent-boot1-vmrs";
+        const string AgentBoot2 = "agent-boot2-cold";
+        DateTimeOffset t0 = new(2026, 12, 20, 10, 0, 0, TimeSpan.Zero);
+
+        try
+        {
+            // 1. Seed a pre-upgrade v5 SQLite DB WITHOUT boot_seq column (simulating an already-hibernated .vmrs sandbox).
+            SandboxTelemetryDatabase.EnsureSqliteInitialized();
+            string connStr = new SqliteConnectionStringBuilder
+            {
+                DataSource = dbPath,
+                Mode = SqliteOpenMode.ReadWriteCreate,
+                Pooling = false,
+            }.ToString();
+
+            using (var legacyConn = new SqliteConnection(connStr))
+            {
+                legacyConn.Open();
+                using SqliteCommand cmd = legacyConn.CreateCommand();
+                cmd.CommandText = $"""
+                    PRAGMA user_version = 5;
+                    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+                    CREATE TABLE processes (
+                        instance_key TEXT PRIMARY KEY,
+                        process_id INTEGER NOT NULL,
+                        parent_process_id INTEGER NOT NULL,
+                        process_start_key INTEGER NOT NULL DEFAULT 0,
+                        parent_process_start_key INTEGER NOT NULL DEFAULT 0,
+                        creator_process_id INTEGER NOT NULL DEFAULT 0,
+                        creation_method TEXT,
+                        image_name TEXT NOT NULL,
+                        image_path TEXT,
+                        command_line TEXT,
+                        started_at_ticks INTEGER NOT NULL,
+                        exited_at_ticks INTEGER,
+                        exit_code INTEGER,
+                        is_alive INTEGER NOT NULL,
+                        is_tracked_root INTEGER NOT NULL,
+                        source INTEGER NOT NULL
+                    );
+                    INSERT INTO meta (key, value) VALUES
+                        ('schema_version', '5'),
+                        ('sandbox_name', '{SandboxName}'),
+                        ('last_runtime_vm_id', '{vm1:D}'),
+                        ('last_agent_instance_id', '{AgentBoot1}'),
+                        ('last_guest_sequence', '42'),
+                        ('last_guest_signal_sequence', '7'),
+                        ('global_sequence', '50');
+                    INSERT INTO processes (
+                        instance_key, process_id, parent_process_id,
+                        process_start_key, parent_process_start_key, creator_process_id, creation_method,
+                        image_name, image_path, command_line,
+                        started_at_ticks, exited_at_ticks, exit_code, is_alive, is_tracked_root, source)
+                    VALUES (
+                        'b:{vm1:N}:k:5001', 1200, 400,
+                        5001, 0, 0, NULL,
+                        'editor.exe', 'C:\Apps\editor.exe', '"C:\Apps\editor.exe"',
+                        {t0.UtcTicks}, NULL, NULL, 1, 1, 0);
+                    """;
+                cmd.ExecuteNonQuery();
+            }
+
+            // 2. Open with upgraded SandboxTelemetryDatabase: non-destructive boot_seq column added, data preserved.
+            using (var db = new SandboxTelemetryDatabase(SandboxId, SandboxName, dbPath, NullLogger.Instance))
+            {
+                // 3. Simulate .vmrs hibernation restore: new RuntimeVmId (vm2Resumed), same in-guest GuestAgent (AgentBoot1).
+                long resumedCursor = db.PreparePollCursor(
+                    SandboxName,
+                    vm2Resumed,
+                    AgentBoot1,
+                    ownerSid: null,
+                    isResumingSavedState: true);
+                Assert.Equal(42L, resumedCursor);
+
+                // Merge resumed process snapshot containing the same ProcessStartKey = 5001 plus a new child post-resume.
+                var resumedBatch = new GuestTelemetryBatch(
+                    LastSequence: 45,
+                    Processes:
+                    [
+                        new TelemetryProcessRecord(
+                            ProcessId: 1200,
+                            ParentProcessId: 400,
+                            ImageName: "editor.exe",
+                            ImagePath: @"C:\Apps\editor.exe",
+                            CommandLine: "\"C:\\Apps\\editor.exe\"",
+                            StartedAtUtc: t0,
+                            ExitedAtUtc: null,
+                            ExitCode: null,
+                            IsAlive: true,
+                            IsTrackedRoot: true,
+                            Source: TelemetrySource.LiveKernel,
+                            ProcessStartKey: 5001UL),
+                        new TelemetryProcessRecord(
+                            ProcessId: 1250,
+                            ParentProcessId: 1200,
+                            ImageName: "post-resume-child.exe",
+                            ImagePath: @"C:\Apps\post-resume-child.exe",
+                            CommandLine: null,
+                            StartedAtUtc: t0.AddMinutes(10),
+                            ExitedAtUtc: null,
+                            ExitCode: null,
+                            IsAlive: true,
+                            IsTrackedRoot: false,
+                            Source: TelemetrySource.LiveKernel,
+                            ProcessStartKey: 5002UL,
+                            ParentProcessStartKey: 5001UL),
+                    ],
+                    Files:
+                    [
+                        new TelemetryFileEvent(45, t0.AddMinutes(10), "Created", @"C:\Users\admin\Desktop\after-vmrs.txt", "editor.exe", 1200, 32, null, true),
+                    ],
+                    Registry: [],
+                    Network: [],
+                    AgentInstanceId: AgentBoot1);
+
+                db.MergeGuestBatch(SandboxName, resumedBatch, vm2Resumed, isResumingSavedState: true);
+
+                TelemetryPageResponse afterResume = db.QueryPage(new TelemetryPageQueryRequest(
+                    SandboxId: SandboxId,
+                    Tab: TelemetryPageTab.ProcessTree,
+                    Page: 1,
+                    PageSize: 20));
+                Assert.Equal(2, afterResume.TotalCount);
+                Assert.All(afterResume.Processes!, p =>
+                {
+                    Assert.True(p.IsAlive);
+                    Assert.Equal(1, p.BootSeq);
+                });
+
+                // 4. Cold boot #2 (isResumingSavedState: false, vm3ColdBoot): marks Boot #1 exited, increments boot_seq -> 2,
+                //    and inserts a Boot #2 process reusing PID 1200 + an orphan Boot #2 child whose ParentProcessId == 1200
+                //    (with a distinct Boot #2 parent not present in Boot #2, testing cross-boot PID reuse isolation!).
+                long coldCursor = db.PreparePollCursor(
+                    SandboxName,
+                    vm3ColdBoot,
+                    AgentBoot2,
+                    ownerSid: null,
+                    isResumingSavedState: false);
+                Assert.Equal(0L, coldCursor);
+
+                var boot2Batch = new GuestTelemetryBatch(
+                    LastSequence: 1,
+                    Processes:
+                    [
+                        new TelemetryProcessRecord(
+                            ProcessId: 1200,
+                            ParentProcessId: 400,
+                            ImageName: "boot2-app.exe",
+                            ImagePath: @"C:\Apps\boot2-app.exe",
+                            CommandLine: null,
+                            StartedAtUtc: t0.AddHours(1),
+                            ExitedAtUtc: null,
+                            ExitCode: null,
+                            IsAlive: true,
+                            IsTrackedRoot: true,
+                            Source: TelemetrySource.LiveKernel,
+                            ProcessStartKey: 5001UL),
+                        new TelemetryProcessRecord(
+                            ProcessId: 1300,
+                            ParentProcessId: 1250, // Reuses Boot #1's child PID 1250, which does NOT exist in Boot #2!
+                            ImageName: "boot2-orphan.exe",
+                            ImagePath: @"C:\Apps\boot2-orphan.exe",
+                            CommandLine: null,
+                            StartedAtUtc: t0.AddHours(1).AddSeconds(5),
+                            ExitedAtUtc: null,
+                            ExitCode: null,
+                            IsAlive: true,
+                            IsTrackedRoot: true,
+                            Source: TelemetrySource.LiveKernel,
+                            ProcessStartKey: 6001UL,
+                            ParentProcessStartKey: 5002UL),
+                    ],
+                    Files: [],
+                    Registry: [],
+                    Network: [],
+                    AgentInstanceId: AgentBoot2);
+
+                db.MergeGuestBatch(SandboxName, boot2Batch, vm3ColdBoot, isResumingSavedState: false);
+
+                TelemetryPageResponse allProcsPage = db.QueryPage(new TelemetryPageQueryRequest(
+                    SandboxId: SandboxId,
+                    Tab: TelemetryPageTab.ProcessTree,
+                    Page: 1,
+                    PageSize: 20));
+                Assert.Equal(4, allProcsPage.TotalCount);
+                List<TelemetryProcessRecord> allProcs = [.. allProcsPage.Processes!];
+
+                TelemetryProcessRecord boot1Editor = Assert.Single(allProcs, p => p.ImageName == "editor.exe");
+                TelemetryProcessRecord boot1Child = Assert.Single(allProcs, p => p.ImageName == "post-resume-child.exe");
+                TelemetryProcessRecord boot2App = Assert.Single(allProcs, p => p.ImageName == "boot2-app.exe");
+                TelemetryProcessRecord boot2Orphan = Assert.Single(allProcs, p => p.ImageName == "boot2-orphan.exe");
+
+                Assert.False(boot1Editor.IsAlive);
+                Assert.False(boot1Child.IsAlive);
+                Assert.Equal(1, boot1Editor.BootSeq);
+                Assert.Equal(1, boot1Child.BootSeq);
+                Assert.True(boot2App.IsAlive);
+                Assert.True(boot2Orphan.IsAlive);
+                Assert.Equal(2, boot2App.BootSeq);
+                Assert.Equal(2, boot2Orphan.BootSeq);
+
+                // Verify SQLite BuildIndentedProcessRows NEVER parents boot2-orphan under boot1's PID 1250 / StartKey 5002.
+                List<(TelemetryProcessRecord Process, int Depth)> indented = SandboxTelemetryDatabase.BuildIndentedProcessRows(allProcs);
+                Assert.Equal(4, indented.Count);
+                Assert.Equal(0, Assert.Single(indented, r => r.Process.ImageName == "editor.exe").Depth);
+                Assert.Equal(1, Assert.Single(indented, r => r.Process.ImageName == "post-resume-child.exe").Depth);
+                Assert.Equal(0, Assert.Single(indented, r => r.Process.ImageName == "boot2-app.exe").Depth);
+                Assert.Equal(0, Assert.Single(indented, r => r.Process.ImageName == "boot2-orphan.exe").Depth);
+
+                // Verify InspectorViewModel process tree lookup also strictly isolates Boot #2 from Boot #1.
+                InspectorViewModel.BuildProcessLookup(
+                    allProcs,
+                    out _,
+                    out Dictionary<string, string?> parentKeyByNodeKey,
+                    out _);
+
+                string boot1EditorKey = InspectorViewModel.GetProcessItemKey(boot1Editor);
+                string boot1ChildKey = InspectorViewModel.GetProcessItemKey(boot1Child);
+                string boot2AppKey = InspectorViewModel.GetProcessItemKey(boot2App);
+                string boot2OrphanKey = InspectorViewModel.GetProcessItemKey(boot2Orphan);
+
+                Assert.NotEqual(boot1EditorKey, boot2AppKey);
+                Assert.Equal(boot1EditorKey, parentKeyByNodeKey[boot1ChildKey]);
+                Assert.Null(parentKeyByNodeKey[boot2AppKey]);
+                Assert.Null(parentKeyByNodeKey[boot2OrphanKey]);
+
+                // Verify locate query disambiguates BOTH Boot #1 and Boot #2 processes sharing ProcessStartKey = 5001.
+                string boot1LocateKey = InspectorViewModel.GetProcessLocateKey(boot1Editor);
+                string boot2LocateKey = InspectorViewModel.GetProcessLocateKey(boot2App);
+                Assert.StartsWith("proc:b1:", boot1LocateKey, StringComparison.Ordinal);
+                Assert.StartsWith("proc:b2:", boot2LocateKey, StringComparison.Ordinal);
+
+                TelemetryPageResponse locateBoot1 = db.QueryPage(new TelemetryPageQueryRequest(
+                    SandboxId: SandboxId,
+                    Tab: TelemetryPageTab.ProcessTree,
+                    Page: 1,
+                    PageSize: 1,
+                    LocateItemKey: boot1LocateKey));
+                Assert.NotNull(locateBoot1.LocatedRowIndexOnPage);
+                Assert.Single(locateBoot1.Processes!);
+                Assert.Equal("editor.exe", locateBoot1.Processes![0].ImageName);
+
+                TelemetryPageResponse locateBoot2 = db.QueryPage(new TelemetryPageQueryRequest(
+                    SandboxId: SandboxId,
+                    Tab: TelemetryPageTab.ProcessTree,
+                    Page: 1,
+                    PageSize: 1,
+                    LocateItemKey: boot2LocateKey));
+                Assert.NotNull(locateBoot2.LocatedRowIndexOnPage);
+                Assert.Single(locateBoot2.Processes!);
+                Assert.Equal("boot2-app.exe", locateBoot2.Processes![0].ImageName);
+
+                // Verify Inspector provenance formatting handles PersistenceService / PersistenceScheduledTask.
+                Assert.False(string.IsNullOrEmpty(InspectorViewModel.FormatCreationMethod("PersistenceService")));
+                Assert.False(string.IsNullOrEmpty(InspectorViewModel.FormatCreationMethod("PersistenceScheduledTask")));
+            }
+        }
+        finally
+        {
+            SandboxTelemetryDatabase.DeleteDatabaseFiles(dbPath);
+            if (Directory.Exists(workspace))
+            {
+                try
+                {
+                    Directory.Delete(workspace, recursive: true);
+                }
+                catch (IOException)
+                {
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task PersistentWatchlistSeedingAndEarlyBootRetroactiveAdoptionEndToEnd()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string workspace = Path.Combine(Path.GetTempPath(), $"SandvisorWatchSeed_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+        string dbPath = Path.Combine(workspace, "watch-seed.db");
+
+        try
+        {
+            // 1. Populate Boot #1 SQLite telemetry with dropped artifacts + persistence registry entries.
+            DateTimeOffset t0 = DateTimeOffset.UtcNow;
+            PersistentTelemetryWatchSeed seed;
+            using (var db = new SandboxTelemetryDatabase("sb-watch-seed", "Watch Seed Lab", dbPath, NullLogger.Instance))
+            {
+                var boot1Batch = new GuestTelemetryBatch(
+                    LastSequence: 20,
+                    Processes: [],
+                    Files:
+                    [
+                        new(1, t0, "Created", @"C:\Users\admin\AppData\Local\persist_app.exe", "installer.exe", 500, 1024, null, true),
+                        new(2, t0.AddSeconds(1), "Created", @"C:\Users\admin\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\boot_helper.vbs", "installer.exe", 500, 256, null, true),
+                        new(3, t0.AddSeconds(2), "Created", @"C:\Windows\System32\Tasks\MyApp\AutoSync", "schtasks.exe", 501, 512, null, true),
+                        new(4, t0.AddSeconds(3), "Created", @"C:\Windows\System32\Tasks\Microsoft\Windows\UpdateOrchestrator\StockOsTask", "svchost.exe", 502, 512, null, true),
+                        new(5, t0.AddSeconds(4), "Created", @"C:\Users\admin\Documents\readme.txt", "installer.exe", 500, 64, null, true),
+                        new(6, t0.AddSeconds(5), "Created", @"C:\Windows\WinSxS\amd64_pkg\noise.exe", "TiWorker.exe", 503, 1024, null, true),
+                        new(7, t0.AddSeconds(5), "Created", @"C:\Users\admin\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\desktop.ini", "explorer.exe", 504, 128, null, true),
+                    ],
+                    Registry:
+                    [
+                        new(10, t0.AddSeconds(6), "SetValue", @"HKLM\SYSTEM\CurrentControlSet\Services\MyPersistSvc", "ImagePath", @"""C:\ProgramData\MySvc\svc_daemon.exe"" --run", "installer.exe", 500, IsPersistence: true),
+                        new(11, t0.AddSeconds(7), "SetValue", @"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree\RegPersistTask", "Id", "{1234}", "installer.exe", 500, IsPersistence: true),
+                        new(12, t0.AddSeconds(8), "SetValue", @"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run", "MyRunner", @"%SystemRoot%\System32\cmd /c C:\ProgramData\MyTool\launcher.bat", "installer.exe", 500, IsPersistence: true),
+                        new(13, t0.AddSeconds(9), "SetValue", @"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run", "DllPersist", @"rundll32.exe C:\Users\admin\AppData\Local\implant.dll,Entry", "installer.exe", 500, IsPersistence: true),
+                        new(14, t0.AddSeconds(10), "SetValue", @"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run", "PsSingleQuote", @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -Command ""& 'C:\Users\admin\My App\run.ps1'""", "installer.exe", 500, IsPersistence: true),
+                        new(15, t0.AddSeconds(11), "SetValue", @"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run", "DeletedRun", @"C:\ProgramData\Deleted\removed.exe", "installer.exe", 500, IsPersistence: true),
+                        new(16, t0.AddSeconds(12), "DeleteValue", @"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run", "DeletedRun", null, "installer.exe", 500, IsPersistence: true),
+                        new(17, t0.AddSeconds(13), "SetValue", @"HKLM\SYSTEM\CurrentControlSet\Services\TempDeletedSvc", "ImagePath", @"C:\ProgramData\Deleted\temp_svc.exe", "installer.exe", 500, IsPersistence: true),
+                        new(18, t0.AddSeconds(14), "DeleteKey", @"HKLM\SYSTEM\CurrentControlSet\Services\TempDeletedSvc", null, null, "installer.exe", 500, IsPersistence: true),
+                        new(19, t0.AddSeconds(15), "SetValue", @"HKLM\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules", "MyRule", "v2.30|Action=Allow", "installer.exe", 500, IsPersistence: true),
+                        new(20, t0.AddSeconds(16), "SetValue", @"HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\MyApp", "EventMessageFile", @"C:\ProgramData\MyApp\msg.dll", "installer.exe", 500, IsPersistence: true),
+                    ],
+                    Network: []);
+                db.MergeGuestBatch("Watch Seed Lab", boot1Batch, Guid.NewGuid());
+                db.InsertHostMemoryCaptureEvent(
+                    new TelemetryFileEvent(99, t0.AddSeconds(17), "MemoryCapture", @"C:\ProgramData\Sandvisor\telemetry\memcaptures\capture.exe", "installer.exe", 500, 4096, "aa", true, TelemetrySource.UserApiHook));
+
+                seed = db.GetPersistentWatchlistSeed();
+            }
+
+            Assert.Contains(@"C:\Users\admin\AppData\Local\persist_app.exe", seed.WatchLaunchPaths, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains(@"C:\Users\admin\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\boot_helper.vbs", seed.WatchLaunchPaths, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains(@"C:\ProgramData\MySvc\svc_daemon.exe", seed.WatchLaunchPaths, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains(@"C:\ProgramData\MyTool\launcher.bat", seed.WatchLaunchPaths, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains(@"C:\Users\admin\AppData\Local\implant.dll", seed.WatchLaunchPaths, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains(@"C:\Users\admin\My App\run.ps1", seed.WatchLaunchPaths, StringComparer.OrdinalIgnoreCase);
+
+            // Must exclude deleted persistence targets, generic Windows hosts, non-runnable docs, WinSxS/desktop.ini noise, MemoryCaptures, and stock OS tasks/services.
+            Assert.DoesNotContain(@"C:\ProgramData\Deleted\removed.exe", seed.WatchLaunchPaths, StringComparer.OrdinalIgnoreCase);
+            Assert.DoesNotContain(@"C:\ProgramData\Deleted\temp_svc.exe", seed.WatchLaunchPaths, StringComparer.OrdinalIgnoreCase);
+            Assert.DoesNotContain(@"C:\Windows\System32\cmd.exe", seed.WatchLaunchPaths, StringComparer.OrdinalIgnoreCase);
+            Assert.DoesNotContain(@"C:\Users\admin\Documents\readme.txt", seed.WatchLaunchPaths, StringComparer.OrdinalIgnoreCase);
+            Assert.DoesNotContain(@"C:\Windows\WinSxS\amd64_pkg\noise.exe", seed.WatchLaunchPaths, StringComparer.OrdinalIgnoreCase);
+            Assert.DoesNotContain(seed.WatchLaunchPaths, p => p.EndsWith("desktop.ini", StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(seed.WatchLaunchPaths, p => p.Contains("memcaptures", StringComparison.OrdinalIgnoreCase));
+
+            Assert.Contains("MyPersistSvc", seed.WatchServiceNames, StringComparer.OrdinalIgnoreCase);
+            Assert.DoesNotContain("TempDeletedSvc", seed.WatchServiceNames, StringComparer.OrdinalIgnoreCase);
+            Assert.DoesNotContain("SharedAccess", seed.WatchServiceNames, StringComparer.OrdinalIgnoreCase);
+            Assert.DoesNotContain("EventLog", seed.WatchServiceNames, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains(@"MyApp\AutoSync", seed.WatchScheduledTaskNames, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains("RegPersistTask", seed.WatchScheduledTaskNames, StringComparer.OrdinalIgnoreCase);
+            Assert.DoesNotContain(seed.WatchScheduledTaskNames, t => t.StartsWith(@"Microsoft\Windows\", StringComparison.OrdinalIgnoreCase));
+
+            // 2. Drive Boot #2 GuestAgent: early-boot processes/services/tasks start BEFORE ConfigureTelemetry arrives.
+            using var collector = new KernelTelemetryCollector(
+                sessionName: $"SandvisorEarlyBoot_{Guid.NewGuid():N}",
+                enableEtwSession: false);
+            collector.SetTelemetryEnabled(true);
+
+            await using var server = new GuestControlServer(
+                telemetryCollector: collector,
+                ownsTelemetryCollector: false,
+                railTrackerPipeName: null,
+                launchProcessesWithoutWindow: true);
+
+            List<int> promotedPids = [];
+            collector.TrackedProcessPromoted += (pid, _) => promotedPids.Add(pid);
+
+            const int ExplorerPid = 4100;
+            const int EarlyPersistPid = 4200;
+            const int EarlyPersistChildPid = 4201;
+            const int EarlyExplorerChildPid = 4300;
+            const int EarlyServicePid = 4400;
+            const int EarlyTaskPid = 4500;
+            const int UnrelatedOsPid = 4600;
+
+            collector.RecordProcessStart(ExplorerPid, 1000, @"C:\Windows\explorer.exe", startedAtUtc: t0, processStartKey: 10001UL);
+            collector.RecordProcessStart(EarlyPersistPid, 900, @"C:\Users\admin\AppData\Local\persist_app.exe", startedAtUtc: t0.AddMilliseconds(100), processStartKey: 10002UL);
+            collector.RecordProcessStart(EarlyPersistChildPid, EarlyPersistPid, @"C:\Users\admin\AppData\Local\persist_child.exe", startedAtUtc: t0.AddMilliseconds(200), processStartKey: 10003UL);
+            collector.RecordProcessStop(EarlyPersistChildPid, exitCode: 0, exitedAtUtc: t0.AddMilliseconds(300), processStartKey: 10003UL);
+            collector.RecordProcessStart(EarlyExplorerChildPid, ExplorerPid, @"C:\Program Files\MyApp\gui.exe", startedAtUtc: t0.AddMilliseconds(400), processStartKey: 10004UL);
+            collector.RecordProcessStart(EarlyServicePid, 700, @"C:\ProgramData\MySvc\svc_daemon.exe", startedAtUtc: t0.AddMilliseconds(500), processStartKey: 10005UL);
+            collector.HandleServiceStarted(EarlyServicePid, "MyPersistSvc", @"C:\ProgramData\MySvc\svc_daemon.exe");
+            collector.RecordProcessStart(EarlyTaskPid, 800, @"C:\ProgramData\TaskWorker\worker.exe", startedAtUtc: t0.AddMilliseconds(600), processStartKey: 10006UL);
+            collector.HandleScheduledTaskProcessStarted(@"\RegPersistTask", @"C:\ProgramData\TaskWorker\worker.exe", EarlyTaskPid);
+            collector.RecordProcessStart(UnrelatedOsPid, 700, @"C:\Windows\System32\unrelated_bg.exe", startedAtUtc: t0.AddMilliseconds(700), processStartKey: 10007UL);
+
+            // Before ConfigureTelemetry arrives, none of these early-boot processes are tracked yet.
+            GuestTelemetryBatch beforeConfig = collector.DrainOrGetSince(0);
+            Assert.Empty(beforeConfig.Processes);
+
+            // 3. Deliver ConfigureTelemetry with persistent seed (WatchPersistentPaths kept separate from active WatchLaunchPaths) + TrackInteractiveShellChildren = true.
+            GuestControlResponse configResp = await server.HandleRequestAsync(
+                new GuestControlRequest(
+                    RequestId: "cfg-persistent-boot2",
+                    Command: GuestControlCommands.ConfigureTelemetry,
+                    TelemetryEnabled: true,
+                    TrackInteractiveShellChildren: true,
+                    WatchPersistentPaths: seed.WatchLaunchPaths,
+                    WatchServiceNames: seed.WatchServiceNames,
+                    WatchScheduledTaskNames: seed.WatchScheduledTaskNames),
+                ct);
+            Assert.True(configResp.Success, configResp.ErrorMessage);
+
+            GuestTelemetryBatch afterConfig = collector.DrainOrGetSince(0);
+            Assert.Contains(afterConfig.Processes, p => p.ProcessId == EarlyPersistPid && p.IsTrackedRoot);
+            Assert.Contains(afterConfig.Processes, p => p.ProcessId == EarlyPersistChildPid && p.ParentProcessId == EarlyPersistPid && !p.IsAlive);
+            Assert.Contains(afterConfig.Processes, p => p.ProcessId == EarlyExplorerChildPid && p.IsTrackedRoot);
+            Assert.Contains(afterConfig.Processes, p => p.ProcessId == EarlyServicePid && p.CreationMethod == "PersistenceService" && p.IsTrackedRoot);
+            Assert.Contains(afterConfig.Processes, p => p.ProcessId == EarlyTaskPid && p.CreationMethod == "PersistenceScheduledTask" && p.IsTrackedRoot);
+            Assert.DoesNotContain(afterConfig.Processes, p => p.ProcessId == UnrelatedOsPid);
+
+            // 4. Subsequent post-config seeded service & task starts match immediately too.
+            const int LateServicePid = 4700;
+            const int LateTaskPid = 4800;
+            collector.HandleServiceStarted(LateServicePid, "MyPersistSvc", @"C:\ProgramData\MySvc\late_svc.exe");
+            collector.HandleScheduledTaskProcessStarted(@"\MyApp\AutoSync", @"C:\ProgramData\MyApp\sync.exe", LateTaskPid);
+
+            GuestTelemetryBatch afterLate = collector.DrainOrGetSince(afterConfig.LastSequence);
+            Assert.Contains(afterLate.Processes, p => p.ProcessId == LateServicePid && p.CreationMethod == "PersistenceService");
+            Assert.Contains(afterLate.Processes, p => p.ProcessId == LateTaskPid && p.CreationMethod == "PersistenceScheduledTask");
+            Assert.NotEmpty(promotedPids);
+        }
+        finally
+        {
+            SandboxTelemetryDatabase.DeleteDatabaseFiles(dbPath);
+            if (Directory.Exists(workspace))
+            {
+                try
+                {
+                    Directory.Delete(workspace, recursive: true);
+                }
+                catch (IOException)
+                {
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void InspectTierAFileProbeFastPathDetectsAgentDirectoryAcrossDeviceAndDrivePaths()
+    {
+        using var collector = new KernelTelemetryCollector(
+            sessionName: $"SandvisorTierAFastPath_{Guid.NewGuid():N}",
+            enableEtwSession: false);
+        collector.SetTelemetryEnabled(true);
+        collector.ConfigureReverseMonitoringIdentity(
+            serviceName: "SandvisorTestSvc",
+            railTrackerPipeName: "SandvisorTestPipe",
+            agentDirectory: @"C:\ProgramData\Svc_Rand999");
+        collector.RegisterMountPointMapping(@"\Device\TestVol1", @"C:\");
+
+        long nowFileTime = DateTimeOffset.UtcNow.ToFileTime();
+
+        // Unrelated high-frequency path must not emit any tamper signal.
+        collector.InspectTierAFileProbe(5001, 70001UL, @"\Device\TestVol1\Users\admin\Desktop\notes.txt", nowFileTime);
+        GuestTelemetryBatch benignBatch = collector.DrainOrGetSince(0);
+        Assert.True(benignBatch.SecuritySignals is null or { Count: 0 });
+
+        // NT device path matching agent directory must emit AgentPipeOrPathProbed.
+        collector.InspectTierAFileProbe(5001, 70001UL, @"\Device\TestVol1\ProgramData\Svc_Rand999\agent.exe", nowFileTime);
+        GuestTelemetryBatch ntPathBatch = collector.DrainOrGetSince(0);
+        Assert.NotNull(ntPathBatch.SecuritySignals);
+        Assert.Contains(ntPathBatch.SecuritySignals, s => s.SignalCode == "AgentPipeOrPathProbed");
+
+        // NT \??\ drive path variant for a distinct PID must also emit AgentPipeOrPathProbed.
+        collector.InspectTierAFileProbe(5002, 70002UL, @"\??\C:\ProgramData\Svc_Rand999\config.json", nowFileTime);
+        GuestTelemetryBatch dosPathBatch = collector.DrainOrGetSince(0);
+        Assert.NotNull(dosPathBatch.SecuritySignals);
+        Assert.Contains(dosPathBatch.SecuritySignals, s => s.SignalCode == "AgentPipeOrPathProbed" && s.ProcessId == 5002);
+
+        // Direct drive directory match (no trailing backslash) must also emit AgentPipeOrPathProbed.
+        collector.InspectTierAFileProbe(5003, 70003UL, @"C:\ProgramData\Svc_Rand999", nowFileTime);
+        GuestTelemetryBatch exactDirBatch = collector.DrainOrGetSince(0);
+        Assert.NotNull(exactDirBatch.SecuritySignals);
+        Assert.Contains(exactDirBatch.SecuritySignals, s => s.SignalCode == "AgentPipeOrPathProbed" && s.ProcessId == 5003);
     }
 }

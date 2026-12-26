@@ -62,6 +62,7 @@ internal sealed unsafe class HookRingConsumer : IDisposable
     private readonly Action<CapturedMemoryArtifact>? _onInlineMemoryArtifactCaptured;
     private readonly Func<(string? StagingDir, string? X64Name, string? X86Name)>? _getHookArtifactNames;
     private readonly Func<IReadOnlyCollection<int>>? _getProtectedInfraPids;
+    private readonly Func<int, nint, nint, HookInjectionResult>? _tryInjectChildProcess;
     private readonly string? _memoryCaptureDirectory;
     private readonly ILogger? _logger;
 
@@ -91,7 +92,8 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         Action? onSnapshotRequestPending = null,
         Action<CapturedMemoryArtifact>? onInlineMemoryArtifactCaptured = null,
         Func<(string? StagingDir, string? X64Name, string? X86Name)>? getHookArtifactNames = null,
-        Func<IReadOnlyCollection<int>>? getProtectedInfraPids = null)
+        Func<IReadOnlyCollection<int>>? getProtectedInfraPids = null,
+        Func<int, nint, nint, HookInjectionResult>? tryInjectChildProcess = null)
     {
         ArgumentNullException.ThrowIfNull(telemetryCollector);
         ArgumentNullException.ThrowIfNull(injector);
@@ -106,6 +108,7 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         _onInlineMemoryArtifactCaptured = onInlineMemoryArtifactCaptured;
         _getHookArtifactNames = getHookArtifactNames;
         _getProtectedInfraPids = getProtectedInfraPids;
+        _tryInjectChildProcess = tryInjectChildProcess;
         _memoryCaptureDirectory = string.IsNullOrWhiteSpace(memoryCaptureDirectory)
             ? null
             : Path.GetFullPath(memoryCaptureDirectory.Trim());
@@ -157,6 +160,19 @@ internal sealed unsafe class HookRingConsumer : IDisposable
             return Volatile.Read(ref _disposed) == 0
                 && _sessions.Count < MaxActiveHookSessions
                 && !HasActiveSessionForPidLocked(pid);
+        }
+    }
+
+    public bool HasActiveSession(int pid)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || pid <= 4)
+        {
+            return false;
+        }
+
+        lock (_sessionsLock)
+        {
+            return HasActiveSessionForPidLocked(pid);
         }
     }
 
@@ -1511,6 +1527,10 @@ internal sealed unsafe class HookRingConsumer : IDisposable
                 return;
             }
 
+            // Pre-set the child PID in the lock-free ETW tracked bitmap BEFORE releasing InjectAckEvent
+            // so Bulk ETW captures the child's very first syscalls without waiting for Critical -> Correlator.
+            _telemetryCollector.PreTrackSuspendedChildPid(unchecked((int)childPid));
+
             if (!CanAcceptSession(unchecked((int)childPid)))
             {
                 return;
@@ -1524,15 +1544,27 @@ internal sealed unsafe class HookRingConsumer : IDisposable
                 childThreadHandle.DangerousAddRef(ref threadRef);
 
                 // CRITICAL B2 RULE: Queue APC ONLY — NEVER call ResumeThread on hook-notified children!
-                HookInjectionResult result = _injector.TryInjectSuspendedProcess(
-                    unchecked((int)childPid),
-                    childProcHandle.DangerousGetHandle(),
-                    childThreadHandle.DangerousGetHandle(),
-                    isRootProcess: false,
-                    activeSessionCount: ActiveSessionCount);
-                if (result.Status == HookInjectionStatus.Injected && result.Session is not null)
+                // Route through GuestApiHookManager's per-PID stripe lock so Early-Bird child injection
+                // and Late-Attach can never double-inject the same PID concurrently.
+                if (_tryInjectChildProcess is not null)
                 {
-                    RegisterSession(result.Session);
+                    _ = _tryInjectChildProcess(
+                        unchecked((int)childPid),
+                        childProcHandle.DangerousGetHandle(),
+                        childThreadHandle.DangerousGetHandle());
+                }
+                else
+                {
+                    HookInjectionResult result = _injector.TryInjectSuspendedProcess(
+                        unchecked((int)childPid),
+                        childProcHandle.DangerousGetHandle(),
+                        childThreadHandle.DangerousGetHandle(),
+                        isRootProcess: false,
+                        activeSessionCount: ActiveSessionCount);
+                    if (result.Status == HookInjectionStatus.Injected && result.Session is not null)
+                    {
+                        RegisterSession(result.Session);
+                    }
                 }
             }
             finally

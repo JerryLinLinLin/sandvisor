@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO.Compression;
 using System.Reflection;
@@ -4078,5 +4079,364 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         BinaryPrimitives.WriteUInt16LittleEndian(signed.AsSpan(rawPe.Length + 4, 2), 0x0200);
         BinaryPrimitives.WriteUInt16LittleEndian(signed.AsSpan(rawPe.Length + 6, 2), 0x0002);
         return signed;
+    }
+
+    [Fact]
+    public async Task GuestApiHookManagerLateAttachesRunningX64AndX86Wow64ProcessesAndPropagatesToChildren()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string hookReleaseDir = LocateHookReleaseDirectory();
+
+        string hookX64Src = Path.Combine(hookReleaseDir, SandvisorConstants.HookX64DllFileName);
+        string hookX86Src = Path.Combine(hookReleaseDir, SandvisorConstants.HookX86DllFileName);
+        string targetX64Src = Path.Combine(hookReleaseDir, "sv_poc_target_x64.exe");
+        string targetX86Src = Path.Combine(hookReleaseDir, "sv_poc_target_x86.exe");
+
+        Assert.True(File.Exists(hookX64Src), $"Missing {hookX64Src}");
+        Assert.True(File.Exists(hookX86Src), $"Missing {hookX86Src}");
+        Assert.True(File.Exists(targetX64Src), $"Missing {targetX64Src}");
+        Assert.True(File.Exists(targetX86Src), $"Missing {targetX86Src}");
+
+        string workspace = CreateTempWorkspace("SandvisorLateAttachE2E");
+        string stagingDir = Path.Combine(workspace, "hook-staging");
+        string memCapDir = Path.Combine(workspace, "mem-captures");
+        string workDir = Path.Combine(workspace, "work");
+        Directory.CreateDirectory(workDir);
+
+        string targetX64Path = CopyInto(targetX64Src, workDir);
+        string targetX86Path = CopyInto(targetX86Src, workDir);
+
+        var collector = new KernelTelemetryCollector(
+            sessionName: $"SandvisorLateAttach_{Guid.NewGuid():N}",
+            enableEtwSession: false);
+        _disposables.Add(collector);
+        collector.SetTelemetryEnabled(true);
+
+        var hookManager = new GuestApiHookManager(
+            collector,
+            logger: null,
+            hookStagingDirectory: stagingDir,
+            localFallbackDirectory: null,
+            memoryCaptureDirectory: memCapDir);
+        _disposables.Add(hookManager);
+
+        byte[] hookX64Bytes = await File.ReadAllBytesAsync(hookX64Src, ct);
+        byte[] hookX86Bytes = await File.ReadAllBytesAsync(hookX86Src, ct);
+        _ = hookManager.StageHookBinary("x64", hookX64Bytes, Convert.ToHexStringLower(SHA256.HashData(hookX64Bytes)));
+        _ = hookManager.StageHookBinary("x86", hookX86Bytes, Convert.ToHexStringLower(SHA256.HashData(hookX86Bytes)));
+        hookManager.SetEnabled(true);
+
+        string cmdX64 = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe");
+        string cmdX86 = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.SystemX86), "cmd.exe");
+        Assert.True(File.Exists(cmdX64), $"Missing {cmdX64}");
+        Assert.True(File.Exists(cmdX86), $"Missing {cmdX86}");
+
+        await VerifyRunningProcessLateAttachAsync("x64", cmdX64, targetX64Path, workDir, collector, hookManager, ct);
+        await VerifyRunningProcessLateAttachAsync("x86", cmdX86, targetX86Path, workDir, collector, hookManager, ct);
+
+        // Verify TryInjectSuspendedProcessByPid falls through cleanly to Late-Attach when a launcher
+        // timed out waiting for the suspended pipe ack and the target is already running (PEB.Ldr != 0).
+        var alreadyRunningPsi = new ProcessStartInfo
+        {
+            FileName = cmdX64,
+            Arguments = "/Q",
+            WorkingDirectory = workDir,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        using Process alreadyRunningProc = Process.Start(alreadyRunningPsi)
+            ?? throw new InvalidOperationException($"Failed to start {cmdX64}.");
+        try
+        {
+            await alreadyRunningProc.StandardInput.WriteLineAsync("echo ALREADY_RUNNING_READY");
+            await alreadyRunningProc.StandardInput.FlushAsync(ct);
+            DateTimeOffset readyWait = DateTimeOffset.UtcNow.AddSeconds(10);
+            bool seenReady = false;
+            while (DateTimeOffset.UtcNow < readyWait)
+            {
+                string? line = await alreadyRunningProc.StandardOutput.ReadLineAsync(ct);
+                if (line is not null && line.Contains("ALREADY_RUNNING_READY", StringComparison.Ordinal))
+                {
+                    seenReady = true;
+                    break;
+                }
+            }
+
+            Assert.True(seenReady);
+
+            HookInjectionResult fallbackResult = hookManager.TryInjectSuspendedProcessByPid(alreadyRunningProc.Id);
+            Assert.Equal(HookInjectionStatus.Injected, fallbackResult.Status);
+
+            await Task.Delay(150, ct);
+            await alreadyRunningProc.StandardInput.WriteLineAsync("exit 0");
+            await alreadyRunningProc.StandardInput.FlushAsync(ct);
+            Assert.True(alreadyRunningProc.WaitForExit(10_000));
+            Assert.Equal(0, alreadyRunningProc.ExitCode);
+
+            DateTimeOffset drainWait = DateTimeOffset.UtcNow.AddSeconds(10);
+            while (hookManager.ActiveSessionCount > 0 && DateTimeOffset.UtcNow < drainWait)
+            {
+                await Task.Delay(25, ct);
+            }
+
+            Assert.Equal(0, hookManager.ActiveSessionCount);
+        }
+        finally
+        {
+            if (!alreadyRunningProc.HasExited)
+            {
+                try
+                {
+                    alreadyRunningProc.Kill(entireProcessTree: true);
+                }
+                catch (InvalidOperationException)
+                {
+                }
+            }
+        }
+    }
+
+    private static async Task VerifyRunningProcessLateAttachAsync(
+        string architecture,
+        string shellExePath,
+        string childProbePath,
+        string workDir,
+        KernelTelemetryCollector collector,
+        GuestApiHookManager hookManager,
+        CancellationToken ct)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = shellExePath,
+            Arguments = "/Q",
+            WorkingDirectory = workDir,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+
+        using Process proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to start {shellExePath}.");
+        int shellPid = proc.Id;
+        string probeFile = Path.Combine(workDir, $"late-attach-probe-{architecture}-{Guid.NewGuid():N}.txt");
+        List<TelemetryApiEvent> observedApiEvents = [];
+        List<TelemetrySecuritySignal> observedSignals = [];
+
+        try
+        {
+            // Ensure the shell is fully initialized (PEB.Ldr ready) before promoting for Late-Attach.
+            await proc.StandardInput.WriteLineAsync("echo READY_FOR_LATE_ATTACH");
+            await proc.StandardInput.FlushAsync(ct);
+
+            string? readyLine = null;
+            DateTimeOffset readyDeadline = DateTimeOffset.UtcNow.AddSeconds(10);
+            while (DateTimeOffset.UtcNow < readyDeadline)
+            {
+                string? line = await proc.StandardOutput.ReadLineAsync(ct);
+                if (line is not null && line.Contains("READY_FOR_LATE_ATTACH", StringComparison.Ordinal))
+                {
+                    readyLine = line;
+                    break;
+                }
+            }
+
+            Assert.NotNull(readyLine);
+
+            // Promote the ALREADY-RUNNING process via KernelTelemetryCollector -> fires TrackedProcessPromoted
+            // -> bounded async channel -> GuestApiHookManager.TryAttachRunningProcessByPid -> NtCreateThreadEx.
+            collector.RegisterTrackedRootProcess(
+                pid: shellPid,
+                imagePath: shellExePath,
+                commandLine: $"\"{shellExePath}\" /Q");
+
+            DateTimeOffset attachDeadline = DateTimeOffset.UtcNow.AddSeconds(10);
+            while (hookManager.ActiveSessionCount < 1 && DateTimeOffset.UtcNow < attachDeadline)
+            {
+                await Task.Delay(25, ct);
+            }
+
+            Assert.True(
+                hookManager.ActiveSessionCount >= 1,
+                $"[{architecture}] Late-Attach worker did not attach to running PID {shellPid} within 10s.");
+
+            // Allow SvHookInit on the remote bootstrap thread to finish installing trampolines.
+            await Task.Delay(200, ct);
+
+            // Verify duplicate Late-Attach on the same running PID is safely skipped (Fail-Open / idempotent).
+            HookInjectionResult duplicateResult = hookManager.TryAttachRunningProcessByPid(shellPid);
+            Assert.Equal(HookInjectionStatus.Skipped, duplicateResult.Status);
+
+            // Exercise hooked file creation first and synchronize on stdout so cmd.exe's main thread
+            // executes hooked APIs strictly after the ephemeral NtCreateThreadEx bootstrap thread exits.
+            await proc.StandardInput.WriteLineAsync($"echo late_attach_ok > \"{probeFile}\"");
+            await proc.StandardInput.WriteLineAsync("echo STUB_RELEASE_CHECK");
+            await proc.StandardInput.FlushAsync(ct);
+
+            string? stubCheckLine = null;
+            DateTimeOffset stubCheckDeadline = DateTimeOffset.UtcNow.AddSeconds(10);
+            while (DateTimeOffset.UtcNow < stubCheckDeadline)
+            {
+                string? line = await proc.StandardOutput.ReadLineAsync(ct);
+                if (line is not null && line.Contains("STUB_RELEASE_CHECK", StringComparison.Ordinal))
+                {
+                    stubCheckLine = line;
+                    break;
+                }
+            }
+
+            Assert.NotNull(stubCheckLine);
+
+            // Verify PR #113's bootstrap shellcode self-erasure also releases remoteStub under Late-Attach
+            // (where the ephemeral bootstrap thread exits instead of becoming the main hooked thread).
+            ReadOnlySpan<byte> expectedStubPrologue = string.Equals(architecture, "x64", StringComparison.Ordinal)
+                ? [0x53, 0x48, 0x83, 0xEC, 0x50, 0x48, 0x89, 0xCB]
+                : [0x55, 0x89, 0xE5, 0x53, 0x83, 0xEC, 0x20, 0x8B, 0x5D, 0x08];
+            Assert.False(
+                HasPrivateRxPageStartingWith(proc.Handle, expectedStubPrologue),
+                $"[{architecture}] Late-Attach bootstrap stub page was not released after hooked API calls.");
+
+            // Exercise child process spawn (which tests ChildInjectSlot Early-Bird propagation from a
+            // Late-Attached parent!) and exit cleanly with code 0.
+            await proc.StandardInput.WriteLineAsync($"\"{childProbePath}\" --grandchild");
+            await proc.StandardInput.WriteLineAsync("exit 0");
+            await proc.StandardInput.FlushAsync(ct);
+
+            long cursor = 0;
+            DateTimeOffset exitDeadline = DateTimeOffset.UtcNow.AddSeconds(20);
+            while (!proc.HasExited && DateTimeOffset.UtcNow < exitDeadline)
+            {
+                GuestTelemetryBatch batch = collector.DrainOrGetSince(cursor);
+                cursor = Math.Max(cursor, batch.LastSequence);
+                if (batch.ApiEvents is { Count: > 0 })
+                {
+                    observedApiEvents.AddRange(batch.ApiEvents);
+                }
+
+                if (batch.SecuritySignals is { Count: > 0 })
+                {
+                    observedSignals.AddRange(batch.SecuritySignals);
+                }
+
+                await Task.Delay(30, ct);
+            }
+
+            Assert.True(proc.HasExited, $"[{architecture}] Late-Attached process PID {shellPid} did not exit within 20s.");
+            Assert.Equal(0, proc.ExitCode);
+            Assert.True(File.Exists(probeFile), $"[{architecture}] Probe file was not created by Late-Attached shell.");
+
+            DateTimeOffset drainDeadline = DateTimeOffset.UtcNow.AddSeconds(10);
+            while (hookManager.ActiveSessionCount > 0 && DateTimeOffset.UtcNow < drainDeadline)
+            {
+                GuestTelemetryBatch tail = collector.DrainOrGetSince(cursor);
+                cursor = Math.Max(cursor, tail.LastSequence);
+                if (tail.ApiEvents is { Count: > 0 })
+                {
+                    observedApiEvents.AddRange(tail.ApiEvents);
+                }
+
+                if (tail.SecuritySignals is { Count: > 0 })
+                {
+                    observedSignals.AddRange(tail.SecuritySignals);
+                }
+
+                await Task.Delay(30, ct);
+            }
+
+            GuestTelemetryBatch finalTail = collector.DrainOrGetSince(cursor);
+            if (finalTail.ApiEvents is { Count: > 0 })
+            {
+                observedApiEvents.AddRange(finalTail.ApiEvents);
+            }
+
+            if (finalTail.SecuritySignals is { Count: > 0 })
+            {
+                observedSignals.AddRange(finalTail.SecuritySignals);
+            }
+
+            Assert.Equal(0, hookManager.ActiveSessionCount);
+
+            // Assert pre-existing in-flight blocking syscalls (e.g., stdin ReadFile) in a benign
+            // Late-Attached process never trigger false-positive IndirectSyscallBypass alerts.
+            Assert.DoesNotContain(
+                observedSignals,
+                s => s.ProcessId == shellPid
+                    && string.Equals(s.SignalCode, "IndirectSyscallBypass", StringComparison.OrdinalIgnoreCase));
+
+            // Assert real API telemetry came from the Late-Attached parent PID AND from the propagated child process!
+            Assert.Contains(observedApiEvents, e => e.ProcessId == shellPid);
+            Assert.Contains(
+                observedApiEvents,
+                e => e.ProcessId != shellPid
+                    && e.ProcessId > 4
+                    && (e.ApiName.Contains("CreateFile", StringComparison.OrdinalIgnoreCase)
+                        || e.ApiName.Contains("RegOpenKey", StringComparison.OrdinalIgnoreCase)
+                        || e.ApiName.Contains("Virtual", StringComparison.OrdinalIgnoreCase)));
+        }
+        finally
+        {
+            if (!proc.HasExited)
+            {
+                try
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+                catch (InvalidOperationException)
+                {
+                }
+            }
+        }
+    }
+
+    private static unsafe bool HasPrivateRxPageStartingWith(nint processHandle, ReadOnlySpan<byte> expectedPrefix)
+    {
+        const uint MemPrivate = 0x20000u;
+        byte* probe = stackalloc byte[32];
+        nuint address = 0;
+        nuint mbiSize = (nuint)sizeof(HookNative.MemoryBasicInformation);
+
+        while (HookNative.VirtualQueryEx(
+            processHandle,
+            unchecked((nint)(long)address),
+            out HookNative.MemoryBasicInformation mbi,
+            mbiSize) == mbiSize)
+        {
+            if (mbi.State == HookNative.MemCommit
+                && mbi.Type == MemPrivate
+                && mbi.Protect == HookNative.PageExecuteRead
+                && mbi.RegionSize == 4096u)
+            {
+                int readStatus = HookNative.NtReadVirtualMemory(
+                    processHandle,
+                    mbi.BaseAddress,
+                    probe,
+                    (nuint)expectedPrefix.Length,
+                    out nuint bytesRead);
+                if (readStatus >= 0
+                    && bytesRead == (nuint)expectedPrefix.Length
+                    && new ReadOnlySpan<byte>(probe, expectedPrefix.Length).SequenceEqual(expectedPrefix))
+                {
+                    return true;
+                }
+            }
+
+            if (mbi.RegionSize == 0)
+            {
+                break;
+            }
+
+            nuint next = unchecked((nuint)(long)mbi.BaseAddress + mbi.RegionSize);
+            if (next <= address)
+            {
+                break;
+            }
+
+            address = next;
+        }
+
+        return false;
     }
 }
