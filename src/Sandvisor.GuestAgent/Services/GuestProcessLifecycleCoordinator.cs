@@ -265,7 +265,11 @@ internal sealed class GuestProcessLifecycleCoordinator : IAsyncDisposable
                 }
                 else if (ShouldTrackRailProcessAsRoot(targetPath, pid))
                 {
-                    _telemetryCollector.RegisterTrackedRootProcess(pid, telemetryImagePath, telemetryCommandLine);
+                    _telemetryCollector.RegisterTrackedRootProcess(
+                        pid,
+                        telemetryImagePath,
+                        telemetryCommandLine,
+                        suppressLateAttach: true);
                 }
             }
             : (isExplorerOrDirTarget ? pid => _telemetryCollector.RegisterExplorerProcess(pid) : null);
@@ -1042,7 +1046,8 @@ internal sealed class GuestProcessLifecycleCoordinator : IAsyncDisposable
                 caller,
                 sessionId,
                 gracePeriod,
-                message.TargetPath);
+                message.TargetPath,
+                message.ProcessIsSuspended);
             if (attachAck.Success)
             {
                 lock (_processLock)
@@ -1104,10 +1109,14 @@ internal sealed class GuestProcessLifecycleCoordinator : IAsyncDisposable
                                 rawArguments: null,
                                 out string? rootImagePath,
                                 out string? rootCommandLine);
+                            bool isRegisterSuspended = action.Equals(
+                                RailTrackerActions.RegisterSuspended,
+                                StringComparison.OrdinalIgnoreCase);
                             _telemetryCollector.RegisterTrackedRootProcess(
                                 message.ProcessId,
                                 rootImagePath,
-                                rootCommandLine);
+                                rootCommandLine,
+                                suppressLateAttach: isRegisterSuspended);
                         }
 
                         if (action.Equals(RailTrackerActions.RegisterSuspended, StringComparison.OrdinalIgnoreCase))
@@ -1228,7 +1237,8 @@ internal sealed class GuestProcessLifecycleCoordinator : IAsyncDisposable
         CallerIdentityInfo caller,
         string sessionId,
         TimeSpan gracePeriod,
-        string? targetPath)
+        string? targetPath,
+        bool processIsSuspended = false)
     {
         if (processId <= 4 || processId == Environment.ProcessId)
         {
@@ -1275,6 +1285,7 @@ internal sealed class GuestProcessLifecycleCoordinator : IAsyncDisposable
         ProcessTreeJobTracker? retiredTracker = null;
         CancellationTokenSource? previousMonitorCts = null;
         CancellationTokenSource? previousGraceCts = null;
+        bool shouldInjectSuspended = false;
         int totalActive;
         int session0Active;
 
@@ -1291,17 +1302,59 @@ internal sealed class GuestProcessLifecycleCoordinator : IAsyncDisposable
                 _jobTracker ??= CreateAndWireJobTrackerLocked();
                 ProcessTreeJobTracker tracker = _jobTracker;
 
-                try
+                // When the target is still suspended for Early-Bird injection, register it with
+                // suppressLateAttach BEFORE AssignProcess so the Job Object's JOB_OBJECT_MSG_NEW_PROCESS
+                // callback does not race and enqueue the suspended PID for Late-Attach.
+                bool registeredSuspendedRoot = false;
+                bool wasTrackedBeforeAttach = _telemetryCollector.IsPidTracked(processId);
+                if (processIsSuspended && processId != Environment.ProcessId)
                 {
-                    tracker.AssignProcess(processId);
-                }
-                catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorAccessDenied
-                    && GuestTokenHelpers.TryEnablePrivilege(SeDebugPrivilegeName))
-                {
-                    tracker.AssignProcess(processId);
+                    if (IsExplorerOrDirectoryTarget(targetPath, processId))
+                    {
+                        _telemetryCollector.RegisterExplorerProcess(processId);
+                        registeredSuspendedRoot = true;
+                    }
+                    else if (ShouldTrackRailProcessAsRoot(targetPath, processId))
+                    {
+                        ResolveTelemetryLaunchMetadata(
+                            explicitExecutablePath: null,
+                            targetPath,
+                            rawArguments: null,
+                            out string? rootImagePath,
+                            out string? rootCommandLine);
+                        _telemetryCollector.RegisterTrackedRootProcess(
+                            processId,
+                            rootImagePath,
+                            rootCommandLine,
+                            suppressLateAttach: true);
+                        shouldInjectSuspended = true;
+                        registeredSuspendedRoot = true;
+                    }
                 }
 
-                if (processId != Environment.ProcessId)
+                try
+                {
+                    try
+                    {
+                        tracker.AssignProcess(processId);
+                    }
+                    catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorAccessDenied
+                        && GuestTokenHelpers.TryEnablePrivilege(SeDebugPrivilegeName))
+                    {
+                        tracker.AssignProcess(processId);
+                    }
+                }
+                catch (Exception ex) when (ex is Win32Exception or ObjectDisposedException)
+                {
+                    if (registeredSuspendedRoot && shouldInjectSuspended && !wasTrackedBeforeAttach)
+                    {
+                        _telemetryCollector.UnregisterUnstartedSuspendedRoot(processId);
+                    }
+
+                    throw;
+                }
+
+                if (!registeredSuspendedRoot && processId != Environment.ProcessId)
                 {
                     if (IsExplorerOrDirectoryTarget(targetPath, processId))
                     {
@@ -1315,7 +1368,11 @@ internal sealed class GuestProcessLifecycleCoordinator : IAsyncDisposable
                             rawArguments: null,
                             out string? rootImagePath,
                             out string? rootCommandLine);
-                        _telemetryCollector.RegisterTrackedRootProcess(processId, rootImagePath, rootCommandLine);
+                        _telemetryCollector.RegisterTrackedRootProcess(
+                            processId,
+                            rootImagePath,
+                            rootCommandLine,
+                            suppressLateAttach: false);
                     }
                 }
 
@@ -1348,6 +1405,11 @@ internal sealed class GuestProcessLifecycleCoordinator : IAsyncDisposable
                 retiredTracker.ProcessAdded -= OnJobTrackerProcessAdded;
                 retiredTracker.Dispose();
             }
+        }
+
+        if (shouldInjectSuspended)
+        {
+            _ = _apiHookManager.TryInjectSuspendedProcessByPid(processId);
         }
 
         if (_logger is not null)

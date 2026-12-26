@@ -116,11 +116,25 @@ internal static class Program
                         transportFactory: null,
                         startWinFspDispatcher: true,
                         loggerFactory: sp.GetRequiredService<ILoggerFactory>()));
-                    services.AddSingleton(sp => new KernelTelemetryCollector(
-                        sp.GetRequiredService<ILogger<KernelTelemetryCollector>>(),
-                        sessionName: string.IsNullOrWhiteSpace(options.EtwSessionName)
-                            ? KernelTelemetryCollector.TraceSessionName
-                            : options.EtwSessionName));
+                    services.AddSingleton(sp =>
+                    {
+                        var collector = new KernelTelemetryCollector(
+                            sp.GetRequiredService<ILogger<KernelTelemetryCollector>>(),
+                            sessionName: string.IsNullOrWhiteSpace(options.EtwSessionName)
+                                ? KernelTelemetryCollector.TraceSessionName
+                                : options.EtwSessionName);
+                        string? vpnDir = !string.IsNullOrWhiteSpace(options.VpnTunnelExecutablePath)
+                            ? Path.GetDirectoryName(Path.GetFullPath(options.VpnTunnelExecutablePath.Trim().Trim('"')))
+                            : null;
+                        string? winFspDir = WinFspNative.TryReadWinFspInstallDir();
+                        collector.ConfigureReverseMonitoringIdentity(
+                            serviceName: options.ServiceName,
+                            railTrackerPipeName: options.RailTrackerPipeName,
+                            agentDirectory: null,
+                            guestVpnDirectory: vpnDir,
+                            winFspInstallDirectory: winFspDir);
+                        return collector;
+                    });
                     services.AddSingleton(sp => new GuestApiHookManager(
                         sp.GetRequiredService<KernelTelemetryCollector>(),
                         sp.GetRequiredService<ILogger<GuestApiHookManager>>()));

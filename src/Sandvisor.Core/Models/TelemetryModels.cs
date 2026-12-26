@@ -49,7 +49,8 @@ public sealed record TelemetryProcessRecord(
     ulong ProcessStartKey = 0,
     ulong ParentProcessStartKey = 0,
     int CreatorProcessId = 0,
-    string? CreationMethod = null);
+    string? CreationMethod = null,
+    int BootSeq = 1);
 
 public sealed record TelemetryArtifactRecord(
     string ItemKey,

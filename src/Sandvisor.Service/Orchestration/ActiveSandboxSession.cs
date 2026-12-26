@@ -86,6 +86,12 @@ internal sealed class ActiveSandboxSession
     private readonly HashSet<string> _deliveredDropPaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<string> _watchLaunchPaths = [];
     private readonly HashSet<string> _watchLaunchPathSet = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<string> _watchPersistentPaths = [];
+    private readonly HashSet<string> _watchPersistentPathSet = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<string> _watchServiceNames = [];
+    private readonly HashSet<string> _watchServiceNameSet = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<string> _watchScheduledTaskNames = [];
+    private readonly HashSet<string> _watchScheduledTaskNameSet = new(StringComparer.OrdinalIgnoreCase);
     private readonly Queue<DateTimeOffset> _recentAgentRestartTimestamps = new();
     private readonly bool _canSaveVmState;
 
@@ -102,7 +108,9 @@ internal sealed class ActiveSandboxSession
     private bool _hasPendingHardwareRestart;
     private int _isTelemetryEnabled;
     private int _isApiHookingEnabled;
+    private int _isGuestAgentUpToDate;
     private int _isForensicHoldActive;
+    private string? _hookStagingDirectory;
     private int _supportsTelemetryStream;
     private int _isTelemetryStreamActive;
     private long _hostNetworkObservedCount;
@@ -173,7 +181,8 @@ internal sealed class ActiveSandboxSession
         string? launchTargetPath = null,
         bool? launchTargetIsDirectory = null,
         bool initialApiHookingEnabled = false,
-        bool supportsTelemetryStream = false)
+        bool supportsTelemetryStream = false,
+        bool isResumingSavedState = false)
     {
         SandboxId = sandboxId;
         ComputeSystemId = computeSystemId;
@@ -201,6 +210,7 @@ internal sealed class ActiveSandboxSession
         MaintenanceTemplateId = maintenanceTemplateId;
         HasPlan9Device = hasPlan9Device;
         HasGpuPv = hasGpuPv;
+        IsResumingSavedState = isResumingSavedState;
         _canSaveVmState = canSaveVmState;
         _state = initialState;
         _isTelemetryEnabled = initialTelemetryEnabled ? 1 : 0;
@@ -339,6 +349,8 @@ internal sealed class ActiveSandboxSession
 
     public bool HasGpuPv { get; }
 
+    public bool IsResumingSavedState { get; }
+
     public bool IsTelemetryEnabled
     {
         get => Volatile.Read(ref _isTelemetryEnabled) != 0;
@@ -349,6 +361,18 @@ internal sealed class ActiveSandboxSession
     {
         get => Volatile.Read(ref _isApiHookingEnabled) != 0;
         set => Volatile.Write(ref _isApiHookingEnabled, value ? 1 : 0);
+    }
+
+    public string? HookStagingDirectory
+    {
+        get => Volatile.Read(ref _hookStagingDirectory);
+        set => Volatile.Write(ref _hookStagingDirectory, string.IsNullOrWhiteSpace(value) ? null : value.Trim());
+    }
+
+    public bool IsGuestAgentUpToDate
+    {
+        get => Volatile.Read(ref _isGuestAgentUpToDate) != 0;
+        set => Volatile.Write(ref _isGuestAgentUpToDate, value ? 1 : 0);
     }
 
     public bool IsForensicHoldActive
@@ -1277,6 +1301,95 @@ internal sealed class ActiveSandboxSession
         lock (_stateLock)
         {
             return [.. _watchLaunchPaths];
+        }
+    }
+
+    public void RecordWatchPersistenceTargets(
+        IEnumerable<string>? serviceNames,
+        IEnumerable<string>? scheduledTaskNames,
+        IEnumerable<string>? persistentPaths = null)
+    {
+        if (serviceNames is null && scheduledTaskNames is null && persistentPaths is null)
+        {
+            return;
+        }
+
+        lock (_stateLock)
+        {
+            if (persistentPaths is not null)
+            {
+                foreach (string rawPath in persistentPaths)
+                {
+                    if (string.IsNullOrWhiteSpace(rawPath))
+                    {
+                        continue;
+                    }
+
+                    string cleaned = rawPath.Trim().Trim('"');
+                    if (cleaned.Length > 0 && _watchPersistentPathSet.Add(cleaned))
+                    {
+                        _watchPersistentPaths.Add(cleaned);
+                    }
+                }
+            }
+
+            if (serviceNames is not null)
+            {
+                foreach (string rawService in serviceNames)
+                {
+                    if (string.IsNullOrWhiteSpace(rawService))
+                    {
+                        continue;
+                    }
+
+                    string cleaned = rawService.Trim();
+                    if (cleaned.Length > 0 && _watchServiceNameSet.Add(cleaned))
+                    {
+                        _watchServiceNames.Add(cleaned);
+                    }
+                }
+            }
+
+            if (scheduledTaskNames is not null)
+            {
+                foreach (string rawTask in scheduledTaskNames)
+                {
+                    if (string.IsNullOrWhiteSpace(rawTask))
+                    {
+                        continue;
+                    }
+
+                    string cleaned = rawTask.Trim();
+                    if (cleaned.Length > 0 && _watchScheduledTaskNameSet.Add(cleaned))
+                    {
+                        _watchScheduledTaskNames.Add(cleaned);
+                    }
+                }
+            }
+        }
+    }
+
+    public IReadOnlyList<string> GetWatchPersistentPathsSnapshot()
+    {
+        lock (_stateLock)
+        {
+            return [.. _watchPersistentPaths];
+        }
+    }
+
+    public IReadOnlyList<string> GetWatchServiceNamesSnapshot()
+    {
+        lock (_stateLock)
+        {
+            return [.. _watchServiceNames];
+        }
+    }
+
+    public IReadOnlyList<string> GetWatchScheduledTaskNamesSnapshot()
+    {
+        lock (_stateLock)
+        {
+            return [.. _watchScheduledTaskNames];
         }
     }
 

@@ -5,6 +5,7 @@ using System.IO.Compression;
 using System.IO.Pipes;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
@@ -29,7 +30,7 @@ using Xunit;
 
 namespace Sandvisor.Tests.Integration;
 
-public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
+public sealed partial class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
 {
     private const ulong TestVhdxVirtualSizeBytes = 16UL * 1024 * 1024;
     private const uint TestVhdxBlockSizeBytes = 1 * 1024 * 1024;
@@ -77,7 +78,7 @@ public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
         string wrongSha = new('a', 64);
 
         var manifest = new SoftwareCatalogManifest(
-            SchemaVersion: 1,
+            SchemaVersion: CuratedSoftwareCatalogDefaults.CurrentSchemaVersion,
             UpdatedAtUtc: DateTimeOffset.UtcNow,
             Entries:
             [
@@ -104,21 +105,31 @@ public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
         byte[] manifestBytes = JsonSerializer.SerializeToUtf8Bytes(
             manifest,
             SandvisorCatalogJsonContext.Default.SoftwareCatalogManifest);
-        const string etag = "\"catalog-v1-test\"";
+        const string etag = "\"catalog-v2-test\"";
 
         await using var server = new LoopbackHttpFileServer(
             new Dictionary<string, (byte[] Body, string ContentType, string? ETag)>(StringComparer.OrdinalIgnoreCase)
             {
-                ["/catalog/v1/manifest.json"] = (manifestBytes, "application/json", etag),
-                ["/catalog/v1/icons/google-chrome.png"] = (s_validPngBytes, "image/png", null),
-                ["/catalog/v1/icons/git-tampered.png"] = (s_validPngBytes, "image/png", null),
+                ["/catalog/v2/manifest.json"] = (manifestBytes, "application/json", etag),
+                ["/catalog/v2/icons/google-chrome.png"] = (s_validPngBytes, "image/png", null),
+                ["/catalog/v2/icons/git-tampered.png"] = (s_validPngBytes, "image/png", null),
             });
         server.Start();
 
+        // Seed stale v1 cache files to prove v2 cache/ETag isolation on upgrade from v1.6.0.
+        Directory.CreateDirectory(cacheDir);
+        await File.WriteAllTextAsync(Path.Combine(cacheDir, "manifest.json"), "{\"schemaVersion\":1,\"entries\":[]}", ct);
+        await File.WriteAllTextAsync(Path.Combine(cacheDir, "manifest.etag"), "\"stale-v1-etag\"", ct);
+
         var client = new CatalogFeedClient(
-            catalogBaseUrl: $"{server.BaseUrl}catalog/v1/",
+            catalogBaseUrl: $"{server.BaseUrl}catalog/v2/",
             cacheDirectory: cacheDir,
             allowInsecureLoopbackForTesting: true);
+
+        SoftwareCatalogManifest initialFallback = client.LoadCachedOrDefaultManifest(out string? initialTag);
+        Assert.Null(initialTag);
+        Assert.Equal(CuratedSoftwareCatalogDefaults.CurrentSchemaVersion, initialFallback.SchemaVersion);
+        Assert.True(initialFallback.Entries.Count >= 200);
 
         CatalogFetchResult first = await client.FetchManifestAsync(cancellationToken: ct);
         Assert.True(first.FromNetwork);
@@ -132,14 +143,14 @@ public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
         Assert.True(second.NotModified);
         Assert.Equal(2, second.Manifest.Entries.Count);
 
-        // bypassETag:true must bypass disk manifest.etag and perform a full 200 OK refresh.
+        // bypassETag:true must bypass disk manifest-v2.etag and perform a full 200 OK refresh.
         CatalogFetchResult forced = await client.FetchManifestAsync(previousETag: null, bypassETag: true, cancellationToken: ct);
         Assert.True(forced.FromNetwork);
         Assert.False(forced.NotModified);
         Assert.Equal(2, forced.Manifest.Entries.Count);
 
-        // Corrupt manifest.json with a stale manifest.etag must clear cachedETag and recover cleanly via 200 OK.
-        await File.WriteAllTextAsync(Path.Combine(cacheDir, "manifest.json"), "{corrupt-json", ct);
+        // Corrupt manifest-v2.json with a stale manifest-v2.etag must clear cachedETag and recover cleanly via 200 OK.
+        await File.WriteAllTextAsync(Path.Combine(cacheDir, CatalogFeedClient.CachedManifestFileName), "{corrupt-json", ct);
         SoftwareCatalogManifest recoveredFallback = client.LoadCachedOrDefaultManifest(out string? recoveredTag);
         Assert.Null(recoveredTag);
         Assert.True(recoveredFallback.Entries.Count > 2);
@@ -147,8 +158,9 @@ public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
         Assert.False(recovered.NotModified);
         Assert.Equal(2, recovered.Manifest.Entries.Count);
 
-        // Valid SHA-256 icon succeeds and caches locally.
-        string? cachedValidPath = await client.EnsureIconCachedAsync(first.Manifest.Entries[0], ct);
+        // Valid SHA-256 icon succeeds and caches locally (using shared batch client too).
+        using HttpClient batchClient = client.CreateBatchHttpClient();
+        string? cachedValidPath = await client.EnsureIconCachedAsync(first.Manifest.Entries[0], batchClient, ct);
         Assert.NotNull(cachedValidPath);
         Assert.True(File.Exists(cachedValidPath));
         Assert.Equal(cachedValidPath, client.TryGetCachedIconPath("google-chrome", validSha));
@@ -177,7 +189,7 @@ public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
         BinaryPrimitives.WriteInt32BigEndian(forgedBombPng.AsSpan(16, 4), 512);
         BinaryPrimitives.WriteInt32BigEndian(forgedBombPng.AsSpan(20, 4), 512);
         string bombSha = Convert.ToHexStringLower(SHA256.HashData(forgedBombPng));
-        server.SetRoute("/catalog/v1/icons/bomb.png", (forgedBombPng, "image/png", null));
+        server.SetRoute("/catalog/v2/icons/bomb.png", (forgedBombPng, "image/png", null));
         var bombEntry = new SoftwareCatalogEntry(
             WingetId: "Evil.Bomb",
             DisplayName: "Bomb",
@@ -307,6 +319,272 @@ public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
         IReadOnlyDictionary<string, string> v1Versions = await reader.LookupLatestVersionsAsync(["Mozilla.Firefox"], cancellationToken: ct);
         Assert.Equal("137.0.1", v1Versions["Mozilla.Firefox"]);
     }
+
+    [Fact]
+    public void CuratedSoftwareCatalogCoversTenStandardCategoriesWithZeroHandwrittenSummariesOrCollisions()
+    {
+        SoftwareCatalogManifest fallback = CuratedSoftwareCatalogDefaults.CreateFallbackManifest();
+        Assert.Equal(CuratedSoftwareCatalogDefaults.CurrentSchemaVersion, fallback.SchemaVersion);
+
+        string[] expectedCategories =
+        [
+            CuratedSoftwareCatalogDefaults.CategoryIds.Browser,
+            CuratedSoftwareCatalogDefaults.CategoryIds.Dev,
+            CuratedSoftwareCatalogDefaults.CategoryIds.Ai,
+            CuratedSoftwareCatalogDefaults.CategoryIds.Office,
+            CuratedSoftwareCatalogDefaults.CategoryIds.Messaging,
+            CuratedSoftwareCatalogDefaults.CategoryIds.Security,
+            CuratedSoftwareCatalogDefaults.CategoryIds.Media,
+            CuratedSoftwareCatalogDefaults.CategoryIds.Creative,
+            CuratedSoftwareCatalogDefaults.CategoryIds.Network,
+            CuratedSoftwareCatalogDefaults.CategoryIds.Util,
+        ];
+
+        HashSet<string> builtInOrIgnored = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "Microsoft.Edge",
+            "Microsoft.Teams",
+            "Microsoft.Outlook",
+            "Microsoft.365Copilot",
+            "WinFsp.WinFsp",
+            "Microsoft.AppInstaller",
+            "Microsoft.EdgeWebView2Runtime",
+        };
+
+        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenIconKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var countsByCategory = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < fallback.Entries.Count; i++)
+        {
+            SoftwareCatalogEntry entry = fallback.Entries[i];
+            Assert.True(WingetIdValidator.IsValid(entry.WingetId), $"Invalid WinGet ID: {entry.WingetId}");
+            Assert.True(seenIds.Add(entry.WingetId), $"Duplicate WinGet ID: {entry.WingetId}");
+            Assert.True(seenIconKeys.Add(entry.IconKey), $"Duplicate IconKey '{entry.IconKey}' for {entry.WingetId}");
+            Assert.DoesNotContain(entry.WingetId, builtInOrIgnored);
+            Assert.Null(entry.Summary);
+            Assert.False(string.IsNullOrWhiteSpace(entry.DisplayName));
+            Assert.False(string.IsNullOrWhiteSpace(entry.Publisher));
+            countsByCategory[entry.Category] = countsByCategory.TryGetValue(entry.Category, out int c) ? c + 1 : 1;
+        }
+
+        for (int i = 0; i < expectedCategories.Length; i++)
+        {
+            string cat = expectedCategories[i];
+            Assert.True(
+                countsByCategory.TryGetValue(cat, out int count) && count >= 20,
+                $"Category '{cat}' expected >= 20 curated apps, got {count}.");
+        }
+    }
+
+    [Fact]
+    public async Task WingetIndexReaderFetchesSha256VerifiedMszipManifestParsesLocalizedYamlAndCachesLocally()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        SQLitePCL.Batteries_V2.Init();
+
+        // Realistic Microsoft yaml-cpp merged manifest with \uXXXX Chinese escapes, zh-Hans-CN script tag,
+        // nested AppsAndFeaturesEntries, multi-line ReleaseNotes, and top-level Scope/ReleaseDate inheritance.
+        const string mergedYaml = """
+            Author: Igor Pavlov
+            Copyright: "Copyright \xA9 1999-2026 Igor Pavlov."
+            Installers:
+            - AppsAndFeaturesEntries:
+              - ProductCode: '{23170F69-40C1-2701-2606-000001000000}'
+                InstallerType: msi
+              Architecture: x86
+              InstallerSha256: 5E38F80C3752DE43887E7A99AD10668C14BF64DCC929A636510B54616EA7DEC7
+              InstallerType: exe
+              InstallerUrl: https://github.com/ip7z/7zip/releases/download/26.06/7z2606.exe
+            - AppsAndFeaturesEntries:
+              - ProductCode: '{23170F69-40C1-2702-2606-000001000000}'
+              Architecture: x64
+              InstallerSha256: 9B697F65ECC2D9B0152F5EE96D72DDE522A7827690349D9307935DACF40F42EC
+              InstallerType: exe
+              InstallerUrl: https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.exe
+            License: LGPL-2.1
+            LicenseUrl: https://7-zip.org/license.txt
+            Localization:
+            - Documentations:
+              - DocumentLabel: "\u5E38\u89C1\u95EE\u9898"
+                DocumentUrl: https://sparanoid.com/lab/7z/faq.html
+              PackageLocale: zh-Hans-CN
+              PackageUrl: https://sparanoid.com/lab/7z/download.html
+              ShortDescription: "7-Zip \u662F\u4E00\u6B3E\u5F00\u6E90\u538B\u7F29\u8F6F\u4EF6\u3002"
+              Tags:
+              - "\u538B\u7F29"
+              - "\u89E3\u538B"
+            ManifestType: merged
+            PackageIdentifier: 7zip.7zip
+            PackageLocale: en-US
+            PackageName: 7-Zip
+            PackageUrl: https://7-zip.org/download.html
+            PackageVersion: 26.06
+            Publisher: Igor Pavlov
+            PublisherUrl: https://7-zip.org/
+            ReleaseDate: 2026-11-07
+            ReleaseNotes: '- Improved split archive support.
+
+              - Security fixes.'
+            ReleaseNotesUrl: https://github.com/ip7z/7zip/releases/tag/26.06
+            Scope: machine
+            ShortDescription: A file archiver with a high compression ratio.
+            Description: 7-Zip is a file archiver
+              with a high compression ratio for ZIP and 7z formats.
+            Tags:
+            - archive
+            - 7z
+            """;
+
+        byte[] manifestBytes = Encoding.UTF8.GetBytes(mergedYaml);
+        string manifestSha = Convert.ToHexStringLower(SHA256.HashData(manifestBytes));
+        string versionDataYaml = $"sV: 1.0\nvD:\n- v: '26.06'\n  rP: manifests/7/7zip/7zip/26.06/67fd\n  s256H: {manifestSha}\n";
+        byte[] versionDataCompressed = TestMszipCompress(Encoding.UTF8.GetBytes(versionDataYaml));
+        byte[] versionDataHashBytes = SHA256.HashData(versionDataCompressed);
+        string versionDataHashHex = Convert.ToHexStringLower(versionDataHashBytes);
+
+        // Verify CabinetDecompressor rejects empty/corrupt buffers cleanly.
+        Assert.Throws<InvalidDataException>(() => CabinetDecompressor.DecompressMszip([]));
+        Assert.Throws<InvalidDataException>(() => CabinetDecompressor.DecompressMszip([1, 2, 3, 4]));
+        Assert.Throws<InvalidDataException>(() => CabinetDecompressor.DecompressMszip(versionDataCompressed, maxUncompressedBytes: 8));
+
+        // Build synthetic v2 index.db with REAL 32-byte BLOB hash column.
+        string dbPath = Path.Combine(_tempRoot, "index-details.db");
+        using (var conn = new SqliteConnection($"Data Source={dbPath};Pooling=false"))
+        {
+            conn.Open();
+            using SqliteCommand cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                CREATE TABLE packages (
+                    id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    moniker TEXT,
+                    latest_version TEXT,
+                    hash BLOB
+                );
+                INSERT INTO packages VALUES ('7zip.7zip', '7-Zip', '7zip', '26.06', @h);
+                """;
+            cmd.Parameters.Add("@h", SqliteType.Blob).Value = versionDataHashBytes;
+            cmd.ExecuteNonQuery();
+        }
+
+        string msixPath = Path.Combine(_tempRoot, "source2-details.msix");
+        using (var zip = ZipFile.Open(msixPath, ZipArchiveMode.Create))
+        {
+            zip.CreateEntryFromFile(dbPath, "Public/index.db");
+        }
+
+        byte[] msixBytes = await File.ReadAllBytesAsync(msixPath, ct);
+        string vdRoute = $"/cache/packages/7zip.7zip/{versionDataHashHex[..8]}/versionData.mszyml";
+        const string manifestRoute = "/cache/manifests/7/7zip/7zip/26.06/67fd";
+
+        await using var server = new LoopbackHttpFileServer(
+            new Dictionary<string, (byte[] Body, string ContentType, string? ETag)>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["/cache/source2.msix"] = (msixBytes, "application/octet-stream", "\"idx-det\""),
+                [vdRoute] = (versionDataCompressed, "application/octet-stream", null),
+                [manifestRoute] = (manifestBytes, "text/plain", null),
+            });
+        server.Start();
+
+        string cacheDir = Path.Combine(_tempRoot, "winget-details-cache");
+        using var reader = new WingetIndexReader(
+            sourceMsixUrl: $"{server.BaseUrl}cache/source2.msix",
+            cacheDirectory: cacheDir,
+            requireMicrosoftSignature: false,
+            allowInsecureLoopbackForTesting: true);
+
+        // Fetch in zh-CN: must match zh-Hans-CN localization, decode \uXXXX escapes, prefer x64 installer,
+        // inherit top-level Scope/ReleaseDate, and strip CDN shard suffix from GitHub ManifestWebUrl.
+        WingetPackageDetails? zhDetails = await reader.FetchPackageDetailsAsync("7zip.7zip", "zh-CN", allowNetwork: true, ct);
+        Assert.NotNull(zhDetails);
+        Assert.Equal("7zip.7zip", zhDetails.WingetId);
+        Assert.Equal("7-Zip", zhDetails.PackageName);
+        Assert.Equal("26.06", zhDetails.PackageVersion);
+        Assert.Equal("Igor Pavlov", zhDetails.Publisher);
+        Assert.Equal("7-Zip 是一款开源压缩软件。", zhDetails.ShortDescription);
+        Assert.Equal("7-Zip is a file archiver with a high compression ratio for ZIP and 7z formats.", zhDetails.Description);
+        Assert.Equal("LGPL-2.1", zhDetails.License);
+        Assert.Equal("https://sparanoid.com/lab/7z/download.html", zhDetails.PackageUrl);
+        Assert.Equal("x64", zhDetails.Architecture);
+        Assert.Equal("exe", zhDetails.InstallerType);
+        Assert.Equal("machine", zhDetails.Scope);
+        Assert.Equal("2026-11-07", zhDetails.ReleaseDate);
+        Assert.Equal("9b697f65ecc2d9b0152f5ee96d72dde522a7827690349d9307935dacf40f42ec", zhDetails.InstallerSha256);
+        Assert.Equal("https://github.com/microsoft/winget-pkgs/tree/master/manifests/7/7zip/7zip/26.06", zhDetails.ManifestWebUrl);
+        Assert.Contains("Improved split archive support.", zhDetails.ReleaseNotes, StringComparison.Ordinal);
+        Assert.Contains("Security fixes.", zhDetails.ReleaseNotes, StringComparison.Ordinal);
+        Assert.Contains("压缩", zhDetails.Tags!);
+
+        // Second fetch with allowNetwork:false must succeed from local manifest cache and resolve en-US cleanly.
+        WingetPackageDetails? enCached = await reader.FetchPackageDetailsAsync("7zip.7zip", "en-US", allowNetwork: false, ct);
+        Assert.NotNull(enCached);
+        Assert.Equal("A file archiver with a high compression ratio.", enCached.ShortDescription);
+        Assert.Equal("https://7-zip.org/download.html", enCached.PackageUrl);
+
+        // Tampered manifest SHA-256 on CDN must be hard-rejected on cache miss.
+        Directory.Delete(reader.ManifestCacheDirectory, recursive: true);
+        server.SetRoute(manifestRoute, (Encoding.UTF8.GetBytes("PackageIdentifier: 7zip.7zip\nShortDescription: Tampered\n"), "text/plain", null));
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            reader.FetchPackageDetailsAsync("7zip.7zip", "en-US", allowNetwork: true, ct));
+
+        // Verify YAML 1.2 explicit indentation block scalar (|-2) and O(N) unclosed quoted scalar safety.
+        const string explicitBlockYaml = """
+            PackageIdentifier: Acme.BlockTest
+            PackageName: BlockTest
+            ReleaseNotes: |-2
+              Line one
+                Indented line two
+            """;
+        WingetPackageDetails blockParsed = WingetMergedManifestParser.ParseMergedManifest(explicitBlockYaml, "en-US", "Acme.BlockTest");
+        Assert.Equal("Line one\n  Indented line two", blockParsed.ReleaseNotes);
+
+        var hostileYaml = new StringBuilder("PackageIdentifier: Acme.Hostile\nShortDescription: \"unclosed\n");
+        for (int line = 0; line < 20_000; line++)
+        {
+            hostileYaml.Append("  a\n");
+        }
+
+        WingetPackageDetails hostileParsed = WingetMergedManifestParser.ParseMergedManifest(hostileYaml.ToString(), "en-US", "Acme.Hostile");
+        Assert.Equal("Acme.Hostile", hostileParsed.WingetId);
+        Assert.False(string.IsNullOrEmpty(hostileParsed.ShortDescription));
+    }
+
+    private static byte[] TestMszipCompress(byte[] raw)
+    {
+        if (!TestCreateCompressor(2, IntPtr.Zero, out IntPtr handle))
+        {
+            throw new InvalidOperationException("CreateCompressor failed.");
+        }
+
+        try
+        {
+            TestCompress(handle, raw, (nuint)raw.Length, null, 0, out nuint required);
+            byte[] output = new byte[(int)required];
+            if (!TestCompress(handle, raw, (nuint)raw.Length, output, (nuint)output.Length, out nuint actual))
+            {
+                throw new InvalidOperationException("Compress failed.");
+            }
+
+            return output[..(int)actual];
+        }
+        finally
+        {
+            TestCloseCompressor(handle);
+        }
+    }
+
+    [LibraryImport("cabinet.dll", EntryPoint = "CreateCompressor", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool TestCreateCompressor(uint algorithm, IntPtr allocationRoutines, out IntPtr compressorHandle);
+
+    [LibraryImport("cabinet.dll", EntryPoint = "Compress", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool TestCompress(IntPtr compressorHandle, byte[] uncompressedData, nuint uncompressedDataSize, byte[]? compressedBuffer, nuint compressedBufferSize, out nuint compressedDataSize);
+
+    [LibraryImport("cabinet.dll", EntryPoint = "CloseCompressor", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool TestCloseCompressor(IntPtr compressorHandle);
 
     [Fact]
     public void WingetValidatorsComparersExitCodesAndGuestParsersHandleEdgeCases()

@@ -28,7 +28,7 @@
   </defs>
 
   <rect width="1080" height="470" fill="#FFFFFF"/>
-  <text x="40" y="38" class="f h1">图 6  四种网络隔离拓扑模式（HCN 与持久内核 WFP）</text>
+  <text x="40" y="38" class="f h1">四种网络隔离拓扑模式（HCN 与持久内核 WFP）</text>
 
   <!-- Quadrant 1: Air-Gapped -->
   <rect x="40" y="60" width="488" height="178" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
@@ -67,7 +67,7 @@
 
   <rect x="720" y="114" width="126" height="66" rx="7" fill="#1D1D1F"/>
   <text x="783" y="143" class="f node-inv">VFP 与静态 WFP</text>
-  <text x="783" y="160" class="f meta-inv">NAT 前与 IPv6 过滤</text>
+  <text x="783" y="160" class="f meta-inv">四层 NAT 前与 IPv6</text>
 
   <line x1="846" y1="132" x2="896" y2="132" stroke="#86868B" stroke-width="1.3" stroke-dasharray="4 3"/>
   <text x="871" y="124" class="f tag">✕</text>
@@ -79,7 +79,7 @@
   <use href="#i-globe" x="914" y="158" width="14" height="14" class="ic" stroke="#0071E3"/>
   <text x="968" y="169" class="f tag-ok">外部公网</text>
 
-  <text x="796" y="212" class="f meta">服务崩溃时持续阻断；拦截本机 IP、私有网段、CGNAT、IPv6 ULA 与 NAT64</text>
+  <text x="796" y="212" class="f meta">服务崩溃时持续阻断；拦截本机 IP、内网、直连子网、CGNAT、IPv6 与同机其他沙盒</text>
 
   <!-- Quadrant 3: Custom NAT -->
   <rect x="40" y="262" width="488" height="178" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>

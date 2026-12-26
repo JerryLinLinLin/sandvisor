@@ -117,6 +117,8 @@ typedef struct MonitoredProcess {
   uint32_t last_child_seq_handled;
   void* remote_stub;
   void* remote_block;
+  bool remote_block_freed;
+  bool remote_stub_freed;
   uint64_t fn_ldr_load;
   uint64_t fn_ldr_getp;
   InjStats stats;
@@ -307,34 +309,25 @@ static size_t BuildApcBootstrapStubX64(uint8_t out_code[256]) {
   EmitBytes(&b, call_load, sizeof(call_load));
   const size_t js1_patch_off = b.len - 1u;
 
-  // Build ANSI_STRING at [rsp+0x30]: Length=10, MaxLen=11, Buffer=&[rbx+0x50] ("SvHookInit")
-  const uint8_t build_as[] = {
-      0x66, 0xC7, 0x44, 0x24, 0x30, 0x0A, 0x00,  // mov word ptr [rsp+0x30], 10
-      0x66, 0xC7, 0x44, 0x24, 0x32, 0x0B, 0x00,  // mov word ptr [rsp+0x32], 11
-      0x48, 0x8D, 0x43, 0x50,                    // lea rax, [rbx+0x50]
-      0x48, 0x89, 0x44, 0x24, 0x38,              // mov [rsp+0x38], rax
-  };
-  EmitBytes(&b, build_as, sizeof(build_as));
-
-  // LdrGetProcedureAddress(out_module_base, &proc_as, 0, &[rsp+0x40])
+  // LdrGetProcedureAddress(out_module_base, NULL, 1, &[rsp+0x40]) (ordinal-only @1)
   const uint8_t call_getproc[] = {
-      0x48, 0x8B, 0x4B, 0x40,        // mov rcx, [rbx+0x40]
-      0x48, 0x8D, 0x54, 0x24, 0x30,  // lea rdx, [rsp+0x30]
-      0x45, 0x31, 0xC0,              // xor r8d, r8d
-      0x4C, 0x8D, 0x4C, 0x24, 0x40,  // lea r9, [rsp+0x40]
-      0xFF, 0x53, 0x38,              // call qword ptr [rbx+0x38]
-      0x89, 0x43, 0x48,              // mov [rbx+0x48], eax
-      0x85, 0xC0,                    // test eax, eax
-      0x78, 0x00,                    // js done (patched below)
+      0x48, 0x8B, 0x4B, 0x40,              // mov rcx, [rbx+0x40]
+      0x31, 0xD2,                          // xor edx, edx
+      0x41, 0xB8, 0x01, 0x00, 0x00, 0x00,  // mov r8d, 1
+      0x4C, 0x8D, 0x4C, 0x24, 0x40,        // lea r9, [rsp+0x40]
+      0xFF, 0x53, 0x38,                    // call qword ptr [rbx+0x38]
+      0x89, 0x43, 0x48,                    // mov [rbx+0x48], eax
+      0x85, 0xC0,                          // test eax, eax
+      0x78, 0x00,                          // js done (patched below)
   };
   EmitBytes(&b, call_getproc, sizeof(call_getproc));
   const size_t js2_patch_off = b.len - 1u;
 
-  // Call SvHookInit(block) strictly outside LdrpLoaderLock
+  // Call ordinal @1 init(block) strictly outside LdrpLoaderLock.
+  // Do NOT touch [rbx] after return: SvHookInit zeroes and frees remote_block before returning.
   const uint8_t call_init[] = {
       0x48, 0x89, 0xD9,        // mov rcx, rbx
       0xFF, 0x54, 0x24, 0x40,  // call qword ptr [rsp+0x40]
-      0x89, 0x43, 0x48,        // mov [rbx+0x48], eax
   };
   EmitBytes(&b, call_init, sizeof(call_init));
 
@@ -395,22 +388,12 @@ static size_t BuildApcBootstrapStubX86(uint8_t out_code[256]) {
   };
   EmitBytes(&b, store_mod, sizeof(store_mod));
 
-  // Build ANSI_STRING32 at [ebp-0x14] ("SvHookInit", len=10, max=11)
-  const uint8_t build_as[] = {
-      0x66, 0xC7, 0x45, 0xEC, 0x0A, 0x00,  // mov word ptr [ebp-0x14], 10
-      0x66, 0xC7, 0x45, 0xEE, 0x0B, 0x00,  // mov word ptr [ebp-0x12], 11
-      0x8D, 0x43, 0x50,                    // lea eax, [ebx+0x50]
-      0x89, 0x45, 0xF0,                    // mov [ebp-0x10], eax
-  };
-  EmitBytes(&b, build_as, sizeof(build_as));
-
-  // LdrGetProcedureAddress(mod_base_32, &proc_as, 0, &fn_init) (__stdcall)
+  // LdrGetProcedureAddress(mod_base_32, NULL, 1, &fn_init) (__stdcall, ordinal-only @1)
   const uint8_t call_getproc[] = {
       0x8D, 0x45, 0xE8,  // lea eax, [ebp-0x18] (&fn_init)
       0x50,              // push eax
+      0x6A, 0x01,        // push 1
       0x6A, 0x00,        // push 0
-      0x8D, 0x45, 0xEC,  // lea eax, [ebp-0x14] (&proc_as)
-      0x50,              // push eax
       0xFF, 0x75, 0xE4,  // push dword ptr [ebp-0x1C]
       0xFF, 0x53, 0x38,  // call dword ptr [ebx+0x38]
       0x89, 0x43, 0x48,  // mov [ebx+0x48], eax
@@ -420,11 +403,13 @@ static size_t BuildApcBootstrapStubX86(uint8_t out_code[256]) {
   EmitBytes(&b, call_getproc, sizeof(call_getproc));
   const size_t js2_patch_off = b.len - 1u;
 
-  // Call SvHookInit(block) (__stdcall)
+  // Call ordinal @1 init(block) (__stdcall).
+  // Do NOT touch [ebx] after return: SvHookInit zeroes and frees remote_block before returning.
   const uint8_t call_init[] = {
-      0x53,              // push ebx
-      0xFF, 0x55, 0xE8,  // call dword ptr [ebp-0x18]
-      0x89, 0x43, 0x48,  // mov [ebx+0x48], eax
+      0x53,  // push ebx
+      0xFF,
+      0x55,
+      0xE8,  // call dword ptr [ebp-0x18]
   };
   EmitBytes(&b, call_init, sizeof(call_init));
 
@@ -977,7 +962,7 @@ static InjectOutcome InjectIntoSuspendedProcess(HANDLE h_process, HANDLE h_threa
   block.inject_ack_event_handle = (uint64_t)(uintptr_t)remote_ack_evt;
   block.fn_ldr_load_dll = fn_ldr_load;
   block.fn_ldr_get_procedure_address = fn_ldr_getp;
-  (void)strcpy_s(block.init_export_name, sizeof(block.init_export_name), "SvHookInit");
+  block.self_stub_base = (uint64_t)(uintptr_t)remote_stub;
 
   const size_t path_chars = wcslen(dll_path);
   block.dll_path_length_bytes = (uint32_t)(path_chars * sizeof(uint16_t));
@@ -1404,6 +1389,22 @@ int wmain(int argc, wchar_t* argv[]) {
 
       if (pool[i].h_process != NULL && WaitForSingleObject(pool[i].h_process, 0u) == WAIT_TIMEOUT) {
         any_alive = true;
+        if (pool[i].stats.hook_init_events >= 1u) {
+          if (!pool[i].remote_block_freed && pool[i].remote_block != NULL) {
+            MEMORY_BASIC_INFORMATION mbi = {0};
+            if (VirtualQueryEx(pool[i].h_process, pool[i].remote_block, &mbi, sizeof(mbi)) > 0u &&
+                mbi.State == MEM_FREE) {
+              pool[i].remote_block_freed = true;
+            }
+          }
+          if (!pool[i].remote_stub_freed && pool[i].remote_stub != NULL) {
+            MEMORY_BASIC_INFORMATION mbi = {0};
+            if (VirtualQueryEx(pool[i].h_process, pool[i].remote_stub, &mbi, sizeof(mbi)) > 0u &&
+                mbi.State == MEM_FREE) {
+              pool[i].remote_stub_freed = true;
+            }
+          }
+        }
         if (pool[i].h_data_ready_evt != NULL && wait_count < (kMaxMonitoredProcesses * 2)) {
           wait_handles[wait_count++] = pool[i].h_data_ready_evt;
         }
@@ -1469,22 +1470,20 @@ int wmain(int argc, wchar_t* argv[]) {
   const uint64_t root_abi_hash =
       (root->data_hdr_view != NULL) ? root->data_hdr_view->generated_abi_hash : 0u;
   const bool abi_hash_match = (root_abi_hash == kSvGeneratedAbiHash);
-  if (root_exit != 0u && root->h_process != NULL && root->remote_block != NULL) {
-    SvBootstrapBlock dbg_blk = {0};
-    SIZE_T rd = 0u;
-    (void)ReadProcessMemory(root->h_process, root->remote_block, &dbg_blk, sizeof(dbg_blk), &rd);
+  if (root_exit != 0u) {
     printf(
-        "[DIAG] stub=%p block=%p ldrLoad=0x%llX ldrGetP=0x%llX outMod=0x%llX outStatus=0x%08lX "
+        "[DIAG] stub=%p(freed=%d) block=%p(freed=%d) ldrLoad=0x%llX ldrGetP=0x%llX "
         "hdrInitStatus=0x%08lX\n",
-        root->remote_stub, root->remote_block, (unsigned long long)root->fn_ldr_load,
-        (unsigned long long)root->fn_ldr_getp, (unsigned long long)dbg_blk.out_module_base,
-        (unsigned long)dbg_blk.out_status,
+        root->remote_stub, (int)root->remote_stub_freed, root->remote_block,
+        (int)root->remote_block_freed, (unsigned long long)root->fn_ldr_load,
+        (unsigned long long)root->fn_ldr_getp,
         (unsigned long)((root->data_hdr_view != NULL) ? root->data_hdr_view->init_status : 0));
   }
 
   printf(
       "\n=== Sandvisor.Hook Phase 3/4 Verification Summary (%s%s) ===\n"
-      "Root PID=%lu Exit=%lu ActiveHooks=%u AbiHash=0x%016llX(match=%d) TotalEvents=%llu "
+      "Root PID=%lu Exit=%lu ActiveHooks=%u AbiHash=0x%016llX(match=%d) "
+      "BlockFreed=%d StubFreed=%d TotalEvents=%llu "
       "TlvEvents=%llu MemPayloads=%llu(MZ=%llu) "
       "Signals=%llu PadWraps=%llu Dropped=%llu Tamper=%llu\n"
       "  Process:  HookInit=%llu NtCreateUserProcess=%llu CreateProcessInternalW=%llu "
@@ -1501,9 +1500,9 @@ int wmain(int argc, wchar_t* argv[]) {
       "GetSystemMetrics=%llu SawMarker=%d\n",
       root->is_wow64 ? "x86-WoW64" : "x64", enable_cfg ? " + CFG-STRICT" : "",
       (unsigned long)root->pid, (unsigned long)root_exit, root_hooks,
-      (unsigned long long)root_abi_hash, (int)abi_hash_match,
-      (unsigned long long)root->stats.total_events, (unsigned long long)root->stats.tlv_events,
-      (unsigned long long)root->stats.memory_payloads,
+      (unsigned long long)root_abi_hash, (int)abi_hash_match, (int)root->remote_block_freed,
+      (int)root->remote_stub_freed, (unsigned long long)root->stats.total_events,
+      (unsigned long long)root->stats.tlv_events, (unsigned long long)root->stats.memory_payloads,
       (unsigned long long)root->stats.memory_payload_mz_verified,
       (unsigned long long)root->stats.security_signals, (unsigned long long)root->stats.pad_wraps,
       (unsigned long long)root_dropped, (unsigned long long)root->stats.ring_tamper_rejects,
@@ -1541,10 +1540,10 @@ int wmain(int argc, wchar_t* argv[]) {
       (int)gc_totals.saw_grandchild_marker);
 
   const bool all_pass =
-      (root_exit == 0u) && abi_hash_match && (root->stats.tlv_events >= 100u) &&
-      (root->stats.ring_tamper_rejects == 0u) && (root->stats.hook_init_events >= 1u) &&
-      (root->stats.nt_create_file_events >= 1000u) && (root->stats.registry_events >= 1u) &&
-      (root->stats.nt_protect_vm_events >= 100u) &&
+      (root_exit == 0u) && abi_hash_match && root->remote_block_freed && root->remote_stub_freed &&
+      (root->stats.tlv_events >= 100u) && (root->stats.ring_tamper_rejects == 0u) &&
+      (root->stats.hook_init_events >= 1u) && (root->stats.nt_create_file_events >= 1000u) &&
+      (root->stats.registry_events >= 1u) && (root->stats.nt_protect_vm_events >= 100u) &&
       (root->stats.memory_payload_mz_verified >= 1u) && (root->stats.sig_rw_to_rx >= 1u) &&
       (root->stats.cng_hash_events >= 1u) && (root->stats.cng_gen_key_events >= 1u) &&
       (root->stats.cng_encrypt_events >= 1u) && (root->stats.openssl_sni_events >= 1u) &&

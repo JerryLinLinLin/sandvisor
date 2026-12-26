@@ -1,6 +1,7 @@
 #ifndef SANDVISOR_HOOK_SRC_SV_SYSCALL_IC_H_
 #define SANDVISOR_HOOK_SRC_SV_SYSCALL_IC_H_
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -29,6 +30,11 @@ extern "C" {
 
 // Records Sandvisor.Hook's own image range (called from SvModuleHooksSetSelfModule).
 void SvSyscallIcSetSelfModule(_In_opt_ PVOID module_base, _In_ size_t image_size);
+
+// Marks whether the DLL was injected via Late-Attach into an already-running process so
+// pre-existing in-flight blocking syscalls returning to intact MEM_IMAGE callers do not
+// trigger false-positive IndirectSyscallBypass alerts.
+void SvSyscallIcSetLateAttachMode(_In_ bool late_attach);
 
 // Registers an inline-hooked ntdll!Nt* stub target address into the 16-byte granularity
 // hooked-stub bitmap. Must be called strictly AFTER WriteCodePatchAtomic succeeds.

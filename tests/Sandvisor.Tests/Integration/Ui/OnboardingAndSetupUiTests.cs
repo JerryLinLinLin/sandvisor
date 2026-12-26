@@ -10,6 +10,7 @@ using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Chrome;
 using Avalonia.Controls.Primitives;
 using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
@@ -864,28 +865,35 @@ public sealed class OnboardingAndSetupUiTests : AvaloniaUiTestBase
         updateWindow.Show();
         try
         {
-            // Fixed-size BorderOnly windows lose both WS_CAPTION and WS_THICKFRAME on Win32,
-            // so both Setup windows must explicitly request DWMWCP_ROUND and extended DWM chrome
-            // without a 1px inner square Border fighting the native Windows 11 rounded border.
+            // Both Setup windows use WindowDecorations.Full + ExtendClientAreaToDecorationsHint with an
+            // empty WindowDecorationsTheme so Win32 preserves WS_CAPTION | WS_SYSMENU (restoring native
+            // Windows 11 DWM minimize/restore/open/close animations and DWMWCP_ROUND corners) without
+            // drawing default caption chrome or a 1px inner square Border fighting the rounded frame.
             Assert.False(setupWindow.CanResize);
-            Assert.Equal(WindowDecorations.BorderOnly, setupWindow.WindowDecorations);
+            Assert.False(setupWindow.CanMaximize);
+            Assert.Equal(WindowDecorations.Full, setupWindow.WindowDecorations);
             Assert.True(setupWindow.ExtendClientAreaToDecorationsHint);
             Assert.Equal(44d, setupWindow.ExtendClientAreaTitleBarHeightHint);
+            AssertEmptyDrawnDecorationsTheme(setupWindow.WindowDecorationsTheme);
             Assert.Equal(
                 Win32Properties.WindowCornerPreference.Round,
                 Win32Properties.GetWindowCornerPreference(setupWindow));
             Border setupRootBorder = Assert.IsType<Border>(setupWindow.Content);
             Assert.Equal(default, setupRootBorder.BorderThickness);
+            Assert.Equal(WindowDecorationsElementRole.User, WindowDecorationProperties.GetElementRole(setupRootBorder));
 
             Assert.False(updateWindow.CanResize);
-            Assert.Equal(WindowDecorations.BorderOnly, updateWindow.WindowDecorations);
+            Assert.False(updateWindow.CanMaximize);
+            Assert.Equal(WindowDecorations.Full, updateWindow.WindowDecorations);
             Assert.True(updateWindow.ExtendClientAreaToDecorationsHint);
             Assert.Equal(40d, updateWindow.ExtendClientAreaTitleBarHeightHint);
+            AssertEmptyDrawnDecorationsTheme(updateWindow.WindowDecorationsTheme);
             Assert.Equal(
                 Win32Properties.WindowCornerPreference.Round,
                 Win32Properties.GetWindowCornerPreference(updateWindow));
             Border updateRootBorder = Assert.IsType<Border>(updateWindow.Content);
             Assert.Equal(default, updateRootBorder.BorderThickness);
+            Assert.Equal(WindowDecorationsElementRole.User, WindowDecorationProperties.GetElementRole(updateRootBorder));
 
             PropertyInfo currentScreenProp = setupVmType.GetProperty("CurrentScreen")!;
             PropertyInfo opModeProp = setupVmType.GetProperty("OperationMode")!;

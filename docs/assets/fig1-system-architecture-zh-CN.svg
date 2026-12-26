@@ -36,7 +36,7 @@
   </defs>
 
   <rect width="1080" height="692" fill="#FFFFFF"/>
-  <text x="40" y="38" class="f h1">图 1  Sandvisor 系统分层架构</text>
+  <text x="40" y="38" class="f h1">Sandvisor 系统分层架构</text>
 
   <!-- Layer 1: User Space -->
   <rect x="40" y="58" width="1000" height="114" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
@@ -52,13 +52,13 @@
   <circle cx="378" cy="124" r="10" fill="#1D1D1F"/><text x="378" y="124" class="f num">2</text>
   <use href="#i-dash" x="398" y="115" width="18" height="18" class="ic" stroke="#6E6E73"/>
   <text x="424" y="119" class="f node">轻量托盘宿主与按需管理界面</text>
-  <text x="424" y="137" class="f meta">Win32 状态浮层、Sandvisor.UI 与软件商店</text>
+  <text x="424" y="137" class="f meta">Win32 浮层、Sandvisor.UI 与行为检查器</text>
 
   <rect x="722" y="94" width="300" height="60" rx="7" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.3"/>
   <circle cx="740" cy="124" r="10" fill="#0071E3"/><text x="740" y="124" class="f num">6</text>
   <use href="#i-window" x="760" y="115" width="18" height="18" class="ic" stroke="#0071E3"/>
   <text x="786" y="119" class="f node">无缝应用窗口进程（RAIL）</text>
-  <text x="786" y="137" class="f meta">独立工作进程、实时 DPI 与 DWM 边框</text>
+  <text x="786" y="137" class="f meta">纯 Win32 STA、动态 DPI 与 DWM 边框</text>
 
   <!-- Vertical Connectors L1 -> L2 -->
   <line x1="201" y1="154" x2="201" y2="210" stroke="#86868B" stroke-width="1.4" marker-end="url(#a-gray)"/>
@@ -76,13 +76,13 @@
   <!-- L2 Top Row -->
   <rect x="58" y="252" width="340" height="38" rx="6" fill="#2C2C2E" stroke="#48484A"/>
   <use href="#i-activity" x="74" y="263" width="16" height="16" class="ic" stroke="#0071E3"/>
-  <text x="98" y="275" class="f node-inv">行为遥测与多组件诊断</text>
-  <text x="386" y="275" class="f meta-inv" text-anchor="end">SQLite 与脱敏导出</text>
+  <text x="98" y="268" class="f node-inv">遥测、活动日志与诊断</text>
+  <text x="98" y="283" class="f meta-inv">SQLite WAL 与离线比对</text>
 
   <rect x="414" y="252" width="342" height="38" rx="6" fill="#2C2C2E" stroke="#48484A"/>
   <use href="#i-package" x="430" y="263" width="16" height="16" class="ic" stroke="#A1A1A6"/>
-  <text x="454" y="275" class="f node-inv">软件商店、显卡缓存与更新</text>
-  <text x="744" y="275" class="f meta-inv" text-anchor="end">WinGet、LUN 1 与暂存</text>
+  <text x="454" y="268" class="f node-inv">软件商店、显卡缓存与更新</text>
+  <text x="454" y="283" class="f meta-inv">WinGet、LUN 1 与暂存</text>
 
   <!-- L2 Bottom Row -->
   <rect x="58" y="300" width="222" height="38" rx="6" fill="#2C2C2E" stroke="#48484A"/>
@@ -112,7 +112,7 @@
   <!-- Layer 3: Windows Virtualization Platform -->
   <rect x="40" y="390" width="1000" height="94" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
   <circle cx="62" cy="412" r="10" fill="#1D1D1F"/><text x="62" y="412" class="f num">4</text>
-  <text x="80" y="416" class="f zone">WINDOWS 虚拟化平台层（系统内置组件，零自定义主机驱动）</text>
+  <text x="80" y="416" class="f zone">WINDOWS 虚拟化平台层（系统内置组件，零自定义宿主机驱动）</text>
 
   <rect x="58" y="428" width="222" height="42" rx="6" fill="#FFFFFF" stroke="#D2D2D7"/>
   <use href="#i-cpu" x="74" y="441" width="16" height="16" class="ic" stroke="#6E6E73"/>
@@ -121,7 +121,7 @@
 
   <rect x="296" y="428" width="222" height="42" rx="6" fill="#FFFFFF" stroke="#D2D2D7"/>
   <use href="#i-drive" x="312" y="441" width="16" height="16" class="ic" stroke="#6E6E73"/>
-  <text x="336" y="447" class="f node">虚拟磁盘服务</text>
+  <text x="336" y="447" class="f node">虚拟磁盘接口</text>
   <text x="336" y="462" class="f meta">LUN 0 系统盘与 LUN 1 驱动盘</text>
 
   <rect x="534" y="428" width="222" height="42" rx="6" fill="#FFFFFF" stroke="#D2D2D7"/>
@@ -153,7 +153,7 @@
   <rect x="58" y="582" width="222" height="56" rx="7" fill="#FFFFFF" stroke="#D2D2D7"/>
   <use href="#i-box" x="74" y="601" width="16" height="16" class="ic" stroke="#6E6E73"/>
   <text x="98" y="605" class="f node">沙盒内应用程序</text>
-  <text x="98" y="622" class="f meta">作业对象追踪与内核驱动</text>
+  <text x="98" y="622" class="f meta">作业对象、驱动与按需 API 钩子</text>
 
   <rect x="296" y="582" width="222" height="56" rx="7" fill="#FFFFFF" stroke="#D2D2D7"/>
   <use href="#i-folder" x="312" y="601" width="16" height="16" class="ic" stroke="#6E6E73"/>
@@ -168,7 +168,7 @@
   <rect x="772" y="582" width="250" height="56" rx="7" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.2"/>
   <use href="#i-cable" x="790" y="601" width="16" height="16" class="ic" stroke="#0071E3"/>
   <text x="814" y="605" class="f node">沙盒代理服务</text>
-  <text x="814" y="622" class="f meta">SVA1、ETW、无头、GUI 与 VPN</text>
+  <text x="814" y="622" class="f meta">SVA1、ETW、C17 钩子、执行与 VPN</text>
 
   <!-- Guest internal bridge -->
   <line x1="756" y1="610" x2="770" y2="610" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)" marker-start="url(#a-blue)"/>

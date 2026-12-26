@@ -79,7 +79,7 @@ static uint32_t g_unwind_count = 0u;
 #endif
 
 static SvTrampolineSlab g_slabs[kSvMaxSlabs];
-static uint32_t g_slab_count = 0u;
+static volatile uint32_t g_slab_count = 0u;
 static uint32_t g_lazy_slab_count = 0u;
 static bool g_initial_phase_complete = false;
 
@@ -89,8 +89,20 @@ static SvPendingPatch g_pending[kSvMaxPendingBatch];
 static uint32_t g_pending_count = 0u;
 static bool g_in_batch = false;
 static volatile uint32_t g_engine_lock = 0u;
+static volatile uint32_t g_late_attach_mode = 0u;
 static ZydisDecoder g_decoder;
 static bool g_decoder_ready = false;
+
+_Use_decl_annotations_ void SvTrampolineSetLateAttachMode(bool late_attach) {
+  SvAtomicStoreU32(&g_late_attach_mode, late_attach ? 1u : 0u);
+}
+
+static LONG PatchMemoryExceptionFilter(_In_ DWORD exception_code) {
+  return (exception_code == EXCEPTION_ACCESS_VIOLATION ||
+          exception_code == EXCEPTION_IN_PAGE_ERROR)
+             ? EXCEPTION_EXECUTE_HANDLER
+             : EXCEPTION_CONTINUE_SEARCH;
+}
 
 static void LockEngine(void) {
   while (SvAtomicCompareExchangeU32(&g_engine_lock, 1u, 0u) != 0u) {
@@ -244,7 +256,8 @@ static void RegisterPendingCfgTargetsLocked(void) {
 #if defined(_M_AMD64)
 static uint32_t TryAllocateNearSlabX64(_In_ uintptr_t target_va, _In_ size_t slab_size,
                                        _In_ bool is_lazy) {
-  if (g_slab_count >= kSvMaxSlabs || (is_lazy && g_lazy_slab_count >= kSvMaxLazySlabs)) {
+  const uint32_t idx = SvAtomicLoadU32(&g_slab_count);
+  if (idx >= kSvMaxSlabs || (is_lazy && g_lazy_slab_count >= kSvMaxLazySlabs)) {
     return kSvMaxSlabs;
   }
 
@@ -319,20 +332,22 @@ static uint32_t TryAllocateNearSlabX64(_In_ uintptr_t target_va, _In_ size_t sla
     return kSvMaxSlabs;
   }
 
-  const uint32_t idx = g_slab_count++;
-  if (is_lazy) {
-    ++g_lazy_slab_count;
-  }
   g_slabs[idx].base = (uint8_t*)alloc_base;
   g_slabs[idx].size = alloc_size;
   g_slabs[idx].used = 0u;
   g_slabs[idx].frozen_rx = false;
+  if (is_lazy) {
+    ++g_lazy_slab_count;
+  }
+  SvAtomicMemoryBarrier();
+  SvAtomicStoreU32(&g_slab_count, idx + 1u);
   return idx;
 }
 #endif
 
 static uint32_t AllocateAnySlab(_In_ size_t slab_size, _In_ bool is_lazy) {
-  if (g_slab_count >= kSvMaxSlabs || (is_lazy && g_lazy_slab_count >= kSvMaxLazySlabs)) {
+  const uint32_t idx = SvAtomicLoadU32(&g_slab_count);
+  if (idx >= kSvMaxSlabs || (is_lazy && g_lazy_slab_count >= kSvMaxLazySlabs)) {
     return kSvMaxSlabs;
   }
   uint32_t reent_slot = 0u;
@@ -348,14 +363,15 @@ static uint32_t AllocateAnySlab(_In_ size_t slab_size, _In_ bool is_lazy) {
     return kSvMaxSlabs;
   }
 
-  const uint32_t idx = g_slab_count++;
-  if (is_lazy) {
-    ++g_lazy_slab_count;
-  }
   g_slabs[idx].base = (uint8_t*)alloc_base;
   g_slabs[idx].size = alloc_size;
   g_slabs[idx].used = 0u;
   g_slabs[idx].frozen_rx = false;
+  if (is_lazy) {
+    ++g_lazy_slab_count;
+  }
+  SvAtomicMemoryBarrier();
+  SvAtomicStoreU32(&g_slab_count, idx + 1u);
   return idx;
 }
 
@@ -371,7 +387,8 @@ static uint32_t FindOrCreateWritableSlabForTarget(_In_ uintptr_t target_va,
 #endif
 
   // Only reuse slabs that have NOT been frozen RX yet (strict one-way W^X).
-  for (uint32_t i = 0u; i < g_slab_count; ++i) {
+  const uint32_t slab_count = SvAtomicLoadU32(&g_slab_count);
+  for (uint32_t i = 0u; i < slab_count; ++i) {
     SvTrampolineSlab* slab = &g_slabs[i];
     if (slab->frozen_rx) {
       continue;
@@ -694,6 +711,14 @@ static NTSTATUS ApplyPatchInWritablePage(_In_ const SvPendingPatch* p) {
   return STATUS_NOT_SUPPORTED;
 }
 
+static NTSTATUS ApplyPatchInWritablePageSafe(_In_ const SvPendingPatch* p) {
+  __try {
+    return ApplyPatchInWritablePage(p);
+  } __except (PatchMemoryExceptionFilter(GetExceptionCode())) {
+    return STATUS_ACCESS_VIOLATION;
+  }
+}
+
 static NTSTATUS ApplyCrossPagePatch(_In_ const SvPendingPatch* p) {
   const uintptr_t page1_va = (uintptr_t)p->patch_addr & ~(uintptr_t)0xFFFu;
   const uintptr_t page2_va = page1_va + 0x1000u;
@@ -724,7 +749,7 @@ static NTSTATUS ApplyCrossPagePatch(_In_ const SvPendingPatch* p) {
     return st;
   }
 
-  st = ApplyPatchInWritablePage(p);
+  st = ApplyPatchInWritablePageSafe(p);
 
   ULONG ignored_prot = 0u;
   prot_base2 = (PVOID)page2_va;
@@ -796,7 +821,8 @@ static NTSTATUS CommitPendingPatchesLocked(void) {
   NTSTATUS overall_status = STATUS_SUCCESS;
 
   // Step 1: Freeze every used RW slab one-way RW -> RX (permanently immutable!).
-  for (uint32_t s = 0u; s < g_slab_count; ++s) {
+  const uint32_t slab_count = SvAtomicLoadU32(&g_slab_count);
+  for (uint32_t s = 0u; s < slab_count; ++s) {
     if (!g_slabs[s].frozen_rx && g_slabs[s].used > 0u) {
       NTSTATUS st = FreezeSlabExecutable(&g_slabs[s]);
       if (!NT_SUCCESS(st)) {
@@ -892,7 +918,7 @@ static NTSTATUS CommitPendingPatchesLocked(void) {
     NTSTATUS run_results[kSvMaxPendingBatch];
     const uint32_t run_len = run_end - cursor;
     for (uint32_t r = 0u; r < run_len; ++r) {
-      run_results[r] = ApplyPatchInWritablePage(&g_pending[order[cursor + r]]);
+      run_results[r] = ApplyPatchInWritablePageSafe(&g_pending[order[cursor + r]]);
     }
 
     ULONG ignored_prot = 0u;
@@ -1263,6 +1289,21 @@ _Use_decl_annotations_ NTSTATUS SvTrampolineInstall(const char* name, void* modu
     }
 
     const uint32_t required_stolen_len = use_hotpatch_new ? 2u : patch_len;
+
+    // Under Late-Attach (NtCreateThreadEx without thread suspension), require the entire
+    // overwritten patch window to fit within a single instruction so peer threads concurrently
+    // executing in already-loaded modules can never resume mid-instruction.
+    if (SvAtomicLoadU32(&g_late_attach_mode) != 0u) {
+      ZydisDecodedInstruction first_insn;
+      const size_t avail = sizeof(prologue) - (size_t)ssn_prefix_len;
+      if (!ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(
+              &g_decoder, NULL, prologue + ssn_prefix_len, avail, &first_insn)) ||
+          first_insn.length < required_stolen_len) {
+        UnlockEngine();
+        return STATUS_NOT_SUPPORTED;
+      }
+    }
+
     const NTSTATUS dec_st = DecodeAndRelocatePrologue(
         prologue, ssn_prefix_len, (uint64_t)(uintptr_t)patch_addr, required_stolen_len, tramp_ptr,
         tramp_cap, &tramp_len, &stolen_len, &has_relocated_call);
@@ -1508,4 +1549,48 @@ uint32_t SvTrampolineGetInstalledCount(void) {
     }
   }
   return active;
+}
+
+static bool SlabRangeOverlapsPageRounded(_In_ uintptr_t req_start, _In_ size_t req_size,
+                                         _In_ uintptr_t slab_start, _In_ uintptr_t slab_end) {
+  if (req_start == 0u || slab_start == 0u || slab_end <= slab_start) {
+    return false;
+  }
+  if (req_size == 0u) {
+    return req_start >= slab_start && req_start < slab_end;
+  }
+  const uintptr_t page_mask = ~(uintptr_t)0xFFFu;
+  const uintptr_t req_first = req_start & page_mask;
+  const uintptr_t max_addr = ~(uintptr_t)0u;
+  uintptr_t req_last_page = max_addr & page_mask;
+  if ((req_size - 1u) <= (max_addr - req_start)) {
+    req_last_page = (req_start + (req_size - 1u)) & page_mask;
+  }
+  const uintptr_t req_last = req_last_page | (uintptr_t)0xFFFu;
+  const uintptr_t slab_first = slab_start & page_mask;
+  const uintptr_t slab_last = ((slab_end - 1u) & page_mask) | (uintptr_t)0xFFFu;
+  return req_first <= slab_last && slab_first <= req_last;
+}
+
+_Use_decl_annotations_ bool SvTrampolineOverlapsAnySlab(uintptr_t req_start, size_t req_size) {
+  if (req_start == 0u) {
+    return false;
+  }
+  const uint32_t count = SvAtomicLoadU32(&g_slab_count);
+  const uint32_t limit = (count <= kSvMaxSlabs) ? count : (uint32_t)kSvMaxSlabs;
+  for (uint32_t i = 0u; i < limit; ++i) {
+    const uintptr_t slab_base = (uintptr_t)g_slabs[i].base;
+    const size_t slab_size = g_slabs[i].size;
+    if (slab_base == 0u || slab_size == 0u) {
+      continue;
+    }
+    const uintptr_t slab_end = slab_base + (uintptr_t)slab_size;
+    if (slab_end <= slab_base) {
+      continue;
+    }
+    if (SlabRangeOverlapsPageRounded(req_start, req_size, slab_base, slab_end)) {
+      return true;
+    }
+  }
+  return false;
 }

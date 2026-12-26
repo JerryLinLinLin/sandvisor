@@ -13,7 +13,7 @@
         MinWidth="820"
         MinHeight="560"
         WindowStartupLocation="CenterScreen"
-        WindowDecorations="BorderOnly"
+        WindowDecorations="Full"
         ExtendClientAreaToDecorationsHint="True"
         ExtendClientAreaTitleBarHeightHint="48"
         TransparencyLevelHint="Mica"
@@ -21,7 +21,20 @@
         TransparencyBackgroundFallback="{DynamicResource RailBgBrush}"
         Classes.NoAnimations="{Binding !EnableAnimations}">
 
-  <Panel>
+  <Window.WindowDecorationsTheme>
+    <ControlTheme TargetType="WindowDrawnDecorations">
+      <Setter Property="DefaultTitleBarHeight" Value="0" />
+      <Setter Property="DefaultFrameThickness" Value="0" />
+      <Setter Property="DefaultShadowThickness" Value="0" />
+      <Setter Property="Template">
+        <WindowDrawnDecorationsTemplate>
+          <WindowDrawnDecorationsContent />
+        </WindowDrawnDecorationsTemplate>
+      </Setter>
+    </ControlTheme>
+  </Window.WindowDecorationsTheme>
+
+  <Panel WindowDecorationProperties.ElementRole="User">
     <!-- MAIN WORKSPACE SHELL (Hidden During Full-Canvas First-Run Onboarding) -->
     <Grid ColumnDefinitions="Auto,*" IsVisible="{Binding IsWorkspaceVisible}">
       <!-- LEFT SIDEBAR RAIL (204px expanded, 58px collapsed — Windows 11 Mica backdrop) -->
@@ -178,6 +191,7 @@
                 Background="{DynamicResource MainBgBrush}"
                 BorderBrush="{DynamicResource LineBrush}"
                 BorderThickness="0,0,0,1"
+                WindowDecorationProperties.ElementRole="TitleBar"
                 PointerPressed="OnTopBarPointerPressed"
                 DoubleTapped="OnTopBarDoubleTapped">
           <Grid ColumnDefinitions="*,Auto">
@@ -192,7 +206,8 @@
             <StackPanel Grid.Column="1"
                         Orientation="Horizontal"
                         Spacing="4"
-                        VerticalAlignment="Center">
+                        VerticalAlignment="Center"
+                        WindowDecorationProperties.ElementRole="User">
               <!-- ADAPTIVE TOP-BAR STATUS TRIGGER (Proposal C: Icon-Only When Idle, Compact Pill When Busy/Warning/Offline) -->
               <Panel x:Name="TopBarStatusTriggerHost" VerticalAlignment="Center">
                 <!-- Idle / Disabled / Update Available (Blue Dot): Silent 30x30 Outline Activity Icon + Corner Status Dot Badge -->
@@ -666,7 +681,7 @@
       <ContentControl x:Name="TemplateSoftwareModalHost"
                       HorizontalAlignment="Stretch"
                       VerticalAlignment="Stretch"
-                      MaxWidth="920"
+                      MaxWidth="1000"
                       MaxHeight="660" />
     </Border>
 

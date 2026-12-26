@@ -297,6 +297,21 @@ internal static unsafe partial class HookNative
         nint apcArg2,
         nint apcArg3);
 
+    [LibraryImport("ntdll.dll", EntryPoint = "NtCreateThreadEx")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial int NtCreateThreadEx(
+        out nint threadHandle,
+        uint desiredAccess,
+        nint objectAttributes,
+        nint processHandle,
+        nint startRoutine,
+        nint argument,
+        uint createFlags,
+        nuint zeroBits,
+        nuint stackSize,
+        nuint maximumStackSize,
+        nint attributeList);
+
     [LibraryImport("ntdll.dll", EntryPoint = "RtlQueueApcWow64Thread")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial int RtlQueueApcWow64Thread(

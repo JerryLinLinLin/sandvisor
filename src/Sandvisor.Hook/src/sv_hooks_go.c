@@ -393,7 +393,7 @@ __declspec(noinline) static void HandleGoTlsWrite(_In_ const SvGoRegSnapshot* re
   if (preview_ptr != NULL && SvAtomicCompareExchangeU32(&g_go_tls_signal_emitted, 1u, 0u) == 0u) {
     (void)SvRingPublishSecuritySignal(kSvSignalGoTlsCaptured, kSvSeverityMedium, 55u,
                                       caller->trust_tier, caller->caller_rva, (uint64_t)total_len,
-                                      "Go crypto/tls plaintext write captured", 38u);
+                                      NULL, 0u);
   }
 }
 

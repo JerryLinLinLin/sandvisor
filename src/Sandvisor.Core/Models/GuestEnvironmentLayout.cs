@@ -445,6 +445,35 @@ public sealed record GuestEnvironmentLayout(
 public static class GuestEnvironmentLayoutGenerator
 {
     private const string ComputerNameAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ0123456789";
+    private const string HookStagingParentRoot = @"C:\ProgramData\Microsoft\Windows";
+    private const string LegacyHookStagingDirectory = @"C:\ProgramData\Microsoft\Windows\SysCacheHook";
+
+    private static readonly string[] s_hookStagingFolderPrefixes =
+    [
+        "DispCache",
+        "AppCompatRt",
+        "SysDispRt",
+        "UiBrokerRt",
+        "WinEvtRt",
+    ];
+
+    private static readonly string[] s_hookX64Stems =
+    [
+        "ntdisprt",
+        "wdispcore",
+        "sesscrt",
+        "evtsyncrt",
+        "dxcompcore",
+    ];
+
+    private static readonly string[] s_hookX86Stems =
+    [
+        "wowdisp",
+        "wdispx86",
+        "sesscrt32",
+        "evtsync32",
+        "dxcompx86",
+    ];
 
     private static readonly string[] s_agentParentRoots =
     [
@@ -591,9 +620,79 @@ public static class GuestEnvironmentLayoutGenerator
             GuestComputerName: computerName);
     }
 
+    public static string GenerateHookStagingDirectory()
+    {
+        string folderName = $"{PickRandom(s_hookStagingFolderPrefixes)}_{RandomHex(8)}";
+        return Path.Combine(HookStagingParentRoot, folderName);
+    }
+
+    public static bool IsValidHookStagingDirectory(string? candidatePath) =>
+        TryNormalizeHookStagingDirectory(candidatePath, out _);
+
+    public static bool TryNormalizeHookStagingDirectory(string? candidatePath, out string normalizedPath)
+    {
+        normalizedPath = string.Empty;
+        if (string.IsNullOrWhiteSpace(candidatePath))
+        {
+            return false;
+        }
+
+        string trimmed = candidatePath.Trim().Trim('"').Replace('/', '\\').TrimEnd('\\');
+        string expectedPrefix = HookStagingParentRoot + @"\";
+        if (!trimmed.StartsWith(expectedPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string leaf = trimmed[expectedPrefix.Length..];
+        if (leaf.Length == 0
+            || leaf.Contains('\\', StringComparison.Ordinal)
+            || leaf.Contains(':', StringComparison.Ordinal)
+            || leaf.Contains("..", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        int underscoreIndex = leaf.LastIndexOf('_');
+        if (underscoreIndex <= 0 || underscoreIndex > 32 || leaf.Length - underscoreIndex - 1 != 8)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < underscoreIndex; i++)
+        {
+            if (!char.IsAsciiLetterOrDigit(leaf[i]))
+            {
+                return false;
+            }
+        }
+
+        for (int i = underscoreIndex + 1; i < leaf.Length; i++)
+        {
+            if (!char.IsAsciiHexDigit(leaf[i]))
+            {
+                return false;
+            }
+        }
+
+        normalizedPath = HookStagingParentRoot + @"\" + leaf;
+        return true;
+    }
+
+    public static (string X64FileName, string X86FileName) DeriveHookFileNames(string? stagingDirectory)
+    {
+        string token = TryExtractHookStagingHexToken(stagingDirectory) ?? RandomHex(8);
+        byte[] tokenBytes = Convert.FromHexString(token);
+
+        string x64Stem = s_hookX64Stems[tokenBytes[0] % s_hookX64Stems.Length];
+        string x86Stem = s_hookX86Stems[tokenBytes[1] % s_hookX86Stems.Length];
+        return ($"{x64Stem}_{token[..4]}.dll", $"{x86Stem}_{token[4..8]}.dll");
+    }
+
     public static IReadOnlyList<string> GetGuestInfrastructureExclusionPrefixes(
         SoftwareTemplateRecord? template,
-        BaseImageRecord? baseImage = null)
+        BaseImageRecord? baseImage = null,
+        string? hookStagingDirectory = null)
     {
         List<string> prefixes = [];
 
@@ -654,6 +753,9 @@ public static class GuestEnvironmentLayoutGenerator
             TryAddDirectoryPrefix(baseImage.GuestWinFspInstallDirectory, isFilePath: false);
         }
 
+        TryAddDirectoryPrefix(hookStagingDirectory, isFilePath: false);
+        TryAddDirectoryPrefix(LegacyHookStagingDirectory, isFilePath: false);
+
         return prefixes;
     }
 
@@ -675,6 +777,34 @@ public static class GuestEnvironmentLayoutGenerator
         }
 
         return trimmed.TrimEnd('\\');
+    }
+
+    private static string? TryExtractHookStagingHexToken(string? stagingDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(stagingDirectory))
+        {
+            return null;
+        }
+
+        string trimmed = stagingDirectory.Trim().Trim('"').Replace('/', '\\').TrimEnd('\\');
+        int lastSep = trimmed.LastIndexOf('\\');
+        ReadOnlySpan<char> leaf = lastSep >= 0 ? trimmed.AsSpan(lastSep + 1) : trimmed.AsSpan();
+        int underscoreIndex = leaf.LastIndexOf('_');
+        if (underscoreIndex < 0 || leaf.Length - underscoreIndex - 1 != 8)
+        {
+            return null;
+        }
+
+        ReadOnlySpan<char> tokenSpan = leaf[(underscoreIndex + 1)..];
+        for (int i = 0; i < tokenSpan.Length; i++)
+        {
+            if (!char.IsAsciiHexDigit(tokenSpan[i]))
+            {
+                return null;
+            }
+        }
+
+        return tokenSpan.ToString().ToLowerInvariant();
     }
 
     private static T PickRandom<T>(T[] items) =>

@@ -131,6 +131,15 @@ static inline void SvAtomicStorePtr(_Out_ void* volatile* ptr, _In_opt_ void* va
 #endif
 }
 
+static inline void* SvAtomicExchangePtr(_Inout_ void* volatile* ptr, _In_opt_ void* value) {
+#if defined(_M_AMD64)
+  return (void*)(uintptr_t)_InterlockedExchange64((volatile LONG64*)ptr,
+                                                  (LONG64)(uintptr_t)value);
+#else
+  return (void*)(uintptr_t)_InterlockedExchange((volatile LONG*)ptr, (LONG)(uintptr_t)value);
+#endif
+}
+
 static inline void* SvAtomicCompareExchangePtr(_Inout_ void* volatile* ptr, _In_opt_ void* desired,
                                                _In_opt_ void* expected) {
 #if defined(_M_AMD64)

@@ -86,7 +86,8 @@ internal sealed partial class SandboxExecCoordinator
                 string? callerUserProfile = ProcessTokenHelper.TryResolveCallerUserProfileDirectory(caller);
                 IReadOnlyList<string> excludedPrefixes = GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(
                     session.Template,
-                    session.BaseImage);
+                    session.BaseImage,
+                    session.HookStagingDirectory);
 
                 return direction == CopyDirections.ToSandbox
                     ? await CopyHostToSandboxAsync(

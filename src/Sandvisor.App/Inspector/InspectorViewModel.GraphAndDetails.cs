@@ -56,7 +56,8 @@ public sealed partial class InspectorViewModel
         HashSet<string> includedIds = new(StringComparer.Ordinal);
         Dictionary<int, string> procNodeIdByPid = [];
         Dictionary<int, TelemetryProcessRecord> preferredProcByPid = [];
-        Dictionary<ulong, string> procNodeIdByStartKey = [];
+        Dictionary<(int BootSeq, ulong StartKey), string> procNodeIdByStartKey = [];
+        Dictionary<(int BootSeq, int Pid), List<(string Key, TelemetryProcessRecord Record)>> procCandidatesByBootPid = [];
         string? fallbackRootId = null;
 
         // 1. Processes
@@ -66,6 +67,7 @@ public sealed partial class InspectorViewModel
             for (int i = 0; i < maxProcs; i++)
             {
                 TelemetryProcessRecord proc = _summary.GraphProcesses[i];
+                int bootSeq = Math.Max(1, proc.BootSeq);
                 string id = GetProcessItemKey(proc);
                 if (!includedIds.Add(id))
                 {
@@ -82,7 +84,19 @@ public sealed partial class InspectorViewModel
 
                 if (proc.ProcessStartKey != 0)
                 {
-                    procNodeIdByStartKey[proc.ProcessStartKey] = id;
+                    procNodeIdByStartKey[(bootSeq, proc.ProcessStartKey)] = id;
+                }
+
+                if (proc.ProcessId > 0)
+                {
+                    var bootPidKey = (bootSeq, proc.ProcessId);
+                    if (!procCandidatesByBootPid.TryGetValue(bootPidKey, out List<(string Key, TelemetryProcessRecord Record)>? bootPidList))
+                    {
+                        bootPidList = [];
+                        procCandidatesByBootPid[bootPidKey] = bootPidList;
+                    }
+
+                    bootPidList.Add((id, proc));
                 }
 
                 if (fallbackRootId is null || proc.IsTrackedRoot)
@@ -96,7 +110,8 @@ public sealed partial class InspectorViewModel
 
                 bool isWarnCreation =
                     string.Equals(proc.CreationMethod, "Wmi", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(proc.CreationMethod, "ScheduledTask", StringComparison.OrdinalIgnoreCase);
+                    || string.Equals(proc.CreationMethod, "ScheduledTask", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(proc.CreationMethod, "PersistenceScheduledTask", StringComparison.OrdinalIgnoreCase);
 
                 IReadOnlyList<TelemetrySecuritySignal> procSignals = GetSignalsForProcess(proc);
                 int alertSignalCount = 0;
@@ -141,6 +156,7 @@ public sealed partial class InspectorViewModel
             for (int i = 0; i < maxProcs; i++)
             {
                 TelemetryProcessRecord proc = _summary.GraphProcesses[i];
+                int bootSeq = Math.Max(1, proc.BootSeq);
                 string childNodeId = GetProcessItemKey(proc);
                 if (!includedIds.Contains(childNodeId))
                 {
@@ -150,15 +166,15 @@ public sealed partial class InspectorViewModel
                 string? parentNodeId = null;
                 if (proc.ParentProcessStartKey != 0
                     && proc.ParentProcessStartKey != proc.ProcessStartKey
-                    && procNodeIdByStartKey.TryGetValue(proc.ParentProcessStartKey, out string? pskParent))
+                    && procNodeIdByStartKey.TryGetValue((bootSeq, proc.ParentProcessStartKey), out string? pskParent))
                 {
                     parentNodeId = pskParent;
                 }
                 else if (proc.ParentProcessId > 0
                     && proc.ParentProcessId != proc.ProcessId
-                    && procNodeIdByPid.TryGetValue(proc.ParentProcessId, out string? pidParent))
+                    && procCandidatesByBootPid.TryGetValue((bootSeq, proc.ParentProcessId), out List<(string Key, TelemetryProcessRecord Record)>? bootPidCandidates))
                 {
-                    parentNodeId = pidParent;
+                    parentNodeId = SelectBestSameBootParentKey(bootPidCandidates, childNodeId, proc.StartedAtUtc);
                 }
 
                 if (parentNodeId is not null && !string.Equals(parentNodeId, childNodeId, StringComparison.Ordinal))

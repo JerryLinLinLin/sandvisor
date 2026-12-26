@@ -46,6 +46,12 @@ uint32_t SvRingGetRateCapPerSec(void);
 // Returns ControlPage->hook_group_disable_mask (0 if not initialized).
 uint64_t SvRingGetHookGroupDisableMask(void);
 
+// Returns mapped [start, end) range of ControlPage (0, 0 if not initialized).
+void SvRingGetControlPageRange(_Out_ uintptr_t* start, _Out_ uintptr_t* end);
+
+// Returns mapped [start, end) range of DataRing header + payload (0, 0 if not initialized).
+void SvRingGetDataRingRange(_Out_ uintptr_t* start, _Out_ uintptr_t* end);
+
 // Publishes an API event into the MPSC ring without blocking.
 // Increments dropped_events and returns false if the ring is full or inactive.
 bool SvRingPublishEvent(_In_ SvApiId api_id, _In_ SvApiCategory category, _In_ uint16_t event_flags,

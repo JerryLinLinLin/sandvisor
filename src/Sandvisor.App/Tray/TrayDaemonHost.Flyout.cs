@@ -188,7 +188,9 @@ internal sealed partial class TrayDaemonHost
                 settings.UiTheme,
                 settings.UiLanguage,
                 DiagnosticLogPaths.IsDebugLogLevel(settings.LogLevel),
-                settings.ProcessExitGracePeriodSeconds);
+                settings.ProcessExitGracePeriodSeconds,
+                settings.EnableSidebarMica,
+                settings.EnableAnimations);
         }
 
         UpdateCachedServiceSnapshot(
@@ -196,7 +198,8 @@ internal sealed partial class TrayDaemonHost
             state: response.State,
             running: response.RunningSandboxes,
             standby: response.StandbyStatus,
-            hostEnvironmentReady: response.IsHostEnvironmentReady);
+            hostEnvironmentReady: response.IsHostEnvironmentReady,
+            hostGpus: response.HostGpus);
 
         int runningCount = response.RunningSandboxes?.Count ?? 0;
         Volatile.Write(ref _lastKnownRunningCount, runningCount);
@@ -209,10 +212,12 @@ internal sealed partial class TrayDaemonHost
         SandvisorStateDocument? state,
         IReadOnlyList<RunningSandboxInfo>? running,
         WarmStandbyStatus? standby,
-        bool hostEnvironmentReady = true)
+        bool hostEnvironmentReady = true,
+        IReadOnlyList<HostGpuDeviceInfo>? hostGpus = null)
     {
         lock (_flyoutStateLock)
         {
+            _hasServiceSnapshot = true;
             _lastKnownServiceConnected = connected;
             if (connected)
             {
@@ -224,6 +229,10 @@ internal sealed partial class TrayDaemonHost
 
                 _lastKnownRunningSandboxes = running ?? [];
                 _lastKnownStandbyStatus = standby;
+                if (hostGpus is not null)
+                {
+                    _lastKnownHostGpus = hostGpus;
+                }
             }
             else
             {
@@ -250,6 +259,60 @@ internal sealed partial class TrayDaemonHost
         });
     }
 
+    private TrayUiStartupSnapshot BuildStartupSnapshot()
+    {
+        TrayUiWindowState? windowState;
+        string? uiTheme;
+        string? uiLanguage;
+        bool? enableSidebarMica;
+        bool? enableAnimations;
+        bool hasServiceSnapshot;
+        bool serviceConnected;
+        bool hostEnvironmentReady;
+        SandvisorStateDocument? cachedState;
+        IReadOnlyList<RunningSandboxInfo> cachedRunning;
+        WarmStandbyStatus? cachedStandby;
+        IReadOnlyList<HostGpuDeviceInfo> cachedHostGpus;
+
+        lock (_flyoutStateLock)
+        {
+            windowState = _savedWindowState;
+            uiTheme = _currentUiTheme;
+            uiLanguage = _currentUiLanguage;
+            enableSidebarMica = _enableSidebarMica;
+            enableAnimations = _enableAnimations;
+            hasServiceSnapshot = _hasServiceSnapshot;
+            serviceConnected = _lastKnownServiceConnected;
+            hostEnvironmentReady = _lastKnownHostEnvironmentReady;
+            cachedState = _lastKnownState;
+            cachedRunning = _lastKnownRunningSandboxes;
+            cachedStandby = _lastKnownStandbyStatus;
+            cachedHostGpus = _lastKnownHostGpus;
+        }
+
+        Dictionary<string, int> trackedWindowCounts = _railController.GetTrackedWindowCountsSnapshot();
+        (Dictionary<string, int> workerPidsBySandbox, long workerPidsVersion) = CaptureWorkerProcessIdsSnapshot();
+        UpdateStateSnapshot updateState = _updateCoordinator.CurrentSnapshot;
+
+        return new TrayUiStartupSnapshot(
+            WindowState: windowState,
+            UiTheme: uiTheme,
+            UiLanguage: uiLanguage,
+            EnableSidebarMica: enableSidebarMica,
+            EnableAnimations: enableAnimations,
+            TrackedWindowCounts: trackedWindowCounts,
+            WorkerProcessIdsBySandbox: workerPidsBySandbox,
+            WorkerProcessIdsVersion: workerPidsVersion,
+            UpdateState: updateState,
+            HasServiceSnapshot: hasServiceSnapshot,
+            ServiceConnected: serviceConnected,
+            HostEnvironmentReady: hostEnvironmentReady,
+            CachedState: cachedState,
+            CachedRunningSandboxes: cachedRunning,
+            CachedStandbyStatus: cachedStandby,
+            CachedHostGpus: cachedHostGpus);
+    }
+
     private TrayFlyoutSnapshot BuildFlyoutSnapshot()
     {
         bool connected;
@@ -260,7 +323,8 @@ internal sealed partial class TrayDaemonHost
 
         lock (_flyoutStateLock)
         {
-            connected = _lastKnownServiceConnected;
+            // Keep the tray flyout optimistic until the first live status probe resolves.
+            connected = !_hasServiceSnapshot || _lastKnownServiceConnected;
             hostEnvironmentReady = _lastKnownHostEnvironmentReady;
             state = _lastKnownState;
             running = _lastKnownRunningSandboxes;
@@ -630,12 +694,21 @@ internal sealed partial class TrayDaemonHost
                 return;
             }
 
+            ApplyPreferences(
+                state.Settings.UiTheme,
+                state.Settings.UiLanguage,
+                DiagnosticLogPaths.IsDebugLogLevel(state.Settings.LogLevel),
+                state.Settings.ProcessExitGracePeriodSeconds,
+                state.Settings.EnableSidebarMica,
+                state.Settings.EnableAnimations);
+
             UpdateCachedServiceSnapshot(
                 connected: true,
                 state: state,
                 running: statusResp.RunningSandboxes,
                 standby: statusResp.StandbyStatus,
-                hostEnvironmentReady: statusResp.IsHostEnvironmentReady);
+                hostEnvironmentReady: statusResp.IsHostEnvironmentReady,
+                hostGpus: statusResp.HostGpus);
 
             if (!statusResp.IsHostEnvironmentReady
                 || (state.BaseImages.Count == 0 && !state.Settings.OnboardingCompleted)

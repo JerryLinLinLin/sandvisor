@@ -651,10 +651,12 @@ public sealed partial class InspectorProcessRow : ObservableObject
 
     public bool IsProvenanceWarn =>
         string.Equals(Record.CreationMethod, "Wmi", StringComparison.OrdinalIgnoreCase)
-        || string.Equals(Record.CreationMethod, "ScheduledTask", StringComparison.OrdinalIgnoreCase);
+        || string.Equals(Record.CreationMethod, "ScheduledTask", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(Record.CreationMethod, "PersistenceScheduledTask", StringComparison.OrdinalIgnoreCase);
 
     public bool IsProvenanceInfo =>
-        string.Equals(Record.CreationMethod, "Service", StringComparison.OrdinalIgnoreCase);
+        string.Equals(Record.CreationMethod, "Service", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(Record.CreationMethod, "PersistenceService", StringComparison.OrdinalIgnoreCase);
 
     public string ProvenanceTooltip => !HasProvenance
         ? string.Empty

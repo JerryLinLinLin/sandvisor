@@ -1,5 +1,4 @@
 using System.Runtime.InteropServices;
-using System.Text;
 using Microsoft.Extensions.Logging;
 using Sandvisor.Core.Interop;
 
@@ -259,6 +258,55 @@ internal sealed unsafe class ApiHookInjector
             return new HookInjectionResult(HookInjectionStatus.Skipped, null, "InvalidOrSelfTarget");
         }
 
+        return InjectProcessCore(
+            pid,
+            processHandle,
+            threadHandle,
+            useRemoteThread: false,
+            enabledCategoriesMask,
+            isRootProcess,
+            activeSessionCount);
+    }
+
+    public HookInjectionResult TryAttachRunningProcess(
+        int pid,
+        nint processHandle,
+        uint enabledCategoriesMask = HookAbiConstants.CategoryMaskAll,
+        bool isRootProcess = false,
+        int activeSessionCount = 0)
+    {
+        if (pid <= 4
+            || pid == Environment.ProcessId
+            || processHandle == nint.Zero)
+        {
+            return new HookInjectionResult(HookInjectionStatus.Skipped, null, "InvalidOrSelfTarget");
+        }
+
+        if (!HookNative.GetExitCodeProcess(processHandle, out uint exitCode)
+            || exitCode != HookNative.StillActiveExitCode)
+        {
+            return new HookInjectionResult(HookInjectionStatus.Skipped, null, "ProcessNotAlive");
+        }
+
+        return InjectProcessCore(
+            pid,
+            processHandle,
+            threadHandle: nint.Zero,
+            useRemoteThread: true,
+            enabledCategoriesMask,
+            isRootProcess,
+            activeSessionCount);
+    }
+
+    private HookInjectionResult InjectProcessCore(
+        int pid,
+        nint processHandle,
+        nint threadHandle,
+        bool useRemoteThread,
+        uint enabledCategoriesMask,
+        bool isRootProcess,
+        int activeSessionCount)
+    {
         if (ShouldFailOpenSkip(processHandle, out string skipReason))
         {
             if (_logger is not null)
@@ -270,6 +318,11 @@ internal sealed unsafe class ApiHookInjector
         }
 
         bool isWow64 = IsTargetWow64(processHandle);
+        if (useRemoteThread && !IsTargetProcessLoaderInitialized(processHandle, isWow64))
+        {
+            return new HookInjectionResult(HookInjectionStatus.Skipped, null, "ProcessNotYetInitialized");
+        }
+
         if (!_stager.TryGetHookDllPath(isWow64, out string dllPath))
         {
             return new HookInjectionResult(
@@ -290,12 +343,15 @@ internal sealed unsafe class ApiHookInjector
 
         // 1. Allocate remote W^X bootstrap stub (RW -> write -> RX) FIRST so ACG or memory policy
         //    restrictions fail open cleanly before creating sections or handles.
+        //    For 32-bit WoW64 targets, constrain allocations below 2 GiB (0x7FFF_FFFF bitmask)
+        //    so 64-bit -> 32-bit pointer truncation can never fault the target.
+        nuint allocZeroBits = isWow64 ? (nuint)0x7FFF_FFFFu : nuint.Zero;
         nint remoteStub = nint.Zero;
         nuint stubRegionSize = 4096;
         int ntStatus = HookNative.NtAllocateVirtualMemory(
             processHandle,
             ref remoteStub,
-            nuint.Zero,
+            allocZeroBits,
             ref stubRegionSize,
             HookNative.MemReserve | HookNative.MemCommit,
             HookNative.PageReadWrite);
@@ -306,9 +362,15 @@ internal sealed unsafe class ApiHookInjector
                 : new HookInjectionResult(HookInjectionStatus.Failed, null, $"NtAllocateVirtualMemory(stub)=0x{unchecked((uint)ntStatus):X8}");
         }
 
+        if (isWow64 && unchecked((ulong)(long)remoteStub) > 0xFFFF_0000ul)
+        {
+            TryFreeRemoteMemory(processHandle, remoteStub);
+            return new HookInjectionResult(HookInjectionStatus.Skipped, null, "Wow64AddressAbove4GiB");
+        }
+
         Span<byte> stubCode = stackalloc byte[256];
         int stubLen = isWow64
-            ? BuildApcBootstrapStubX86(stubCode)
+            ? BuildBootstrapStubX86(stubCode, stackCleanupBytes: useRemoteThread ? (byte)0x04 : (byte)0x0C)
             : BuildApcBootstrapStubX64(stubCode);
 
         nint remoteBlock = nint.Zero;
@@ -539,7 +601,7 @@ internal sealed unsafe class ApiHookInjector
             ntStatus = HookNative.NtAllocateVirtualMemory(
                 processHandle,
                 ref remoteBlock,
-                nuint.Zero,
+                allocZeroBits,
                 ref blockRegionSize,
                 HookNative.MemReserve | HookNative.MemCommit,
                 HookNative.PageReadWrite);
@@ -548,25 +610,25 @@ internal sealed unsafe class ApiHookInjector
                 return new HookInjectionResult(HookInjectionStatus.Failed, null, $"NtAllocateVirtualMemory(block)=0x{unchecked((uint)ntStatus):X8}");
             }
 
+            if (isWow64 && unchecked((ulong)(long)remoteBlock) > 0xFFFF_0000ul)
+            {
+                return new HookInjectionResult(HookInjectionStatus.Skipped, null, "Wow64AddressAbove4GiB");
+            }
+
             SvBootstrapBlock block = default;
             block.Magic = HookAbiConstants.BootstrapMagic;
             block.Version = HookAbiConstants.HookAbiVersion;
             block.StructSize = (uint)sizeof(SvBootstrapBlock);
-            block.InitFlags = HookAbiConstants.BootstrapFlagNone;
+            block.InitFlags = useRemoteThread
+                ? HookAbiConstants.BootstrapFlagLateAttach
+                : HookAbiConstants.BootstrapFlagNone;
             block.ControlSectionHandle = unchecked((ulong)(long)remoteCtrlSec);
             block.DataSectionHandle = unchecked((ulong)(long)remoteDataSec);
             block.DataReadyEventHandle = unchecked((ulong)(long)remoteReadyEvt);
             block.InjectAckEventHandle = unchecked((ulong)(long)remoteAckEvt);
             block.FnLdrLoadDll = fnLdrLoadDll;
             block.FnLdrGetProcedureAddress = fnLdrGetProc;
-
-            ReadOnlySpan<byte> initExportAscii = "SvHookInit"u8;
-            for (int i = 0; i < initExportAscii.Length; i++)
-            {
-                block.InitExportName[i] = initExportAscii[i];
-            }
-
-            block.InitExportName[initExportAscii.Length] = 0;
+            block.SelfStubBase = unchecked((ulong)(long)remoteStub);
             block.DllPathLengthBytes = checked((uint)(dllPath.Length * sizeof(ushort)));
             for (int i = 0; i < dllPath.Length; i++)
             {
@@ -606,13 +668,40 @@ internal sealed unsafe class ApiHookInjector
 
             dupProcessHandle = new SafeKernelHandle(rawDupProc, ownsHandle: true);
 
-            // 6. Queue Early-Bird APC (NEVER calls ResumeThread!).
-            ntStatus = isWow64
-                ? HookNative.RtlQueueApcWow64Thread(threadHandle, remoteStub, remoteBlock, nint.Zero, nint.Zero)
-                : HookNative.NtQueueApcThread(threadHandle, remoteStub, remoteBlock, nint.Zero, nint.Zero);
-            if (ntStatus < 0)
+            // 6. Trigger bootstrap execution via Early-Bird APC (never calls ResumeThread)
+            //    or via NtCreateThreadEx for Fail-Open Late-Attach on an already-running process.
+            if (useRemoteThread)
             {
-                return new HookInjectionResult(HookInjectionStatus.Failed, null, $"QueueApc=0x{unchecked((uint)ntStatus):X8}");
+                ntStatus = HookNative.NtCreateThreadEx(
+                    out nint rawRemoteThread,
+                    HookNative.ThreadAllAccess,
+                    nint.Zero,
+                    processHandle,
+                    remoteStub,
+                    remoteBlock,
+                    createFlags: 0u,
+                    zeroBits: nuint.Zero,
+                    stackSize: nuint.Zero,
+                    maximumStackSize: nuint.Zero,
+                    attributeList: nint.Zero);
+                if (ntStatus < 0 || rawRemoteThread == nint.Zero)
+                {
+                    return ntStatus is HookNative.StatusDynamicCodeBlocked or HookNative.StatusAccessDenied
+                        ? new HookInjectionResult(HookInjectionStatus.Skipped, null, "RemoteThreadBlocked")
+                        : new HookInjectionResult(HookInjectionStatus.Failed, null, $"NtCreateThreadEx=0x{unchecked((uint)ntStatus):X8}");
+                }
+
+                _ = HookNative.NtClose(rawRemoteThread);
+            }
+            else
+            {
+                ntStatus = isWow64
+                    ? HookNative.RtlQueueApcWow64Thread(threadHandle, remoteStub, remoteBlock, nint.Zero, nint.Zero)
+                    : HookNative.NtQueueApcThread(threadHandle, remoteStub, remoteBlock, nint.Zero, nint.Zero);
+                if (ntStatus < 0)
+                {
+                    return new HookInjectionResult(HookInjectionStatus.Failed, null, $"QueueApc=0x{unchecked((uint)ntStatus):X8}");
+                }
             }
 
             var session = new HookedProcessSession(
@@ -632,7 +721,14 @@ internal sealed unsafe class ApiHookInjector
 
             if (_logger is not null)
             {
-                ApiHookInjectorLog.InjectedTarget(_logger, pid, isWow64 ? "x86" : "x64");
+                if (useRemoteThread)
+                {
+                    ApiHookInjectorLog.LateAttachedTarget(_logger, pid, isWow64 ? "x86" : "x64");
+                }
+                else
+                {
+                    ApiHookInjectorLog.InjectedTarget(_logger, pid, isWow64 ? "x86" : "x64");
+                }
             }
 
             return new HookInjectionResult(HookInjectionStatus.Injected, session, null);
@@ -715,7 +811,7 @@ internal sealed unsafe class ApiHookInjector
             || fileName.Equals("dotnet", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string? TryQueryProcessImageName(nint processHandle)
+    internal static string? TryQueryProcessImageName(nint processHandle)
     {
         char* nameBuf = stackalloc char[HookAbiConstants.BootstrapMaxPathChars];
         uint size = HookAbiConstants.BootstrapMaxPathChars;
@@ -729,7 +825,7 @@ internal sealed unsafe class ApiHookInjector
         return new string(nameBuf, 0, (int)size);
     }
 
-    private static bool ShouldFailOpenSkip(nint processHandle, out string reason)
+    internal static bool ShouldFailOpenSkip(nint processHandle, out string reason)
     {
         // 1. ACG (Arbitrary Code Guard / ProhibitDynamicCode)
         uint dynamicCodePolicy = 0u;
@@ -794,7 +890,7 @@ internal sealed unsafe class ApiHookInjector
         return false;
     }
 
-    private static bool IsTargetWow64(nint processHandle)
+    internal static bool IsTargetWow64(nint processHandle)
     {
         if (HookNative.IsWow64Process2(processHandle, out ushort procMachine, out _))
         {
@@ -809,7 +905,7 @@ internal sealed unsafe class ApiHookInjector
         return false;
     }
 
-    private static ulong TryQueryProcessStartKey(nint processHandle)
+    internal static ulong TryQueryProcessStartKey(nint processHandle)
     {
         HookNative.ProcessTelemetryIdInformation info = default;
         info.HeaderSize = (uint)sizeof(HookNative.ProcessTelemetryIdInformation);
@@ -820,6 +916,61 @@ internal sealed unsafe class ApiHookInjector
             (uint)sizeof(HookNative.ProcessTelemetryIdInformation),
             out _);
         return status >= 0 ? info.ProcessStartKey : 0ul;
+    }
+
+    internal static bool IsTargetProcessLoaderInitialized(nint processHandle, bool isWow64)
+    {
+        // Verify PEB->Ldr is non-null before spawning a late-attach remote thread so we never
+        // interfere with processes created CREATE_SUSPENDED that have not yet run LdrpInitializeProcess.
+        HookNative.ProcessBasicInformation pbi = default;
+        int pbiStatus = HookNative.NtQueryInformationProcess(
+            processHandle,
+            HookNative.ProcessBasicInformationClass,
+            &pbi,
+            (uint)sizeof(HookNative.ProcessBasicInformation),
+            out _);
+        if (pbiStatus < 0 || pbi.PebBaseAddress == nint.Zero)
+        {
+            return false;
+        }
+
+        ulong ldr64 = 0ul;
+        int read64 = HookNative.NtReadVirtualMemory(
+            processHandle,
+            pbi.PebBaseAddress + 0x18,
+            &ldr64,
+            sizeof(ulong),
+            out nuint bytesRead64);
+        if (read64 < 0 || bytesRead64 != sizeof(ulong) || ldr64 == 0ul)
+        {
+            return false;
+        }
+
+        if (!isWow64)
+        {
+            return true;
+        }
+
+        nint peb32 = nint.Zero;
+        int wowStatus = HookNative.NtQueryInformationProcess(
+            processHandle,
+            HookNative.ProcessWow64InformationClass,
+            &peb32,
+            (uint)sizeof(nint),
+            out _);
+        if (wowStatus < 0 || peb32 == nint.Zero)
+        {
+            return false;
+        }
+
+        uint ldr32 = 0u;
+        int read32 = HookNative.NtReadVirtualMemory(
+            processHandle,
+            peb32 + 0x0C,
+            &ldr32,
+            sizeof(uint),
+            out nuint bytesRead32);
+        return read32 >= 0 && bytesRead32 == sizeof(uint) && ldr32 != 0u;
     }
 
     private static bool ResolveTargetNtdllExports(
@@ -1096,7 +1247,7 @@ internal sealed unsafe class ApiHookInjector
             offset += bytes.Length;
         }
 
-        // push rbx; sub rsp, 0x50; mov rbx, rcx
+        // push rbx; sub rsp, 0x50; mov rbx, rcx (16-byte stack alignment preserved before every call)
         Emit(outCode, ref len, [0x53, 0x48, 0x83, 0xEC, 0x50, 0x48, 0x89, 0xCB]);
 
         // Build UNICODE_STRING at [rsp+0x20]: Length=[rbx+0x4C], MaxLen=520, Buffer=&[rbx+0x70]
@@ -1109,7 +1260,7 @@ internal sealed unsafe class ApiHookInjector
             0x48, 0x89, 0x44, 0x24, 0x28,
         ]);
 
-        // LdrLoadDll(NULL, NULL, &dll_us, &block->out_module_base)
+        // LdrLoadDll(NULL, NULL, &dll_us, &block->OutModuleBase)
         Emit(outCode, ref len,
         [
             0x31, 0xC9,
@@ -1123,35 +1274,26 @@ internal sealed unsafe class ApiHookInjector
         ]);
         int js1PatchOff = len - 1;
 
-        // Build ANSI_STRING at [rsp+0x30]: Length=10, MaxLen=11, Buffer=&[rbx+0x50] ("SvHookInit")
+        // LdrGetProcedureAddress(block->OutModuleBase, NULL, 1, &[rsp+0x40]) (ordinal @1)
         Emit(outCode, ref len,
         [
-            0x66, 0xC7, 0x44, 0x24, 0x30, 0x0A, 0x00,
-            0x66, 0xC7, 0x44, 0x24, 0x32, 0x0B, 0x00,
-            0x48, 0x8D, 0x43, 0x50,
-            0x48, 0x89, 0x44, 0x24, 0x38,
-        ]);
-
-        // LdrGetProcedureAddress(out_module_base, &proc_as, 0, &[rsp+0x40])
-        Emit(outCode, ref len,
-        [
-            0x48, 0x8B, 0x4B, 0x40,
-            0x48, 0x8D, 0x54, 0x24, 0x30,
-            0x45, 0x31, 0xC0,
-            0x4C, 0x8D, 0x4C, 0x24, 0x40,
-            0xFF, 0x53, 0x38,
-            0x89, 0x43, 0x48,
-            0x85, 0xC0,
-            0x78, 0x00,
+            0x48, 0x8B, 0x4B, 0x40,       // mov rcx, [rbx+0x40]
+            0x31, 0xD2,                   // xor edx, edx
+            0x41, 0xB8, 0x01, 0x00, 0x00, 0x00, // mov r8d, 1
+            0x4C, 0x8D, 0x4C, 0x24, 0x40, // lea r9, [rsp+0x40]
+            0xFF, 0x53, 0x38,             // call qword ptr [rbx+0x38]
+            0x89, 0x43, 0x48,             // mov [rbx+0x48], eax
+            0x85, 0xC0,                   // test eax, eax
+            0x78, 0x00,                   // js done
         ]);
         int js2PatchOff = len - 1;
 
-        // Call SvHookInit(block) strictly outside LdrpLoaderLock
+        // Call ordinal @1 init(block) strictly outside LdrpLoaderLock.
+        // Do NOT write to [rbx+...] afterwards: init zeroes and frees remoteBlock before returning.
         Emit(outCode, ref len,
         [
-            0x48, 0x89, 0xD9,
-            0xFF, 0x54, 0x24, 0x40,
-            0x89, 0x43, 0x48,
+            0x48, 0x89, 0xD9,             // mov rcx, rbx
+            0xFF, 0x54, 0x24, 0x40,       // call qword ptr [rsp+0x40]
         ]);
 
         int doneOff = len;
@@ -1163,7 +1305,7 @@ internal sealed unsafe class ApiHookInjector
         return len;
     }
 
-    private static int BuildApcBootstrapStubX86(Span<byte> outCode)
+    private static int BuildBootstrapStubX86(Span<byte> outCode, byte stackCleanupBytes)
     {
         int len = 0;
 
@@ -1202,7 +1344,7 @@ internal sealed unsafe class ApiHookInjector
         ]);
         int js1PatchOff = len - 1;
 
-        // Zero-extend 32-bit module base into 64-bit out_module_base
+        // Zero-extend 32-bit module base into 64-bit OutModuleBase
         Emit(outCode, ref len,
         [
             0x8B, 0x45, 0xE4,
@@ -1210,42 +1352,32 @@ internal sealed unsafe class ApiHookInjector
             0xC7, 0x43, 0x44, 0x00, 0x00, 0x00, 0x00,
         ]);
 
-        // Build ANSI_STRING32 at [ebp-0x14] ("SvHookInit", len=10, max=11)
+        // LdrGetProcedureAddress(mod_base_32, NULL, 1, &fn_init) (__stdcall, ordinal @1)
         Emit(outCode, ref len,
         [
-            0x66, 0xC7, 0x45, 0xEC, 0x0A, 0x00,
-            0x66, 0xC7, 0x45, 0xEE, 0x0B, 0x00,
-            0x8D, 0x43, 0x50,
-            0x89, 0x45, 0xF0,
-        ]);
-
-        // LdrGetProcedureAddress(mod_base_32, &proc_as, 0, &fn_init) (__stdcall)
-        Emit(outCode, ref len,
-        [
-            0x8D, 0x45, 0xE8,
-            0x50,
-            0x6A, 0x00,
-            0x8D, 0x45, 0xEC,
-            0x50,
-            0xFF, 0x75, 0xE4,
-            0xFF, 0x53, 0x38,
-            0x89, 0x43, 0x48,
-            0x85, 0xC0,
-            0x78, 0x00,
+            0x8D, 0x45, 0xE8,             // lea eax, [ebp-0x18] (&fn_init)
+            0x50,                         // push eax
+            0x6A, 0x01,                   // push 1 (ordinal @1)
+            0x6A, 0x00,                   // push 0 (NULL ProcedureName)
+            0xFF, 0x75, 0xE4,             // push dword ptr [ebp-0x1C] (mod_base_32)
+            0xFF, 0x53, 0x38,             // call dword ptr [ebx+0x38]
+            0x89, 0x43, 0x48,             // mov [ebx+0x48], eax
+            0x85, 0xC0,                   // test eax, eax
+            0x78, 0x00,                   // js done
         ]);
         int js2PatchOff = len - 1;
 
-        // Call SvHookInit(block) (__stdcall)
+        // Call ordinal @1 init(block) (__stdcall).
+        // Do NOT write to [ebx+...] afterwards: init zeroes and frees remoteBlock before returning.
         Emit(outCode, ref len,
         [
-            0x53,
-            0xFF, 0x55, 0xE8,
-            0x89, 0x43, 0x48,
+            0x53,                         // push ebx
+            0xFF, 0x55, 0xE8,             // call dword ptr [ebp-0x18]
         ]);
 
         int doneOff = len;
-        // lea esp, [ebp-4]; pop ebx; pop ebp; ret 0x0C (balances 3-arg WoW64 APC!)
-        Emit(outCode, ref len, [0x8D, 0x65, 0xFC, 0x5B, 0x5D, 0xC2, 0x0C, 0x00]);
+        // lea esp, [ebp-4]; pop ebx; pop ebp; ret imm16 (0x0C for 3-arg WoW64 APC, 0x04 for 1-arg LPTHREAD_START_ROUTINE)
+        Emit(outCode, ref len, [0x8D, 0x65, 0xFC, 0x5B, 0x5D, 0xC2, stackCleanupBytes, 0x00]);
 
         outCode[js1PatchOff] = checked((byte)(doneOff - (js1PatchOff + 1)));
         outCode[js2PatchOff] = checked((byte)(doneOff - (js2PatchOff + 1)));
@@ -1289,6 +1421,12 @@ internal static partial class ApiHookInjectorLog
         Level = LogLevel.Debug,
         Message = "Queued Early-Bird API hook APC for PID {Pid} ({Architecture}).")]
     internal static partial void InjectedTarget(ILogger logger, int pid, string architecture);
+
+    [LoggerMessage(
+        EventId = 6204,
+        Level = LogLevel.Debug,
+        Message = "Started Late-Attach API hook bootstrap thread for running PID {Pid} ({Architecture}).")]
+    internal static partial void LateAttachedTarget(ILogger logger, int pid, string architecture);
 
     [LoggerMessage(
         EventId = 6202,

@@ -1,0 +1,178 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 580" width="1080" height="580">
+  <defs>
+    <style>
+      .f { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif; }
+      .h1 { font-size: 17px; font-weight: 600; fill: #1D1D1F; }
+      .zone { font-size: 11px; font-weight: 600; fill: #6E6E73; letter-spacing: 0.4px; }
+      .node { font-size: 13px; font-weight: 600; fill: #1D1D1F; }
+      .node-sm { font-size: 11.5px; font-weight: 600; fill: #1D1D1F; }
+      .node-inv { font-size: 13px; font-weight: 600; fill: #FFFFFF; }
+      .node-inv-sm { font-size: 11.5px; font-weight: 600; fill: #FFFFFF; }
+      .meta { font-size: 10.5px; fill: #6E6E73; }
+      .meta-sm { font-size: 10px; fill: #6E6E73; }
+      .meta-inv { font-size: 10.5px; fill: #A1A1A6; }
+      .meta-inv-sm { font-size: 10px; fill: #A1A1A6; }
+      .edge { font-size: 10.5px; font-weight: 500; fill: #6E6E73; text-anchor: middle; }
+      .edge-l { font-size: 10.5px; font-weight: 500; fill: #6E6E73; }
+      .num { font-size: 10.5px; font-weight: 700; fill: #FFFFFF; text-anchor: middle; dominant-baseline: central; }
+      .ic { fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+    <marker id="a-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#86868B"/>
+    </marker>
+    <marker id="a-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0071E3"/>
+    </marker>
+    <!-- Official Lucide Icons (ISC License) -->
+    <symbol id="i-cpu" viewBox="0 0 24 24"><path d="M12 20v2"/><path d="M12 2v2"/><path d="M17 20v2"/><path d="M17 2v2"/><path d="M2 12h2"/><path d="M2 17h2"/><path d="M2 7h2"/><path d="M20 12h2"/><path d="M20 17h2"/><path d="M20 7h2"/><path d="M7 20v2"/><path d="M7 2v2"/><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="8" y="8" width="8" height="8" rx="1"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"/><path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12"/><path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></symbol>
+    <symbol id="i-drive" viewBox="0 0 24 24"><path d="M10 16h.01"/><path d="M2.212 11.577a2 2 0 0 0-.212.896V18a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-5.527a2 2 0 0 0-.212-.896L18.55 5.11A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><path d="M21.946 12.013H2.054"/><path d="M6 16h.01"/></symbol>
+    <symbol id="i-file-up" viewBox="0 0 24 24"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M12 12v6"/><path d="m15 15-3-3-3 3"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></symbol>
+  </defs>
+
+  <rect width="1080" height="580" fill="#FFFFFF"/>
+  <text x="40" y="38" class="f h1">按需开启的零 CRT C17 深度 API 追踪与宿主机 PE 反映射管线</text>
+
+  <!-- Left Zone: Untrusted Guest Process -->
+  <rect x="40" y="58" width="324" height="492" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="56" y="80" class="f zone">不可信客机进程（x64 / x86 WoW64）</text>
+
+  <!-- Node 1: Zero-CRT Sandvisor.Hook DLL -->
+  <rect x="54" y="96" width="296" height="232" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <circle cx="74" cy="120" r="10" fill="#1D1D1F"/><text x="74" y="120" class="f num">1</text>
+  <use href="#i-cpu" x="92" y="112" width="16" height="16" class="ic" stroke="#6E6E73"/>
+  <text x="116" y="124" class="f node">零 CRT 注入库 Sandvisor.Hook</text>
+  <text x="68" y="144" class="f meta">仅导入 ntdll，序号 @1 APC 与自保护</text>
+
+  <rect x="68" y="156" width="268" height="48" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="80" y="175" class="f node-sm">Zydis W^X 跳板与原子 CAS</text>
+  <text x="80" y="192" class="f meta-sm">兼容 CFG 与 CET，完整保留原生 SSN</text>
+
+  <rect x="68" y="212" width="268" height="48" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="80" y="231" class="f node-sm">x64 系统调用回调与 Go 切栈</text>
+  <text x="80" y="248" class="f meta-sm">捕获直接/间接系统调用，解析 .gopclntab</text>
+
+  <rect x="68" y="268" width="268" height="48" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="80" y="287" class="f node-sm">TLS/AMSI/.NET/COM 与 TLV v2</text>
+  <text x="80" y="304" class="f meta-sm">SEH 防护、TID 重入保护与三级调用者信任</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="202" y1="328" x2="202" y2="358" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
+  <text x="212" y="348" class="f edge-l">TLV v2 与快照请求</text>
+
+  <!-- Node 2: Asymmetric Shared-Memory Ring -->
+  <rect x="54" y="364" width="296" height="170" rx="8" fill="#1D1D1F"/>
+  <circle cx="74" cy="388" r="10" fill="#0071E3"/><text x="74" y="388" class="f num">2</text>
+  <use href="#i-layers" x="92" y="380" width="16" height="16" class="ic" stroke="#0071E3"/>
+  <text x="116" y="392" class="f node-inv">非对称权限共享内存环</text>
+
+  <rect x="68" y="410" width="268" height="52" rx="6" fill="#2C2C2E" stroke="#48484A"/>
+  <text x="80" y="431" class="f node-inv-sm">控制页：目标只读 / 代理读写</text>
+  <text x="80" y="449" class="f meta-inv-sm">全局熔断开关、读取游标与分类掩码</text>
+
+  <rect x="68" y="470" width="268" height="52" rx="6" fill="#2C2C2E" stroke="#48484A"/>
+  <text x="80" y="491" class="f node-inv-sm">数据环：目标读写 / 代理只读</text>
+  <text x="80" y="509" class="f meta-inv-sm">ABI v2 非 ASCII 魔数、8 快照槽</text>
+
+  <!-- Middle Zone: Guest Session 0 Agent -->
+  <rect x="392" y="58" width="268" height="492" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="408" y="80" class="f zone">客机 Session 0 代理</text>
+
+  <!-- Node 3: Ring Consumer & Circuit Breaker -->
+  <rect x="406" y="96" width="240" height="224" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <circle cx="426" cy="124" r="10" fill="#1D1D1F"/><text x="426" y="124" class="f num">3</text>
+  <use href="#i-shield" x="444" y="116" width="16" height="16" class="ic" stroke="#6E6E73"/>
+  <text x="468" y="121" class="f node">共享内存环消费者</text>
+  <text x="468" y="137" class="f meta">防篡改拷贝与全局熔断器</text>
+
+  <rect x="418" y="152" width="216" height="74" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="428" y="172" class="f node-sm">防 TOCTOU 与安全校验</text>
+  <text x="428" y="191" class="f meta-sm">私有副本解析与 ABI 哈希核验</text>
+  <text x="428" y="209" class="f meta-sm">反向监控与零落盘内联载荷流</text>
+
+  <rect x="418" y="234" width="216" height="74" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="428" y="254" class="f node-sm">全局熔断与并发上限</text>
+  <text x="428" y="273" class="f meta-sm">10 秒 3 次崩溃触发全局熔断</text>
+  <text x="428" y="291" class="f meta-sm">最高并发 128 个受控会话</text>
+
+  <!-- Arrow 3 -> 4 -->
+  <line x1="526" y1="320" x2="526" y2="352" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
+  <text x="536" y="341" class="f edge-l">内存快照触发</text>
+
+  <!-- Node 4: Memory Snapshot Worker -->
+  <rect x="406" y="358" width="240" height="176" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <circle cx="426" cy="386" r="10" fill="#1D1D1F"/><text x="426" y="386" class="f num">4</text>
+  <use href="#i-drive" x="444" y="378" width="16" height="16" class="ic" stroke="#6E6E73"/>
+  <text x="468" y="383" class="f node">内存快照工作线程</text>
+  <text x="468" y="399" class="f meta">进程外 16 MiB 内存读取器</text>
+
+  <rect x="418" y="412" width="216" height="52" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="428" y="432" class="f node-sm">实时内存与磁盘映像比对</text>
+  <text x="428" y="450" class="f meta-sm">Ghosting / Herpaderping / Hollowing</text>
+
+  <rect x="418" y="472" width="216" height="50" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="428" y="492" class="f node-sm">有界分块流式回传</text>
+  <text x="428" y="510" class="f meta-sm">256 KiB 分块回传，上限 16 MiB</text>
+
+  <!-- Right Zone: Host Control Plane -->
+  <rect x="768" y="58" width="272" height="492" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="784" y="80" class="f zone">宿主机控制平面</text>
+
+  <!-- Node 5: Host PE Unmapper -->
+  <rect x="782" y="96" width="244" height="204" rx="8" fill="#1D1D1F"/>
+  <circle cx="802" cy="124" r="10" fill="#0071E3"/><text x="802" y="124" class="f num">5</text>
+  <use href="#i-file-up" x="820" y="116" width="16" height="16" class="ic" stroke="#0071E3"/>
+  <text x="844" y="121" class="f node-inv">宿主机 PE 反映射器</text>
+  <text x="844" y="137" class="f meta-inv">Native AOT PE32 / PE32+</text>
+
+  <rect x="794" y="152" width="220" height="64" rx="6" fill="#2C2C2E" stroke="#48484A"/>
+  <text x="804" y="171" class="f node-inv-sm">分块重组与文件头修复</text>
+  <text x="804" y="188" class="f meta-inv-sm">重组已核验的内存快照分块</text>
+  <text x="804" y="204" class="f meta-inv-sm">恢复被擦除的 MZ / PE 头部</text>
+
+  <rect x="794" y="224" width="220" height="64" rx="6" fill="#2C2C2E" stroke="#48484A"/>
+  <text x="804" y="243" class="f node-inv-sm">虚实节区对齐转换</text>
+  <text x="804" y="260" class="f meta-inv-sm">重排虚拟节区为原始 PE 格式</text>
+  <text x="804" y="276" class="f meta-inv-sm">可直接供静态反汇编工具分析</text>
+
+  <!-- Arrow 5 -> 6 -->
+  <line x1="904" y1="300" x2="904" y2="328" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
+  <text x="914" y="319" class="f edge-l">还原 PE 衍生物</text>
+
+  <!-- Node 6: SQLite WAL & MITRE ATT&CK Inspector -->
+  <rect x="782" y="334" width="244" height="200" rx="8" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.5"/>
+  <circle cx="802" cy="360" r="10" fill="#0071E3"/><text x="802" y="360" class="f num">6</text>
+  <use href="#i-search" x="820" y="352" width="16" height="16" class="ic" stroke="#0071E3"/>
+  <text x="844" y="357" class="f node">SQLite WAL 与检查器</text>
+  <text x="844" y="373" class="f meta">MITRE ATT&amp;CK 联动分析</text>
+
+  <rect x="794" y="386" width="220" height="64" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="804" y="405" class="f node-sm">独立沙盒取证存储</text>
+  <text x="804" y="422" class="f meta-sm">API 事件、安全信号与 PE 衍生物</text>
+  <text x="804" y="438" class="f meta-sm">宿主机核验还原内存衍生物</text>
+
+  <rect x="794" y="458" width="220" height="64" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="804" y="477" class="f node-sm">联动式行为检查器视图</text>
+  <text x="804" y="494" class="f meta-sm">API 时间线与 MITRE 告警信号</text>
+  <text x="804" y="510" class="f meta-sm">进程树与衍生物详情抽屉</text>
+
+  <!-- Inter-zone Connector: Stage 2 (Shared Ring) -> Stage 3 (Ring Consumer) -->
+  <path d="M 350 449 L 378 449 L 378 208 L 402 208" fill="none" stroke="#0071E3" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a-blue)"/>
+
+  <!-- Hardware Virtualization Boundary (VMBus HvSocket) -->
+  <line x1="714" y1="58" x2="714" y2="550" stroke="#1D1D1F" stroke-width="1.2" stroke-dasharray="6 5"/>
+  <rect x="674" y="76" width="80" height="42" rx="8" fill="#FFFFFF" stroke="#1D1D1F"/>
+  <text x="714" y="94" class="f edge" fill="#1D1D1F">VMBus</text>
+  <text x="714" y="109" class="f edge">HvSocket</text>
+
+  <!-- Cross-Boundary SVA1 Stream (Stages 3 & 4 -> Stages 5 & 6) -->
+  <path d="M 646 208 L 666 208 L 666 446 L 646 446" fill="none" stroke="#0071E3" stroke-width="1.8" stroke-linejoin="round"/>
+  <line x1="666" y1="338" x2="762" y2="338" stroke="#0071E3" stroke-width="1.8"/>
+  <path d="M 762 338 L 762 198 L 778 198" fill="none" stroke="#0071E3" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a-blue)"/>
+  <path d="M 762 338 L 762 434 L 778 434" fill="none" stroke="#0071E3" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a-blue)"/>
+
+  <rect x="672" y="306" width="84" height="22" rx="11" fill="#0071E3"/>
+  <text x="714" y="317" class="f num">SVA1 认证流</text>
+</svg>

@@ -176,7 +176,8 @@ internal sealed partial class SandboxExecCoordinator
         {
             IReadOnlyList<string> excludedPrefixes = GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(
                 session.Template,
-                session.BaseImage);
+                session.BaseImage,
+                session.HookStagingDirectory);
 
             int? effectiveTimeoutSeconds = execReq.Detach
                 ? execReq.TimeoutSeconds

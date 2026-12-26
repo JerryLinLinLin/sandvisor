@@ -20,6 +20,11 @@ internal readonly record struct CopiedInBaselineEntry(
     DateTime LastWriteTimeUtc,
     string? Sha256 = null);
 
+internal sealed record PersistentTelemetryWatchSeed(
+    IReadOnlyList<string> WatchLaunchPaths,
+    IReadOnlyList<string> WatchServiceNames,
+    IReadOnlyList<string> WatchScheduledTaskNames);
+
 internal sealed partial class SandboxTelemetryDatabase : IDisposable
 {
     private sealed record LegacyProcessRow(
@@ -108,6 +113,55 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     private const string MetaKeyHasOfflineScan = "has_offline_scan";
     private const string MetaKeyLastOfflineScanUtc = "last_offline_scan_utc";
     private const string MetaKeyOwnerSid = "owner_sid";
+    private const string MetaKeyCurrentBootSeq = "current_boot_seq";
+    private const string MetaKeyBootInstanceScope = "boot_instance_scope";
+    private const int MaxPersistentWatchPaths = 256;
+    private const int MaxPersistentWatchServices = 64;
+    private const int MaxPersistentWatchTasks = 64;
+
+    private static readonly HashSet<string> s_persistentWatchArtifactExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".exe", ".com", ".bat", ".cmd", ".ps1", ".vbs", ".vbe",
+        ".wsf", ".wsh", ".hta", ".msi", ".msp", ".scr", ".pif", ".lnk", ".msc",
+    };
+
+    private static readonly HashSet<string> s_persistentWatchRegistryTargetExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".exe", ".com", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse",
+        ".wsf", ".wsh", ".hta", ".msi", ".msp", ".scr", ".pif", ".lnk", ".msc",
+        ".dll", ".ocx", ".cpl",
+    };
+
+    private static readonly HashSet<string> s_ignoredBuiltInServiceContainers = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "EventLog", "SharedAccess", "bam", "WinSock2", "Tcpip", "Tcpip6",
+        "mpssvc", "Dnscache", "BFE", "Schedule", "Appinfo", "Dhcp", "NlaSvc", "NetBT",
+    };
+
+    private static readonly HashSet<string> s_serviceDefinitionValueNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ImagePath", "ServiceDll", "Start", "Type", "ObjectName",
+    };
+
+    private static readonly HashSet<string> s_genericWindowsHostExecutables = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "cmd.exe", "powershell.exe", "pwsh.exe", "wscript.exe", "cscript.exe",
+        "mshta.exe", "rundll32.exe", "regsvr32.exe", "msiexec.exe", "schtasks.exe",
+        "sc.exe", "reg.exe", "userinit.exe", "explorer.exe", "svchost.exe",
+        "conhost.exe", "dllhost.exe", "taskhostw.exe", "backgroundTaskHost.exe",
+        "RuntimeBroker.exe", "WmiPrvSE.exe", "ctfmon.exe", "sihost.exe",
+    };
+
+    private static readonly string[] s_ignoredPersistentArtifactPathFragments =
+    [
+        @"\Windows\WinSxS\",
+        @"\Windows\SoftwareDistribution\",
+        @"\Windows\servicing\",
+        @"\Windows\Installer\",
+        @"\Windows\System32\DriverStore\",
+        @"\Windows\Logs\",
+        @"\$Recycle.Bin\",
+    ];
 
     private static readonly TimeSpan s_quotaCheckInterval = TimeSpan.FromSeconds(30);
 
@@ -131,6 +185,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     private string _sandboxName;
     private string? _ownerSid;
     private Guid _lastRuntimeVmId;
+    private int _currentBootSeq = 1;
+    private string _bootInstanceScope = string.Empty;
     private string _lastAgentInstanceId = string.Empty;
     private long _lastGuestSequence;
     private long _lastGuestSignalSequence;
@@ -500,7 +556,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         string? sandboxName,
         Guid runtimeVmId,
         string? agentInstanceId = null,
-        string? ownerSid = null)
+        string? ownerSid = null,
+        bool isResumingSavedState = false)
     {
         lock (_syncLock)
         {
@@ -533,13 +590,52 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
             if (runtimeVmId != Guid.Empty && _lastRuntimeVmId != runtimeVmId)
             {
-                // Fresh VM boot restarts GuestAgent's in-memory sequence counter at 0.
+                bool hadPriorVm = _lastRuntimeVmId != Guid.Empty;
                 _lastRuntimeVmId = runtimeVmId;
-                _lastGuestSequence = 0;
-                _lastGuestSignalSequence = 0;
-                _lastAgentInstanceId = normalizedAgentId;
-                shouldMarkProcessesExited = true;
                 metaChanged = true;
+
+                if (isResumingSavedState && hadPriorVm)
+                {
+                    // .vmrs hibernation restore allocates a new HCS RuntimeVmId while resuming the same
+                    // in-guest OS boot: preserve boot_seq, _bootInstanceScope, alive rows, and guest cursors.
+                    if (string.IsNullOrEmpty(_bootInstanceScope))
+                    {
+                        _bootInstanceScope = string.Create(CultureInfo.InvariantCulture, $"b:{Math.Max(1, _currentBootSeq)}");
+                    }
+
+                    if (!string.IsNullOrEmpty(normalizedAgentId))
+                    {
+                        if (string.IsNullOrEmpty(_lastAgentInstanceId))
+                        {
+                            _lastAgentInstanceId = normalizedAgentId;
+                        }
+                        else if (!string.Equals(_lastAgentInstanceId, normalizedAgentId, StringComparison.Ordinal))
+                        {
+                            _lastAgentInstanceId = normalizedAgentId;
+                            _lastGuestSequence = 0;
+                            _lastGuestSignalSequence = 0;
+                            shouldMarkProcessesExited = true;
+                        }
+                    }
+                }
+                else
+                {
+                    // Fresh VM boot restarts GuestAgent's in-memory sequence counter at 0 and starts a new boot session.
+                    if (hadPriorVm)
+                    {
+                        _currentBootSeq = Math.Max(1, _currentBootSeq) + 1;
+                    }
+                    else
+                    {
+                        _currentBootSeq = Math.Max(1, _currentBootSeq);
+                    }
+
+                    _bootInstanceScope = string.Create(CultureInfo.InvariantCulture, $"b:{_currentBootSeq}");
+                    _lastGuestSequence = 0;
+                    _lastGuestSignalSequence = 0;
+                    _lastAgentInstanceId = normalizedAgentId;
+                    shouldMarkProcessesExited = true;
+                }
             }
             else if (!string.IsNullOrEmpty(normalizedAgentId)
                 && !string.Equals(_lastAgentInstanceId, normalizedAgentId, StringComparison.Ordinal))
@@ -567,6 +663,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
                 UpsertMetaLocked(tx, MetaKeySandboxName, _sandboxName);
                 UpsertMetaLocked(tx, MetaKeyLastRuntimeVmId, _lastRuntimeVmId.ToString("D"));
+                UpsertMetaLocked(tx, MetaKeyCurrentBootSeq, Math.Max(1, _currentBootSeq).ToString(CultureInfo.InvariantCulture));
+                UpsertMetaLocked(tx, MetaKeyBootInstanceScope, _bootInstanceScope);
                 UpsertMetaLocked(tx, MetaKeyLastAgentInstanceId, _lastAgentInstanceId);
                 UpsertMetaLocked(tx, MetaKeyLastGuestSequence, _lastGuestSequence.ToString(CultureInfo.InvariantCulture));
                 UpsertMetaLocked(tx, MetaKeyLastGuestSignalSequence, _lastGuestSignalSequence.ToString(CultureInfo.InvariantCulture));
@@ -732,6 +830,448 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             }
 
             return map;
+        }
+    }
+
+    public PersistentTelemetryWatchSeed GetPersistentWatchlistSeed()
+    {
+        lock (_readLock)
+        {
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
+
+            var watchPaths = new List<string>();
+            var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var watchServices = new List<string>();
+            var seenServices = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var watchTasks = new List<string>();
+            var seenTasks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var deletedKeyPrefixes = new List<string>();
+            var seenOrDeletedValues = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var deletedServices = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var deletedTasks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // 1. Prioritize high-signal persistence registry entries (Run/RunOnce/Winlogon/IFEO/Services/Tasks)
+            //    BEFORE general dropped artifacts so bulk app installs never starve persistence targets.
+            using (SqliteCommand regCmd = _readConnection.CreateCommand())
+            {
+                regCmd.CommandText = """
+                    SELECT action, key_path, value_name, value_data
+                    FROM registry_events
+                    WHERE is_persistence = 1
+                    ORDER BY sequence DESC
+                    LIMIT 1024;
+                    """;
+
+                using SqliteDataReader reader = regCmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    string action = reader.IsDBNull(0) ? string.Empty : reader.GetString(0).Trim();
+                    string rawKeyPath = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
+                    string? valueName = reader.IsDBNull(2) ? null : reader.GetString(2);
+                    string? valueData = reader.IsDBNull(3) ? null : reader.GetString(3);
+
+                    if (string.IsNullOrWhiteSpace(rawKeyPath))
+                    {
+                        continue;
+                    }
+
+                    string keyPath = rawKeyPath.Trim().TrimEnd('\\');
+                    if (keyPath.Length == 0 || IsUnderDeletedRegistryKey(keyPath, deletedKeyPrefixes))
+                    {
+                        continue;
+                    }
+
+                    if (string.Equals(action, "DeleteKey", StringComparison.OrdinalIgnoreCase))
+                    {
+                        deletedKeyPrefixes.Add(keyPath);
+                        if (TryExtractScmServiceNameFromRegistryKey(keyPath, out string delSvc, out bool isDelSvcRoot)
+                            && isDelSvcRoot)
+                        {
+                            _ = deletedServices.Add(delSvc);
+                        }
+                        else if (TryExtractScheduledTaskNameFromRegistryKey(keyPath, out string delTask))
+                        {
+                            _ = deletedTasks.Add(delTask);
+                        }
+
+                        continue;
+                    }
+
+                    string valueSlotKey = string.Concat(keyPath, "\0", valueName ?? string.Empty);
+                    if (string.Equals(action, "DeleteValue", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _ = seenOrDeletedValues.Add(valueSlotKey);
+                        continue;
+                    }
+
+                    if (string.Equals(action, "SetValue", StringComparison.OrdinalIgnoreCase)
+                        && !seenOrDeletedValues.Add(valueSlotKey))
+                    {
+                        // Superseded by a newer SetValue or deleted by a newer DeleteValue.
+                        continue;
+                    }
+
+                    if (TryExtractScmServiceNameFromRegistryKey(keyPath, out string serviceName, out _))
+                    {
+                        bool isServiceDefinitionWrite =
+                            string.Equals(action, "CreateKey", StringComparison.OrdinalIgnoreCase)
+                            || (!string.IsNullOrWhiteSpace(valueName) && s_serviceDefinitionValueNames.Contains(valueName.Trim()));
+
+                        if (isServiceDefinitionWrite
+                            && !deletedServices.Contains(serviceName)
+                            && watchServices.Count < MaxPersistentWatchServices
+                            && seenServices.Add(serviceName))
+                        {
+                            watchServices.Add(serviceName);
+                        }
+
+                        if (!deletedServices.Contains(serviceName)
+                            && (string.Equals(valueName, "ImagePath", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(valueName, "ServiceDll", StringComparison.OrdinalIgnoreCase))
+                            && !string.IsNullOrWhiteSpace(valueData)
+                            && watchPaths.Count < MaxPersistentWatchPaths)
+                        {
+                            ExtractConcreteTargetPathsFromCommandData(valueData, watchPaths, seenPaths, MaxPersistentWatchPaths);
+                        }
+
+                        continue;
+                    }
+
+                    if (TryExtractScheduledTaskNameFromRegistryKey(keyPath, out string regTaskName))
+                    {
+                        if (!deletedTasks.Contains(regTaskName)
+                            && watchTasks.Count < MaxPersistentWatchTasks
+                            && !regTaskName.StartsWith(@"Microsoft\Windows\", StringComparison.OrdinalIgnoreCase)
+                            && seenTasks.Add(regTaskName))
+                        {
+                            watchTasks.Add(regTaskName);
+                        }
+
+                        continue;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(valueData) && watchPaths.Count < MaxPersistentWatchPaths)
+                    {
+                        ExtractConcreteTargetPathsFromCommandData(valueData, watchPaths, seenPaths, MaxPersistentWatchPaths);
+                    }
+                }
+            }
+
+            // 2. Fill remaining watch slots with dropped/modified runnable artifacts and Task XML files.
+            using (SqliteCommand artifactCmd = _readConnection.CreateCommand())
+            {
+                artifactCmd.CommandText = """
+                    SELECT normalized_path
+                    FROM artifacts
+                    WHERE is_host_verified = 0
+                      AND initial_action <> 'MemoryCapture'
+                    ORDER BY latest_sequence DESC
+                    LIMIT 1024;
+                    """;
+
+                using SqliteDataReader reader = artifactCmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    if (reader.IsDBNull(0))
+                    {
+                        continue;
+                    }
+
+                    string rawPath = reader.GetString(0);
+                    if (!TryNormalizeConcreteDrivePath(rawPath, out string normalized))
+                    {
+                        continue;
+                    }
+
+                    if (TryExtractScheduledTaskNameFromFilePath(normalized, out string taskName))
+                    {
+                        if (!deletedTasks.Contains(taskName)
+                            && watchTasks.Count < MaxPersistentWatchTasks
+                            && !taskName.StartsWith(@"Microsoft\Windows\", StringComparison.OrdinalIgnoreCase)
+                            && seenTasks.Add(taskName))
+                        {
+                            watchTasks.Add(taskName);
+                        }
+
+                        continue;
+                    }
+
+                    if (watchPaths.Count >= MaxPersistentWatchPaths)
+                    {
+                        continue;
+                    }
+
+                    if (IsPersistentWatchArtifactCandidate(normalized) && seenPaths.Add(normalized))
+                    {
+                        watchPaths.Add(normalized);
+                    }
+                }
+            }
+
+            return new PersistentTelemetryWatchSeed(
+                WatchLaunchPaths: watchPaths,
+                WatchServiceNames: watchServices,
+                WatchScheduledTaskNames: watchTasks);
+        }
+    }
+
+    private static bool IsUnderDeletedRegistryKey(string normalizedKeyPath, List<string> deletedKeyPrefixes)
+    {
+        for (int i = 0; i < deletedKeyPrefixes.Count; i++)
+        {
+            string deleted = deletedKeyPrefixes[i];
+            if (normalizedKeyPath.Equals(deleted, StringComparison.OrdinalIgnoreCase)
+                || (normalizedKeyPath.Length > deleted.Length
+                    && normalizedKeyPath.StartsWith(deleted, StringComparison.OrdinalIgnoreCase)
+                    && normalizedKeyPath[deleted.Length] == '\\'))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsPersistentWatchArtifactCandidate(string normalizedPath)
+    {
+        for (int i = 0; i < s_ignoredPersistentArtifactPathFragments.Length; i++)
+        {
+            if (normalizedPath.Contains(s_ignoredPersistentArtifactPathFragments[i], StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        string fileName = Path.GetFileName(normalizedPath);
+        if (string.IsNullOrWhiteSpace(fileName)
+            || string.Equals(fileName, "desktop.ini", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (IsGenericWindowsHostBinaryPath(normalizedPath, fileName))
+        {
+            return false;
+        }
+
+        if (normalizedPath.Contains(@"\Start Menu\Programs\Startup\", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        string extension = Path.GetExtension(fileName);
+        return !string.IsNullOrEmpty(extension) && s_persistentWatchArtifactExtensions.Contains(extension);
+    }
+
+    private static bool IsGenericWindowsHostBinaryPath(string normalizedPath, string fileName)
+    {
+        if (string.Equals(fileName, "explorer.exe", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(fileName, "svchost.exe", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(fileName, "conhost.exe", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(fileName, "dllhost.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return s_genericWindowsHostExecutables.Contains(fileName)
+            && normalizedPath.StartsWith(@"C:\Windows\", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool TryExtractScheduledTaskNameFromFilePath(string normalizedPath, out string taskName)
+    {
+        const string Marker = @"\Windows\System32\Tasks\";
+        int idx = normalizedPath.IndexOf(Marker, StringComparison.OrdinalIgnoreCase);
+        if (idx < 0)
+        {
+            taskName = string.Empty;
+            return false;
+        }
+
+        taskName = normalizedPath[(idx + Marker.Length)..].Trim().Replace('/', '\\').TrimStart('\\');
+        return !string.IsNullOrWhiteSpace(taskName);
+    }
+
+    private static bool TryExtractScmServiceNameFromRegistryKey(
+        string keyPath,
+        out string serviceName,
+        out bool isServiceRootKey)
+    {
+        serviceName = string.Empty;
+        isServiceRootKey = false;
+
+        // Strictly scope to SCM service trees: \SYSTEM\CurrentControlSet\Services\<svc>
+        // or \SYSTEM\ControlSetNNN\Services\<svc> (optionally \Parameters).
+        const string SystemMarker = @"\SYSTEM\";
+        int sysIdx = keyPath.IndexOf(SystemMarker, StringComparison.OrdinalIgnoreCase);
+        if (sysIdx < 0)
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> afterSystem = keyPath.AsSpan(sysIdx + SystemMarker.Length);
+        ReadOnlySpan<char> afterControlSet;
+        if (afterSystem.StartsWith(@"CurrentControlSet\Services\".AsSpan(), StringComparison.OrdinalIgnoreCase))
+        {
+            afterControlSet = afterSystem[@"CurrentControlSet\Services\".Length..];
+        }
+        else if (afterSystem.StartsWith("ControlSet".AsSpan(), StringComparison.OrdinalIgnoreCase)
+            && afterSystem.Length > "ControlSet000\\Services\\".Length
+            && char.IsAsciiDigit(afterSystem[10])
+            && char.IsAsciiDigit(afterSystem[11])
+            && char.IsAsciiDigit(afterSystem[12])
+            && afterSystem[13..].StartsWith(@"\Services\".AsSpan(), StringComparison.OrdinalIgnoreCase))
+        {
+            afterControlSet = afterSystem[("ControlSet000\\Services\\".Length)..];
+        }
+        else
+        {
+            return false;
+        }
+
+        int slash = afterControlSet.IndexOf('\\');
+        ReadOnlySpan<char> candidateSpan = slash >= 0 ? afterControlSet[..slash] : afterControlSet;
+        ReadOnlySpan<char> subkeyRemainder = slash >= 0 ? afterControlSet[(slash + 1)..] : ReadOnlySpan<char>.Empty;
+
+        // Ignore unrelated deep subkeys (such as FirewallPolicy\FirewallRules or EventLog\Application\MyApp).
+        if (!subkeyRemainder.IsEmpty && !subkeyRemainder.Equals("Parameters".AsSpan(), StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string candidate = candidateSpan.Trim().ToString();
+        if (string.IsNullOrWhiteSpace(candidate)
+            || string.Equals(candidate, "Parameters", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(candidate, "Security", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(candidate, "Enum", StringComparison.OrdinalIgnoreCase)
+            || s_ignoredBuiltInServiceContainers.Contains(candidate))
+        {
+            return false;
+        }
+
+        serviceName = candidate;
+        isServiceRootKey = subkeyRemainder.IsEmpty;
+        return true;
+    }
+
+    private static bool TryExtractScheduledTaskNameFromRegistryKey(string keyPath, out string taskName)
+    {
+        const string Marker = @"\Schedule\TaskCache\Tree\";
+        int idx = keyPath.IndexOf(Marker, StringComparison.OrdinalIgnoreCase);
+        if (idx < 0)
+        {
+            taskName = string.Empty;
+            return false;
+        }
+
+        taskName = keyPath[(idx + Marker.Length)..].Trim().Trim('"').Replace('/', '\\').TrimStart('\\');
+        return !string.IsNullOrWhiteSpace(taskName);
+    }
+
+    private static void ExtractConcreteTargetPathsFromCommandData(
+        string valueData,
+        List<string> results,
+        HashSet<string> seen,
+        int maxCount)
+    {
+        if (string.IsNullOrWhiteSpace(valueData) || results.Count >= maxCount)
+        {
+            return;
+        }
+
+        string expanded = valueData
+            .Replace("%SystemRoot%", @"C:\Windows", StringComparison.OrdinalIgnoreCase)
+            .Replace("%WinDir%", @"C:\Windows", StringComparison.OrdinalIgnoreCase);
+
+        int index = 0;
+        while (index < expanded.Length && results.Count < maxCount)
+        {
+            // Look for drive-rooted paths (`X:\...`).
+            if (index + 3 < expanded.Length
+                && char.IsAsciiLetter(expanded[index])
+                && expanded[index + 1] == ':'
+                && expanded[index + 2] is '\\' or '/')
+            {
+                char quoteChar = index > 0 && expanded[index - 1] is '"' or '\''
+                    ? expanded[index - 1]
+                    : '\0';
+                int end = index + 3;
+                if (quoteChar != '\0')
+                {
+                    while (end < expanded.Length && expanded[end] != quoteChar)
+                    {
+                        end++;
+                    }
+                }
+                else
+                {
+                    // Allow spaces inside unquoted paths when terminated by a known extension or delimiter;
+                    // stop at illegal path characters (including ':') so extensionless host binaries like
+                    // `C:\Windows\System32\cmd /c C:\Payload\run.bat` never swallow the subsequent target path.
+                    int lastExtensionEnd = -1;
+                    int scan = end;
+                    while (scan < expanded.Length
+                        && expanded[scan] is not (',' or ';' or '"' or '\'' or '|' or '&' or '<' or '>' or ':' or '*' or '?'))
+                    {
+                        if (expanded[scan] == '.')
+                        {
+                            int extEnd = scan + 1;
+                            while (extEnd < expanded.Length && char.IsAsciiLetterOrDigit(expanded[extEnd]))
+                            {
+                                extEnd++;
+                            }
+
+                            if (extEnd > scan + 1
+                                && (extEnd == expanded.Length
+                                    || char.IsWhiteSpace(expanded[extEnd])
+                                    || expanded[extEnd] is ',' or ';' or '"' or '\'' or ')'))
+                            {
+                                string ext = expanded[scan..extEnd];
+                                if (s_persistentWatchRegistryTargetExtensions.Contains(ext))
+                                {
+                                    lastExtensionEnd = extEnd;
+                                    break;
+                                }
+                            }
+                        }
+
+                        scan++;
+                    }
+
+                    if (lastExtensionEnd > index)
+                    {
+                        end = lastExtensionEnd;
+                    }
+                    else
+                    {
+                        while (end < expanded.Length
+                            && !char.IsWhiteSpace(expanded[end])
+                            && expanded[end] is not (',' or ';' or '"' or '\'' or ':'))
+                        {
+                            end++;
+                        }
+                    }
+                }
+
+                string rawCandidate = expanded[index..end].Trim().TrimEnd(',', ';', ')');
+                if (rawCandidate.IndexOf(':', 2) < 0
+                    && TryNormalizeConcreteDrivePath(rawCandidate, out string normalized))
+                {
+                    string fileName = Path.GetFileName(normalized);
+                    string ext = Path.GetExtension(fileName);
+                    if (!string.IsNullOrEmpty(ext)
+                        && s_persistentWatchRegistryTargetExtensions.Contains(ext)
+                        && !IsGenericWindowsHostBinaryPath(normalized, fileName)
+                        && seen.Add(normalized))
+                    {
+                        results.Add(normalized);
+                    }
+                }
+
+                index = Math.Max(end, index + 1);
+                continue;
+            }
+
+            index++;
         }
     }
 
@@ -926,7 +1466,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         GuestTelemetryBatch batch,
         Guid? runtimeVmId = null,
         long maxStorageBytes = DefaultMaxStorageBytes,
-        string? ownerSid = null)
+        string? ownerSid = null,
+        bool isResumingSavedState = false)
     {
         ArgumentNullException.ThrowIfNull(batch);
 
@@ -963,12 +1504,49 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             bool shouldMarkProcessesExited = false;
             if (runtimeVmId.HasValue && runtimeVmId.Value != Guid.Empty && _lastRuntimeVmId != runtimeVmId.Value)
             {
+                bool hadPriorVm = _lastRuntimeVmId != Guid.Empty;
                 _lastRuntimeVmId = runtimeVmId.Value;
-                _lastGuestSequence = 0;
-                _lastGuestSignalSequence = 0;
-                _lastAgentInstanceId = normalizedBatchAgentId;
-                shouldMarkProcessesExited = true;
                 metaChanged = true;
+
+                if (isResumingSavedState && hadPriorVm)
+                {
+                    if (string.IsNullOrEmpty(_bootInstanceScope))
+                    {
+                        _bootInstanceScope = string.Create(CultureInfo.InvariantCulture, $"b:{Math.Max(1, _currentBootSeq)}");
+                    }
+
+                    if (!string.IsNullOrEmpty(normalizedBatchAgentId))
+                    {
+                        if (string.IsNullOrEmpty(_lastAgentInstanceId))
+                        {
+                            _lastAgentInstanceId = normalizedBatchAgentId;
+                        }
+                        else if (!string.Equals(_lastAgentInstanceId, normalizedBatchAgentId, StringComparison.Ordinal))
+                        {
+                            _lastAgentInstanceId = normalizedBatchAgentId;
+                            _lastGuestSequence = 0;
+                            _lastGuestSignalSequence = 0;
+                            shouldMarkProcessesExited = true;
+                        }
+                    }
+                }
+                else
+                {
+                    if (hadPriorVm)
+                    {
+                        _currentBootSeq = Math.Max(1, _currentBootSeq) + 1;
+                    }
+                    else
+                    {
+                        _currentBootSeq = Math.Max(1, _currentBootSeq);
+                    }
+
+                    _bootInstanceScope = string.Create(CultureInfo.InvariantCulture, $"b:{_currentBootSeq}");
+                    _lastGuestSequence = 0;
+                    _lastGuestSignalSequence = 0;
+                    _lastAgentInstanceId = normalizedBatchAgentId;
+                    shouldMarkProcessesExited = true;
+                }
             }
             else if (!string.IsNullOrEmpty(normalizedBatchAgentId)
                 && !string.Equals(_lastAgentInstanceId, normalizedBatchAgentId, StringComparison.Ordinal))
@@ -1121,6 +1699,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 {
                     UpsertMetaLocked(tx, MetaKeySandboxName, _sandboxName);
                     UpsertMetaLocked(tx, MetaKeyLastRuntimeVmId, _lastRuntimeVmId.ToString("D"));
+                    UpsertMetaLocked(tx, MetaKeyCurrentBootSeq, Math.Max(1, _currentBootSeq).ToString(CultureInfo.InvariantCulture));
+                    UpsertMetaLocked(tx, MetaKeyBootInstanceScope, _bootInstanceScope);
                     UpsertMetaLocked(tx, MetaKeyLastAgentInstanceId, _lastAgentInstanceId);
                     UpsertMetaLocked(tx, MetaKeyLastGuestSequence, _lastGuestSequence.ToString(CultureInfo.InvariantCulture));
                     UpsertMetaLocked(tx, MetaKeyLastGuestSignalSequence, _lastGuestSignalSequence.ToString(CultureInfo.InvariantCulture));
@@ -1361,7 +1941,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                     exit_code INTEGER,
                     is_alive INTEGER NOT NULL,
                     is_tracked_root INTEGER NOT NULL,
-                    source INTEGER NOT NULL
+                    source INTEGER NOT NULL,
+                    boot_seq INTEGER NOT NULL DEFAULT 1
                 );
                 CREATE INDEX IF NOT EXISTS idx_processes_pid_started ON processes(process_id, started_at_ticks DESC);
                 CREATE INDEX IF NOT EXISTS idx_processes_start_key ON processes(process_start_key);
@@ -1502,6 +2083,37 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
         UpgradeCopiedInFilesTableIfMissingSha256Locked();
         UpgradeArtifactsTableIfMissingHostVerifiedLocked();
+        UpgradeProcessesTableIfMissingBootSeqLocked();
+    }
+
+    private void UpgradeProcessesTableIfMissingBootSeqLocked()
+    {
+        bool hasBootSeq = false;
+        using (SqliteCommand cmd = _connection.CreateCommand())
+        {
+            cmd.CommandText = "PRAGMA table_info(processes);";
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                if (string.Equals(reader.GetString(1), "boot_seq", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasBootSeq = true;
+                    break;
+                }
+            }
+        }
+
+        using SqliteTransaction tx = _connection.BeginTransaction();
+        using SqliteCommand alterCmd = _connection.CreateCommand();
+        alterCmd.Transaction = tx;
+        alterCmd.CommandText = hasBootSeq
+            ? "CREATE INDEX IF NOT EXISTS idx_processes_boot_seq ON processes(boot_seq, started_at_ticks);"
+            : """
+              ALTER TABLE processes ADD COLUMN boot_seq INTEGER NOT NULL DEFAULT 1;
+              CREATE INDEX IF NOT EXISTS idx_processes_boot_seq ON processes(boot_seq, started_at_ticks);
+              """;
+        alterCmd.ExecuteNonQuery();
+        tx.Commit();
     }
 
     private void UpgradeArtifactsTableIfMissingHostVerifiedLocked()
@@ -1749,7 +2361,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                     exit_code INTEGER,
                     is_alive INTEGER NOT NULL,
                     is_tracked_root INTEGER NOT NULL,
-                    source INTEGER NOT NULL
+                    source INTEGER NOT NULL,
+                    boot_seq INTEGER NOT NULL DEFAULT 1
                 );
                 """;
             createCmd.ExecuteNonQuery();
@@ -1941,6 +2554,29 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             _lastRuntimeVmId = parsedVmId;
         }
 
+        if (meta.TryGetValue(MetaKeyCurrentBootSeq, out string? storedBootSeq)
+            && int.TryParse(storedBootSeq, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedBootSeq)
+            && parsedBootSeq >= 1)
+        {
+            _currentBootSeq = parsedBootSeq;
+        }
+        else
+        {
+            long maxBootSeq = ExecuteScalarLongLocked("SELECT COALESCE(MAX(boot_seq), 1) FROM processes;");
+            _currentBootSeq = (int)Math.Clamp(maxBootSeq, 1L, int.MaxValue);
+        }
+
+        if (meta.TryGetValue(MetaKeyBootInstanceScope, out string? storedBootScope)
+            && !string.IsNullOrWhiteSpace(storedBootScope))
+        {
+            _bootInstanceScope = storedBootScope.Trim();
+        }
+        else if (_lastRuntimeVmId != Guid.Empty)
+        {
+            // Preserve the legacy GUID-based instance_key prefix for pre-upgrade hibernated .vmrs resumes.
+            _bootInstanceScope = string.Create(CultureInfo.InvariantCulture, $"b:{_lastRuntimeVmId:N}");
+        }
+
         if (meta.TryGetValue(MetaKeyLastAgentInstanceId, out string? storedAgentInstanceId)
             && !string.IsNullOrWhiteSpace(storedAgentInstanceId))
         {
@@ -2012,6 +2648,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
             UpsertMetaLocked(tx, MetaKeySandboxName, _sandboxName);
             UpsertMetaLocked(tx, MetaKeyLastRuntimeVmId, _lastRuntimeVmId.ToString("D"));
+            UpsertMetaLocked(tx, MetaKeyCurrentBootSeq, Math.Max(1, _currentBootSeq).ToString(CultureInfo.InvariantCulture));
+            UpsertMetaLocked(tx, MetaKeyBootInstanceScope, _bootInstanceScope);
             UpsertMetaLocked(tx, MetaKeyLastAgentInstanceId, _lastAgentInstanceId);
             UpsertMetaLocked(tx, MetaKeyLastGuestSequence, _lastGuestSequence.ToString(CultureInfo.InvariantCulture));
             UpsertMetaLocked(tx, MetaKeyLastGuestSignalSequence, _lastGuestSignalSequence.ToString(CultureInfo.InvariantCulture));
@@ -2310,12 +2948,12 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 instance_key, process_id, parent_process_id,
                 process_start_key, parent_process_start_key, creator_process_id, creation_method,
                 image_name, image_path, command_line,
-                started_at_ticks, exited_at_ticks, exit_code, is_alive, is_tracked_root, source)
+                started_at_ticks, exited_at_ticks, exit_code, is_alive, is_tracked_root, source, boot_seq)
             VALUES (
                 @instanceKey, @pid, @ppid,
                 @startKey, @parentStartKey, @creatorPid, @creationMethod,
                 @imgName, @imgPath, @cmdLine,
-                @startedAtTicks, @exitedAtTicks, @exitCode, @isAlive, @isRoot, @source)
+                @startedAtTicks, @exitedAtTicks, @exitCode, @isAlive, @isRoot, @source, @bootSeq)
             ON CONFLICT(instance_key) DO UPDATE SET
                 process_id = excluded.process_id,
                 parent_process_id = CASE WHEN excluded.parent_process_id > 0 THEN excluded.parent_process_id ELSE processes.parent_process_id END,
@@ -2366,6 +3004,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         SqliteParameter pIsAlive = cmd.Parameters.Add("@isAlive", SqliteType.Integer);
         SqliteParameter pIsRoot = cmd.Parameters.Add("@isRoot", SqliteType.Integer);
         SqliteParameter pSource = cmd.Parameters.Add("@source", SqliteType.Integer);
+        SqliteParameter pBootSeq = cmd.Parameters.Add("@bootSeq", SqliteType.Integer);
+        int effectiveBootSeq = Math.Max(1, _currentBootSeq);
 
         int changedCount = 0;
         int limit = Math.Min(processes.Count, MaxBatchProcesses);
@@ -2398,6 +3038,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             pIsAlive.Value = incoming.IsAlive ? 1 : 0;
             pIsRoot.Value = incoming.IsTrackedRoot ? 1 : 0;
             pSource.Value = (int)ClampGuestTelemetrySource(incoming.Source);
+            pBootSeq.Value = effectiveBootSeq;
 
             int delta = cmd.ExecuteNonQuery();
             if (delta > 0)
@@ -2457,18 +3098,18 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         TelemetryProcessRecord incoming,
         long startedAtTicks)
     {
-        bool hasBootScope = _lastRuntimeVmId != Guid.Empty;
+        bool hasBootScope = !string.IsNullOrEmpty(_bootInstanceScope);
         if (incoming.ProcessStartKey > 0)
         {
             return hasBootScope
-                ? string.Create(CultureInfo.InvariantCulture, $"b:{_lastRuntimeVmId:N}:k:{incoming.ProcessStartKey}")
+                ? string.Create(CultureInfo.InvariantCulture, $"{_bootInstanceScope}:k:{incoming.ProcessStartKey}")
                 : string.Create(CultureInfo.InvariantCulture, $"k:{incoming.ProcessStartKey}");
         }
 
         if (startedAtTicks > 0)
         {
             return hasBootScope
-                ? string.Create(CultureInfo.InvariantCulture, $"b:{_lastRuntimeVmId:N}:p:{incoming.ProcessId}:{startedAtTicks}")
+                ? string.Create(CultureInfo.InvariantCulture, $"{_bootInstanceScope}:p:{incoming.ProcessId}:{startedAtTicks}")
                 : string.Create(CultureInfo.InvariantCulture, $"p:{incoming.ProcessId}:{startedAtTicks}");
         }
 
@@ -2494,7 +3135,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             findCmd.Parameters.AddWithValue("@pid", incoming.ProcessId);
             if (hasBootScope)
             {
-                findCmd.Parameters.AddWithValue("@bootPrefix", $"b:{_lastRuntimeVmId:N}:%");
+                findCmd.Parameters.AddWithValue("@bootPrefix", $"{_bootInstanceScope}:%");
             }
 
             object? existingKey = findCmd.ExecuteScalar();
@@ -2505,7 +3146,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         }
 
         return hasBootScope
-            ? string.Create(CultureInfo.InvariantCulture, $"b:{_lastRuntimeVmId:N}:p:{incoming.ProcessId}:0")
+            ? string.Create(CultureInfo.InvariantCulture, $"{_bootInstanceScope}:p:{incoming.ProcessId}:0")
             : string.Create(CultureInfo.InvariantCulture, $"p:{incoming.ProcessId}:0");
     }
 

@@ -24,6 +24,8 @@ internal sealed partial class GuestControlClient
         string architecture,
         ReadOnlyMemory<byte> strippedDllBytes,
         string expectedSha256,
+        string? hookStagingDirectory = null,
+        string? hookStagedFileName = null,
         CancellationToken cancellationToken = default)
     {
         if (runtimeVmId == Guid.Empty
@@ -39,6 +41,13 @@ internal sealed partial class GuestControlClient
         {
             throw new ArgumentException($"Unsupported hook architecture '{architecture}'. Expected 'x64' or 'x86'.", nameof(architecture));
         }
+
+        string? normalizedStagingDir = string.IsNullOrWhiteSpace(hookStagingDirectory)
+            ? null
+            : hookStagingDirectory.Trim();
+        string? normalizedStagedFileName = string.IsNullOrWhiteSpace(hookStagedFileName)
+            ? null
+            : hookStagedFileName.Trim();
 
         try
         {
@@ -63,7 +72,9 @@ internal sealed partial class GuestControlClient
                     IsFinalChunk: isFinal,
                     FileOffset: offset,
                     ExpectedSha256: isFinal ? expectedSha256.Trim() : null,
-                    HookArchitecture: normalizedArch);
+                    HookArchitecture: normalizedArch,
+                    HookStagingDirectory: normalizedStagingDir,
+                    HookStagedFileName: normalizedStagedFileName);
 
                 using var chunkTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 chunkTimeoutCts.CancelAfter(s_defaultRequestTimeout);
@@ -869,6 +880,7 @@ internal sealed partial class GuestControlClient
     internal async Task DeployHookBinariesBestEffortAsync(
         Guid runtimeVmId,
         string sandboxId,
+        string? hookStagingDirectory,
         CancellationToken cancellationToken)
     {
         if (runtimeVmId == Guid.Empty)
@@ -876,10 +888,19 @@ internal sealed partial class GuestControlClient
             return;
         }
 
+        string resolvedStagingDir = string.IsNullOrWhiteSpace(hookStagingDirectory)
+            ? GuestEnvironmentLayoutGenerator.GenerateHookStagingDirectory()
+            : hookStagingDirectory.Trim();
+        (string x64FileName, string x86FileName) =
+            GuestEnvironmentLayoutGenerator.DeriveHookFileNames(resolvedStagingDir);
+
         for (int i = 0; i < s_hookBinaryTargets.Length; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             (string arch, string fileName) = s_hookBinaryTargets[i];
+            string stagedFileName = string.Equals(arch, "x64", StringComparison.Ordinal)
+                ? x64FileName
+                : x86FileName;
 
             string? hostDllPath = TryLocateHostHookBinary(fileName);
             if (string.IsNullOrWhiteSpace(hostDllPath))
@@ -896,10 +917,19 @@ internal sealed partial class GuestControlClient
                 }
 
                 byte[] rawBytes = await File.ReadAllBytesAsync(fullPath, cancellationToken).ConfigureAwait(false);
-                byte[] strippedBytes = PeAuthenticodeStripper.StripToBytes(rawBytes);
+                byte[] strippedBytes = PeAuthenticodeStripper.StripAndPatchExportNameToBytes(
+                    rawBytes,
+                    stagedFileName);
                 string strippedSha256 = Convert.ToHexStringLower(SHA256.HashData(strippedBytes));
 
-                bool deployed = await DeployHookBinaryAsync(runtimeVmId, arch, strippedBytes, strippedSha256, cancellationToken)
+                bool deployed = await DeployHookBinaryAsync(
+                        runtimeVmId,
+                        arch,
+                        strippedBytes,
+                        strippedSha256,
+                        hookStagingDirectory: resolvedStagingDir,
+                        hookStagedFileName: stagedFileName,
+                        cancellationToken: cancellationToken)
                     .ConfigureAwait(false);
                 if (deployed)
                 {

@@ -18,6 +18,7 @@
 #include "sv_ring.h"
 #include "sv_seh.h"
 #include "sv_tlv_encoder.h"
+#include "sv_trampoline.h"
 
 // ---------------------------------------------------------------------------
 // Lock-Free Hollowing Tracker (tracks remote PIDs unmapped or written with PE)
@@ -168,6 +169,105 @@ static bool IsExecProtection(_In_ ULONG protect) {
          base == PAGE_EXECUTE_WRITECOPY;
 }
 
+static bool IsCurrentProcessHandle(_In_opt_ HANDLE process_handle) {
+  if (process_handle == SV_NT_CURRENT_PROCESS) {
+    return true;
+  }
+  if (process_handle == NULL) {
+    return false;
+  }
+  return NtCompareObjects(process_handle, SV_NT_CURRENT_PROCESS) == STATUS_SUCCESS;
+}
+
+static bool RangesOverlapPageRounded(_In_ uintptr_t req_base, _In_ size_t req_size,
+                                     _In_ uintptr_t guard_start, _In_ uintptr_t guard_end) {
+  if (req_base == 0u || guard_start == 0u || guard_end <= guard_start) {
+    return false;
+  }
+  if (req_size == 0u) {
+    return req_base >= guard_start && req_base < guard_end;
+  }
+  const uintptr_t page_mask = ~(uintptr_t)0xFFFu;
+  const uintptr_t req_first = req_base & page_mask;
+  const uintptr_t max_addr = ~(uintptr_t)0u;
+  uintptr_t req_last_page = max_addr & page_mask;
+  if ((req_size - 1u) <= (max_addr - req_base)) {
+    req_last_page = (req_base + (req_size - 1u)) & page_mask;
+  }
+  const uintptr_t req_last = req_last_page | (uintptr_t)0xFFFu;
+  const uintptr_t guard_first = guard_start & page_mask;
+  const uintptr_t guard_last = ((guard_end - 1u) & page_mask) | (uintptr_t)0xFFFu;
+  return req_first <= guard_last && guard_first <= req_last;
+}
+
+static bool ShouldBlockSelfProtect(_In_ uintptr_t req_base, _In_ size_t req_size,
+                                   _In_ ULONG new_protect) {
+  if (req_base == 0u) {
+    return false;
+  }
+
+  uintptr_t ctrl_start = 0u;
+  uintptr_t ctrl_end = 0u;
+  SvRingGetControlPageRange(&ctrl_start, &ctrl_end);
+  if (RangesOverlapPageRounded(req_base, req_size, ctrl_start, ctrl_end)) {
+    return true;
+  }
+
+  uintptr_t data_start = 0u;
+  uintptr_t data_end = 0u;
+  SvRingGetDataRingRange(&data_start, &data_end);
+  if (RangesOverlapPageRounded(req_base, req_size, data_start, data_end)) {
+    return true;
+  }
+
+  uintptr_t self_start = 0u;
+  uintptr_t self_end = 0u;
+  SvModuleHooksGetSelfRange(&self_start, &self_end);
+  if (RangesOverlapPageRounded(req_base, req_size, self_start, self_end)) {
+    return true;
+  }
+
+  const ULONG base_prot = new_protect & 0xFFu;
+  const bool destructive_self = IsWriteProtection(new_protect) || base_prot == PAGE_NOACCESS ||
+                                ((new_protect & PAGE_GUARD) != 0u);
+
+  if ((destructive_self || !IsExecProtection(new_protect)) &&
+      SvTrampolineOverlapsAnySlab(req_base, req_size)) {
+    return true;
+  }
+
+  return false;
+}
+
+static bool ShouldBlockSelfUnmap(_In_ uintptr_t base_va) {
+  if (base_va == 0u) {
+    return false;
+  }
+
+  uintptr_t self_start = 0u;
+  uintptr_t self_end = 0u;
+  SvModuleHooksGetSelfRange(&self_start, &self_end);
+  if (RangesOverlapPageRounded(base_va, 0u, self_start, self_end)) {
+    return true;
+  }
+
+  uintptr_t ctrl_start = 0u;
+  uintptr_t ctrl_end = 0u;
+  SvRingGetControlPageRange(&ctrl_start, &ctrl_end);
+  if (RangesOverlapPageRounded(base_va, 0u, ctrl_start, ctrl_end)) {
+    return true;
+  }
+
+  uintptr_t data_start = 0u;
+  uintptr_t data_end = 0u;
+  SvRingGetDataRingRange(&data_start, &data_end);
+  if (RangesOverlapPageRounded(base_va, 0u, data_start, data_end)) {
+    return true;
+  }
+
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // Original Function Pointer Typedefs & Slots (33 Process/Memory/Thread APIs)
 // ---------------------------------------------------------------------------
@@ -221,6 +321,9 @@ typedef NTSTATUS(NTAPI* SvNtMapViewOfSectionFn)(
 
 typedef NTSTATUS(NTAPI* SvNtUnmapViewOfSectionFn)(_In_ HANDLE process_handle,
                                                   _In_opt_ PVOID base_address);
+
+typedef NTSTATUS(NTAPI* SvNtUnmapViewOfSectionExFn)(_In_ HANDLE process_handle,
+                                                    _In_opt_ PVOID base_address, _In_ ULONG flags);
 
 typedef NTSTATUS(NTAPI* SvNtCreateSectionFn)(_Out_ PHANDLE section_handle,
                                              _In_ ACCESS_MASK desired_access,
@@ -483,6 +586,7 @@ static void* g_orig_nt_read_vm = NULL;
 static void* g_orig_nt_protect_vm = NULL;
 static void* g_orig_nt_map_view = NULL;
 static void* g_orig_nt_unmap_view = NULL;
+static void* g_orig_nt_unmap_view_ex = NULL;
 static void* g_orig_nt_create_section = NULL;
 static void* g_orig_nt_open_section = NULL;
 static void* g_orig_nt_set_context = NULL;
@@ -846,8 +950,7 @@ static NTSTATUS NTAPI HookNtWriteVirtualMemory(_In_ HANDLE process_handle,
     const uint64_t ec_aux =
         ((uint64_t)target_pid << 32) | (uint64_t)(number_of_bytes_to_write & 0xFFFFFFFFu);
     (void)SvRingPublishSecuritySignal(kSvSignalEarlyCascadeInjection, kSvSeverityCritical, 96u,
-                                      caller.trust_tier, caller.caller_rva, ec_aux,
-                                      "Early Cascade remote write targeting ntdll.dll", 46u);
+                                      caller.trust_tier, caller.caller_rva, ec_aux, NULL, 0u);
     if (buffer != NULL && number_of_bytes_to_write > 0u) {
       if (number_of_bytes_to_write <= kSvMaxMemoryPayloadChunkBytes) {
         if (SvRingPublishMemoryPayload(kSvMemReasonEarlyCascade, (uint64_t)(uintptr_t)base_address,
@@ -897,8 +1000,8 @@ static NTSTATUS NTAPI HookNtWriteVirtualMemory(_In_ HANDLE process_handle,
       if (looks_like_pe) {
         (void)SvRingPublishSecuritySignal(
             kSvSignalRemotePeInjection, kSvSeverityHigh, 90u, caller.trust_tier, caller.caller_rva,
-            ((uint64_t)target_pid << 32) | (uint64_t)(number_of_bytes_to_write & 0xFFFFFFFFu),
-            "Remote MZ/PE write via NtWriteVirtualMemory", 43u);
+            ((uint64_t)target_pid << 32) | (uint64_t)(number_of_bytes_to_write & 0xFFFFFFFFu), NULL,
+            0u);
       }
     }
 
@@ -918,8 +1021,8 @@ static NTSTATUS NTAPI HookNtWriteVirtualMemory(_In_ HANDLE process_handle,
         (void)SvRingPublishSecuritySignal(
             kSvSignalWaitingThreadHijacking, kSvSeverityCritical, 94u, caller.trust_tier,
             caller.caller_rva,
-            ((uint64_t)target_pid << 32) | (uint64_t)(number_of_bytes_to_write & 0xFFFFFFFFu),
-            "Waiting Thread Hijacking remote stack/RW overwrite", 50u);
+            ((uint64_t)target_pid << 32) | (uint64_t)(number_of_bytes_to_write & 0xFFFFFFFFu), NULL,
+            0u);
       }
     }
   }
@@ -1008,9 +1111,22 @@ static NTSTATUS NTAPI HookNtProtectVirtualMemory(_In_opt_ HANDLE process_handle,
     event_flags |= (uint16_t)kSvEventFlagBadPointerRecovered;
   }
 
+  const bool is_self_proc = IsCurrentProcessHandle(process_handle);
+  if (is_self_proc && captured_base != NULL &&
+      ShouldBlockSelfProtect((uintptr_t)captured_base, (size_t)captured_size, new_protect)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvRingIncrementUnhookDetected();
+    (void)SvRingPublishSecuritySignal(kSvSignalHookTamperedOrUnhooked, kSvSeverityCritical, 98u,
+                                      caller.trust_tier, caller.caller_rva,
+                                      (uint64_t)(uintptr_t)captured_base, NULL, 0u);
+    SvReentrancyLeave(slot);
+    return STATUS_ACCESS_DENIED;
+  }
+
   MEMORY_BASIC_INFORMATION pre_mbi = {0};
   bool have_pre_mbi = false;
-  if (process_handle == SV_NT_CURRENT_PROCESS && captured_base != NULL) {
+  if (is_self_proc && captured_base != NULL) {
     SIZE_T mbi_len = 0u;
     if (NT_SUCCESS(NtQueryVirtualMemory(SV_NT_CURRENT_PROCESS, captured_base,
                                         kSvMemoryBasicInformation, &pre_mbi, sizeof(pre_mbi),
@@ -1019,7 +1135,8 @@ static NTSTATUS NTAPI HookNtProtectVirtualMemory(_In_opt_ HANDLE process_handle,
     }
   }
 
-  const NTSTATUS status = orig(process_handle, base_address, region_size, new_protect, old_protect);
+  volatile NTSTATUS status =
+      orig(process_handle, base_address, region_size, new_protect, old_protect);
 
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
@@ -1027,7 +1144,7 @@ static NTSTATUS NTAPI HookNtProtectVirtualMemory(_In_opt_ HANDLE process_handle,
   // 1. Detect write-enable on ntdll.dll / kernel32.dll / kernelbase.dll .text (unhooking prelude).
   // Skip ntdll's own internal non-executable .mrdata toggles (LdrpProtectMrdata).
   const bool is_code_page = have_pre_mbi && IsExecProtection(pre_mbi.Protect);
-  if (process_handle == SV_NT_CURRENT_PROCESS && IsWriteProtection(new_protect) &&
+  if (is_self_proc && IsWriteProtection(new_protect) &&
       (is_code_page || caller.trust_tier >= kSvCallerTrustApp)) {
     const char* core_dll = NULL;
     uint16_t core_len = 0u;
@@ -1044,9 +1161,9 @@ static NTSTATUS NTAPI HookNtProtectVirtualMemory(_In_opt_ HANDLE process_handle,
   }
 
   // 2. Detect RW -> RX transition on MEM_PRIVATE memory (in-memory unpacker / shellcode!).
-  if (NT_SUCCESS(status) && process_handle == SV_NT_CURRENT_PROCESS && have_pre_mbi &&
-      pre_mbi.Type == MEM_PRIVATE && !IsExecProtection(pre_mbi.Protect) &&
-      IsExecProtection(new_protect) && captured_base != NULL) {
+  if (NT_SUCCESS(status) && is_self_proc && have_pre_mbi && pre_mbi.Type == MEM_PRIVATE &&
+      !IsExecProtection(pre_mbi.Protect) && IsExecProtection(new_protect) &&
+      captured_base != NULL) {
     uint8_t probe[64] = {0};
     const SIZE_T eff_size = (captured_size > 0u) ? captured_size : pre_mbi.RegionSize;
     if (eff_size >= 64u && SvSafeCopyBytes(probe, captured_base, sizeof(probe))) {
@@ -1068,9 +1185,7 @@ static NTSTATUS NTAPI HookNtProtectVirtualMemory(_In_opt_ HANDLE process_handle,
         }
         (void)SvRingPublishSecuritySignal(
             kSvSignalRwToRxUnpack, is_mz ? kSvSeverityHigh : kSvSeverityMedium, is_mz ? 90u : 70u,
-            caller.trust_tier, caller.caller_rva, (uint64_t)(eff_size & 0xFFFFFFFFu),
-            is_mz ? "Private RW->RX MZ/PE unpack detected" : "Private RW->RX code transition",
-            is_mz ? 36u : 30u);
+            caller.trust_tier, caller.caller_rva, (uint64_t)(eff_size & 0xFFFFFFFFu), NULL, 0u);
       }
     }
   }
@@ -1164,9 +1279,61 @@ static NTSTATUS NTAPI HookNtUnmapViewOfSection(_In_ HANDLE process_handle,
     return passthrough_status;
   }
   const void* ret_addr = _ReturnAddress();
+  if (IsCurrentProcessHandle(process_handle) && base_address != NULL &&
+      ShouldBlockSelfUnmap((uintptr_t)base_address)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvRingIncrementUnhookDetected();
+    (void)SvRingPublishSecuritySignal(kSvSignalHookTamperedOrUnhooked, kSvSeverityCritical, 98u,
+                                      caller.trust_tier, caller.caller_rva,
+                                      (uint64_t)(uintptr_t)base_address, NULL, 0u);
+    SvReentrancyLeave(slot);
+    return STATUS_ACCESS_DENIED;
+  }
+
   const uint32_t target_pid = SvHookQueryPidFromProcessHandle(process_handle);
   const bool is_remote = (target_pid != 0u && target_pid != SvGetCurrentProcessId());
-  const NTSTATUS status = orig(process_handle, base_address);
+  volatile NTSTATUS status = orig(process_handle, base_address);
+
+  if (is_remote) {
+    RecordHollowSuspectPid(target_pid);
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddHandlePid(&tlv, 0u, process_handle, target_pid);
+    (void)SvTlvAddPtr(&tlv, 1u, base_address);
+    SvHookPublishTlvWithCaller(kSvApiNtUnmapViewOfSection, kSvApiCatMemory, 0u, (int32_t)status,
+                               &caller, (uint64_t)target_pid, &tlv);
+  }
+  SvReentrancyLeave(slot);
+  return status;
+}
+
+static NTSTATUS NTAPI HookNtUnmapViewOfSectionEx(_In_ HANDLE process_handle,
+                                                 _In_opt_ PVOID base_address, _In_ ULONG flags) {
+  SvNtUnmapViewOfSectionExFn orig = (SvNtUnmapViewOfSectionExFn)g_orig_nt_unmap_view_ex;
+  uint32_t slot = 0u;
+  if (!SvRingIsActive() || !SvReentrancyEnter(&slot)) {
+    volatile NTSTATUS passthrough_status = orig(process_handle, base_address, flags);
+    return passthrough_status;
+  }
+  const void* ret_addr = _ReturnAddress();
+  if (IsCurrentProcessHandle(process_handle) && base_address != NULL &&
+      ShouldBlockSelfUnmap((uintptr_t)base_address)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvRingIncrementUnhookDetected();
+    (void)SvRingPublishSecuritySignal(kSvSignalHookTamperedOrUnhooked, kSvSeverityCritical, 98u,
+                                      caller.trust_tier, caller.caller_rva,
+                                      (uint64_t)(uintptr_t)base_address, NULL, 0u);
+    SvReentrancyLeave(slot);
+    return STATUS_ACCESS_DENIED;
+  }
+
+  const uint32_t target_pid = SvHookQueryPidFromProcessHandle(process_handle);
+  const bool is_remote = (target_pid != 0u && target_pid != SvGetCurrentProcessId());
+  volatile NTSTATUS status = orig(process_handle, base_address, flags);
 
   if (is_remote) {
     RecordHollowSuspectPid(target_pid);
@@ -1467,8 +1634,7 @@ static NTSTATUS NTAPI HookNtResumeThread(_In_opt_ HANDLE thread_handle,
 
   if (NT_SUCCESS(status) && is_hollow_suspect) {
     (void)SvRingPublishSecuritySignal(kSvSignalProcessHollowing, kSvSeverityCritical, 95u,
-                                      caller.trust_tier, caller.caller_rva, aux,
-                                      "NtResumeThread on remotely modified/hollowed process", 52u);
+                                      caller.trust_tier, caller.caller_rva, aux, NULL, 0u);
   }
 
   SvReentrancyLeave(slot);
@@ -2031,8 +2197,7 @@ static NTSTATUS NTAPI HookNtQueryInformationWorkerFactory(_In_ HANDLE worker_fac
     SvHookPublishTlvWithCaller(kSvApiNtQueryInformationWorkerFactory, kSvApiCatProcess, 0u,
                                (int32_t)status, &caller, aux, &tlv);
     (void)SvRingPublishSecuritySignal(kSvSignalPoolPartyInjection, kSvSeverityCritical, 95u,
-                                      caller.trust_tier, caller.caller_rva, aux,
-                                      "PoolParty NtQueryInformationWorkerFactory", 41u);
+                                      caller.trust_tier, caller.caller_rva, aux, NULL, 0u);
   }
   SvReentrancyLeave(slot);
   return status;
@@ -2063,8 +2228,7 @@ static NTSTATUS NTAPI HookNtSetInformationWorkerFactory(_In_ HANDLE worker_facto
     SvHookPublishTlvWithCaller(kSvApiNtSetInformationWorkerFactory, kSvApiCatProcess, 0u,
                                (int32_t)status, &caller, aux, &tlv);
     (void)SvRingPublishSecuritySignal(kSvSignalPoolPartyInjection, kSvSeverityCritical, 95u,
-                                      caller.trust_tier, caller.caller_rva, aux,
-                                      "PoolParty NtSetInformationWorkerFactory", 39u);
+                                      caller.trust_tier, caller.caller_rva, aux, NULL, 0u);
   }
   SvReentrancyLeave(slot);
   return status;
@@ -2098,8 +2262,7 @@ static NTSTATUS NTAPI HookNtSetIoCompletion(_In_ HANDLE io_completion, _In_opt_ 
     if (suspicious) {
       (void)SvRingPublishSecuritySignal(kSvSignalPoolPartyInjection, kSvSeverityCritical, 95u,
                                         caller.trust_tier, caller.caller_rva,
-                                        (uint64_t)(uintptr_t)io_completion,
-                                        "PoolParty remote NtSetIoCompletion", 34u);
+                                        (uint64_t)(uintptr_t)io_completion, NULL, 0u);
     }
   }
   SvReentrancyLeave(slot);
@@ -2136,8 +2299,7 @@ static NTSTATUS NTAPI HookNtSetIoCompletionEx(_In_ HANDLE io_completion, _In_ HA
     if (remote_dup || caller.trust_tier == kSvCallerTrustUnbackedExec) {
       (void)SvRingPublishSecuritySignal(kSvSignalPoolPartyInjection, kSvSeverityCritical, 95u,
                                         caller.trust_tier, caller.caller_rva,
-                                        (uint64_t)(uintptr_t)io_completion,
-                                        "PoolParty NtSetIoCompletionEx TP_DIRECT", 39u);
+                                        (uint64_t)(uintptr_t)io_completion, NULL, 0u);
     }
   }
   SvReentrancyLeave(slot);
@@ -2207,8 +2369,7 @@ static NTSTATUS NTAPI HookNtAssociateWaitCompletionPacket(
     if (remote_dup || caller.trust_tier == kSvCallerTrustUnbackedExec) {
       (void)SvRingPublishSecuritySignal(kSvSignalPoolPartyInjection, kSvSeverityCritical, 95u,
                                         caller.trust_tier, caller.caller_rva,
-                                        (uint64_t)(uintptr_t)io_completion,
-                                        "PoolParty NtAssociateWaitCompletionPacket", 41u);
+                                        (uint64_t)(uintptr_t)io_completion, NULL, 0u);
     }
   }
   SvReentrancyLeave(slot);
@@ -2281,8 +2442,7 @@ static NTSTATUS NTAPI HookNtAlpcSetInformation(_In_ HANDLE port_handle, _In_ ULO
         (remote_dup || caller.trust_tier == kSvCallerTrustUnbackedExec ||
          (NT_SUCCESS(status) && caller.trust_tier >= kSvCallerTrustApp))) {
       (void)SvRingPublishSecuritySignal(kSvSignalPoolPartyInjection, kSvSeverityCritical, 95u,
-                                        caller.trust_tier, caller.caller_rva, aux,
-                                        "PoolParty NtAlpcSetInformation TP_ALPC", 38u);
+                                        caller.trust_tier, caller.caller_rva, aux, NULL, 0u);
     }
   }
   SvReentrancyLeave(slot);
@@ -2386,8 +2546,7 @@ static NTSTATUS NTAPI HookNtSetInformationJobObject(_In_ HANDLE job_handle, _In_
     if (info_class == kSvJobObjectAssociateCompletionPortClass &&
         (remote_dup || caller.trust_tier == kSvCallerTrustUnbackedExec)) {
       (void)SvRingPublishSecuritySignal(kSvSignalPoolPartyInjection, kSvSeverityCritical, 95u,
-                                        caller.trust_tier, caller.caller_rva, aux,
-                                        "PoolParty NtSetInformationJobObject TP_JOB", 42u);
+                                        caller.trust_tier, caller.caller_rva, aux, NULL, 0u);
     }
   }
   SvReentrancyLeave(slot);
@@ -2488,8 +2647,7 @@ static NTSTATUS NTAPI HookNtSetTimer2(_In_ HANDLE timer_handle, _In_ PLARGE_INTE
     if (remote_dup || caller.trust_tier == kSvCallerTrustUnbackedExec) {
       (void)SvRingPublishSecuritySignal(kSvSignalPoolPartyInjection, kSvSeverityCritical, 95u,
                                         caller.trust_tier, caller.caller_rva,
-                                        (uint64_t)(uintptr_t)timer_handle,
-                                        "PoolParty NtSetTimer2 remote IRTimer", 36u);
+                                        (uint64_t)(uintptr_t)timer_handle, NULL, 0u);
     }
   }
   SvReentrancyLeave(slot);
@@ -2523,9 +2681,9 @@ static NTSTATUS NTAPI HookTpAllocIoCompletion(_Out_ PVOID* io_return, _In_ HANDL
       SvHookPublishTlvWithCaller(kSvApiTpAllocIoCompletion, kSvApiCatProcess, 0u, (int32_t)status,
                                  &caller, (uint64_t)(uintptr_t)callback, &tlv);
       if (unbacked_cb || remote_dup || caller.trust_tier == kSvCallerTrustUnbackedExec) {
-        (void)SvRingPublishSecuritySignal(
-            kSvSignalPoolPartyInjection, kSvSeverityCritical, 95u, caller.trust_tier,
-            caller.caller_rva, (uint64_t)(uintptr_t)callback, "PoolParty TpAllocIoCompletion", 29u);
+        (void)SvRingPublishSecuritySignal(kSvSignalPoolPartyInjection, kSvSeverityCritical, 95u,
+                                          caller.trust_tier, caller.caller_rva,
+                                          (uint64_t)(uintptr_t)callback, NULL, 0u);
       }
     }
     SvReentrancyLeave(slot);
@@ -2564,8 +2722,7 @@ static NTSTATUS NTAPI HookTpAllocAlpcCompletion(_Out_ PVOID* alpc_return, _In_ H
       if (high_conf || (NT_SUCCESS(status) && caller.trust_tier >= kSvCallerTrustApp)) {
         (void)SvRingPublishSecuritySignal(kSvSignalPoolPartyInjection, kSvSeverityCritical, 95u,
                                           caller.trust_tier, caller.caller_rva,
-                                          (uint64_t)(uintptr_t)callback,
-                                          "PoolParty TpAllocAlpcCompletion", 31u);
+                                          (uint64_t)(uintptr_t)callback, NULL, 0u);
       }
     }
     SvReentrancyLeave(slot);
@@ -2604,8 +2761,7 @@ static NTSTATUS NTAPI HookTpAllocAlpcCompletionEx(_Out_ PVOID* alpc_return, _In_
       if (high_conf || (NT_SUCCESS(status) && caller.trust_tier >= kSvCallerTrustApp)) {
         (void)SvRingPublishSecuritySignal(kSvSignalPoolPartyInjection, kSvSeverityCritical, 95u,
                                           caller.trust_tier, caller.caller_rva,
-                                          (uint64_t)(uintptr_t)callback,
-                                          "PoolParty TpAllocAlpcCompletionEx", 33u);
+                                          (uint64_t)(uintptr_t)callback, NULL, 0u);
       }
     }
     SvReentrancyLeave(slot);
@@ -2644,8 +2800,7 @@ static NTSTATUS NTAPI HookTpAllocJobNotification(_Out_ PVOID* job_return, _In_ H
       if (high_conf || (NT_SUCCESS(status) && caller.trust_tier >= kSvCallerTrustApp)) {
         (void)SvRingPublishSecuritySignal(kSvSignalPoolPartyInjection, kSvSeverityCritical, 95u,
                                           caller.trust_tier, caller.caller_rva,
-                                          (uint64_t)(uintptr_t)callback,
-                                          "PoolParty TpAllocJobNotification", 32u);
+                                          (uint64_t)(uintptr_t)callback, NULL, 0u);
       }
     }
     SvReentrancyLeave(slot);
@@ -2790,10 +2945,9 @@ static NTSTATUS NTAPI HookNtCreateProcessEx(_Out_ PHANDLE process_handle,
     RecordHollowSuspectPid(created_pid);
   }
   if (section_handle != NULL && caller.trust_tier >= kSvCallerTrustApp) {
-    (void)SvRingPublishSecuritySignal(
-        kSvSignalProcessGhosting, kSvSeverityCritical, 96u, caller.trust_tier, caller.caller_rva,
-        (uint64_t)(uintptr_t)section_handle,
-        "NtCreateProcessEx from image section (Ghosting/Herpaderping)", 60u);
+    (void)SvRingPublishSecuritySignal(kSvSignalProcessGhosting, kSvSeverityCritical, 96u,
+                                      caller.trust_tier, caller.caller_rva,
+                                      (uint64_t)(uintptr_t)section_handle, NULL, 0u);
     if (created_pid != 0u && created_pid != SvGetCurrentProcessId()) {
       (void)SvRingRequestMemorySnapshot(created_pid, 0u, 0u, (uint32_t)kSvMemReasonGhostingImage,
                                         kSvSnapFlagCheckBackingFile | kSvSnapFlagSyncWait, 0u,
@@ -2843,9 +2997,9 @@ HookNtCreateProcess(_Out_ PHANDLE process_handle, _In_ ACCESS_MASK desired_acces
     RecordHollowSuspectPid(created_pid);
   }
   if (section_handle != NULL && caller.trust_tier >= kSvCallerTrustApp) {
-    (void)SvRingPublishSecuritySignal(
-        kSvSignalProcessGhosting, kSvSeverityCritical, 96u, caller.trust_tier, caller.caller_rva,
-        (uint64_t)(uintptr_t)section_handle, "NtCreateProcess from image section", 34u);
+    (void)SvRingPublishSecuritySignal(kSvSignalProcessGhosting, kSvSeverityCritical, 96u,
+                                      caller.trust_tier, caller.caller_rva,
+                                      (uint64_t)(uintptr_t)section_handle, NULL, 0u);
     if (created_pid != 0u && created_pid != SvGetCurrentProcessId()) {
       (void)SvRingRequestMemorySnapshot(created_pid, 0u, 0u, (uint32_t)kSvMemReasonGhostingImage,
                                         kSvSnapFlagCheckBackingFile | kSvSnapFlagSyncWait, 0u,
@@ -3087,8 +3241,7 @@ static NTSTATUS NTAPI HookNtAlertResumeThread(_In_opt_ HANDLE thread_handle,
                              &caller, aux, &tlv);
   if (NT_SUCCESS(status) && is_hollow_suspect) {
     (void)SvRingPublishSecuritySignal(kSvSignalProcessHollowing, kSvSeverityCritical, 95u,
-                                      caller.trust_tier, caller.caller_rva, aux,
-                                      "NtAlertResumeThread on remotely modified process", 48u);
+                                      caller.trust_tier, caller.caller_rva, aux, NULL, 0u);
   }
   SvReentrancyLeave(slot);
   return status;
@@ -3248,9 +3401,9 @@ static NTSTATUS NTAPI HookNtSetInformationProcess(_In_ HANDLE process_handle, _I
     SvHookPublishTlvWithCaller(kSvApiNtSetInformationProcess, kSvApiCatProcess, 0u, (int32_t)status,
                                &caller, aux, &tlv);
     if (is_ic_tamper) {
-      (void)SvRingPublishSecuritySignal(
-          kSvSignalInstrumentationCallbackTampered, kSvSeverityCritical, 98u, caller.trust_tier,
-          caller.caller_rva, aux, "ProcessInstrumentationCallback tampered", 39u);
+      (void)SvRingPublishSecuritySignal(kSvSignalInstrumentationCallbackTampered,
+                                        kSvSeverityCritical, 98u, caller.trust_tier,
+                                        caller.caller_rva, aux, NULL, 0u);
     }
   }
   SvReentrancyLeave(slot);
@@ -3277,10 +3430,9 @@ static LPVOID WINAPI HookCreateFiber(_In_ SIZE_T stack_size, _In_ PVOID start_ad
       SvHookPublishTlvWithCaller(kSvApiCreateFiber, kSvApiCatProcess, 0u, (fiber != NULL) ? 1 : 0,
                                  &caller, (uint64_t)(uintptr_t)start_address, &tlv);
       if (unbacked_start) {
-        (void)SvRingPublishSecuritySignal(
-            kSvSignalRwToRxUnpack, kSvSeverityHigh, 88u, caller.trust_tier, caller.caller_rva,
-            (uint64_t)(uintptr_t)start_address,
-            "CreateFiber with unbacked executable start routine", 50u);
+        (void)SvRingPublishSecuritySignal(kSvSignalRwToRxUnpack, kSvSeverityHigh, 88u,
+                                          caller.trust_tier, caller.caller_rva,
+                                          (uint64_t)(uintptr_t)start_address, NULL, 0u);
       }
     }
     SvReentrancyLeave(slot);
@@ -3355,6 +3507,8 @@ static const SvHookSpec kSvProcessNtdllSpecs[] = {
      &g_orig_nt_map_view, false},
     {"NtUnmapViewOfSection", "ntdll!NtUnmapViewOfSection", (void*)HookNtUnmapViewOfSection,
      &g_orig_nt_unmap_view, false},
+    {"NtUnmapViewOfSectionEx", "ntdll!NtUnmapViewOfSectionEx", (void*)HookNtUnmapViewOfSectionEx,
+     &g_orig_nt_unmap_view_ex, false},
     {"NtCreateSection", "ntdll!NtCreateSection", (void*)HookNtCreateSection,
      &g_orig_nt_create_section, false},
     {"NtOpenSection", "ntdll!NtOpenSection", (void*)HookNtOpenSection, &g_orig_nt_open_section,

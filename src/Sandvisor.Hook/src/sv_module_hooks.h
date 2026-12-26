@@ -98,6 +98,12 @@ typedef struct SvPeExportInfo {
 // Records our own DLL instance handle (called from SvDllMain on DLL_PROCESS_ATTACH).
 void SvModuleHooksSetSelfModule(_In_opt_ PVOID module_base);
 
+// Returns our own DLL base address (NULL if not recorded).
+_Ret_maybenull_ PVOID SvModuleHooksGetSelfModule(void);
+
+// Returns our own DLL [start, end) image range (0, 0 if not recorded).
+void SvModuleHooksGetSelfRange(_Out_ uintptr_t* start, _Out_ uintptr_t* end);
+
 // Walks already-loaded PEB->Ldr->InMemoryOrderModuleList, installs all matching hooks
 // in one immutable W^X startup batch slab, and registers LdrRegisterDllNotification
 // for dynamically loaded DLLs. Must be called from SvHookInit outside LdrpLoaderLock.

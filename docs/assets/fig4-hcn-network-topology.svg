@@ -28,7 +28,7 @@
   </defs>
 
   <rect width="1080" height="470" fill="#FFFFFF"/>
-  <text x="40" y="38" class="f h1">Figure 6  Four Network Isolation Topologies (HCN and Crash-Surviving Kernel WFP)</text>
+  <text x="40" y="38" class="f h1">Four Network Isolation Topologies (HCN and Crash-Surviving Kernel WFP)</text>
 
   <!-- Quadrant 1: Air-Gapped -->
   <rect x="40" y="60" width="488" height="178" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
@@ -67,7 +67,7 @@
 
   <rect x="720" y="114" width="126" height="66" rx="7" fill="#1D1D1F"/>
   <text x="783" y="143" class="f node-inv">VFP &amp; Static WFP</text>
-  <text x="783" y="160" class="f meta-inv">Pre-NAT &amp; IPv6</text>
+  <text x="783" y="160" class="f meta-inv">4-Layer Pre-NAT &amp; IPv6</text>
 
   <line x1="846" y1="132" x2="896" y2="132" stroke="#86868B" stroke-width="1.3" stroke-dasharray="4 3"/>
   <text x="871" y="124" class="f tag">✕</text>
@@ -79,7 +79,7 @@
   <use href="#i-globe" x="914" y="158" width="14" height="14" class="ic" stroke="#0071E3"/>
   <text x="966" y="169" class="f tag-ok">Internet</text>
 
-  <text x="796" y="212" class="f meta">Survives service crash; blocks host IPs, LAN, CGNAT, IPv6 ULA/NAT64, peers</text>
+  <text x="796" y="212" class="f meta">Survives service crash; blocks host IPs, LAN, on-link subnets, CGNAT, IPv6 &amp; peers</text>
 
   <!-- Quadrant 3: Custom NAT -->
   <rect x="40" y="262" width="488" height="178" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>

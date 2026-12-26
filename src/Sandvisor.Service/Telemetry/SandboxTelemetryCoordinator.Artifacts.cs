@@ -114,7 +114,10 @@ internal sealed partial class SandboxTelemetryCoordinator
                 ? ServiceRequestHelpers.FindBaseImage(stateDoc, template.BaseImageId)
                 : null;
             IReadOnlyList<string> exclusionPrefixes =
-                GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(template, baseImage);
+                GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(
+                    template,
+                    baseImage,
+                    profile.HookStagingDirectory);
 
             Dictionary<string, CopiedInBaselineEntry>? copiedInBaseline = null;
             if (TryExecuteWithDatabase(

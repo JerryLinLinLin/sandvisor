@@ -1650,6 +1650,24 @@ internal sealed partial class SandboxStorageCoordinator
                             ?? existing?.EnableApiHooking
                             ?? state.Settings.EnableApiHooking);
 
+                    string? preservedHookStagingDirectory = null;
+                    if (GuestEnvironmentLayoutGenerator.TryNormalizeHookStagingDirectory(
+                            existing?.HookStagingDirectory,
+                            out string existingHookDir))
+                    {
+                        preservedHookStagingDirectory = existingHookDir;
+                    }
+                    else if (!string.IsNullOrWhiteSpace(existing?.HookStagingDirectory))
+                    {
+                        preservedHookStagingDirectory = existing.HookStagingDirectory.Trim();
+                    }
+                    else if (GuestEnvironmentLayoutGenerator.TryNormalizeHookStagingDirectory(
+                        incomingProfile.HookStagingDirectory,
+                        out string incomingHookDir))
+                    {
+                        preservedHookStagingDirectory = incomingHookDir;
+                    }
+
                     SandboxProfile normalized = incomingProfile with
                     {
                         Id = sandboxId,
@@ -1671,6 +1689,7 @@ internal sealed partial class SandboxStorageCoordinator
                             : caller.Sid,
                         LaunchTargetPath = existing?.LaunchTargetPath,
                         LaunchTargetIsDirectory = existing?.LaunchTargetIsDirectory,
+                        HookStagingDirectory = preservedHookStagingDirectory,
                     };
 
                     if (isRunning
@@ -1730,11 +1749,12 @@ internal sealed partial class SandboxStorageCoordinator
                     warningMessage = SandboxRuntimeCoordinator.CombineWarningMessages(warningMessage, vpnWarning);
 
                     SandvisorStateDocument updatedState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+                    SandboxProfile latestSandbox = ServiceRequestHelpers.FindSandbox(updatedState, normalized.Id) ?? normalized;
                     return new IpcResponse(
                         RequestId: requestId,
                         Success: true,
                         State: updatedState,
-                        Sandbox: normalized,
+                        Sandbox: latestSandbox,
                         RequiresRestart: requiresRestart,
                         WarningMessage: warningMessage,
                         LiveAppliedChanges: liveApplied.Count > 0 ? liveApplied : null);

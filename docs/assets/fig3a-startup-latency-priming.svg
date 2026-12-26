@@ -1,0 +1,148 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 572" width="1080" height="572">
+  <defs>
+    <style>
+      .f { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif; }
+      .h1 { font-size: 17px; font-weight: 600; fill: #1D1D1F; }
+      .zone { font-size: 10.5px; font-weight: 600; fill: #6E6E73; letter-spacing: 0.35px; }
+      .subzone { font-size: 10px; font-weight: 600; fill: #6E6E73; letter-spacing: 0.3px; }
+      .node { font-size: 13px; font-weight: 600; fill: #1D1D1F; }
+      .node-xs { font-size: 10.5px; font-weight: 600; fill: #1D1D1F; }
+      .node-inv { font-size: 13px; font-weight: 600; fill: #FFFFFF; }
+      .node-inv-md { font-size: 12px; font-weight: 600; fill: #FFFFFF; }
+      .node-inv-xs { font-size: 10.5px; font-weight: 600; fill: #FFFFFF; }
+      .meta { font-size: 10.5px; fill: #6E6E73; }
+      .meta-sm { font-size: 10px; fill: #6E6E73; }
+      .meta-inv { font-size: 10.5px; fill: #A1A1A6; }
+      .edge { font-size: 10.5px; font-weight: 500; fill: #6E6E73; text-anchor: middle; }
+      .num { font-size: 10.5px; font-weight: 700; fill: #FFFFFF; text-anchor: middle; dominant-baseline: central; }
+      .num-sm { font-size: 9.5px; font-weight: 700; fill: #FFFFFF; text-anchor: middle; dominant-baseline: central; }
+      .ic { fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+    <marker id="a-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#86868B"/>
+    </marker>
+    <marker id="a-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0071E3"/>
+    </marker>
+    <!-- Official Lucide Icons (ISC License) -->
+    <symbol id="i-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol>
+    <symbol id="i-monitor" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"/><path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12"/><path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"/></symbol>
+    <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/></symbol>
+    <symbol id="i-window" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M14 4v4"/><path d="M18 4v4"/><path d="M2 8h20"/></symbol>
+  </defs>
+
+  <rect width="1080" height="572" fill="#FFFFFF"/>
+  <text x="40" y="38" class="f h1">Tier 3 Hidden-Desktop RAIL Session Pre-Warming and Dekker Adopter Barrier</text>
+
+  <!-- Left Zone: Host Privileged Service & Isolated Hidden Desktop -->
+  <rect x="40" y="58" width="424" height="484" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="56" y="80" class="f zone">HOST PRIVILEGED SERVICE &amp; ISOLATED HIDDEN DESKTOP</text>
+
+  <!-- Stage 1: Warm Standby Pool -->
+  <rect x="56" y="96" width="392" height="108" rx="8" fill="#1D1D1F"/>
+  <circle cx="78" cy="122" r="10" fill="#0071E3"/><text x="78" y="122" class="f num">1</text>
+  <use href="#i-server" x="96" y="113" width="17" height="17" class="ic" stroke="#0071E3"/>
+  <text x="120" y="126" class="f node-inv-md">Warm Standby Pool (&gt;= 12 GiB Host RAM)</text>
+  <text x="72" y="152" class="f meta-inv">Checks User Defaults &amp; Single-User SID Ownership</text>
+
+  <rect x="70" y="164" width="364" height="28" rx="6" fill="#2C2C2E" stroke="#48484A"/>
+  <use href="#i-lock" x="80" y="171" width="14" height="14" class="ic" stroke="#0071E3"/>
+  <text x="102" y="182" class="f node-inv-xs">Dekker StoreLoad Adopter Barrier Before RDP Tunnel</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="252" y1="204" x2="252" y2="234" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
+  <text x="346" y="223" class="f edge">Kill-on-Close Job (Suspended)</text>
+
+  <!-- Stage 2: Coordinator P1 -->
+  <rect x="56" y="238" width="392" height="94" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <circle cx="78" cy="264" r="10" fill="#1D1D1F"/><text x="78" y="264" class="f num">2</text>
+  <use href="#i-monitor" x="96" y="255" width="17" height="17" class="ic" stroke="#6E6E73"/>
+  <text x="120" y="268" class="f node">Coordinator P1 (winsta0\default)</text>
+  <text x="72" y="294" class="f meta">Captures Real Monitor Geometry &amp; Per-Monitor DPI</text>
+  <text x="72" y="314" class="f meta">CreateDesktop Omitting DESKTOP_SWITCHDESKTOP</text>
+
+  <!-- Arrow 2 -> Hidden Desktop -->
+  <line x1="252" y1="332" x2="252" y2="362" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
+  <text x="344" y="351" class="f edge">Spawn Suspended on Desktop</text>
+
+  <!-- Subtle Inner Box: Hidden Desktop -->
+  <rect x="52" y="366" width="400" height="160" rx="8" fill="#FFFFFF" stroke="#D2D2D7" stroke-dasharray="4 3"/>
+  <text x="66" y="385" class="f subzone">HIDDEN DESKTOP (ZERO POPUPS / ZERO FOCUS STEAL)</text>
+
+  <!-- Stage 3: Hidden-Desktop Worker P2 -->
+  <rect x="64" y="396" width="376" height="118" rx="8" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.5"/>
+  <circle cx="86" cy="420" r="10" fill="#0071E3"/><text x="86" y="420" class="f num">3</text>
+  <use href="#i-shield" x="104" y="411" width="17" height="17" class="ic" stroke="#0071E3"/>
+  <text x="128" y="424" class="f node">Hidden-Desktop Worker P2</text>
+  <text x="80" y="448" class="f meta">Runs Headless Logon Without Stealing User Focus</text>
+
+  <rect x="78" y="460" width="348" height="42" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="88" y="477" class="f node-xs">Independent Service Peer Verification</text>
+  <text x="88" y="493" class="f meta-sm">Job, Parent PID, SID, Elevation, Image Path, Pinned EPROCESS</text>
+
+  <!-- Right Zone: Warm Standby Virtual Machine -->
+  <rect x="616" y="58" width="424" height="484" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="630" y="80" class="f zone">WARM STANDBY VIRTUAL MACHINE (PAUSED AT 0% CPU / 0 VRAM)</text>
+
+  <!-- Stage 6: Instant Single-User Claim & Live Attach -->
+  <rect x="632" y="96" width="392" height="114" rx="8" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.8"/>
+  <circle cx="654" cy="122" r="10" fill="#0071E3"/><text x="654" y="122" class="f num">6</text>
+  <use href="#i-window" x="672" y="113" width="17" height="17" class="ic" stroke="#0071E3"/>
+  <text x="696" y="126" class="f node">Instant Single-User Claim &amp; Live Attach</text>
+  <text x="648" y="152" class="f meta">Matching-SID Launch Resumes or Adopts In-Flight</text>
+  <text x="648" y="171" class="f meta">Recycles rdpclip.exe Only on Clipboard Policy Change</text>
+  <text x="648" y="190" class="f meta">Attaches Pure-Win32 RAIL Worker for Live Windows</text>
+
+  <!-- Arrow 5 -> 6 -->
+  <line x1="828" y1="246" x2="828" y2="214" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
+  <text x="912" y="234" class="f edge">Resume on SID Match</text>
+
+  <!-- Stage 5: Zero-CPU / Zero-VRAM Pause & Fail-Closed Guard -->
+  <rect x="632" y="246" width="392" height="112" rx="8" fill="#1D1D1F"/>
+  <circle cx="654" cy="272" r="10" fill="#0071E3"/><text x="654" y="272" class="f num">5</text>
+  <use href="#i-power" x="672" y="263" width="17" height="17" class="ic" stroke="#0071E3"/>
+  <text x="696" y="276" class="f node-inv-md">Zero-CPU / Zero-VRAM Pause &amp; Fail-Closed Guard</text>
+  <text x="648" y="302" class="f meta-inv">LUN 1 GPU Drivers Mounted (vGPU Hot-Plug Deferred)</text>
+
+  <rect x="646" y="314" width="364" height="30" rx="6" fill="#2C2C2E" stroke="#48484A"/>
+  <use href="#i-shield" x="656" y="322" width="14" height="14" class="ic" stroke="#A1A1A6"/>
+  <text x="677" y="333" class="f node-inv-xs">Fail-Closed: Post-Exposure Failure Discards Tainted VM</text>
+
+  <!-- Arrow 4 -> 5 -->
+  <line x1="828" y1="394" x2="828" y2="362" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
+  <text x="914" y="382" class="f edge">WTSDisconnected Pause</text>
+
+  <!-- Stage 4: RDP Listener Probe & RAIL Session 1 -->
+  <rect x="632" y="394" width="392" height="124" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <circle cx="654" cy="420" r="10" fill="#1D1D1F"/><text x="654" y="420" class="f num">4</text>
+  <use href="#i-layers" x="672" y="411" width="17" height="17" class="ic" stroke="#6E6E73"/>
+  <text x="696" y="424" class="f node">RDP Listener Probe &amp; RAIL Session 1</text>
+  <text x="648" y="449" class="f meta">GetExtendedTcpTable Port 3389 + Setup Done</text>
+  <text x="648" y="468" class="f meta">Hidden Logon Warms userinit → rdpinit → rdpshell</text>
+
+  <rect x="646" y="480" width="364" height="26" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="658" y="497" class="f meta-sm">Cleanly Disconnects Session 1 (WTSDisconnected) Before Pause</text>
+
+  <!-- Center Hardware & Privilege Boundary -->
+  <line x1="540" y1="58" x2="540" y2="542" stroke="#1D1D1F" stroke-width="1.2" stroke-dasharray="6 5"/>
+
+  <!-- Top Dashed Connector: Stage 1 Dekker Barrier -> Stage 6 Claim/Adopt -->
+  <line x1="448" y1="150" x2="628" y2="150" stroke="#86868B" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#a-gray)"/>
+  <rect x="473" y="108" width="134" height="32" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <text x="540" y="121" class="f edge">Dekker Barrier</text>
+  <text x="540" y="134" class="f edge">Claim or Adopt</text>
+
+  <!-- Center Boundary Label Box -->
+  <rect x="468" y="276" width="144" height="46" rx="8" fill="#FFFFFF" stroke="#1D1D1F"/>
+  <text x="540" y="295" class="f edge" fill="#1D1D1F">Peer-Verified Loopback</text>
+  <text x="540" y="311" class="f edge">&amp; SVA1 HvSocket</text>
+
+  <!-- Bottom Active Priming Connector: Stage 3 P2 -> Service Allowlist -> Stage 4 Guest Session 1 -->
+  <line x1="440" y1="456" x2="628" y2="456" stroke="#0071E3" stroke-width="2" marker-end="url(#a-blue)"/>
+  <rect x="472" y="412" width="136" height="34" rx="8" fill="#0071E3"/>
+  <text x="540" y="423" class="f num-sm">Service Allowlist</text>
+  <text x="540" y="436" class="f num-sm">SVA1 Tunnel (VMBus)</text>
+</svg>

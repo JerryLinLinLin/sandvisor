@@ -34,7 +34,7 @@
   </defs>
 
   <rect width="1080" height="564" fill="#FFFFFF"/>
-  <text x="40" y="38" class="f h1">图 2  多层 VHDX 差分磁盘链（LUN 0 系统盘与 LUN 1 显卡驱动缓存）</text>
+  <text x="40" y="38" class="f h1">多层 VHDX 差分磁盘链（LUN 0 系统盘与 LUN 1 显卡驱动缓存）</text>
 
   <!-- Left Main Canvas: LUN 0 OS Chain -->
   <rect x="40" y="58" width="748" height="398" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>

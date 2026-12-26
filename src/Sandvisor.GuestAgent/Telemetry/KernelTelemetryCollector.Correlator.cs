@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using Sandvisor.Core.Models;
@@ -163,10 +164,16 @@ public sealed partial class KernelTelemetryCollector
     private readonly Dictionary<int, PendingProcessCmdJoin> _pendingProcessCmdJoins = [];
     private readonly HashSet<SignalDedupeKey> _emittedSignals = [];
     private readonly Dictionary<SignalCategoryKey, int> _categoryScores = [];
+    private readonly ConcurrentDictionary<int, byte> _protectedInfraPids = new();
 
     private string _agentServiceName = SandvisorConstants.GuestAgentServiceName;
     private string _railTrackerPipeName = SandvisorConstants.GuestRailTrackerPipeName;
     private string? _agentDirectory;
+    private string? _agentDirectoryTail;
+    private string? _guestVpnDirectory;
+    private string? _guestVpnDirectoryTail;
+    private string? _winFspInstallDirectory;
+    private string? _winFspInstallDirectoryTail;
 
     private Thread? _correlatorThread;
     private int _correlatorStopRequested;
@@ -208,7 +215,9 @@ public sealed partial class KernelTelemetryCollector
     public void ConfigureReverseMonitoringIdentity(
         string? serviceName,
         string? railTrackerPipeName,
-        string? agentDirectory)
+        string? agentDirectory,
+        string? guestVpnDirectory = null,
+        string? winFspInstallDirectory = null)
     {
         if (!string.IsNullOrWhiteSpace(serviceName))
         {
@@ -222,8 +231,87 @@ public sealed partial class KernelTelemetryCollector
 
         if (!string.IsNullOrWhiteSpace(agentDirectory))
         {
-            Volatile.Write(ref _agentDirectory, NormalizeWatchPath(agentDirectory).TrimEnd('\\'));
+            SetAgentDirectory(agentDirectory);
         }
+
+        if (!string.IsNullOrWhiteSpace(guestVpnDirectory))
+        {
+            SetMonitoredDirectory(guestVpnDirectory, ref _guestVpnDirectory, ref _guestVpnDirectoryTail);
+        }
+
+        if (!string.IsNullOrWhiteSpace(winFspInstallDirectory))
+        {
+            SetMonitoredDirectory(winFspInstallDirectory, ref _winFspInstallDirectory, ref _winFspInstallDirectoryTail);
+        }
+    }
+
+    private void SetAgentDirectory(string rawDirectory) =>
+        SetMonitoredDirectory(rawDirectory, ref _agentDirectory, ref _agentDirectoryTail);
+
+    private void SetMonitoredDirectory(string rawDirectory, ref string? targetDir, ref string? targetTail)
+    {
+        string normalized = NormalizeWatchPath(rawDirectory).TrimEnd('\\');
+        if (normalized.Length <= 3)
+        {
+            return;
+        }
+
+        string? tail = normalized.Length > 2 && normalized[1] == ':'
+            ? normalized[2..]
+            : normalized;
+        Volatile.Write(ref targetTail, string.IsNullOrEmpty(tail) ? null : tail);
+        Volatile.Write(ref targetDir, normalized);
+    }
+
+    private static bool MayMatchMonitoredDirectoryTail(
+        ReadOnlySpan<char> rawSpan,
+        string? configuredDir,
+        string? dirTail)
+    {
+        if (string.IsNullOrEmpty(configuredDir))
+        {
+            return false;
+        }
+
+        return string.IsNullOrEmpty(dirTail)
+            || rawSpan.Contains(dirTail.AsSpan(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    public void SetProtectedInfraPid(int pid)
+    {
+        if (pid <= 4 || pid == _currentProcessId || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        _protectedInfraPids[pid] = 0;
+    }
+
+    public void ClearProtectedInfraPid(int pid)
+    {
+        if (pid <= 0)
+        {
+            return;
+        }
+
+        _ = _protectedInfraPids.TryRemove(pid, out _);
+    }
+
+    internal bool IsProtectedInfraPid(int pid) =>
+        pid == _currentProcessId || (pid > 4 && _protectedInfraPids.ContainsKey(pid));
+
+    internal IReadOnlyCollection<int> GetProtectedInfraPidsSnapshot()
+    {
+        List<int> snapshot = [_currentProcessId];
+        foreach (int pid in _protectedInfraPids.Keys)
+        {
+            if (pid > 4 && pid != _currentProcessId)
+            {
+                snapshot.Add(pid);
+            }
+        }
+
+        return snapshot;
     }
 
     public void SetApiHookingEnabled(bool enabled)
@@ -1330,11 +1418,12 @@ public sealed partial class KernelTelemetryCollector
         }
 
         int targetPid = unchecked((int)rawTargetPid);
-        if (targetPid != _currentProcessId)
+        if (!IsProtectedInfraPid(targetPid))
         {
             return;
         }
 
+        bool targetsGuestAgent = targetPid == _currentProcessId;
         DateTimeOffset timestamp = ConvertFileTimeTimestamp(rawTimestamp);
         string? callerName = ResolveProcessName(callerPid);
 
@@ -1352,7 +1441,9 @@ public sealed partial class KernelTelemetryCollector
                     category: "AgentTamper",
                     severity: TelemetrySignalSeverity.Critical,
                     score: 100,
-                    summary: "Tracked process attempted TerminateProcess against GuestAgent.",
+                    summary: targetsGuestAgent
+                        ? "Tracked process attempted TerminateProcess against GuestAgent."
+                        : "Tracked process attempted TerminateProcess against protected guest infrastructure process.",
                     detail: string.Create(
                         CultureInfo.InvariantCulture,
                         $"TargetPid={targetPid}, ReturnCode=0x{returnCode:X8}"),
@@ -1363,6 +1454,11 @@ public sealed partial class KernelTelemetryCollector
 
             case 5: // OpenProcess
             {
+                if (!_trackedPidSet.ContainsKey(callerPid) && IsNoisySystemProcess(callerName))
+                {
+                    return;
+                }
+
                 if (!reader.TryReadUInt32(out uint desiredAccess)
                     || !reader.TryReadUInt32(out uint returnCode))
                 {
@@ -1384,7 +1480,9 @@ public sealed partial class KernelTelemetryCollector
                     category: "AgentTamper",
                     severity: TelemetrySignalSeverity.Critical,
                     score: 95,
-                    summary: "Process requested invasive OpenProcess access to GuestAgent.",
+                    summary: targetsGuestAgent
+                        ? "Process requested invasive OpenProcess access to GuestAgent."
+                        : "Process requested invasive OpenProcess access to protected guest infrastructure process.",
                     detail: string.Create(
                         CultureInfo.InvariantCulture,
                         $"TargetPid={targetPid}, DesiredAccess=0x{desiredAccess:X8}, ReturnCode=0x{returnCode:X8}"),
@@ -1395,6 +1493,11 @@ public sealed partial class KernelTelemetryCollector
 
             case 6: // OpenThread
             {
+                if (!_trackedPidSet.ContainsKey(callerPid) && IsNoisySystemProcess(callerName))
+                {
+                    return;
+                }
+
                 if (!reader.TryReadUInt32(out uint targetThreadId)
                     || !reader.TryReadUInt32(out uint desiredAccess)
                     || !reader.TryReadUInt32(out uint returnCode))
@@ -1417,7 +1520,9 @@ public sealed partial class KernelTelemetryCollector
                     category: "AgentTamper",
                     severity: TelemetrySignalSeverity.Critical,
                     score: 95,
-                    summary: "Process requested invasive OpenThread access to GuestAgent.",
+                    summary: targetsGuestAgent
+                        ? "Process requested invasive OpenThread access to GuestAgent."
+                        : "Process requested invasive OpenThread access to protected guest infrastructure process.",
                     detail: string.Create(
                         CultureInfo.InvariantCulture,
                         $"TargetPid={targetPid}, TargetTid={targetThreadId}, DesiredAccess=0x{desiredAccess:X8}, ReturnCode=0x{returnCode:X8}"),
@@ -1603,25 +1708,71 @@ public sealed partial class KernelTelemetryCollector
         }
 
         string? agentDir = Volatile.Read(ref _agentDirectory);
-        if (!string.IsNullOrEmpty(agentDir))
+        string? guestVpnDir = Volatile.Read(ref _guestVpnDirectory);
+        string? winFspDir = Volatile.Read(ref _winFspInstallDirectory);
+        if (!string.IsNullOrEmpty(agentDir)
+            || !string.IsNullOrEmpty(guestVpnDir)
+            || !string.IsNullOrEmpty(winFspDir))
         {
-            string normalizedCandidate = NormalizeDevicePath(rawFileName);
-            if (normalizedCandidate.StartsWith(agentDir, StringComparison.OrdinalIgnoreCase)
-                && (normalizedCandidate.Length == agentDir.Length || normalizedCandidate[agentDir.Length] == '\\'))
+            // Zero-allocation fast-path guard: skip NormalizeDevicePath for the >99.9% of file
+            // events whose NT/DOS path does not contain any monitored infrastructure directory tail.
+            bool mayMatchMonitoredDir = rawSpan.IndexOf('/') >= 0
+                || MayMatchMonitoredDirectoryTail(rawSpan, agentDir, Volatile.Read(ref _agentDirectoryTail))
+                || MayMatchMonitoredDirectoryTail(rawSpan, guestVpnDir, Volatile.Read(ref _guestVpnDirectoryTail))
+                || MayMatchMonitoredDirectoryTail(rawSpan, winFspDir, Volatile.Read(ref _winFspInstallDirectoryTail));
+            if (mayMatchMonitoredDir)
             {
-                EmitTierASignal(
-                    processId,
-                    processStartKey,
-                    processName,
-                    signalCode: "AgentPipeOrPathProbed",
-                    category: "AgentTamper",
-                    severity: TelemetrySignalSeverity.Critical,
-                    score: 95,
-                    summary: "Tracked process probed GuestAgent installation directory.",
-                    detail: normalizedCandidate,
-                    timestamp,
-                    isUrgent: true);
-                return;
+                string normalizedCandidate = NormalizeDevicePath(rawFileName);
+                if (!string.IsNullOrEmpty(agentDir) && IsSameOrUnderDirectory(normalizedCandidate, agentDir))
+                {
+                    EmitTierASignal(
+                        processId,
+                        processStartKey,
+                        processName,
+                        signalCode: "AgentPipeOrPathProbed",
+                        category: "AgentTamper",
+                        severity: TelemetrySignalSeverity.Critical,
+                        score: 95,
+                        summary: "Tracked process probed GuestAgent installation directory.",
+                        detail: normalizedCandidate,
+                        timestamp,
+                        isUrgent: true);
+                    return;
+                }
+
+                if (!string.IsNullOrEmpty(guestVpnDir) && IsSameOrUnderDirectory(normalizedCandidate, guestVpnDir))
+                {
+                    EmitTierASignal(
+                        processId,
+                        processStartKey,
+                        processName,
+                        signalCode: "AgentPipeOrPathProbed",
+                        category: "AgentTamper",
+                        severity: TelemetrySignalSeverity.Critical,
+                        score: 95,
+                        summary: "Tracked process probed guest VPN tunnel runtime directory.",
+                        detail: normalizedCandidate,
+                        timestamp,
+                        isUrgent: true);
+                    return;
+                }
+
+                if (!string.IsNullOrEmpty(winFspDir) && IsSameOrUnderDirectory(normalizedCandidate, winFspDir))
+                {
+                    EmitTierASignal(
+                        processId,
+                        processStartKey,
+                        processName,
+                        signalCode: "AgentPipeOrPathProbed",
+                        category: "AgentTamper",
+                        severity: TelemetrySignalSeverity.High,
+                        score: 85,
+                        summary: "Tracked process probed WinFsp runtime installation directory.",
+                        detail: normalizedCandidate,
+                        timestamp,
+                        isUrgent: true);
+                    return;
+                }
             }
         }
 
@@ -1749,7 +1900,49 @@ public sealed partial class KernelTelemetryCollector
             return;
         }
 
-        // 2. STATUS_OBJECT_NAME_NOT_FOUND probe on foreign VM/sandbox registry keys.
+        // 2. Direct probes on Hyper-V guest parameters or WinFsp installation registry keys
+        //    (checked outside StatusObjectNameNotFound because these keys exist in a Hyper-V / WinFsp guest).
+        //    Deliberately excludes \Enum\VMBUS to avoid PnP/WMI noise.
+        if (MatchesRegistrySubkeySegment(rawKeyPath, @"\Microsoft\Virtual Machine\Guest\Parameters"))
+        {
+            EmitTierASignal(
+                processId,
+                processStartKey,
+                processName,
+                signalCode: "HyperVGuestParametersProbed",
+                category: "HyperVRegistryProbe",
+                severity: TelemetrySignalSeverity.Medium,
+                score: 70,
+                summary: "Tracked process queried Hyper-V Guest Parameters registry key.",
+                detail: string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Key={NormalizeRegistryPath(rawKeyPath)}, Status=0x{ntStatus:X8}"),
+                timestamp,
+                isUrgent: false);
+            return;
+        }
+
+        if (MatchesRegistrySubkeySegment(rawKeyPath, @"\SOFTWARE\WinFsp")
+            || MatchesRegistrySubkeySegment(rawKeyPath, @"\SOFTWARE\WOW6432Node\WinFsp"))
+        {
+            EmitTierASignal(
+                processId,
+                processStartKey,
+                processName,
+                signalCode: "WinFspRegistryProbed",
+                category: "WinFspRegistryProbe",
+                severity: TelemetrySignalSeverity.Medium,
+                score: 65,
+                summary: "Tracked process queried WinFsp installation registry key.",
+                detail: string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Key={NormalizeRegistryPath(rawKeyPath)}, Status=0x{ntStatus:X8}"),
+                timestamp,
+                isUrgent: false);
+            return;
+        }
+
+        // 3. STATUS_OBJECT_NAME_NOT_FOUND probe on foreign VM/sandbox registry keys.
         if (ntStatus == StatusObjectNameNotFound)
         {
             for (int i = 0; i < s_foreignVmRegistryMarkers.Length; i++)
@@ -1772,6 +1965,24 @@ public sealed partial class KernelTelemetryCollector
                 }
             }
         }
+    }
+
+    private static bool IsSameOrUnderDirectory(string candidatePath, string directoryPath)
+    {
+        return candidatePath.StartsWith(directoryPath, StringComparison.OrdinalIgnoreCase)
+            && (candidatePath.Length == directoryPath.Length || candidatePath[directoryPath.Length] == '\\');
+    }
+
+    private static bool MatchesRegistrySubkeySegment(string rawKeyPath, string subkeyMarker)
+    {
+        int index = rawKeyPath.IndexOf(subkeyMarker, StringComparison.OrdinalIgnoreCase);
+        if (index < 0)
+        {
+            return false;
+        }
+
+        int afterIndex = index + subkeyMarker.Length;
+        return afterIndex == rawKeyPath.Length || rawKeyPath[afterIndex] == '\\';
     }
 
     internal void InspectTierAWmiQuery(

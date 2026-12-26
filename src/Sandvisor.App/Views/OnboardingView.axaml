@@ -13,6 +13,7 @@
             Height="48"
             Padding="20,0,14,0"
             Background="{DynamicResource MainBgBrush}"
+            WindowDecorationProperties.ElementRole="TitleBar"
             PointerPressed="OnTopBarPointerPressed"
             DoubleTapped="OnTopBarDoubleTapped">
       <Grid ColumnDefinitions="*,Auto">
@@ -30,7 +31,8 @@
         <StackPanel Grid.Column="1"
                     Orientation="Horizontal"
                     Spacing="4"
-                    VerticalAlignment="Center">
+                    VerticalAlignment="Center"
+                    WindowDecorationProperties.ElementRole="User">
           <Button Classes="IconBtn"
                   Command="{Binding ToggleThemeCommand}"
                   ToolTip.Tip="{Binding SettingsToggleThemeTooltip, Source={x:Static loc:Loc.Instance}}">

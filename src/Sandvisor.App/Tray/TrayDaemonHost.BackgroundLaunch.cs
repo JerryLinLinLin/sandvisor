@@ -132,14 +132,17 @@ internal sealed partial class TrayDaemonHost
                 state.Settings.UiTheme,
                 state.Settings.UiLanguage,
                 DiagnosticLogPaths.IsDebugLogLevel(state.Settings.LogLevel),
-                state.Settings.ProcessExitGracePeriodSeconds);
+                state.Settings.ProcessExitGracePeriodSeconds,
+                state.Settings.EnableSidebarMica,
+                state.Settings.EnableAnimations);
 
             UpdateCachedServiceSnapshot(
                 connected: true,
                 state: state,
                 running: statusResp.RunningSandboxes,
                 standby: statusResp.StandbyStatus,
-                hostEnvironmentReady: statusResp.IsHostEnvironmentReady);
+                hostEnvironmentReady: statusResp.IsHostEnvironmentReady,
+                hostGpus: statusResp.HostGpus);
 
             // If host virtualization is not ready, onboarding is incomplete, or no compatible sealed template exists,
             // open UI for guidance instead of starting a doomed background launch toast.
@@ -446,12 +449,24 @@ internal sealed partial class TrayDaemonHost
                     return;
                 }
 
+                if (response.State?.Settings is { } watchdogSettings)
+                {
+                    ApplyPreferences(
+                        watchdogSettings.UiTheme,
+                        watchdogSettings.UiLanguage,
+                        DiagnosticLogPaths.IsDebugLogLevel(watchdogSettings.LogLevel),
+                        watchdogSettings.ProcessExitGracePeriodSeconds,
+                        watchdogSettings.EnableSidebarMica,
+                        watchdogSettings.EnableAnimations);
+                }
+
                 UpdateCachedServiceSnapshot(
                     connected: true,
                     state: response.State,
                     running: response.RunningSandboxes,
                     standby: response.StandbyStatus,
-                    hostEnvironmentReady: response.IsHostEnvironmentReady);
+                    hostEnvironmentReady: response.IsHostEnvironmentReady,
+                    hostGpus: response.HostGpus);
 
                 IReadOnlyList<RunningSandboxInfo> running = response.RunningSandboxes ?? [];
                 Volatile.Write(ref _lastKnownRunningCount, running.Count);
@@ -528,8 +543,28 @@ internal sealed partial class TrayDaemonHost
                 cancellationToken).ConfigureAwait(false);
             if (!response.Success)
             {
+                UpdateCachedServiceSnapshot(connected: false, state: null, running: null, standby: null);
                 return;
             }
+
+            if (response.State?.Settings is { } disconnectSettings)
+            {
+                ApplyPreferences(
+                    disconnectSettings.UiTheme,
+                    disconnectSettings.UiLanguage,
+                    DiagnosticLogPaths.IsDebugLogLevel(disconnectSettings.LogLevel),
+                    disconnectSettings.ProcessExitGracePeriodSeconds,
+                    disconnectSettings.EnableSidebarMica,
+                    disconnectSettings.EnableAnimations);
+            }
+
+            UpdateCachedServiceSnapshot(
+                connected: true,
+                state: response.State,
+                running: response.RunningSandboxes,
+                standby: response.StandbyStatus,
+                hostEnvironmentReady: response.IsHostEnvironmentReady,
+                hostGpus: response.HostGpus);
 
             ObserveBackgroundSoftwareJob(response.TemplateSoftwareJob);
             UpdateBackgroundWatchdogSchedule();

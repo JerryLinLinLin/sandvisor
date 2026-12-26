@@ -455,14 +455,20 @@ public sealed partial class MainViewModel
             return;
         }
 
-        SandvisorGlobalSettings incoming = state.Settings;
+        ApplyHomeSettingsFromStateCore(state.Settings, markInitialized: true);
+    }
+
+    private void ApplyHomeSettingsFromStateCore(SandvisorGlobalSettings incoming, bool markInitialized)
+    {
         bool isInitialLoad = !_homeDefaultsInitialized;
         SandvisorGlobalSettings? previous = _lastAppliedHomeSettings;
 
-        bool defaultsChanged = isInitialLoad
+        bool defaultsChanged = !markInitialized
+            || isInitialLoad
             || previous is null
             || !AreHomeDefaultSettingsEquivalent(previous, incoming);
-        bool targetChanged = isInitialLoad
+        bool targetChanged = !markInitialized
+            || isInitialLoad
             || previous is null
             || !AreHomeTargetSettingsEquivalent(previous, incoming);
 
@@ -471,8 +477,11 @@ public sealed partial class MainViewModel
             return;
         }
 
-        _homeDefaultsInitialized = true;
-        _lastAppliedHomeSettings = incoming;
+        if (markInitialized)
+        {
+            _homeDefaultsInitialized = true;
+            _lastAppliedHomeSettings = incoming;
+        }
 
         _isApplyingHomeSettingsFromState = true;
         try
@@ -484,10 +493,13 @@ public sealed partial class MainViewModel
                 SelectedNetworkMode = incoming.DefaultNetworkMode;
                 SelectedTemplateOption = FindHomeTemplateOption(incoming.DefaultTemplateId);
                 SelectedHomeClipboardOption = FindHomeClipboardOption(incoming.DefaultClipboardMode);
-                if (isInitialLoad || _lastSyncedDefaultBehaviorMonitoring != incoming.EnableBehaviorMonitoring)
+                if (!markInitialized || isInitialLoad || _lastSyncedDefaultBehaviorMonitoring != incoming.EnableBehaviorMonitoring)
                 {
                     HomeBehaviorMonitoringEnabled = incoming.EnableBehaviorMonitoring;
-                    _lastSyncedDefaultBehaviorMonitoring = incoming.EnableBehaviorMonitoring;
+                    if (markInitialized)
+                    {
+                        _lastSyncedDefaultBehaviorMonitoring = incoming.EnableBehaviorMonitoring;
+                    }
                 }
 
                 HomeGpuEnabled = incoming.DefaultGpuMode != GpuMode.Disabled;

@@ -22,70 +22,142 @@ internal sealed record StagedHookBinaryInfo(
 internal sealed class HookBinaryStager
 {
     private const int MaxHookBinaryBytes = 16 * 1024 * 1024;
+    private const int MaxStagedFileNameLength = 64;
     private const string AllApplicationPackagesSidString = "S-1-15-2-1";
+    private const string CanonicalWindowsStagingRoot = @"C:\ProgramData\Microsoft\Windows";
 
     private static readonly SecurityIdentifier s_localSystemSid = new(WellKnownSidType.LocalSystemSid, null);
     private static readonly SecurityIdentifier s_builtinUsersSid = new(WellKnownSidType.BuiltinUsersSid, null);
     private static readonly SecurityIdentifier s_worldSid = new(WellKnownSidType.WorldSid, null);
 
-    private readonly string _stagingDirectory;
+    private readonly string? _explicitTestRootDirectory;
     private readonly string? _localFallbackDirectory;
     private readonly ILogger? _logger;
     private readonly Lock _stageLock = new();
 
+    private string _stagingDirectory;
+    private string _defaultX64FileName;
+    private string _defaultX86FileName;
     private string? _stagedX64Path;
     private string? _stagedX86Path;
+    private string? _stagedX64FileName;
+    private string? _stagedX86FileName;
     private string? _stagedX64Sha256;
     private string? _stagedX86Sha256;
     private MemoryStream? _pendingX64Upload;
     private MemoryStream? _pendingX86Upload;
+    private string? _pendingX64StagingDirectory;
+    private string? _pendingX86StagingDirectory;
+    private string? _pendingX64StagedFileName;
+    private string? _pendingX86StagedFileName;
+    private bool _legacyCleanupAttempted;
 
     public HookBinaryStager(
         string? stagingDirectoryOverride = null,
         string? localFallbackDirectory = null,
         ILogger? logger = null)
     {
-        _stagingDirectory = ResolveStagingDirectory(stagingDirectoryOverride);
+        if (!string.IsNullOrWhiteSpace(stagingDirectoryOverride))
+        {
+            string resolvedOverride = Path.GetFullPath(stagingDirectoryOverride.Trim()).TrimEnd('\\');
+            _explicitTestRootDirectory = resolvedOverride;
+            _stagingDirectory = resolvedOverride;
+        }
+        else
+        {
+            _stagingDirectory = GuestEnvironmentLayoutGenerator.GenerateHookStagingDirectory().TrimEnd('\\');
+        }
+
+        (string defaultX64FileName, string defaultX86FileName) =
+            GuestEnvironmentLayoutGenerator.DeriveHookFileNames(_stagingDirectory);
+        _defaultX64FileName = defaultX64FileName;
+        _defaultX86FileName = defaultX86FileName;
+        _stagedX64FileName = defaultX64FileName;
+        _stagedX86FileName = defaultX86FileName;
+
         _localFallbackDirectory = string.IsNullOrWhiteSpace(localFallbackDirectory)
             ? null
             : Path.GetFullPath(localFallbackDirectory.Trim());
         _logger = logger;
     }
 
-    public string StagingDirectory => _stagingDirectory;
+    public string ActiveStagingDirectory => Volatile.Read(ref _stagingDirectory);
+
+    public string StagingDirectory => Volatile.Read(ref _stagingDirectory);
+
+    public string? StagedX64FileName => Volatile.Read(ref _stagedX64FileName);
+
+    public string? StagedX86FileName => Volatile.Read(ref _stagedX86FileName);
 
     public StagedHookBinaryInfo? StageChunk(
         string architecture,
         byte[] chunkBytes,
         long fileOffset,
         bool isFinalChunk,
-        string? expectedSha256 = null)
+        string? expectedSha256 = null,
+        string? stagingDirectory = null,
+        string? stagedFileName = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(architecture);
         ArgumentNullException.ThrowIfNull(chunkBytes);
 
-        if (fileOffset == 0 && isFinalChunk)
-        {
-            return StageBinary(architecture, chunkBytes, expectedSha256);
-        }
+        string? validatedDir = string.IsNullOrWhiteSpace(stagingDirectory)
+            ? null
+            : ValidateAndNormalizeStagingDirectory(stagingDirectory);
+        string? validatedFileName = string.IsNullOrWhiteSpace(stagedFileName)
+            ? null
+            : ValidateStagedFileName(stagedFileName);
 
         string normalizedArch = NormalizeArchitecture(architecture);
+        if (fileOffset == 0 && isFinalChunk)
+        {
+            lock (_stageLock)
+            {
+                if (normalizedArch == "x64")
+                {
+                    _pendingX64Upload?.Dispose();
+                    _pendingX64Upload = null;
+                    _pendingX64StagingDirectory = null;
+                    _pendingX64StagedFileName = null;
+                }
+                else
+                {
+                    _pendingX86Upload?.Dispose();
+                    _pendingX86Upload = null;
+                    _pendingX86StagingDirectory = null;
+                    _pendingX86StagedFileName = null;
+                }
+            }
+
+            return StageBinary(normalizedArch, chunkBytes, expectedSha256, validatedDir, validatedFileName);
+        }
+
         if (fileOffset < 0 || fileOffset > MaxHookBinaryBytes)
         {
             throw new InvalidDataException($"Hook binary chunk offset {fileOffset} is out of bounds.");
         }
 
         byte[]? completedBytes = null;
+        string? effectiveDir = null;
+        string? effectiveFileName = null;
         lock (_stageLock)
         {
             ref MemoryStream? pending = ref (normalizedArch == "x64"
                 ? ref _pendingX64Upload
                 : ref _pendingX86Upload);
+            ref string? pendingDir = ref (normalizedArch == "x64"
+                ? ref _pendingX64StagingDirectory
+                : ref _pendingX86StagingDirectory);
+            ref string? pendingFileName = ref (normalizedArch == "x64"
+                ? ref _pendingX64StagedFileName
+                : ref _pendingX86StagedFileName);
 
             if (fileOffset == 0)
             {
                 pending?.Dispose();
                 pending = new MemoryStream(Math.Max(chunkBytes.Length, 64 * 1024));
+                pendingDir = validatedDir;
+                pendingFileName = validatedFileName;
             }
             else if (pending is null || pending.Length != fileOffset)
             {
@@ -93,11 +165,39 @@ internal sealed class HookBinaryStager
                 throw new InvalidDataException(
                     $"Out-of-order hook binary chunk for {normalizedArch}: expected offset {expectedOffset}, received {fileOffset}.");
             }
+            else
+            {
+                if (validatedDir is not null)
+                {
+                    if (pendingDir is not null
+                        && !string.Equals(pendingDir, validatedDir, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidDataException(
+                            $"Conflicting hook staging directory mid-upload for {normalizedArch}: '{pendingDir}' vs '{validatedDir}'.");
+                    }
+
+                    pendingDir = validatedDir;
+                }
+
+                if (validatedFileName is not null)
+                {
+                    if (pendingFileName is not null
+                        && !string.Equals(pendingFileName, validatedFileName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidDataException(
+                            $"Conflicting hook staged file name mid-upload for {normalizedArch}: '{pendingFileName}' vs '{validatedFileName}'.");
+                    }
+
+                    pendingFileName = validatedFileName;
+                }
+            }
 
             if (pending.Length + chunkBytes.Length > MaxHookBinaryBytes)
             {
                 pending.Dispose();
                 pending = null;
+                pendingDir = null;
+                pendingFileName = null;
                 throw new InvalidDataException(
                     $"Hook binary upload for {normalizedArch} exceeded hard limit {MaxHookBinaryBytes} bytes.");
             }
@@ -110,25 +210,34 @@ internal sealed class HookBinaryStager
             }
 
             completedBytes = pending.ToArray();
+            effectiveDir = validatedDir ?? pendingDir;
+            effectiveFileName = validatedFileName ?? pendingFileName;
             pending.Dispose();
             pending = null;
+            pendingDir = null;
+            pendingFileName = null;
         }
 
-        return StageBinary(normalizedArch, completedBytes, expectedSha256);
+        return StageBinary(normalizedArch, completedBytes, expectedSha256, effectiveDir, effectiveFileName);
     }
 
     public StagedHookBinaryInfo StageBinary(
         string architecture,
         byte[] binaryBytes,
-        string? expectedSha256 = null)
+        string? expectedSha256 = null,
+        string? stagingDirectory = null,
+        string? stagedFileName = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(architecture);
         ArgumentNullException.ThrowIfNull(binaryBytes);
 
         string normalizedArch = NormalizeArchitecture(architecture);
-        string fileName = normalizedArch == "x64"
-            ? SandvisorConstants.HookX64DllFileName
-            : SandvisorConstants.HookX86DllFileName;
+        string? validatedDir = string.IsNullOrWhiteSpace(stagingDirectory)
+            ? null
+            : ValidateAndNormalizeStagingDirectory(stagingDirectory);
+        string? validatedFileName = string.IsNullOrWhiteSpace(stagedFileName)
+            ? null
+            : ValidateStagedFileName(stagedFileName);
 
         if (binaryBytes.Length < 64 || binaryBytes.Length > MaxHookBinaryBytes)
         {
@@ -154,27 +263,57 @@ internal sealed class HookBinaryStager
 
         lock (_stageLock)
         {
-            EnsureSecureStagingDirectory();
+            bool switchingDir = validatedDir is not null
+                && !string.Equals(validatedDir, _stagingDirectory, StringComparison.OrdinalIgnoreCase);
+            string effectiveDir = switchingDir ? validatedDir! : _stagingDirectory;
+            string defaultX64 = _defaultX64FileName;
+            string defaultX86 = _defaultX86FileName;
+            if (switchingDir)
+            {
+                (defaultX64, defaultX86) = GuestEnvironmentLayoutGenerator.DeriveHookFileNames(effectiveDir);
+            }
 
-            string primaryPath = Path.Combine(_stagingDirectory, fileName);
+            string fileName = validatedFileName
+                ?? (normalizedArch == "x64" ? defaultX64 : defaultX86);
+            string primaryPath = Path.Combine(effectiveDir, fileName);
             if (primaryPath.Length >= HookAbiConstants.BootstrapMaxPathChars)
             {
                 throw new PathTooLongException(
                     $"Staged hook DLL path exceeds {HookAbiConstants.BootstrapMaxPathChars - 1} characters.");
             }
 
-            string committedPath = CommitBinaryAtomically(primaryPath, normalizedArch, binaryBytes, actualSha256);
+            EnsureSecureStagingDirectory(effectiveDir);
+
+            string committedPath = CommitBinaryAtomically(effectiveDir, primaryPath, fileName, binaryBytes, actualSha256);
+            string committedFileName = Path.GetFileName(committedPath);
+
+            if (switchingDir)
+            {
+                Volatile.Write(ref _stagingDirectory, effectiveDir);
+                Volatile.Write(ref _defaultX64FileName, defaultX64);
+                Volatile.Write(ref _defaultX86FileName, defaultX86);
+                Volatile.Write(ref _stagedX64Path, null);
+                Volatile.Write(ref _stagedX86Path, null);
+                Volatile.Write(ref _stagedX64Sha256, null);
+                Volatile.Write(ref _stagedX86Sha256, null);
+                Volatile.Write(ref _stagedX64FileName, defaultX64);
+                Volatile.Write(ref _stagedX86FileName, defaultX86);
+            }
 
             if (normalizedArch == "x64")
             {
-                _stagedX64Path = committedPath;
-                _stagedX64Sha256 = actualSha256;
+                Volatile.Write(ref _stagedX64Path, committedPath);
+                Volatile.Write(ref _stagedX64FileName, committedFileName);
+                Volatile.Write(ref _stagedX64Sha256, actualSha256);
             }
             else
             {
-                _stagedX86Path = committedPath;
-                _stagedX86Sha256 = actualSha256;
+                Volatile.Write(ref _stagedX86Path, committedPath);
+                Volatile.Write(ref _stagedX86FileName, committedFileName);
+                Volatile.Write(ref _stagedX86Sha256, actualSha256);
             }
+
+            TryCleanupLegacySysCacheHookDirectoryBestEffort(effectiveDir);
 
             if (_logger is not null)
             {
@@ -194,11 +333,12 @@ internal sealed class HookBinaryStager
             return true;
         }
 
+        string activeDir = Volatile.Read(ref _stagingDirectory);
         string fileName = isWow64
-            ? SandvisorConstants.HookX86DllFileName
-            : SandvisorConstants.HookX64DllFileName;
+            ? (Volatile.Read(ref _stagedX86FileName) ?? Volatile.Read(ref _defaultX86FileName))
+            : (Volatile.Read(ref _stagedX64FileName) ?? Volatile.Read(ref _defaultX64FileName));
 
-        string defaultStagedPath = Path.Combine(_stagingDirectory, fileName);
+        string defaultStagedPath = Path.Combine(activeDir, fileName);
         if (IsUsableHookFile(defaultStagedPath))
         {
             if (isWow64)
@@ -216,7 +356,17 @@ internal sealed class HookBinaryStager
 
         if (!string.IsNullOrWhiteSpace(_localFallbackDirectory))
         {
-            string fallbackPath = Path.Combine(_localFallbackDirectory, fileName);
+            string fallbackNeutralPath = Path.Combine(_localFallbackDirectory, fileName);
+            if (IsUsableHookFile(fallbackNeutralPath))
+            {
+                dllPath = fallbackNeutralPath;
+                return true;
+            }
+
+            string legacyFallbackName = isWow64
+                ? SandvisorConstants.HookX86DllFileName
+                : SandvisorConstants.HookX64DllFileName;
+            string fallbackPath = Path.Combine(_localFallbackDirectory, legacyFallbackName);
             if (IsUsableHookFile(fallbackPath))
             {
                 dllPath = fallbackPath;
@@ -233,20 +383,177 @@ internal sealed class HookBinaryStager
         return (Volatile.Read(ref _stagedX64Sha256), Volatile.Read(ref _stagedX86Sha256));
     }
 
-    private static string ResolveStagingDirectory(string? stagingDirectoryOverride)
+    private string ValidateAndNormalizeStagingDirectory(string rawStagingDirectory)
     {
-        if (!string.IsNullOrWhiteSpace(stagingDirectoryOverride))
+        string trimmed = rawStagingDirectory.Trim().Trim('"').Trim();
+        if (trimmed.Length == 0
+            || trimmed.Contains('\0', StringComparison.Ordinal)
+            || trimmed.StartsWith(@"\\", StringComparison.Ordinal)
+            || trimmed.StartsWith("//", StringComparison.Ordinal)
+            || trimmed.StartsWith(@"\??\", StringComparison.Ordinal))
         {
-            return Path.GetFullPath(stagingDirectoryOverride.Trim());
+            throw new ArgumentException(
+                $"Hook staging directory '{rawStagingDirectory}' must be a local drive path.",
+                nameof(rawStagingDirectory));
         }
 
-        string programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
-        if (string.IsNullOrWhiteSpace(programData))
+        if (trimmed.Length < 3
+            || !char.IsAsciiLetter(trimmed[0])
+            || trimmed[1] != ':'
+            || (trimmed[2] != '\\' && trimmed[2] != '/')
+            || trimmed.AsSpan(2).Contains(':'))
         {
-            programData = @"C:\ProgramData";
+            throw new ArgumentException(
+                $"Hook staging directory '{rawStagingDirectory}' must be a valid local drive path without ADS syntax.",
+                nameof(rawStagingDirectory));
         }
 
-        return Path.Combine(programData, "Microsoft", "Windows", "SysCacheHook");
+        ReadOnlySpan<char> remaining = trimmed.AsSpan(3);
+        while (!remaining.IsEmpty)
+        {
+            int sep = remaining.IndexOfAny('\\', '/');
+            ReadOnlySpan<char> segment = sep >= 0 ? remaining[..sep] : remaining;
+            if (segment.Equals("..", StringComparison.Ordinal) || segment.Equals(".", StringComparison.Ordinal))
+            {
+                throw new ArgumentException(
+                    $"Hook staging directory '{rawStagingDirectory}' must not contain relative path traversal segments.",
+                    nameof(rawStagingDirectory));
+            }
+
+            remaining = sep >= 0 ? remaining[(sep + 1)..] : ReadOnlySpan<char>.Empty;
+        }
+
+        string fullDir = Path.GetFullPath(trimmed).TrimEnd('\\');
+        if (fullDir.Length >= HookAbiConstants.BootstrapMaxPathChars - 16)
+        {
+            throw new ArgumentException(
+                $"Hook staging directory '{fullDir}' exceeds the maximum supported path length.",
+                nameof(rawStagingDirectory));
+        }
+
+        bool allowedUnderWindowsRoot = IsStrictlyUnderAllowedWindowsStagingRoot(fullDir);
+        bool allowedUnderTestRoot = _explicitTestRootDirectory is not null
+            && IsSameOrDescendantDirectory(fullDir, _explicitTestRootDirectory);
+        if (!allowedUnderWindowsRoot && !allowedUnderTestRoot)
+        {
+            throw new ArgumentException(
+                $"Hook staging directory '{fullDir}' is outside the permitted staging root.",
+                nameof(rawStagingDirectory));
+        }
+
+        EnsureExistingPathNotReparsePoint(fullDir, allowedUnderTestRoot ? _explicitTestRootDirectory : null);
+        return fullDir;
+    }
+
+    private static string ValidateStagedFileName(string rawFileName)
+    {
+        string trimmed = rawFileName.Trim();
+        if (trimmed.Length < 5 || trimmed.Length > MaxStagedFileNameLength)
+        {
+            throw new ArgumentException(
+                $"Hook staged file name '{rawFileName}' must be between 5 and {MaxStagedFileNameLength} characters.",
+                nameof(rawFileName));
+        }
+
+        if (!trimmed.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException(
+                $"Hook staged file name '{rawFileName}' must end with '.dll'.",
+                nameof(rawFileName));
+        }
+
+        if (trimmed[0] == '.' || trimmed.Contains("..", StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                $"Hook staged file name '{rawFileName}' must be a single-segment file name.",
+                nameof(rawFileName));
+        }
+
+        for (int i = 0; i < trimmed.Length; i++)
+        {
+            char c = trimmed[i];
+            if (!char.IsAsciiLetterOrDigit(c) && c is not ('_' or '.' or '-'))
+            {
+                throw new ArgumentException(
+                    $"Hook staged file name '{rawFileName}' contains disallowed character '{c}'.",
+                    nameof(rawFileName));
+            }
+        }
+
+        string stem = trimmed[..^4];
+        if (stem.Length == 0 || stem[^1] == '.')
+        {
+            throw new ArgumentException(
+                $"Hook staged file name '{rawFileName}' has an invalid base name.",
+                nameof(rawFileName));
+        }
+
+        return trimmed;
+    }
+
+    private static bool IsStrictlyUnderAllowedWindowsStagingRoot(string fullDir)
+    {
+        if (IsStrictDescendantDirectory(fullDir, CanonicalWindowsStagingRoot))
+        {
+            return true;
+        }
+
+        string commonAppData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+        if (!string.IsNullOrWhiteSpace(commonAppData))
+        {
+            string envRoot = Path.Combine(commonAppData, "Microsoft", "Windows").TrimEnd('\\');
+            if (!string.Equals(envRoot, CanonicalWindowsStagingRoot, StringComparison.OrdinalIgnoreCase)
+                && IsStrictDescendantDirectory(fullDir, envRoot))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsStrictDescendantDirectory(string candidate, string root)
+    {
+        return candidate.Length > root.Length + 1
+            && candidate.StartsWith(root, StringComparison.OrdinalIgnoreCase)
+            && candidate[root.Length] == '\\';
+    }
+
+    private static bool IsSameOrDescendantDirectory(string candidate, string root)
+    {
+        return string.Equals(candidate, root, StringComparison.OrdinalIgnoreCase)
+            || IsStrictDescendantDirectory(candidate, root);
+    }
+
+    private static void EnsureExistingPathNotReparsePoint(string fullDir, string? stopAtRoot)
+    {
+        string? current = fullDir;
+        while (!string.IsNullOrEmpty(current))
+        {
+            if (Directory.Exists(current) || File.Exists(current))
+            {
+                FileAttributes attrs = File.GetAttributes(current);
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new UnauthorizedAccessException(
+                        $"Refusing to stage hook binaries into reparse-point directory '{current}'.");
+                }
+            }
+
+            if (string.Equals(current, CanonicalWindowsStagingRoot, StringComparison.OrdinalIgnoreCase)
+                || (stopAtRoot is not null && string.Equals(current, stopAtRoot, StringComparison.OrdinalIgnoreCase)))
+            {
+                break;
+            }
+
+            string? parent = Path.GetDirectoryName(current);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.OrdinalIgnoreCase))
+            {
+                break;
+            }
+
+            current = parent.TrimEnd('\\');
+        }
     }
 
     private static string NormalizeArchitecture(string architecture)
@@ -320,21 +627,22 @@ internal sealed class HookBinaryStager
         }
     }
 
-    private void EnsureSecureStagingDirectory()
+    private static void EnsureSecureStagingDirectory(string stagingDirectory)
     {
-        DirectoryInfo dirInfo = Directory.CreateDirectory(_stagingDirectory);
+        DirectoryInfo dirInfo = Directory.CreateDirectory(stagingDirectory);
         if ((dirInfo.Attributes & FileAttributes.ReparsePoint) != 0)
         {
             throw new UnauthorizedAccessException(
-                $"Refusing to stage hook binaries into reparse-point directory '{_stagingDirectory}'.");
+                $"Refusing to stage hook binaries into reparse-point directory '{stagingDirectory}'.");
         }
 
         ApplyReadOnlyHookDirectoryAclBestEffort(dirInfo);
     }
 
-    private string CommitBinaryAtomically(
+    private static string CommitBinaryAtomically(
+        string stagingDirectory,
         string primaryPath,
-        string normalizedArch,
+        string fileName,
         byte[] binaryBytes,
         string actualSha256)
     {
@@ -350,9 +658,8 @@ internal sealed class HookBinaryStager
             }
         }
 
-        string tempPath = Path.Combine(
-            _stagingDirectory,
-            $".svhook-{normalizedArch}-{Guid.NewGuid():N}.tmp");
+        string tempToken = Guid.NewGuid().ToString("N")[..8];
+        string tempPath = Path.Combine(stagingDirectory, $".tmp-{tempToken}.bin");
 
         try
         {
@@ -379,12 +686,23 @@ internal sealed class HookBinaryStager
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 // Target DLL may be mapped into an already-running sandboxed process.
-                // Commit to a content-addressed sibling filename in the same read-only directory.
-                string versionedName = $"Sandvisor.Hook.{normalizedArch}.{actualSha256[..8]}.dll";
-                string versionedPath = Path.Combine(_stagingDirectory, versionedName);
+                // Commit to a content-addressed sibling filename using the neutral stem.
+                string stem = Path.GetFileNameWithoutExtension(fileName);
+                string versionedName = $"{stem}_{actualSha256[..8]}.dll";
+                string versionedPath = Path.Combine(stagingDirectory, versionedName);
                 if (versionedPath.Length >= HookAbiConstants.BootstrapMaxPathChars)
                 {
                     throw;
+                }
+
+                if (File.Exists(versionedPath) && (File.GetAttributes(versionedPath) & FileAttributes.ReparsePoint) == 0)
+                {
+                    string? existingVersionedSha = TryComputeFileSha256Hex(versionedPath);
+                    if (string.Equals(existingVersionedSha, actualSha256, StringComparison.Ordinal))
+                    {
+                        ApplyReadOnlyHookFileAclBestEffort(versionedPath);
+                        return versionedPath;
+                    }
                 }
 
                 File.Move(tempPath, versionedPath, overwrite: true);
@@ -395,6 +713,46 @@ internal sealed class HookBinaryStager
         finally
         {
             TryDeleteFileBestEffort(tempPath);
+        }
+    }
+
+    private void TryCleanupLegacySysCacheHookDirectoryBestEffort(string activeStagingDirectory)
+    {
+        if (_legacyCleanupAttempted || !IsStrictlyUnderAllowedWindowsStagingRoot(activeStagingDirectory))
+        {
+            return;
+        }
+
+        string programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+        if (string.IsNullOrWhiteSpace(programData))
+        {
+            programData = @"C:\ProgramData";
+        }
+
+        string legacyDir = Path.Combine(programData, "Microsoft", "Windows", "SysCacheHook").TrimEnd('\\');
+        if (IsSameOrDescendantDirectory(activeStagingDirectory.TrimEnd('\\'), legacyDir))
+        {
+            return;
+        }
+
+        _legacyCleanupAttempted = true;
+        try
+        {
+            if (!Directory.Exists(legacyDir))
+            {
+                return;
+            }
+
+            if ((File.GetAttributes(legacyDir) & FileAttributes.ReparsePoint) != 0)
+            {
+                return;
+            }
+
+            Directory.Delete(legacyDir, recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException)
+        {
+            // Best-effort cleanup; ignore if files are still mapped or inaccessible.
         }
     }
 

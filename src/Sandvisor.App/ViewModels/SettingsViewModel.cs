@@ -592,6 +592,58 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
     }
 
+    internal void ApplyCachedStartupPreferences(
+        string? uiTheme,
+        string? uiLanguage,
+        bool? enableSidebarMica,
+        bool? enableAnimations,
+        SandvisorStateDocument? cachedState,
+        bool isServiceConnected,
+        IReadOnlyList<HostGpuDeviceInfo>? cachedHostGpus)
+    {
+        if (_disposed || _hasSyncedSettings)
+        {
+            return;
+        }
+
+        IsServiceConnected = isServiceConnected;
+        if (cachedHostGpus is not null)
+        {
+            HasHostGpus = cachedHostGpus.Count > 0;
+        }
+
+        _suppressAutoSave = true;
+        try
+        {
+            if (cachedState is not null)
+            {
+                SyncTemplateOptions(cachedState);
+            }
+
+            SandvisorGlobalSettings baseSettings = cachedState?.Settings ?? _loadedSettings;
+            SandvisorGlobalSettings effectiveSettings = baseSettings with
+            {
+                UiTheme = !string.IsNullOrWhiteSpace(uiTheme)
+                    ? SandvisorStateNormalizer.NormalizeUiTheme(uiTheme)
+                    : baseSettings.UiTheme,
+                UiLanguage = !string.IsNullOrWhiteSpace(uiLanguage)
+                    ? SandvisorStateNormalizer.NormalizeUiLanguage(uiLanguage)
+                    : baseSettings.UiLanguage,
+                EnableSidebarMica = enableSidebarMica ?? baseSettings.EnableSidebarMica,
+                EnableAnimations = enableAnimations ?? baseSettings.EnableAnimations,
+            };
+
+            // Seed _loadedSettings so any pre-live user edit or offline revert preserves cached settings,
+            // while keeping _hasSyncedSettings = false until the live GetStatus handshake succeeds.
+            _loadedSettings = effectiveSettings;
+            ApplyLoadedSettingsToProperties(effectiveSettings, notifyPreferenceListeners: false);
+        }
+        finally
+        {
+            _suppressAutoSave = false;
+        }
+    }
+
     public void RefreshContextMenuState()
     {
         if (_disposed)
@@ -1059,14 +1111,14 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     partial void OnSelectedLogLevelChanged(string value)
     {
-        bool debugEnabled = DiagnosticLogPaths.IsDebugLogLevel(value);
-        AppDiagnostics.SetDebugEnabled(debugEnabled);
-        DebugLoggingChanged?.Invoke(debugEnabled);
         if (_suppressAutoSave)
         {
             return;
         }
 
+        bool debugEnabled = DiagnosticLogPaths.IsDebugLogLevel(value);
+        AppDiagnostics.SetDebugEnabled(debugEnabled);
+        DebugLoggingChanged?.Invoke(debugEnabled);
         MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.LogLevel));
         TriggerAutoSave(debounce: false);
     }
@@ -1805,7 +1857,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         SettingsReverted?.Invoke(_loadedSettings);
     }
 
-    private void ApplyLoadedSettingsToProperties(SandvisorGlobalSettings settings)
+    private void ApplyLoadedSettingsToProperties(SandvisorGlobalSettings settings, bool notifyPreferenceListeners = true)
     {
         ClearUserEditedAdminFields();
 
@@ -1855,10 +1907,15 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         SelectedMaxTelemetryStorage = FindNearestStorageQuotaOption(TelemetryStorageQuotaOptions, settings.MaxTelemetryStorageMb);
         SelectedMaxActivityStorage = FindNearestStorageQuotaOption(ActivityStorageQuotaOptions, settings.MaxActivityStorageMb);
 
+        string previousLogLevel = SelectedLogLevel;
         string normalizedLogLevel = NormalizeLogLevel(settings.LogLevel);
         SelectedLogLevel = normalizedLogLevel;
         bool debugEnabled = DiagnosticLogPaths.IsDebugLogLevel(normalizedLogLevel);
-        AppDiagnostics.SetDebugEnabled(debugEnabled);
+        if (_hasSyncedSettings
+            || (notifyPreferenceListeners && !string.Equals(previousLogLevel, normalizedLogLevel, StringComparison.OrdinalIgnoreCase)))
+        {
+            AppDiagnostics.SetDebugEnabled(debugEnabled);
+        }
 
         // Apply language before raising preference events so tray-host sync listeners
         // observe consistent language, theme, and debug state (never stale "auto").
@@ -1875,11 +1932,14 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(DefaultCustomNetworkButtonTooltip));
         OnPropertyChanged(nameof(TemplateCustomNetworkButtonLabel));
         OnPropertyChanged(nameof(TemplateCustomNetworkButtonTooltip));
-        ThemeModeChanged?.Invoke();
-        ToastPositionChanged?.Invoke();
-        AnimationsChanged?.Invoke();
-        SidebarMicaChanged?.Invoke();
-        DebugLoggingChanged?.Invoke(debugEnabled);
+        if (notifyPreferenceListeners)
+        {
+            ThemeModeChanged?.Invoke();
+            ToastPositionChanged?.Invoke();
+            AnimationsChanged?.Invoke();
+            SidebarMicaChanged?.Invoke();
+            DebugLoggingChanged?.Invoke(debugEnabled);
+        }
     }
 
     private void MarkAdminFieldEdited(string fieldName)

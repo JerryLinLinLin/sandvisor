@@ -1,6 +1,7 @@
 using System.Globalization;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Chrome;
 using Avalonia.Headless;
 using Avalonia.Input;
 using Avalonia.Input.Raw;
@@ -508,5 +509,39 @@ public abstract class AvaloniaUiTestBase : IDisposable
         Dispatcher.UIThread.RunJobs();
         window.UpdateLayout();
         Dispatcher.UIThread.RunJobs();
+    }
+
+    protected static void AssertEmptyDrawnDecorationsTheme(ControlTheme? theme)
+    {
+        Assert.NotNull(theme);
+        Assert.Equal(typeof(WindowDrawnDecorations), theme.TargetType);
+
+        // Must explicitly provide a non-null empty WindowDrawnDecorationsTemplate so Avalonia's
+        // WindowDrawnDecorations.ApplyTemplate() tears down any SimpleTheme template that was
+        // applied while ExtendClientAreaToDecorationsHint initialized prior to WindowDecorationsTheme.
+        Setter templateSetter = Assert.Single(
+            theme.Setters.OfType<Setter>(),
+            static s => s.Property == WindowDrawnDecorations.TemplateProperty);
+        IWindowDrawnDecorationsTemplate template = Assert.IsAssignableFrom<IWindowDrawnDecorationsTemplate>(templateSetter.Value);
+        WindowDrawnDecorationsContent? content = template.Build().Result;
+        Assert.NotNull(content);
+        Assert.Null(content.Underlay);
+        Assert.Null(content.Overlay);
+        Assert.Null(content.FullscreenPopover);
+
+        Setter titleHeightSetter = Assert.Single(
+            theme.Setters.OfType<Setter>(),
+            static s => s.Property == WindowDrawnDecorations.DefaultTitleBarHeightProperty);
+        Assert.Equal(0d, Assert.IsType<double>(titleHeightSetter.Value));
+
+        Setter frameSetter = Assert.Single(
+            theme.Setters.OfType<Setter>(),
+            static s => s.Property == WindowDrawnDecorations.DefaultFrameThicknessProperty);
+        Assert.Equal(default(Thickness), Assert.IsType<Thickness>(frameSetter.Value));
+
+        Setter shadowSetter = Assert.Single(
+            theme.Setters.OfType<Setter>(),
+            static s => s.Property == WindowDrawnDecorations.DefaultShadowThicknessProperty);
+        Assert.Equal(default(Thickness), Assert.IsType<Thickness>(shadowSetter.Value));
     }
 }

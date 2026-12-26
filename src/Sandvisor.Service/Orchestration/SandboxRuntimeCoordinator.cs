@@ -144,6 +144,8 @@ internal sealed partial class SandboxRuntimeCoordinator
 
     private Func<string, IReadOnlyList<TelemetryFileEvent>, int>? _countUnreportedOfflineFiles;
 
+    private Func<string, PersistentTelemetryWatchSeed?>? _tryGetPersistentWatchlistSeed;
+
     private Action<string>? _onSandboxTelemetryCleanup;
 
     private Action<string>? _onSandboxStopped;
@@ -291,7 +293,8 @@ internal sealed partial class SandboxRuntimeCoordinator
         Func<string, long> getMaxGuestNetworkSequence,
         Func<string, long, long> countGuestNetworkEventsAfterSequence,
         Func<string, Dictionary<string, CopiedInBaselineEntry>?> tryGetCopiedInBaselineFiles,
-        Func<string, IReadOnlyList<TelemetryFileEvent>, int> countUnreportedOfflineFiles)
+        Func<string, IReadOnlyList<TelemetryFileEvent>, int> countUnreportedOfflineFiles,
+        Func<string, PersistentTelemetryWatchSeed?>? tryGetPersistentWatchlistSeed = null)
     {
         ArgumentNullException.ThrowIfNull(getMaxGuestNetworkSequence);
         ArgumentNullException.ThrowIfNull(countGuestNetworkEventsAfterSequence);
@@ -301,6 +304,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         _countGuestNetworkEventsAfterSequence = countGuestNetworkEventsAfterSequence;
         _tryGetCopiedInBaselineFiles = tryGetCopiedInBaselineFiles;
         _countUnreportedOfflineFiles = countUnreportedOfflineFiles;
+        _tryGetPersistentWatchlistSeed = tryGetPersistentWatchlistSeed;
     }
 
     internal void AttachTelemetryCleanup(Action<string> cleanupSandboxTelemetry)
@@ -765,9 +769,23 @@ internal sealed partial class SandboxRuntimeCoordinator
             return true;
         }
 
+        if (effectiveEnabled && !session.IsGuestAgentUpToDate)
+        {
+            LogHookBinaryDeploySkippedOutdatedAgent(_logger, session.SandboxId, "live-toggle");
+            session.IsApiHookingEnabled = false;
+            return false;
+        }
+
         if (effectiveEnabled)
         {
-            await _guestControlClient.DeployHookBinariesBestEffortAsync(session.RuntimeVmId, session.SandboxId, cancellationToken)
+            string hookStagingDirectory = await ResolveOrAssignHookStagingDirectoryForSessionAsync(
+                session,
+                cancellationToken).ConfigureAwait(false);
+            await _guestControlClient.DeployHookBinariesBestEffortAsync(
+                    session.RuntimeVmId,
+                    session.SandboxId,
+                    hookStagingDirectory,
+                    cancellationToken)
                 .ConfigureAwait(false);
         }
 
@@ -2000,6 +2018,93 @@ internal sealed partial class SandboxRuntimeCoordinator
         }
 
         return string.Concat(existingWarning.TrimEnd(), " ", additionalWarning.TrimStart());
+    }
+
+    internal async Task<string> ResolveOrAssignHookStagingDirectoryAsync(
+        SandboxProfile profile,
+        ActiveSandboxSession? session,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+
+        if (profile.LifecycleMode == LifecycleMode.Persistent)
+        {
+            if (!string.IsNullOrWhiteSpace(profile.HookStagingDirectory))
+            {
+                string existingDir = profile.HookStagingDirectory.Trim();
+                session?.HookStagingDirectory = existingDir;
+                return existingDir;
+            }
+
+            if (session is not null && !string.IsNullOrWhiteSpace(session.HookStagingDirectory))
+            {
+                return session.HookStagingDirectory;
+            }
+
+            string generated = GuestEnvironmentLayoutGenerator.GenerateHookStagingDirectory();
+            string resolved = generated;
+            try
+            {
+                SandboxProfile updated = await _configStore
+                    .UpdateSandboxAsync(
+                        profile.Id,
+                        p => string.IsNullOrWhiteSpace(p.HookStagingDirectory)
+                            ? p with { HookStagingDirectory = generated }
+                            : p,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(updated.HookStagingDirectory))
+                {
+                    resolved = updated.HookStagingDirectory.Trim();
+                }
+            }
+            catch (KeyNotFoundException)
+            {
+                // Sandbox profile may have been deleted concurrently or is transient.
+            }
+
+            session?.HookStagingDirectory = resolved;
+            return resolved;
+        }
+
+        if (session is not null && !string.IsNullOrWhiteSpace(session.HookStagingDirectory))
+        {
+            return session.HookStagingDirectory;
+        }
+
+        string ephemeralDir = !string.IsNullOrWhiteSpace(profile.HookStagingDirectory)
+            ? profile.HookStagingDirectory.Trim()
+            : GuestEnvironmentLayoutGenerator.GenerateHookStagingDirectory();
+        session?.HookStagingDirectory = ephemeralDir;
+        return ephemeralDir;
+    }
+
+    private async Task<string> ResolveOrAssignHookStagingDirectoryForSessionAsync(
+        ActiveSandboxSession session,
+        CancellationToken cancellationToken)
+    {
+        if (!string.IsNullOrWhiteSpace(session.HookStagingDirectory))
+        {
+            return session.HookStagingDirectory;
+        }
+
+        if (session.LifecycleMode == LifecycleMode.Persistent)
+        {
+            SandboxProfile? persistedProfile = await _configStore
+                .GetSandboxAsync(session.SandboxId, cancellationToken)
+                .ConfigureAwait(false);
+            if (persistedProfile is not null)
+            {
+                return await ResolveOrAssignHookStagingDirectoryAsync(
+                    persistedProfile,
+                    session,
+                    cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        string generated = GuestEnvironmentLayoutGenerator.GenerateHookStagingDirectory();
+        session.HookStagingDirectory = generated;
+        return generated;
     }
 
     private async Task TryTouchSandboxLastUsedAsync(string sandboxId)

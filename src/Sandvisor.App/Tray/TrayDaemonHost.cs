@@ -72,8 +72,10 @@ internal sealed partial class TrayDaemonHost : IDisposable
     private TrayUiWindowState? _savedWindowState;
     private SandvisorStateDocument? _lastKnownState;
     private IReadOnlyList<RunningSandboxInfo> _lastKnownRunningSandboxes = [];
+    private IReadOnlyList<HostGpuDeviceInfo> _lastKnownHostGpus = [];
     private WarmStandbyStatus? _lastKnownStandbyStatus;
-    private bool _lastKnownServiceConnected = true;
+    private bool _hasServiceSnapshot;
+    private bool _lastKnownServiceConnected;
     private bool _lastKnownHostEnvironmentReady = true;
     private int _activeBackgroundLaunches;
     private int _lastKnownRunningCount;
@@ -82,6 +84,9 @@ internal sealed partial class TrayDaemonHost : IDisposable
     private string? _notifiedSoftwareJobOpId;
     private int _gracePeriodSeconds = 30;
     private volatile string _currentUiTheme = "system";
+    private string? _currentUiLanguage;
+    private bool? _enableSidebarMica;
+    private bool? _enableAnimations;
     private bool _watchdogArmed;
     private bool _flyoutRefreshTimerDisposed;
     private int _watchdogPollInFlight;
@@ -379,7 +384,9 @@ internal sealed partial class TrayDaemonHost : IDisposable
                     settings.UiTheme,
                     settings.UiLanguage,
                     DiagnosticLogPaths.IsDebugLogLevel(settings.LogLevel),
-                    settings.ProcessExitGracePeriodSeconds);
+                    settings.ProcessExitGracePeriodSeconds,
+                    settings.EnableSidebarMica,
+                    settings.EnableAnimations);
             }
 
             UpdateCachedServiceSnapshot(
@@ -387,7 +394,8 @@ internal sealed partial class TrayDaemonHost : IDisposable
                 state: response.State,
                 running: response.RunningSandboxes,
                 standby: response.StandbyStatus,
-                hostEnvironmentReady: response.IsHostEnvironmentReady);
+                hostEnvironmentReady: response.IsHostEnvironmentReady,
+                hostGpus: response.HostGpus);
 
             int runningCount = response.RunningSandboxes?.Count ?? 0;
             Volatile.Write(ref _lastKnownRunningCount, runningCount);
@@ -406,22 +414,56 @@ internal sealed partial class TrayDaemonHost : IDisposable
         }
     }
 
-    private void ApplyPreferences(string? uiTheme, string? uiLanguage, bool? debugLogging, int? gracePeriodSeconds)
+    private void ApplyPreferences(
+        string? uiTheme,
+        string? uiLanguage,
+        bool? debugLogging,
+        int? gracePeriodSeconds,
+        bool? enableSidebarMica = null,
+        bool? enableAnimations = null)
     {
         bool visualsChanged = false;
-        if (!string.IsNullOrWhiteSpace(uiLanguage))
+        string? normalizedLanguage = !string.IsNullOrWhiteSpace(uiLanguage)
+            ? SandvisorStateNormalizer.NormalizeUiLanguage(uiLanguage)
+            : null;
+        string? normalizedTheme = !string.IsNullOrWhiteSpace(uiTheme)
+            ? SandvisorStateNormalizer.NormalizeUiTheme(uiTheme)
+            : null;
+
+        lock (_flyoutStateLock)
         {
-            string normalizedLanguage = SandvisorStateNormalizer.NormalizeUiLanguage(uiLanguage);
+            if (normalizedLanguage is not null)
+            {
+                _currentUiLanguage = normalizedLanguage;
+            }
+
+            if (normalizedTheme is not null)
+            {
+                _currentUiTheme = normalizedTheme;
+            }
+
+            if (enableSidebarMica.HasValue)
+            {
+                _enableSidebarMica = enableSidebarMica.Value;
+            }
+
+            if (enableAnimations.HasValue)
+            {
+                _enableAnimations = enableAnimations.Value;
+            }
+        }
+
+        if (normalizedLanguage is not null)
+        {
             SandvisorLocalizer.SetLanguage(normalizedLanguage);
             ShellLanguageRegistryHelper.WriteConfiguredLanguage(normalizedLanguage);
             visualsChanged = true;
         }
 
-        if (!string.IsNullOrWhiteSpace(uiTheme))
+        if (normalizedTheme is not null)
         {
-            _currentUiTheme = SandvisorStateNormalizer.NormalizeUiTheme(uiTheme);
-            _popupMenu.SetThemePreference(_currentUiTheme);
-            _statusFlyout.SetThemePreference(_currentUiTheme);
+            _popupMenu.SetThemePreference(normalizedTheme);
+            _statusFlyout.SetThemePreference(normalizedTheme);
             visualsChanged = true;
         }
 

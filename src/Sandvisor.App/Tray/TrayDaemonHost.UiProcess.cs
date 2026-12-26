@@ -505,7 +505,10 @@ internal sealed partial class TrayDaemonHost
             case TrayBridgeCommands.SaveUiWindowState:
                 if (request.WindowState is not null)
                 {
-                    _savedWindowState = request.WindowState;
+                    lock (_flyoutStateLock)
+                    {
+                        _savedWindowState = request.WindowState;
+                    }
                 }
 
                 if (request.IsClosingToTray == true)
@@ -516,17 +519,29 @@ internal sealed partial class TrayDaemonHost
                     }
                 }
 
-                ApplyPreferences(request.UiTheme, request.UiLanguage, request.DebugLoggingEnabled, request.GracePeriodSeconds);
+                ApplyPreferences(
+                    request.UiTheme,
+                    request.UiLanguage,
+                    request.DebugLoggingEnabled,
+                    request.GracePeriodSeconds,
+                    request.EnableSidebarMica,
+                    request.EnableAnimations);
                 return new TrayBridgeResponse(request.RequestId, Success: true);
 
-            case TrayBridgeCommands.GetSavedUiWindowState:
+            case TrayBridgeCommands.GetStartupSnapshot:
                 return new TrayBridgeResponse(
                     request.RequestId,
                     Success: true,
-                    WindowState: _savedWindowState);
+                    StartupSnapshot: BuildStartupSnapshot());
 
             case TrayBridgeCommands.SyncPreferences:
-                ApplyPreferences(request.UiTheme, request.UiLanguage, request.DebugLoggingEnabled, request.GracePeriodSeconds);
+                ApplyPreferences(
+                    request.UiTheme,
+                    request.UiLanguage,
+                    request.DebugLoggingEnabled,
+                    request.GracePeriodSeconds,
+                    request.EnableSidebarMica,
+                    request.EnableAnimations);
                 return new TrayBridgeResponse(request.RequestId, Success: true);
 
             case TrayBridgeCommands.GetUpdateStatus:

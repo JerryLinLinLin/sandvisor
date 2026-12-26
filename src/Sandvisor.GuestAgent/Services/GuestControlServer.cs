@@ -246,10 +246,18 @@ public sealed partial class GuestControlServer : IAsyncDisposable
         string? agentDir = !string.IsNullOrWhiteSpace(Environment.ProcessPath)
             ? Path.GetDirectoryName(Environment.ProcessPath)
             : null;
-        _telemetryCollector.ConfigureReverseMonitoringIdentity(_serviceName, normalizedRailPipe, agentDir);
+        string? vpnDir = !string.IsNullOrWhiteSpace(_vpnExecutablePathForAcl)
+            ? Path.GetDirectoryName(Path.GetFullPath(_vpnExecutablePathForAcl.Trim().Trim('"')))
+            : null;
+        _telemetryCollector.ConfigureReverseMonitoringIdentity(
+            _serviceName,
+            normalizedRailPipe,
+            agentDir,
+            guestVpnDirectory: vpnDir);
         _pathInspector = new GuestPathInspector(
             guestAgentExecutablePath: Environment.ProcessPath,
             guestVpnExecutablePath: _vpnExecutablePathForAcl);
+        _pathInspector.AddExcludedInfrastructureDirectory(_apiHookManager.ActiveHookStagingDirectory);
         _processLifecycle = new GuestProcessLifecycleCoordinator(
             _telemetryCollector,
             _apiHookManager,

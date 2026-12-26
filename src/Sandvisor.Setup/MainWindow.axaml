@@ -10,11 +10,24 @@
         Height="440"
         CanResize="False"
         WindowStartupLocation="CenterScreen"
-        WindowDecorations="BorderOnly"
+        WindowDecorations="Full"
         ExtendClientAreaToDecorationsHint="True"
         ExtendClientAreaTitleBarHeightHint="44"
         Win32Properties.WindowCornerPreference="Round"
         Background="{DynamicResource SurfaceBackground}">
+
+  <Window.WindowDecorationsTheme>
+    <ControlTheme TargetType="WindowDrawnDecorations">
+      <Setter Property="DefaultTitleBarHeight" Value="0" />
+      <Setter Property="DefaultFrameThickness" Value="0" />
+      <Setter Property="DefaultShadowThickness" Value="0" />
+      <Setter Property="Template">
+        <WindowDrawnDecorationsTemplate>
+          <WindowDrawnDecorationsContent />
+        </WindowDrawnDecorationsTemplate>
+      </Setter>
+    </ControlTheme>
+  </Window.WindowDecorationsTheme>
 
   <Window.Resources>
     <DataTemplate x:Key="PrerequisiteItemTemplate" x:DataType="vm:PrerequisiteItemViewModel">
@@ -91,7 +104,8 @@
     </DataTemplate>
   </Window.Resources>
 
-  <Border Background="{DynamicResource SurfaceBackground}">
+  <Border Background="{DynamicResource SurfaceBackground}"
+          WindowDecorationProperties.ElementRole="User">
     <Panel>
       <Grid RowDefinitions="44,*">
 
@@ -99,6 +113,7 @@
         <Grid Grid.Row="0"
               ColumnDefinitions="*,Auto"
               Background="Transparent"
+              WindowDecorationProperties.ElementRole="TitleBar"
               PointerPressed="OnTitleBarPointerPressed">
           <!-- Quiet brand indicator shown during Progress / Complete / Error -->
           <StackPanel Grid.Column="0"
@@ -128,7 +143,8 @@
                       Orientation="Horizontal"
                       Spacing="4"
                       Margin="0,0,10,0"
-                      VerticalAlignment="Center">
+                      VerticalAlignment="Center"
+                      WindowDecorationProperties.ElementRole="User">
             <Button x:Name="LanguageMenuButton"
                     Classes="HeaderIcon"
                     ToolTip.Tip="{Binding Loc.LanguageMenuTooltip}">

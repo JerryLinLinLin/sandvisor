@@ -754,12 +754,14 @@ internal sealed partial class SandboxRuntimeCoordinator
                         ownerSid: restartedSession.OwnerSid);
 
                     SandvisorStateDocument updatedState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+                    SandboxProfile latestProfile = updatedState.Sandboxes.FirstOrDefault(
+                        s => string.Equals(s.Id, profile.Id, StringComparison.OrdinalIgnoreCase)) ?? profile;
                     return new IpcResponse(
                         RequestId: requestId,
                         Success: true,
                         State: updatedState,
                         LaunchedSandbox: restartedSession.ToRunningInfo(launchDescriptor),
-                        Sandbox: profile,
+                        Sandbox: latestProfile,
                         WarningMessage: CombineWarningMessages(restartGpuWarning, restartVpnWarning));
                 }
             }
@@ -2889,7 +2891,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                 && initialTelemetryEnabled
                 && (profile.EnableApiHooking ?? fallbackApiHooking);
             bool trackInteractiveShellChildren = !isTemplateMaintenance
-                && SandboxDeliveryPlanner.ShouldTrackInteractiveShellChildren(targetPaths, launchDescriptor);
+                && (profile.LifecycleMode == LifecycleMode.Persistent
+                    || SandboxDeliveryPlanner.ShouldTrackInteractiveShellChildren(targetPaths, launchDescriptor));
             List<string>? watchPaths = isTemplateMaintenance
                 ? null
                 : SandboxDeliveryPlanner.BuildWatchLaunchPaths(
@@ -2900,10 +2903,61 @@ internal sealed partial class SandboxRuntimeCoordinator
                     plannedDirectoryCopies,
                     plannedVirtualMounts);
 
+            string? hookStagingDirectory = string.IsNullOrWhiteSpace(profile.HookStagingDirectory)
+                ? null
+                : profile.HookStagingDirectory.Trim();
+
+            IReadOnlyList<string>? watchPersistentPaths = null;
+            IReadOnlyList<string>? watchServiceNames = null;
+            IReadOnlyList<string>? watchScheduledTaskNames = null;
+            if (!isTemplateMaintenance && profile.LifecycleMode == LifecycleMode.Persistent)
+            {
+                PersistentTelemetryWatchSeed? seed = _tryGetPersistentWatchlistSeed?.Invoke(profile.Id);
+                if (seed is not null)
+                {
+                    if (seed.WatchLaunchPaths.Count > 0)
+                    {
+                        watchPersistentPaths = seed.WatchLaunchPaths;
+                    }
+
+                    if (seed.WatchServiceNames.Count > 0)
+                    {
+                        watchServiceNames = seed.WatchServiceNames;
+                    }
+
+                    if (seed.WatchScheduledTaskNames.Count > 0)
+                    {
+                        watchScheduledTaskNames = seed.WatchScheduledTaskNames;
+                    }
+                }
+            }
+
             if (initialApiHookingEnabled)
             {
-                await _guestControlClient.DeployHookBinariesBestEffortAsync(vmGuid, profile.Id, cancellationToken)
-                    .ConfigureAwait(false);
+                if (!guestAgentUpToDate)
+                {
+                    LogHookBinaryDeploySkippedOutdatedAgent(_logger, profile.Id, "startup");
+                    initialApiHookingEnabled = false;
+                }
+                else
+                {
+                    hookStagingDirectory = await ResolveOrAssignHookStagingDirectoryAsync(
+                        profile,
+                        session: null,
+                        cancellationToken).ConfigureAwait(false);
+                    if (profile.LifecycleMode == LifecycleMode.Persistent
+                        && !string.Equals(profile.HookStagingDirectory, hookStagingDirectory, StringComparison.Ordinal))
+                    {
+                        profile = profile with { HookStagingDirectory = hookStagingDirectory };
+                    }
+
+                    await _guestControlClient.DeployHookBinariesBestEffortAsync(
+                            vmGuid,
+                            profile.Id,
+                            hookStagingDirectory,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                }
             }
 
             _ = await _guestControlClient.ConfigureTelemetryAsync(
@@ -2913,6 +2967,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                 watchLaunchPaths: watchPaths is { Count: > 0 } ? watchPaths : null,
                 debugLoggingEnabled: IsDebugLoggingEnabled,
                 enableApiHooking: initialApiHookingEnabled,
+                watchServiceNames: watchServiceNames,
+                watchScheduledTaskNames: watchScheduledTaskNames,
+                watchPersistentPaths: watchPersistentPaths,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             // Enforce guest-side native Windows 11 SCClipLevel policy for HostToGuestOnly clipboard isolation.
@@ -3093,11 +3150,14 @@ internal sealed partial class SandboxRuntimeCoordinator
                 launchTargetPath: sessionLaunchTargetPath,
                 launchTargetIsDirectory: sessionLaunchTargetIsDirectory,
                 initialApiHookingEnabled: initialApiHookingEnabled,
-                supportsTelemetryStream: supportsTelemetryStream);
+                supportsTelemetryStream: supportsTelemetryStream,
+                isResumingSavedState: restoringSavedState);
 
             session.LastKnownAgentInstanceId = initialAgentInstanceId;
             session.TrackInteractiveShellChildren = trackInteractiveShellChildren;
             session.VirtualPlan9Server = virtualPlan9Server;
+            session.IsGuestAgentUpToDate = guestAgentUpToDate;
+            session.HookStagingDirectory = hookStagingDirectory;
             if (!isTemplateMaintenance)
             {
                 session.BaselineGuestNetworkSequence = _getMaxGuestNetworkSequence?.Invoke(profile.Id) ?? 0L;
@@ -3115,6 +3175,13 @@ internal sealed partial class SandboxRuntimeCoordinator
             if (watchPaths is { Count: > 0 })
             {
                 session.RecordWatchLaunchPaths(watchPaths);
+            }
+
+            if (watchServiceNames is { Count: > 0 }
+                || watchScheduledTaskNames is { Count: > 0 }
+                || watchPersistentPaths is { Count: > 0 })
+            {
+                session.RecordWatchPersistenceTargets(watchServiceNames, watchScheduledTaskNames, watchPersistentPaths);
             }
 
             if (!_runningSessions.TryAdd(profile.Id, session))

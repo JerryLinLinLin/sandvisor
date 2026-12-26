@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.Globalization;
 using Avalonia.Media;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -8,6 +9,7 @@ using Sandvisor.App.Services;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Software;
+using Sandvisor.UI.Controls;
 
 namespace Sandvisor.App.ViewModels;
 
@@ -28,20 +30,29 @@ public enum InventorySourceFilter
 
 public sealed partial class StoreCategoryTabItem : ObservableObject
 {
-    public StoreCategoryTabItem(string categoryId, string labelKey)
+    public StoreCategoryTabItem(string categoryId, string labelKey, IconKind iconKind)
     {
         CategoryId = categoryId;
         LabelKey = labelKey;
+        IconKind = iconKind;
     }
 
     public string CategoryId { get; }
 
     public string LabelKey { get; }
 
+    public IconKind IconKind { get; }
+
     public string Label => Loc.GetApp(LabelKey);
 
     [ObservableProperty]
     public partial bool IsSelected { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ItemCountText))]
+    public partial int ItemCount { get; set; }
+
+    public string ItemCountText => ItemCount.ToString(CultureInfo.InvariantCulture);
 
     public void RefreshLocalizedText() => OnPropertyChanged(nameof(Label));
 }
@@ -92,7 +103,9 @@ public sealed partial class StoreAppCardViewModel : ObservableObject
 
     public string DisplayName => Entry.DisplayName;
 
-    public string Publisher => ExtractPublisherFromWingetId(Entry.WingetId);
+    public string Publisher => !string.IsNullOrWhiteSpace(Entry.Publisher)
+        ? Entry.Publisher
+        : ExtractPublisherFromWingetId(Entry.WingetId);
 
     public string IconKey => Entry.IconKey;
 
@@ -103,7 +116,9 @@ public sealed partial class StoreAppCardViewModel : ObservableObject
 
     public string FallbackGlyph => DisplayName.Length > 0 ? DisplayName[..1] : "?";
 
-    public string Summary => Entry.Summary.Resolve(SandvisorLocalizer.EffectiveLanguage);
+    public string Summary => Entry.Summary?.Resolve(SandvisorLocalizer.EffectiveLanguage) ?? string.Empty;
+
+    public string CardSubtitle => !string.IsNullOrWhiteSpace(Summary) ? Summary : Publisher;
 
     public string VersionText => !string.IsNullOrWhiteSpace(InstalledVersion)
         ? InstalledVersion
@@ -203,6 +218,7 @@ public sealed partial class StoreAppCardViewModel : ObservableObject
     public void RefreshLocalizedText()
     {
         OnPropertyChanged(nameof(Summary));
+        OnPropertyChanged(nameof(CardSubtitle));
         OnPropertyChanged(nameof(VersionText));
         OnPropertyChanged(nameof(InstalledTooltip));
         OnPropertyChanged(nameof(UpdateTooltip));
@@ -464,12 +480,15 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     private CancellationTokenSource? _communitySearchCts;
     private CancellationTokenSource? _updateCheckCts;
     private CancellationTokenSource? _jobPollCts;
+    private CancellationTokenSource? _detailFetchCts;
     private SoftwareTemplateRecord? _template;
     private SandvisorGlobalSettings? _globalSettings;
     private int _dependentSandboxCount;
     private int _openGeneration;
+    private int _detailGeneration;
     private List<TemplateSoftwareOperationRequest>? _pendingRestartOps;
     private bool _pendingRestartAutoSeal;
+    private bool _lastBuiltDockSpacer;
     private bool _disposed;
 
     public TemplateSoftwareModalViewModel(
@@ -496,13 +515,17 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
 
         CategoryTabs =
         [
-            new(CuratedSoftwareCatalogDefaults.CategoryIds.All, "SoftwareStore.CatAll"),
-            new(CuratedSoftwareCatalogDefaults.CategoryIds.Browser, "SoftwareStore.CatBrowsers"),
-            new(CuratedSoftwareCatalogDefaults.CategoryIds.Dev, "SoftwareStore.CatDev"),
-            new(CuratedSoftwareCatalogDefaults.CategoryIds.Office, "SoftwareStore.CatOffice"),
-            new(CuratedSoftwareCatalogDefaults.CategoryIds.Security, "SoftwareStore.CatSecurity"),
-            new(CuratedSoftwareCatalogDefaults.CategoryIds.Messaging, "SoftwareStore.CatCommunication"),
-            new(CuratedSoftwareCatalogDefaults.CategoryIds.Util, "SoftwareStore.CatUtilities"),
+            new(CuratedSoftwareCatalogDefaults.CategoryIds.All, "SoftwareStore.CatAll", IconKind.LayoutGrid),
+            new(CuratedSoftwareCatalogDefaults.CategoryIds.Browser, "SoftwareStore.CatBrowsers", IconKind.Globe),
+            new(CuratedSoftwareCatalogDefaults.CategoryIds.Dev, "SoftwareStore.CatDev", IconKind.Code),
+            new(CuratedSoftwareCatalogDefaults.CategoryIds.Ai, "SoftwareStore.CatAi", IconKind.Sparkles),
+            new(CuratedSoftwareCatalogDefaults.CategoryIds.Office, "SoftwareStore.CatOffice", IconKind.FileText),
+            new(CuratedSoftwareCatalogDefaults.CategoryIds.Messaging, "SoftwareStore.CatCommunication", IconKind.MessageSquare),
+            new(CuratedSoftwareCatalogDefaults.CategoryIds.Security, "SoftwareStore.CatSecurity", IconKind.Shield),
+            new(CuratedSoftwareCatalogDefaults.CategoryIds.Media, "SoftwareStore.CatMedia", IconKind.Film),
+            new(CuratedSoftwareCatalogDefaults.CategoryIds.Creative, "SoftwareStore.CatCreative", IconKind.Palette),
+            new(CuratedSoftwareCatalogDefaults.CategoryIds.Network, "SoftwareStore.CatNetwork", IconKind.Cloud),
+            new(CuratedSoftwareCatalogDefaults.CategoryIds.Util, "SoftwareStore.CatUtilities", IconKind.Wrench),
         ];
         CategoryTabs[0].IsSelected = true;
 
@@ -512,17 +535,58 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         RebuildCatalogCards();
     }
 
+    private bool _suppressCommunityFeedRebuild;
+
+    public event Action? CategorySelectionChanged;
+
+    public event Action? DetailDrawerOpened;
+
     private void OnCommunityResultsCollectionChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
+    {
+        if (_suppressCommunityFeedRebuild)
+        {
+            return;
+        }
+
+        NotifyCommunityCollectionChanged();
+    }
+
+    private void NotifyCommunityCollectionChanged()
     {
         OnPropertyChanged(nameof(HasCommunityResults));
         OnPropertyChanged(nameof(ShowCommunitySection));
         NotifyDirectWingetIdProperties();
         OnPropertyChanged(nameof(ShowStoreEmptyState));
+        RebuildStoreFeedRows();
     }
+
+    public StoreDetailDrawerViewModel DetailDrawer { get; } = new();
+
+    public bool IsDetailDrawerOpen => DetailDrawer.IsOpen;
 
     public ObservableCollection<StoreCategoryTabItem> CategoryTabs { get; }
 
     public ObservableCollection<StoreAppCardViewModel> FilteredCuratedApps { get; } = [];
+
+    public ObservableCollection<StoreFeedRow> StoreFeedRows { get; } = [];
+
+    [ObservableProperty]
+    public partial bool IsCompactColumns { get; set; }
+
+    partial void OnIsCompactColumnsChanged(bool value)
+    {
+        RebuildStoreFeedRows();
+    }
+
+    partial void OnModeChanged(TemplateSoftwareModalMode value)
+    {
+        CloseDetailDrawer();
+    }
+
+    partial void OnIsSearchingCommunityChanged(bool value)
+    {
+        RebuildStoreFeedRows();
+    }
 
     public ObservableCollection<SelectedAppPreviewItem> SelectedPreviewIcons { get; } = [];
 
@@ -910,6 +974,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         StopJobPolling();
         CancelCommunitySearch();
         CancelUpdateCheck();
+        CloseDetailDrawer();
 
         _template = template;
         _globalSettings = settings;
@@ -942,7 +1007,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         IsFinishedAutoSealed = false;
 
         _catalog.EnsureTemplateIconsLoaded(template);
-        _catalog.EnsureAllStoreIconsDownloaded();
+        _catalog.EnsureAllStoreIconsDownloaded(GetSelectedCategoryId());
         _ = _catalog.RefreshCatalogAsync();
 
         bool matchesThisTemplate = activeOrLatestJob is not null
@@ -973,6 +1038,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         }
 
         NotifyAllComputedProperties();
+        SyncDetailDrawerState();
     }
 
     public void SyncFromState(
@@ -1066,6 +1132,12 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         }
 
         NotifyAllComputedProperties();
+        if (readOnlyChanged || inventoryChanged)
+        {
+            SyncDirectWingetFeedRow();
+        }
+
+        SyncDetailDrawerState();
     }
 
     public void UpdateEditorDesktopOpen(string templateId, bool isEditorDesktopOpen)
@@ -1113,7 +1185,9 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
             QueueItems[i].RefreshLocalizedText();
         }
 
+        DetailDrawer.RefreshLocalizedText();
         NotifyAllComputedProperties();
+        SyncDetailDrawerState();
     }
 
     public void OnModalClosed()
@@ -1122,6 +1196,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         StopJobPolling();
         CancelCommunitySearch();
         CancelUpdateCheck();
+        CloseDetailDrawer();
     }
 
     public void Dispose()
@@ -1139,6 +1214,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         StopJobPolling();
         CancelCommunitySearch();
         CancelUpdateCheck();
+        CancelDetailFetch();
     }
 
     [RelayCommand]
@@ -1146,6 +1222,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     {
         Mode = TemplateSoftwareModalMode.Store;
         NotifyAllComputedProperties();
+        SyncDetailDrawerState();
     }
 
     [RelayCommand]
@@ -1153,6 +1230,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     {
         Mode = TemplateSoftwareModalMode.Inventory;
         NotifyAllComputedProperties();
+        SyncDetailDrawerState();
     }
 
     [RelayCommand]
@@ -1179,6 +1257,203 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         }
 
         ApplyStoreFilters();
+        _catalog.EnsureAllStoreIconsDownloaded(tab.CategoryId);
+        CategorySelectionChanged?.Invoke();
+    }
+
+    [RelayCommand]
+    private void OpenCuratedCardDetail(StoreAppCardViewModel? card)
+    {
+        if (card is null)
+        {
+            return;
+        }
+
+        OpenDetailDrawerInternal(
+            wingetId: card.WingetId,
+            displayName: card.DisplayName,
+            publisher: card.Publisher,
+            versionDisplay: card.HasUpdate
+                ? (!string.IsNullOrWhiteSpace(card.InstalledVersion)
+                    ? $"{card.InstalledVersion} → {card.AvailableUpdateVersion}"
+                    : card.AvailableUpdateVersion)
+                : card.VersionText,
+            manifestVersion: card.AvailableUpdateVersion ?? card.InstalledVersion ?? card.Entry.LatestVersion,
+            iconBitmap: card.IconBitmap,
+            needsLightBackdrop: card.NeedsLightBackdrop,
+            curatedEntry: card.Entry,
+            isManualApp: false,
+            isBuiltInApp: false);
+    }
+
+    [RelayCommand]
+    private void OpenCommunityPackageDetail(CommunityPackageItemViewModel? item)
+    {
+        if (item is null)
+        {
+            return;
+        }
+
+        TemplateSoftwareEntry? installed = FindInstalledEntry(item.WingetId);
+        string? ver = !string.IsNullOrWhiteSpace(installed?.Version) ? installed.Version : item.LatestVersion;
+        OpenDetailDrawerInternal(
+            wingetId: item.WingetId,
+            displayName: item.DisplayName,
+            publisher: item.Publisher,
+            versionDisplay: ver,
+            manifestVersion: ver,
+            iconBitmap: item.IconBitmap,
+            needsLightBackdrop: item.NeedsLightBackdrop,
+            curatedEntry: _catalog.FindCatalogEntry(item.WingetId),
+            isManualApp: false,
+            isBuiltInApp: false);
+    }
+
+    [RelayCommand]
+    private void OpenInventoryItemDetail(InventoryAppItemViewModel? item)
+    {
+        if (item is null)
+        {
+            return;
+        }
+
+        string? ver = item.HasUpdate && !string.IsNullOrWhiteSpace(item.Entry.Version)
+            ? $"{item.Entry.Version} → {item.AvailableUpdateVersion}"
+            : (string.IsNullOrWhiteSpace(item.Entry.Version) ? null : item.Entry.Version);
+        OpenDetailDrawerInternal(
+            wingetId: item.WingetId,
+            displayName: item.DisplayName,
+            publisher: item.Entry.Publisher,
+            versionDisplay: ver,
+            manifestVersion: item.AvailableUpdateVersion ?? item.Entry.Version,
+            iconBitmap: item.IconBitmap,
+            needsLightBackdrop: item.NeedsLightBackdrop,
+            curatedEntry: _catalog.FindCatalogEntry(item.WingetId),
+            isManualApp: item.IsManual,
+            isBuiltInApp: item.IsSystemBuiltIn);
+    }
+
+    [RelayCommand]
+    private void CloseDetailDrawer()
+    {
+        CancelDetailFetch();
+        if (!DetailDrawer.IsOpen)
+        {
+            return;
+        }
+
+        DetailDrawer.Close();
+        OnPropertyChanged(nameof(IsDetailDrawerOpen));
+    }
+
+    [RelayCommand]
+    private void ToggleDetailInstallSelection()
+    {
+        if (!DetailDrawer.IsOpen
+            || IsReadOnlyTemplate
+            || DetailDrawer.IsManualApp
+            || DetailDrawer.IsBuiltInApp
+            || string.IsNullOrWhiteSpace(DetailDrawer.WingetId))
+        {
+            return;
+        }
+
+        string wingetId = DetailDrawer.WingetId;
+        StoreAppCardViewModel? card = FindCuratedCard(wingetId);
+        if (card is not null)
+        {
+            ToggleStoreCardSelection(card);
+            SyncDetailDrawerState();
+            return;
+        }
+
+        for (int i = 0; i < CommunityResults.Count; i++)
+        {
+            if (string.Equals(CommunityResults[i].WingetId, wingetId, StringComparison.OrdinalIgnoreCase))
+            {
+                ToggleCommunityPackage(CommunityResults[i]);
+                SyncDetailDrawerState();
+                return;
+            }
+        }
+
+        if (IsAlreadyInstalled(wingetId))
+        {
+            return;
+        }
+
+        if (!_selectedPendingOps.Remove(wingetId))
+        {
+            _selectedPendingOps[wingetId] = new TemplateSoftwareOperationRequest(
+                WingetId: wingetId,
+                DisplayName: DetailDrawer.DisplayName,
+                Kind: TemplateSoftwareOperationKind.Install);
+        }
+
+        RebuildSelectedPreviewIcons();
+        NotifySelectionProperties();
+        NotifyDirectWingetIdProperties();
+        SyncDetailDrawerState();
+    }
+
+    [RelayCommand]
+    private async Task UpdateDetailPackageAsync()
+    {
+        if (!DetailDrawer.IsOpen
+            || !DetailDrawer.ShowUpdateAction
+            || string.IsNullOrWhiteSpace(DetailDrawer.WingetId))
+        {
+            return;
+        }
+
+        string wingetId = DetailDrawer.WingetId;
+        SoftwareCatalogEntry? curated = _catalog.FindCatalogEntry(wingetId);
+        var op = new TemplateSoftwareOperationRequest(
+            WingetId: wingetId,
+            DisplayName: DetailDrawer.DisplayName,
+            Kind: TemplateSoftwareOperationKind.Upgrade,
+            IconKey: curated?.IconKey,
+            Category: curated?.Category);
+        await SubmitOrAppendOperationsAsync([op]);
+    }
+
+    [RelayCommand]
+    private async Task UninstallDetailPackageAsync()
+    {
+        if (!DetailDrawer.IsOpen
+            || !DetailDrawer.ShowUninstallAction
+            || string.IsNullOrWhiteSpace(DetailDrawer.WingetId))
+        {
+            return;
+        }
+
+        string wingetId = DetailDrawer.WingetId;
+        TemplateSoftwareEntry? installed = FindInstalledEntry(wingetId);
+        var op = new TemplateSoftwareOperationRequest(
+            WingetId: wingetId,
+            DisplayName: DetailDrawer.DisplayName,
+            Kind: TemplateSoftwareOperationKind.Uninstall,
+            IconKey: installed?.IconKey);
+        await SubmitOrAppendOperationsAsync([op]);
+    }
+
+    [RelayCommand]
+    private void OpenExternalUrl(string? rawUrl)
+    {
+        string? safeUrl = StoreDetailDrawerViewModel.FilterSafeHttpUrl(rawUrl);
+        if (safeUrl is null)
+        {
+            return;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo(safeUrl) { UseShellExecute = true });
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            AppDiagnostics.Debug("SoftwareStore", $"Failed to launch browser URL '{safeUrl}': {ex.Message}");
+        }
     }
 
     [RelayCommand]
@@ -1236,6 +1511,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         NotifySelectionProperties();
         NotifyDirectWingetIdProperties();
         OnPropertyChanged(nameof(ShowStoreEmptyState));
+        SyncDetailDrawerState();
     }
 
     [RelayCommand]
@@ -1263,6 +1539,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         RebuildSelectedPreviewIcons();
         NotifySelectionProperties();
         NotifyDirectWingetIdProperties();
+        SyncDetailDrawerState();
     }
 
     [RelayCommand]
@@ -1456,6 +1733,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
             SyncCatalogUpdateMarkers();
             HasCheckedAllUpToDate = updatesFound == 0;
             NotifyInventoryProperties();
+            SyncDetailDrawerState();
         }
         catch (OperationCanceledException)
         {
@@ -1672,6 +1950,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     {
         Mode = TemplateSoftwareModalMode.Store;
         NotifyAllComputedProperties();
+        SyncDetailDrawerState();
     }
 
     [RelayCommand]
@@ -1982,6 +2261,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         SyncCatalogUpdateMarkers();
         HasCheckedAllUpToDate = false;
         NotifyInventoryProperties();
+        SyncDetailDrawerState();
     }
 
     private void ApplyJobState(TemplateSoftwareJobState job, bool switchToQueueIfRunning)
@@ -2110,6 +2390,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         }
 
         NotifyAllComputedProperties();
+        SyncDetailDrawerState();
     }
 
     internal static string FormatFinishedSummary(int succeeded, int alreadyUpToDate, int failed, bool autoSealed)
@@ -2166,8 +2447,41 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         RefreshInstalledMarkersOnCatalogCards();
         SyncCatalogUpdateMarkers();
         RefreshQueuedMarkersFromQueueItems();
+        UpdateCategoryCounts();
         ApplyStoreFilters();
         RebuildSelectedPreviewIcons();
+        SyncDetailDrawerState();
+    }
+
+    private void UpdateCategoryCounts()
+    {
+        var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < _allCuratedCards.Count; i++)
+        {
+            string cat = _allCuratedCards[i].Category;
+            counts[cat] = counts.TryGetValue(cat, out int existing) ? existing + 1 : 1;
+        }
+
+        for (int i = 0; i < CategoryTabs.Count; i++)
+        {
+            StoreCategoryTabItem tab = CategoryTabs[i];
+            tab.ItemCount = string.Equals(tab.CategoryId, CuratedSoftwareCatalogDefaults.CategoryIds.All, StringComparison.OrdinalIgnoreCase)
+                ? _allCuratedCards.Count
+                : (counts.TryGetValue(tab.CategoryId, out int c) ? c : 0);
+        }
+    }
+
+    private string GetSelectedCategoryId()
+    {
+        for (int i = 0; i < CategoryTabs.Count; i++)
+        {
+            if (CategoryTabs[i].IsSelected)
+            {
+                return CategoryTabs[i].CategoryId;
+            }
+        }
+
+        return CuratedSoftwareCatalogDefaults.CategoryIds.All;
     }
 
     private void SyncCatalogUpdateMarkers()
@@ -2404,6 +2718,83 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
 
         OnPropertyChanged(nameof(ShowStoreEmptyState));
         OnPropertyChanged(nameof(CanDirectInstallWingetId));
+        RebuildStoreFeedRows();
+    }
+
+    private void RebuildStoreFeedRows()
+    {
+        StoreFeedRows.Clear();
+        bool singleColumn = IsCompactColumns;
+        if (singleColumn)
+        {
+            for (int i = 0; i < FilteredCuratedApps.Count; i++)
+            {
+                StoreFeedRows.Add(new StoreAppPairRow(FilteredCuratedApps[i], right: null, isSingleColumn: true));
+            }
+        }
+        else
+        {
+            for (int i = 0; i < FilteredCuratedApps.Count; i += 2)
+            {
+                StoreAppCardViewModel left = FilteredCuratedApps[i];
+                StoreAppCardViewModel? right = i + 1 < FilteredCuratedApps.Count ? FilteredCuratedApps[i + 1] : null;
+                StoreFeedRows.Add(new StoreAppPairRow(left, right, isSingleColumn: false));
+            }
+        }
+
+        if (CanDirectInstallWingetId)
+        {
+            StoreFeedRows.Add(new StoreDirectWingetRow(this));
+        }
+
+        if (ShowCommunitySection)
+        {
+            StoreFeedRows.Add(new StoreCommunityHeaderRow(this));
+            for (int i = 0; i < CommunityResults.Count; i++)
+            {
+                StoreFeedRows.Add(new StoreCommunityPackageRow(CommunityResults[i]));
+            }
+        }
+
+        _lastBuiltDockSpacer = ShowSelectionDock;
+        if (_lastBuiltDockSpacer && StoreFeedRows.Count > 0)
+        {
+            StoreFeedRows.Add(new StoreDockSpacerRow());
+        }
+    }
+
+    private void SyncStoreDockSpacerRow()
+    {
+        bool wantSpacer = ShowSelectionDock && StoreFeedRows.Count > 0;
+        bool hasTrailingSpacer = StoreFeedRows.Count > 0 && StoreFeedRows[^1] is StoreDockSpacerRow;
+        if (wantSpacer && !hasTrailingSpacer)
+        {
+            StoreFeedRows.Add(new StoreDockSpacerRow());
+        }
+        else if (!wantSpacer && hasTrailingSpacer)
+        {
+            StoreFeedRows.RemoveAt(StoreFeedRows.Count - 1);
+        }
+
+        _lastBuiltDockSpacer = ShowSelectionDock;
+    }
+
+    private void SyncDirectWingetFeedRow()
+    {
+        bool hasDirectRow = false;
+        for (int i = 0; i < StoreFeedRows.Count; i++)
+        {
+            if (StoreFeedRows[i] is StoreDirectWingetRow)
+            {
+                hasDirectRow = true;
+                break;
+            }
+        }
+
+        if (hasDirectRow != CanDirectInstallWingetId)
+        {
+            RebuildStoreFeedRows();
+        }
     }
 
     private void RebuildInventoryLists()
@@ -2522,11 +2913,29 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         string trimmed = rawQuery.Trim();
         if (trimmed.Length < 2)
         {
-            CommunityResults.Clear();
+            bool hadResults = CommunityResults.Count > 0;
+            _suppressCommunityFeedRebuild = true;
+            try
+            {
+                CommunityResults.Clear();
+            }
+            finally
+            {
+                _suppressCommunityFeedRebuild = false;
+            }
+
             IsSearchingCommunity = false;
-            OnPropertyChanged(nameof(HasCommunityResults));
-            OnPropertyChanged(nameof(ShowCommunitySection));
-            OnPropertyChanged(nameof(ShowStoreEmptyState));
+            if (hadResults)
+            {
+                NotifyCommunityCollectionChanged();
+            }
+            else
+            {
+                OnPropertyChanged(nameof(HasCommunityResults));
+                OnPropertyChanged(nameof(ShowCommunitySection));
+                OnPropertyChanged(nameof(ShowStoreEmptyState));
+            }
+
             return;
         }
 
@@ -2555,25 +2964,35 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
                 curatedIds.Add(_allCuratedCards[i].WingetId);
             }
 
-            CommunityResults.Clear();
-            for (int i = 0; i < results.Count; i++)
+            _suppressCommunityFeedRebuild = true;
+            try
             {
-                WingetCommunityPackage pkg = results[i];
-                if (curatedIds.Contains(pkg.WingetId))
+                CommunityResults.Clear();
+                for (int i = 0; i < results.Count; i++)
                 {
-                    continue;
-                }
+                    WingetCommunityPackage pkg = results[i];
+                    if (curatedIds.Contains(pkg.WingetId))
+                    {
+                        continue;
+                    }
 
-                IImage? pkgIcon = ResolveCommunityPackageIcon(pkg.WingetId, out bool pkgLightPlate);
-                CommunityResults.Add(new CommunityPackageItemViewModel(pkg)
-                {
-                    IconBitmap = pkgIcon,
-                    NeedsLightBackdrop = pkgLightPlate,
-                    IsInstalled = IsAlreadyInstalled(pkg.WingetId),
-                    IsSelected = _selectedPendingOps.ContainsKey(pkg.WingetId),
-                    IsReadOnly = IsReadOnlyTemplate,
-                });
+                    IImage? pkgIcon = ResolveCommunityPackageIcon(pkg.WingetId, out bool pkgLightPlate);
+                    CommunityResults.Add(new CommunityPackageItemViewModel(pkg)
+                    {
+                        IconBitmap = pkgIcon,
+                        NeedsLightBackdrop = pkgLightPlate,
+                        IsInstalled = IsAlreadyInstalled(pkg.WingetId),
+                        IsSelected = _selectedPendingOps.ContainsKey(pkg.WingetId),
+                        IsReadOnly = IsReadOnlyTemplate,
+                    });
+                }
             }
+            finally
+            {
+                _suppressCommunityFeedRebuild = false;
+            }
+
+            NotifyCommunityCollectionChanged();
         }
         catch (OperationCanceledException)
         {
@@ -2623,6 +3042,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
 
         RebuildCatalogCards();
         NotifyAllComputedProperties();
+        SyncDetailDrawerState();
     }
 
     private void OnCuratedCardSelectionToggled(StoreAppCardViewModel card)
@@ -2643,6 +3063,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
 
         RebuildSelectedPreviewIcons();
         NotifySelectionProperties();
+        SyncDetailDrawerState();
     }
 
     private void OnCatalogOrIconsUpdated()
@@ -2696,12 +3117,15 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         {
             BindIconForQueueItem(QueueItems[i]);
         }
+
+        SyncDetailDrawerIcon();
     }
 
     private void ResolveCuratedCardIcon(StoreAppCardViewModel card, TemplateSoftwareEntry? installedEntry = null)
     {
-        // Strict Tier 3 (SHA-256 verified store icon) > Tier 1 (current template guest-extracted icon) fallback.
-        IImage? storeIcon = _catalog.TryGetStoreIcon(card.IconKey);
+        // Strict Tier 3 (memory-only SHA-256 verified store icon — zero disk I/O on UI thread)
+        // > Tier 1 (current template guest-extracted icon) fallback.
+        IImage? storeIcon = _catalog.TryGetLoadedStoreIcon(card.IconKey);
         if (storeIcon is not null)
         {
             card.IconBitmap = storeIcon;
@@ -2939,6 +3363,230 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         OnPropertyChanged(nameof(SelectedOverflowText));
         OnPropertyChanged(nameof(SelectedAppsTooltip));
         OnPropertyChanged(nameof(StorePrimaryActionText));
+
+        bool wantSpacer = ShowSelectionDock;
+        if (wantSpacer != _lastBuiltDockSpacer)
+        {
+            SyncStoreDockSpacerRow();
+        }
+    }
+
+    private void OpenDetailDrawerInternal(
+        string? wingetId,
+        string displayName,
+        string? publisher,
+        string? versionDisplay,
+        string? manifestVersion,
+        IImage? iconBitmap,
+        bool needsLightBackdrop,
+        SoftwareCatalogEntry? curatedEntry,
+        bool isManualApp,
+        bool isBuiltInApp)
+    {
+        CancelDetailFetch();
+        int detailGen = ++_detailGeneration;
+        bool willFetchManifest = !isManualApp
+            && !isBuiltInApp
+            && !string.IsNullOrWhiteSpace(wingetId)
+            && WingetIdValidator.IsValid(wingetId);
+
+        DetailDrawer.BeginOpen(
+            wingetId: wingetId,
+            displayName: displayName,
+            publisher: publisher,
+            versionDisplay: versionDisplay,
+            manifestVersion: manifestVersion,
+            iconBitmap: iconBitmap,
+            needsLightBackdrop: needsLightBackdrop,
+            curatedEntry: curatedEntry,
+            isManualApp: isManualApp,
+            isBuiltInApp: isBuiltInApp,
+            willFetchManifest: willFetchManifest);
+        OnPropertyChanged(nameof(IsDetailDrawerOpen));
+        SyncDetailDrawerState();
+        DetailDrawerOpened?.Invoke();
+
+        if (!willFetchManifest || string.IsNullOrWhiteSpace(wingetId))
+        {
+            return;
+        }
+
+        var cts = new CancellationTokenSource();
+        _detailFetchCts = cts;
+        _ = LoadDetailManifestAsync(wingetId, detailGen, cts.Token);
+    }
+
+    private async Task LoadDetailManifestAsync(string wingetId, int detailGen, CancellationToken token)
+    {
+        try
+        {
+            WingetPackageDetails? details = await _catalog
+                .GetPackageDetailsAsync(wingetId, SandvisorLocalizer.EffectiveLanguage, token)
+                .ConfigureAwait(true);
+
+            if (_disposed || token.IsCancellationRequested || detailGen != _detailGeneration || !DetailDrawer.IsOpen)
+            {
+                return;
+            }
+
+            if (details is null)
+            {
+                DetailDrawer.MarkLoadFailed();
+                return;
+            }
+
+            TemplateSoftwareEntry? installed = FindInstalledEntry(wingetId);
+            string? availableUpdate = _availableUpdatesByWingetId.TryGetValue(wingetId, out string? latest)
+                && WingetVersionComparer.IsUpdateAvailable(installed?.Version, latest)
+                ? latest
+                : null;
+            DetailDrawer.ApplyManifestDetails(details, installed?.Version, availableUpdate);
+            SyncDetailDrawerState();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Debug("SoftwareStore", $"WinGet detail fetch failed for '{wingetId}': {ex.Message}");
+            if (!_disposed && detailGen == _detailGeneration && DetailDrawer.IsOpen)
+            {
+                DetailDrawer.MarkLoadFailed();
+            }
+        }
+    }
+
+    private void SyncDetailDrawerState()
+    {
+        if (!DetailDrawer.IsOpen)
+        {
+            return;
+        }
+
+        SyncDetailDrawerIcon();
+
+        if (DetailDrawer.IsBuiltInApp)
+        {
+            DetailDrawer.ShowInstallAction = false;
+            DetailDrawer.ShowSelectedAction = false;
+            DetailDrawer.ShowUpdateAction = false;
+            DetailDrawer.ShowInstalledCheck = true;
+            DetailDrawer.ShowQueuedSpinner = false;
+            DetailDrawer.ShowUninstallAction = false;
+            DetailDrawer.ShowManageInDesktopAction = false;
+            DetailDrawer.InstalledTooltip = Loc.Instance.SoftwareStoreDetailSourceBuiltIn;
+            return;
+        }
+
+        if (DetailDrawer.IsManualApp || string.IsNullOrWhiteSpace(DetailDrawer.WingetId))
+        {
+            DetailDrawer.ShowInstallAction = false;
+            DetailDrawer.ShowSelectedAction = false;
+            DetailDrawer.ShowUpdateAction = false;
+            DetailDrawer.ShowInstalledCheck = true;
+            DetailDrawer.ShowQueuedSpinner = false;
+            DetailDrawer.ShowUninstallAction = false;
+            DetailDrawer.ShowManageInDesktopAction = CanOpenEditorDesktop;
+            DetailDrawer.InstalledTooltip = Loc.Instance.SoftwareStoreDetailSourceManual;
+            return;
+        }
+
+        string wingetId = DetailDrawer.WingetId;
+        TemplateSoftwareEntry? installed = FindInstalledEntry(wingetId);
+        bool isInstalled = installed is not null;
+        bool isQueued = IsPackageQueuedInActiveJob(wingetId);
+        bool hasUpdate = isInstalled
+            && _availableUpdatesByWingetId.TryGetValue(wingetId, out string? latest)
+            && WingetVersionComparer.IsUpdateAvailable(installed?.Version, latest);
+        bool isSelected = _selectedPendingOps.ContainsKey(wingetId);
+        bool canSelect = !isInstalled && !IsReadOnlyTemplate && !isQueued;
+
+        if (isInstalled)
+        {
+            if (hasUpdate && _availableUpdatesByWingetId.TryGetValue(wingetId, out string? updateVer))
+            {
+                DetailDrawer.VersionDisplay = !string.IsNullOrWhiteSpace(installed?.Version)
+                    ? $"{installed.Version} → {updateVer}"
+                    : updateVer;
+            }
+            else if (!string.IsNullOrWhiteSpace(installed?.Version))
+            {
+                DetailDrawer.VersionDisplay = installed.Version;
+            }
+        }
+        else if (DetailDrawer.VersionDisplay?.Contains('→', StringComparison.Ordinal) == true)
+        {
+            SoftwareCatalogEntry? catalogEntry = _catalog.FindCatalogEntry(wingetId);
+            DetailDrawer.VersionDisplay = catalogEntry?.LatestVersion;
+        }
+
+        DetailDrawer.ShowQueuedSpinner = isQueued;
+        DetailDrawer.ShowUpdateAction = hasUpdate && !IsReadOnlyTemplate && !isQueued;
+        DetailDrawer.ShowInstalledCheck = isInstalled && !DetailDrawer.ShowUpdateAction && !isQueued;
+        DetailDrawer.ShowInstallAction = canSelect && !isSelected;
+        DetailDrawer.ShowSelectedAction = canSelect && isSelected;
+        DetailDrawer.ShowUninstallAction = isInstalled && !IsReadOnlyTemplate && !isQueued;
+        DetailDrawer.ShowManageInDesktopAction = false;
+        DetailDrawer.InstalledTooltip = !string.IsNullOrWhiteSpace(installed?.Version)
+            ? $"{Loc.Instance.SoftwareStoreInstalledBadge} {installed.Version}"
+            : Loc.Instance.SoftwareStoreInstalledBadge;
+        DetailDrawer.UpdateTooltip = hasUpdate
+            ? (!string.IsNullOrWhiteSpace(installed?.Version)
+                ? $"{installed.Version} → {_availableUpdatesByWingetId[wingetId]}"
+                : $"→ {_availableUpdatesByWingetId[wingetId]}")
+            : string.Empty;
+    }
+
+    private void SyncDetailDrawerIcon()
+    {
+        if (!DetailDrawer.IsOpen || string.IsNullOrWhiteSpace(DetailDrawer.WingetId))
+        {
+            return;
+        }
+
+        StoreAppCardViewModel? card = FindCuratedCard(DetailDrawer.WingetId);
+        if (card is not null && card.IconBitmap is not null)
+        {
+            DetailDrawer.IconBitmap = card.IconBitmap;
+            DetailDrawer.NeedsLightBackdrop = card.NeedsLightBackdrop;
+            return;
+        }
+
+        IImage? communityIcon = ResolveCommunityPackageIcon(DetailDrawer.WingetId, out bool lightPlate);
+        if (communityIcon is not null)
+        {
+            DetailDrawer.IconBitmap = communityIcon;
+            DetailDrawer.NeedsLightBackdrop = lightPlate;
+        }
+    }
+
+    private bool IsPackageQueuedInActiveJob(string wingetId)
+    {
+        if (!IsJobActiveForCurrentTemplate)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < QueueItems.Count; i++)
+        {
+            if (string.Equals(QueueItems[i].WingetId, wingetId, StringComparison.OrdinalIgnoreCase)
+                && (QueueItems[i].IsQueued || QueueItems[i].IsActive))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void CancelDetailFetch()
+    {
+        CancellationTokenSource? cts = Interlocked.Exchange(ref _detailFetchCts, null);
+        if (cts is not null)
+        {
+            cts.Cancel();
+            cts.Dispose();
+        }
     }
 
     private void NotifyInventoryProperties()

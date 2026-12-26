@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: '0 4 * * *'
   workflow_dispatch:
+    inputs:
+      refresh_icons:
+        description: 'Re-harvest and normalize all curated store icons from upstream sources'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -16,7 +22,7 @@ jobs:
   sync-catalog:
     if: github.repository == 'JerryLinLinLin/sandvisor'
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:
@@ -30,6 +36,18 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install Pillow for icon normalization
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          python -m pip install --disable-pip-version-check --quiet Pillow
+
       - name: Checkout existing gh-pages branch
         uses: actions/checkout@v7
         with:
@@ -37,21 +55,32 @@ jobs:
           path: gh-pages-work
           fetch-depth: 1
 
-      - name: Generate catalog manifest and verify package versions
+      - name: Generate catalog v2 manifest, harvest icons, and refresh legacy v1 versions
         shell: pwsh
+        env:
+          REFRESH_ICONS: ${{ inputs.refresh_icons }}
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
           if (-not (Test-Path -LiteralPath "gh-pages-work/.git")) {
             throw "gh-pages checkout missing .git directory; refusing to run."
           }
-          $outDir = Join-Path $PWD "gh-pages-work/catalog/v1"
-          $prevManifest = Join-Path $outDir "manifest.json"
-          $existingIcons = Join-Path $outDir "icons"
-          & ./scripts/Sync-SoftwareCatalog.ps1 `
-            -OutputDir $outDir `
-            -IconsDir $existingIcons `
-            -PreviousManifestPath $prevManifest
+          $v2Dir = Join-Path $PWD "gh-pages-work/catalog/v2"
+          $prevV2Manifest = Join-Path $v2Dir "manifest.json"
+          $existingV2Icons = Join-Path $v2Dir "icons"
+          $legacyV1Manifest = Join-Path $PWD "gh-pages-work/catalog/v1/manifest.json"
+          $legacyV1Icons = Join-Path $PWD "gh-pages-work/catalog/v1/icons"
+          $syncArgs = @{
+            OutputDir = $v2Dir
+            IconsDir = $existingV2Icons
+            PreviousManifestPath = $prevV2Manifest
+            LegacyV1ManifestPath = $legacyV1Manifest
+            LegacyV1IconsDir = $legacyV1Icons
+          }
+          if ($env:REFRESH_ICONS -eq 'true') {
+            $syncArgs.RefreshIcons = $true
+          }
+          & ./scripts/Sync-SoftwareCatalog.ps1 @syncArgs
 
       - name: Publish updated catalog to gh-pages
         shell: pwsh
@@ -67,8 +96,8 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "git config user.name failed." }
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             if ($LASTEXITCODE -ne 0) { throw "git config user.email failed." }
-            git add -- catalog/v1
-            if ($LASTEXITCODE -ne 0) { throw "git add failed for catalog/v1." }
+            git add -- catalog/v1 catalog/v2
+            if ($LASTEXITCODE -ne 0) { throw "git add failed for catalog/v1 and catalog/v2." }
             $stagedFiles = @(git diff --cached --name-only)
             if ($LASTEXITCODE -ne 0) { throw "git diff --cached --name-only failed." }
             if ($stagedFiles.Count -eq 0) {
@@ -76,11 +105,11 @@ jobs:
               exit 0
             }
             foreach ($stagedPath in $stagedFiles) {
-              if ($stagedPath -notmatch '^catalog/v1/') {
-                throw "Refusing to commit staged path outside catalog/v1/: $stagedPath"
+              if ($stagedPath -notmatch '^catalog/v[12]/') {
+                throw "Refusing to commit staged path outside catalog/v1/ or catalog/v2/: $stagedPath"
               }
             }
-            git commit -m "chore(catalog): sync software store manifest"
+            git commit -m "chore(catalog): sync software store v2 manifest and icons"
             if ($LASTEXITCODE -ne 0) { throw "git commit failed." }
             $pushed = $false
             for ($attempt = 1; $attempt -le 3; $attempt++) {

@@ -881,6 +881,8 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             Assert.Equal(dummyWindowState, offlineSaveWindowReq.WindowState);
             Assert.Null(offlineSaveWindowReq.UiLanguage);
             Assert.Null(offlineSaveWindowReq.UiTheme);
+            Assert.Null(offlineSaveWindowReq.EnableSidebarMica);
+            Assert.Null(offlineSaveWindowReq.EnableAnimations);
             Assert.Null(offlineSaveWindowReq.DebugLoggingEnabled);
             Assert.Null(offlineSaveWindowReq.GracePeriodSeconds);
 

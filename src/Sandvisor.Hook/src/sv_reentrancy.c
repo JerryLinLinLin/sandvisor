@@ -18,6 +18,9 @@ enum {
 // Fixed open-addressed table of active hooked TIDs (0 == free slot).
 static volatile uint32_t g_active_tids[kSvReentrancyTableSize];
 static volatile uint32_t g_max_probe_dist = 1u;
+static void* volatile g_pending_free_stub = NULL;
+static volatile uint32_t g_pending_free_stub_tid = 0u;
+static void* volatile g_pending_free_boot_thread = NULL;
 
 static uint32_t HashTid(_In_ uint32_t tid) {
   uint32_t x = tid;
@@ -46,6 +49,80 @@ void SvReentrancyInit(void) {
     SvAtomicStoreU32(&g_active_tids[i], 0u);
   }
   SvAtomicStoreU32(&g_max_probe_dist, 1u);
+  SvAtomicStorePtr(&g_pending_free_stub, NULL);
+  SvAtomicStoreU32(&g_pending_free_stub_tid, 0u);
+  SvAtomicStorePtr(&g_pending_free_boot_thread, NULL);
+}
+
+_Use_decl_annotations_ void SvArmPendingFreeStub(PVOID stub_base, uint32_t init_tid,
+                                                 HANDLE late_boot_thread) {
+  if (stub_base == NULL || init_tid == 0u) {
+    if (late_boot_thread != NULL) {
+      (void)NtClose(late_boot_thread);
+    }
+    return;
+  }
+  SvAtomicStoreU32(&g_pending_free_stub_tid, init_tid);
+  SvAtomicStorePtr(&g_pending_free_boot_thread, (void*)late_boot_thread);
+  SvAtomicMemoryBarrier();
+  SvAtomicStorePtr(&g_pending_free_stub, stub_base);
+}
+
+// Releases the one-shot bootstrap shellcode page ONLY while the caller holds a re-entrancy slot
+// (so NtWaitForSingleObject / NtFreeVirtualMemory / NtClose never recurse into hooks) and ONLY
+// after proving the bootstrap thread can no longer be executing inside `pending_stub`.
+static void TryReleasePendingStub(_In_ uint32_t current_tid) {
+  PVOID pending_stub = SvAtomicLoadPtr(&g_pending_free_stub);
+  if (pending_stub == NULL) {
+    return;
+  }
+
+  if (current_tid == SvAtomicLoadU32(&g_pending_free_stub_tid)) {
+    if (SvAtomicCompareExchangePtr(&g_pending_free_stub, NULL, pending_stub) == pending_stub) {
+      SIZE_T zero_size = 0u;
+      (void)NtFreeVirtualMemory(SV_NT_CURRENT_PROCESS, &pending_stub, &zero_size, MEM_RELEASE);
+      HANDLE leftover = (HANDLE)SvAtomicExchangePtr(&g_pending_free_boot_thread, NULL);
+      if (leftover != NULL) {
+        (void)NtClose(leftover);
+      }
+    }
+    return;
+  }
+
+  // Late-Attach path: claim exclusive ownership of the duplicated bootstrap thread handle before
+  // polling so two concurrent threads can never wait on or double-close the same handle.
+  HANDLE boot_thread = (HANDLE)SvAtomicExchangePtr(&g_pending_free_boot_thread, NULL);
+  if (boot_thread == NULL) {
+    return;
+  }
+
+  LARGE_INTEGER zero_timeout = {0};
+  const NTSTATUS wait_status = NtWaitForSingleObject(boot_thread, FALSE, &zero_timeout);
+  if (wait_status == STATUS_SUCCESS) {
+    (void)NtClose(boot_thread);
+    if (SvAtomicCompareExchangePtr(&g_pending_free_stub, NULL, pending_stub) == pending_stub) {
+      SIZE_T zero_size = 0u;
+      (void)NtFreeVirtualMemory(SV_NT_CURRENT_PROCESS, &pending_stub, &zero_size, MEM_RELEASE);
+    }
+    return;
+  }
+
+  if (wait_status == STATUS_TIMEOUT) {
+    // Bootstrap thread is still exiting; restore handle and Dekker-recheck g_pending_free_stub
+    // so the handle cannot leak if init_tid itself concurrently freed the stub.
+    SvAtomicStorePtr(&g_pending_free_boot_thread, (void*)boot_thread);
+    SvAtomicMemoryBarrier();
+    if (SvAtomicLoadPtr(&g_pending_free_stub) == NULL) {
+      HANDLE leftover = (HANDLE)SvAtomicExchangePtr(&g_pending_free_boot_thread, NULL);
+      if (leftover != NULL) {
+        (void)NtClose(leftover);
+      }
+    }
+    return;
+  }
+
+  // Unexpected wait error: close the handle and fail-safe by leaving the stub mapped.
+  (void)NtClose(boot_thread);
 }
 
 _Use_decl_annotations_ bool SvReentrancyEnter(uint32_t* out_slot) {
@@ -87,6 +164,10 @@ _Use_decl_annotations_ bool SvReentrancyEnter(uint32_t* out_slot) {
     if (SvAtomicCompareExchangeU32(&g_active_tids[idx], tid, 0u) == 0u) {
       RecordMaxProbeDist(d + 1u);
       *out_slot = idx;
+
+      if (SvAtomicLoadPtr(&g_pending_free_stub) != NULL) {
+        TryReleasePendingStub(tid);
+      }
       return true;
     }
   }

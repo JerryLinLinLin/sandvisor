@@ -1329,8 +1329,73 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
 
         string isolatedCacheDir = Path.Combine(Path.GetTempPath(), $"SandvisorUiCatalogTest_{Guid.NewGuid():N}");
         Directory.CreateDirectory(isolatedCacheDir);
+        string isolatedWingetDir = Path.Combine(isolatedCacheDir, "winget-index");
+        Directory.CreateDirectory(isolatedWingetDir);
+
+        // Seed a realistic local index.db + cached merged WinGet YAML for Google.Chrome so the
+        // headless test exercises and renders the full UniGetUI-style Detail Drawer offline.
+        SQLitePCL.Batteries_V2.Init();
+        byte[] fakeChromeHash = Enumerable.Repeat((byte)0xAA, 32).ToArray();
+        string seededIndexDbPath = Path.Combine(isolatedWingetDir, "index.db");
+        using (var conn = new SqliteConnection($"Data Source={seededIndexDbPath};Pooling=false"))
+        {
+            conn.Open();
+            using SqliteCommand cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                CREATE TABLE packages (
+                    id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    moniker TEXT,
+                    latest_version TEXT,
+                    hash BLOB
+                );
+                INSERT INTO packages VALUES ('Google.Chrome', 'Google Chrome', 'chrome', '135.0.7049.85', @h);
+                """;
+            cmd.Parameters.Add("@h", SqliteType.Blob).Value = fakeChromeHash;
+            cmd.ExecuteNonQuery();
+        }
+
+        string seededManifestDir = Path.Combine(isolatedWingetDir, "manifests");
+        Directory.CreateDirectory(seededManifestDir);
+        File.WriteAllText(
+            Path.Combine(seededManifestDir, "google-chrome_aaaaaaaaaaaaaaaa.yaml"),
+            """
+            PackageIdentifier: Google.Chrome
+            PackageVersion: 135.0.7049.85
+            PackageLocale: en-US
+            Publisher: Google LLC
+            Author: Google LLC
+            PackageName: Google Chrome
+            PackageUrl: https://www.google.com/chrome/
+            License: Freeware
+            LicenseUrl: https://www.google.com/chrome/terms/
+            ShortDescription: The Fast & Secure Web Browser Built to be Yours
+            Description: Google Chrome is a fast, simple, and secure web browser built for the modern web.
+            ReleaseDate: 2026-10-15
+            ReleaseNotes: "- Security fixes and V8 performance improvements.\n- Updated Blink rendering engine."
+            ReleaseNotesUrl: https://chromereleases.googleblog.com/
+            Scope: machine
+            Tags:
+            - browser
+            - web
+            - chromium
+            Localization:
+            - PackageLocale: zh-CN
+              ShortDescription: 快速安全的网络浏览器，专为您而打造
+              Description: Google Chrome 是一款快速、简洁且安全的现代网页浏览器，内置多进程沙箱与自动安全更新。
+              Tags:
+              - 浏览器
+              - 网页
+              - Chromium
+            Installers:
+            - Architecture: x64
+              InstallerType: msi
+              InstallerSha256: 8f91e7a2b5c4d3e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0
+              InstallerUrl: https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi
+            """);
+
         using var isolatedIndex = new WingetIndexReader(
-            cacheDirectory: Path.Combine(isolatedCacheDir, "winget-index"),
+            cacheDirectory: isolatedWingetDir,
             requireMicrosoftSignature: false);
         var isolatedFeed = new CatalogFeedClient(cacheDirectory: Path.Combine(isolatedCacheDir, "store-catalog"));
         using var isolatedCatalog = new SoftwareCatalogService(
@@ -1395,6 +1460,13 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             Assert.False(viewModel.TemplateSoftwareModal.ShowModalFooter);
             Assert.False(viewModel.TemplateSoftwareModal.ShowSelectionDock);
 
+            // Verify Proposal A Left Category Rail (All + 10 industry-standard categories) and virtualized StoreFeedRows!
+            Assert.Equal(11, viewModel.TemplateSoftwareModal.CategoryTabs.Count);
+            Assert.True(viewModel.TemplateSoftwareModal.CategoryTabs[0].ItemCount >= 200);
+            Assert.All(viewModel.TemplateSoftwareModal.CategoryTabs, tab => Assert.True(tab.ItemCount >= 20));
+            Assert.False(viewModel.TemplateSoftwareModal.IsCompactColumns);
+            Assert.NotEmpty(viewModel.TemplateSoftwareModal.StoreFeedRows);
+
             // Verify Tier 3 -> Tier 1 fallback on Store tab: Google Chrome is installed in this template and has
             // a guest-extracted icon even with remote catalog network disabled.
             StoreAppCardViewModel chromeCard = Assert.Single(viewModel.TemplateSoftwareModal.FilteredCuratedApps, c => c.WingetId == "Google.Chrome");
@@ -1403,6 +1475,84 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             Assert.False(chromeCard.ShowInstallAction);
             Assert.Equal("134.0.1", chromeCard.VersionText);
             Assert.NotNull(chromeCard.IconBitmap);
+
+            // Verify Right Slide-Over Package Detail Drawer (Curated app + full WinGet manifest metadata + Escape closes drawer BEFORE modal!).
+            viewModel.TemplateSoftwareModal.OpenCuratedCardDetailCommand.Execute(chromeCard);
+            for (int wait = 0; wait < 40 && viewModel.TemplateSoftwareModal.DetailDrawer.IsLoading; wait++)
+            {
+                await Task.Delay(15);
+                PumpUi(window);
+            }
+
+            PumpUi(window);
+            Assert.True(viewModel.TemplateSoftwareModal.IsDetailDrawerOpen);
+            Assert.False(viewModel.TemplateSoftwareModal.DetailDrawer.IsLoading);
+            Assert.False(viewModel.TemplateSoftwareModal.DetailDrawer.LoadFailed);
+            Assert.Equal("Google.Chrome", viewModel.TemplateSoftwareModal.DetailDrawer.WingetId);
+            Assert.Equal("快速安全的网络浏览器，专为您而打造", viewModel.TemplateSoftwareModal.DetailDrawer.ShortDescription);
+            Assert.Equal("Freeware", viewModel.TemplateSoftwareModal.DetailDrawer.License);
+            Assert.Equal("msi", viewModel.TemplateSoftwareModal.DetailDrawer.InstallerType);
+            Assert.Equal("x64", viewModel.TemplateSoftwareModal.DetailDrawer.Architecture);
+            Assert.Equal("machine", viewModel.TemplateSoftwareModal.DetailDrawer.Scope);
+            Assert.Equal("2026-10-15", viewModel.TemplateSoftwareModal.DetailDrawer.ReleaseDate);
+            Assert.True(viewModel.TemplateSoftwareModal.DetailDrawer.HasInstallerSha256);
+            Assert.True(viewModel.TemplateSoftwareModal.DetailDrawer.HasReleaseNotes);
+            Assert.True(viewModel.TemplateSoftwareModal.DetailDrawer.HasTags);
+            Assert.True(viewModel.TemplateSoftwareModal.DetailDrawer.ShowInstalledCheck);
+            Assert.True(viewModel.TemplateSoftwareModal.DetailDrawer.ShowUninstallAction);
+            CaptureIfRequested(window, captureDir, "software-store-modal-detail-drawer-light.png");
+
+            // Switching to Dark theme while Detail Drawer is open confirms dark drawer polish + CornerRadius fit.
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "software-store-modal-detail-drawer-dark.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+
+            // First Escape closes Detail Drawer ONLY; modal stays open.
+            window.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None);
+            PumpUi(window);
+            Assert.False(viewModel.TemplateSoftwareModal.IsDetailDrawerOpen);
+            Assert.True(viewModel.IsTemplateSoftwareModalOpen);
+
+            // Verify Manual installed app opens Detail Drawer in local-metadata mode (no WinGet lookup, Editor desktop action visible).
+            InventoryAppItemViewModel manualInventoryRow = Assert.Single(viewModel.TemplateSoftwareModal.FilteredInventoryApps, i => i.IsManual);
+            viewModel.TemplateSoftwareModal.OpenInventoryItemDetailCommand.Execute(manualInventoryRow);
+            PumpUi(window);
+            Assert.True(viewModel.TemplateSoftwareModal.IsDetailDrawerOpen);
+            Assert.True(viewModel.TemplateSoftwareModal.DetailDrawer.IsManualApp);
+            Assert.False(viewModel.TemplateSoftwareModal.DetailDrawer.IsLoading);
+            Assert.False(viewModel.TemplateSoftwareModal.DetailDrawer.HasManifestWebUrl);
+            Assert.True(viewModel.TemplateSoftwareModal.DetailDrawer.ShowManageInDesktopAction);
+
+            // Switching tabs (Store -> Inventory) must automatically close the open Detail Drawer.
+            viewModel.TemplateSoftwareModal.SelectInventoryTabCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(viewModel.TemplateSoftwareModal.IsDetailDrawerOpen);
+
+            // Verify Windows built-in app opens Detail Drawer in local-metadata mode (no WinGet lookup or broken GitHub link).
+            InventoryAppItemViewModel builtInRow = Assert.Single(viewModel.TemplateSoftwareModal.BuiltInInventoryApps);
+            viewModel.TemplateSoftwareModal.OpenInventoryItemDetailCommand.Execute(builtInRow);
+            PumpUi(window);
+            Assert.True(viewModel.TemplateSoftwareModal.IsDetailDrawerOpen);
+            Assert.True(viewModel.TemplateSoftwareModal.DetailDrawer.IsBuiltInApp);
+            Assert.False(viewModel.TemplateSoftwareModal.DetailDrawer.IsLoading);
+            Assert.False(viewModel.TemplateSoftwareModal.DetailDrawer.HasManifestWebUrl);
+            viewModel.TemplateSoftwareModal.SelectStoreTabCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(viewModel.TemplateSoftwareModal.IsDetailDrawerOpen);
+
+            // Verify toggling selection appends/removes only the trailing spacer row without rebuilding StoreFeedRows[0].
+            StoreFeedRow firstRowBeforeSelect = viewModel.TemplateSoftwareModal.StoreFeedRows[0];
+            StoreAppCardViewModel firefoxCardForSpacerCheck = Assert.Single(viewModel.TemplateSoftwareModal.FilteredCuratedApps, c => c.WingetId == "Mozilla.Firefox");
+            viewModel.TemplateSoftwareModal.ToggleStoreCardSelectionCommand.Execute(firefoxCardForSpacerCheck);
+            PumpUi(window);
+            Assert.Same(firstRowBeforeSelect, viewModel.TemplateSoftwareModal.StoreFeedRows[0]);
+            Assert.IsType<StoreDockSpacerRow>(viewModel.TemplateSoftwareModal.StoreFeedRows[^1]);
+            viewModel.TemplateSoftwareModal.ClearSelectionCommand.Execute(null);
+            PumpUi(window);
+            Assert.Same(firstRowBeforeSelect, viewModel.TemplateSoftwareModal.StoreFeedRows[0]);
+            Assert.IsNotType<StoreDockSpacerRow>(viewModel.TemplateSoftwareModal.StoreFeedRows[^1]);
 
             // Verify Editor Desktop button prominence (BtnSecondary + InfoTip) and strict separation between
             // background maintenance VM running vs. actual Editor Desktop RDP window open!
@@ -1550,8 +1700,10 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             CaptureIfRequested(window, captureDir, "software-store-modal-store-idle-light.png");
 
             // Select two curated apps via single Install button -> adaptive floating dock appears with micro-icon previews.
-            viewModel.TemplateSoftwareModal.ToggleStoreCardSelectionCommand.Execute(viewModel.TemplateSoftwareModal.FilteredCuratedApps[1]);
-            viewModel.TemplateSoftwareModal.ToggleStoreCardSelectionCommand.Execute(viewModel.TemplateSoftwareModal.FilteredCuratedApps[2]);
+            StoreAppCardViewModel firefoxCard = Assert.Single(viewModel.TemplateSoftwareModal.FilteredCuratedApps, c => c.WingetId == "Mozilla.Firefox");
+            StoreAppCardViewModel braveCard = Assert.Single(viewModel.TemplateSoftwareModal.FilteredCuratedApps, c => c.WingetId == "Brave.Brave");
+            viewModel.TemplateSoftwareModal.ToggleStoreCardSelectionCommand.Execute(firefoxCard);
+            viewModel.TemplateSoftwareModal.ToggleStoreCardSelectionCommand.Execute(braveCard);
             PumpUi(window);
             Assert.True(selectionDock.IsVisible);
             Assert.False(modalFooter.IsVisible);
@@ -1764,14 +1916,17 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             PumpUi(window);
             CaptureIfRequested(window, captureDir, "templates-with-micro-icons-dark.png");
 
-            // Compact 820x560 viewport check -> stays strictly consistent at 520px across Store (with dock) & Inventory!
+            // Compact 820x560 viewport check -> collapses cleanly to 1-column cards and stays strictly consistent at 520px!
             global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
             window.Width = 820;
             window.Height = 560;
             viewModel.OpenTemplateSoftwareModal(editableTemplate.Id, preferInventoryTab: false);
             PumpUi(window);
-            viewModel.TemplateSoftwareModal.ToggleStoreCardSelectionCommand.Execute(viewModel.TemplateSoftwareModal.FilteredCuratedApps[1]);
-            viewModel.TemplateSoftwareModal.ToggleStoreCardSelectionCommand.Execute(viewModel.TemplateSoftwareModal.FilteredCuratedApps[2]);
+            Assert.True(viewModel.TemplateSoftwareModal.IsCompactColumns);
+            StoreAppCardViewModel compactFirefox = Assert.Single(viewModel.TemplateSoftwareModal.FilteredCuratedApps, c => c.WingetId == "Mozilla.Firefox");
+            StoreAppCardViewModel compactBrave = Assert.Single(viewModel.TemplateSoftwareModal.FilteredCuratedApps, c => c.WingetId == "Brave.Brave");
+            viewModel.TemplateSoftwareModal.ToggleStoreCardSelectionCommand.Execute(compactFirefox);
+            viewModel.TemplateSoftwareModal.ToggleStoreCardSelectionCommand.Execute(compactBrave);
             PumpUi(window);
             modalCard = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalCard");
             modalHeader = window.GetVisualDescendants().OfType<Border>().Single(b => b.Name == "TemplateSoftwareModalHeader");
@@ -2282,7 +2437,7 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
         static byte[] BuildManifestBytes(string chromeSha)
         {
             var manifest = new SoftwareCatalogManifest(
-                SchemaVersion: 1,
+                SchemaVersion: CuratedSoftwareCatalogDefaults.CurrentSchemaVersion,
                 UpdatedAtUtc: DateTimeOffset.UtcNow,
                 Entries:
                 [
@@ -2326,8 +2481,8 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
         await using var server = new LoopbackHttpFileServer(
             new Dictionary<string, (byte[] Body, string ContentType, string? ETag)>(StringComparer.OrdinalIgnoreCase)
             {
-                ["/catalog/v1/manifest.json"] = (BuildManifestBytes(shaA), "application/json", "\"v1\""),
-                ["/catalog/v1/icons/google-chrome.png"] = (pngA, "image/png", null),
+                ["/catalog/v2/manifest.json"] = (BuildManifestBytes(shaA), "application/json", "\"v1\""),
+                ["/catalog/v2/icons/google-chrome.png"] = (pngA, "image/png", null),
                 ["/cache/source2.msix"] = (msixBytes, "application/octet-stream", "\"idx1\""),
             });
         server.Start();
@@ -2380,7 +2535,7 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             string catalogCacheDir = Path.Combine(tempDir, "catalog-cache");
             string indexCacheDir = Path.Combine(tempDir, "index-cache");
             var feedClient = new CatalogFeedClient(
-                catalogBaseUrl: $"{server.BaseUrl}catalog/v1/",
+                catalogBaseUrl: $"{server.BaseUrl}catalog/v2/",
                 cacheDirectory: catalogCacheDir,
                 allowInsecureLoopbackForTesting: true);
             using var indexReader = new WingetIndexReader(
@@ -2402,8 +2557,8 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
                 Assert.NotNull(storeBmpA);
 
                 // 2. Rotate manifest icon SHA-256 to pngB -> store bitmap must atomically swap without prematurely disposing bmpA!
-                server.SetRoute("/catalog/v1/manifest.json", (BuildManifestBytes(shaB), "application/json", "\"v2\""));
-                server.SetRoute("/catalog/v1/icons/google-chrome.png", (pngB, "image/png", null));
+                server.SetRoute("/catalog/v2/manifest.json", (BuildManifestBytes(shaB), "application/json", "\"v2\""));
+                server.SetRoute("/catalog/v2/icons/google-chrome.png", (pngB, "image/png", null));
 
                 var rotatedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 catalog.IconsUpdated += () => rotatedTcs.TrySetResult();
@@ -2480,7 +2635,7 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             // 6. Simulate app restart: new SoftwareCatalogService instance immediately loads Tier 2 learned icon from disk with ZERO IPC!
             int ipcBeforeRestart = Volatile.Read(ref ipcIconFetches);
             var feedClientRestart = new CatalogFeedClient(
-                catalogBaseUrl: $"{server.BaseUrl}catalog/v1/",
+                catalogBaseUrl: $"{server.BaseUrl}catalog/v2/",
                 cacheDirectory: catalogCacheDir,
                 allowInsecureLoopbackForTesting: true);
             using var indexReaderRestart = new WingetIndexReader(

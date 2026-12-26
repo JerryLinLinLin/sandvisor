@@ -108,6 +108,7 @@ _Static_assert(sizeof(g_ic_core_ranges) == ((size_t)(kSvIcCoreRangeCount + 1u) *
 // Internal module-private state.
 static volatile uint32_t g_ic_state_lock = 0u;
 static volatile uint32_t g_ic_init_once = 0u;
+static volatile uint32_t g_ic_late_attach = 0u;
 static volatile uint32_t g_ic_probe_lock = 0u;
 static volatile uint32_t g_ic_tamper_reported = 0u;
 static volatile uint32_t g_ic_dynamic_range_cursor = 0u;
@@ -125,6 +126,8 @@ static volatile uint64_t g_ic_indirect_dedup[kSvIcDedupSlots];
 static volatile uint32_t g_ic_indirect_dedup_cursor = 0u;
 static volatile uint64_t g_ic_spoof_dedup[kSvIcDedupSlots];
 static volatile uint32_t g_ic_spoof_dedup_cursor = 0u;
+static volatile uint64_t g_ic_late_inflight_tids[kSvIcDedupSlots];
+static volatile uint32_t g_ic_late_inflight_cursor = 0u;
 
 // ---------------------------------------------------------------------------
 // Lock & Range Cache Helpers
@@ -514,16 +517,13 @@ __declspec(noinline) static void EmitDirectSyscallTelemetry(_In_ uint64_t r10_ri
                                  (int32_t)rax_status, caller->trust_tier, caller->caller_rva,
                                  r10_rip, tlv.buf, tlv.len, detail, detail_len);
 
-  static const char kSignalDetail[] = "Direct syscall outside ntdll/win32u";
   (void)SvRingPublishSecuritySignal(kSvSignalDirectSyscallDetected, kSvSeverityCritical, 98u,
-                                    caller->trust_tier, caller->caller_rva, r10_rip, kSignalDetail,
-                                    (uint16_t)(sizeof(kSignalDetail) - 1u));
+                                    caller->trust_tier, caller->caller_rva, r10_rip, NULL, 0u);
 }
 
 __declspec(noinline) static void EmitIndirectSyscallTelemetry(
     _In_ uint64_t r10_rip, _In_ uint64_t caller_rip, _In_ uint64_t rax_status, _In_ uint32_t ssn,
-    _In_ const SvCallerInfo* caller, _In_ SvSignalCode signal_code, _In_ uint16_t score,
-    _In_reads_(signal_detail_len) const char* signal_detail, _In_ uint16_t signal_detail_len) {
+    _In_ const SvCallerInfo* caller, _In_ SvSignalCode signal_code, _In_ uint16_t score) {
   SvTlvBuilder tlv;
   SvTlvInit(&tlv);
   (void)SvTlvAddPtr(&tlv, 0u, (const void*)(uintptr_t)r10_rip);
@@ -538,7 +538,7 @@ __declspec(noinline) static void EmitIndirectSyscallTelemetry(
                                  r10_rip, tlv.buf, tlv.len, detail, detail_len);
 
   (void)SvRingPublishSecuritySignal(signal_code, kSvSeverityCritical, score, caller->trust_tier,
-                                    caller->caller_rva, r10_rip, signal_detail, signal_detail_len);
+                                    caller->caller_rva, r10_rip, NULL, 0u);
 }
 
 // ---------------------------------------------------------------------------
@@ -611,18 +611,44 @@ __declspec(noinline) static void SvOnSyscallIcSlowPath(_In_ uint64_t r10_rip,
       return;
     }
 
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddressNoWalk((const void*)(uintptr_t)caller_rip, &caller);
+
+    // Under Late-Attach, threads already blocked inside an ntdll syscall (e.g., Sleep/I/O)
+    // before our +8 patch was installed will return ONCE to their original Windows system-DLL
+    // call site (such as kernelbase.dll). Restrict suppression strictly to:
+    //   1) Verified Windows system DLLs (kSvCallerTrustSystemUi, never app/malware MEM_IMAGE),
+    //   2) Legitimate preceding CALL instruction,
+    //   3) Stub's +8 E9 hook is STILL intact (handles both 0F 05 C3 @ +20 and CD 2E C3 @ +23),
+    //   4) At most ONE return per thread ID (subsequent calls from that thread enter +0 -> +8 E9).
+    if (SvAtomicLoadU32(&g_ic_late_attach) != 0u &&
+        caller.trust_tier == (uint32_t)kSvCallerTrustSystemUi &&
+        HasLegitimatePrecedingCall(caller_rip)) {
+      const uint64_t stub_offset = (inst[0] == 0xCDu && inst[1] == 0x2Eu) ? 23u : 20u;
+      uint8_t stub_head[12] = {0};
+      if (r10_rip >= stub_offset &&
+          SvSafeCopyBytes(stub_head, (const void*)(uintptr_t)(r10_rip - stub_offset),
+                          sizeof(stub_head)) &&
+          stub_head[0] == 0x4Cu && stub_head[1] == 0x8Bu && stub_head[2] == 0xD1u &&
+          stub_head[3] == 0xB8u && stub_head[8] == 0xE9u) {
+        const SvTebPrefix* teb = (const SvTebPrefix*)NtCurrentTeb();
+        const uint64_t tid_key =
+            (teb != NULL) ? (uint64_t)(uintptr_t)teb->client_id.UniqueThread : 0u;
+        if (tid_key != 0u &&
+            DedupKeyOnce(g_ic_late_inflight_tids, &g_ic_late_inflight_cursor, tid_key)) {
+          return;
+        }
+      }
+    }
+
     const uint64_t dedup_key = (caller_rip >> 12) ^ ((r10_rip & 0xFFFFULL) << 40);
     if (!DedupKeyOnce(g_ic_indirect_dedup, &g_ic_indirect_dedup_cursor, dedup_key)) {
       return;
     }
 
-    SvCallerInfo caller = {0};
-    SvClassifyCallerAddressNoWalk((const void*)(uintptr_t)caller_rip, &caller);
     const uint32_t ssn = ExtractNtdllStubSsn(r10_rip);
-    static const char kDetail[] = "Indirect syscall bypassing hooked ntdll stub";
     EmitIndirectSyscallTelemetry(r10_rip, caller_rip, rax_status, ssn, &caller,
-                                 kSvSignalIndirectSyscallBypass, 96u, kDetail,
-                                 (uint16_t)(sizeof(kDetail) - 1u));
+                                 kSvSignalIndirectSyscallBypass, 96u);
     return;
   }
 
@@ -657,10 +683,8 @@ __declspec(noinline) static void SvOnSyscallIcSlowPath(_In_ uint64_t r10_rip,
       SvCallerInfo caller = {0};
       SvClassifyCallerAddressNoWalk((const void*)(uintptr_t)caller_rip, &caller);
       const uint32_t ssn = ExtractNtdllStubSsn(r10_rip);
-      static const char kDetail[] = "Unbacked indirect syscall via ntdll gadget";
       EmitIndirectSyscallTelemetry(r10_rip, caller_rip, rax_status, ssn, &caller,
-                                   kSvSignalIndirectSyscallBypass, 96u, kDetail,
-                                   (uint16_t)(sizeof(kDetail) - 1u));
+                                   kSvSignalIndirectSyscallBypass, 96u);
       return;
     }
 
@@ -692,10 +716,8 @@ __declspec(noinline) static void SvOnSyscallIcSlowPath(_In_ uint64_t r10_rip,
       SvCallerInfo caller = {0};
       SvClassifyCallerAddressNoWalk((const void*)(uintptr_t)caller_rip, &caller);
       const uint32_t ssn = ExtractNtdllStubSsn(r10_rip);
-      static const char kDetail[] = "Call-stack spoofed indirect syscall";
       EmitIndirectSyscallTelemetry(r10_rip, caller_rip, rax_status, ssn, &caller,
-                                   kSvSignalCallStackSpoofedSyscall, 95u, kDetail,
-                                   (uint16_t)(sizeof(kDetail) - 1u));
+                                   kSvSignalCallStackSpoofedSyscall, 95u);
     }
   }
 }
@@ -743,6 +765,10 @@ _Use_decl_annotations_ void SvSyscallIcSetSelfModule(PVOID module_base, size_t i
   PublishRangeOrdered(&g_ic_self_base, &g_ic_self_end, start, end);
   SetCoreRangeSlotLocked(0u, start, end);
   UnlockIcState();
+}
+
+_Use_decl_annotations_ void SvSyscallIcSetLateAttachMode(bool late_attach) {
+  SvAtomicStoreU32(&g_ic_late_attach, late_attach ? 1u : 0u);
 }
 
 _Use_decl_annotations_ void SvSyscallIcRegisterHookedNtdllStub(const void* target_addr) {
@@ -1040,12 +1066,10 @@ _Use_decl_annotations_ void SvSyscallIcVerifyWatchdog(const SvCallerInfo* caller
   if (hit == 0u && SvAtomicLoadU32(&g_ic_enabled) != 0u && SvRingIsActive()) {
     if (SvAtomicCompareExchangeU32(&g_ic_tamper_reported, 1u, 0u) == 0u) {
       SvRingIncrementUnhookDetected();
-      static const char kDetail[] = "ProcessInstrumentationCallback cleared or tampered";
       const uint32_t trust = (caller != NULL) ? caller->trust_tier : (uint32_t)kSvCallerTrustApp;
       const uint32_t rva = (caller != NULL) ? caller->caller_rva : 0u;
       (void)SvRingPublishSecuritySignal(kSvSignalInstrumentationCallbackTampered,
-                                        kSvSeverityCritical, 98u, trust, rva, 0u, kDetail,
-                                        (uint16_t)(sizeof(kDetail) - 1u));
+                                        kSvSeverityCritical, 98u, trust, rva, 0u, NULL, 0u);
     }
   }
 }
@@ -1058,6 +1082,10 @@ _Use_decl_annotations_ void SvSyscallIcVerifyWatchdog(const SvCallerInfo* caller
 _Use_decl_annotations_ void SvSyscallIcSetSelfModule(PVOID module_base, size_t image_size) {
   (void)module_base;
   (void)image_size;
+}
+
+_Use_decl_annotations_ void SvSyscallIcSetLateAttachMode(bool late_attach) {
+  (void)late_attach;
 }
 
 _Use_decl_annotations_ void SvSyscallIcRegisterHookedNtdllStub(const void* target_addr) {

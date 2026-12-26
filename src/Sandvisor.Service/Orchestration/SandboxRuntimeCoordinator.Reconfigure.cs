@@ -630,7 +630,8 @@ internal sealed partial class SandboxRuntimeCoordinator
             CreatedAtUtc: session.StartedAtUtc,
             LastUsedAtUtc: DateTimeOffset.UtcNow,
             EnableBehaviorMonitoring: session.IsTelemetryEnabled,
-            EnableApiHooking: session.IsApiHookingEnabled);
+            EnableApiHooking: session.IsApiHookingEnabled,
+            HookStagingDirectory: session.HookStagingDirectory);
     }
 
     private async Task<string?> ApplyNetworkChangeOnRunningSessionAsync(

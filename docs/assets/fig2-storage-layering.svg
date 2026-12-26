@@ -34,7 +34,7 @@
   </defs>
 
   <rect width="1080" height="564" fill="#FFFFFF"/>
-  <text x="40" y="38" class="f h1">Figure 2  Multi-Layer VHDX Differencing Chains (LUN 0 OS and LUN 1 GPU Cache)</text>
+  <text x="40" y="38" class="f h1">Multi-Layer VHDX Differencing Chains (LUN 0 OS and LUN 1 GPU Cache)</text>
 
   <!-- Left Main Canvas: LUN 0 OS Chain -->
   <rect x="40" y="58" width="748" height="398" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>

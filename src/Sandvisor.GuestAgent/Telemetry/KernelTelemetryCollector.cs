@@ -58,6 +58,24 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         string? CommandLine,
         long Timestamp);
 
+    private readonly record struct EarlyBootServiceStart(
+        int ProcessId,
+        string ServiceName,
+        string? ImageName,
+        long Timestamp,
+        DateTimeOffset ObservedAtUtc,
+        ulong ProcessStartKey);
+
+    private readonly record struct EarlyBootScheduledTaskStart(
+        int ProcessId,
+        string NormalizedTaskName,
+        string? ActionPath,
+        long Timestamp,
+        DateTimeOffset ObservedAtUtc,
+        ulong ProcessStartKey);
+
+    internal event Action<int, ulong>? TrackedProcessPromoted;
+
     private sealed class FileActionThrottleKeyComparer : IEqualityComparer<(int Pid, string Action, string Path)>
     {
         public bool Equals((int Pid, string Action, string Path) x, (int Pid, string Action, string Path) y) =>
@@ -149,6 +167,8 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     private const int MaxDnsCacheEntries = 4096;
     private const int MaxWriteCoalesceEntries = 8192;
     private const int MaxBreakawayTrackingEntries = 256;
+    private const int MaxSeededPersistenceTargets = 256;
+    private const int MaxEarlyBootBreakawayRecords = 256;
     private const int MaxRegistryValuePreviewChars = 512;
     private const long MaxValidFileTimeTicks = 2_650_467_743_999_999_999L;
 
@@ -190,6 +210,10 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     private readonly Dictionary<string, int> _trackedPackageRefCounts = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, ServiceClientAttribution> _trackedServiceClients = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, ScheduledTaskAttribution> _trackedScheduledTasks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _seededWatchedServiceNames = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _seededWatchedScheduledTaskNames = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<EarlyBootServiceStart> _untrackedStartedServices = [];
+    private readonly List<EarlyBootScheduledTaskStart> _untrackedStartedTasks = [];
     private readonly Dictionary<int, BreakawayHint> _pendingBreakawayHints = [];
     private readonly Dictionary<int, string> _packageByPid = [];
     private readonly HashSet<string> _watchedExecutablePaths = new(StringComparer.OrdinalIgnoreCase);
@@ -265,7 +289,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
             : Path.GetDirectoryName(processPath);
         if (!string.IsNullOrWhiteSpace(processDir))
         {
-            _agentDirectory = NormalizeWatchPath(processDir).TrimEnd('\\');
+            SetAgentDirectory(processDir);
         }
 
         if (!string.IsNullOrWhiteSpace(_currentProcessFileName))
@@ -281,6 +305,67 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     public bool IsTelemetryEnabled => Volatile.Read(ref _telemetryEnabled) != 0;
 
     public bool TrackInteractiveShellChildren => Volatile.Read(ref _trackInteractiveShellChildren) != 0;
+
+    internal void PreTrackSuspendedChildPid(int processId)
+    {
+        if (processId <= 4
+            || IsExcludedProcessId(processId)
+            || Volatile.Read(ref _disposed) != 0
+            || !IsTelemetryEnabled)
+        {
+            return;
+        }
+
+        _trackedPidBitmap.Set(processId);
+    }
+
+    internal IReadOnlyList<(int ProcessId, ulong ProcessStartKey)> GetAliveNonNoisyTrackedProcessesSnapshot()
+    {
+        if (Volatile.Read(ref _disposed) != 0 || !IsTelemetryEnabled)
+        {
+            return [];
+        }
+
+        lock (_stateLock)
+        {
+            if (_aliveTrackedPids.Count == 0)
+            {
+                return [];
+            }
+
+            List<(int ProcessId, ulong ProcessStartKey)> snapshot = new(_aliveTrackedPids.Count);
+            foreach (int pid in _aliveTrackedPids)
+            {
+                if (pid <= 4 || IsExcludedProcessId(pid))
+                {
+                    continue;
+                }
+
+                if (_activeInstanceKeyByPid.TryGetValue(pid, out ulong instKey)
+                    && _processesByInstanceKey.TryGetValue(instKey, out TelemetryProcessRecord? rec))
+                {
+                    if (!rec.IsAlive || IsNoisyOrInfraProcess(rec.ImageName))
+                    {
+                        continue;
+                    }
+
+                    snapshot.Add((pid, rec.ProcessStartKey));
+                }
+            }
+
+            return snapshot;
+        }
+    }
+
+    private void NotifyTrackedProcessPromoted(int processId, ulong processStartKey)
+    {
+        if (processId <= 4 || IsExcludedProcessId(processId) || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        TrackedProcessPromoted?.Invoke(processId, processStartKey);
+    }
 
     public int ActiveTrackedProcessCount
     {

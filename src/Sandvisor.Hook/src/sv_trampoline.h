@@ -2,6 +2,7 @@
 #define SANDVISOR_HOOK_SRC_SV_TRAMPOLINE_H_
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include <windows.h>
@@ -60,6 +61,10 @@ typedef struct SvHookEntry {
 
 NTSTATUS SvTrampolineEngineInit(void);
 
+// Enables or disables live Late-Attach patching guards (single-instruction overwrite check
+// so peer threads executing in already-loaded modules can never resume mid-instruction).
+void SvTrampolineSetLateAttachMode(_In_ bool late_attach);
+
 // Transitions slab allocation from 16 KiB initial startup slabs to 4 KiB lazy slabs
 // (capped at 64 lazy slabs / 256 KiB per process).
 void SvTrampolineMarkInitialPhaseComplete(void);
@@ -94,6 +99,10 @@ uint32_t SvTrampolineVerifyIntegrity(_In_ bool critical_only,
 
 // Returns the number of currently active hooks.
 uint32_t SvTrampolineGetInstalledCount(void);
+
+// Lock-free page-rounded overlap check against all allocated trampoline slabs.
+// Treats req_size == 0 as point-in-range.
+bool SvTrampolineOverlapsAnySlab(_In_ uintptr_t req_start, _In_ size_t req_size);
 
 #ifdef __cplusplus
 }

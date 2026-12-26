@@ -10,6 +10,7 @@ using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Chrome;
 using Avalonia.Controls.Primitives;
 using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
@@ -1497,8 +1498,11 @@ public sealed class MainWindowAndShellUiTests : AvaloniaUiTestBase
                         storedState = req.WindowState;
                         return Task.FromResult(new TrayBridgeResponse(req.RequestId, Success: true));
 
-                    case TrayBridgeCommands.GetSavedUiWindowState:
-                        return Task.FromResult(new TrayBridgeResponse(req.RequestId, Success: true, WindowState: storedState));
+                    case TrayBridgeCommands.GetStartupSnapshot:
+                        return Task.FromResult(new TrayBridgeResponse(
+                            req.RequestId,
+                            Success: true,
+                            StartupSnapshot: new TrayUiStartupSnapshot(WindowState: storedState)));
 
                     default:
                         return Task.FromResult(new TrayBridgeResponse(req.RequestId, Success: true));
@@ -1566,14 +1570,386 @@ public sealed class MainWindowAndShellUiTests : AvaloniaUiTestBase
         Assert.True(saveResp.Success);
 
         TrayBridgeResponse loadResp = await bridgeClient.SendRequestAsync(
-            new TrayBridgeRequest("load-1", TrayBridgeCommands.GetSavedUiWindowState),
+            new TrayBridgeRequest("load-1", TrayBridgeCommands.GetStartupSnapshot),
             ct);
         Assert.True(loadResp.Success);
-        Assert.Equal(savedSnapshot, loadResp.WindowState);
+        Assert.NotNull(loadResp.StartupSnapshot);
+        Assert.Equal(savedSnapshot, loadResp.StartupSnapshot.WindowState);
 
         await bridgeRail.DisconnectSandboxAsync("sbx-live");
         Assert.Equal("sbx-live", disconnectedSandboxId);
         Assert.Equal(0, bridgeRail.GetTrackedWindowCount("sbx-live"));
+    }
+
+    [AvaloniaFact]
+    public async Task AppWindowsUseFullDecorationsWithCustomChromeHitTestingAndNoDrawnOverlay()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        SandvisorStateDocument seed = CreateSeedState("en-US");
+        var backend = new RecordingBackendClient(seed);
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var mainWindow = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        var unsupportedWindow = new UnsupportedOsWindow(new HostPrerequisiteItem(
+            Id: PrerequisiteCheckId.WindowsVersion,
+            Status: PrerequisiteStatus.Failed,
+            Severity: PrerequisiteSeverity.InstallBlocker,
+            Reason: PrerequisiteReason.WindowsBuildTooOld,
+            RemediationKind: PrerequisiteRemediationKind.UnsupportedHardwareOrOs,
+            SuggestedActions: HostRemediationActions.None,
+            Title: "Windows 11",
+            Detail: "Windows 10 Build 19045",
+            OsBuildNumber: 19045));
+
+        try
+        {
+            mainWindow.Show();
+            await mainWindow.InitializeAsync();
+            unsupportedWindow.Show();
+            PumpUi(mainWindow);
+            PumpUi(unsupportedWindow);
+
+            // 1. MainWindow preserves WS_CAPTION | WS_SYSMENU via WindowDecorations.Full + empty WindowDecorationsTheme.
+            Assert.Equal(WindowDecorations.Full, mainWindow.WindowDecorations);
+            Assert.True(mainWindow.ExtendClientAreaToDecorationsHint);
+            Assert.Equal(48d, mainWindow.ExtendClientAreaTitleBarHeightHint);
+            AssertEmptyDrawnDecorationsTheme(mainWindow.WindowDecorationsTheme);
+
+            Panel mainRootPanel = Assert.IsType<Panel>(mainWindow.Content);
+            Assert.Equal(WindowDecorationsElementRole.User, WindowDecorationProperties.GetElementRole(mainRootPanel));
+
+            Border topBar = Assert.IsType<Border>(mainWindow.FindControl<Border>("TopBarChrome"));
+            Assert.Equal(WindowDecorationsElementRole.TitleBar, WindowDecorationProperties.GetElementRole(topBar));
+
+            Grid topBarGrid = Assert.IsType<Grid>(topBar.Child);
+            StackPanel topBarButtons = topBarGrid.Children.OfType<StackPanel>().Single();
+            Assert.Equal(WindowDecorationsElementRole.User, WindowDecorationProperties.GetElementRole(topBarButtons));
+
+            // Onboarding top bar also marks its drag strip TitleBar and interactive right buttons User.
+            viewModel.IsOnboardingActive = true;
+            PumpUi(mainWindow);
+            OnboardingView onboardingView = mainWindow.GetVisualDescendants().OfType<OnboardingView>().Single();
+            Grid onboardingGrid = Assert.IsType<Grid>(onboardingView.Content);
+            Border onboardingTopBar = onboardingGrid.Children.OfType<Border>().First();
+            Assert.Equal(WindowDecorationsElementRole.TitleBar, WindowDecorationProperties.GetElementRole(onboardingTopBar));
+            StackPanel onboardingButtons = Assert.IsType<Grid>(onboardingTopBar.Child).Children
+                .OfType<StackPanel>()
+                .Single(static s => Grid.GetColumn(s) == 1);
+            Assert.Equal(WindowDecorationsElementRole.User, WindowDecorationProperties.GetElementRole(onboardingButtons));
+            viewModel.IsOnboardingActive = false;
+            PumpUi(mainWindow);
+
+            // 2. UnsupportedOsWindow uses WindowDecorations.Full, disables resize/maximize, drops the 1px square border,
+            //    and keeps its custom top bar draggable while buttons resolve to User (HTCLIENT).
+            Assert.False(unsupportedWindow.CanResize);
+            Assert.False(unsupportedWindow.CanMaximize);
+            Assert.Equal(WindowDecorations.Full, unsupportedWindow.WindowDecorations);
+            Assert.True(unsupportedWindow.ExtendClientAreaToDecorationsHint);
+            Assert.Equal(48d, unsupportedWindow.ExtendClientAreaTitleBarHeightHint);
+            AssertEmptyDrawnDecorationsTheme(unsupportedWindow.WindowDecorationsTheme);
+            Assert.Equal(
+                Win32Properties.WindowCornerPreference.Round,
+                Win32Properties.GetWindowCornerPreference(unsupportedWindow));
+            Border unsupportedRoot = Assert.IsType<Border>(unsupportedWindow.Content);
+            Assert.Equal(default, unsupportedRoot.BorderThickness);
+            Assert.Equal(WindowDecorationsElementRole.User, WindowDecorationProperties.GetElementRole(unsupportedRoot));
+            Border unsupportedTopBar = Assert.IsType<Grid>(unsupportedRoot.Child).Children.OfType<Border>().First();
+            Assert.Equal(WindowDecorationsElementRole.TitleBar, WindowDecorationProperties.GetElementRole(unsupportedTopBar));
+            StackPanel unsupportedButtons = Assert.IsType<Grid>(unsupportedTopBar.Child).Children
+                .OfType<StackPanel>()
+                .Single(static s => Grid.GetColumn(s) == 1);
+            Assert.Equal(WindowDecorationsElementRole.User, WindowDecorationProperties.GetElementRole(unsupportedButtons));
+
+            string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(mainWindow);
+                PumpUi(unsupportedWindow);
+                CaptureIfRequested(mainWindow, captureDir, "ui-mainwindow-full-decorations-light.png", minWidth: 1000, minHeight: 600);
+                CaptureIfRequested(unsupportedWindow, captureDir, "ui-unsupported-os-full-decorations-light.png", minWidth: 500, minHeight: 380);
+
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(mainWindow);
+                PumpUi(unsupportedWindow);
+                CaptureIfRequested(mainWindow, captureDir, "ui-mainwindow-full-decorations-dark.png", minWidth: 1000, minHeight: 600);
+                CaptureIfRequested(unsupportedWindow, captureDir, "ui-unsupported-os-full-decorations-dark.png", minWidth: 500, minHeight: 380);
+            }
+        }
+        finally
+        {
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            unsupportedWindow.Close();
+            mainWindow.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task TrayStartupSnapshotRoundTripsAndPreShowHydrationAvoidsOfflineToastAndDuplicateRefresh()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string originalLanguage = SandvisorLocalizer.ConfiguredLanguage;
+
+        SandvisorStateDocument seed = CreateSeedState("zh-CN");
+        seed = seed with
+        {
+            Settings = seed.Settings with
+            {
+                UiTheme = "dark",
+                UiLanguage = "zh-CN",
+                EnableSidebarMica = false,
+                EnableAnimations = false,
+                OnboardingCompleted = true,
+            },
+        };
+
+        var cachedStandby = new WarmStandbyStatus(
+            Enabled: true,
+            Ready: true,
+            TemplateId: seed.Templates[0].Id,
+            TemplateName: seed.Templates[0].Name,
+            ComputeSystemId: "standby-1",
+            EstimatedMemoryMb: 512);
+        var cachedGpu = new HostGpuDeviceInfo(
+            Name: "Test GPU",
+            DeviceInterfacePath: @"\\?\PCI#TEST_GPU",
+            DriverStoreFolderPath: @"C:\Windows\System32\DriverStore\FileRepository\testgpu.inf",
+            DeviceInstanceId: "PCI\\VEN_0000&DEV_0000");
+        var savedWindowState = new TrayUiWindowState(
+            Width: 1240,
+            Height: 740,
+            PositionX: -8, // Windows 11 left-snapped window has -8px invisible resize frame
+            PositionY: 0,
+            IsMaximized: true,
+            ActiveSection: nameof(NavigationSection.Templates));
+        var seededUpdateState = new UpdateStateSnapshot(
+            Phase: UpdatePhase.Idle,
+            Channel: UpdateChannel.Stable,
+            AutoCheckEnabled: true,
+            AutoDownloadEnabled: true,
+            CurrentVersion: "1.9.0",
+            JustUpdatedFromVersion: "1.8.0");
+
+        var expectedSnapshot = new TrayUiStartupSnapshot(
+            WindowState: savedWindowState,
+            UiTheme: "dark",
+            UiLanguage: "zh-CN",
+            EnableSidebarMica: false,
+            EnableAnimations: false,
+            TrackedWindowCounts: new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { ["sbx-cached"] = 2 },
+            WorkerProcessIdsBySandbox: new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { ["sbx-cached"] = 4242 },
+            WorkerProcessIdsVersion: 7,
+            UpdateState: seededUpdateState,
+            HasServiceSnapshot: true,
+            ServiceConnected: true,
+            HostEnvironmentReady: true,
+            CachedState: seed,
+            CachedRunningSandboxes: [],
+            CachedStandbyStatus: cachedStandby,
+            CachedHostGpus: [cachedGpu]);
+
+        var clearJustUpdatedSent = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        string bridgePipeName = TrayHostBridgeServer.BuildRandomPipeName();
+        var currentUserSid = new SecurityIdentifier(ProcessTokenHelper.GetCurrentUserSid());
+
+        using var bridgeServer = new TrayHostBridgeServer(
+            bridgePipeName,
+            currentUserSid,
+            (req, _) =>
+            {
+                switch (req.Command)
+                {
+                    case TrayBridgeCommands.GetStartupSnapshot:
+                        return Task.FromResult(new TrayBridgeResponse(
+                            req.RequestId,
+                            Success: true,
+                            StartupSnapshot: expectedSnapshot));
+
+                    case TrayBridgeCommands.ClearJustUpdatedFlag:
+                        clearJustUpdatedSent.TrySetResult(true);
+                        return Task.FromResult(new TrayBridgeResponse(req.RequestId, Success: true));
+
+                    default:
+                        return Task.FromResult(new TrayBridgeResponse(req.RequestId, Success: true));
+                }
+            },
+            expectedClientPidProvider: () => Environment.ProcessId,
+            enforceAuthenticodeGate: false);
+
+        using var bridgeClient = new TrayHostBridgeClient(bridgePipeName);
+        Assert.True(bridgeClient.TryConnect());
+        using var bridgeRail = new TrayBridgeRailController(bridgeClient);
+        using var bridgeUpdate = new TrayBridgeUpdateClientService(bridgeClient, "1.9.0");
+
+        try
+        {
+            // 1. Real Named Pipe + AOT JSON round-trip of GetStartupSnapshot.
+            TrayBridgeResponse snapResp = await bridgeClient.SendRequestAsync(
+                new TrayBridgeRequest("snap-1", TrayBridgeCommands.GetStartupSnapshot),
+                ct);
+            Assert.True(snapResp.Success);
+            TrayUiStartupSnapshot roundTripped = Assert.IsType<TrayUiStartupSnapshot>(snapResp.StartupSnapshot);
+            Assert.Equal(savedWindowState, roundTripped.WindowState);
+            Assert.Equal("dark", roundTripped.UiTheme);
+            Assert.Equal("zh-CN", roundTripped.UiLanguage);
+            Assert.False(roundTripped.EnableSidebarMica);
+            Assert.False(roundTripped.EnableAnimations);
+            Assert.True(roundTripped.HasServiceSnapshot);
+            Assert.True(roundTripped.ServiceConnected);
+            Assert.NotNull(roundTripped.CachedState);
+            Assert.Single(roundTripped.CachedHostGpus!);
+
+            // 2. Seed rail & update service; verify ClearJustUpdatedFlag propagates to TrayDaemonHost
+            //    and that an already-received authoritative push is not overwritten by a stale seed.
+            bridgeRail.ApplyInitialSnapshot(
+                roundTripped.TrackedWindowCounts,
+                roundTripped.WorkerProcessIdsBySandbox,
+                roundTripped.WorkerProcessIdsVersion);
+            Assert.Equal(2, bridgeRail.GetTrackedWindowCount("sbx-cached"));
+            Assert.True(bridgeRail.IsWorkerProcessForSandbox("sbx-cached", 4242));
+
+            bridgeUpdate.TrySeedSnapshot(roundTripped.UpdateState);
+            Assert.Equal("1.8.0", bridgeUpdate.CurrentSnapshot.JustUpdatedFromVersion);
+            bridgeUpdate.ClearJustUpdatedFlag();
+            Assert.True(await clearJustUpdatedSent.Task.WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Null(bridgeUpdate.CurrentSnapshot.JustUpdatedFromVersion);
+
+            // Stale seed must NOT overwrite authoritative state after ClearJustUpdatedFlag / live push.
+            bridgeUpdate.TrySeedSnapshot(roundTripped.UpdateState);
+            Assert.Null(bridgeUpdate.CurrentSnapshot.JustUpdatedFromVersion);
+
+            // 3. Cached hydration keeps HasSyncedSettings == false, preserves --debug CLI logging
+            //    prior to live sync, and avoids a spurious red error toast when the service went
+            //    offline between tray cache and live GetStatus.
+            var offlineBackend = new RecordingBackendClient(seed)
+            {
+                IsServiceConnected = false,
+                CustomHandler = (request, _) =>
+                {
+                    if (string.Equals(request.Command, IpcCommands.GetStatus, StringComparison.Ordinal)
+                        || string.Equals(request.Command, IpcCommands.UpdateSettings, StringComparison.Ordinal))
+                    {
+                        return Task.FromResult<IpcResponse?>(new IpcResponse(
+                            request.RequestId,
+                            Success: false,
+                            ErrorMessage: "Service offline"));
+                    }
+
+                    return Task.FromResult<IpcResponse?>(null);
+                },
+            };
+
+            bool originalDebugEnabled = AppDiagnostics.IsDebugEnabled;
+            AppDiagnostics.SetDebugEnabled(true);
+            try
+            {
+                using var offlineVm = new MainViewModel(offlineBackend, bridgeRail);
+                List<bool> debugChanges = [];
+                offlineVm.Settings.DebugLoggingChanged += debugChanges.Add;
+
+                offlineVm.HydrateFromCachedTraySnapshot(roundTripped);
+                Assert.True(AppDiagnostics.IsDebugEnabled);
+                Assert.Empty(debugChanges);
+                Assert.False(offlineVm.Settings.HasSyncedSettings);
+                Assert.True(offlineVm.IsServiceConnected);
+                Assert.True(offlineVm.WarmStandbyStatus.Ready);
+                Assert.False(offlineVm.EnableSidebarMica);
+                Assert.False(offlineVm.EnableAnimations);
+                Assert.True(offlineVm.HasHostGpus);
+                Assert.NotEmpty(offlineVm.TemplateOptions);
+                Assert.Null(global::Sandvisor.App.App.TryBuildSyncPreferencesRequest(offlineVm));
+
+                await offlineVm.RefreshStateAsync(ct);
+                Assert.False(offlineVm.IsServiceConnected);
+                Assert.True(AppDiagnostics.IsDebugEnabled);
+                Assert.DoesNotContain(offlineVm.Notifications, static n => n.IsError);
+
+                // Reverting a failed offline user log-level edit enables debug then restores AppDiagnostics.IsDebugEnabled.
+                AppDiagnostics.SetDebugEnabled(false);
+                offlineVm.Settings.SetLogLevelDebugCommand.Execute(null);
+                await offlineVm.Settings.WaitForPendingSaveAsync();
+                Assert.Equal([true, false], debugChanges);
+                Assert.Equal("standard", offlineVm.Settings.SelectedLogLevel);
+                Assert.False(AppDiagnostics.IsDebugEnabled);
+            }
+            finally
+            {
+                AppDiagnostics.SetDebugEnabled(originalDebugEnabled);
+            }
+
+            // 4. Pre-show ApplySavedWindowState accepts Win11 left-snapped (-8, 0), rejects off-screen (5000, 5000),
+            //    and PreloadStateAsync -> Show -> InitializeAsync issues exactly ONE GetStatus and enables polling.
+            int liveGetStatusCalls = 0;
+            var liveBackend = new RecordingBackendClient(seed)
+            {
+                CustomHandler = (request, _) =>
+                {
+                    if (string.Equals(request.Command, IpcCommands.GetStatus, StringComparison.Ordinal))
+                    {
+                        Interlocked.Increment(ref liveGetStatusCalls);
+                    }
+
+                    return Task.FromResult<IpcResponse?>(null);
+                },
+            };
+
+            using var liveRail = new RecordingRailSessionController();
+            using var liveVm = new MainViewModel(liveBackend, liveRail);
+            liveVm.HydrateFromCachedTraySnapshot(roundTripped);
+
+            var window = new MainWindow(liveVm, ownsViewModel: false, enableBackgroundPolling: true);
+            try
+            {
+                // Off-screen saved position falls back to CenterScreen.
+                window.ApplySavedWindowState(
+                    savedWindowState with { PositionX = 5000, PositionY = 5000, IsMaximized = false },
+                    isPreShow: true);
+                Assert.Equal(WindowStartupLocation.CenterScreen, window.WindowStartupLocation);
+
+                // Left-snapped Windows 11 position (-8, 0) is accepted as Manual + Maximized + Templates section.
+                window.ApplySavedWindowState(savedWindowState, isPreShow: true);
+                Assert.Equal(WindowStartupLocation.Manual, window.WindowStartupLocation);
+                Assert.Equal(new PixelPoint(-8, 0), window.Position);
+                Assert.Equal(WindowState.Maximized, window.WindowState);
+                Assert.Equal(NavigationSection.Templates, liveVm.CurrentSection);
+                Assert.False(window.IsPollingTimerEnabled);
+
+                // --choose suppresses saved section restore so Explorer "Open in Sandvisor..." opens on Home.
+                Assert.True(global::Sandvisor.App.App.ContainsNavigationOverrideFlag(["--choose", @"C:\test.exe"]));
+                using var chooseVm = new MainViewModel(liveBackend, liveRail);
+                var chooseWindow = new MainWindow(chooseVm, ["--choose", @"C:\test.exe"], ownsViewModel: false, enableBackgroundPolling: false);
+                chooseWindow.ApplySavedWindowState(savedWindowState, isPreShow: true);
+                Assert.Equal(NavigationSection.Home, chooseVm.CurrentSection);
+
+                // Preload before Show completes live GetStatus once without arming polling pre-show.
+                await window.PreloadStateAsync();
+                Assert.Equal(1, Volatile.Read(ref liveGetStatusCalls));
+                Assert.False(window.IsPollingTimerEnabled);
+                Assert.True(liveVm.Settings.HasSyncedSettings);
+
+                window.Show();
+                await window.InitializeAsync();
+                PumpUi(window);
+
+                // Show() + InitializeAsync() must NOT trigger a duplicate GetStatus, and must arm polling post-open.
+                Assert.Equal(1, Volatile.Read(ref liveGetStatusCalls));
+                Assert.True(window.IsPollingTimerEnabled);
+
+                // Synced save request includes EnableSidebarMica & EnableAnimations.
+                TrayBridgeRequest syncedSave = global::Sandvisor.App.App.BuildSaveWindowStateRequest(liveVm, savedWindowState);
+                Assert.Equal(false, syncedSave.EnableSidebarMica);
+                Assert.Equal(false, syncedSave.EnableAnimations);
+            }
+            finally
+            {
+                window.Close();
+            }
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(originalLanguage);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+        }
     }
 
     [AvaloniaFact]

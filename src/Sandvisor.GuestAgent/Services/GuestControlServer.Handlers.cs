@@ -657,7 +657,11 @@ public sealed partial class GuestControlServer
                 binaryBytes,
                 request.FileOffset,
                 request.IsFinalChunk,
-                request.ExpectedSha256);
+                request.ExpectedSha256,
+                request.HookStagingDirectory,
+                request.HookStagedFileName);
+
+            _pathInspector.AddExcludedInfrastructureDirectory(_apiHookManager.ActiveHookStagingDirectory);
 
             if (staged is null)
             {
@@ -673,6 +677,14 @@ public sealed partial class GuestControlServer
                 ResolvedGuestPath: staged.StagedPath,
                 FileSha256: staged.Sha256,
                 TotalFileBytes: staged.SizeBytes);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: ex.Message,
+                ErrorCode: IpcErrorCodes.AccessDenied);
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidDataException)
         {
@@ -691,6 +703,18 @@ public sealed partial class GuestControlServer
             _telemetryCollector.AddWatchedLaunchPaths(request.WatchLaunchPaths);
         }
 
+        if (request.WatchPersistentPaths is { Count: > 0 })
+        {
+            _telemetryCollector.AddWatchedPersistentPaths(request.WatchPersistentPaths);
+        }
+
+        if (request.WatchServiceNames is { Count: > 0 } || request.WatchScheduledTaskNames is { Count: > 0 })
+        {
+            _telemetryCollector.AddWatchedPersistenceTargets(
+                request.WatchServiceNames,
+                request.WatchScheduledTaskNames);
+        }
+
         if (request.TrackInteractiveShellChildren.HasValue)
         {
             _telemetryCollector.SetTrackInteractiveShellChildren(request.TrackInteractiveShellChildren.Value);
@@ -704,6 +728,15 @@ public sealed partial class GuestControlServer
         if (request.EnableApiHooking.HasValue)
         {
             _apiHookManager.SetEnabled(request.EnableApiHooking.Value);
+        }
+
+        bool hasPersistenceSeeds = request.WatchPersistentPaths is { Count: > 0 }
+            || request.WatchServiceNames is { Count: > 0 }
+            || request.WatchScheduledTaskNames is { Count: > 0 };
+        if (_telemetryCollector.IsTelemetryEnabled
+            && (request.TelemetryEnabled == true || hasPersistenceSeeds))
+        {
+            _telemetryCollector.RetroactivelyAdoptMatchingBootProcesses();
         }
 
         if (request.DebugLoggingEnabled is bool debugLoggingEnabled)

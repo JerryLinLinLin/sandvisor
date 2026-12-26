@@ -23,10 +23,11 @@ internal sealed partial class SandboxTelemetryDatabase
     private const string ProcessSelectColumns = """
         process_id, parent_process_id, image_name, image_path, command_line,
         started_at_ticks, exited_at_ticks, exit_code, is_alive, is_tracked_root, source,
-        process_start_key, parent_process_start_key, creator_process_id, creation_method
+        process_start_key, parent_process_start_key, creator_process_id, creation_method, boot_seq
         """;
 
     private readonly record struct ProcessLocateKey(
+        int? BootSeq,
         ulong? ProcessStartKey,
         int? ProcessId,
         long? StartedAtTicks);
@@ -573,18 +574,20 @@ internal sealed partial class SandboxTelemetryDatabase
         }
 
         int count = processes.Count;
-        var byStartKey = new Dictionary<ulong, List<int>>(count);
-        var byPid = new Dictionary<int, List<int>>(count);
+        var byStartKey = new Dictionary<(int BootSeq, ulong StartKey), List<int>>(count);
+        var byPid = new Dictionary<(int BootSeq, int Pid), List<int>>(count);
 
         for (int i = 0; i < count; i++)
         {
             TelemetryProcessRecord p = processes[i];
+            int bootSeq = Math.Max(1, p.BootSeq);
             if (p.ProcessStartKey > 0)
             {
-                if (!byStartKey.TryGetValue(p.ProcessStartKey, out List<int>? startKeyList))
+                var startKeySlot = (bootSeq, p.ProcessStartKey);
+                if (!byStartKey.TryGetValue(startKeySlot, out List<int>? startKeyList))
                 {
                     startKeyList = [];
-                    byStartKey[p.ProcessStartKey] = startKeyList;
+                    byStartKey[startKeySlot] = startKeyList;
                 }
 
                 startKeyList.Add(i);
@@ -592,18 +595,19 @@ internal sealed partial class SandboxTelemetryDatabase
 
             if (p.ProcessId > 0)
             {
-                if (!byPid.TryGetValue(p.ProcessId, out List<int>? pidList))
+                var pidSlot = (bootSeq, p.ProcessId);
+                if (!byPid.TryGetValue(pidSlot, out List<int>? pidList))
                 {
                     pidList = [];
-                    byPid[p.ProcessId] = pidList;
+                    byPid[pidSlot] = pidList;
                 }
 
                 pidList.Add(i);
             }
         }
 
-        var byStartKeyIndex = new Dictionary<ulong, CandidateTimelineIndex>();
-        foreach (KeyValuePair<ulong, List<int>> entry in byStartKey)
+        var byStartKeyIndex = new Dictionary<(int BootSeq, ulong StartKey), CandidateTimelineIndex>();
+        foreach (KeyValuePair<(int BootSeq, ulong StartKey), List<int>> entry in byStartKey)
         {
             List<int> startKeyList = entry.Value;
             if (startKeyList.Count > 1)
@@ -621,8 +625,8 @@ internal sealed partial class SandboxTelemetryDatabase
             }
         }
 
-        var byPidIndex = new Dictionary<int, CandidateTimelineIndex>();
-        foreach (KeyValuePair<int, List<int>> entry in byPid)
+        var byPidIndex = new Dictionary<(int BootSeq, int Pid), CandidateTimelineIndex>();
+        foreach (KeyValuePair<(int BootSeq, int Pid), List<int>> entry in byPid)
         {
             List<int> pidList = entry.Value;
             if (pidList.Count > 1)
@@ -1629,13 +1633,17 @@ internal sealed partial class SandboxTelemetryDatabase
         ProcessLocateKey locateKey)
     {
         string rankedSubquery =
-            $"SELECT instance_key, process_id, process_start_key, (ROW_NUMBER() OVER (ORDER BY {orderByClause}) - 1) AS idx FROM processes {whereClause}";
+            $"SELECT instance_key, process_id, process_start_key, started_at_ticks, boot_seq, (ROW_NUMBER() OVER (ORDER BY {orderByClause}) - 1) AS idx FROM processes {whereClause}";
+
+        string bootPredicate = locateKey.BootSeq.HasValue
+            ? $" AND boot_seq = {locateKey.BootSeq.Value.ToString(CultureInfo.InvariantCulture)}"
+            : string.Empty;
 
         if (locateKey.ProcessStartKey.HasValue)
         {
             return LocateRowIndexLocked(
                 rankedSubquery,
-                "process_start_key = @locateKey",
+                $"process_start_key = @locateKey{bootPredicate}",
                 baseParameters,
                 "@locateKey",
                 unchecked((long)locateKey.ProcessStartKey.Value));
@@ -1643,22 +1651,19 @@ internal sealed partial class SandboxTelemetryDatabase
 
         if (locateKey.ProcessId.HasValue && locateKey.StartedAtTicks.HasValue)
         {
-            string instanceKey = string.Create(
-                CultureInfo.InvariantCulture,
-                $"p:{locateKey.ProcessId.Value}:{locateKey.StartedAtTicks.Value}");
             return LocateRowIndexLocked(
                 rankedSubquery,
-                "instance_key = @locateKey",
+                $"process_id = @locateKey AND started_at_ticks = {locateKey.StartedAtTicks.Value.ToString(CultureInfo.InvariantCulture)}{bootPredicate}",
                 baseParameters,
                 "@locateKey",
-                instanceKey);
+                locateKey.ProcessId.Value);
         }
 
         if (locateKey.ProcessId.HasValue)
         {
             return LocateRowIndexLocked(
                 rankedSubquery,
-                "process_id = @locateKey",
+                $"process_id = @locateKey{bootPredicate}",
                 baseParameters,
                 "@locateKey",
                 locateKey.ProcessId.Value);
@@ -1953,7 +1958,8 @@ internal sealed partial class SandboxTelemetryDatabase
                 ProcessStartKey: unchecked((ulong)reader.GetInt64(11)),
                 ParentProcessStartKey: unchecked((ulong)reader.GetInt64(12)),
                 CreatorProcessId: reader.GetInt32(13),
-                CreationMethod: reader.IsDBNull(14) ? null : TruncateNullable(reader.GetString(14), MaxCreationMethodChars)));
+                CreationMethod: reader.IsDBNull(14) ? null : TruncateNullable(reader.GetString(14), MaxCreationMethodChars),
+                BootSeq: reader.FieldCount > 15 && !reader.IsDBNull(15) ? Math.Max(1, reader.GetInt32(15)) : 1));
         }
 
         return results;
@@ -2589,14 +2595,16 @@ internal sealed partial class SandboxTelemetryDatabase
 
     private static int ResolveParentIndex(
         List<TelemetryProcessRecord> processes,
-        Dictionary<ulong, List<int>> byStartKey,
-        Dictionary<ulong, CandidateTimelineIndex> byStartKeyIndex,
-        Dictionary<int, List<int>> byPid,
-        Dictionary<int, CandidateTimelineIndex> byPidIndex,
+        Dictionary<(int BootSeq, ulong StartKey), List<int>> byStartKey,
+        Dictionary<(int BootSeq, ulong StartKey), CandidateTimelineIndex> byStartKeyIndex,
+        Dictionary<(int BootSeq, int Pid), List<int>> byPid,
+        Dictionary<(int BootSeq, int Pid), CandidateTimelineIndex> byPidIndex,
         int childIndex,
         TelemetryProcessRecord child)
     {
-        // 1. Exact OS kernel identity match via ParentProcessStartKey (disambiguated across boots by timeline).
+        int bootSeq = Math.Max(1, child.BootSeq);
+
+        // 1. Exact OS kernel identity match via ParentProcessStartKey scoped strictly to the same boot session.
         if (child.ParentProcessStartKey > 0
             && child.ParentProcessStartKey != child.ProcessStartKey)
         {
@@ -2604,6 +2612,7 @@ internal sealed partial class SandboxTelemetryDatabase
                 byStartKey,
                 byStartKeyIndex,
                 processes,
+                bootSeq,
                 child.ParentProcessStartKey,
                 childIndex,
                 child.StartedAtUtc);
@@ -2613,7 +2622,7 @@ internal sealed partial class SandboxTelemetryDatabase
             }
         }
 
-        // 2. Indirect/spoofed creation lineage or missing OS parent -> resolve via CreatorProcessId.
+        // 2. Indirect/spoofed creation lineage or missing OS parent -> resolve via CreatorProcessId within the same boot.
         if (child.CreatorProcessId > 0)
         {
             bool useCreator = IsIndirectCreationMethod(child.CreationMethod)
@@ -2622,6 +2631,7 @@ internal sealed partial class SandboxTelemetryDatabase
                     byPid,
                     byPidIndex,
                     processes,
+                    bootSeq,
                     child.ParentProcessId,
                     childIndex,
                     child.StartedAtUtc,
@@ -2633,6 +2643,7 @@ internal sealed partial class SandboxTelemetryDatabase
                     byPid,
                     byPidIndex,
                     processes,
+                    bootSeq,
                     child.CreatorProcessId,
                     childIndex,
                     child.StartedAtUtc,
@@ -2644,13 +2655,14 @@ internal sealed partial class SandboxTelemetryDatabase
             }
         }
 
-        // 3. Fallback to ParentProcessId matching an instance whose StartedAtUtc <= child.StartedAtUtc.
+        // 3. Fallback to ParentProcessId within the same boot matching an instance whose StartedAtUtc <= child.StartedAtUtc.
         if (child.ParentProcessId > 0)
         {
             return FindNearestInstanceByPid(
                 byPid,
                 byPidIndex,
                 processes,
+                bootSeq,
                 child.ParentProcessId,
                 childIndex,
                 child.StartedAtUtc,
@@ -2661,14 +2673,16 @@ internal sealed partial class SandboxTelemetryDatabase
     }
 
     private static int FindNearestInstanceByStartKey(
-        Dictionary<ulong, List<int>> byStartKey,
-        Dictionary<ulong, CandidateTimelineIndex> byStartKeyIndex,
+        Dictionary<(int BootSeq, ulong StartKey), List<int>> byStartKey,
+        Dictionary<(int BootSeq, ulong StartKey), CandidateTimelineIndex> byStartKeyIndex,
         List<TelemetryProcessRecord> processes,
+        int bootSeq,
         ulong targetStartKey,
         int childIndex,
         DateTimeOffset childStartedAtUtc)
     {
-        if (targetStartKey == 0 || !byStartKey.TryGetValue(targetStartKey, out List<int>? candidates))
+        var key = (bootSeq, targetStartKey);
+        if (targetStartKey == 0 || !byStartKey.TryGetValue(key, out List<int>? candidates))
         {
             return -1;
         }
@@ -2678,7 +2692,7 @@ internal sealed partial class SandboxTelemetryDatabase
             return candidates[0] != childIndex ? candidates[0] : -1;
         }
 
-        if (byStartKeyIndex.TryGetValue(targetStartKey, out CandidateTimelineIndex? timelineIndex))
+        if (byStartKeyIndex.TryGetValue(key, out CandidateTimelineIndex? timelineIndex))
         {
             return timelineIndex.FindNearest(childIndex, childStartedAtUtc, allowLiveFallback: false);
         }
@@ -2713,20 +2727,22 @@ internal sealed partial class SandboxTelemetryDatabase
     }
 
     private static int FindNearestInstanceByPid(
-        Dictionary<int, List<int>> byPid,
-        Dictionary<int, CandidateTimelineIndex> byPidIndex,
+        Dictionary<(int BootSeq, int Pid), List<int>> byPid,
+        Dictionary<(int BootSeq, int Pid), CandidateTimelineIndex> byPidIndex,
         List<TelemetryProcessRecord> processes,
+        int bootSeq,
         int targetPid,
         int childIndex,
         DateTimeOffset childStartedAtUtc,
         bool allowLiveFallback)
     {
-        if (targetPid <= 0 || !byPid.TryGetValue(targetPid, out List<int>? candidates))
+        var key = (bootSeq, targetPid);
+        if (targetPid <= 0 || !byPid.TryGetValue(key, out List<int>? candidates))
         {
             return -1;
         }
 
-        if (byPidIndex.TryGetValue(targetPid, out CandidateTimelineIndex? timelineIndex))
+        if (byPidIndex.TryGetValue(key, out CandidateTimelineIndex? timelineIndex))
         {
             return timelineIndex.FindNearest(childIndex, childStartedAtUtc, allowLiveFallback);
         }
@@ -2995,10 +3011,27 @@ internal sealed partial class SandboxTelemetryDatabase
             return null;
         }
 
-        if ((payload.StartsWith("k:", StringComparison.OrdinalIgnoreCase))
+        int? bootSeq = null;
+        if (payload.Length > 2 && (payload[0] == 'b' || payload[0] == 'B'))
+        {
+            int bootColon = payload.IndexOf(':');
+            if (bootColon > 1
+                && int.TryParse(payload[1..bootColon], NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedBoot)
+                && parsedBoot > 0)
+            {
+                bootSeq = parsedBoot;
+                payload = payload[(bootColon + 1)..];
+                if (payload.IsEmpty)
+                {
+                    return null;
+                }
+            }
+        }
+
+        if (payload.StartsWith("k:", StringComparison.OrdinalIgnoreCase)
             && ulong.TryParse(payload[2..], NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong startKey))
         {
-            return new ProcessLocateKey(ProcessStartKey: startKey, ProcessId: null, StartedAtTicks: null);
+            return new ProcessLocateKey(BootSeq: bootSeq, ProcessStartKey: startKey, ProcessId: null, StartedAtTicks: null);
         }
 
         int colonIdx = payload.IndexOf(':');
@@ -3006,12 +3039,12 @@ internal sealed partial class SandboxTelemetryDatabase
             && int.TryParse(payload[..colonIdx], NumberStyles.Integer, CultureInfo.InvariantCulture, out int pidWithTicks)
             && long.TryParse(payload[(colonIdx + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out long ticks))
         {
-            return new ProcessLocateKey(ProcessStartKey: null, ProcessId: pidWithTicks, StartedAtTicks: ticks);
+            return new ProcessLocateKey(BootSeq: bootSeq, ProcessStartKey: null, ProcessId: pidWithTicks, StartedAtTicks: ticks);
         }
 
         if (int.TryParse(payload, NumberStyles.Integer, CultureInfo.InvariantCulture, out int pid))
         {
-            return new ProcessLocateKey(ProcessStartKey: null, ProcessId: pid, StartedAtTicks: null);
+            return new ProcessLocateKey(BootSeq: bootSeq, ProcessStartKey: null, ProcessId: pid, StartedAtTicks: null);
         }
 
         return null;
@@ -3019,6 +3052,11 @@ internal sealed partial class SandboxTelemetryDatabase
 
     private static bool MatchesProcessLocateKey(TelemetryProcessRecord process, ProcessLocateKey locateKey)
     {
+        if (locateKey.BootSeq.HasValue && Math.Max(1, process.BootSeq) != locateKey.BootSeq.Value)
+        {
+            return false;
+        }
+
         if (locateKey.ProcessStartKey.HasValue)
         {
             return process.ProcessStartKey == locateKey.ProcessStartKey.Value;

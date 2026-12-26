@@ -453,11 +453,29 @@ internal sealed partial class SandboxRuntimeCoordinator
                 bool effectiveApiHooking = session.IsTelemetryEnabled && session.IsApiHookingEnabled;
                 if (effectiveApiHooking)
                 {
-                    await _guestControlClient.DeployHookBinariesBestEffortAsync(session.RuntimeVmId, session.SandboxId, cancellationToken)
-                        .ConfigureAwait(false);
+                    if (!session.IsGuestAgentUpToDate)
+                    {
+                        LogHookBinaryDeploySkippedOutdatedAgent(_logger, session.SandboxId, "resync");
+                        effectiveApiHooking = false;
+                    }
+                    else
+                    {
+                        string hookStagingDirectory = await ResolveOrAssignHookStagingDirectoryForSessionAsync(
+                            session,
+                            cancellationToken).ConfigureAwait(false);
+                        await _guestControlClient.DeployHookBinariesBestEffortAsync(
+                                session.RuntimeVmId,
+                                session.SandboxId,
+                                hookStagingDirectory,
+                                cancellationToken)
+                            .ConfigureAwait(false);
+                    }
                 }
 
                 IReadOnlyList<string> watchPaths = session.GetWatchLaunchPathsSnapshot();
+                IReadOnlyList<string> watchPersistentPaths = session.GetWatchPersistentPathsSnapshot();
+                IReadOnlyList<string> watchServiceNames = session.GetWatchServiceNamesSnapshot();
+                IReadOnlyList<string> watchScheduledTaskNames = session.GetWatchScheduledTaskNamesSnapshot();
                 _ = await _guestControlClient.ConfigureTelemetryAsync(
                     session.RuntimeVmId,
                     telemetryEnabled: session.IsTelemetryEnabled,
@@ -465,6 +483,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                     watchLaunchPaths: watchPaths.Count > 0 ? watchPaths : null,
                     debugLoggingEnabled: IsDebugLoggingEnabled,
                     enableApiHooking: effectiveApiHooking,
+                    watchServiceNames: watchServiceNames.Count > 0 ? watchServiceNames : null,
+                    watchScheduledTaskNames: watchScheduledTaskNames.Count > 0 ? watchScheduledTaskNames : null,
+                    watchPersistentPaths: watchPersistentPaths.Count > 0 ? watchPersistentPaths : null,
                     cancellationToken: cancellationToken).ConfigureAwait(false);
             }
 
@@ -1048,8 +1069,21 @@ internal sealed partial class SandboxRuntimeCoordinator
                 .TryGetExpectedHostAgentSha256Async(CancellationToken.None)
                 .ConfigureAwait(false);
             string guestAgentServiceName = GuestEnvironmentLayout.ResolveGuestAgentServiceName(session.Template, session.BaseImage);
+            string? hookStagingDirectory = session.HookStagingDirectory;
+            if (string.IsNullOrWhiteSpace(hookStagingDirectory)
+                && session.LifecycleMode == LifecycleMode.Persistent)
+            {
+                SandboxProfile? persistedProfile = await _configStore
+                    .GetSandboxAsync(session.SandboxId, CancellationToken.None)
+                    .ConfigureAwait(false);
+                hookStagingDirectory = persistedProfile?.HookStagingDirectory;
+            }
+
             IReadOnlyList<string> exclusionPrefixes =
-                GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(session.Template, session.BaseImage);
+                GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(
+                    session.Template,
+                    session.BaseImage,
+                    hookStagingDirectory);
             Dictionary<string, CopiedInBaselineEntry>? copiedInBaselineFiles =
                 _tryGetCopiedInBaselineFiles?.Invoke(session.SandboxId);
 
@@ -1890,4 +1924,13 @@ internal sealed partial class SandboxRuntimeCoordinator
         string sandboxId,
         string step,
         Exception exception);
+
+    [LoggerMessage(
+        EventId = 2060,
+        Level = LogLevel.Warning,
+        Message = "Skipped API hook binary deployment during {Phase} for sandbox {SandboxId} because GuestAgent is outdated and has not been hot-updated.")]
+    private static partial void LogHookBinaryDeploySkippedOutdatedAgent(
+        ILogger logger,
+        string sandboxId,
+        string phase);
 }

@@ -1357,6 +1357,9 @@ internal sealed partial class GuestControlClient
         IReadOnlyList<string>? watchLaunchPaths = null,
         bool? debugLoggingEnabled = null,
         bool? enableApiHooking = null,
+        IReadOnlyList<string>? watchServiceNames = null,
+        IReadOnlyList<string>? watchScheduledTaskNames = null,
+        IReadOnlyList<string>? watchPersistentPaths = null,
         CancellationToken cancellationToken = default)
     {
         if (runtimeVmId == Guid.Empty)
@@ -1375,7 +1378,10 @@ internal sealed partial class GuestControlClient
                     TrackInteractiveShellChildren: trackInteractiveShellChildren,
                     WatchLaunchPaths: watchLaunchPaths is { Count: > 0 } ? watchLaunchPaths : null,
                     DebugLoggingEnabled: debugLoggingEnabled,
-                    EnableApiHooking: enableApiHooking),
+                    EnableApiHooking: enableApiHooking,
+                    WatchServiceNames: watchServiceNames is { Count: > 0 } ? watchServiceNames : null,
+                    WatchScheduledTaskNames: watchScheduledTaskNames is { Count: > 0 } ? watchScheduledTaskNames : null,
+                    WatchPersistentPaths: watchPersistentPaths is { Count: > 0 } ? watchPersistentPaths : null),
                 s_telemetryTimeout,
                 cancellationToken).ConfigureAwait(false);
 
