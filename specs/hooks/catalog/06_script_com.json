@@ -106,6 +106,62 @@
       ]
     },
     {
+      "id": "0x070A",
+      "symbol": "ClrCreateInstance",
+      "api_name": "CLRCreateInstance",
+      "module": "mscoree.dll",
+      "category": "Script",
+      "params": [
+        { "slot": 0, "label": "clsid", "wire_type": "Guid" },
+        { "slot": 1, "label": "riid", "wire_type": "Guid" }
+      ]
+    },
+    {
+      "id": "0x070B",
+      "symbol": "CorBindToRuntimeEx",
+      "api_name": "CorBindToRuntimeEx",
+      "module": "mscoree.dll",
+      "category": "Script",
+      "params": [
+        { "slot": 0, "label": "version", "wire_type": "Utf8" },
+        { "slot": 1, "label": "buildFlavor", "wire_type": "Utf8" },
+        { "slot": 2, "label": "startupFlags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x070C",
+      "symbol": "CoreClrInitialize",
+      "api_name": "coreclr_initialize",
+      "module": "coreclr.dll",
+      "category": "Script",
+      "params": [
+        { "slot": 0, "label": "exePath", "wire_type": "Utf8" },
+        { "slot": 1, "label": "appDomain", "wire_type": "Utf8" },
+        { "slot": 2, "label": "propCount", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x070D",
+      "symbol": "HostFxrInitForRuntimeConfig",
+      "api_name": "hostfxr_initialize_for_runtime_config",
+      "module": "hostfxr.dll",
+      "category": "Script",
+      "params": [
+        { "slot": 0, "label": "configPath", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x070E",
+      "symbol": "HostFxrInitForCommandLine",
+      "api_name": "hostfxr_initialize_for_dotnet_command_line",
+      "module": "hostfxr.dll",
+      "category": "Script",
+      "params": [
+        { "slot": 0, "label": "argc", "wire_type": "U32" },
+        { "slot": 1, "label": "arg0", "wire_type": "Utf8" }
+      ]
+    },
+    {
       "id": "0x0A01",
       "symbol": "CoCreateInstance",
       "api_name": "CoCreateInstance",

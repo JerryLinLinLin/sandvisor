@@ -102,6 +102,10 @@ static inline uint64_t SvAtomicCompareExchangeU64(_Inout_ volatile uint64_t* ptr
                                                  (LONG64)expected);
 }
 
+static inline uint64_t SvAtomicExchangeU64(_Inout_ volatile uint64_t* ptr, _In_ uint64_t value) {
+  return (uint64_t)InterlockedExchange64((volatile LONG64*)ptr, (LONG64)value);
+}
+
 #if defined(_M_AMD64)
 static inline bool SvAtomicCompareExchange128(_Inout_ volatile int64_t* ptr_16b_aligned,
                                               _In_ int64_t desired_high, _In_ int64_t desired_low,

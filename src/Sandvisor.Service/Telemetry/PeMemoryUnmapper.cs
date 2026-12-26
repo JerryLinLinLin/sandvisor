@@ -1,4 +1,6 @@
 using System.Buffers.Binary;
+using System.Numerics;
+using System.Text;
 
 namespace Sandvisor.Service.Orchestration;
 
@@ -8,7 +10,10 @@ internal sealed record PeUnmapResult(
     bool Is64Bit,
     bool IsDotNet,
     bool WasUnmapped,
-    int SectionCount);
+    int SectionCount,
+    string? DotNetAssemblyName = null,
+    string? DotNetModuleName = null,
+    string? DotNetRuntimeVersion = null);
 
 /// <summary>
 /// Pure-C# .NET 10 Native AOT PE32/PE32+ memory-dump unmapper.
@@ -26,6 +31,9 @@ internal static class PeMemoryUnmapper
     private const ushort Pe32Magic = 0x010B;
     private const ushort Pe32PlusMagic = 0x020B;
     private const int ComDescriptorDirectoryIndex = 14;
+    private const uint MetadataRootSignature = 0x424A5342u;
+    private const int Cor20HeaderMinSize = 0x48;
+    private const int MaxMetadataStringLength = 128;
     private const int MaxReasonableSections = 96;
     private const int SectionHeaderSize = 40;
     private const int MaxLfaNew = 0x1000;
@@ -34,6 +42,8 @@ internal static class PeMemoryUnmapper
         int LfaNew,
         bool Is64Bit,
         bool IsDotNet,
+        uint ComDirectoryRva,
+        uint ComDirectorySize,
         ushort SectionCount,
         ushort OptionalHeaderSize,
         int OptionalHeaderOffset,
@@ -103,13 +113,22 @@ internal static class PeMemoryUnmapper
 
         if (!ShouldUnmapVirtualSections(output, layout))
         {
+            TryExtractDotNetMetadata(
+                output,
+                layout,
+                out string? flatAssemblyName,
+                out string? flatModuleName,
+                out string? flatRuntimeVersion);
             return new PeUnmapResult(
                 Bytes: output,
                 IsPe: true,
                 Is64Bit: layout.Is64Bit,
                 IsDotNet: layout.IsDotNet,
                 WasUnmapped: modified,
-                SectionCount: layout.SectionCount);
+                SectionCount: layout.SectionCount,
+                DotNetAssemblyName: flatAssemblyName,
+                DotNetModuleName: flatModuleName,
+                DotNetRuntimeVersion: flatRuntimeVersion);
         }
 
         uint effectiveSectionAlign = NormalizeAlignment(layout.SectionAlignment, fallback: 0x1000u);
@@ -244,13 +263,417 @@ internal static class PeMemoryUnmapper
             }
         }
 
+        TryExtractDotNetMetadata(
+            output,
+            layout,
+            out string? assemblyName,
+            out string? moduleName,
+            out string? runtimeVersion);
+
         return new PeUnmapResult(
             Bytes: output,
             IsPe: true,
             Is64Bit: layout.Is64Bit,
             IsDotNet: layout.IsDotNet,
             WasUnmapped: modified,
-            SectionCount: layout.SectionCount);
+            SectionCount: layout.SectionCount,
+            DotNetAssemblyName: assemblyName,
+            DotNetModuleName: moduleName,
+            DotNetRuntimeVersion: runtimeVersion);
+    }
+
+    private static void TryExtractDotNetMetadata(
+        byte[] peBytes,
+        NtHeaderLayout layout,
+        out string? assemblyName,
+        out string? moduleName,
+        out string? runtimeVersion)
+    {
+        assemblyName = null;
+        moduleName = null;
+        runtimeVersion = null;
+
+        if (!layout.IsDotNet || layout.ComDirectoryRva == 0u || layout.ComDirectorySize < Cor20HeaderMinSize)
+        {
+            return;
+        }
+
+        if (!TryRvaToFileOffset(peBytes, layout, layout.ComDirectoryRva, out int corHeaderOffset)
+            || corHeaderOffset < 0
+            || corHeaderOffset + Cor20HeaderMinSize > peBytes.Length)
+        {
+            return;
+        }
+
+        uint corHeaderCb = BinaryPrimitives.ReadUInt32LittleEndian(peBytes.AsSpan(corHeaderOffset, 4));
+        if (corHeaderCb < Cor20HeaderMinSize)
+        {
+            return;
+        }
+
+        uint metadataRva = BinaryPrimitives.ReadUInt32LittleEndian(peBytes.AsSpan(corHeaderOffset + 8, 4));
+        uint metadataSize = BinaryPrimitives.ReadUInt32LittleEndian(peBytes.AsSpan(corHeaderOffset + 12, 4));
+        if (metadataRva == 0u || metadataSize < 16u)
+        {
+            return;
+        }
+
+        if (!TryRvaToFileOffset(peBytes, layout, metadataRva, out int metadataOffset)
+            || metadataOffset < 0
+            || metadataOffset + 16 > peBytes.Length)
+        {
+            return;
+        }
+
+        int availableLength = Math.Min(
+            (int)Math.Min(metadataSize, (uint)int.MaxValue),
+            peBytes.Length - metadataOffset);
+        if (availableLength < 20)
+        {
+            return;
+        }
+
+        ReadOnlySpan<byte> meta = peBytes.AsSpan(metadataOffset, availableLength);
+        if (BinaryPrimitives.ReadUInt32LittleEndian(meta[..4]) != MetadataRootSignature)
+        {
+            return;
+        }
+
+        uint versionLen = BinaryPrimitives.ReadUInt32LittleEndian(meta.Slice(12, 4));
+        if (versionLen > 256u || 16 + (int)versionLen + 4 > meta.Length)
+        {
+            return;
+        }
+
+        if (versionLen > 0u)
+        {
+            runtimeVersion = DecodeBoundedUtf8MetadataString(meta.Slice(16, (int)versionLen));
+        }
+
+        int pos = 16 + (int)versionLen;
+        if ((pos & 3) != 0)
+        {
+            pos = (pos + 3) & ~3;
+        }
+
+        if (pos + 4 > meta.Length)
+        {
+            return;
+        }
+
+        ushort streamCount = BinaryPrimitives.ReadUInt16LittleEndian(meta.Slice(pos + 2, 2));
+        pos += 4;
+        if (streamCount == 0 || streamCount > 64)
+        {
+            return;
+        }
+
+        ReadOnlySpan<byte> tablesStream = default;
+        ReadOnlySpan<byte> stringsStream = default;
+        for (int i = 0; i < streamCount; i++)
+        {
+            if (pos + 8 >= meta.Length)
+            {
+                return;
+            }
+
+            uint streamOffset = BinaryPrimitives.ReadUInt32LittleEndian(meta.Slice(pos, 4));
+            uint streamSize = BinaryPrimitives.ReadUInt32LittleEndian(meta.Slice(pos + 4, 4));
+            pos += 8;
+
+            int nameStart = pos;
+            int nameMax = Math.Min(meta.Length, nameStart + 32);
+            int nameEnd = nameStart;
+            while (nameEnd < nameMax && meta[nameEnd] != 0)
+            {
+                nameEnd++;
+            }
+
+            if (nameEnd >= meta.Length || meta[nameEnd] != 0)
+            {
+                return;
+            }
+
+            ReadOnlySpan<byte> nameBytes = meta[nameStart..nameEnd];
+            int namePaddedLen = ((nameEnd - nameStart + 1) + 3) & ~3;
+            if (nameStart + namePaddedLen > meta.Length)
+            {
+                return;
+            }
+
+            pos = nameStart + namePaddedLen;
+
+            ulong streamEnd = (ulong)streamOffset + streamSize;
+            if (streamSize == 0u || streamEnd > (ulong)meta.Length)
+            {
+                continue;
+            }
+
+            if (tablesStream.IsEmpty
+                && (nameBytes.SequenceEqual("#~"u8) || nameBytes.SequenceEqual("#-"u8)))
+            {
+                tablesStream = meta.Slice((int)streamOffset, (int)streamSize);
+            }
+            else if (stringsStream.IsEmpty && nameBytes.SequenceEqual("#Strings"u8))
+            {
+                stringsStream = meta.Slice((int)streamOffset, (int)streamSize);
+            }
+        }
+
+        if (tablesStream.Length < 24 || stringsStream.IsEmpty)
+        {
+            return;
+        }
+
+        byte heapSizes = tablesStream[6];
+        int strIdxSize = (heapSizes & 0x01) != 0 ? 4 : 2;
+        int guidIdxSize = (heapSizes & 0x02) != 0 ? 4 : 2;
+        int blobIdxSize = (heapSizes & 0x04) != 0 ? 4 : 2;
+        ulong validMask = BinaryPrimitives.ReadUInt64LittleEndian(tablesStream.Slice(8, 8));
+
+        int presentTables = BitOperations.PopCount(validMask);
+        int extraDataBytes = (heapSizes & 0x40) != 0 ? 4 : 0;
+        int dataOffset = 24 + (presentTables * 4) + extraDataBytes;
+        if (dataOffset > tablesStream.Length)
+        {
+            return;
+        }
+
+        Span<uint> rowCounts = stackalloc uint[64];
+        int rowCursor = 24;
+        for (int t = 0; t < 64; t++)
+        {
+            if ((validMask & (1UL << t)) == 0UL)
+            {
+                continue;
+            }
+
+            uint count = BinaryPrimitives.ReadUInt32LittleEndian(tablesStream.Slice(rowCursor, 4));
+            rowCursor += 4;
+            if (count > 0x0100_0000u)
+            {
+                return;
+            }
+
+            rowCounts[t] = count;
+        }
+
+        // Table 0x00 (Module): Generation (2B) + Name (strIdxSize) + Mvid + EncId + EncBaseId.
+        if (rowCounts[0] > 0u && dataOffset + 2 + strIdxSize <= tablesStream.Length)
+        {
+            uint modNameIdx = ReadMetadataIndex(tablesStream, dataOffset + 2, strIdxSize);
+            moduleName = ReadStringHeapEntry(stringsStream, modNameIdx);
+        }
+
+        // Advance past tables 0x00..0x1F to reach Table 0x20 (Assembly).
+        if (rowCounts[0x20] == 0u)
+        {
+            return;
+        }
+
+        long tableOffset = dataOffset;
+        for (int t = 0; t < 0x20; t++)
+        {
+            uint rows = rowCounts[t];
+            if (rows == 0u)
+            {
+                continue;
+            }
+
+            int rowSize = ComputeEcma335TableRowSize(t, rowCounts, strIdxSize, guidIdxSize, blobIdxSize);
+            if (rowSize <= 0)
+            {
+                return;
+            }
+
+            tableOffset += (long)rows * rowSize;
+            if (tableOffset > tablesStream.Length)
+            {
+                return;
+            }
+        }
+
+        // Table 0x20 (Assembly): HashAlgId(4)+Ver(8)+Flags(4)+PublicKey(blobIdxSize)+Name(strIdxSize).
+        int asmNameOff = (int)tableOffset + 16 + blobIdxSize;
+        if (asmNameOff + strIdxSize <= tablesStream.Length)
+        {
+            uint asmNameIdx = ReadMetadataIndex(tablesStream, asmNameOff, strIdxSize);
+            assemblyName = ReadStringHeapEntry(stringsStream, asmNameIdx);
+        }
+    }
+
+    private static uint ReadMetadataIndex(ReadOnlySpan<byte> data, int offset, int width)
+    {
+        return width == 4
+            ? BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(offset, 4))
+            : BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(offset, 2));
+    }
+
+    private static string? ReadStringHeapEntry(ReadOnlySpan<byte> stringsHeap, uint index)
+    {
+        if (index == 0u || index >= (uint)stringsHeap.Length)
+        {
+            return null;
+        }
+
+        int start = (int)index;
+        int limit = Math.Min(stringsHeap.Length, start + (MaxMetadataStringLength * 3));
+        int end = start;
+        while (end < limit && stringsHeap[end] != 0)
+        {
+            end++;
+        }
+
+        if (end <= start)
+        {
+            return null;
+        }
+
+        return DecodeBoundedUtf8MetadataString(stringsHeap[start..end]);
+    }
+
+    private static string? DecodeBoundedUtf8MetadataString(ReadOnlySpan<byte> bytes)
+    {
+        int nulIdx = bytes.IndexOf((byte)0);
+        ReadOnlySpan<byte> slice = nulIdx >= 0 ? bytes[..nulIdx] : bytes;
+        if (slice.IsEmpty)
+        {
+            return null;
+        }
+
+        int cappedBytes = Math.Min(slice.Length, MaxMetadataStringLength * 3);
+        string decoded = Encoding.UTF8.GetString(slice[..cappedBytes]).Trim();
+        if (decoded.Length == 0)
+        {
+            return null;
+        }
+
+        return decoded.Length > MaxMetadataStringLength
+            ? decoded[..MaxMetadataStringLength]
+            : decoded;
+    }
+
+    private static int ComputeEcma335TableRowSize(
+        int tableId,
+        ReadOnlySpan<uint> rows,
+        int strSz,
+        int guidSz,
+        int blobSz)
+    {
+        static int Simple(ReadOnlySpan<uint> r, int id) => r[id] < 65536u ? 2 : 4;
+        static int Coded(uint maxRows, int tagBits) => maxRows < (1u << (16 - tagBits)) ? 2 : 4;
+
+        int typeDefOrRef = Coded(Math.Max(rows[0x02], Math.Max(rows[0x01], rows[0x1B])), 2);
+        int hasConstant = Coded(Math.Max(rows[0x04], Math.Max(rows[0x08], rows[0x17])), 2);
+        int hasFieldMarshal = Coded(Math.Max(rows[0x04], rows[0x08]), 1);
+        int hasDeclSecurity = Coded(Math.Max(rows[0x02], Math.Max(rows[0x06], rows[0x20])), 2);
+        int memberRefParent = Coded(
+            Math.Max(rows[0x02], Math.Max(rows[0x01], Math.Max(rows[0x1A], Math.Max(rows[0x06], rows[0x1B])))), 3);
+        int hasSemantics = Coded(Math.Max(rows[0x14], rows[0x17]), 1);
+        int methodDefOrRef = Coded(Math.Max(rows[0x06], rows[0x0A]), 1);
+        int memberForwarded = Coded(Math.Max(rows[0x04], rows[0x06]), 1);
+        int customAttrType = Coded(Math.Max(rows[0x06], rows[0x0A]), 3);
+        int resolutionScope = Coded(
+            Math.Max(rows[0x00], Math.Max(rows[0x1A], Math.Max(rows[0x23], rows[0x01]))), 2);
+
+        uint maxHasCustomAttr = 0u;
+        ReadOnlySpan<int> customAttrTargets =
+        [
+            0x06, 0x04, 0x01, 0x02, 0x08, 0x09, 0x0A, 0x00, 0x0E, 0x17, 0x14,
+            0x11, 0x1A, 0x1B, 0x20, 0x23, 0x26, 0x27, 0x28, 0x2A, 0x2C, 0x2B,
+        ];
+        for (int i = 0; i < customAttrTargets.Length; i++)
+        {
+            if (rows[customAttrTargets[i]] > maxHasCustomAttr)
+            {
+                maxHasCustomAttr = rows[customAttrTargets[i]];
+            }
+        }
+
+        int hasCustomAttr = Coded(maxHasCustomAttr, 5);
+
+        return tableId switch
+        {
+            0x00 => 2 + strSz + (guidSz * 3),                                   // Module
+            0x01 => resolutionScope + (strSz * 2),                              // TypeRef
+            0x02 => 4 + (strSz * 2) + typeDefOrRef + Simple(rows, 0x04) + Simple(rows, 0x06), // TypeDef
+            0x03 => Simple(rows, 0x04),                                         // FieldPtr
+            0x04 => 2 + strSz + blobSz,                                         // Field
+            0x05 => Simple(rows, 0x06),                                         // MethodPtr
+            0x06 => 8 + strSz + blobSz + Simple(rows, 0x08),                    // MethodDef
+            0x07 => Simple(rows, 0x08),                                         // ParamPtr
+            0x08 => 4 + strSz,                                                  // Param
+            0x09 => Simple(rows, 0x02) + typeDefOrRef,                          // InterfaceImpl
+            0x0A => memberRefParent + strSz + blobSz,                           // MemberRef
+            0x0B => 2 + hasConstant + blobSz,                                   // Constant
+            0x0C => hasCustomAttr + customAttrType + blobSz,                    // CustomAttribute
+            0x0D => hasFieldMarshal + blobSz,                                   // FieldMarshal
+            0x0E => 2 + hasDeclSecurity + blobSz,                               // DeclSecurity
+            0x0F => 6 + Simple(rows, 0x02),                                     // ClassLayout
+            0x10 => 4 + Simple(rows, 0x04),                                     // FieldLayout
+            0x11 => blobSz,                                                     // StandAloneSig
+            0x12 => Simple(rows, 0x02) + Simple(rows, 0x14),                    // EventMap
+            0x13 => Simple(rows, 0x14),                                         // EventPtr
+            0x14 => 2 + strSz + typeDefOrRef,                                   // Event
+            0x15 => Simple(rows, 0x02) + Simple(rows, 0x17),                    // PropertyMap
+            0x16 => Simple(rows, 0x17),                                         // PropertyPtr
+            0x17 => 2 + strSz + blobSz,                                         // Property
+            0x18 => 2 + Simple(rows, 0x06) + hasSemantics,                      // MethodSemantics
+            0x19 => Simple(rows, 0x02) + (methodDefOrRef * 2),                  // MethodImpl
+            0x1A => strSz,                                                      // ModuleRef
+            0x1B => blobSz,                                                     // TypeSpec
+            0x1C => 2 + memberForwarded + strSz + Simple(rows, 0x1A),           // ImplMap
+            0x1D => 4 + Simple(rows, 0x04),                                     // FieldRVA
+            0x1E => 8,                                                          // ENCLog
+            0x1F => 4,                                                          // ENCMap
+            _ => -1,
+        };
+    }
+
+    private static bool TryRvaToFileOffset(
+        ReadOnlySpan<byte> peBytes,
+        NtHeaderLayout layout,
+        uint rva,
+        out int fileOffset)
+    {
+        fileOffset = 0;
+        uint sizeOfHeaders = BinaryPrimitives.ReadUInt32LittleEndian(
+            peBytes.Slice(layout.OptionalHeaderOffset + 60, 4));
+        if (rva < sizeOfHeaders && rva < (uint)peBytes.Length)
+        {
+            fileOffset = (int)rva;
+            return true;
+        }
+
+        for (int i = 0; i < layout.SectionCount; i++)
+        {
+            int secOff = layout.SectionTableOffset + (i * SectionHeaderSize);
+            if (secOff + SectionHeaderSize > peBytes.Length)
+            {
+                break;
+            }
+
+            uint virtualSize = BinaryPrimitives.ReadUInt32LittleEndian(peBytes.Slice(secOff + 8, 4));
+            uint virtualAddress = BinaryPrimitives.ReadUInt32LittleEndian(peBytes.Slice(secOff + 12, 4));
+            uint rawSize = BinaryPrimitives.ReadUInt32LittleEndian(peBytes.Slice(secOff + 16, 4));
+            uint rawPtr = BinaryPrimitives.ReadUInt32LittleEndian(peBytes.Slice(secOff + 20, 4));
+            uint span = Math.Max(virtualSize, rawSize);
+            if (rva >= virtualAddress)
+            {
+                uint delta = rva - virtualAddress;
+                if (delta < span && delta < rawSize)
+                {
+                    ulong offset = (ulong)rawPtr + delta;
+                    if (offset < (ulong)peBytes.Length)
+                    {
+                        fileOffset = (int)offset;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
     }
 
     private static bool ShouldUnmapVirtualSections(ReadOnlySpan<byte> data, NtHeaderLayout layout)
@@ -419,14 +842,16 @@ internal static class PeMemoryUnmapper
         uint sizeOfHeaders = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(optOff + 60, 4));
 
         bool isDotNet = false;
+        uint comRva = 0u;
+        uint comSize = 0u;
         if (dataDirCountOff + 4 <= optOff + optSize)
         {
             uint numDirs = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(dataDirCountOff, 4));
             int comDirOff = dataDirsOff + (ComDescriptorDirectoryIndex * 8);
             if (numDirs > ComDescriptorDirectoryIndex && comDirOff + 8 <= optOff + optSize)
             {
-                uint comRva = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(comDirOff, 4));
-                uint comSize = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(comDirOff + 4, 4));
+                comRva = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(comDirOff, 4));
+                comSize = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(comDirOff + 4, 4));
                 isDotNet = comRva != 0u && comSize != 0u;
             }
         }
@@ -435,6 +860,8 @@ internal static class PeMemoryUnmapper
             LfaNew: lfanew,
             Is64Bit: is64,
             IsDotNet: isDotNet,
+            ComDirectoryRva: comRva,
+            ComDirectorySize: comSize,
             SectionCount: sectionCount,
             OptionalHeaderSize: optSize,
             OptionalHeaderOffset: optOff,

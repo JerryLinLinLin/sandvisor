@@ -36,6 +36,7 @@ enum {
   kSvIcBitmapWindowBytes = 32768u,
   kSvIcMaxPendingStubs = 128u,
   kSvIcDedupSlots = 64u,
+  kSvIcClrJitAllocSlots = 32u,
   kSvIcMaxValidSsn = 0x2000u,
 };
 
@@ -128,6 +129,10 @@ static volatile uint64_t g_ic_spoof_dedup[kSvIcDedupSlots];
 static volatile uint32_t g_ic_spoof_dedup_cursor = 0u;
 static volatile uint64_t g_ic_late_inflight_tids[kSvIcDedupSlots];
 static volatile uint32_t g_ic_late_inflight_cursor = 0u;
+static volatile uint64_t g_ic_clr_jit_alloc_bases[kSvIcClrJitAllocSlots];
+static volatile uint32_t g_ic_clr_jit_alloc_cursor = 0u;
+static volatile uint32_t g_ic_clr_jit_alloc_count = 0u;
+static volatile uint32_t g_ic_clr_jit_write_lock = 0u;
 
 // ---------------------------------------------------------------------------
 // Lock & Range Cache Helpers
@@ -494,6 +499,104 @@ static bool HasLegitimatePrecedingCall(_In_ uint64_t caller_rip) {
   return false;
 }
 
+static bool IsRegisteredClrJitAllocBase(_In_ uint64_t alloc_base) {
+  if (alloc_base == 0u || SvAtomicLoadU32(&g_ic_clr_jit_alloc_count) == 0u) {
+    return false;
+  }
+  for (uint32_t i = 0u; i < kSvIcClrJitAllocSlots; ++i) {
+    if (SvAtomicLoadU64(&g_ic_clr_jit_alloc_bases[i]) == alloc_base) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Rejects direct CALL instructions (`E8 rel32` or `FF 15 disp32` / `REX + FF 15 disp32`) whose
+// target resolves directly to the mid-stub `syscall; ret` gadget (`r10_rip - 2`) rather than
+// the syscall stub entry point.
+static bool IsDirectCallToMidStubGadget(_In_ uint64_t caller_rip, _In_ uint64_t r10_rip) {
+  if (caller_rip < 0x10008ULL || r10_rip < 0x10008ULL) {
+    return false;
+  }
+  const uint64_t gadget_va = r10_rip - 2u;
+  uint8_t b[7] = {0};
+  if (!SvSafeCopyBytes(b, (const void*)(uintptr_t)(caller_rip - 7u), sizeof(b))) {
+    return false;
+  }
+
+  // -5: E8 rel32 (`call rel32`)
+  if (b[2] == 0xE8u) {
+    int32_t rel32 = 0;
+    memcpy(&rel32, b + 3, sizeof(rel32));
+    const uint64_t target = (uint64_t)((int64_t)caller_rip + (int64_t)rel32);
+    if (target == gadget_va) {
+      return true;
+    }
+  }
+
+  // -6: FF 15 disp32 (`call [rip + disp32]`) or -7: REX + FF 15 disp32
+  if (b[1] == 0xFFu && b[2] == 0x15u) {
+    int32_t disp32 = 0;
+    memcpy(&disp32, b + 3, sizeof(disp32));
+    const uint64_t ptr_va = (uint64_t)((int64_t)caller_rip + (int64_t)disp32);
+    uint64_t target = 0u;
+    if (ptr_va >= 0x10000ULL && SvSafeReadU64((const void*)(uintptr_t)ptr_va, &target) &&
+        target == gadget_va) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Detects raw indirect-syscall stub setup (`mov r10, rcx` via `4C 8B D1` or `49 89 CA` AND
+// `mov eax, ssn` via `B8 xx xx 00 00`, excluding REX.W `48..4F B8 imm64`) in EITHER order
+// immediately preceding a CALL inside a CLR JIT CodeHeap (catches JIT-stomping and SysWhispers3 /
+// Hell's Hall style inline indirect-syscall stubs planted in managed heaps).
+static bool HasRawSyscallSetupBeforeCall(_In_ uint64_t caller_rip) {
+  if (caller_rip < 0x10008ULL) {
+    return false;
+  }
+  const uint64_t page_off = caller_rip & 0xFFFu;
+  size_t lookback = 32u;
+  if (page_off < lookback) {
+    lookback = (size_t)page_off;
+  }
+  if (lookback < 10u) {
+    return false;
+  }
+
+  uint8_t buf[32] = {0};
+  if (!SvSafeCopyBytes(buf, (const void*)(uintptr_t)(caller_rip - (uint64_t)lookback), lookback)) {
+    return false;
+  }
+
+  bool saw_mov_r10_rcx = false;
+  bool saw_mov_eax_ssn = false;
+  for (size_t i = 0u; i + 3u <= lookback; ++i) {
+    if (!saw_mov_r10_rcx &&
+        ((buf[i] == 0x4Cu && buf[i + 1u] == 0x8Bu && buf[i + 2u] == 0xD1u) ||
+         (buf[i] == 0x49u && buf[i + 1u] == 0x89u && buf[i + 2u] == 0xCAu))) {
+      saw_mov_r10_rcx = true;
+    }
+    if (!saw_mov_eax_ssn && i + 5u <= lookback && buf[i] == 0xB8u && buf[i + 3u] == 0x00u &&
+        buf[i + 4u] == 0x00u) {
+      // Reject REX.W `mov rax, imm64` (`48..4F B8 ...`) so 64-bit pointer loads near a 4 GiB
+      // boundary never false-positive as `mov eax, ssn`.
+      if (i == 0u || (buf[i - 1u] & 0xF8u) != 0x48u) {
+        uint32_t ssn = 0u;
+        memcpy(&ssn, buf + i + 1u, sizeof(ssn));
+        if (ssn < kSvIcMaxValidSsn) {
+          saw_mov_eax_ssn = true;
+        }
+      }
+    }
+    if (saw_mov_r10_rcx && saw_mov_eax_ssn) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // Isolated No-Inline Telemetry Emitters (Keep Slow-Path Stack Frame < 2 KiB)
 // ---------------------------------------------------------------------------
@@ -675,6 +778,28 @@ __declspec(noinline) static void SvOnSyscallIcSlowPath(_In_ uint64_t r10_rip,
     }
 
     if (mbi.Type == MEM_PRIVATE || mbi.Type == MEM_MAPPED) {
+      // Verified CLR JIT / P/Invoke stub AllocationBase: still enforce 3 anti-evasion invariants
+      // so JIT-stomped indirect syscalls and spoofed return frames inside a managed heap are
+      // still caught while legitimate .NET P/Invokes to unhooked syscalls do not false-positive.
+      if (mbi.AllocationBase != NULL &&
+          IsRegisteredClrJitAllocBase((uint64_t)(uintptr_t)mbi.AllocationBase)) {
+        if (!HasLegitimatePrecedingCall(caller_rip)) {
+          const uint64_t dedup_key = (caller_rip >> 12) ^ ((r10_rip & 0xFFFFULL) << 40);
+          if (DedupKeyOnce(g_ic_spoof_dedup, &g_ic_spoof_dedup_cursor, dedup_key)) {
+            SvCallerInfo caller = {0};
+            SvClassifyCallerAddressNoWalk((const void*)(uintptr_t)caller_rip, &caller);
+            const uint32_t ssn = ExtractNtdllStubSsn(r10_rip);
+            EmitIndirectSyscallTelemetry(r10_rip, caller_rip, rax_status, ssn, &caller,
+                                         kSvSignalCallStackSpoofedSyscall, 95u);
+          }
+          return;
+        }
+        if (!IsDirectCallToMidStubGadget(caller_rip, r10_rip) &&
+            !HasRawSyscallSetupBeforeCall(caller_rip)) {
+          return;
+        }
+      }
+
       const uint64_t dedup_key = (caller_rip >> 12) ^ ((r10_rip & 0xFFFFULL) << 40);
       if (!DedupKeyOnce(g_ic_indirect_dedup, &g_ic_indirect_dedup_cursor, dedup_key)) {
         return;
@@ -769,6 +894,76 @@ _Use_decl_annotations_ void SvSyscallIcSetSelfModule(PVOID module_base, size_t i
 
 _Use_decl_annotations_ void SvSyscallIcSetLateAttachMode(bool late_attach) {
   SvAtomicStoreU32(&g_ic_late_attach, late_attach ? 1u : 0u);
+}
+
+bool SvSyscallIcIsEnabled(void) {
+  return SvAtomicLoadU32(&g_ic_enabled) != 0u;
+}
+
+bool SvSyscallIcHasClrJitAllocBases(void) {
+  return SvAtomicLoadU32(&g_ic_clr_jit_alloc_count) != 0u;
+}
+
+// Maintains strict invariant `g_ic_clr_jit_alloc_count >= live_nonzero_slots` under a leaf
+// writer lock so lock-free IC readers (`IsRegisteredClrJitAllocBase`) never observe transient
+// zero counts or missed revocations, and concurrent inserts never allocate duplicate slots.
+_Use_decl_annotations_ void SvSyscallIcRegisterClrJitAllocBase(const void* alloc_base) {
+  const uint64_t base_va = (uint64_t)(uintptr_t)alloc_base;
+  if (base_va < 0x10000ULL) {
+    return;
+  }
+
+  while (SvAtomicCompareExchangeU32(&g_ic_clr_jit_write_lock, 1u, 0u) != 0u) {
+    SvCpuRelax();
+  }
+
+  uint32_t empty_idx = kSvIcClrJitAllocSlots;
+  bool exists = false;
+  for (uint32_t i = 0u; i < kSvIcClrJitAllocSlots; ++i) {
+    const uint64_t cur = SvAtomicLoadU64(&g_ic_clr_jit_alloc_bases[i]);
+    if (cur == base_va) {
+      exists = true;
+      break;
+    }
+    if (empty_idx == kSvIcClrJitAllocSlots && cur == 0u) {
+      empty_idx = i;
+    }
+  }
+
+  if (!exists) {
+    if (empty_idx < kSvIcClrJitAllocSlots) {
+      (void)SvAtomicIncrementU32(&g_ic_clr_jit_alloc_count);
+      SvAtomicMemoryBarrier();
+      SvAtomicStoreU64(&g_ic_clr_jit_alloc_bases[empty_idx], base_va);
+    } else {
+      const uint32_t slot =
+          (SvAtomicIncrementU32(&g_ic_clr_jit_alloc_cursor) - 1u) & (kSvIcClrJitAllocSlots - 1u);
+      SvAtomicStoreU64(&g_ic_clr_jit_alloc_bases[slot], base_va);
+    }
+  }
+
+  SvAtomicStoreU32(&g_ic_clr_jit_write_lock, 0u);
+}
+
+_Use_decl_annotations_ void SvSyscallIcRevokeClrJitAllocBase(const void* alloc_base) {
+  const uint64_t base_va = (uint64_t)(uintptr_t)alloc_base;
+  if (base_va < 0x10000ULL || SvAtomicLoadU32(&g_ic_clr_jit_alloc_count) == 0u) {
+    return;
+  }
+
+  while (SvAtomicCompareExchangeU32(&g_ic_clr_jit_write_lock, 1u, 0u) != 0u) {
+    SvCpuRelax();
+  }
+
+  for (uint32_t i = 0u; i < kSvIcClrJitAllocSlots; ++i) {
+    if (SvAtomicLoadU64(&g_ic_clr_jit_alloc_bases[i]) == base_va) {
+      SvAtomicStoreU64(&g_ic_clr_jit_alloc_bases[i], 0u);
+      SvAtomicMemoryBarrier();
+      (void)SvAtomicDecrementU32(&g_ic_clr_jit_alloc_count);
+    }
+  }
+
+  SvAtomicStoreU32(&g_ic_clr_jit_write_lock, 0u);
 }
 
 _Use_decl_annotations_ void SvSyscallIcRegisterHookedNtdllStub(const void* target_addr) {
@@ -1086,6 +1281,22 @@ _Use_decl_annotations_ void SvSyscallIcSetSelfModule(PVOID module_base, size_t i
 
 _Use_decl_annotations_ void SvSyscallIcSetLateAttachMode(bool late_attach) {
   (void)late_attach;
+}
+
+bool SvSyscallIcIsEnabled(void) {
+  return false;
+}
+
+bool SvSyscallIcHasClrJitAllocBases(void) {
+  return false;
+}
+
+_Use_decl_annotations_ void SvSyscallIcRegisterClrJitAllocBase(const void* alloc_base) {
+  (void)alloc_base;
+}
+
+_Use_decl_annotations_ void SvSyscallIcRevokeClrJitAllocBase(const void* alloc_base) {
+  (void)alloc_base;
 }
 
 _Use_decl_annotations_ void SvSyscallIcRegisterHookedNtdllStub(const void* target_addr) {

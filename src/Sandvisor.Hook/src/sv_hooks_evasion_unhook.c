@@ -34,7 +34,8 @@ enum {
 
 static volatile uint32_t g_last_reported_tampered_hooks = 0u;
 static volatile uint32_t g_etw_tamper_mask = 0u;
-static volatile uint32_t g_amsi_tamper_reported = 0u;
+static volatile uint32_t g_amsi_tamper_mask = 0u;
+static volatile uint32_t g_hwbp_reported_mask = 0u;
 
 static bool MarkBitOnce(_Inout_ volatile uint32_t* mask_ptr, _In_ uint32_t bit) {
   for (;;) {
@@ -145,35 +146,33 @@ _Use_decl_annotations_ void SvVerifyHookIntegrity(const SvCallerInfo* caller, bo
     }
   }
 
-  // 3. Verify amsi!AmsiScanBuffer committed prologue when amsi.dll is loaded.
-  SvIntegrityGuardSlot amsi_slot = {0};
-  if (SvModuleGetAmsiGuardSlot(&amsi_slot) && amsi_slot.valid && amsi_slot.addr != NULL) {
-    uint8_t live_amsi[8] = {0};
-    if (SvSafeCopyBytes(live_amsi, amsi_slot.addr, sizeof(live_amsi))) {
-      if (memcmp(live_amsi, amsi_slot.orig_bytes, sizeof(live_amsi)) != 0) {
-        SvIntegrityGuardSlot recheck = {0};
-        if (SvModuleGetAmsiGuardSlot(&recheck) && recheck.valid &&
-            recheck.generation == amsi_slot.generation) {
-          if (force || SvAtomicCompareExchangeU32(&g_amsi_tamper_reported, 1u, 0u) == 0u) {
+  // 3. Verify all 4 amsi.dll export 32-byte snapshots when amsi.dll is loaded.
+  SvAmsiGuardSnapshot amsi_snap;
+  if (SvModuleGetAmsiGuardSnapshot(&amsi_snap) && amsi_snap.slot_count > 0u) {
+    const uint32_t limit = (amsi_snap.slot_count <= kSvMaxAmsiGuardSlots) ? amsi_snap.slot_count
+                                                                          : kSvMaxAmsiGuardSlots;
+    for (uint32_t i = 0u; i < limit; ++i) {
+      const SvIntegrityGuardSlot* aslot = &amsi_snap.slots[i];
+      if (!aslot->valid || aslot->addr == NULL || aslot->snap_len < 8u ||
+          aslot->snap_len > kSvMaxGuardSnapBytes) {
+        continue;
+      }
+      uint8_t live_amsi[kSvMaxGuardSnapBytes] = {0};
+      const bool read_ok = SvSafeCopyBytes(live_amsi, aslot->addr, aslot->snap_len);
+      const bool tampered_amsi =
+          !read_ok || (memcmp(live_amsi, aslot->orig_bytes, aslot->snap_len) != 0);
+      if (tampered_amsi) {
+        SvAmsiGuardSnapshot recheck;
+        if (SvModuleGetAmsiGuardSnapshot(&recheck) && recheck.generation == amsi_snap.generation) {
+          const uint32_t bit = 1u << i;
+          if (force || MarkBitOnce(&g_amsi_tamper_mask, bit)) {
             SvRingIncrementUnhookDetected();
-            const char* name = (amsi_slot.name != NULL) ? amsi_slot.name : "amsi!AmsiScanBuffer";
+            const char* name = (aslot->name != NULL) ? aslot->name : "amsi!AmsiScanBuffer";
             const uint16_t nlen = (uint16_t)SvAsciiLen(name, 48u);
             (void)SvRingPublishSecuritySignal(kSvSignalAmsiTampered, kSvSeverityCritical, 96u,
                                               caller->trust_tier, caller->caller_rva,
-                                              (uint64_t)live_amsi[0], name, nlen);
+                                              read_ok ? (uint64_t)live_amsi[0] : 0u, name, nlen);
           }
-        }
-      }
-    } else {
-      // Ignore transient SEH read failure if amsi.dll was concurrently unloaded or reloaded.
-      SvIntegrityGuardSlot recheck = {0};
-      if (SvModuleGetAmsiGuardSlot(&recheck) && recheck.valid &&
-          recheck.generation == amsi_slot.generation) {
-        if (force || SvAtomicCompareExchangeU32(&g_amsi_tamper_reported, 1u, 0u) == 0u) {
-          SvRingIncrementUnhookDetected();
-          (void)SvRingPublishSecuritySignal(kSvSignalAmsiTampered, kSvSeverityCritical, 96u,
-                                            caller->trust_tier, caller->caller_rva, 0u,
-                                            "amsi!AmsiScanBuffer", 19u);
         }
       }
     }
@@ -181,6 +180,161 @@ _Use_decl_annotations_ void SvVerifyHookIntegrity(const SvCallerInfo* caller, bo
 
   // 4. Verify x64 ProcessInstrumentationCallback watchdog (0F 05 probe).
   SvSyscallIcVerifyWatchdog(caller);
+}
+
+bool SvMarkAmsiProtectTamperOnce(void) {
+  return MarkBitOnce(&g_amsi_tamper_mask, 0x10u);
+}
+
+// Inspects CONTEXT debug registers (Dr0..Dr3 + Dr7) for patchless HWBP/VEH bypasses targeting
+// ntdll ETW exports, amsi.dll, or our own hook image / trampoline slabs.
+// Uses strict `== CONTEXT_DEBUG_REGISTERS` (NOT `& != 0`!) because CONTEXT_DEBUG_REGISTERS
+// includes the architecture bitmask (CONTEXT_AMD64 / CONTEXT_i386).
+__declspec(noinline) static void ReportContextHwbpHit(_In_ const void* ret_addr,
+                                                      _In_ uint32_t dedup_bit,
+                                                      _In_ SvSignalCode signal_code,
+                                                      _In_ uint16_t score, _In_ uint64_t dr_va,
+                                                      _In_z_ const char* tag) {
+  if (!MarkBitOnce(&g_hwbp_reported_mask, dedup_bit)) {
+    return;
+  }
+  SvRingIncrementUnhookDetected();
+  SvCallerInfo caller = {0};
+  SvClassifyCallerAddress(ret_addr, &caller);
+  const uint16_t tag_len = (uint16_t)SvAsciiLen(tag, 48u);
+  (void)SvRingPublishSecuritySignal(signal_code, kSvSeverityCritical, score, caller.trust_tier,
+                                    caller.caller_rva, dr_va, tag, tag_len);
+}
+
+_Use_decl_annotations_ void SvCheckContextHwbpTamper(const CONTEXT* context, bool is_self_proc,
+                                                     const void* ret_addr) {
+  if (context == NULL || !SvRingIsActive()) {
+    return;
+  }
+
+  uint32_t ctx_flags = 0u;
+  if (!SvSafeReadU32(&context->ContextFlags, &ctx_flags) ||
+      ((ctx_flags & (uint32_t)CONTEXT_DEBUG_REGISTERS) != (uint32_t)CONTEXT_DEBUG_REGISTERS)) {
+    return;
+  }
+
+  uint64_t dr7 = 0u;
+#if defined(_M_AMD64)
+  if (!SvSafeReadU64(&context->Dr7, &dr7)) {
+    return;
+  }
+#else
+  uint32_t dr7_32 = 0u;
+  if (!SvSafeReadU32(&context->Dr7, &dr7_32)) {
+    return;
+  }
+  dr7 = (uint64_t)dr7_32;
+#endif
+  if ((dr7 & 0xFFULL) == 0ULL) {
+    return;
+  }
+
+  uint64_t dr_vals[4] = {0u, 0u, 0u, 0u};
+#if defined(_M_AMD64)
+  const void* const dr_ptrs[4] = {&context->Dr0, &context->Dr1, &context->Dr2, &context->Dr3};
+  for (uint32_t i = 0u; i < 4u; ++i) {
+    if ((dr7 & (0x3ULL << (i * 2u))) != 0ULL) {
+      (void)SvSafeReadU64(dr_ptrs[i], &dr_vals[i]);
+    }
+  }
+#else
+  const void* const dr_ptrs[4] = {&context->Dr0, &context->Dr1, &context->Dr2, &context->Dr3};
+  for (uint32_t i = 0u; i < 4u; ++i) {
+    if ((dr7 & (0x3ULL << (i * 2u))) != 0ULL) {
+      uint32_t v32 = 0u;
+      if (SvSafeReadU32(dr_ptrs[i], &v32)) {
+        dr_vals[i] = (uint64_t)v32;
+      }
+    }
+  }
+#endif
+
+  const SvIntegrityGuardSlot* etw_slots = NULL;
+  uint32_t etw_count = 0u;
+  SvModuleGetEtwGuardSlots(&etw_slots, &etw_count);
+  if (etw_count > kSvMaxEtwGuardSlots) {
+    etw_count = kSvMaxEtwGuardSlots;
+  }
+
+  SvAmsiGuardSnapshot amsi_snap;
+  const bool have_amsi = SvModuleGetAmsiGuardSnapshot(&amsi_snap);
+
+  uintptr_t self_start = 0u;
+  uintptr_t self_end = 0u;
+  if (is_self_proc) {
+    SvModuleHooksGetSelfRange(&self_start, &self_end);
+  }
+
+  for (uint32_t i = 0u; i < 4u; ++i) {
+    const uint64_t dr_va = dr_vals[i];
+    if (dr_va < 0x10000ULL) {
+      continue;
+    }
+
+    // 1. Check ntdll ETW export spans (NtTraceEvent=32B, EtwEventWrite*=128B).
+    bool matched = false;
+    if (etw_slots != NULL) {
+      for (uint32_t e = 0u; e < etw_count; ++e) {
+        if (!etw_slots[e].valid || etw_slots[e].addr == NULL) {
+          continue;
+        }
+        const uint64_t fn_start = (uint64_t)(uintptr_t)etw_slots[e].addr;
+        const uint64_t span = (etw_slots[e].span_bytes > 0u) ? (uint64_t)etw_slots[e].span_bytes
+                                                             : 32ULL;
+        if (dr_va >= fn_start && (dr_va - fn_start) < span) {
+          const char* nm = (etw_slots[e].name != NULL) ? etw_slots[e].name : "ntdll!EtwEventWrite";
+          ReportContextHwbpHit(ret_addr, 1u << e, kSvSignalEtwEventWritePatched, 95u, dr_va, nm);
+          matched = true;
+          break;
+        }
+      }
+    }
+    if (matched) {
+      continue;
+    }
+
+    // 2. Check amsi.dll specific guard slots first, then full loaded amsi.dll image range.
+    if (have_amsi) {
+      for (uint32_t a = 0u; a < amsi_snap.slot_count && a < kSvMaxAmsiGuardSlots; ++a) {
+        const SvIntegrityGuardSlot* aslot = &amsi_snap.slots[a];
+        if (!aslot->valid || aslot->addr == NULL) {
+          continue;
+        }
+        const uint64_t fn_start = (uint64_t)(uintptr_t)aslot->addr;
+        const uint64_t span = (aslot->span_bytes > 0u) ? (uint64_t)aslot->span_bytes : 64ULL;
+        if (dr_va >= fn_start && (dr_va - fn_start) < span) {
+          const char* nm = (aslot->name != NULL) ? aslot->name : "amsi!AmsiScanBuffer";
+          ReportContextHwbpHit(ret_addr, 1u << (8u + a), kSvSignalAmsiTampered, 96u, dr_va, nm);
+          matched = true;
+          break;
+        }
+      }
+      if (!matched && amsi_snap.amsi_base != 0u && amsi_snap.amsi_end > amsi_snap.amsi_base &&
+          dr_va >= (uint64_t)amsi_snap.amsi_base && dr_va < (uint64_t)amsi_snap.amsi_end) {
+        ReportContextHwbpHit(ret_addr, 1u << 12u, kSvSignalAmsiTampered, 96u, dr_va, "amsi.dll");
+        matched = true;
+      }
+    }
+    if (matched) {
+      continue;
+    }
+
+    // 3. Check self module image & trampoline slabs strictly when targeting the current process.
+    if (is_self_proc) {
+      const bool in_self =
+          (self_start != 0u && self_end > self_start && dr_va >= (uint64_t)self_start &&
+           dr_va < (uint64_t)self_end);
+      if (in_self || SvTrampolineOverlapsAnySlab((uintptr_t)dr_va, 0u)) {
+        ReportContextHwbpHit(ret_addr, 1u << 16u, kSvSignalHookTamperedOrUnhooked, 96u, dr_va,
+                             "hwbp:guard");
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -325,6 +479,12 @@ typedef NTSTATUS(NTAPI* SvNtQueryObjectFn)(_In_opt_ HANDLE handle, _In_ ULONG in
 
 typedef NTSTATUS(NTAPI* SvRtlGetVersionFn)(_Inout_ PRTL_OSVERSIONINFOW version_info);
 
+typedef NTSTATUS(NTAPI* SvRtlSetEnvironmentVarFn)(_Inout_opt_ PWSTR* environment,
+                                                  _In_reads_(name_length) PCWSTR name,
+                                                  _In_ SIZE_T name_length,
+                                                  _In_reads_opt_(value_length) PCWSTR value,
+                                                  _In_ SIZE_T value_length);
+
 typedef PVOID(WINAPI* SvSetupDiGetClassDevsWFn)(_In_opt_ const GUID* class_guid,
                                                 _In_opt_ PCWSTR enumerator,
                                                 _In_opt_ HWND hwnd_parent, _In_ DWORD flags);
@@ -367,6 +527,7 @@ static void* g_orig_nt_delay_exec = NULL;
 static void* g_orig_nt_query_license_value = NULL;
 static void* g_orig_nt_query_object = NULL;
 static void* g_orig_rtl_get_version = NULL;
+static void* g_orig_rtl_set_env_var = NULL;
 static void* g_orig_get_sys_firmware_table = NULL;
 static void* g_orig_is_debugger_present = NULL;
 static void* g_orig_check_remote_debugger = NULL;
@@ -1634,6 +1795,219 @@ static NTSTATUS NTAPI HookRtlGetVersion(_Inout_ PRTL_OSVERSIONINFOW version_info
   return status;
 }
 
+static bool IsDotNetEtwTamperEnvName(_In_reads_(len) const char* name, _In_ size_t len) {
+  return SvAsciiEqualsIgnoreCase(name, len, "COMPlus_ETWEnabled", 18u) ||
+         SvAsciiEqualsIgnoreCase(name, len, "DOTNET_ETWEnabled", 17u) ||
+         SvAsciiEqualsIgnoreCase(name, len, "DOTNET_EnableDiagnostics", 24u) ||
+         SvAsciiEqualsIgnoreCase(name, len, "COMPlus_EnableDiagnostics", 25u);
+}
+
+// Streams an arbitrarily long counted UTF-16 value (up to Windows' 32,767-WCHAR environment
+// variable limit in 64-WCHAR stack chunks) to match whitespace/quote-trimmed "0" / "00..." /
+// "0x0..." / "false" without failing open on values padded past 64 or 4096 characters.
+_Success_(return) __declspec(noinline) static bool IsWideDotNetEtwDisableValue(
+    _In_reads_(value_length) PCWSTR value, _In_ SIZE_T value_length,
+    _Out_writes_to_(preview_cap, *out_preview_len) char* preview_utf8, _In_ size_t preview_cap,
+    _Out_ size_t* out_preview_len) {
+  *out_preview_len = 0u;
+  if (preview_cap > 0u) {
+    preview_utf8[0] = '\0';
+  }
+  if (value == NULL || value_length == 0u || value_length > 32768u || preview_cap < 2u) {
+    return false;
+  }
+
+  enum {
+    kValStateLeading = 0u,
+    kValStateAfterLeadingZero = 1u,
+    kValStateHexNeedZero = 2u,
+    kValStateZeros = 3u,
+    kValStateFalse = 4u,
+    kValStateTrailing = 5u,
+    kValStateTrailingNul = 6u,
+  };
+  static const char kFalseWord[5] = {'f', 'a', 'l', 's', 'e'};
+
+  uint32_t state = kValStateLeading;
+  size_t false_idx = 0u;
+  bool matched = false;
+  size_t plen = 0u;
+  const size_t total = (size_t)value_length;
+
+  for (size_t offset = 0u; offset < total; offset += 64u) {
+    const size_t chunk_chars = ((total - offset) < 64u) ? (total - offset) : 64u;
+    uint16_t wide_chunk[64] = {0};
+    if (!SvSafeCopyBytes(wide_chunk, value + offset, chunk_chars * sizeof(uint16_t))) {
+      return false;
+    }
+
+    for (size_t i = 0u; i < chunk_chars; ++i) {
+      const uint16_t wc = wide_chunk[i];
+      if (wc == 0u) {
+        state = kValStateTrailingNul;
+        continue;
+      }
+      if (wc > 0x7Fu) {
+        return false;
+      }
+      const char ch = (char)wc;
+      const bool is_trim = (ch == ' ' || ch == '\t' || ch == '"' || ch == '\'');
+
+      if (state == kValStateTrailingNul) {
+        return false;
+      }
+      if (!is_trim && plen + 1u < preview_cap) {
+        preview_utf8[plen++] = ch;
+      }
+
+      if (state == kValStateLeading) {
+        if (is_trim) {
+          continue;
+        }
+        if (ch == '0') {
+          state = kValStateAfterLeadingZero;
+          matched = true;
+        } else if (ch == 'f' || ch == 'F') {
+          state = kValStateFalse;
+          false_idx = 1u;
+          matched = false;
+        } else {
+          return false;
+        }
+      } else if (state == kValStateAfterLeadingZero) {
+        if (ch == 'x' || ch == 'X') {
+          state = kValStateHexNeedZero;
+          matched = false;
+        } else if (ch == '0') {
+          state = kValStateZeros;
+          matched = true;
+        } else if (is_trim) {
+          state = kValStateTrailing;
+        } else {
+          return false;
+        }
+      } else if (state == kValStateHexNeedZero) {
+        if (ch == '0') {
+          state = kValStateZeros;
+          matched = true;
+        } else {
+          return false;
+        }
+      } else if (state == kValStateZeros) {
+        if (ch == '0') {
+          continue;
+        }
+        if (is_trim) {
+          state = kValStateTrailing;
+        } else {
+          return false;
+        }
+      } else if (state == kValStateFalse) {
+        if (false_idx < 5u) {
+          const char lower = (ch >= 'A' && ch <= 'Z') ? (char)(ch + ('a' - 'A')) : ch;
+          if (lower != kFalseWord[false_idx]) {
+            return false;
+          }
+          ++false_idx;
+          if (false_idx == 5u) {
+            matched = true;
+          }
+        } else if (is_trim) {
+          state = kValStateTrailing;
+        } else {
+          return false;
+        }
+      } else {
+        // kValStateTrailing
+        if (!is_trim) {
+          return false;
+        }
+      }
+    }
+  }
+
+  if (!matched || plen == 0u) {
+    return false;
+  }
+  preview_utf8[plen] = '\0';
+  *out_preview_len = plen;
+  return true;
+}
+
+__declspec(noinline) static void PublishDotNetEnvTamper(
+    _In_ const void* ret_addr, _In_ NTSTATUS status, _In_reads_(name_len) const char* name_utf8,
+    _In_ size_t name_len, _In_reads_(val_len) const char* val_utf8, _In_ size_t val_len) {
+  SvCallerInfo caller = {0};
+  SvClassifyCallerAddress(ret_addr, &caller);
+
+  SvTlvBuilder tlv;
+  SvTlvInit(&tlv);
+  (void)SvTlvAddUtf8(&tlv, 0u, name_utf8, name_len);
+  (void)SvTlvAddUtf8(&tlv, 1u, val_utf8, val_len);
+  SvHookPublishTlvWithCaller(kSvApiRtlSetEnvironmentVar, kSvApiCatAntiEvasion, 0u, (int32_t)status,
+                             &caller, 0u, &tlv);
+
+  char detail[80] = {0};
+  size_t dlen = (name_len <= 40u) ? name_len : 40u;
+  if (dlen > 0u) {
+    memcpy(detail, name_utf8, dlen);
+  }
+  if (dlen < sizeof(detail) - 1u) {
+    detail[dlen++] = '=';
+  }
+  const size_t vcap = sizeof(detail) - dlen;
+  const size_t vcopy = (val_len <= vcap) ? val_len : vcap;
+  if (vcopy > 0u) {
+    memcpy(detail + dlen, val_utf8, vcopy);
+    dlen += vcopy;
+  }
+  (void)SvRingPublishSecuritySignal(kSvSignalDotNetEtwTampered, kSvSeverityCritical, 92u,
+                                    caller.trust_tier, caller.caller_rva, 0u, detail,
+                                    (uint16_t)dlen);
+}
+
+// Single Pass-1 choke point for SetEnvironmentVariableW/A, _wputenv/_putenv, .NET
+// Environment.SetEnvironmentVariable, and direct ntdll!RtlSetEnvironmentVar calls.
+// Note: name_length and value_length are WCHAR character counts (not guaranteed NUL-terminated),
+// and SetEnvironmentVariableA enters from ntdll!RtlSetEnvironmentVariable (trust_tier == 0), so
+// .NET ETW tamper signaling is intentionally NOT gated on caller.trust_tier >= kSvCallerTrustApp.
+static NTSTATUS NTAPI HookRtlSetEnvironmentVar(_Inout_opt_ PWSTR* environment,
+                                               _In_reads_(name_length) PCWSTR name,
+                                               _In_ SIZE_T name_length,
+                                               _In_reads_opt_(value_length) PCWSTR value,
+                                               _In_ SIZE_T value_length) {
+  SvRtlSetEnvironmentVarFn orig = (SvRtlSetEnvironmentVarFn)g_orig_rtl_set_env_var;
+  const void* ret_addr = _ReturnAddress();
+  const NTSTATUS status = orig(environment, name, name_length, value, value_length);
+
+  uint32_t slot = 0u;
+  if (name != NULL && name_length > 0u && name_length <= 64u && value != NULL &&
+      value_length > 0u && SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    uint16_t name_wide[64] = {0};
+    if (SvSafeCopyBytes(name_wide, name, name_length * sizeof(uint16_t))) {
+      size_t nchars = (size_t)name_length;
+      while (nchars > 0u && name_wide[nchars - 1u] == 0u) {
+        --nchars;
+      }
+      if (nchars > 0u) {
+        char name_utf8[64] = {0};
+        const size_t nlen =
+            SvUtf16ToUtf8(name_wide, nchars, name_utf8, sizeof(name_utf8), NULL);
+        if (nlen > 0u && IsDotNetEtwTamperEnvName(name_utf8, nlen)) {
+          char val_utf8[64] = {0};
+          size_t vlen = 0u;
+          if (IsWideDotNetEtwDisableValue(value, value_length, val_utf8, sizeof(val_utf8),
+                                          &vlen)) {
+            PublishDotNetEnvTamper(ret_addr, status, name_utf8, nlen, val_utf8, vlen);
+          }
+        }
+      }
+    }
+    SvReentrancyLeave(slot);
+  }
+  return status;
+}
+
 static PVOID WINAPI HookSetupDiGetClassDevsW(_In_opt_ const GUID* class_guid,
                                              _In_opt_ PCWSTR enumerator, _In_opt_ HWND hwnd_parent,
                                              _In_ DWORD flags) {
@@ -1965,6 +2339,8 @@ static const SvHookSpec kSvEvasionNtdllSpecs[] = {
      false},
     {"RtlGetVersion", "ntdll!RtlGetVersion", (void*)HookRtlGetVersion, &g_orig_rtl_get_version,
      false},
+    {"RtlSetEnvironmentVar", "ntdll!RtlSetEnvironmentVar", (void*)HookRtlSetEnvironmentVar,
+     &g_orig_rtl_set_env_var, false},
 };
 
 static const SvHookSpec kSvEvasionKernelSpecs[] = {

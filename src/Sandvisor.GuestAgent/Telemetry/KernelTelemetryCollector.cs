@@ -1062,6 +1062,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     private static readonly string[] s_dotNetEtwTamperEnvNames =
     [
         "COMPlus_ETWEnabled",
+        "DOTNET_ETWEnabled",
         "DOTNET_EnableDiagnostics",
         "COMPlus_EnableDiagnostics",
     ];

@@ -13,10 +13,13 @@
 #include "sv_crt_runtime.h"
 #include "sv_module_hooks.h"
 #include "sv_ntapi.h"
+#include "sv_rate_limit.h"
 #include "sv_reentrancy.h"
 #include "sv_ring.h"
 #include "sv_seh.h"
+#include "sv_syscall_ic.h"
 #include "sv_tlv_encoder.h"
+#include "sv_trampoline.h"
 
 // Minimal CLR CORINFO_METHOD_INFO stable prefix (first 4 fields across .NET 4.8 and .NET 6-10).
 typedef struct SvCorInfoMethodPrefix {
@@ -56,11 +59,17 @@ enum {
   kSvAmsiCacheSize = 64u,
   kSvAmsiInlineDumpThreshold = 256u,
   kSvAmsiMaxStringMeasureChars = 1048576u,  // Up to 2 MiB UTF-16LE AMSI string scan
+  kSvClrJitSlots = 4u,
+  kSvClrCodeHeapCacheSlots = 8u,
   kSvClrJitImageMethodCap = 64u,
-  kSvDotNetPeCacheSize = 16u,
+  kSvDotNetPeCacheSize = 64u,
+  kSvDotNetMappedCacheSize = 4u,
+  kSvDotNetJitRateLimitSlot = 13u,
+  kSvDotNetJitRateCapPerWindow = 32u,
   kSvDotNetScanMaxPages = 1024u,  // Up to 4 MiB backward within allocation
   kSvDotNetSubPageMaxPages = 256u,
   kSvDotNetPeMaxSize = 64u * 1024u * 1024u,
+  kSvDotNetMaxSections = 96u,
   kSvComDynSlots = 8u,
   kSvVssDeleteSnapshotsVtblSlot = 39u,
   kSvWbemConnectServerVtblSlot = 3u,
@@ -68,6 +77,26 @@ enum {
   kSvWbemExecMethodVtblSlot = 24u,
   kSvActiveScriptParseTextVtblSlot = 5u,
 };
+
+typedef struct SvClrJitSlot {
+  void* module_base;
+  void* get_jit_export;
+  void* orig_get_jit;
+  void* orig_compile_method;
+  void* vtable_slot_addr;
+  uint8_t is_coreclr_x86;
+  uint8_t compile_hooked;
+  uint16_t reserved;
+  volatile uint32_t compile_hook_in_progress;
+  volatile uint32_t generation;
+} SvClrJitSlot;
+
+typedef struct SvClrCodeHeapRange {
+  volatile uint32_t seq;
+  uintptr_t alloc_base;
+  uintptr_t start;
+  uintptr_t end;
+} SvClrCodeHeapRange;
 
 typedef struct SvComDynSlot {
   void* target_fn;
@@ -86,12 +115,26 @@ typedef struct SvDotNetNegCacheEntry {
 
 _Static_assert((kSvDotNetPeCacheSize & (kSvDotNetPeCacheSize - 1u)) == 0u,
                "kSvDotNetPeCacheSize must be a power of two");
+_Static_assert((kSvDotNetMappedCacheSize & (kSvDotNetMappedCacheSize - 1u)) == 0u,
+               "kSvDotNetMappedCacheSize must be a power of two");
+_Static_assert((kSvClrCodeHeapCacheSlots & (kSvClrCodeHeapCacheSlots - 1u)) == 0u,
+               "kSvClrCodeHeapCacheSlots must be a power of two");
 
 static volatile uint64_t g_amsi_hashes[kSvAmsiCacheSize];
-static volatile uint32_t g_clrjit_vtable_hooked = 0u;
+static SvClrJitSlot g_clr_jit_slots[kSvClrJitSlots];
+static volatile uint32_t g_clr_jit_lock = 0u;
+static volatile uint32_t g_clrjit_active_hooks = 0u;
 static volatile uint32_t g_clrjit_image_log_count = 0u;
+static SvClrCodeHeapRange g_clr_code_heap_cache[kSvClrCodeHeapCacheSlots];
+static volatile uint32_t g_clr_code_heap_cursor = 0u;
+static volatile uint32_t g_clr_code_heap_lock = 0u;
+static volatile uint32_t g_clr_code_heap_count = 0u;
 static SvDotNetPeCacheEntry g_dotnet_pe_cache[kSvDotNetPeCacheSize];
 static SvDotNetNegCacheEntry g_dotnet_neg_cache[kSvDotNetPeCacheSize];
+static volatile uint64_t g_dotnet_mapped_cache[kSvDotNetMappedCacheSize];
+static volatile uint32_t g_dotnet_mapped_cache_cursor = 0u;
+static volatile uint32_t g_dotnet_mapped_cache_count = 0u;
+static volatile uint32_t g_dotnet_mapped_cache_lock = 0u;
 static uint32_t g_dotnet_pe_next_idx = 0u;
 static uint32_t g_dotnet_neg_next_idx = 0u;
 static volatile uint32_t g_dotnet_pe_lock = 0u;
@@ -99,16 +142,20 @@ static volatile uint32_t g_com_dyn_lock = 0u;
 static void* volatile g_fn_winrt_get_string_raw_buf = NULL;
 
 #if defined(_M_IX86)
-extern void __cdecl SvClrCompileMethodThiscallX86(void);
+extern void __cdecl SvClrCompileMethodThiscallSlot0X86(void);
+extern void __cdecl SvClrCompileMethodThiscallSlot1X86(void);
+extern void __cdecl SvClrCompileMethodThiscallSlot2X86(void);
+extern void __cdecl SvClrCompileMethodThiscallSlot3X86(void);
 extern int __stdcall SvCallThiscall5X86(_In_ void* fn, _In_ PVOID this_ptr, _In_ PVOID comp_hnd,
                                         _In_ PVOID method_info, _In_ unsigned int flags,
                                         _Out_opt_ uint8_t** entry_address,
                                         _Out_opt_ uint32_t* native_size_of_code);
-int __stdcall SvClrCompileMethodCoreClrX86(_In_ PVOID this_ptr, _In_ PVOID comp_hnd,
-                                           _In_ PVOID method_info, _In_ unsigned int flags,
-                                           _Out_opt_ uint8_t** entry_address,
-                                           _Out_opt_ uint32_t* native_size_of_code,
-                                           _In_ const void* ret_addr);
+int __stdcall SvClrCompileMethodCoreClrSlotX86(_In_ uint32_t slot_idx, _In_ PVOID this_ptr,
+                                               _In_ PVOID comp_hnd, _In_ PVOID method_info,
+                                               _In_ unsigned int flags,
+                                               _Out_opt_ uint8_t** entry_address,
+                                               _Out_opt_ uint32_t* native_size_of_code,
+                                               _In_ const void* ret_addr);
 #endif
 
 static SvComDynSlot g_vss_delete_slots[kSvComDynSlots];
@@ -170,6 +217,30 @@ typedef int(WINAPI* SvClrCompileMethodFn)(_In_ PVOID this_ptr, _In_ PVOID comp_h
                                           _In_ PVOID method_info, _In_ unsigned int flags,
                                           _Out_ uint8_t** entry_address,
                                           _Out_ uint32_t* native_size_of_code);
+
+typedef HRESULT(WINAPI* SvClrCreateInstanceFn)(_In_ const GUID* clsid, _In_ const GUID* riid,
+                                               _Out_ PVOID* pp_interface);
+
+typedef HRESULT(WINAPI* SvCorBindToRuntimeExFn)(_In_opt_ LPCWSTR version,
+                                                _In_opt_ LPCWSTR build_flavor,
+                                                _In_ DWORD startup_flags, _In_ const GUID* rclsid,
+                                                _In_ const GUID* riid, _Out_ PVOID* ppv);
+
+typedef int(WINAPI* SvCoreClrInitializeFn)(_In_opt_ const char* exe_path,
+                                           _In_opt_ const char* app_domain_friendly_name,
+                                           _In_ int property_count,
+                                           _In_reads_opt_(property_count) const char** prop_keys,
+                                           _In_reads_opt_(property_count) const char** prop_values,
+                                           _Out_ PVOID* host_handle, _Out_ uint32_t* domain_id);
+
+typedef int32_t(__cdecl* SvHostFxrInitForRuntimeConfigFn)(_In_opt_ LPCWSTR runtime_config_path,
+                                                          _In_opt_ const void* parameters,
+                                                          _Out_ PVOID* host_context_handle);
+
+typedef int32_t(__cdecl* SvHostFxrInitForCommandLineFn)(_In_ int argc,
+                                                        _In_reads_opt_(argc) const LPCWSTR* argv,
+                                                        _In_opt_ const void* parameters,
+                                                        _Out_ PVOID* host_context_handle);
 
 typedef HRESULT(WINAPI* SvCoCreateInstanceFn)(_In_ const GUID* rclsid, _In_opt_ PVOID unk_outer,
                                               _In_ DWORD cls_context, _In_ const GUID* riid,
@@ -255,8 +326,11 @@ typedef DWORD(WINAPI* SvWNetAddConnection2WFn)(_In_ SvNetResourceWPrefix* net_re
 
 static void* g_orig_amsi_scan_buffer = NULL;
 static void* g_orig_amsi_scan_string = NULL;
-static void* g_orig_clr_get_jit = NULL;
-static void* g_orig_clr_compile_method = NULL;
+static void* g_orig_clr_create_instance = NULL;
+static void* g_orig_cor_bind_to_runtime_ex = NULL;
+static void* g_orig_coreclr_initialize = NULL;
+static void* g_orig_hostfxr_init_config = NULL;
+static void* g_orig_hostfxr_init_cmdline = NULL;
 static void* g_orig_co_create_instance = NULL;
 static void* g_orig_co_create_instance_ex = NULL;
 static void* g_orig_co_get_object = NULL;
@@ -784,9 +858,136 @@ static bool QueryDotNetPageRegion(_In_ uintptr_t page_va,
   return IsDotNetScanRegionReadable(&sub_mbi);
 }
 
+static void LockClrJit(void) {
+  while (SvAtomicCompareExchangeU32(&g_clr_jit_lock, 1u, 0u) != 0u) {
+    SvCpuRelax();
+  }
+}
+
+static void UnlockClrJit(void) {
+  SvAtomicStoreU32(&g_clr_jit_lock, 0u);
+}
+
+static bool IsFileBackedMappedCached(_In_ uint64_t alloc_base) {
+  if (alloc_base == 0u || SvAtomicLoadU32(&g_dotnet_mapped_cache_count) == 0u) {
+    return false;
+  }
+  for (uint32_t i = 0u; i < kSvDotNetMappedCacheSize; ++i) {
+    if (SvAtomicLoadU64(&g_dotnet_mapped_cache[i]) == alloc_base) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void CacheFileBackedMappedAllocBase(_In_ uint64_t alloc_base) {
+  if (alloc_base < 0x10000ULL) {
+    return;
+  }
+  while (SvAtomicCompareExchangeU32(&g_dotnet_mapped_cache_lock, 1u, 0u) != 0u) {
+    SvCpuRelax();
+  }
+  uint32_t empty_idx = kSvDotNetMappedCacheSize;
+  bool exists = false;
+  for (uint32_t i = 0u; i < kSvDotNetMappedCacheSize; ++i) {
+    const uint64_t cur = SvAtomicLoadU64(&g_dotnet_mapped_cache[i]);
+    if (cur == alloc_base) {
+      exists = true;
+      break;
+    }
+    if (empty_idx == kSvDotNetMappedCacheSize && cur == 0u) {
+      empty_idx = i;
+    }
+  }
+  if (!exists) {
+    if (empty_idx < kSvDotNetMappedCacheSize) {
+      (void)SvAtomicIncrementU32(&g_dotnet_mapped_cache_count);
+      SvAtomicMemoryBarrier();
+      SvAtomicStoreU64(&g_dotnet_mapped_cache[empty_idx], alloc_base);
+    } else {
+      const uint32_t slot = (SvAtomicIncrementU32(&g_dotnet_mapped_cache_cursor) - 1u) &
+                            (kSvDotNetMappedCacheSize - 1u);
+      SvAtomicStoreU64(&g_dotnet_mapped_cache[slot], alloc_base);
+    }
+  }
+  SvAtomicStoreU32(&g_dotnet_mapped_cache_lock, 0u);
+}
+
+bool SvHooksDotNetHasMappedCache(void) {
+  return SvAtomicLoadU32(&g_dotnet_mapped_cache_count) != 0u;
+}
+
+_Use_decl_annotations_ void SvHooksDotNetInvalidateMappedCache(const void* alloc_base) {
+  const uint64_t base_va = (uint64_t)(uintptr_t)alloc_base;
+  if (base_va < 0x10000ULL || SvAtomicLoadU32(&g_dotnet_mapped_cache_count) == 0u) {
+    return;
+  }
+  while (SvAtomicCompareExchangeU32(&g_dotnet_mapped_cache_lock, 1u, 0u) != 0u) {
+    SvCpuRelax();
+  }
+  for (uint32_t i = 0u; i < kSvDotNetMappedCacheSize; ++i) {
+    if (SvAtomicLoadU64(&g_dotnet_mapped_cache[i]) == base_va) {
+      SvAtomicStoreU64(&g_dotnet_mapped_cache[i], 0u);
+      SvAtomicMemoryBarrier();
+      (void)SvAtomicDecrementU32(&g_dotnet_mapped_cache_count);
+    }
+  }
+  SvAtomicStoreU32(&g_dotnet_mapped_cache_lock, 0u);
+}
+
+// Distinguishes file-backed MEM_MAPPED views (such as uncompressed .NET single-file bundles
+// mapped from the main .exe) from anonymous pagefile-backed NtCreateSection mappings.
+// Uses a tiny 32-byte stack buffer: file-backed mappings return STATUS_SUCCESS or
+// STATUS_BUFFER_OVERFLOW (0x80000005), whereas anonymous sections return STATUS_FILE_INVALID.
+__declspec(noinline) static bool IsFileBackedMappedRegion(_In_ const void* addr,
+                                                          _In_opt_ const void* alloc_base) {
+  const uint64_t key = (uint64_t)(uintptr_t)alloc_base;
+  if (key != 0u && IsFileBackedMappedCached(key)) {
+    return true;
+  }
+  struct {
+    UNICODE_STRING name;
+    uint16_t chars[8];
+  } probe = {0};
+  SIZE_T ret_len = 0u;
+  const NTSTATUS st =
+      NtQueryVirtualMemory(SV_NT_CURRENT_PROCESS, (PVOID)addr, kSvMemoryMappedFilenameInformation,
+                           &probe, sizeof(probe), &ret_len);
+  const bool file_backed =
+      (NT_SUCCESS(st) && probe.name.Length > 0u) || (st == STATUS_BUFFER_OVERFLOW);
+  if (file_backed && key != 0u) {
+    CacheFileBackedMappedAllocBase(key);
+  }
+  return file_backed;
+}
+
+static bool HasNonZeroBytesBounded(_In_ uintptr_t va, _In_ uint32_t length) {
+  if (va < 0x10000ULL || length == 0u) {
+    return false;
+  }
+  uint8_t probe[128] = {0};
+  uint32_t checked = 0u;
+  const uint32_t cap = (length < 512u) ? length : 512u;
+  while (checked < cap) {
+    const uint32_t n = ((cap - checked) < (uint32_t)sizeof(probe)) ? (cap - checked)
+                                                                   : (uint32_t)sizeof(probe);
+    if (!SvSafeCopyBytes(probe, (const void*)(va + (uintptr_t)checked), n)) {
+      break;
+    }
+    for (uint32_t i = 0u; i < n; ++i) {
+      if (probe[i] != 0u) {
+        return true;
+      }
+    }
+    checked += n;
+  }
+  return false;
+}
+
 // Validates that cand points to a valid PE32 (AnyCPU/x86) or PE32+ (x64) .NET assembly
 // containing a non-zero COM descriptor (DataDirectory[14]) covering il_va, without ever
-// reading past readable_end into an unverified or PAGE_GUARD region.
+// reading past readable_end into an unverified or PAGE_GUARD region. Computes exact flat
+// file size vs SizeOfImage so small flat Assembly.Load(byte[]) payloads are not inflated.
 __declspec(noinline) _Success_(return) static bool TryValidateDotNetPeHeader(
     _In_ const void* cand, _In_ uintptr_t il_va, _In_ uintptr_t readable_end,
     _Out_ uint32_t* out_pe_size) {
@@ -823,8 +1024,21 @@ __declspec(noinline) _Success_(return) static bool TryValidateDotNetPeHeader(
     return false;
   }
 
+  const uint16_t machine = nt_head.file_header.Machine;
+  if (machine != IMAGE_FILE_MACHINE_I386 && machine != IMAGE_FILE_MACHINE_AMD64 &&
+      machine != IMAGE_FILE_MACHINE_ARM64) {
+    return false;
+  }
+  const uint16_t num_sections = nt_head.file_header.NumberOfSections;
+  const uint16_t opt_size = nt_head.file_header.SizeOfOptionalHeader;
+  if (num_sections > kSvDotNetMaxSections || opt_size < 96u) {
+    return false;
+  }
+
   uint32_t com_rva = 0u;
   uint32_t img_size = 0u;
+  uint32_t sec_dir_off = 0u;
+  uint32_t sec_dir_size = 0u;
 
   if (nt_head.opt_magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
     if ((readable_end - nt_va) < sizeof(IMAGE_NT_HEADERS32)) {
@@ -840,6 +1054,11 @@ __declspec(noinline) _Success_(return) static bool TryValidateDotNetPeHeader(
     com_rva =
         nt32.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR].VirtualAddress;
     img_size = nt32.OptionalHeader.SizeOfImage;
+    if (nt32.OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_SECURITY) {
+      sec_dir_off =
+          nt32.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY].VirtualAddress;
+      sec_dir_size = nt32.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY].Size;
+    }
   } else if (nt_head.opt_magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
     if ((readable_end - nt_va) < sizeof(IMAGE_NT_HEADERS64)) {
       return false;
@@ -854,6 +1073,11 @@ __declspec(noinline) _Success_(return) static bool TryValidateDotNetPeHeader(
     com_rva =
         nt64.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR].VirtualAddress;
     img_size = nt64.OptionalHeader.SizeOfImage;
+    if (nt64.OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_SECURITY) {
+      sec_dir_off =
+          nt64.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY].VirtualAddress;
+      sec_dir_size = nt64.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY].Size;
+    }
   } else {
     return false;
   }
@@ -861,15 +1085,74 @@ __declspec(noinline) _Success_(return) static bool TryValidateDotNetPeHeader(
   if (com_rva == 0u || img_size < 0x200u || img_size > kSvDotNetPeMaxSize) {
     return false;
   }
-  if ((il_va - cand_va) >= (uintptr_t)img_size) {
+
+  uint64_t eff_size = (uint64_t)img_size;
+  const uint64_t sec_table_rel =
+      (uint64_t)(uint32_t)dos.e_lfanew + 24ULL + (uint64_t)opt_size;
+  const uint64_t sec_table_end =
+      sec_table_rel + ((uint64_t)num_sections * (uint64_t)sizeof(IMAGE_SECTION_HEADER));
+
+  if (num_sections > 0u && sec_table_end <= (uint64_t)(readable_end - cand_va)) {
+    uint32_t first_sec_va = 0xFFFFFFFFu;
+    uint32_t first_sec_raw_ptr = 0u;
+    uint64_t max_raw_end = 0u;
+
+    for (uint16_t i = 0u; i < num_sections; ++i) {
+      IMAGE_SECTION_HEADER sec = {0};
+      const uintptr_t sec_va =
+          cand_va + (uintptr_t)sec_table_rel + ((uintptr_t)i * sizeof(IMAGE_SECTION_HEADER));
+      if (!SvSafeCopyBytes(&sec, (const void*)sec_va, sizeof(sec))) {
+        max_raw_end = 0u;
+        break;
+      }
+      if (sec.VirtualAddress > 0u && sec.VirtualAddress < first_sec_va) {
+        first_sec_va = sec.VirtualAddress;
+        first_sec_raw_ptr = sec.PointerToRawData;
+      }
+      const uint64_t raw_end = (uint64_t)sec.PointerToRawData + (uint64_t)sec.SizeOfRawData;
+      if (raw_end > max_raw_end) {
+        max_raw_end = raw_end;
+      }
+    }
+
+    if (max_raw_end >= 0x200ULL && max_raw_end <= (uint64_t)kSvDotNetPeMaxSize &&
+        first_sec_va != 0xFFFFFFFFu && (uint64_t)first_sec_raw_ptr >= sec_table_end &&
+        first_sec_raw_ptr < first_sec_va) {
+      const uintptr_t raw_probe_va = cand_va + (uintptr_t)first_sec_raw_ptr;
+      const uint32_t gap = first_sec_va - first_sec_raw_ptr;
+      if (raw_probe_va >= cand_va && raw_probe_va < readable_end) {
+        const uint64_t avail_gap = (uint64_t)(readable_end - raw_probe_va);
+        const uint32_t check_len = ((uint64_t)gap < avail_gap) ? gap : (uint32_t)avail_gap;
+        bool is_flat = HasNonZeroBytesBounded(raw_probe_va, check_len);
+        if (is_flat && sec_dir_off != 0u && sec_dir_size != 0u) {
+          const uint64_t sec_end = (uint64_t)sec_dir_off + (uint64_t)sec_dir_size;
+          if (sec_end > max_raw_end && sec_end <= (uint64_t)kSvDotNetPeMaxSize) {
+            max_raw_end = sec_end;
+          }
+        }
+        // Self-correction: if il_va lies past max_raw_end, the PE is virtually mapped.
+        if (is_flat && (uint64_t)(il_va - cand_va) >= max_raw_end) {
+          is_flat = false;
+        }
+        if (is_flat) {
+          eff_size = max_raw_end;
+        }
+      }
+    }
+  }
+
+  if (eff_size < 0x200ULL || eff_size > (uint64_t)kSvDotNetPeMaxSize) {
+    return false;
+  }
+  if ((uint64_t)(il_va - cand_va) >= eff_size) {
     return false;
   }
 
-  *out_pe_size = img_size;
+  *out_pe_size = (uint32_t)eff_size;
   return true;
 }
 
-// Leaf SEH helper scanning one committed page (8-byte steps) for 'MZ' header signatures.
+// Leaf SEH helper scanning one committed page (8-byte steps) backward for 'MZ' signatures.
 __declspec(noinline) static uint32_t ScanPageForMzOffsets(_In_opt_ const uint8_t* page_ptr,
                                                           _In_ uint32_t max_offset_inclusive,
                                                           _Out_writes_to_(16, return)
@@ -897,6 +1180,50 @@ __declspec(noinline) static uint32_t ScanPageForMzOffsets(_In_opt_ const uint8_t
   }
   (void)faulted;
   return found;
+}
+
+// Forward page scan from +0x00 up to min(4096-64, il_va - page) in 8-byte steps.
+// Catches > 512 KiB NT Heap virtual allocations (HEAP_VIRTUAL_ALLOC_ENTRY puts 'MZ' at
+// AllocationBase + 0x40 on x64 / + 0x20 on x86) in O(1) without backward 16-hit truncation.
+__declspec(noinline) _Success_(return) static bool TryScanPageForwardForDotNetPe(
+    _In_ uintptr_t page_va, _In_ uintptr_t il_va, _In_ uintptr_t readable_end,
+    _Out_ uintptr_t* out_base, _Out_ uint32_t* out_size) {
+  *out_base = 0u;
+  *out_size = 0u;
+  if (page_va == 0u || page_va > il_va || readable_end <= page_va) {
+    return false;
+  }
+
+  uint32_t limit = 4096u - 64u;
+  const uintptr_t dist_to_il = il_va - page_va;
+  if (dist_to_il < (uintptr_t)limit) {
+    limit = (uint32_t)dist_to_il;
+  }
+  const uintptr_t dist_to_end = readable_end - page_va;
+  if (dist_to_end < 64u) {
+    return false;
+  }
+  if ((dist_to_end - 64u) < (uintptr_t)limit) {
+    limit = (uint32_t)(dist_to_end - 64u);
+  }
+  limit &= ~7u;
+
+  for (uint32_t off = 0u; off <= limit; off += 8u) {
+    uint8_t sig[2] = {0};
+    const uintptr_t cand = page_va + (uintptr_t)off;
+    if (!SvSafeCopyBytes(sig, (const void*)cand, sizeof(sig))) {
+      break;
+    }
+    if (sig[0] == 'M' && sig[1] == 'Z') {
+      uint32_t sz = 0u;
+      if (TryValidateDotNetPeHeader((const void*)cand, il_va, readable_end, &sz)) {
+        *out_base = cand;
+        *out_size = sz;
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 // Guard-safe bounded backward PE scan from info->ILCode within [mbi.AllocationBase, il_code].
@@ -933,18 +1260,18 @@ __declspec(noinline) static bool TryFindAndDumpDotNetPe(_In_ const uint8_t* il_c
   uintptr_t found_base = 0u;
   uint32_t found_size = 0u;
 
-  // 1. Fast check: mbi.AllocationBase (guard-checked if below mbi.BaseAddress) and mbi.BaseAddress.
+  // 1. Fast forward scan of page 0 at mbi.AllocationBase (guard-checked if below mbi.BaseAddress)
+  //    and mbi.BaseAddress: recovers +0x00 mappings AND >512 KiB NT Heap allocations (+0x20/+0x40).
   if (alloc_base != 0u && alloc_base <= il_va) {
     uintptr_t alloc_sub_base = 0u;
     uintptr_t alloc_sub_end = 0u;
-    if (QueryDotNetPageRegion(alloc_base, mbi, &alloc_sub_base, &alloc_sub_end) &&
-        TryValidateDotNetPeHeader((const void*)alloc_base, il_va, alloc_sub_end, &found_size)) {
-      found_base = alloc_base;
+    if (QueryDotNetPageRegion(alloc_base, mbi, &alloc_sub_base, &alloc_sub_end)) {
+      (void)TryScanPageForwardForDotNetPe(alloc_base, il_va, alloc_sub_end, &found_base,
+                                          &found_size);
     }
   }
-  if (found_base == 0u && region_base != 0u && region_base != alloc_base && region_base <= il_va &&
-      TryValidateDotNetPeHeader((const void*)region_base, il_va, region_end, &found_size)) {
-    found_base = region_base;
+  if (found_base == 0u && region_base != 0u && region_base != alloc_base && region_base <= il_va) {
+    (void)TryScanPageForwardForDotNetPe(region_base, il_va, region_end, &found_base, &found_size);
   }
 
   // 2. Guard-safe page-aligned backward scan (4 KiB steps, up to 1024 pages / 4 MiB).
@@ -1034,69 +1361,240 @@ __declspec(noinline) static void PublishClrCompileMethodTlv(_In_ const SvCallerI
                              (uint64_t)il_size, &tlv);
 }
 
-__declspec(noinline) static void OnClrCompileMethodCompleted(_In_ const void* ret_addr,
-                                                             _In_ int res,
-                                                             _In_opt_ PVOID method_info) {
+static bool IsClrCodeHeapRangeCached(_In_ uintptr_t va) {
+  for (uint32_t i = 0u; i < kSvClrCodeHeapCacheSlots; ++i) {
+    const SvClrCodeHeapRange* e = &g_clr_code_heap_cache[i];
+    const uint32_t seq1 = SvAtomicLoadU32(&e->seq);
+    if ((seq1 & 1u) != 0u) {
+      continue;
+    }
+    const uintptr_t s = e->start;
+    const uintptr_t end = e->end;
+    SvAtomicMemoryBarrier();
+    if (SvAtomicLoadU32(&e->seq) == seq1 && s != 0u && va >= s && va < end) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void CacheClrCodeHeapRange(_In_ uintptr_t alloc_base, _In_ uintptr_t start,
+                                  _In_ uintptr_t end) {
+  if (alloc_base == 0u || start == 0u || end <= start) {
+    return;
+  }
+  while (SvAtomicCompareExchangeU32(&g_clr_code_heap_lock, 1u, 0u) != 0u) {
+    SvCpuRelax();
+  }
+  uint32_t target = kSvClrCodeHeapCacheSlots;
+  for (uint32_t i = 0u; i < kSvClrCodeHeapCacheSlots; ++i) {
+    if (g_clr_code_heap_cache[i].start == start) {
+      target = i;
+      break;
+    }
+    if (target == kSvClrCodeHeapCacheSlots && g_clr_code_heap_cache[i].start == 0u) {
+      target = i;
+    }
+  }
+  if (target >= kSvClrCodeHeapCacheSlots) {
+    target = (SvAtomicIncrementU32(&g_clr_code_heap_cursor) - 1u) &
+             (kSvClrCodeHeapCacheSlots - 1u);
+  }
+  SvClrCodeHeapRange* e = &g_clr_code_heap_cache[target];
+  const bool was_empty = (e->start == 0u);
+  if (was_empty) {
+    (void)SvAtomicIncrementU32(&g_clr_code_heap_count);
+  }
+  const uint32_t seq = SvAtomicLoadU32(&e->seq);
+  SvAtomicStoreU32(&e->seq, seq + 1u);
+  SvAtomicMemoryBarrier();
+  e->alloc_base = alloc_base;
+  e->start = start;
+  e->end = end;
+  SvAtomicStoreU32(&e->seq, seq + 2u);
+  SvAtomicStoreU32(&g_clr_code_heap_lock, 0u);
+}
+
+_Use_decl_annotations_ void SvHooksClrInvalidateCodeHeapCache(const void* alloc_base) {
+  const uintptr_t base_va = (uintptr_t)alloc_base;
+  if (base_va < 0x10000u || SvAtomicLoadU32(&g_clr_code_heap_count) == 0u) {
+    return;
+  }
+  while (SvAtomicCompareExchangeU32(&g_clr_code_heap_lock, 1u, 0u) != 0u) {
+    SvCpuRelax();
+  }
+  for (uint32_t i = 0u; i < kSvClrCodeHeapCacheSlots; ++i) {
+    SvClrCodeHeapRange* e = &g_clr_code_heap_cache[i];
+    if (e->start != 0u && (e->alloc_base == base_va || (base_va >= e->start && base_va < e->end))) {
+      const uint32_t seq = SvAtomicLoadU32(&e->seq);
+      SvAtomicStoreU32(&e->seq, seq + 1u);
+      SvAtomicMemoryBarrier();
+      e->alloc_base = 0u;
+      e->start = 0u;
+      e->end = 0u;
+      SvAtomicStoreU32(&e->seq, seq + 2u);
+      (void)SvAtomicDecrementU32(&g_clr_code_heap_count);
+    }
+  }
+  SvAtomicStoreU32(&g_clr_code_heap_lock, 0u);
+}
+
+// Registers the JIT-compiled method's MEM_PRIVATE / MEM_MAPPED AllocationBase with Syscall IC
+// unconditionally (before the 64-method sampling cap) so later-allocated JIT CodeHeaps remain
+// recognized while the fast range cache avoids repeated NtQueryVirtualMemory syscalls.
+__declspec(noinline) static void RegisterCompiledMethodCodeHeap(
+    _In_opt_ uint8_t* const* entry_address) {
+  if (!SvSyscallIcIsEnabled() || entry_address == NULL) {
+    return;
+  }
+  PVOID code_ptr = NULL;
+  if (!SvSafeReadPtr((const void*)entry_address, &code_ptr) || code_ptr == NULL) {
+    return;
+  }
+  const uintptr_t code_va = (uintptr_t)code_ptr;
+  if (IsClrCodeHeapRangeCached(code_va)) {
+    return;
+  }
+  MEMORY_BASIC_INFORMATION code_mbi = {0};
+  SIZE_T ret_len = 0u;
+  if (NT_SUCCESS(NtQueryVirtualMemory(SV_NT_CURRENT_PROCESS, code_ptr, kSvMemoryBasicInformation,
+                                      &code_mbi, sizeof(code_mbi), &ret_len)) &&
+      (code_mbi.Type == MEM_PRIVATE || code_mbi.Type == MEM_MAPPED) &&
+      code_mbi.AllocationBase != NULL) {
+    SvSyscallIcRegisterClrJitAllocBase(code_mbi.AllocationBase);
+    const uintptr_t reg_start = (uintptr_t)code_mbi.BaseAddress;
+    const uintptr_t reg_end = reg_start + (uintptr_t)code_mbi.RegionSize;
+    if (reg_end > reg_start) {
+      CacheClrCodeHeapRange((uintptr_t)code_mbi.AllocationBase, reg_start, reg_end);
+    }
+  }
+}
+
+__declspec(noinline) static void OnClrCompileMethodCompleted(
+    _In_ const void* ret_addr, _In_ int res, _In_opt_ PVOID method_info,
+    _In_opt_ uint8_t* const* entry_address) {
   uint32_t slot = 0u;
-  if (res != 0 || method_info == NULL || !SvRingIsActive() || !SvReentrancyEnter(&slot)) {
+  if (res != 0 || !SvRingIsActive() || !SvReentrancyEnter(&slot)) {
     return;
   }
 
-  SvCorInfoMethodPrefix info = {0};
-  if (SvSafeCopyBytes(&info, method_info, sizeof(info)) && info.il_code != NULL &&
-      info.il_code_size > 0u) {
-    MEMORY_BASIC_INFORMATION mbi = {0};
-    SIZE_T ret_len = 0u;
-    const bool has_mbi =
-        NT_SUCCESS(NtQueryVirtualMemory(SV_NT_CURRENT_PROCESS, info.il_code,
-                                        kSvMemoryBasicInformation, &mbi, sizeof(mbi), &ret_len));
-    const bool is_image_backed = has_mbi && (mbi.Type == MEM_IMAGE);
+  // Always register the JIT code heap AllocationBase before any telemetry sampling cap.
+  RegisterCompiledMethodCodeHeap(entry_address);
 
-    bool should_trace = false;
-    if (is_image_backed) {
-      // Light startup sampling cap for normal disk-backed BCL methods.
-      if (SvAtomicLoadU32(&g_clrjit_image_log_count) < kSvClrJitImageMethodCap) {
-        should_trace = (SvAtomicIncrementU32(&g_clrjit_image_log_count) <= kSvClrJitImageMethodCap);
+  if (method_info != NULL) {
+    SvCorInfoMethodPrefix info = {0};
+    if (SvSafeCopyBytes(&info, method_info, sizeof(info)) && info.il_code != NULL &&
+        info.il_code_size > 0u) {
+      MEMORY_BASIC_INFORMATION mbi = {0};
+      SIZE_T ret_len = 0u;
+      const bool has_mbi =
+          NT_SUCCESS(NtQueryVirtualMemory(SV_NT_CURRENT_PROCESS, info.il_code,
+                                          kSvMemoryBasicInformation, &mbi, sizeof(mbi), &ret_len));
+      bool is_image_backed = has_mbi && (mbi.Type == MEM_IMAGE);
+      if (!is_image_backed && has_mbi && mbi.Type == MEM_MAPPED &&
+          IsFileBackedMappedRegion(info.il_code, mbi.AllocationBase)) {
+        // Uncompressed .NET single-file bundle mapped from the main .exe on disk.
+        is_image_backed = true;
       }
-    } else if (has_mbi) {
-      // MEM_PRIVATE or MEM_MAPPED IL: fileless / dynamic in-memory .NET assembly -> ALWAYS trace.
-      should_trace = true;
-    }
 
-    if (should_trace) {
-      SvCallerInfo caller = {0};
-      SvClassifyCallerAddressNoWalk(ret_addr, &caller);
+      if (is_image_backed) {
+        // Light startup sampling cap for normal disk-backed / single-file-mapped BCL methods.
+        if (SvAtomicLoadU32(&g_clrjit_image_log_count) < kSvClrJitImageMethodCap &&
+            SvAtomicIncrementU32(&g_clrjit_image_log_count) <= kSvClrJitImageMethodCap) {
+          SvCallerInfo caller = {0};
+          SvClassifyCallerAddressNoWalk(ret_addr, &caller);
+          PublishClrCompileMethodTlv(&caller, (int32_t)res, 0u, info.il_code, info.il_code_size);
+        }
+      } else if (has_mbi) {
+        // Always attempt PE extraction BEFORE rate-limiting so newly loaded Assembly.Load(byte[])
+        // payloads are never dropped during DynamicMethod / PowerShell bursts.
+        SvCallerInfo caller = {0};
+        SvClassifyCallerAddressNoWalk(ret_addr, &caller);
 
-      uint16_t event_flags = 0u;
-      if (!is_image_backed) {
-        if (TryFindAndDumpDotNetPe(info.il_code, (uintptr_t)info.scope, &mbi, &caller)) {
+        uint16_t event_flags = 0u;
+        const bool extracted =
+            TryFindAndDumpDotNetPe(info.il_code, (uintptr_t)info.scope, &mbi, &caller);
+        if (extracted) {
           event_flags |= (uint16_t)kSvEventFlagMemoryPayloadExtracted;
+          PublishClrCompileMethodTlv(&caller, (int32_t)res, event_flags, info.il_code,
+                                     info.il_code_size);
+        } else {
+          uint32_t suppressed = 0u;
+          if (SvRateLimitAllow(kSvDotNetJitRateLimitSlot, kSvDotNetJitRateCapPerWindow,
+                               &suppressed)) {
+            if (suppressed > 0u) {
+              event_flags |= (uint16_t)kSvEventFlagRateLimited;
+            }
+            PublishClrCompileMethodTlv(&caller, (int32_t)res, event_flags, info.il_code,
+                                       info.il_code_size);
+          }
         }
       }
-      PublishClrCompileMethodTlv(&caller, (int32_t)res, event_flags, info.il_code,
-                                 info.il_code_size);
     }
   }
   SvReentrancyLeave(slot);
 }
 
-static int WINAPI HookClrCompileMethod(_In_ PVOID this_ptr, _In_ PVOID comp_hnd,
-                                       _In_ PVOID method_info, _In_ unsigned int flags,
-                                       _Out_ uint8_t** entry_address,
-                                       _Out_ uint32_t* native_size_of_code) {
-  SvClrCompileMethodFn orig = (SvClrCompileMethodFn)SvAtomicLoadPtr(&g_orig_clr_compile_method);
-  const void* ret_addr = _ReturnAddress();
+// ---------------------------------------------------------------------------
+// 4-Slot Multi-CLR JIT Hook Engine (clrjit / mscorjit / compatjit, Early + Late-Attach)
+// ---------------------------------------------------------------------------
+
+static int CommonHookClrCompileMethod(_In_ uint32_t slot_idx, _In_ const void* ret_addr,
+                                      _In_ PVOID this_ptr, _In_ PVOID comp_hnd,
+                                      _In_ PVOID method_info, _In_ unsigned int flags,
+                                      _Out_ uint8_t** entry_address,
+                                      _Out_ uint32_t* native_size_of_code) {
+  SvClrCompileMethodFn orig =
+      (slot_idx < kSvClrJitSlots)
+          ? (SvClrCompileMethodFn)SvAtomicLoadPtr(&g_clr_jit_slots[slot_idx].orig_compile_method)
+          : NULL;
+  if (orig == NULL) {
+    *entry_address = NULL;
+    *native_size_of_code = 0u;
+    return 1;  // CORJIT_INTERNALERROR
+  }
   const int res = orig(this_ptr, comp_hnd, method_info, flags, entry_address, native_size_of_code);
-  OnClrCompileMethodCompleted(ret_addr, res, method_info);
+  OnClrCompileMethodCompleted(ret_addr, res, method_info, entry_address);
   return res;
 }
 
+#define SV_DEFINE_CLR_COMPILE_SLOT(idx)                                                            \
+  static int WINAPI HookClrCompileMethodSlot##idx(                                                 \
+      _In_ PVOID this_ptr, _In_ PVOID comp_hnd, _In_ PVOID method_info, _In_ unsigned int flags,   \
+      _Out_ uint8_t** entry_address, _Out_ uint32_t* native_size_of_code) {                        \
+    return CommonHookClrCompileMethod(idx##u, _ReturnAddress(), this_ptr, comp_hnd, method_info,   \
+                                      flags, entry_address, native_size_of_code);                  \
+  }
+
+SV_DEFINE_CLR_COMPILE_SLOT(0)
+SV_DEFINE_CLR_COMPILE_SLOT(1)
+SV_DEFINE_CLR_COMPILE_SLOT(2)
+SV_DEFINE_CLR_COMPILE_SLOT(3)
+
+#undef SV_DEFINE_CLR_COMPILE_SLOT
+
+static void* const kSvClrCompileDetours[kSvClrJitSlots] = {
+    (void*)HookClrCompileMethodSlot0,
+    (void*)HookClrCompileMethodSlot1,
+    (void*)HookClrCompileMethodSlot2,
+    (void*)HookClrCompileMethodSlot3,
+};
+
 #if defined(_M_IX86)
-// Called by SvClrCompileMethodThiscallX86 (sv_rt_x86.asm) for x86 CoreCLR __thiscall compileMethod.
-_Use_decl_annotations_ int __stdcall SvClrCompileMethodCoreClrX86(
-    PVOID this_ptr, PVOID comp_hnd, PVOID method_info, unsigned int flags, uint8_t** entry_address,
-    uint32_t* native_size_of_code, const void* ret_addr) {
-  void* orig = SvAtomicLoadPtr(&g_orig_clr_compile_method);
+static void* const kSvClrThiscallDetoursX86[kSvClrJitSlots] = {
+    (void*)SvClrCompileMethodThiscallSlot0X86,
+    (void*)SvClrCompileMethodThiscallSlot1X86,
+    (void*)SvClrCompileMethodThiscallSlot2X86,
+    (void*)SvClrCompileMethodThiscallSlot3X86,
+};
+
+// Called by SvClrCompileMethodThiscallSlot{0..3}X86 (sv_rt_x86.asm) for x86 CoreCLR __thiscall.
+_Use_decl_annotations_ int __stdcall SvClrCompileMethodCoreClrSlotX86(
+    uint32_t slot_idx, PVOID this_ptr, PVOID comp_hnd, PVOID method_info, unsigned int flags,
+    uint8_t** entry_address, uint32_t* native_size_of_code, const void* ret_addr) {
+  void* orig = (slot_idx < kSvClrJitSlots)
+                   ? SvAtomicLoadPtr(&g_clr_jit_slots[slot_idx].orig_compile_method)
+                   : NULL;
   if (orig == NULL) {
     if (entry_address != NULL) {
       *entry_address = NULL;
@@ -1108,43 +1606,520 @@ _Use_decl_annotations_ int __stdcall SvClrCompileMethodCoreClrX86(
   }
   const int res = SvCallThiscall5X86(orig, this_ptr, comp_hnd, method_info, flags, entry_address,
                                      native_size_of_code);
-  OnClrCompileMethodCompleted(ret_addr, res, method_info);
+  OnClrCompileMethodCompleted(ret_addr, res, method_info, entry_address);
   return res;
 }
 #endif
 
-static PVOID WINAPI HookClrGetJit(void) {
-  SvClrGetJitFn orig = (SvClrGetJitFn)g_orig_clr_get_jit;
-  PVOID jit = orig();
+__declspec(noinline) static bool SafeCasVtablePtr(_Inout_ void* volatile* vtable_slot,
+                                                  _In_ void* new_val, _In_ void* expected_val) {
+  bool ok = false;
+  __try {
+    ok = (SvAtomicCompareExchangePtr(vtable_slot, new_val, expected_val) == expected_val);
+  } __except (ScriptComSehFilter(GetExceptionCode())) {
+    ok = false;
+  }
+  return ok;
+}
 
-  // Safely hook ICorJitCompiler::compileMethod (vtable slot 0) once outside Loader Lock.
-  if (jit != NULL && SvAtomicLoadPtr(&g_orig_clr_compile_method) == NULL &&
-      SvAtomicCompareExchangeU32(&g_clrjit_vtable_hooked, 1u, 0u) == 0u) {
+static bool IsVtablePageExecutable(_In_ DWORD prot) {
+  const DWORD base = prot & 0xFFu;
+  return base == PAGE_EXECUTE || base == PAGE_EXECUTE_READ || base == PAGE_EXECUTE_READWRITE ||
+         base == PAGE_EXECUTE_WRITECOPY;
+}
+
+// Atomic vtable[0] CAS fallback strictly for Late-Attach when inline hooking compileMethod is
+// rejected by the single-instruction live-patch rule (e.g. x86 1-byte `push ebp`).
+__declspec(noinline) static bool TryPatchClrJitVtableSlotAtomic(
+    _In_ uint32_t slot_idx, _In_ uint32_t expected_gen, _In_ PVOID clrjit_base, _In_ PVOID vtable,
+    _In_ PVOID compile_fn, _In_ void* detour_fn) {
+  if (slot_idx >= kSvClrJitSlots || clrjit_base == NULL || vtable == NULL || compile_fn == NULL ||
+      detour_fn == NULL || compile_fn == detour_fn ||
+      (((uintptr_t)vtable & (sizeof(void*) - 1u)) != 0u)) {
+    return false;
+  }
+
+  // Verify the vtable itself resides inside the same clrjit module image before touching protection.
+  PVOID vtable_mod = NULL;
+  if (RtlPcToFileHeader(vtable, &vtable_mod) == NULL || vtable_mod != clrjit_base) {
+    return false;
+  }
+
+  uint32_t rslot = 0u;
+  const bool entered = SvReentrancyEnter(&rslot);
+
+  SvClrJitSlot* s = &g_clr_jit_slots[slot_idx];
+  LockClrJit();
+  const bool still_valid = (s->generation == expected_gen && s->module_base == clrjit_base);
+  if (still_valid) {
+    // Publish orig_compile_method BEFORE swapping vtable[0] so concurrent JIT threads never see
+    // NULL.
+    SvAtomicStorePtr(&s->orig_compile_method, compile_fn);
+  }
+  UnlockClrJit();
+  if (!still_valid) {
+    if (entered) {
+      SvReentrancyLeave(rslot);
+    }
+    return false;
+  }
+  SvAtomicMemoryBarrier();
+
+  // Preserve Execute permission if the vtable shares an executable page; otherwise use
+  // PAGE_READWRITE (ACG-safe for standard .rdata vtables).
+  ULONG desired_prot = PAGE_READWRITE;
+  MEMORY_BASIC_INFORMATION vtbl_mbi = {0};
+  SIZE_T mbi_len = 0u;
+  if (NT_SUCCESS(NtQueryVirtualMemory(SV_NT_CURRENT_PROCESS, vtable, kSvMemoryBasicInformation,
+                                      &vtbl_mbi, sizeof(vtbl_mbi), &mbi_len)) &&
+      IsVtablePageExecutable(vtbl_mbi.Protect)) {
+    desired_prot = PAGE_EXECUTE_READWRITE;
+  }
+
+  PVOID prot_base = (PVOID)((uintptr_t)vtable & ~(uintptr_t)0xFFFu);
+  SIZE_T prot_size = 0x1000u;
+  ULONG old_prot = 0u;
+  bool patched = false;
+
+  if (NT_SUCCESS(NtProtectVirtualMemory(SV_NT_CURRENT_PROCESS, &prot_base, &prot_size,
+                                        desired_prot, &old_prot))) {
+    if (SvAtomicLoadU32(&s->generation) == expected_gen) {
+      patched = SafeCasVtablePtr((void* volatile*)vtable, detour_fn, compile_fn);
+    }
+
+    PVOID restore_base = (PVOID)((uintptr_t)vtable & ~(uintptr_t)0xFFFu);
+    SIZE_T restore_size = 0x1000u;
+    ULONG unused_prot = 0u;
+    (void)NtProtectVirtualMemory(SV_NT_CURRENT_PROCESS, &restore_base, &restore_size, old_prot,
+                                 &unused_prot);
+  }
+
+  LockClrJit();
+  if (s->generation == expected_gen && s->module_base == clrjit_base) {
+    if (patched) {
+      SvAtomicStorePtr(&s->vtable_slot_addr, vtable);
+    } else {
+      SvAtomicStorePtr(&s->orig_compile_method, NULL);
+    }
+  } else {
+    patched = false;
+  }
+  UnlockClrJit();
+
+  if (entered) {
+    SvReentrancyLeave(rslot);
+  }
+  return patched;
+}
+
+__declspec(noinline) static void TryHookClrJitCompileMethodForSlot(_In_ uint32_t slot_idx,
+                                                                   _In_opt_ PVOID jit) {
+  if (slot_idx >= kSvClrJitSlots || jit == NULL) {
+    return;
+  }
+  SvClrJitSlot* s = &g_clr_jit_slots[slot_idx];
+  if (SvAtomicLoadPtr(&s->orig_compile_method) != NULL) {
+    return;
+  }
+  if (SvAtomicCompareExchangeU32(&s->compile_hook_in_progress, 1u, 0u) != 0u) {
+    return;
+  }
+
+  LockClrJit();
+  const uint32_t captured_gen = s->generation;
+  PVOID expected_mod = s->module_base;
+  UnlockClrJit();
+
+  if (expected_mod != NULL && SvAtomicLoadPtr(&s->orig_compile_method) == NULL) {
     PVOID vtable = NULL;
     PVOID compile_fn = NULL;
     if (SvSafeReadPtr(jit, &vtable) && vtable != NULL && SvSafeReadPtr(vtable, &compile_fn) &&
         compile_fn != NULL) {
       PVOID clrjit_base = NULL;
-      (void)RtlPcToFileHeader(compile_fn, &clrjit_base);
-
-      void* detour_fn = (void*)HookClrCompileMethod;
+      if (RtlPcToFileHeader(compile_fn, &clrjit_base) != NULL && clrjit_base == expected_mod) {
+        void* detour_fn = kSvClrCompileDetours[slot_idx];
 #if defined(_M_IX86)
-      // CoreCLR x86 clrjit.dll exports jitStartup and uses __thiscall (ret 14h) for compileMethod,
-      // whereas .NET Framework 4.x x86 clrjit.dll omits jitStartup and uses __stdcall (ret 18h).
-      if (clrjit_base != NULL) {
-        SvPeExportInfo exp = {0};
-        if (SvPeGetExportInfo(clrjit_base, &exp) &&
-            SvPeResolveExport(clrjit_base, &exp, "jitStartup") != NULL) {
-          detour_fn = (void*)SvClrCompileMethodThiscallX86;
+        bool is_coreclr = (s->is_coreclr_x86 != 0u);
+        if (!is_coreclr) {
+          SvPeExportInfo exp = {0};
+          if (SvPeGetExportInfo(clrjit_base, &exp) &&
+              SvPeResolveExport(clrjit_base, &exp, "jitStartup") != NULL) {
+            is_coreclr = true;
+            s->is_coreclr_x86 = 1u;
+          }
+        }
+        if (is_coreclr) {
+          detour_fn = kSvClrThiscallDetoursX86[slot_idx];
+        }
+#endif
+        bool hooked = false;
+        if (SvAtomicLoadU32(&s->generation) == captured_gen) {
+          NTSTATUS st = SvModuleInstallSingleDynamicHookGuarded(
+              "clrjit!compileMethod", clrjit_base, compile_fn, detour_fn, &s->orig_compile_method,
+              &s->generation, captured_gen);
+          hooked = NT_SUCCESS(st) && SvAtomicLoadPtr(&s->orig_compile_method) != NULL;
+          if (!hooked && st == STATUS_NOT_SUPPORTED) {
+            hooked = TryPatchClrJitVtableSlotAtomic(slot_idx, captured_gen, clrjit_base, vtable,
+                                                    compile_fn, detour_fn);
+          }
+        }
+        if (hooked) {
+          LockClrJit();
+          if (s->generation == captured_gen && s->module_base == clrjit_base) {
+            if (s->compile_hooked == 0u) {
+              s->compile_hooked = 1u;
+              (void)SvAtomicIncrementU32(&g_clrjit_active_hooks);
+            }
+          } else if (s->module_base == NULL) {
+            SvAtomicStorePtr(&s->orig_compile_method, NULL);
+            SvAtomicStorePtr(&s->vtable_slot_addr, NULL);
+          }
+          UnlockClrJit();
         }
       }
-#endif
-      (void)SvModuleInstallSingleDynamicHook("clrjit!compileMethod", clrjit_base, compile_fn,
-                                             detour_fn, &g_orig_clr_compile_method);
     }
-    SvAtomicStoreU32(&g_clrjit_vtable_hooked, 0u);
+  }
+
+  SvAtomicStoreU32(&s->compile_hook_in_progress, 0u);
+}
+
+static PVOID CommonHookClrGetJit(_In_ uint32_t slot_idx) {
+  if (slot_idx >= kSvClrJitSlots) {
+    return NULL;
+  }
+  SvClrGetJitFn orig = (SvClrGetJitFn)SvAtomicLoadPtr(&g_clr_jit_slots[slot_idx].orig_get_jit);
+  if (orig == NULL) {
+    return NULL;
+  }
+  PVOID jit = orig();
+  if (jit != NULL && SvAtomicLoadPtr(&g_clr_jit_slots[slot_idx].orig_compile_method) == NULL) {
+    TryHookClrJitCompileMethodForSlot(slot_idx, jit);
   }
   return jit;
+}
+
+#define SV_DEFINE_CLR_GET_JIT_SLOT(idx)                \
+  static PVOID WINAPI HookClrGetJitSlot##idx(void) {   \
+    return CommonHookClrGetJit(idx##u);                \
+  }
+
+SV_DEFINE_CLR_GET_JIT_SLOT(0)
+SV_DEFINE_CLR_GET_JIT_SLOT(1)
+SV_DEFINE_CLR_GET_JIT_SLOT(2)
+SV_DEFINE_CLR_GET_JIT_SLOT(3)
+
+#undef SV_DEFINE_CLR_GET_JIT_SLOT
+
+static void* const kSvClrGetJitDetours[kSvClrJitSlots] = {
+    (void*)HookClrGetJitSlot0,
+    (void*)HookClrGetJitSlot1,
+    (void*)HookClrGetJitSlot2,
+    (void*)HookClrGetJitSlot3,
+};
+
+// Called inside StageSpecsForModuleLocked (under g_batch_lock and an open trampoline batch)
+// for every loaded clrjit.dll, mscorjit.dll, or compatjit.dll instance.
+_Use_decl_annotations_ void SvHooksClrJitStageModuleLocked(PVOID module_base,
+                                                           const SvPeExportInfo* exp) {
+  if (module_base == NULL || exp == NULL) {
+    return;
+  }
+  PVOID get_jit_fn = SvPeResolveExport(module_base, exp, "getJit");
+  if (get_jit_fn == NULL) {
+    return;
+  }
+  const bool is_coreclr_x86 = (SvPeResolveExport(module_base, exp, "jitStartup") != NULL);
+
+  LockClrJit();
+  uint32_t slot_idx = kSvClrJitSlots;
+  for (uint32_t i = 0u; i < kSvClrJitSlots; ++i) {
+    if (g_clr_jit_slots[i].module_base == module_base) {
+      slot_idx = i;
+      break;
+    }
+    if (slot_idx == kSvClrJitSlots && g_clr_jit_slots[i].module_base == NULL &&
+        SvAtomicLoadU32(&g_clr_jit_slots[i].compile_hook_in_progress) == 0u) {
+      slot_idx = i;
+    }
+  }
+  if (slot_idx < kSvClrJitSlots) {
+    SvClrJitSlot* s = &g_clr_jit_slots[slot_idx];
+    const bool claiming_empty = (s->module_base == NULL);
+    (void)SvAtomicIncrementU32(&s->generation);
+    if (claiming_empty) {
+      s->compile_hooked = 0u;
+      SvAtomicStorePtr(&s->orig_get_jit, NULL);
+      SvAtomicStorePtr(&s->orig_compile_method, NULL);
+      SvAtomicStorePtr(&s->vtable_slot_addr, NULL);
+    }
+    s->module_base = module_base;
+    s->get_jit_export = get_jit_fn;
+    s->is_coreclr_x86 = is_coreclr_x86 ? 1u : 0u;
+  }
+  UnlockClrJit();
+
+  if (slot_idx < kSvClrJitSlots) {
+    (void)SvTrampolineInstall("clrjit!getJit", module_base, false, get_jit_fn,
+                              kSvClrGetJitDetours[slot_idx],
+                              &g_clr_jit_slots[slot_idx].orig_get_jit);
+  }
+}
+
+__declspec(noinline) static PVOID SafeInvokeGetJit(_In_ SvClrGetJitFn fn) {
+  if (fn == NULL) {
+    return NULL;
+  }
+  PVOID jit = NULL;
+  __try {
+    jit = fn();
+  } __except (ScriptComSehFilter(GetExceptionCode())) {
+    jit = NULL;
+  }
+  return jit;
+}
+
+// Invoked strictly AFTER UnlockBatches() and LdrRegisterDllNotification in SvHooksInstallAll
+// (still under SvReentrancyEnter) so already-initialized Late-Attach .NET processes attach
+// compileMethod immediately without waiting for a second getJit() call that never arrives.
+void SvHooksClrJitAttachExistingSlots(void) {
+  PVOID probes[kSvClrJitSlots] = {NULL};
+
+  LockClrJit();
+  for (uint32_t i = 0u; i < kSvClrJitSlots; ++i) {
+    SvClrJitSlot* s = &g_clr_jit_slots[i];
+    if (s->module_base != NULL && SvAtomicLoadPtr(&s->orig_compile_method) == NULL) {
+      PVOID orig_gj = SvAtomicLoadPtr(&s->orig_get_jit);
+      probes[i] = (orig_gj != NULL) ? orig_gj : s->get_jit_export;
+    }
+  }
+  UnlockClrJit();
+
+  for (uint32_t i = 0u; i < kSvClrJitSlots; ++i) {
+    if (probes[i] == NULL) {
+      continue;
+    }
+    PVOID jit = SafeInvokeGetJit((SvClrGetJitFn)probes[i]);
+    if (jit != NULL) {
+      TryHookClrJitCompileMethodForSlot(i, jit);
+    }
+  }
+}
+
+_Use_decl_annotations_ void SvHooksClrJitNotifyModuleUnloaded(PVOID unloaded_base) {
+  if (unloaded_base == NULL) {
+    return;
+  }
+  LockClrJit();
+  for (uint32_t i = 0u; i < kSvClrJitSlots; ++i) {
+    SvClrJitSlot* s = &g_clr_jit_slots[i];
+    if (s->module_base == unloaded_base) {
+      (void)SvAtomicIncrementU32(&s->generation);
+      if (s->compile_hooked != 0u) {
+        s->compile_hooked = 0u;
+        (void)SvAtomicDecrementU32(&g_clrjit_active_hooks);
+      }
+      s->module_base = NULL;
+      s->get_jit_export = NULL;
+      SvAtomicStorePtr(&s->orig_get_jit, NULL);
+      SvAtomicStorePtr(&s->orig_compile_method, NULL);
+      SvAtomicStorePtr(&s->vtable_slot_addr, NULL);
+      s->is_coreclr_x86 = 0u;
+    }
+  }
+  UnlockClrJit();
+}
+
+bool SvHooksClrJitHasActiveHook(void) {
+  return SvAtomicLoadU32(&g_clrjit_active_hooks) != 0u;
+}
+
+// ---------------------------------------------------------------------------
+// Unmanaged CLR Hosting Hooks (mscoree.dll, coreclr.dll, hostfxr.dll)
+// ---------------------------------------------------------------------------
+
+static HRESULT WINAPI HookClrCreateInstance(_In_ const GUID* clsid, _In_ const GUID* riid,
+                                            _Out_ PVOID* pp_interface) {
+  SvClrCreateInstanceFn orig = (SvClrCreateInstanceFn)g_orig_clr_create_instance;
+  const void* ret_addr = _ReturnAddress();
+  const HRESULT hr = orig(clsid, riid, pp_interface);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    if (caller.trust_tier >= kSvCallerTrustApp) {
+      SvTlvBuilder tlv;
+      SvTlvInit(&tlv);
+      GUID g_clsid = {0};
+      GUID g_riid = {0};
+      if (clsid != NULL && SvSafeCopyBytes(&g_clsid, clsid, sizeof(g_clsid))) {
+        (void)SvTlvAddGuid(&tlv, 0u, &g_clsid);
+      }
+      if (riid != NULL && SvSafeCopyBytes(&g_riid, riid, sizeof(g_riid))) {
+        (void)SvTlvAddGuid(&tlv, 1u, &g_riid);
+      }
+      SvHookPublishTlvWithCaller(kSvApiClrCreateInstance, kSvApiCatScript, 0u, (int32_t)hr, &caller,
+                                 0u, &tlv);
+      if (caller.trust_tier == kSvCallerTrustUnbackedExec) {
+        (void)SvRingPublishSecuritySignal(kSvSignalDotNetInMemoryAssembly, kSvSeverityHigh, 88u,
+                                          caller.trust_tier, caller.caller_rva, 0u,
+                                          "CLRCreateInstance", 17u);
+      }
+    }
+    SvReentrancyLeave(slot);
+  }
+  return hr;
+}
+
+static HRESULT WINAPI HookCorBindToRuntimeEx(_In_opt_ LPCWSTR version,
+                                             _In_opt_ LPCWSTR build_flavor,
+                                             _In_ DWORD startup_flags, _In_ const GUID* rclsid,
+                                             _In_ const GUID* riid, _Out_ PVOID* ppv) {
+  SvCorBindToRuntimeExFn orig = (SvCorBindToRuntimeExFn)g_orig_cor_bind_to_runtime_ex;
+  const void* ret_addr = _ReturnAddress();
+  const HRESULT hr = orig(version, build_flavor, startup_flags, rclsid, riid, ppv);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    if (caller.trust_tier >= kSvCallerTrustApp) {
+      SvTlvBuilder tlv;
+      SvTlvInit(&tlv);
+      if (version != NULL) {
+        (void)SvTlvAddWideString(&tlv, 0u, (const uint16_t*)version, 64u);
+      }
+      if (build_flavor != NULL) {
+        (void)SvTlvAddWideString(&tlv, 1u, (const uint16_t*)build_flavor, 64u);
+      }
+      (void)SvTlvAddU32(&tlv, 2u, (uint32_t)startup_flags);
+      SvHookPublishTlvWithCaller(kSvApiCorBindToRuntimeEx, kSvApiCatScript, 0u, (int32_t)hr,
+                                 &caller, (uint64_t)startup_flags, &tlv);
+      if (caller.trust_tier == kSvCallerTrustUnbackedExec) {
+        (void)SvRingPublishSecuritySignal(kSvSignalDotNetInMemoryAssembly, kSvSeverityHigh, 88u,
+                                          caller.trust_tier, caller.caller_rva,
+                                          (uint64_t)startup_flags, "CorBindToRuntimeEx", 18u);
+      }
+    }
+    SvReentrancyLeave(slot);
+  }
+  return hr;
+}
+
+static int WINAPI HookCoreClrInitialize(_In_opt_ const char* exe_path,
+                                        _In_opt_ const char* app_domain_friendly_name,
+                                        _In_ int property_count,
+                                        _In_reads_opt_(property_count) const char** prop_keys,
+                                        _In_reads_opt_(property_count) const char** prop_values,
+                                        _Out_ PVOID* host_handle, _Out_ uint32_t* domain_id) {
+  SvCoreClrInitializeFn orig = (SvCoreClrInitializeFn)g_orig_coreclr_initialize;
+  const void* ret_addr = _ReturnAddress();
+  const int hr = orig(exe_path, app_domain_friendly_name, property_count, prop_keys, prop_values,
+                      host_handle, domain_id);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    if (caller.trust_tier >= kSvCallerTrustApp) {
+      SvTlvBuilder tlv;
+      SvTlvInit(&tlv);
+      if (exe_path != NULL) {
+        char exe_buf[180] = {0};
+        const uint16_t elen =
+            SvHookReadAnsiToUtf8(exe_path, exe_buf, sizeof(exe_buf), &tlv.flags);
+        if (elen > 0u) {
+          (void)SvTlvAddUtf8(&tlv, 0u, exe_buf, elen);
+        }
+      }
+      if (app_domain_friendly_name != NULL) {
+        char dom_buf[128] = {0};
+        const uint16_t dlen = SvHookReadAnsiToUtf8(app_domain_friendly_name, dom_buf,
+                                                   sizeof(dom_buf), &tlv.flags);
+        if (dlen > 0u) {
+          (void)SvTlvAddUtf8(&tlv, 1u, dom_buf, dlen);
+        }
+      }
+      (void)SvTlvAddU32(&tlv, 2u, (property_count > 0) ? (uint32_t)property_count : 0u);
+      SvHookPublishTlvWithCaller(kSvApiCoreClrInitialize, kSvApiCatScript, 0u, (int32_t)hr, &caller,
+                                 (property_count > 0) ? (uint64_t)(uint32_t)property_count : 0u,
+                                 &tlv);
+      if (caller.trust_tier == kSvCallerTrustUnbackedExec) {
+        (void)SvRingPublishSecuritySignal(kSvSignalDotNetInMemoryAssembly, kSvSeverityHigh, 88u,
+                                          caller.trust_tier, caller.caller_rva, 0u,
+                                          "coreclr_initialize", 18u);
+      }
+    }
+    SvReentrancyLeave(slot);
+  }
+  return hr;
+}
+
+static int32_t __cdecl HookHostFxrInitForRuntimeConfig(_In_opt_ LPCWSTR runtime_config_path,
+                                                       _In_opt_ const void* parameters,
+                                                       _Out_ PVOID* host_context_handle) {
+  SvHostFxrInitForRuntimeConfigFn orig =
+      (SvHostFxrInitForRuntimeConfigFn)g_orig_hostfxr_init_config;
+  const void* ret_addr = _ReturnAddress();
+  const int32_t rc = orig(runtime_config_path, parameters, host_context_handle);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    if (caller.trust_tier >= kSvCallerTrustApp) {
+      SvTlvBuilder tlv;
+      SvTlvInit(&tlv);
+      if (runtime_config_path != NULL) {
+        (void)SvTlvAddWideString(&tlv, 0u, (const uint16_t*)runtime_config_path, 180u);
+      }
+      SvHookPublishTlvWithCaller(kSvApiHostFxrInitForRuntimeConfig, kSvApiCatScript, 0u, rc,
+                                 &caller, 0u, &tlv);
+      if (caller.trust_tier == kSvCallerTrustUnbackedExec) {
+        (void)SvRingPublishSecuritySignal(kSvSignalDotNetInMemoryAssembly, kSvSeverityHigh, 88u,
+                                          caller.trust_tier, caller.caller_rva, 0u,
+                                          "hostfxr_init_config", 19u);
+      }
+    }
+    SvReentrancyLeave(slot);
+  }
+  return rc;
+}
+
+static int32_t __cdecl HookHostFxrInitForCommandLine(_In_ int argc,
+                                                     _In_reads_opt_(argc) const LPCWSTR* argv,
+                                                     _In_opt_ const void* parameters,
+                                                     _Out_ PVOID* host_context_handle) {
+  SvHostFxrInitForCommandLineFn orig = (SvHostFxrInitForCommandLineFn)g_orig_hostfxr_init_cmdline;
+  const void* ret_addr = _ReturnAddress();
+  const int32_t rc = orig(argc, argv, parameters, host_context_handle);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    if (caller.trust_tier >= kSvCallerTrustApp) {
+      SvTlvBuilder tlv;
+      SvTlvInit(&tlv);
+      const uint32_t safe_argc = (argc > 0) ? (uint32_t)argc : 0u;
+      (void)SvTlvAddU32(&tlv, 0u, safe_argc);
+      if (safe_argc > 0u && argv != NULL) {
+        PVOID arg0 = NULL;
+        if (SvSafeReadPtr((const void*)argv, &arg0) && arg0 != NULL) {
+          (void)SvTlvAddWideString(&tlv, 1u, (const uint16_t*)arg0, 180u);
+        }
+      }
+      SvHookPublishTlvWithCaller(kSvApiHostFxrInitForCommandLine, kSvApiCatScript, 0u, rc, &caller,
+                                 (uint64_t)safe_argc, &tlv);
+      if (caller.trust_tier == kSvCallerTrustUnbackedExec) {
+        (void)SvRingPublishSecuritySignal(kSvSignalDotNetInMemoryAssembly, kSvSeverityHigh, 88u,
+                                          caller.trust_tier, caller.caller_rva, (uint64_t)safe_argc,
+                                          "hostfxr_init_cmdline", 20u);
+      }
+    }
+    SvReentrancyLeave(slot);
+  }
+  return rc;
 }
 
 // ---------------------------------------------------------------------------
@@ -2093,10 +3068,24 @@ static const SvHookSpec kSvAmsiSpecs[] = {
      false},
 };
 
-static const SvHookSpec kSvClrJitSpecs[] = {
-    {"compileMethod", "clrjit!compileMethod", (void*)HookClrCompileMethod,
-     &g_orig_clr_compile_method, false},
-    {"getJit", "clrjit!getJit", (void*)HookClrGetJit, &g_orig_clr_get_jit, false},
+static const SvHookSpec kSvMscoreeSpecs[] = {
+    {"CLRCreateInstance", "mscoree!CLRCreateInstance", (void*)HookClrCreateInstance,
+     &g_orig_clr_create_instance, false},
+    {"CorBindToRuntimeEx", "mscoree!CorBindToRuntimeEx", (void*)HookCorBindToRuntimeEx,
+     &g_orig_cor_bind_to_runtime_ex, false},
+};
+
+static const SvHookSpec kSvCoreClrSpecs[] = {
+    {"coreclr_initialize", "coreclr!coreclr_initialize", (void*)HookCoreClrInitialize,
+     &g_orig_coreclr_initialize, false},
+};
+
+static const SvHookSpec kSvHostFxrSpecs[] = {
+    {"hostfxr_initialize_for_runtime_config", "hostfxr!hostfxr_initialize_for_runtime_config",
+     (void*)HookHostFxrInitForRuntimeConfig, &g_orig_hostfxr_init_config, false},
+    {"hostfxr_initialize_for_dotnet_command_line",
+     "hostfxr!hostfxr_initialize_for_dotnet_command_line", (void*)HookHostFxrInitForCommandLine,
+     &g_orig_hostfxr_init_cmdline, false},
 };
 
 static const SvHookSpec kSvCombaseSpecs[] = {
@@ -2164,9 +3153,15 @@ _Use_decl_annotations_ void SvHooksScriptComGetSpecs(SvModuleId mod_id,
   if (mod_id == kSvModAmsi) {
     *out_specs = kSvAmsiSpecs;
     *out_count = sizeof(kSvAmsiSpecs) / sizeof(kSvAmsiSpecs[0]);
-  } else if (mod_id == kSvModClrJit) {
-    *out_specs = kSvClrJitSpecs;
-    *out_count = sizeof(kSvClrJitSpecs) / sizeof(kSvClrJitSpecs[0]);
+  } else if (mod_id == kSvModMscoree) {
+    *out_specs = kSvMscoreeSpecs;
+    *out_count = sizeof(kSvMscoreeSpecs) / sizeof(kSvMscoreeSpecs[0]);
+  } else if (mod_id == kSvModCoreClr) {
+    *out_specs = kSvCoreClrSpecs;
+    *out_count = sizeof(kSvCoreClrSpecs) / sizeof(kSvCoreClrSpecs[0]);
+  } else if (mod_id == kSvModHostFxr) {
+    *out_specs = kSvHostFxrSpecs;
+    *out_count = sizeof(kSvHostFxrSpecs) / sizeof(kSvHostFxrSpecs[0]);
   } else if (mod_id == kSvModCombase) {
     *out_specs = kSvCombaseSpecs;
     *out_count = sizeof(kSvCombaseSpecs) / sizeof(kSvCombaseSpecs[0]);
