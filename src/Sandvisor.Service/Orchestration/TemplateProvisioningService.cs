@@ -833,6 +833,13 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
             }
             else
             {
+                SandvisorGlobalSettings currentSettings = await _configStore
+                    .GetSettingsAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                var provisioningOptions = new TemplateProvisioningOptions(
+                    TrimBackgroundServices: currentSettings.TemplateTrimBackgroundServices,
+                    DisableSmartAppControl: currentSettings.TemplateDisableSmartAppControl);
+
                 ReportProgress("TemplateStep.PreparingWinFsp", 15);
                 string? winFspPath = await EnsureWinFspInstallerCachedAsync(
                     requestedPath: null,
@@ -846,6 +853,7 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                     winFspPath,
                     baseImage.Architecture,
                     baseImage.ImageLanguage,
+                    provisioningOptions,
                     cancellationToken).ConfigureAwait(false);
                 AddCompletedStep("TemplateStep.StagingGuestDone");
 
@@ -861,6 +869,17 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                     startPercent: 45,
                     endPercent: 88,
                     cancellationToken).ConfigureAwait(false);
+
+                // Re-apply offline template policies after clean AirGapped OS specialization so Windows
+                // first-boot Defender initialization cannot reset Tamper Protection back to enabled (5),
+                // and Smart App Control remains deterministically Off when configured.
+                await WaitForExclusiveTemplateVhdxAccessAsync(templateVhdxPath, cancellationToken)
+                    .ConfigureAwait(false);
+                await _baseImageBuilder.ApplyOfflineTemplatePoliciesAsync(
+                    templateVhdxPath,
+                    provisioningOptions,
+                    cancellationToken).ConfigureAwait(false);
+
                 AddCompletedStep("TemplateStep.SpecializingWindowsDone");
             }
 
@@ -1244,6 +1263,40 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
             }
 
             HostEnvironmentService.TryDeleteFileBestEffort(provisioningVmgsPath, _logger);
+        }
+    }
+
+    private static async Task WaitForExclusiveTemplateVhdxAccessAsync(
+        string vhdxPath,
+        CancellationToken cancellationToken)
+    {
+        DateTimeOffset deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(15);
+        IOException? lastSharingError = null;
+
+        while (true)
+        {
+            try
+            {
+                using var probe = new FileStream(
+                    vhdxPath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.None);
+                return;
+            }
+            catch (IOException ex)
+            {
+                lastSharingError = ex;
+            }
+
+            if (DateTimeOffset.UtcNow >= deadline)
+            {
+                throw new IOException(
+                    $"Timed out waiting for exclusive access to template VHDX '{vhdxPath}' after specialization.",
+                    lastSharingError);
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(250), cancellationToken).ConfigureAwait(false);
         }
     }
 

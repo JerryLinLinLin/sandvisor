@@ -736,6 +736,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                             standbyVm: null,
                             defaultBehaviorMonitoring: state.Settings.EnableBehaviorMonitoring,
                             defaultApiHooking: state.Settings.EnableApiHooking,
+                            disableWindowsSecurity: restartCallerSettings.DefaultDisableWindowsSecurity,
                             cancellationToken: cancellationToken).ConfigureAwait(false);
                     }
                     catch (SandboxAdmissionException ex)
@@ -1443,6 +1444,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         defaultBehaviorMonitoring: state.Settings.EnableBehaviorMonitoring,
                         defaultApiHooking: state.Settings.EnableBehaviorMonitoring && state.Settings.EnableApiHooking,
                         allowSavedStateRestore: allowSavedStateRestore,
+                        disableWindowsSecurity: existingCallerSettings.DefaultDisableWindowsSecurity,
                         cancellationToken: cancellationToken).ConfigureAwait(false);
                 }
             }
@@ -1476,6 +1478,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         string? trackedEphemeralTemplateId = null;
         bool defaultBehaviorMonitoring = Volatile.Read(ref _defaultBehaviorMonitoringEnabled);
         bool defaultApiHooking = Volatile.Read(ref _defaultApiHookingEnabled);
+        bool defaultDisableWindowsSecurity = false;
         bool allowStandbyAttempt = true;
 
         try
@@ -1564,6 +1567,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                     bool effectiveApiHooking = effectiveBehaviorMonitoring
                         && (launchRequest.ApiHookingOverride ?? state.Settings.EnableApiHooking);
                     defaultApiHooking = effectiveApiHooking;
+                    defaultDisableWindowsSecurity = callerSettings.DefaultDisableWindowsSecurity;
                     ClipboardMode effectiveClipboard = launchRequest.ClipboardOverride
                         ?? callerSettings.DefaultClipboardMode;
                     GpuMode effectiveGpuMode = launchRequest.GpuModeOverride
@@ -1929,6 +1933,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 claimedStandby: claimedStandby,
                 defaultBehaviorMonitoring: defaultBehaviorMonitoring,
                 defaultApiHooking: defaultApiHooking,
+                disableWindowsSecurity: defaultDisableWindowsSecurity,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -1960,6 +1965,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         bool defaultBehaviorMonitoring,
         bool defaultApiHooking = false,
         bool allowSavedStateRestore = true,
+        bool disableWindowsSecurity = false,
         CancellationToken cancellationToken = default)
     {
         string lifecycleKey = ActivityLogStore.GetLifecycleKey(effectiveProfile.LifecycleMode);
@@ -2013,6 +2019,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 allowSavedStateRestore: allowSavedStateRestore,
                 resolvedTargets: resolvedTargets,
                 trackedCopyOp: trackedCopyOp,
+                disableWindowsSecurity: disableWindowsSecurity,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             string runningLifecycleKey = ActivityLogStore.GetLifecycleKey(launchedSession.LifecycleMode);
@@ -2092,6 +2099,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         IReadOnlyList<ResolvedTargetItem>? resolvedTargets = null,
         TrackedCopyOperation? trackedCopyOp = null,
         bool stopOnReset = false,
+        bool disableWindowsSecurity = false,
         CancellationToken cancellationToken = default)
     {
         bool fromStandby = standbyVm is not null;
@@ -2987,6 +2995,40 @@ internal sealed partial class SandboxRuntimeCoordinator
                 if (!clipboardConfigured && restrictGuestToHostClipboard)
                 {
                     LogGuestClipboardPolicyWarning(_logger, profile.Id, vmGuid);
+                }
+            }
+
+            // Apply dynamic in-sandbox Windows Security policy (SmartScreen + Defender real-time protection).
+            // Strictly skipped for Template Maintenance sessions so disabled security policies are never baked
+            // into sealed template VHDXs.
+            if (!isTemplateMaintenance)
+            {
+                if (fromStandby && standbyVm!.ConfiguredWindowsSecurityDisabled == disableWindowsSecurity)
+                {
+                    if (disableWindowsSecurity
+                        && standbyVm.ConfiguredWindowsSecurityTamperProtectionActive == true)
+                    {
+                        LogGuestWindowsSecurityTamperProtectionWarning(_logger, profile.Id, vmGuid);
+                    }
+                }
+                else
+                {
+                    GuestWindowsSecurityPolicyResult winSecResult = await _guestControlClient
+                        .ConfigureWindowsSecurityPolicyAsync(
+                            vmGuid,
+                            disableWindowsSecurity: disableWindowsSecurity,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                    if (!winSecResult.Success && disableWindowsSecurity)
+                    {
+                        LogGuestWindowsSecurityPolicyWarning(_logger, profile.Id, vmGuid);
+                    }
+                    else if (winSecResult.Success
+                        && disableWindowsSecurity
+                        && winSecResult.TamperProtectionActive == true)
+                    {
+                        LogGuestWindowsSecurityTamperProtectionWarning(_logger, profile.Id, vmGuid);
+                    }
                 }
             }
 

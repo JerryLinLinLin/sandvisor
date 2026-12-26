@@ -466,8 +466,8 @@
   "Settings.SectionAbout": "关于",
   "Settings.AboutDescription": "硬件虚拟化 Windows 桌面沙盒",
   "Nav.Inspector": "行为监视",
-  "Settings.SectionTemplateDefaults": "模板编辑默认配置",
-  "Tip.SettingsTemplateDefaults": "仅在打开软件模板安装或更新软件时使用。这些配置不会保存在模板内，也不会覆盖沙盒自身的设置。",
+  "Settings.SectionTemplateDefaults": "软件模板默认配置",
+  "Tip.SettingsTemplateDefaults": "CPU、内存、网络与剪贴板仅在打开模板编辑桌面时使用；下方的系统精简项会写入新建的软件模板，并由后续沙盒继承。",
   "Sandboxes.TabStatus": "状态",
   "Sandboxes.StatusOverviewTitle": "行为概览",
   "Sandboxes.OpenInInspector": "在行为监视中查看详情 →",
@@ -1240,5 +1240,11 @@
   "Inspector.ProcessFilterWithSignals": "含安全信号",
   "Agent.TamperedShort": "监控疑似被篡改",
   "Agent.InspectorTamperedBanner": "检测到沙盒内监控组件疑似遭到篡改，主机侧已保存的记录与网络隔离仍正常生效。",
-  "Agent.InspectorViewTamperEvents": "查看篡改记录"
+  "Agent.InspectorViewTamperEvents": "查看篡改记录",
+  "Settings.DefaultDisableWindowsSecurityLabel": "关闭 Windows 安全防护",
+  "Tip.SettingsDefaultDisableWindowsSecurity": "Windows 安全防护默认保持开启。打开此开关后将在新沙盒内关闭 SmartScreen 筛选与 Microsoft Defender 实时保护，可加快安装包与应用首次启动速度，并避免样本分析时被自动隔离。关闭 Defender 实时保护需使用新创建的软件模板。",
+  "Settings.TemplateTrimBackgroundServicesLabel": "精简后台服务与自动更新",
+  "Tip.SettingsTemplateTrimBackgroundServices": "创建新模板时停用非必要系统服务、计划任务、系统遥测以及 Windows、应用商店与 Edge 后台自动更新，降低待机 CPU 与内存占用。仍支持手动安装软件。",
+  "Settings.TemplateDisableSmartAppControlLabel": "关闭 Smart App Control",
+  "Tip.SettingsTemplateDisableSmartAppControl": "创建新模板时将 Windows 11 默认的 Smart App Control 从评估模式切换为关闭，消除应用启动时的云端信誉与代码完整性检查延迟。"
 }

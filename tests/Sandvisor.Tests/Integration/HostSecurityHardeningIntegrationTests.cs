@@ -447,6 +447,92 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
         Assert.False(deniedStandbyChange.Success);
         Assert.Equal(IpcErrorCodes.ElevationRequired, deniedStandbyChange.ErrorCode);
 
+        // Template background-trim and Smart App Control defaults are machine-wide admin settings,
+        // while DefaultDisableWindowsSecurity is a per-user sandbox preference stored in UserSettings[callerSid].
+        SandvisorGlobalSettings prePerfSettings = await harness.ConfigStore.GetSettingsAsync(ct);
+        Assert.True(prePerfSettings.TemplateTrimBackgroundServices);
+        Assert.True(prePerfSettings.TemplateDisableSmartAppControl);
+        Assert.False(prePerfSettings.DefaultDisableWindowsSecurity);
+
+        IpcResponse deniedTemplateTrimChange = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: prePerfSettings with { TemplateTrimBackgroundServices = false }),
+            userACaller,
+            ct);
+        Assert.False(deniedTemplateTrimChange.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, deniedTemplateTrimChange.ErrorCode);
+
+        IpcResponse deniedTemplateSacChange = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: prePerfSettings with { TemplateDisableSmartAppControl = false }),
+            userACaller,
+            ct);
+        Assert.False(deniedTemplateSacChange.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, deniedTemplateSacChange.ErrorCode);
+
+        IpcResponse allowedUserWinSecChange = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: prePerfSettings with { DefaultDisableWindowsSecurity = true }),
+            userACaller,
+            ct);
+        Assert.True(allowedUserWinSecChange.Success, allowedUserWinSecChange.ErrorMessage);
+        Assert.True(allowedUserWinSecChange.State!.Settings.DefaultDisableWindowsSecurity);
+        SandvisorStateDocument persistedAfterUserWinSec = await harness.ConfigStore.GetStateAsync(ct);
+        Assert.False(persistedAfterUserWinSec.Settings.DefaultDisableWindowsSecurity);
+        Assert.True(persistedAfterUserWinSec.GetEffectiveSettingsForUser(UserASid).DefaultDisableWindowsSecurity);
+        Assert.False(persistedAfterUserWinSec.GetEffectiveSettingsForUser(UserBSid).DefaultDisableWindowsSecurity);
+        Assert.False(SandboxOrchestrator.HasStandbyTargetSettingChanged(
+            prePerfSettings,
+            prePerfSettings with { DefaultDisableWindowsSecurity = true }));
+
+        // Restore User A's DefaultDisableWindowsSecurity override back to default (false) and verify Admin can update template flags.
+        IpcResponse restoreUserWinSec = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: prePerfSettings with { DefaultDisableWindowsSecurity = false }),
+            userACaller,
+            ct);
+        Assert.True(restoreUserWinSec.Success, restoreUserWinSec.ErrorMessage);
+
+        IpcResponse adminTemplateOptChange = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: prePerfSettings with
+                {
+                    TemplateTrimBackgroundServices = false,
+                    TemplateDisableSmartAppControl = false,
+                }),
+            adminCaller,
+            ct);
+        Assert.True(adminTemplateOptChange.Success, adminTemplateOptChange.ErrorMessage);
+        Assert.False(adminTemplateOptChange.State!.Settings.TemplateTrimBackgroundServices);
+        Assert.False(adminTemplateOptChange.State!.Settings.TemplateDisableSmartAppControl);
+        IpcResponse restoreAdminTemplateOpt = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.UpdateSettings,
+                Settings: prePerfSettings),
+            adminCaller,
+            ct);
+        Assert.True(restoreAdminTemplateOpt.Success, restoreAdminTemplateOpt.ErrorMessage);
+
+        // Legacy state.json payloads without the new fields deserialize to safe defaults.
+        SandvisorGlobalSettings? legacyPerfDefaults = System.Text.Json.JsonSerializer.Deserialize(
+            """{"dataRootPath":"C:\\ProgramData\\Sandvisor"}""",
+            SandvisorStateJsonContext.Default.SandvisorGlobalSettings);
+        Assert.NotNull(legacyPerfDefaults);
+        Assert.False(legacyPerfDefaults.DefaultDisableWindowsSecurity);
+        Assert.True(legacyPerfDefaults.TemplateTrimBackgroundServices);
+        Assert.True(legacyPerfDefaults.TemplateDisableSmartAppControl);
+
         IpcResponse deniedClearLog = await harness.Orchestrator.HandleRequestAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.ClearActivityLog),
             userACaller,

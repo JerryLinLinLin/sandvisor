@@ -15,6 +15,7 @@ using System.Text.Json;
 using System.Xml.Linq;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Win32;
 using Sandvisor.App.Services;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
@@ -73,6 +74,7 @@ public sealed class TemplateProvisioningAndRemediationIntegrationTests : Service
             winFspMsiPath: hostWinFspMsiPath,
             processorArchitecture: "amd64",
             imageLanguage: "en-US",
+            provisioningOptions: null,
             cancellationToken: ct);
 
         StagedTemplateGuestEnvironment stagedB = await InvokeStageTemplateGuestEnvironmentToRootAsync(
@@ -82,6 +84,7 @@ public sealed class TemplateProvisioningAndRemediationIntegrationTests : Service
             winFspMsiPath: hostWinFspMsiPath,
             processorArchitecture: "amd64",
             imageLanguage: "zh-CN",
+            provisioningOptions: null,
             cancellationToken: ct);
 
         GuestEnvironmentLayout layoutA = stagedA.Layout;
@@ -1212,6 +1215,7 @@ public sealed class TemplateProvisioningAndRemediationIntegrationTests : Service
             winFspMsiPath: null,
             processorArchitecture: "amd64",
             imageLanguage: "en-US",
+            provisioningOptions: null,
             cancellationToken: ct);
 
         string provisionScriptPath = Assert.Single(
@@ -1253,6 +1257,130 @@ public sealed class TemplateProvisioningAndRemediationIntegrationTests : Service
         Assert.Equal(2, GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
         Assert.Equal(2, GuestEnvironmentCompatibility.MinimumSupportedTemplateEnvironmentVersion);
         Assert.False(string.IsNullOrWhiteSpace(staged.Layout.GuestAgentExecutablePath));
+    }
+
+    [Fact]
+    public async Task TemplateProvisioningRespectsTrimBackgroundServicesAndSmartAppControlOptions()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string fakeGuestAgent = Path.Combine(TempRoot, "Sandvisor.GuestAgent.exe");
+        File.Copy(Path.Combine(Environment.SystemDirectory, "whoami.exe"), fakeGuestAgent, overwrite: true);
+
+        // 1. Default template options (TrimBackgroundServices=true, DisableSmartAppControl=true)
+        //    write BackgroundTrimEnabled=1 strictly AFTER sc.exe create and BEFORE --init-policy,
+        //    include optional trims, and turn Smart App Control Off + refresh CiTool.
+        string defaultRoot = Path.Combine(TempRoot, "tpl-opt-default");
+        Directory.CreateDirectory(Path.Combine(defaultRoot, "Windows", "System32"));
+        StagedTemplateGuestEnvironment defaultStaged = await InvokeStageTemplateGuestEnvironmentToRootAsync(
+            null,
+            defaultRoot,
+            fakeGuestAgent,
+            winFspMsiPath: null,
+            processorArchitecture: "amd64",
+            imageLanguage: "en-US",
+            provisioningOptions: new TemplateProvisioningOptions(
+                TrimBackgroundServices: true,
+                DisableSmartAppControl: true),
+            cancellationToken: ct);
+
+        string defaultScriptPath = Assert.Single(
+            Directory.EnumerateFiles(Path.Combine(defaultRoot, "Windows", "Temp"), "*.cmd"));
+        string defaultScript = await File.ReadAllTextAsync(defaultScriptPath, ct);
+
+        int scCreateIdx = defaultScript.IndexOf(
+            $"sc.exe create {defaultStaged.Layout.GuestAgentServiceName}",
+            StringComparison.Ordinal);
+        int trimFlagOnIdx = defaultScript.IndexOf(
+            $"{GuestBackgroundOptimizationPolicy.BackgroundTrimEnabledValueName} /t REG_DWORD /d 1",
+            StringComparison.Ordinal);
+        int initPolicyIdx = defaultScript.IndexOf(
+            $"--init-policy --service-name {defaultStaged.Layout.GuestAgentServiceName}",
+            StringComparison.Ordinal);
+        Assert.True(scCreateIdx >= 0 && trimFlagOnIdx > scCreateIdx && initPolicyIdx > trimFlagOnIdx,
+            "BackgroundTrimEnabled must be written strictly after sc.exe create and before --init-policy.");
+
+        Assert.Contains("VerifiedAndReputablePolicyState /t REG_DWORD /d 0", defaultScript, StringComparison.Ordinal);
+        Assert.Contains("CiTool.exe -r", defaultScript, StringComparison.Ordinal);
+        Assert.Contains("AllowTelemetry /t REG_DWORD /d 0", defaultScript, StringComparison.Ordinal);
+        Assert.Contains("sc.exe config DiagTrack start= disabled", defaultScript, StringComparison.Ordinal);
+        Assert.Contains("OneDriveSetup /f", defaultScript, StringComparison.Ordinal);
+        Assert.Contains(@"\Microsoft\Windows\Registry\rgnupdt-run", defaultScript, StringComparison.Ordinal);
+
+        // 2. Opt-out options (TrimBackgroundServices=false, DisableSmartAppControl=false)
+        //    write BackgroundTrimEnabled=0 in the same order, omit optional trims & Smart App Control,
+        //    and preserve Core Session / RAIL / OOBE commands.
+        string minimalRoot = Path.Combine(TempRoot, "tpl-opt-minimal");
+        Directory.CreateDirectory(Path.Combine(minimalRoot, "Windows", "System32"));
+        StagedTemplateGuestEnvironment minimalStaged = await InvokeStageTemplateGuestEnvironmentToRootAsync(
+            null,
+            minimalRoot,
+            fakeGuestAgent,
+            winFspMsiPath: null,
+            processorArchitecture: "amd64",
+            imageLanguage: "en-US",
+            provisioningOptions: new TemplateProvisioningOptions(
+                TrimBackgroundServices: false,
+                DisableSmartAppControl: false),
+            cancellationToken: ct);
+
+        string minimalScriptPath = Assert.Single(
+            Directory.EnumerateFiles(Path.Combine(minimalRoot, "Windows", "Temp"), "*.cmd"));
+        string minimalScript = await File.ReadAllTextAsync(minimalScriptPath, ct);
+
+        int minScCreateIdx = minimalScript.IndexOf(
+            $"sc.exe create {minimalStaged.Layout.GuestAgentServiceName}",
+            StringComparison.Ordinal);
+        int trimFlagOffIdx = minimalScript.IndexOf(
+            $"{GuestBackgroundOptimizationPolicy.BackgroundTrimEnabledValueName} /t REG_DWORD /d 0",
+            StringComparison.Ordinal);
+        int minInitPolicyIdx = minimalScript.IndexOf(
+            $"--init-policy --service-name {minimalStaged.Layout.GuestAgentServiceName}",
+            StringComparison.Ordinal);
+        Assert.True(minScCreateIdx >= 0 && trimFlagOffIdx > minScCreateIdx && minInitPolicyIdx > trimFlagOffIdx,
+            "BackgroundTrimEnabled=0 must be written strictly after sc.exe create and before --init-policy.");
+
+        Assert.DoesNotContain("VerifiedAndReputablePolicyState", minimalScript, StringComparison.Ordinal);
+        Assert.DoesNotContain("CiTool.exe -r", minimalScript, StringComparison.Ordinal);
+        Assert.DoesNotContain("AllowTelemetry", minimalScript, StringComparison.Ordinal);
+        Assert.DoesNotContain("UpdateDefault", minimalScript, StringComparison.Ordinal);
+        Assert.DoesNotContain("sc.exe config DiagTrack", minimalScript, StringComparison.Ordinal);
+        Assert.DoesNotContain("sc.exe config edgeupdate", minimalScript, StringComparison.Ordinal);
+        Assert.DoesNotContain(@"\Microsoft\Windows\Defrag\ScheduledDefrag", minimalScript, StringComparison.Ordinal);
+        Assert.DoesNotContain("OneDriveSetup /f", minimalScript, StringComparison.Ordinal);
+
+        // Core Session / RAIL / OOBE commands remain intact.
+        Assert.Contains("EnableFirstLogonAnimation /t REG_DWORD /d 0", minimalScript, StringComparison.Ordinal);
+        Assert.Contains("DisableAutomaticRestartSignOn /t REG_DWORD /d 1", minimalScript, StringComparison.Ordinal);
+        Assert.Contains("RemoteAppLogoffTimeLimit /t REG_DWORD /d 3600000", minimalScript, StringComparison.Ordinal);
+        Assert.Contains("DisablePrivacyExperience /t REG_DWORD /d 1", minimalScript, StringComparison.Ordinal);
+        Assert.Contains(@"\Microsoft\Windows\Registry\rgnupdt-run", minimalScript, StringComparison.Ordinal);
+        Assert.Contains(@"\Microsoft\Windows\Registry\rgnupdt-cleanup", minimalScript, StringComparison.Ordinal);
+
+        // 3. OfflineTemplateHiveConfigurator uses the exact sign-extended x64 HKEY_LOCAL_MACHINE handle,
+        //    validates hive presence, and resolves Select\Current accurately.
+        Assert.Equal(Registry.LocalMachine.Handle.DangerousGetHandle(), OfflineTemplateHiveConfigurator.HkeyLocalMachine);
+        Assert.Throws<FileNotFoundException>(() =>
+            OfflineTemplateHiveConfigurator.ApplyOfflineTemplatePolicies(
+                defaultRoot,
+                new TemplateProvisioningOptions(TrimBackgroundServices: true, DisableSmartAppControl: true)));
+
+        string testRootKey = $@"Software\SandvisorTest_{Guid.NewGuid():N}";
+        try
+        {
+            using RegistryKey syntheticSystem = Registry.CurrentUser.CreateSubKey(testRootKey, writable: true)!;
+            Assert.Equal(1u, OfflineTemplateHiveConfigurator.ReadCurrentControlSetIndex(syntheticSystem.Handle));
+
+            using (RegistryKey selectKey = syntheticSystem.CreateSubKey("Select", writable: true)!)
+            {
+                selectKey.SetValue("Current", 2, RegistryValueKind.DWord);
+            }
+
+            Assert.Equal(2u, OfflineTemplateHiveConfigurator.ReadCurrentControlSetIndex(syntheticSystem.Handle));
+        }
+        finally
+        {
+            Registry.CurrentUser.DeleteSubKeyTree(testRootKey, throwOnMissingSubKey: false);
+        }
     }
 
     [Fact]
@@ -1437,5 +1565,6 @@ public sealed class TemplateProvisioningAndRemediationIntegrationTests : Service
         string? winFspMsiPath,
         string? processorArchitecture,
         string? imageLanguage,
+        TemplateProvisioningOptions? provisioningOptions,
         CancellationToken cancellationToken);
 }

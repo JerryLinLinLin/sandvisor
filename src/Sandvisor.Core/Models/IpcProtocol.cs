@@ -173,6 +173,7 @@ public static class GuestControlCommands
     public const string VerifyGpuReady = "VerifyGpuReady";
     public const string BootstrapSessionKey = "BootstrapSessionKey";
     public const string ConfigureClipboardPolicy = "ConfigureClipboardPolicy";
+    public const string ConfigureWindowsSecurityPolicy = "ConfigureWindowsSecurityPolicy";
     public const string ShutdownGuest = "ShutdownGuest";
     public const string ExecCommandStream = "ExecCommandStream";
     public const string ExecJobControl = "ExecJobControl";
@@ -572,7 +573,8 @@ public sealed record GuestControlRequest(
     IReadOnlyList<string>? WatchServiceNames = null,
     IReadOnlyList<string>? WatchScheduledTaskNames = null,
     IReadOnlyList<string>? WatchPersistentPaths = null,
-    bool? ResetTelemetry = null);
+    bool? ResetTelemetry = null,
+    bool? DisableWindowsSecurity = null);
 
 public sealed record GuestControlResponse(
     string RequestId,
@@ -614,7 +616,8 @@ public sealed record GuestControlResponse(
     bool? RdpListenerReady = null,
     bool? InteractiveSessionDisconnected = null,
     bool? SupportsTelemetryStream = null,
-    bool? SupportsApiHooking = null);
+    bool? SupportsApiHooking = null,
+    bool? TamperProtectionActive = null);
 
 public sealed record GuestSessionPrimeBootstrap(
     int WorkerProcessId,

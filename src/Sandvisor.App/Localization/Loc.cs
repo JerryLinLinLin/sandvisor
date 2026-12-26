@@ -1209,6 +1209,13 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string AgentInspectorTamperedBanner => GetApp("Agent.InspectorTamperedBanner");
     public string AgentInspectorViewTamperEvents => GetApp("Agent.InspectorViewTamperEvents");
 
+    public string SettingsDefaultDisableWindowsSecurityLabel => GetApp("Settings.DefaultDisableWindowsSecurityLabel");
+    public string TipSettingsDefaultDisableWindowsSecurity => GetApp("Tip.SettingsDefaultDisableWindowsSecurity");
+    public string SettingsTemplateTrimBackgroundServicesLabel => GetApp("Settings.TemplateTrimBackgroundServicesLabel");
+    public string TipSettingsTemplateTrimBackgroundServices => GetApp("Tip.SettingsTemplateTrimBackgroundServices");
+    public string SettingsTemplateDisableSmartAppControlLabel => GetApp("Settings.TemplateDisableSmartAppControlLabel");
+    public string TipSettingsTemplateDisableSmartAppControl => GetApp("Tip.SettingsTemplateDisableSmartAppControl");
+
     public static bool HasAppKey(string? key) => AppStrings.HasKey(key);
 
     public static string GetApp(string key) => AppStrings.Get(key);

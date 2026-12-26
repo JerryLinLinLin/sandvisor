@@ -1967,6 +1967,235 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task GuestBackgroundTrimFlagWindowsSecurityPolicyAndLoopbackRpcWorkEndToEnd()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string testRootKey = $@"Software\SandvisorTest_{Guid.NewGuid():N}";
+        try
+        {
+            using RegistryKey root = Registry.CurrentUser.CreateSubKey(testRootKey, writable: true)!;
+            using RegistryKey machineHive = root.CreateSubKey("Machine", writable: true)!;
+            using RegistryKey userHive = root.CreateSubKey("User", writable: true)!;
+
+            // 1. BackgroundTrimEnabled defaults to true when absent (legacy v2 templates) and respects explicit 0.
+            Assert.True(GuestBackgroundHardening.ReadBackgroundTrimEnabled(machineHive, "MissingSvc"));
+            Assert.Null(machineHive.OpenSubKey(GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix + "MissingSvc"));
+
+            using (RegistryKey paramKey = machineHive.CreateSubKey(
+                GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix + "TestAgentSvc\\Parameters",
+                writable: true)!)
+            {
+                paramKey.SetValue(GuestBackgroundOptimizationPolicy.BackgroundTrimEnabledValueName, 0, RegistryValueKind.DWord);
+            }
+
+            Assert.False(GuestBackgroundHardening.ReadBackgroundTrimEnabled(machineHive, "TestAgentSvc"));
+
+            // Seed optional services, AutoLoggers, tasks, and Run entries that must stay untouched when trim is disabled.
+            using (RegistryKey edgeSvc = machineHive.CreateSubKey(GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix + "edgeupdate", writable: true)!)
+            {
+                edgeSvc.SetValue("Start", 2, RegistryValueKind.DWord);
+            }
+
+            using (RegistryKey diagLogger = machineHive.CreateSubKey(GuestBackgroundOptimizationPolicy.AutoLoggerSubKeyPrefix + "AutoLogger-Diagtrack-Listener", writable: true)!)
+            {
+                diagLogger.SetValue("Start", 1, RegistryValueKind.DWord);
+            }
+
+            using (RegistryKey userRun = userHive.CreateSubKey(GuestBackgroundOptimizationPolicy.UserRunSubKey, writable: true)!)
+            {
+                userRun.SetValue("OneDrive", @"%LocalAppData%\Microsoft\OneDrive\OneDrive.exe /background", RegistryValueKind.ExpandString);
+            }
+
+            using (RegistryKey tree = machineHive.CreateSubKey(GuestBackgroundOptimizationPolicy.TaskCacheTreeSubKey, writable: true)!)
+            {
+                using (RegistryKey rgnRun = tree.CreateSubKey(@"Microsoft\Windows\Registry\rgnupdt-run", writable: true)!)
+                {
+                    rgnRun.SetValue("Id", "{10000000-0000-0000-0000-000000000001}", RegistryValueKind.String);
+                }
+
+                using (RegistryKey appraiser = tree.CreateSubKey(@"Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser", writable: true)!)
+                {
+                    appraiser.SetValue("Id", "{10000000-0000-0000-0000-000000000002}", RegistryValueKind.String);
+                }
+
+                using (RegistryKey edgeTask = tree.CreateSubKey("MicrosoftEdgeUpdateTaskMachineCore{AABB}", writable: true)!)
+                {
+                    edgeTask.SetValue("Id", "{10000000-0000-0000-0000-000000000003}", RegistryValueKind.String);
+                }
+            }
+
+            Assert.True(GuestBackgroundHardening.ApplyMachineHiveHardening(machineHive, trimBackgroundServices: false));
+            Assert.False(GuestBackgroundHardening.ApplyMachineHiveHardening(machineHive, trimBackgroundServices: false));
+
+            // Core session policies are applied, while optional telemetry/Edge/service/AutoLogger trims are skipped.
+            using (RegistryKey winlogon = machineHive.OpenSubKey(GuestBackgroundOptimizationPolicy.SystemPoliciesSubKey)!)
+            {
+                Assert.Equal(0, winlogon.GetValue("EnableFirstLogonAnimation"));
+                Assert.Equal(1, winlogon.GetValue("DisableAutomaticRestartSignOn"));
+            }
+
+            Assert.Null(machineHive.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\DataCollection"));
+            Assert.Null(machineHive.OpenSubKey(@"SOFTWARE\Policies\Microsoft\EdgeUpdate"));
+            using (RegistryKey edgeSvcAfter = machineHive.OpenSubKey(GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix + "edgeupdate")!)
+            {
+                Assert.Equal(2, edgeSvcAfter.GetValue("Start"));
+            }
+
+            using (RegistryKey diagLoggerAfter = machineHive.OpenSubKey(GuestBackgroundOptimizationPolicy.AutoLoggerSubKeyPrefix + "AutoLogger-Diagtrack-Listener")!)
+            {
+                Assert.Equal(1, diagLoggerAfter.GetValue("Start"));
+            }
+
+            IReadOnlyList<string> coreOnlyTasks = GuestBackgroundHardening.DiscoverPresentTargetScheduledTasks(
+                machineHive,
+                out bool treeReadable,
+                trimBackgroundServices: false);
+            Assert.True(treeReadable);
+            Assert.Equal([@"\Microsoft\Windows\Registry\rgnupdt-run"], coreOnlyTasks);
+
+            Assert.True(GuestBackgroundHardening.ApplyUserHiveHardening(userHive, trimBackgroundServices: false));
+            Assert.False(GuestBackgroundHardening.ApplyUserHiveHardening(userHive, trimBackgroundServices: false));
+            using (RegistryKey userRunAfter = userHive.OpenSubKey(GuestBackgroundOptimizationPolicy.UserRunSubKey)!)
+            {
+                Assert.NotNull(userRunAfter.GetValue("OneDrive"));
+            }
+
+            // 2. Dynamic Windows Security policy toggle (SmartScreen + Defender) and TamperProtection detection.
+            using (RegistryKey features = machineHive.CreateSubKey(GuestBackgroundOptimizationPolicy.DefenderFeaturesSubKey, writable: true)!)
+            {
+                features.SetValue(GuestBackgroundOptimizationPolicy.TamperProtectionValueName, 5, RegistryValueKind.DWord);
+            }
+
+            Assert.True(GuestBackgroundHardening.IsTamperProtectionActive(machineHive));
+            GuestBackgroundHardening.WindowsSecurityPolicyApplyResult disableResult = GuestBackgroundHardening.ApplyWindowsSecurityPolicyToHives(
+                machineHive,
+                userHive,
+                disableWindowsSecurity: true);
+            Assert.True(disableResult.Modified);
+            Assert.True(disableResult.TamperProtectionActive);
+
+            using (RegistryKey sysKey = machineHive.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\System")!)
+            {
+                Assert.Equal(0, sysKey.GetValue("EnableSmartScreen"));
+            }
+
+            using (RegistryKey explorerKey = machineHive.OpenSubKey(GuestBackgroundOptimizationPolicy.ExplorerSubKey)!)
+            {
+                Assert.Equal("Off", explorerKey.GetValue(GuestBackgroundOptimizationPolicy.ExplorerSmartScreenEnabledValueName));
+            }
+
+            using (RegistryKey rtpKey = machineHive.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection")!)
+            {
+                Assert.Equal(1, rtpKey.GetValue("DisableRealtimeMonitoring"));
+                Assert.Equal(1, rtpKey.GetValue("DisableBehaviorMonitoring"));
+                Assert.Equal(1, rtpKey.GetValue("DisableIOAVProtection"));
+                Assert.Equal(1, rtpKey.GetValue("DisableScriptScanning"));
+            }
+
+            using (RegistryKey appHostKey = userHive.OpenSubKey(GuestBackgroundOptimizationPolicy.UserAppHostSubKey)!)
+            {
+                Assert.Equal(0, appHostKey.GetValue(GuestBackgroundOptimizationPolicy.AppHostEnableWebContentEvaluationValueName));
+            }
+
+            // Second disable call is idempotent.
+            Assert.False(GuestBackgroundHardening.ApplyWindowsSecurityPolicyToHives(
+                machineHive,
+                userHive,
+                disableWindowsSecurity: true).Modified);
+
+            // Unlock TamperProtection (= 4) as clean template creation does, then re-enable Windows Security.
+            using (RegistryKey features = machineHive.CreateSubKey(GuestBackgroundOptimizationPolicy.DefenderFeaturesSubKey, writable: true)!)
+            {
+                features.SetValue(
+                    GuestBackgroundOptimizationPolicy.TamperProtectionValueName,
+                    unchecked((int)GuestBackgroundOptimizationPolicy.TamperProtectionDisabledValue),
+                    RegistryValueKind.DWord);
+            }
+
+            Assert.False(GuestBackgroundHardening.IsTamperProtectionActive(machineHive));
+            GuestBackgroundHardening.WindowsSecurityPolicyApplyResult restoreResult = GuestBackgroundHardening.ApplyWindowsSecurityPolicyToHives(
+                machineHive,
+                userHive,
+                disableWindowsSecurity: false);
+            Assert.True(restoreResult.Modified);
+            Assert.False(restoreResult.TamperProtectionActive);
+
+            using (RegistryKey sysKey = machineHive.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\System")!)
+            {
+                Assert.Null(sysKey.GetValue("EnableSmartScreen"));
+            }
+
+            using (RegistryKey explorerKey = machineHive.OpenSubKey(GuestBackgroundOptimizationPolicy.ExplorerSubKey)!)
+            {
+                Assert.Equal("Warn", explorerKey.GetValue(GuestBackgroundOptimizationPolicy.ExplorerSmartScreenEnabledValueName));
+            }
+
+            using (RegistryKey rtpKey = machineHive.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection")!)
+            {
+                Assert.Null(rtpKey.GetValue("DisableRealtimeMonitoring"));
+            }
+
+            using (RegistryKey appHostKey = userHive.OpenSubKey(GuestBackgroundOptimizationPolicy.UserAppHostSubKey)!)
+            {
+                Assert.Equal(1, appHostKey.GetValue(GuestBackgroundOptimizationPolicy.AppHostEnableWebContentEvaluationValueName));
+            }
+
+            Assert.False(GuestBackgroundHardening.ApplyWindowsSecurityPolicyToHives(
+                machineHive,
+                userHive,
+                disableWindowsSecurity: false).Modified);
+
+            // Defender local preference drift detection avoids spawning PowerShell on clean defaults,
+            // yet detects stuck local disable=1 overrides so true->false re-enable self-heals.
+            Assert.False(GuestBackgroundHardening.HasDefenderRealtimePreferenceDrift(machineHive, disableWindowsSecurity: false));
+            Assert.True(GuestBackgroundHardening.HasDefenderRealtimePreferenceDrift(machineHive, disableWindowsSecurity: true));
+            using (RegistryKey localRtp = machineHive.CreateSubKey(GuestBackgroundOptimizationPolicy.DefenderLocalRealTimeSubKey, writable: true)!)
+            {
+                localRtp.SetValue("DisableRealtimeMonitoring", 1, RegistryValueKind.DWord);
+                localRtp.SetValue("DisableBehaviorMonitoring", 1, RegistryValueKind.DWord);
+                localRtp.SetValue("DisableIOAVProtection", 1, RegistryValueKind.DWord);
+                localRtp.SetValue("DisableScriptScanning", 1, RegistryValueKind.DWord);
+            }
+
+            Assert.False(GuestBackgroundHardening.HasDefenderRealtimePreferenceDrift(machineHive, disableWindowsSecurity: true));
+            Assert.True(GuestBackgroundHardening.HasDefenderRealtimePreferenceDrift(machineHive, disableWindowsSecurity: false));
+
+            // 3. Real TCP loopback GuestControlServer RPC dispatch for ConfigureWindowsSecurityPolicy.
+            await using var mountManager = new Plan9MountManager(startWinFspDispatcher: false);
+            await using GuestControlServer server = GuestControlServer.CreateForTcpLoopback(
+                listenPort: 0,
+                mountManager: mountManager,
+                ownsMountManager: false,
+                launchProcessesWithoutWindow: true);
+            server.Start();
+
+            using var client = new TcpClient { NoDelay = true };
+            await client.ConnectAsync(IPAddress.Loopback, server.LocalListenPort!.Value, ct);
+            NetworkStream stream = client.GetStream();
+
+            GuestControlResponse missingParamResp = await SendControlRequestAsync(
+                stream,
+                new GuestControlRequest("winsec-missing", GuestControlCommands.ConfigureWindowsSecurityPolicy),
+                ct);
+            Assert.False(missingParamResp.Success);
+            Assert.Contains("DisableWindowsSecurity", missingParamResp.ErrorMessage, StringComparison.Ordinal);
+
+            GuestControlResponse validResp = await SendControlRequestAsync(
+                stream,
+                new GuestControlRequest(
+                    "winsec-on",
+                    GuestControlCommands.ConfigureWindowsSecurityPolicy,
+                    DisableWindowsSecurity: true),
+                ct);
+            Assert.True(validResp.Success, validResp.ErrorMessage);
+        }
+        finally
+        {
+            Registry.CurrentUser.DeleteSubKeyTree(testRootKey, throwOnMissingSubKey: false);
+        }
+    }
+
+    [Fact]
     public void KernelTelemetryWinFspMountPrefixNormalizationAndUnregisterWorkEndToEnd()
     {
         var boundaryMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -3331,6 +3560,7 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             winFspMsiPath: hostWinFspMsiPath,
             guestLayout: layoutA,
             provisionScriptGuestPath: ProvisionScriptGuestPath,
+            provisioningOptions: null,
             cancellationToken: ct);
 
         // Verify GuestAgent staged in its randomized directory/filename.
@@ -5119,6 +5349,7 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         string? winFspMsiPath,
         GuestEnvironmentLayout guestLayout,
         string provisionScriptGuestPath,
+        TemplateProvisioningOptions? provisioningOptions,
         CancellationToken cancellationToken);
 
     [Fact]

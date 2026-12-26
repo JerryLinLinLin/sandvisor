@@ -235,6 +235,46 @@ public sealed partial class GuestControlServer
         return new GuestControlResponse(request.RequestId, Success: true);
     }
 
+    private GuestControlResponse HandleConfigureWindowsSecurityPolicy(
+        GuestControlRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (!request.DisableWindowsSecurity.HasValue)
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "DisableWindowsSecurity is required for ConfigureWindowsSecurityPolicy.");
+        }
+
+        bool? tamperProtectionActive = null;
+        if (IsGuestServiceRuntime)
+        {
+            try
+            {
+                GuestBackgroundHardening.WindowsSecurityPolicyApplyResult result =
+                    GuestBackgroundHardening.ApplyWindowsSecurityPolicyLiveBestEffort(
+                        SandvisorConstants.DefaultGuestUsername,
+                        request.DisableWindowsSecurity.Value,
+                        _telemetryCollector,
+                        cancellationToken);
+                tamperProtectionActive = result.TamperProtectionActive;
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException)
+            {
+                return new GuestControlResponse(
+                    request.RequestId,
+                    Success: false,
+                    ErrorMessage: ex.Message);
+            }
+        }
+
+        return new GuestControlResponse(
+            request.RequestId,
+            Success: true,
+            TamperProtectionActive: tamperProtectionActive);
+    }
+
     private unsafe void TryRecycleRdpClipInActiveSessionBestEffort()
     {
         if (!OperatingSystem.IsWindows()

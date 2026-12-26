@@ -92,7 +92,7 @@ Tier 2 cuts guest startup wait time and background contention before interactive
 
 First-logon profile creation moves out of daily launches into one-time template building. Before sealing a new Tier 1 software template, Sandvisor runs a best-effort hidden full-desktop logon inside the template VM. Windows 11 builds `UsrClass.dat`, runs Active Setup, completes AppReadiness, and registers inbox AppX packages once into the template disk. Every sandbox later spawned from that read-only template starts with a ready user profile.
 
-Sandvisor also keeps CPU and disk bandwidth free during startup by applying the two-phase guest background hardening described in [Chapter 2](02-storage-templates-and-software-store.md). That policy leaves Windows Defender active while suppressing Windows and Microsoft Edge update noise, background scheduled tasks, and transient logon console flashes.
+Sandvisor also keeps CPU and disk bandwidth free during startup by applying the two-phase guest background hardening and Smart App Control policy described in [Chapter 2](02-storage-templates-and-software-store.md). By default, templates suppress Windows and Microsoft Edge update noise, background scheduled tasks, Smart App Control evaluation checks, and transient logon console flashes while leaving Windows Defender active unless the user opts to disable Windows Security for new sandboxes.
 
 ### Tier 3: Hidden-desktop `WTSDisconnected` RAIL Session 1 pre-warming
 

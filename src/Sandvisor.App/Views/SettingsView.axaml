@@ -608,10 +608,29 @@
                     </StackPanel>
                   </Grid>
                 </Border>
+
+                <!-- Disable Windows Security (SmartScreen + Microsoft Defender real-time protection, opt-in) -->
+                <Border x:Name="DefaultDisableWindowsSecurityRow"
+                        Classes="PropRow"
+                        IsVisible="{Binding Search.ShowDefaultDisableWindowsSecurity}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding SettingsDefaultDisableWindowsSecurityLabel, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <controls:InfoTip x:Name="DefaultDisableWindowsSecurityInfoTip"
+                                        Tip="{Binding TipSettingsDefaultDisableWindowsSecurity, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                    <ToggleButton x:Name="DefaultDisableWindowsSecurityToggle"
+                                  Grid.Column="1"
+                                  Classes="FlatToggle"
+                                  IsChecked="{Binding DefaultDisableWindowsSecurity}" />
+                  </Grid>
+                </Border>
               </StackPanel>
             </Border>
 
-            <!-- SECTION 2B: TEMPLATE EDITOR DEFAULTS -->
+            <!-- SECTION 2B: TEMPLATE DEFAULTS -->
             <StackPanel Orientation="Horizontal"
                         Spacing="6"
                         Classes="SettingsSectionHeaderRow"
@@ -704,6 +723,44 @@
                         </DataTemplate>
                       </ComboBox.ItemTemplate>
                     </ComboBox>
+                  </Grid>
+                </Border>
+
+                <!-- Template Trim Background Services & Auto-Updates (Default ON) -->
+                <Border x:Name="TemplateTrimBackgroundServicesRow"
+                        Classes="PropRow"
+                        IsVisible="{Binding Search.ShowTemplateTrimBackgroundServices}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding SettingsTemplateTrimBackgroundServicesLabel, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <controls:InfoTip x:Name="TemplateTrimBackgroundServicesInfoTip"
+                                        Tip="{Binding TipSettingsTemplateTrimBackgroundServices, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                    <ToggleButton x:Name="TemplateTrimBackgroundServicesToggle"
+                                  Grid.Column="1"
+                                  Classes="FlatToggle"
+                                  IsChecked="{Binding TemplateTrimBackgroundServices}" />
+                  </Grid>
+                </Border>
+
+                <!-- Template Disable Smart App Control (Evaluation -> Off, Default ON) -->
+                <Border x:Name="TemplateDisableSmartAppControlRow"
+                        Classes="PropRow"
+                        IsVisible="{Binding Search.ShowTemplateDisableSmartAppControl}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding SettingsTemplateDisableSmartAppControlLabel, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <controls:InfoTip x:Name="TemplateDisableSmartAppControlInfoTip"
+                                        Tip="{Binding TipSettingsTemplateDisableSmartAppControl, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                    <ToggleButton x:Name="TemplateDisableSmartAppControlToggle"
+                                  Grid.Column="1"
+                                  Classes="FlatToggle"
+                                  IsChecked="{Binding TemplateDisableSmartAppControl}" />
                   </Grid>
                 </Border>
               </StackPanel>

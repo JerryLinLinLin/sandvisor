@@ -418,6 +418,7 @@ public sealed partial class BaseImageBuilder
         string? winFspMsiPath,
         string? processorArchitecture = null,
         string? imageLanguage = null,
+        TemplateProvisioningOptions? provisioningOptions = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(templateVhdxPath);
@@ -445,17 +446,50 @@ public sealed partial class BaseImageBuilder
                 winFspMsiPath);
         }
 
+        TemplateProvisioningOptions effectiveOptions = provisioningOptions ?? new TemplateProvisioningOptions();
+
         using ReadOnlyVhdxVolumeMount volumeMount = await ReadOnlyVhdxVolumeMount
             .AttachReadWriteAsync(fullTemplateVhdxPath, cancellationToken)
             .ConfigureAwait(false);
 
-        return await StageTemplateGuestEnvironmentToRootAsync(
+        StagedTemplateGuestEnvironment staged = await StageTemplateGuestEnvironmentToRootAsync(
             volumeMount.VolumeRootPath,
             guestAgentBinaryPath,
             winFspMsiPath,
             processorArchitecture,
             imageLanguage,
+            effectiveOptions,
             cancellationToken).ConfigureAwait(false);
+
+        // Apply offline registry baseline directly on the clean OS hives (unlock Microsoft Defender
+        // Tamper Protection so sandboxes can toggle Windows Security dynamically, and optionally
+        // set Smart App Control Evaluation -> Off before first kernel boot).
+        OfflineTemplateHiveConfigurator.ApplyOfflineTemplatePolicies(volumeMount.VolumeRootPath, effectiveOptions);
+        return staged;
+    }
+
+    public async Task ApplyOfflineTemplatePoliciesAsync(
+        string templateVhdxPath,
+        TemplateProvisioningOptions? provisioningOptions = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(templateVhdxPath);
+
+        string fullTemplateVhdxPath = Path.GetFullPath(templateVhdxPath);
+        if (!File.Exists(fullTemplateVhdxPath))
+        {
+            throw new FileNotFoundException(
+                $"Template VHDX '{fullTemplateVhdxPath}' does not exist.",
+                fullTemplateVhdxPath);
+        }
+
+        TemplateProvisioningOptions effectiveOptions = provisioningOptions ?? new TemplateProvisioningOptions();
+
+        using ReadOnlyVhdxVolumeMount volumeMount = await ReadOnlyVhdxVolumeMount
+            .AttachReadWriteAsync(fullTemplateVhdxPath, cancellationToken)
+            .ConfigureAwait(false);
+
+        OfflineTemplateHiveConfigurator.ApplyOfflineTemplatePolicies(volumeMount.VolumeRootPath, effectiveOptions);
     }
 
     internal static async Task<StagedTemplateGuestEnvironment> StageTemplateGuestEnvironmentToRootAsync(
@@ -464,6 +498,7 @@ public sealed partial class BaseImageBuilder
         string? winFspMsiPath,
         string? processorArchitecture = null,
         string? imageLanguage = null,
+        TemplateProvisioningOptions? provisioningOptions = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(windowsRoot);
@@ -474,6 +509,7 @@ public sealed partial class BaseImageBuilder
         string effectiveLanguage = string.IsNullOrWhiteSpace(imageLanguage)
             ? DefaultGuestLanguage
             : imageLanguage.Trim();
+        TemplateProvisioningOptions effectiveOptions = provisioningOptions ?? new TemplateProvisioningOptions();
 
         GuestEnvironmentLayout guestLayout = GuestEnvironmentLayoutGenerator.Generate();
         string provisionToken = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(5));
@@ -503,6 +539,7 @@ public sealed partial class BaseImageBuilder
             winFspMsiPath,
             guestLayout,
             provisionScriptGuestPath,
+            effectiveOptions,
             cancellationToken).ConfigureAwait(false);
 
         string protectedPasswordBase64 = ProtectPassword(guestPassword);
@@ -1382,9 +1419,11 @@ public sealed partial class BaseImageBuilder
         string? winFspMsiPath,
         GuestEnvironmentLayout guestLayout,
         string provisionScriptGuestPath,
-        CancellationToken cancellationToken)
+        TemplateProvisioningOptions? provisioningOptions = null,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(guestLayout);
+        TemplateProvisioningOptions effectiveOptions = provisioningOptions ?? new TemplateProvisioningOptions();
 
         if (string.IsNullOrWhiteSpace(guestAgentBinaryPath) || !File.Exists(guestAgentBinaryPath))
         {
@@ -1483,7 +1522,10 @@ public sealed partial class BaseImageBuilder
             "reg.exe delete \"HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\RunOnce\" /v tzsync /f >nul 2>&1",
         ];
 
-        GuestBackgroundOptimizationPolicy.AppendProvisioningCommands(provisionLines);
+        GuestBackgroundOptimizationPolicy.AppendProvisioningCommands(
+            provisionLines,
+            trimBackgroundServices: effectiveOptions.TrimBackgroundServices,
+            disableSmartAppControl: effectiveOptions.DisableSmartAppControl);
 
         provisionLines.Add("fsutil.exe behavior set disablelastaccess 1 >nul 2>&1");
         provisionLines.Add("powercfg.exe /h off >nul 2>&1");
@@ -1494,6 +1536,9 @@ public sealed partial class BaseImageBuilder
         provisionLines.Add($"sc.exe config {guestLayout.GuestAgentServiceName} start= demand >nul 2>&1");
         provisionLines.Add($"sc.exe failure {guestLayout.GuestAgentServiceName} reset= 60 actions= restart/1000/restart/2000/restart/5000 >nul 2>&1");
         provisionLines.Add($"sc.exe failureflag {guestLayout.GuestAgentServiceName} 1 >nul 2>&1");
+        provisionLines.Add(string.Create(
+            CultureInfo.InvariantCulture,
+            $"reg.exe add \"HKLM\\{GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix}{guestLayout.GuestAgentServiceName}\\Parameters\" /v {GuestBackgroundOptimizationPolicy.BackgroundTrimEnabledValueName} /t REG_DWORD /d {(effectiveOptions.TrimBackgroundServices ? 1 : 0)} /f >nul 2>&1"));
         provisionLines.Add($"\"{guestLayout.GuestAgentExecutablePath}\" --init-policy --service-name {guestLayout.GuestAgentServiceName} >nul 2>&1");
         provisionLines.Add("sc.exe config TermService start= auto >nul 2>&1");
         provisionLines.Add("netsh.exe advfirewall firewall delete rule name=\"Remote Desktop Service\" >nul 2>&1");
@@ -1506,7 +1551,10 @@ public sealed partial class BaseImageBuilder
         provisionLines.Add(":CleanDefaultUserHive");
         provisionLines.Add("reg.exe load HKU\\DefaultUserTmp \"C:\\Users\\Default\\NTUSER.DAT\" >nul 2>&1");
         provisionLines.Add("if errorlevel 1 exit /b 0");
-        GuestBackgroundOptimizationPolicy.AppendDefaultUserHiveCommands(provisionLines, @"HKU\DefaultUserTmp");
+        GuestBackgroundOptimizationPolicy.AppendDefaultUserHiveCommands(
+            provisionLines,
+            @"HKU\DefaultUserTmp",
+            trimBackgroundServices: effectiveOptions.TrimBackgroundServices);
         provisionLines.Add("reg.exe unload HKU\\DefaultUserTmp >nul 2>&1");
         provisionLines.Add("exit /b 0");
         provisionLines.Add(string.Empty);

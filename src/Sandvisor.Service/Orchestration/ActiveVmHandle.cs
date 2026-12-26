@@ -38,6 +38,8 @@ public sealed class ActiveVmHandle
         string? guestAgentInstanceId = null,
         bool guestAgentUpToDate = false,
         bool? configuredClipboardRestricted = null,
+        bool? configuredWindowsSecurityDisabled = null,
+        bool? configuredWindowsSecurityTamperProtectionActive = null,
         string? guestUserProfilePath = null,
         string? primedByUserSid = null)
     {
@@ -78,6 +80,8 @@ public sealed class ActiveVmHandle
         GuestAgentInstanceId = string.IsNullOrWhiteSpace(guestAgentInstanceId) ? null : guestAgentInstanceId.Trim();
         GuestAgentUpToDate = guestAgentUpToDate;
         ConfiguredClipboardRestricted = configuredClipboardRestricted;
+        ConfiguredWindowsSecurityDisabled = configuredWindowsSecurityDisabled;
+        ConfiguredWindowsSecurityTamperProtectionActive = configuredWindowsSecurityTamperProtectionActive;
         GuestUserProfilePath = string.IsNullOrWhiteSpace(guestUserProfilePath) ? null : guestUserProfilePath.Trim();
         _primedByUserSid = string.IsNullOrWhiteSpace(primedByUserSid) ? null : primedByUserSid.Trim();
     }
@@ -145,6 +149,10 @@ public sealed class ActiveVmHandle
     public bool GuestAgentUpToDate { get; }
 
     public bool? ConfiguredClipboardRestricted { get; }
+
+    public bool? ConfiguredWindowsSecurityDisabled { get; }
+
+    public bool? ConfiguredWindowsSecurityTamperProtectionActive { get; }
 
     public string? GuestUserProfilePath { get; }
 

@@ -63,6 +63,10 @@ internal readonly record struct GuestAgentUpgradeResult(
     bool SupportsTelemetryStream = false,
     bool SupportsApiHooking = false);
 
+internal readonly record struct GuestWindowsSecurityPolicyResult(
+    bool Success,
+    bool? TamperProtectionActive = null);
+
 internal sealed partial class GuestControlClient
 {
     private readonly record struct CachedHostFileHash(
@@ -402,6 +406,41 @@ internal sealed partial class GuestControlClient
         catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or SocketException or IOException or UnauthorizedAccessException)
         {
             return false;
+        }
+    }
+
+    public async Task<GuestWindowsSecurityPolicyResult> ConfigureWindowsSecurityPolicyAsync(
+        Guid runtimeVmId,
+        bool disableWindowsSecurity,
+        CancellationToken cancellationToken = default)
+    {
+        if (runtimeVmId == Guid.Empty)
+        {
+            return new GuestWindowsSecurityPolicyResult(Success: false);
+        }
+
+        try
+        {
+            GuestControlResponse response = await SendRequestAsync(
+                runtimeVmId,
+                new GuestControlRequest(
+                    RequestId: Guid.NewGuid().ToString("N"),
+                    Command: GuestControlCommands.ConfigureWindowsSecurityPolicy,
+                    DisableWindowsSecurity: disableWindowsSecurity),
+                TimeSpan.FromSeconds(20),
+                cancellationToken).ConfigureAwait(false);
+
+            return new GuestWindowsSecurityPolicyResult(
+                Success: response.Success,
+                TamperProtectionActive: response.TamperProtectionActive);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or SocketException or IOException or UnauthorizedAccessException)
+        {
+            return new GuestWindowsSecurityPolicyResult(Success: false);
         }
     }
 

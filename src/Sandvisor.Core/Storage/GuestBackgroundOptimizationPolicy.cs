@@ -7,16 +7,22 @@ public readonly record struct GuestRegistryDwordPolicy(
     string ValueName,
     int Value);
 
+public sealed record TemplateProvisioningOptions(
+    bool TrimBackgroundServices = true,
+    bool DisableSmartAppControl = true);
+
 /// <summary>
-/// Declarative catalog of Windows 11, Microsoft Edge, WebView2, and background
-/// telemetry/update suppressions shared by template provisioning and GuestAgent
-/// startup hardening. Every key and value follows official Windows ADMX /
-/// Microsoft Edge policy schemas and contains zero product-identifying tokens.
+/// Declarative catalog of Windows 11, Microsoft Edge, WebView2, Smart App Control,
+/// Windows Security, and background telemetry/update policies shared by template
+/// provisioning and GuestAgent startup/runtime configuration. Every key and value
+/// follows official Windows ADMX / Microsoft Edge policy schemas and contains zero
+/// product-identifying tokens.
 /// </summary>
 public static class GuestBackgroundOptimizationPolicy
 {
     public const int CurrentBaselineRevision = 5;
     public const string BaselineRevisionValueName = "BaselineRevision";
+    public const string BackgroundTrimEnabledValueName = "BackgroundTrimEnabled";
     public const string EdgeUpdateFirewallRuleNamePrefix = "Block Browser Auto-Update";
 
     public const string SystemPoliciesSubKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
@@ -31,6 +37,28 @@ public static class GuestBackgroundOptimizationPolicy
     public const string ServicesSubKeyPrefix = @"SYSTEM\CurrentControlSet\Services\";
     public const string AutoLoggerSubKeyPrefix = @"SYSTEM\CurrentControlSet\Control\WMI\Autologger\";
     public const string TaskCacheTreeSubKey = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree";
+
+    // Smart App Control (App Control for Business / Code Integrity)
+    public const string CiPolicySubKey = @"SYSTEM\CurrentControlSet\Control\CI\Policy";
+    public const string CiPolicyControlSetRelativeSubKey = @"Control\CI\Policy";
+    public const string SmartAppControlValueName = "VerifiedAndReputablePolicyState";
+    public const uint SmartAppControlOffValue = 0u;
+
+    // Windows Security (Defender Tamper Protection, Real-Time Protection, SmartScreen)
+    public const string OfflineDefenderFeaturesSubKey = @"Microsoft\Windows Defender\Features";
+    public const string DefenderFeaturesSubKey = @"SOFTWARE\Microsoft\Windows Defender\Features";
+    public const string DefenderLocalRealTimeSubKey = @"SOFTWARE\Microsoft\Windows Defender\Real-Time Protection";
+    public const string TamperProtectionValueName = "TamperProtection";
+    public const uint TamperProtectionDisabledValue = 4u;
+    public const string WindowsSystemPoliciesSubKey = @"SOFTWARE\Policies\Microsoft\Windows\System";
+    public const string ExplorerSubKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer";
+    public const string ExplorerSmartScreenEnabledValueName = "SmartScreenEnabled";
+    public const string ExplorerSmartScreenOffValue = "Off";
+    public const string ExplorerSmartScreenWarnValue = "Warn";
+    public const string DefenderRealTimePoliciesSubKey = @"SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection";
+    public const string DefenderSpynetPoliciesSubKey = @"SOFTWARE\Policies\Microsoft\Windows Defender\Spynet";
+    public const string UserAppHostSubKey = @"Software\Microsoft\Windows\CurrentVersion\AppHost";
+    public const string AppHostEnableWebContentEvaluationValueName = "EnableWebContentEvaluation";
 
     private const string WindowsUpdatePoliciesSubKey = @"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate";
     private const string WindowsUpdateAuPoliciesSubKey = @"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU";
@@ -54,9 +82,9 @@ public static class GuestBackgroundOptimizationPolicy
         @"Software\Microsoft\Windows\CurrentVersion\CloudExperienceHost\Intent\PersonalDataExport";
     private const string UserProfileEngagementSubKey = @"Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement";
 
-    private static readonly GuestRegistryDwordPolicy[] s_machinePolicyDwords =
+    // Always-on session, RAIL, and OOBE prerequisites (never disabled by user toggles).
+    private static readonly GuestRegistryDwordPolicy[] s_coreSessionMachinePolicyDwords =
     [
-        // Session UX & RAIL compatibility
         new(SystemPoliciesSubKey, "PromptOnSecureDesktop", 0),
         new(SystemPoliciesSubKey, "EnableFirstLogonAnimation", 0),
         new(SystemPoliciesSubKey, "DisableAutomaticRestartSignOn", 1),
@@ -65,7 +93,11 @@ public static class GuestBackgroundOptimizationPolicy
         new(TerminalServicesPoliciesSubKey, "RemoteAppLogoffTimeLimit", 3_600_000),
         new(TerminalServerControlSubKey, "RemoteAppEmptySessionDisconnectTimeoutBeforeFirstAppLaunch", 3_600),
         new(OobePoliciesSubKey, "DisablePrivacyExperience", 1),
+    ];
 
+    // Optional background service, telemetry, consumer bloat, and auto-update suppressions.
+    private static readonly GuestRegistryDwordPolicy[] s_backgroundTrimMachinePolicyDwords =
+    [
         // Windows Update, Delivery Optimization (Simple mode = 99), Store auto-updates & OneDrive
         new(WindowsUpdateAuPoliciesSubKey, "NoAutoUpdate", 1),
         new(WindowsUpdatePoliciesSubKey, "ExcludeWUDriversInQualityUpdate", 1),
@@ -120,13 +152,21 @@ public static class GuestBackgroundOptimizationPolicy
         new(EdgeUpdatePoliciesSubKey, "Install{C50565E9-CCCF-44B4-BA15-5AC5C6569197}", 0),
     ];
 
-    private static readonly GuestRegistryDwordPolicy[] s_userProfilePolicyDwords =
+    private static readonly GuestRegistryDwordPolicy[] s_machinePolicyDwords =
+        [.. s_coreSessionMachinePolicyDwords, .. s_backgroundTrimMachinePolicyDwords];
+
+    // Always-on user OOBE blockers (China PIPL personal-data-export prompt & post-logon SCOOBE).
+    private static readonly GuestRegistryDwordPolicy[] s_coreSessionUserPolicyDwords =
     [
-        // CloudContent user-scoped policies
+        new(UserPersonalDataExportSubKey, "PDEShown", 2),
+        new(UserProfileEngagementSubKey, "ScoobeSystemSettingEnabled", 0),
+    ];
+
+    // Optional user-scoped CloudContent and ContentDeliveryManager suppressions.
+    private static readonly GuestRegistryDwordPolicy[] s_backgroundTrimUserPolicyDwords =
+    [
         new(UserCloudContentPoliciesSubKey, "DisableTailoredExperiencesWithDiagnosticData", 1),
         new(UserCloudContentPoliciesSubKey, "DisableWindowsSpotlightFeatures", 1),
-
-        // ContentDeliveryManager (enforced on Windows 11 Pro/Home where machine CloudContent is Enterprise-only)
         new(UserContentDeliveryManagerSubKey, "ContentDeliveryAllowed", 0),
         new(UserContentDeliveryManagerSubKey, "SilentInstalledAppsEnabled", 0),
         new(UserContentDeliveryManagerSubKey, "PreInstalledAppsEnabled", 0),
@@ -137,11 +177,28 @@ public static class GuestBackgroundOptimizationPolicy
         new(UserContentDeliveryManagerSubKey, "SubscribedContent-338393Enabled", 0),
         new(UserContentDeliveryManagerSubKey, "SubscribedContent-353694Enabled", 0),
         new(UserContentDeliveryManagerSubKey, "SubscribedContent-353696Enabled", 0),
+    ];
 
-        // Suppress China PIPL personal-data-export OOBE prompt (ms-cxh://NTHPDE checks PDEShown < 2
-        // and resets values > 2 back to 0) and post-logon SCOOBE engagement prompts.
-        new(UserPersonalDataExportSubKey, "PDEShown", 2),
-        new(UserProfileEngagementSubKey, "ScoobeSystemSettingEnabled", 0),
+    private static readonly GuestRegistryDwordPolicy[] s_userProfilePolicyDwords =
+        [.. s_backgroundTrimUserPolicyDwords, .. s_coreSessionUserPolicyDwords];
+
+    // Dynamic in-sandbox Windows Security disable policies (SmartScreen + Defender real-time protection).
+    private static readonly GuestRegistryDwordPolicy[] s_windowsSecurityDisableMachineDwords =
+    [
+        // Windows Explorer & Edge SmartScreen
+        new(WindowsSystemPoliciesSubKey, "EnableSmartScreen", 0),
+        new(EdgePoliciesSubKey, "SmartScreenEnabled", 0),
+        new(EdgePoliciesSubKey, "SmartScreenPuaEnabled", 0),
+
+        // Microsoft Defender Antivirus real-time protection & cloud sample submission
+        new(DefenderRealTimePoliciesSubKey, "DisableRealtimeMonitoring", 1),
+        new(DefenderRealTimePoliciesSubKey, "DisableBehaviorMonitoring", 1),
+        new(DefenderRealTimePoliciesSubKey, "DisableOnAccessProtection", 1),
+        new(DefenderRealTimePoliciesSubKey, "DisableIOAVProtection", 1),
+        new(DefenderRealTimePoliciesSubKey, "DisableScanOnRealtimeEnable", 1),
+        new(DefenderRealTimePoliciesSubKey, "DisableScriptScanning", 1),
+        new(DefenderSpynetPoliciesSubKey, "SpynetReporting", 0),
+        new(DefenderSpynetPoliciesSubKey, "SubmitSamplesConsent", 2),
     ];
 
     private static readonly string[] s_disabledStandardServices =
@@ -197,6 +254,16 @@ public static class GuestBackgroundOptimizationPolicy
         "WiFiSession",
         "Cellcore",
         "WDIContextLog",
+    ];
+
+    // Always-on scheduled task suppressions (console rgnupdt.exe flash & host clock skew).
+    private static readonly string[] s_coreSessionScheduledTasks =
+    [
+        @"\Microsoft\Windows\Registry\rgnupdt-run",
+        @"\Microsoft\Windows\Registry\rgnupdt-cleanup",
+        @"\Microsoft\Windows\Time Zone\SynchronizeTimeZone",
+        @"\Microsoft\Windows\Time Synchronization\SynchronizeTime",
+        @"\Microsoft\Windows\Time Synchronization\ForceSynchronizeTime",
     ];
 
     private static readonly string[] s_preOobeScheduledTasks =
@@ -315,7 +382,13 @@ public static class GuestBackgroundOptimizationPolicy
         "OneDrive Per-Machine Standalone Update Task",
     ];
 
-    private static readonly string[] s_blockedRunValueTokens =
+    private static readonly string[] s_coreSessionBlockedRunTokens =
+    [
+        "tzsync",
+        "rgnupdt",
+    ];
+
+    private static readonly string[] s_backgroundTrimBlockedRunTokens =
     [
         "MicrosoftEdgeAutoLaunch",
         "msedge.exe",
@@ -323,9 +396,10 @@ public static class GuestBackgroundOptimizationPolicy
         "MicrosoftEdgeUpdate",
         "OneDriveSetup",
         "OneDrive.exe",
-        "tzsync",
-        "rgnupdt",
     ];
+
+    private static readonly string[] s_blockedRunValueTokens =
+        [.. s_backgroundTrimBlockedRunTokens, .. s_coreSessionBlockedRunTokens];
 
     private static readonly string[] s_edgeUpdateBinaryFileNames =
     [
@@ -333,9 +407,19 @@ public static class GuestBackgroundOptimizationPolicy
         "MicrosoftEdgeUpdateCore.exe",
     ];
 
+    public static IReadOnlyList<GuestRegistryDwordPolicy> CoreSessionMachinePolicyDwords => s_coreSessionMachinePolicyDwords;
+
+    public static IReadOnlyList<GuestRegistryDwordPolicy> BackgroundTrimMachinePolicyDwords => s_backgroundTrimMachinePolicyDwords;
+
     public static IReadOnlyList<GuestRegistryDwordPolicy> MachinePolicyDwords => s_machinePolicyDwords;
 
+    public static IReadOnlyList<GuestRegistryDwordPolicy> CoreSessionUserPolicyDwords => s_coreSessionUserPolicyDwords;
+
+    public static IReadOnlyList<GuestRegistryDwordPolicy> BackgroundTrimUserPolicyDwords => s_backgroundTrimUserPolicyDwords;
+
     public static IReadOnlyList<GuestRegistryDwordPolicy> UserProfilePolicyDwords => s_userProfilePolicyDwords;
+
+    public static IReadOnlyList<GuestRegistryDwordPolicy> WindowsSecurityDisableMachineDwords => s_windowsSecurityDisableMachineDwords;
 
     public static IReadOnlyList<string> DisabledStandardServices => s_disabledStandardServices;
 
@@ -344,6 +428,8 @@ public static class GuestBackgroundOptimizationPolicy
     public static IReadOnlyList<string> DisabledPerUserTemplateServices => s_disabledPerUserTemplateServices;
 
     public static IReadOnlyList<string> DisabledAutoLoggers => s_disabledAutoLoggers;
+
+    public static IReadOnlyList<string> CoreSessionScheduledTasks => s_coreSessionScheduledTasks;
 
     public static IReadOnlyList<string> PreOobeScheduledTasks => s_preOobeScheduledTasks;
 
@@ -355,11 +441,15 @@ public static class GuestBackgroundOptimizationPolicy
 
     public static IReadOnlyList<string> EdgeUpdateBinaryFileNames => s_edgeUpdateBinaryFileNames;
 
-    public static bool IsBlockedRunEntry(string? valueName, string? valueData)
+    public static bool IsBlockedRunEntry(string? valueName, string? valueData, bool includeBackgroundTrim = true)
     {
-        for (int i = 0; i < s_blockedRunValueTokens.Length; i++)
+        string[] tokens = includeBackgroundTrim
+            ? s_blockedRunValueTokens
+            : s_coreSessionBlockedRunTokens;
+
+        for (int i = 0; i < tokens.Length; i++)
         {
-            string token = s_blockedRunValueTokens[i];
+            string token = tokens[i];
             if ((!string.IsNullOrEmpty(valueName)
                     && valueName.Contains(token, StringComparison.OrdinalIgnoreCase))
                 || (!string.IsNullOrEmpty(valueData)
@@ -396,58 +486,90 @@ public static class GuestBackgroundOptimizationPolicy
         return false;
     }
 
-    public static void AppendProvisioningCommands(ICollection<string> lines)
+    public static void AppendProvisioningCommands(
+        ICollection<string> lines,
+        bool trimBackgroundServices = true,
+        bool disableSmartAppControl = true)
     {
         ArgumentNullException.ThrowIfNull(lines);
 
-        for (int i = 0; i < s_machinePolicyDwords.Length; i++)
+        GuestRegistryDwordPolicy[] machinePolicies = trimBackgroundServices
+            ? s_machinePolicyDwords
+            : s_coreSessionMachinePolicyDwords;
+
+        for (int i = 0; i < machinePolicies.Length; i++)
         {
-            GuestRegistryDwordPolicy policy = s_machinePolicyDwords[i];
+            GuestRegistryDwordPolicy policy = machinePolicies[i];
             lines.Add(string.Create(
                 CultureInfo.InvariantCulture,
                 $"reg.exe add \"HKLM\\{policy.SubKeyPath}\" /v {policy.ValueName} /t REG_DWORD /d {policy.Value} /f >nul 2>&1"));
         }
 
-        for (int i = 0; i < s_disabledStandardServices.Length; i++)
+        if (trimBackgroundServices)
         {
-            string serviceName = s_disabledStandardServices[i];
-            lines.Add($"sc.exe config {serviceName} start= disabled >nul 2>&1");
+            for (int i = 0; i < s_disabledStandardServices.Length; i++)
+            {
+                string serviceName = s_disabledStandardServices[i];
+                lines.Add($"sc.exe config {serviceName} start= disabled >nul 2>&1");
+            }
+
+            for (int i = 0; i < s_disabledPerUserTemplateServices.Length; i++)
+            {
+                string serviceName = s_disabledPerUserTemplateServices[i];
+                string key = $@"HKLM\{ServicesSubKeyPrefix}{serviceName}";
+                lines.Add(
+                    $"reg.exe query \"{key}\" >nul 2>&1 && (reg.exe add \"{key}\" /v Start /t REG_DWORD /d 4 /f >nul 2>&1 & reg.exe add \"{key}\" /v UserServiceFlags /t REG_DWORD /d 0 /f >nul 2>&1)");
+            }
+
+            for (int i = 0; i < s_disabledAutoLoggers.Length; i++)
+            {
+                string loggerName = s_disabledAutoLoggers[i];
+                string key = $@"HKLM\{AutoLoggerSubKeyPrefix}{loggerName}";
+                lines.Add(
+                    $"reg.exe query \"{key}\" >nul 2>&1 && reg.exe add \"{key}\" /v Start /t REG_DWORD /d 0 /f >nul 2>&1");
+            }
         }
 
-        for (int i = 0; i < s_disabledPerUserTemplateServices.Length; i++)
+        string[] preOobeTasks = trimBackgroundServices
+            ? s_preOobeScheduledTasks
+            : s_coreSessionScheduledTasks;
+
+        for (int i = 0; i < preOobeTasks.Length; i++)
         {
-            string serviceName = s_disabledPerUserTemplateServices[i];
-            string key = $@"HKLM\{ServicesSubKeyPrefix}{serviceName}";
-            lines.Add(
-                $"reg.exe query \"{key}\" >nul 2>&1 && (reg.exe add \"{key}\" /v Start /t REG_DWORD /d 4 /f >nul 2>&1 & reg.exe add \"{key}\" /v UserServiceFlags /t REG_DWORD /d 0 /f >nul 2>&1)");
+            lines.Add($"schtasks.exe /Change /TN \"{preOobeTasks[i]}\" /DISABLE >nul 2>&1");
         }
 
-        for (int i = 0; i < s_disabledAutoLoggers.Length; i++)
+        if (disableSmartAppControl)
         {
-            string loggerName = s_disabledAutoLoggers[i];
-            string key = $@"HKLM\{AutoLoggerSubKeyPrefix}{loggerName}";
-            lines.Add(
-                $"reg.exe query \"{key}\" >nul 2>&1 && reg.exe add \"{key}\" /v Start /t REG_DWORD /d 0 /f >nul 2>&1");
-        }
-
-        for (int i = 0; i < s_preOobeScheduledTasks.Length; i++)
-        {
-            lines.Add($"schtasks.exe /Change /TN \"{s_preOobeScheduledTasks[i]}\" /DISABLE >nul 2>&1");
+            lines.Add(string.Create(
+                CultureInfo.InvariantCulture,
+                $"reg.exe add \"HKLM\\{CiPolicySubKey}\" /v {SmartAppControlValueName} /t REG_DWORD /d {SmartAppControlOffValue} /f >nul 2>&1"));
+            lines.Add("CiTool.exe -r >nul 2>&1");
         }
     }
 
-    public static void AppendDefaultUserHiveCommands(ICollection<string> lines, string loadedHiveRoot)
+    public static void AppendDefaultUserHiveCommands(
+        ICollection<string> lines,
+        string loadedHiveRoot,
+        bool trimBackgroundServices = true)
     {
         ArgumentNullException.ThrowIfNull(lines);
         ArgumentException.ThrowIfNullOrWhiteSpace(loadedHiveRoot);
 
         string trimmedRoot = loadedHiveRoot.Trim().TrimEnd('\\');
-        lines.Add($"reg.exe delete \"{trimmedRoot}\\{UserRunSubKey}\" /v OneDriveSetup /f >nul 2>&1");
-        lines.Add($"reg.exe delete \"{trimmedRoot}\\{UserRunOnceSubKey}\" /va /f >nul 2>&1");
-
-        for (int i = 0; i < s_userProfilePolicyDwords.Length; i++)
+        if (trimBackgroundServices)
         {
-            GuestRegistryDwordPolicy policy = s_userProfilePolicyDwords[i];
+            lines.Add($"reg.exe delete \"{trimmedRoot}\\{UserRunSubKey}\" /v OneDriveSetup /f >nul 2>&1");
+            lines.Add($"reg.exe delete \"{trimmedRoot}\\{UserRunOnceSubKey}\" /va /f >nul 2>&1");
+        }
+
+        GuestRegistryDwordPolicy[] userPolicies = trimBackgroundServices
+            ? s_userProfilePolicyDwords
+            : s_coreSessionUserPolicyDwords;
+
+        for (int i = 0; i < userPolicies.Length; i++)
+        {
+            GuestRegistryDwordPolicy policy = userPolicies[i];
             lines.Add(string.Create(
                 CultureInfo.InvariantCulture,
                 $"reg.exe add \"{trimmedRoot}\\{policy.SubKeyPath}\" /v {policy.ValueName} /t REG_DWORD /d {policy.Value} /f >nul 2>&1"));
