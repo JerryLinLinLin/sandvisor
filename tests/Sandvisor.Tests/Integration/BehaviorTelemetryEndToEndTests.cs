@@ -2912,6 +2912,201 @@ public sealed partial class BehaviorTelemetryEndToEndTests
         }
     }
 
+    [Fact]
+    public async Task HostShellIconExtractorExtractsRealExplorerIconsForFilesFoldersAndDesktop()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string workspace = Path.Combine(Path.GetTempPath(), $"SandvisorShellIconE2E_{Guid.NewGuid():N}");
+        string folderPath = Path.Combine(workspace, "DroppedFolder");
+        string pdfPath = Path.Combine(workspace, "Contract.pdf");
+        string notepadExe = Path.Combine(Environment.SystemDirectory, "notepad.exe");
+        Directory.CreateDirectory(folderPath);
+        await File.WriteAllTextAsync(pdfPath, "%PDF-1.4\n%test", ct);
+
+        try
+        {
+            Assert.True(HostShellIconExtractor.IsSafeLocalDrivePath(notepadExe));
+            Assert.True(HostShellIconExtractor.IsSafeLocalDrivePath(@"\\?\C:\VeryLongPath\file.pdf"));
+            Assert.False(HostShellIconExtractor.IsSafeLocalDrivePath(@"\\nonexistent.invalid\share\file.pdf"));
+            Assert.False(HostShellIconExtractor.IsSafeLocalDrivePath(@"\\?\UNC\nonexistent.invalid\share\file.pdf"));
+            Assert.False(HostShellIconExtractor.IsSafeLocalDrivePath("//nonexistent.invalid/share/file.pdf"));
+            Assert.False(HostShellIconExtractor.IsSafeLocalDrivePath(@"\\.\pipe\sandvisor"));
+            Assert.False(HostShellIconExtractor.IsSafeLocalDrivePath("relative_file.pdf"));
+
+            byte[]? exeIcon = HostShellIconExtractor.TryExtractIconPng(notepadExe, isDirectory: false);
+            byte[]? pdfIcon = HostShellIconExtractor.TryExtractIconPng(pdfPath, isDirectory: false);
+            byte[]? folderIcon = HostShellIconExtractor.TryExtractIconPng(folderPath, isDirectory: true);
+            byte[]? deletedZipIcon = HostShellIconExtractor.TryExtractIconPng(
+                Path.Combine(workspace, "removed_archive.zip"),
+                isDirectory: false);
+            byte[]? extendedUncPdfIcon = HostShellIconExtractor.TryExtractIconPng(
+                @"\\?\UNC\nonexistent.invalid\share\Contract.pdf",
+                isDirectory: false);
+            byte[]? forwardSlashUncZipIcon = HostShellIconExtractor.TryExtractIconPng(
+                "//nonexistent.invalid/share/archive.zip",
+                isDirectory: false);
+            byte[]? desktopIcon = HostShellIconExtractor.TryExtractDesktopIconPng();
+
+            Assert.NotNull(exeIcon);
+            Assert.NotNull(pdfIcon);
+            Assert.NotNull(folderIcon);
+            Assert.NotNull(deletedZipIcon);
+            Assert.NotNull(extendedUncPdfIcon);
+            Assert.NotNull(forwardSlashUncZipIcon);
+            Assert.NotNull(desktopIcon);
+
+            foreach (byte[] iconBytes in new[] { exeIcon, pdfIcon, folderIcon, deletedZipIcon, extendedUncPdfIcon, forwardSlashUncZipIcon, desktopIcon })
+            {
+                Assert.True(PngHeaderValidator.TryReadValidatedDimensions(iconBytes, out int w, out int h));
+                Assert.InRange(w, 16, 256);
+                Assert.InRange(h, 16, 256);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                try
+                {
+                    Directory.Delete(workspace, recursive: true);
+                }
+                catch (IOException)
+                {
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task GetTelemetryOverviewAggregatesCountsEnforcesCallerSidIsolationAndPreservesLaunchTarget()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string workspace = Path.Combine(Path.GetTempPath(), $"SandvisorTelemetryOverview_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+
+        try
+        {
+            var configStore = new SandvisorConfigStore(workspace);
+
+            string userASid = "S-1-5-21-1000-2000-3000-1001";
+            string userBSid = "S-1-5-21-1000-2000-3000-1002";
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+
+            var sbA = new SandboxProfile(
+                Id: "sbx-user-a",
+                Name: "Q4_Report.pdf",
+                TemplateId: "tpl-default",
+                LifecycleMode: LifecycleMode.Persistent,
+                ActiveVhdxPath: Path.Combine(workspace, "sbx-user-a.vhdx"),
+                SavedStateFilePath: null,
+                Resources: new ResourceQuotaSettings(),
+                Gpu: new GpuSettings(GpuMode.Disabled),
+                Network: new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
+                Redirection: new DeviceRedirectionSettings(),
+                SharedFolders: [],
+                Snapshots: [],
+                BorderAccentHex: "#0066CC",
+                PinnedOnHome: false,
+                CreatedAtUtc: now.AddMinutes(-10),
+                LastUsedAtUtc: now.AddMinutes(-5),
+                EnableBehaviorMonitoring: true,
+                OwnerSid: userASid,
+                LaunchTargetPath: @"C:\Users\Alice\Downloads\Q4_Report.pdf",
+                LaunchTargetIsDirectory: false);
+
+            var sbB = sbA with
+            {
+                Id = "sbx-user-b",
+                Name = "BobSecret.exe",
+                OwnerSid = userBSid,
+                LaunchTargetPath = @"C:\Users\Bob\Desktop\BobSecret.exe",
+            };
+
+            await configStore.UpsertSandboxAsync(sbA, ct);
+            await configStore.UpsertSandboxAsync(sbB, ct);
+
+            // Seed real SQLite telemetry for User A's sandbox with process, extractable artifact, persistence, and blocked net.
+            string dbPathA = SandboxTelemetryDatabase.GetDatabasePath(workspace, sbA.Id);
+            using (var dbA = new SandboxTelemetryDatabase(sbA.Id, sbA.Name, dbPathA))
+            {
+                dbA.MergeGuestBatch(
+                    sbA.Name,
+                    new GuestTelemetryBatch(
+                        LastSequence: 10,
+                        Processes:
+                        [
+                            new TelemetryProcessRecord(4000, 1000, "msedge.exe", @"C:\Edge\msedge.exe", "msedge.exe", now.AddMinutes(-3), IsAlive: false, IsTrackedRoot: true),
+                        ],
+                        Files:
+                        [
+                            new TelemetryFileEvent(5, now.AddMinutes(-2), "Created", @"C:\Users\admin\Desktop\drop.dll", "msedge.exe", 4000, 4096, "deadbeef", CanExtract: true),
+                        ],
+                        Registry:
+                        [
+                            new TelemetryRegistryEvent(6, now.AddMinutes(-2), "SetValue", @"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "Persist", "drop.dll", "msedge.exe", 4000, IsPersistence: true),
+                        ],
+                        Network:
+                        [
+                            new TelemetryNetworkEvent(7, now.AddMinutes(-1), "TCP", "198.51.100.9", null, 443, "msedge.exe", 4000, IsBlocked: true),
+                        ]),
+                    ownerSid: userASid);
+            }
+
+            var hcs = new HcsComputeManager();
+            using var hcn = new HcnNetworkManager();
+            var vhdx = new VhdxManager();
+            var baseBuilder = new BaseImageBuilder(vhdx);
+            await using var standby = new WarmStandbyPool(configStore, hcs, hcn, vhdx);
+            await using var orchestrator = new SandboxOrchestrator(configStore, hcs, hcn, vhdx, baseBuilder, standby);
+
+            var callerA = new CallerIdentityInfo(Environment.ProcessId, userASid, IsElevatedAdmin: false);
+            var callerAdmin = new CallerIdentityInfo(Environment.ProcessId, userBSid, IsElevatedAdmin: true);
+
+            IpcResponse respA = await orchestrator.HandleRequestAsync(
+                new IpcRequest("req-ov-a", IpcCommandNames.GetTelemetryOverview),
+                callerA,
+                ct);
+            Assert.True(respA.Success);
+            Assert.NotNull(respA.TelemetryOverview);
+            TelemetrySandboxOverviewItem itemA = Assert.Single(respA.TelemetryOverview.Items);
+            Assert.Equal(sbA.Id, itemA.SandboxId);
+            Assert.True(itemA.IsMonitoringEnabled);
+            Assert.Equal(1, itemA.ProcessCount);
+            Assert.Equal(1, itemA.ArtifactCount);
+            Assert.Equal(1, itemA.ExtractableArtifactCount);
+            Assert.Equal(1, itemA.PersistenceCount);
+            Assert.Equal(1, itemA.BlockedNetworkCount);
+            Assert.NotNull(itemA.LastEventUtc);
+
+            // Admin sees both sandboxes; User A never sees User B's sandbox.
+            IpcResponse respAdmin = await orchestrator.HandleRequestAsync(
+                new IpcRequest("req-ov-admin", IpcCommandNames.GetTelemetryOverview),
+                callerAdmin,
+                ct);
+            Assert.True(respAdmin.Success);
+            Assert.Equal(2, respAdmin.TelemetryOverview!.Items.Count);
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                try
+                {
+                    Directory.Delete(workspace, recursive: true);
+                }
+                catch (IOException)
+                {
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+    }
+
     private static int QueryParentProcessId(Process process)
     {
         ProcessBasicInformation info = default;

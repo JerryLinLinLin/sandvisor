@@ -107,6 +107,7 @@ public sealed partial class MainWindow : Window
         Deactivated += OnWindowDeactivated;
         PropertyChanged += OnWindowPropertyChanged;
         KeyDown += OnWindowKeyDown;
+        AddHandler(KeyDownEvent, OnWindowPreviewKeyDown, RoutingStrategies.Tunnel);
         PositionChanged += OnWindowPositionChanged;
         SizeChanged += OnWindowSizeChanged;
     }
@@ -650,6 +651,30 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void OnWindowPreviewKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Left
+            && e.KeyModifiers == KeyModifiers.Alt
+            && _viewModel.IsInspectorSelected
+            && _viewModel.Inspector.ShowDetailStage
+            && !_viewModel.IsOnboardingActive
+            && !_viewModel.HasActiveDialog
+            && !_viewModel.IsStatusPopoverOpen
+            && !_viewModel.IsWizardOpen
+            && !_viewModel.IsLaunchOptionsOpen
+            && !_viewModel.IsTemplateEditPathModalOpen
+            && !_viewModel.IsTemplateSoftwareModalOpen
+            && !_viewModel.IsCustomNetworkDialogOpen
+            && !_viewModel.IsLicensesDialogOpen
+            && !_viewModel.IsAgentSkillModalOpen
+            && !_viewModel.Inspector.IsFilterDialogOpen
+            && !_viewModel.Inspector.IsColumnFilterPopoverOpen)
+        {
+            _viewModel.Inspector.ReturnToOverviewCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
     private async void OnWindowKeyDown(object? sender, KeyEventArgs e)
     {
         if (e.Key == Key.Escape)
@@ -755,6 +780,15 @@ public sealed partial class MainWindow : Window
             if (_viewModel.IsInspectorSelected && _viewModel.Inspector.HasDetailDrawer)
             {
                 _viewModel.Inspector.CloseDetailDrawerCommand.Execute(null);
+                e.Handled = true;
+                return;
+            }
+
+            if (_viewModel.IsInspectorSelected
+                && _viewModel.Inspector.IsOverviewMode
+                && _viewModel.Inspector.HasOverviewSearchText)
+            {
+                _viewModel.Inspector.ClearOverviewSearchCommand.Execute(null);
                 e.Handled = true;
                 return;
             }

@@ -263,6 +263,8 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
                 IpcCommands.GetSandboxTelemetrySummary => HandleGetSandboxTelemetrySummary(request),
 
+                IpcCommands.GetTelemetryOverview => HandleGetTelemetryOverview(request),
+
                 IpcCommands.QuerySandboxTelemetryPage => HandleQuerySandboxTelemetryPage(request),
 
                 IpcCommands.RunOfflineDiskScan => HandleRunOfflineDiskScan(request),
@@ -686,6 +688,95 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         {
             SandboxTelemetrySnapshot snap = ResolveSnapshot(request.SandboxId ?? string.Empty);
             return new IpcResponse(request.RequestId, Success: true, TelemetrySummary: BuildSummary(snap));
+        }
+
+        private IpcResponse HandleGetTelemetryOverview(IpcRequest request)
+        {
+            var items = new List<TelemetrySandboxOverviewItem>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (RunningSandboxInfo r in _running)
+            {
+                if (r.State == SandboxInstanceState.Maintenance || !seen.Add(r.SandboxId))
+                {
+                    continue;
+                }
+
+                items.Add(BuildOverviewItem(r.SandboxId, r.IsTelemetryEnabled));
+            }
+
+            foreach (SandboxProfile p in _state.Sandboxes)
+            {
+                if (!seen.Add(p.Id))
+                {
+                    continue;
+                }
+
+                bool monitoringEnabled = p.EnableBehaviorMonitoring ?? _state.Settings.EnableBehaviorMonitoring;
+                items.Add(BuildOverviewItem(p.Id, monitoringEnabled));
+            }
+
+            return new IpcResponse(
+                request.RequestId,
+                Success: true,
+                TelemetryOverview: new TelemetryOverviewResponse(items));
+        }
+
+        private TelemetrySandboxOverviewItem BuildOverviewItem(string sandboxId, bool defaultMonitoringEnabled)
+        {
+            SandboxTelemetrySnapshot snap = ResolveSnapshot(sandboxId);
+            List<TelemetryArtifactRecord> artifacts = BuildTestArtifacts(snap);
+            int extractableCount = artifacts.Count(static a => a.CanExtract);
+            int persistenceCount = snap.Registry.Count(static r => r.IsPersistence);
+            int blockedCount = snap.Network.Count(static n => n.IsBlocked);
+
+            DateTimeOffset? lastEvent = null;
+            foreach (TelemetryProcessRecord p in snap.Processes)
+            {
+                if (!lastEvent.HasValue || p.StartedAtUtc > lastEvent.Value)
+                {
+                    lastEvent = p.StartedAtUtc;
+                }
+            }
+
+            foreach (TelemetryFileEvent f in snap.Files)
+            {
+                if (!lastEvent.HasValue || f.TimestampUtc > lastEvent.Value)
+                {
+                    lastEvent = f.TimestampUtc;
+                }
+            }
+
+            foreach (TelemetryRegistryEvent r in snap.Registry)
+            {
+                if (!lastEvent.HasValue || r.TimestampUtc > lastEvent.Value)
+                {
+                    lastEvent = r.TimestampUtc;
+                }
+            }
+
+            foreach (TelemetryNetworkEvent n in snap.Network)
+            {
+                if (!lastEvent.HasValue || n.TimestampUtc > lastEvent.Value)
+                {
+                    lastEvent = n.TimestampUtc;
+                }
+            }
+
+            string? primaryIcon = snap.ProcessIconsBase64 is { Count: > 0 }
+                ? snap.ProcessIconsBase64.Values.FirstOrDefault(static v => !string.IsNullOrWhiteSpace(v))
+                : null;
+
+            return new TelemetrySandboxOverviewItem(
+                SandboxId: sandboxId,
+                IsMonitoringEnabled: _telemetryBySandboxId.ContainsKey(sandboxId) ? snap.IsMonitoringEnabled : defaultMonitoringEnabled,
+                ProcessCount: snap.Processes.Count,
+                ArtifactCount: artifacts.Count,
+                ExtractableArtifactCount: extractableCount,
+                PersistenceCount: persistenceCount,
+                BlockedNetworkCount: blockedCount,
+                LastEventUtc: lastEvent,
+                PrimaryProcessIconBase64: primaryIcon);
         }
 
         private IpcResponse HandleQuerySandboxTelemetryPage(IpcRequest request)
@@ -5707,6 +5798,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         {
             await viewModel.RefreshStateAsync();
             viewModel.NavigateInspectorCommand.Execute(null);
+            viewModel.Inspector.OpenSandboxDetailCommand.Execute(viewModel.Inspector.SelectedSandbox);
             await viewModel.Inspector.RefreshTelemetryAsync();
             PumpUi(window);
 
@@ -6309,6 +6401,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         {
             await viewModel.RefreshStateAsync();
             viewModel.NavigateInspectorCommand.Execute(null);
+            viewModel.Inspector.OpenSandboxDetailCommand.Execute(viewModel.Inspector.SelectedSandbox);
             await viewModel.Inspector.RefreshTelemetryAsync();
             PumpUi(window);
 
@@ -7121,11 +7214,14 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
                 }
             }
 
-            // 6. Populate sandboxes -> Inspector Graph node -> "查看详情" cross-tab / cross-page jump + Process path + Resizable columns!
+            // 6. Populate sandboxes -> Inspector opens on Level 1 Overview, clicking into sandbox opens Level 2 Graph -> "查看详情" cross-tab / cross-page jump + Process path + Resizable columns!
             viewModel.Notifications.Clear();
             usePopulatedState = true;
             await viewModel.RefreshStateAsync();
             viewModel.NavigateInspectorCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.ShowOverviewStage);
+            viewModel.Inspector.OpenSandboxDetailCommand.Execute(viewModel.Inspector.SelectedSandbox);
             await viewModel.Inspector.RefreshTelemetryAsync();
             PumpUi(window);
 
@@ -11783,9 +11879,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             // 4. Inspector view: shows AgentUnresponsiveBanner (suppressing MonitoringDisabledBanner), disables live extract/dump,
             //    keeps historical rows visible, and reloads the active table page when restarted/healthy with a new process.
             viewModel.NavigateInspectorCommand.Execute(null);
-            viewModel.Inspector.SelectedSandbox = Assert.Single(
-                viewModel.Inspector.Sandboxes,
-                static s => string.Equals(s.SandboxId, ReviewSandboxId, StringComparison.OrdinalIgnoreCase));
+            viewModel.Inspector.SelectSandboxById(ReviewSandboxId);
             viewModel.Inspector.SelectTabProcessTreeCommand.Execute(null);
             await viewModel.Inspector.RefreshTelemetryAsync();
             PumpUi(window);
@@ -12842,6 +12936,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             //    genuine click (<= 4px jitter) MUST open the detail drawer.
             // =========================================================================
             viewModel.NavigateInspectorCommand.Execute(null);
+            viewModel.Inspector.OpenSandboxDetailCommand.Execute(viewModel.Inspector.SelectedSandbox);
             await viewModel.Inspector.RefreshTelemetryAsync();
             viewModel.Inspector.SelectTabGraphCommand.Execute(null);
             PumpUi(window);
@@ -17028,6 +17123,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             // 5. Inspector detail drawer header StatusIcon syncs across Process (Active), Persistence Registry (Warning),
             //    Blocked Network (Error), and Artifact (Neutral) in Light & Dark themes.
             viewModel.NavigateInspectorCommand.Execute(null);
+            viewModel.Inspector.OpenSandboxDetailCommand.Execute(viewModel.Inspector.SelectedSandbox);
             await viewModel.Inspector.RefreshTelemetryAsync();
             PumpUi(window);
 
@@ -20482,6 +20578,554 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
             dataTransfer,
             DragDropEffects.Copy,
             RawInputModifiers.None);
+    }
+
+    [AvaloniaFact]
+    public async Task InspectorOverviewShowcaseRealExplorerIconsMicroMetricsAndTwoLevelNavigation()
+    {
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"SandvisorInspectorOverviewUi_{Guid.NewGuid():N}");
+        string iconCacheDir = Path.Combine(tempRoot, "icon-cache");
+        string samplesDir = Path.Combine(tempRoot, "samples");
+        string sampleFolder = Path.Combine(samplesDir, "Unverified_Plugin_Src");
+        string samplePdf = Path.Combine(samplesDir, "Q4_Contract_Review.pdf");
+        string sampleZip = Path.Combine(samplesDir, "invoice_batch_2026.zip");
+        string sampleScript = Path.Combine(samplesDir, "fetch_report.ps1");
+        string sampleTxt = Path.Combine(samplesDir, "mystery_drop.txt");
+        string notepadExe = Path.Combine(Environment.SystemDirectory, "notepad.exe");
+        string cmdExe = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        Directory.CreateDirectory(sampleFolder);
+        await File.WriteAllTextAsync(samplePdf, "%PDF-1.4\n%test");
+        await File.WriteAllTextAsync(sampleZip, "PK");
+        await File.WriteAllTextAsync(sampleScript, "Write-Output 'hi'");
+        await File.WriteAllTextAsync(sampleTxt, "sample");
+
+        try
+        {
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            var baseImage = new BaseImageRecord(
+                Id: "img-win11",
+                Name: "Windows 11 Pro 24H2",
+                EditionName: "Windows 11 Pro",
+                VhdxPath: @"C:\Mock\base.vhdx",
+                VirtualSizeBytes: 64L * 1024 * 1024 * 1024,
+                FileSizeBytes: 14L * 1024 * 1024 * 1024,
+                GuestUsername: "admin",
+                ProtectedPasswordBase64: "mock",
+                CreatedAtUtc: now.AddDays(-10),
+                GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentBaseImageFormatVersion);
+
+            var defaultTpl = new SoftwareTemplateRecord(
+                Id: "tpl-default",
+                Name: "Windows 11 Default",
+                Description: string.Empty,
+                BaseImageId: baseImage.Id,
+                VhdxPath: @"C:\Mock\tpl-default.vhdx",
+                InstalledSoftware: [],
+                IsSealedReadOnly: true,
+                CreatedAtUtc: now.AddDays(-5),
+                UpdatedAtUtc: now.AddDays(-5),
+                TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
+
+            var devTpl = defaultTpl with { Id = "tpl-dev", Name = "Dev Sandbox" };
+            var isolatedTpl = defaultTpl with { Id = "tpl-offline", Name = "Offline Analysis" };
+
+            static SandboxProfile MakeProfile(
+                string id,
+                string name,
+                string templateId,
+                DateTimeOffset lastUsed,
+                string? launchPath,
+                bool? launchIsDir,
+                bool monitoring = true) =>
+                new(
+                    Id: id,
+                    Name: name,
+                    TemplateId: templateId,
+                    LifecycleMode: LifecycleMode.Persistent,
+                    ActiveVhdxPath: $@"C:\Mock\{id}.vhdx",
+                    SavedStateFilePath: null,
+                    Resources: new ResourceQuotaSettings(),
+                    Gpu: new GpuSettings(GpuMode.Disabled),
+                    Network: new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
+                    Redirection: new DeviceRedirectionSettings(),
+                    SharedFolders: [],
+                    Snapshots: [],
+                    BorderAccentHex: "#0066CC",
+                    PinnedOnHome: false,
+                    CreatedAtUtc: lastUsed.AddHours(-2),
+                    LastUsedAtUtc: lastUsed,
+                    EnableBehaviorMonitoring: monitoring,
+                    LaunchTargetPath: launchPath,
+                    LaunchTargetIsDirectory: launchIsDir);
+
+            SandboxProfile pPdf = MakeProfile("sbx-pdf", "Q4_Contract_Review.pdf", defaultTpl.Id, now.AddMinutes(-2), samplePdf, false);
+            SandboxProfile pApp = MakeProfile("sbx-app", "notepad.exe", defaultTpl.Id, now.AddMinutes(-15), notepadExe, false);
+            SandboxProfile pFolder = MakeProfile("sbx-folder", "Unverified_Plugin_Src", devTpl.Id, now.AddMinutes(-34), sampleFolder, true);
+            SandboxProfile pWarn = MakeProfile("sbx-warn", "legacy_keygen_v2.exe", isolatedTpl.Id, now.AddMinutes(-55), cmdExe, false);
+            SandboxProfile pZip = MakeProfile("sbx-zip", "invoice_batch_2026.zip", defaultTpl.Id, now.AddHours(-3), sampleZip, false);
+            SandboxProfile pScript = MakeProfile("sbx-ps1", "fetch_report.ps1", devTpl.Id, now.AddDays(-1), sampleScript, false);
+            SandboxProfile pDesktop = MakeProfile("sbx-desktop", "Clean Research Desktop", defaultTpl.Id, now.AddDays(-2), null, null, monitoring: false);
+            SandboxProfile pTxt = MakeProfile("sbx-txt", "mystery_drop.txt", isolatedTpl.Id, now.AddDays(-4), sampleTxt, false);
+
+            var state = new SandvisorStateDocument(
+                SchemaVersion: 4,
+                Settings: new SandvisorGlobalSettings(
+                    DataRootPath: @"C:\Mock\Sandvisor",
+                    DefaultTemplateId: defaultTpl.Id,
+                    OnboardingCompleted: true,
+                    UiLanguage: "en-US",
+                    UiTheme: "light"),
+                BaseImages: [baseImage],
+                Templates: [defaultTpl, devTpl, isolatedTpl],
+                Sandboxes: [pPdf, pApp, pFolder, pWarn, pZip, pScript, pDesktop, pTxt]);
+
+            RunningSandboxInfo MakeRunning(SandboxProfile p, GuestAgentHealth health = GuestAgentHealth.Healthy) =>
+                new(
+                    SandboxId: p.Id,
+                    ComputeSystemId: $"vm-{p.Id}",
+                    Name: p.Name,
+                    LifecycleMode: p.LifecycleMode,
+                    State: SandboxInstanceState.Running,
+                    ActiveWindowCount: 1,
+                    ActiveProcessCount: 4,
+                    LocalRdpTunnelPort: 50000,
+                    BorderAccentHex: p.BorderAccentHex,
+                    GuestUsername: "admin",
+                    ProtectedPasswordBase64: "mock",
+                    StartedAtUtc: p.LastUsedAtUtc,
+                    TemplateId: p.TemplateId,
+                    IsTelemetryEnabled: p.EnableBehaviorMonitoring ?? true,
+                    AgentHealth: health,
+                    LaunchTargetPath: p.LaunchTargetPath,
+                    LaunchTargetIsDirectory: p.LaunchTargetIsDirectory);
+
+            var backend = new RecordingBackendClient(
+                state,
+                [
+                    MakeRunning(pPdf),
+                    MakeRunning(pApp),
+                    MakeRunning(pFolder),
+                    MakeRunning(pWarn, GuestAgentHealth.Unresponsive),
+                ]);
+
+            backend.SetTelemetry(
+                pPdf.Id,
+                new SandboxTelemetrySnapshot(
+                    SandboxId: pPdf.Id,
+                    SandboxName: pPdf.Name,
+                    IsRunning: true,
+                    CanOfflineScan: false,
+                    HasOfflineScan: false,
+                    LastOfflineScanUtc: null,
+                    Processes:
+                    [
+                        new TelemetryProcessRecord(4120, 1000, "msedge.exe", @"C:\Program Files\Edge\msedge.exe", "\"msedge.exe\" Q4_Contract_Review.pdf", now.AddMinutes(-2), IsAlive: true, IsTrackedRoot: true),
+                        new TelemetryProcessRecord(5804, 4120, "powershell.exe", @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", "powershell -w hidden", now.AddMinutes(-1), IsAlive: true),
+                    ],
+                    Files:
+                    [
+                        new TelemetryFileEvent(10, now.AddMinutes(-1), "Created", @"C:\Users\admin\AppData\Local\Temp\invoice_helper.dll", "powershell.exe", 5804, 184320, "abc", CanExtract: true),
+                    ],
+                    Registry:
+                    [
+                        new TelemetryRegistryEvent(11, now.AddMinutes(-1), "SetValue", @"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "Q4Sync", "helper.exe", "powershell.exe", 5804, IsPersistence: true),
+                    ],
+                    Network:
+                    [
+                        new TelemetryNetworkEvent(12, now.AddMinutes(-1), "TCP", "185.220.101.4", null, 443, "powershell.exe", 5804, IsBlocked: true),
+                    ],
+                    LastSequence: 12,
+                    IsMonitoringEnabled: true));
+
+            backend.SetTelemetry(
+                pApp.Id,
+                new SandboxTelemetrySnapshot(
+                    SandboxId: pApp.Id,
+                    SandboxName: pApp.Name,
+                    IsRunning: true,
+                    CanOfflineScan: false,
+                    HasOfflineScan: false,
+                    LastOfflineScanUtc: null,
+                    Processes:
+                    [
+                        new TelemetryProcessRecord(2200, 1000, "notepad.exe", @"C:\Windows\System32\notepad.exe", "notepad.exe", now.AddMinutes(-14), IsAlive: true, IsTrackedRoot: true),
+                    ],
+                    Files: [],
+                    Registry: [],
+                    Network: [],
+                    LastSequence: 2,
+                    IsMonitoringEnabled: true));
+
+            backend.SetTelemetry(
+                pFolder.Id,
+                new SandboxTelemetrySnapshot(
+                    SandboxId: pFolder.Id,
+                    SandboxName: pFolder.Name,
+                    IsRunning: true,
+                    CanOfflineScan: false,
+                    HasOfflineScan: false,
+                    LastOfflineScanUtc: null,
+                    Processes:
+                    [
+                        new TelemetryProcessRecord(3100, 1000, "explorer.exe", @"C:\Windows\explorer.exe", "explorer.exe", now.AddMinutes(-34), IsAlive: true, IsTrackedRoot: true),
+                        new TelemetryProcessRecord(3150, 3100, "dotnet.exe", @"C:\Program Files\dotnet\dotnet.exe", "dotnet build", now.AddMinutes(-33), IsAlive: true),
+                        new TelemetryProcessRecord(3190, 3150, "csc.exe", @"C:\Program Files\dotnet\csc.exe", "csc", now.AddMinutes(-32), IsAlive: false),
+                    ],
+                    Files:
+                    [
+                        new TelemetryFileEvent(20, now.AddMinutes(-32), "Created", @"C:\Users\admin\Desktop\plugin_out.dll", "csc.exe", 3190, 65536, "def1", CanExtract: true),
+                        new TelemetryFileEvent(21, now.AddMinutes(-31), "Created", @"C:\Users\admin\Desktop\plugin_out.pdb", "csc.exe", 3190, 32768, "def2", CanExtract: true),
+                    ],
+                    Registry: [],
+                    Network: [],
+                    LastSequence: 21,
+                    IsMonitoringEnabled: true));
+
+            backend.SetTelemetry(
+                pZip.Id,
+                new SandboxTelemetrySnapshot(
+                    SandboxId: pZip.Id,
+                    SandboxName: pZip.Name,
+                    IsRunning: false,
+                    CanOfflineScan: true,
+                    HasOfflineScan: false,
+                    LastOfflineScanUtc: null,
+                    Processes:
+                    [
+                        new TelemetryProcessRecord(5100, 1000, "7zFM.exe", @"C:\Program Files\7-Zip\7zFM.exe", "7zFM.exe", now.AddHours(-3), IsAlive: false, IsTrackedRoot: true),
+                        new TelemetryProcessRecord(5120, 5100, "setup.exe", @"C:\Users\admin\Temp\setup.exe", "setup.exe", now.AddHours(-3), IsAlive: false),
+                    ],
+                    Files:
+                    [
+                        new TelemetryFileEvent(30, now.AddHours(-3), "Created", @"C:\Users\admin\Desktop\invoice_01.pdf", "7zFM.exe", 5100, 12000, "aaa1", CanExtract: true),
+                        new TelemetryFileEvent(31, now.AddHours(-3), "Created", @"C:\Users\admin\Desktop\invoice_02.pdf", "7zFM.exe", 5100, 14000, "aaa2", CanExtract: true),
+                        new TelemetryFileEvent(32, now.AddHours(-3), "Created", @"C:\Users\admin\Desktop\invoice_03.pdf", "7zFM.exe", 5100, 16000, "aaa3", CanExtract: true),
+                    ],
+                    Registry: [],
+                    Network: [],
+                    LastSequence: 32,
+                    IsMonitoringEnabled: true));
+
+            backend.SetTelemetry(
+                pScript.Id,
+                new SandboxTelemetrySnapshot(
+                    SandboxId: pScript.Id,
+                    SandboxName: pScript.Name,
+                    IsRunning: false,
+                    CanOfflineScan: true,
+                    HasOfflineScan: false,
+                    LastOfflineScanUtc: null,
+                    Processes:
+                    [
+                        new TelemetryProcessRecord(6100, 1000, "pwsh.exe", @"C:\Program Files\PowerShell\7\pwsh.exe", "pwsh fetch_report.ps1", now.AddDays(-1), IsAlive: false, IsTrackedRoot: true),
+                    ],
+                    Files:
+                    [
+                        new TelemetryFileEvent(40, now.AddDays(-1), "Created", @"C:\Users\admin\Desktop\report.csv", "pwsh.exe", 6100, 8192, "bbb1", CanExtract: true),
+                    ],
+                    Registry: [],
+                    Network:
+                    [
+                        new TelemetryNetworkEvent(41, now.AddDays(-1), "TCP", "198.51.100.12", null, 443, "pwsh.exe", 6100, IsBlocked: true),
+                        new TelemetryNetworkEvent(42, now.AddDays(-1), "TCP", "198.51.100.13", null, 443, "pwsh.exe", 6100, IsBlocked: true),
+                    ],
+                    LastSequence: 42,
+                    IsMonitoringEnabled: true));
+
+            backend.SetTelemetry(
+                pWarn.Id,
+                new SandboxTelemetrySnapshot(
+                    SandboxId: pWarn.Id,
+                    SandboxName: pWarn.Name,
+                    IsRunning: true,
+                    CanOfflineScan: false,
+                    HasOfflineScan: false,
+                    LastOfflineScanUtc: null,
+                    Processes:
+                    [
+                        new TelemetryProcessRecord(1844, 1000, "cmd.exe", @"C:\Windows\System32\cmd.exe", "cmd.exe", now.AddMinutes(-50), IsAlive: true, IsTrackedRoot: true),
+                    ],
+                    Files: [],
+                    Registry: [],
+                    Network: [],
+                    LastSequence: 1,
+                    IsMonitoringEnabled: true,
+                    AgentHealth: GuestAgentHealth.Unresponsive));
+
+            using var iconCache = new SandboxLaunchIconCache(cacheDirectory: iconCacheDir);
+            using var rail = new RecordingRailSessionController();
+            using var viewModel = new MainViewModel(backend, rail, launchIconCache: iconCache);
+            viewModel.Inspector.SearchDebounceDelay = TimeSpan.Zero;
+            var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+            window.Show();
+            try
+            {
+                await viewModel.RefreshStateAsync();
+                viewModel.NavigateInspectorCommand.Execute(null);
+                await viewModel.Inspector.RefreshOverviewCoreAsync();
+                PumpUi(window);
+
+                // Wait briefly for real background STA host Explorer icon extraction to populate bitmaps.
+                DateTime iconDeadline = DateTime.UtcNow.AddSeconds(5);
+                while (viewModel.Inspector.Sandboxes.Any(static s => s.LaunchIconBitmap is null)
+                    && DateTime.UtcNow < iconDeadline)
+                {
+                    await Task.Delay(30);
+                    PumpUi(window);
+                }
+
+                // 1. Lands on Level 1 Showcase with Running (4) and Stopped (4) separated cleanly.
+                Assert.True(viewModel.Inspector.IsOverviewMode);
+                Assert.True(viewModel.Inspector.ShowOverviewStage);
+                Assert.False(viewModel.Inspector.ShowDetailStage);
+                Assert.Equal(4, viewModel.Inspector.RunningOverviewSandboxes.Count);
+                Assert.Equal(4, viewModel.Inspector.StoppedOverviewSandboxes.Count);
+                Assert.All(viewModel.Inspector.Sandboxes, static s => Assert.NotNull(s.LaunchIconBitmap));
+
+                // Verify borderless C1 micro-metrics rules (signals appear strictly in the micro-metric row below each name).
+                InspectorSandboxOption pdfOpt = Assert.Single(viewModel.Inspector.RunningOverviewSandboxes, s => s.SandboxId == pPdf.Id);
+                InspectorSandboxOption appOpt = Assert.Single(viewModel.Inspector.RunningOverviewSandboxes, s => s.SandboxId == pApp.Id);
+                InspectorSandboxOption folderOpt = Assert.Single(viewModel.Inspector.RunningOverviewSandboxes, s => s.SandboxId == pFolder.Id);
+                InspectorSandboxOption warnOpt = Assert.Single(viewModel.Inspector.RunningOverviewSandboxes, s => s.SandboxId == pWarn.Id);
+                InspectorSandboxOption deskOpt = Assert.Single(viewModel.Inspector.StoppedOverviewSandboxes, s => s.SandboxId == pDesktop.Id);
+                InspectorSandboxOption txtOpt = Assert.Single(viewModel.Inspector.StoppedOverviewSandboxes, s => s.SandboxId == pTxt.Id);
+                Assert.True(pdfOpt.ShowMicroMetricsRow);
+                Assert.True(pdfOpt.HasProcesses);
+                Assert.True(pdfOpt.HasExtractableArtifacts);
+                Assert.True(pdfOpt.HasPersistenceAlerts);
+                Assert.True(pdfOpt.HasBlockedNetworkAlerts);
+                Assert.True(appOpt.ShowMicroMetricsRow);
+                Assert.False(appOpt.HasPersistenceAlerts);
+                Assert.False(appOpt.HasBlockedNetworkAlerts);
+                Assert.True(folderOpt.ShowMicroMetricsRow);
+                Assert.Equal(2, folderOpt.ExtractableArtifactCount);
+                Assert.True(warnOpt.IsAgentUnresponsive);
+                Assert.False(warnOpt.ShowMicroMetricsRow);
+                Assert.True(deskOpt.IsUnmonitored);
+                Assert.True(deskOpt.ShowUnmonitoredIcon);
+                Assert.True(txtOpt.ShowIdleTimeMetric);
+
+                InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
+                BehaviorGraphCanvas graphCanvas = Assert.IsType<BehaviorGraphCanvas>(
+                    inspectorView.FindControl<BehaviorGraphCanvas>("BehaviorGraphControl"));
+                Assert.False(graphCanvas.IsAnimationTimerRunning);
+
+                // Verify strictly zero nested icon borders, zero resting background washes on any status,
+                // transparent resting border (reserved 1px for jitter-free keyboard focus), 10px radius, and zero bottom bar.
+                Assert.Null(inspectorView.FindControl<Border>("InspectorOverviewWhisperBar"));
+                List<Button> specimenButtons = inspectorView
+                    .GetVisualDescendants()
+                    .OfType<Button>()
+                    .Where(static b => b.Classes.Contains("OverviewSpecimen"))
+                    .ToList();
+                Assert.Equal(8, specimenButtons.Count);
+                Assert.All(specimenButtons, static b =>
+                {
+                    Assert.Equal(new CornerRadius(10), b.CornerRadius);
+                    Assert.Equal(Brushes.Transparent, b.BorderBrush);
+                    Assert.Equal(Brushes.Transparent, b.Background);
+                });
+
+                // Verify compact metric formatting keeps 4-digit counters within specimen width while keeping exact tooltips.
+                int originalPdfProcesses = pdfOpt.ProcessCount;
+                pdfOpt.ProcessCount = 1200;
+                Assert.Equal("1.2k", pdfOpt.ProcessCountNumberText);
+                Assert.Contains("1200", pdfOpt.ProcessCountText, StringComparison.Ordinal);
+                pdfOpt.ProcessCount = originalPdfProcesses;
+
+                // Verify Running pulse ring matches green DotOnBrush and hides cleanly when Animations are disabled.
+                Avalonia.Controls.Shapes.Ellipse runningPulse = Assert.IsType<Avalonia.Controls.Shapes.Ellipse>(
+                    inspectorView.FindControl<Avalonia.Controls.Shapes.Ellipse>("OverviewRunningPulseRing"));
+                Assert.True(runningPulse.IsVisible);
+                viewModel.Inspector.IsAnimationEnabled = false;
+                PumpUi(window);
+                Assert.False(runningPulse.IsVisible);
+                viewModel.Inspector.IsAnimationEnabled = true;
+                PumpUi(window);
+                Assert.True(runningPulse.IsVisible);
+
+                // Capture Light showcase.
+                viewModel.Notifications.Clear();
+                CaptureIfRequested(window, screenshotDir, "inspector-overview-c1-light.png");
+
+                // Dark theme showcase.
+                viewModel.Settings.SetThemeDarkCommand.Execute(null);
+                await viewModel.Settings.WaitForPendingSaveAsync();
+                PumpUi(window);
+                CaptureIfRequested(window, screenshotDir, "inspector-overview-c1-dark.png");
+
+                // Compact 820x560 Light showcase check.
+                viewModel.Settings.SetThemeLightCommand.Execute(null);
+                await viewModel.Settings.WaitForPendingSaveAsync();
+                window.Width = 820;
+                window.Height = 560;
+                PumpUi(window);
+                CaptureIfRequested(
+                    window,
+                    screenshotDir,
+                    "inspector-overview-c1-compact-820.png",
+                    minWidth: 800,
+                    minHeight: 500);
+
+                // Restore default viewport for interaction checks.
+                window.Width = 1160;
+                window.Height = 700;
+                PumpUi(window);
+
+                // Verify unmonitored running sandbox suppresses metric counts behind EyeOff icon.
+                bool originalPdfMonitoring = pdfOpt.IsMonitoringEnabled;
+                pdfOpt.IsMonitoringEnabled = false;
+                Assert.False(pdfOpt.ShowMicroMetricsRow);
+                Assert.True(pdfOpt.ShowUnmonitoredIcon);
+                pdfOpt.IsMonitoringEnabled = originalPdfMonitoring;
+                Assert.True(pdfOpt.ShowMicroMetricsRow);
+                Assert.False(pdfOpt.ShowUnmonitoredIcon);
+
+                // 3. Inline search filters live while retaining TextBox focus across Running -> Stopped -> Empty transitions + Escape clears.
+                TextBox searchBox = Assert.IsType<TextBox>(inspectorView.FindControl<TextBox>("OverviewSearchBox"));
+                Assert.True(searchBox.Focus());
+                PumpUi(window);
+                Assert.True(searchBox.IsFocused);
+
+                viewModel.Inspector.OverviewSearchText = "invoice";
+                PumpUi(window);
+                Assert.Empty(viewModel.Inspector.RunningOverviewSandboxes);
+                Assert.Single(viewModel.Inspector.StoppedOverviewSandboxes);
+                Assert.True(searchBox.IsFocused);
+
+                viewModel.Inspector.OverviewSearchText = "does-not-exist-xyz";
+                PumpUi(window);
+                Assert.True(viewModel.Inspector.ShowOverviewSearchEmpty);
+                Assert.True(searchBox.IsFocused);
+
+                // Verify MatchesOverviewSearch matches renamed directory launch targets even with trailing backslash.
+                string originalFolderName = folderOpt.Name;
+                string? originalFolderTarget = folderOpt.LaunchTargetPath;
+                folderOpt.Name = "Renamed Workspace";
+                folderOpt.LaunchTargetPath = sampleFolder + Path.DirectorySeparatorChar;
+                viewModel.Inspector.OverviewSearchText = "Unverified_Plugin_Src";
+                PumpUi(window);
+                Assert.Single(viewModel.Inspector.RunningOverviewSandboxes, s => s.SandboxId == pFolder.Id);
+                folderOpt.Name = originalFolderName;
+                folderOpt.LaunchTargetPath = originalFolderTarget;
+
+                window.KeyPress(Key.Escape, RawInputModifiers.None, PhysicalKey.Escape, null);
+                PumpUi(window);
+                Assert.False(viewModel.Inspector.HasOverviewSearchText);
+                Assert.Equal(4, viewModel.Inspector.RunningOverviewSandboxes.Count);
+
+                // 4. Single-click specimen -> enters Level 2 Detail View with Back button + Icon Dropdown + Graph running.
+                viewModel.Inspector.OpenSandboxDetailCommand.Execute(pdfOpt);
+                await viewModel.Inspector.RefreshTelemetryAsync();
+                PumpUi(window);
+
+                Assert.True(viewModel.Inspector.IsDetailMode);
+                Assert.True(viewModel.Inspector.ShowDetailStage);
+                Assert.Equal(pPdf.Id, viewModel.Inspector.SelectedSandbox?.SandboxId);
+                Assert.True(graphCanvas.IsAnimationTimerRunning);
+                Button backBtn = Assert.IsType<Button>(inspectorView.FindControl<Button>("InspectorBackToOverviewButton"));
+                Assert.True(backBtn.IsVisible);
+                CaptureIfRequested(window, screenshotDir, "inspector-detail-with-back-light.png");
+
+                // 5. Dropdown switches sandbox directly inside Level 2 without going back.
+                viewModel.Inspector.SelectedSandbox = appOpt;
+                await viewModel.Inspector.RefreshTelemetryAsync();
+                PumpUi(window);
+                Assert.True(viewModel.Inspector.IsDetailMode);
+                Assert.Equal(pApp.Id, viewModel.Inspector.SelectedSandbox?.SandboxId);
+
+                // Verify L4: Ctrl+Alt+Left must NOT trigger Alt+Left back navigation.
+                window.KeyPress(Key.Left, RawInputModifiers.Control | RawInputModifiers.Alt, PhysicalKey.ArrowLeft, null);
+                PumpUi(window);
+                Assert.True(viewModel.Inspector.IsDetailMode);
+
+                // 6. Alt+Left returns from Level 2 -> Level 1 and stops graph animation timer.
+                window.KeyPress(Key.Left, RawInputModifiers.Alt, PhysicalKey.ArrowLeft, null);
+                PumpUi(window);
+                Assert.True(viewModel.Inspector.IsOverviewMode);
+                Assert.False(graphCanvas.IsAnimationTimerRunning);
+
+                // 7. Re-clicking active Inspector sidebar item from Level 2 also returns cleanly to Level 1.
+                viewModel.Inspector.OpenSandboxDetailCommand.Execute(pdfOpt);
+                await viewModel.Inspector.RefreshTelemetryAsync();
+                PumpUi(window);
+                Assert.True(viewModel.Inspector.IsDetailMode);
+
+                viewModel.NavigateInspectorCommand.Execute(null);
+                PumpUi(window);
+                Assert.True(viewModel.Inspector.IsOverviewMode);
+
+                // 8. Verify SandboxLaunchIconCache persisted real Explorer PNG to isolated disk cache and serves it
+                //    even after the original host file is deleted, then prunes stale sandbox entries cleanly.
+                Assert.True(File.Exists(Path.Combine(iconCacheDir, $"{pPdf.Id}.png")));
+                File.Delete(samplePdf);
+
+                int reextractCalls = 0;
+                var diskHitReady = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                using (var reopenedCache = new SandboxLaunchIconCache(
+                    iconCacheDir,
+                    (path, isDir) =>
+                    {
+                        Interlocked.Increment(ref reextractCalls);
+                        return HostShellIconExtractor.TryExtractIconPngOnCurrentStaThread(path, isDir);
+                    }))
+                {
+                    reopenedCache.RequestIcon(pPdf.Id, samplePdf, isDirectory: false, fallbackProcessIconBase64: null, (_, bmp) =>
+                    {
+                        if (bmp is not null)
+                        {
+                            diskHitReady.TrySetResult(true);
+                        }
+                    });
+                    Assert.True(await diskHitReady.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+                    Assert.Equal(0, Volatile.Read(ref reextractCalls));
+
+                    reopenedCache.PruneUnusedDiskEntries([pApp.Id]);
+                    Assert.False(File.Exists(Path.Combine(iconCacheDir, $"{pPdf.Id}.png")));
+                    Assert.False(File.Exists(Path.Combine(iconCacheDir, $"{pPdf.Id}.meta")));
+                }
+
+                // 9. Verify M5: removing the active Level 2 sandbox closes open filter dialogs and returns to Level 1.
+                viewModel.Inspector.OpenSandboxDetailCommand.Execute(pdfOpt);
+                await viewModel.Inspector.RefreshTelemetryAsync();
+                viewModel.Inspector.SelectTabProcessTreeCommand.Execute(null);
+                viewModel.Inspector.OpenGlobalFilterDialogCommand.Execute(null);
+                PumpUi(window);
+                Assert.True(viewModel.Inspector.IsFilterDialogOpen);
+
+                SandvisorStateDocument stateWithoutPdf = state with
+                {
+                    Sandboxes = state.Sandboxes.Where(s => s.Id != pPdf.Id).ToList(),
+                };
+                viewModel.Inspector.UpdateSandboxes(
+                    stateWithoutPdf,
+                    [MakeRunning(pApp), MakeRunning(pFolder), MakeRunning(pWarn, GuestAgentHealth.Unresponsive)]);
+                PumpUi(window);
+                Assert.True(viewModel.Inspector.IsOverviewMode);
+                Assert.False(viewModel.Inspector.IsFilterDialogOpen);
+            }
+            finally
+            {
+                window.Close();
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                try
+                {
+                    Directory.Delete(tempRoot, recursive: true);
+                }
+                catch (IOException)
+                {
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
+            }
+        }
     }
 
     private static TControl FindSingleDescendant<TControl>(Visual root)

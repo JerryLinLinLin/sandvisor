@@ -587,6 +587,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                     await _telemetryCoordinator.HandleGetSandboxTelemetryAsync(requestId, request.SandboxId, request.AfterSequence, caller, cancellationToken).ConfigureAwait(false),
                 "GETSANDBOXTELEMETRYSUMMARY" =>
                     await _telemetryCoordinator.HandleGetSandboxTelemetrySummaryAsync(requestId, request.SandboxId, caller, cancellationToken).ConfigureAwait(false),
+                "GETTELEMETRYOVERVIEW" =>
+                    await _telemetryCoordinator.HandleGetTelemetryOverviewAsync(requestId, caller, cancellationToken).ConfigureAwait(false),
                 "QUERYSANDBOXTELEMETRYPAGE" =>
                     await _telemetryCoordinator.HandleQuerySandboxTelemetryPageAsync(requestId, request.TelemetryPageQuery, caller, cancellationToken).ConfigureAwait(false),
                 "RUNOFFLINEDISKSCAN" =>
@@ -2124,6 +2126,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             or "GETTEMPLATESOFTWAREICONS"
             or "GETSANDBOXTELEMETRY"
             or "GETSANDBOXTELEMETRYSUMMARY"
+            or "GETTELEMETRYOVERVIEW"
             or "QUERYSANDBOXTELEMETRYPAGE"
             or "ENUMERATEHOSTADAPTERS"
             or "ENUMERATEHOSTVPNADAPTERS" => true,

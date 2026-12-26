@@ -39,6 +39,7 @@ public static class IpcCommands
     public const string ExportDiagnostics = IpcCommandNames.ExportDiagnostics;
     public const string GetSandboxTelemetry = IpcCommandNames.GetSandboxTelemetry;
     public const string GetSandboxTelemetrySummary = IpcCommandNames.GetSandboxTelemetrySummary;
+    public const string GetTelemetryOverview = IpcCommandNames.GetTelemetryOverview;
     public const string QuerySandboxTelemetryPage = IpcCommandNames.QuerySandboxTelemetryPage;
     public const string RunOfflineDiskScan = IpcCommandNames.RunOfflineDiskScan;
     public const string ExtractArtifacts = IpcCommandNames.ExtractArtifacts;
