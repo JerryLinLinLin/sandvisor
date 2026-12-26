@@ -23,6 +23,7 @@ using Sandvisor.Core.Models;
 using Sandvisor.Core.Skills;
 using Sandvisor.Core.Updates;
 using Sandvisor.Core.Versioning;
+using Sandvisor.Tests.Helpers;
 using Sandvisor.Service.Orchestration;
 using Xunit;
 
@@ -496,7 +497,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
     [Fact]
     public void SetupOptionsAndToastActionParsingHandleUpdateModeFlags()
     {
-        Assembly setupAsm = SetupAndCliSecurityIntegrationTests.LoadSetupAssembly();
+        Assembly setupAsm = SetupAssemblyLoader.LoadSetupAssembly();
         Type setupOptionsType = setupAsm.GetType("Sandvisor.Setup.Engine.SetupOptions", throwOnError: true)!;
         MethodInfo parseMethod = setupOptionsType.GetMethod("Parse", BindingFlags.Public | BindingFlags.Static)!;
 

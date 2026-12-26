@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+using System.IO.Pipes;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics;
@@ -27,219 +29,12 @@ using Xunit;
 
 namespace Sandvisor.Tests.Integration;
 
+[SuppressMessage(
+    "Naming",
+    "CA1707:Identifiers should not contain underscores",
+    Justification = "xUnit integration test naming convention.")]
 public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
 {
-    private sealed class LoopbackEchoServer : IAsyncDisposable
-    {
-        private readonly TcpListener _listener;
-        private readonly CancellationTokenSource _cts = new();
-        private readonly Task _acceptLoop;
-
-        public LoopbackEchoServer()
-        {
-            _listener = new TcpListener(IPAddress.Loopback, 0);
-            _listener.Start();
-            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
-            _acceptLoop = Task.Run(() => AcceptLoopAsync(_cts.Token));
-        }
-
-        public int Port { get; }
-
-        public async ValueTask DisposeAsync()
-        {
-            await _cts.CancelAsync().ConfigureAwait(false);
-            _listener.Stop();
-
-            try
-            {
-                await _acceptLoop.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
-            }
-            catch (TimeoutException)
-            {
-                // Best-effort wait for loopback echo accept loop exit.
-            }
-
-            _listener.Dispose();
-            _cts.Dispose();
-        }
-
-        private async Task AcceptLoopAsync(CancellationToken cancellationToken)
-        {
-            while (!cancellationToken.IsCancellationRequested)
-            {
-                TcpClient client;
-                try
-                {
-                    client = await _listener.AcceptTcpClientAsync(cancellationToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-                catch (ObjectDisposedException)
-                {
-                    break;
-                }
-                catch (SocketException)
-                {
-                    break;
-                }
-
-                _ = Task.Run(() => EchoClientAsync(client, cancellationToken), CancellationToken.None);
-            }
-        }
-
-        private static async Task EchoClientAsync(TcpClient client, CancellationToken cancellationToken)
-        {
-            using (client)
-            {
-                try
-                {
-                    client.NoDelay = true;
-                    NetworkStream stream = client.GetStream();
-                    byte[] buffer = new byte[16384];
-                    while (true)
-                    {
-                        int bytesRead = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
-                        if (bytesRead == 0)
-                        {
-                            break;
-                        }
-
-                        await stream.WriteAsync(buffer.AsMemory(0, bytesRead), cancellationToken).ConfigureAwait(false);
-                    }
-
-                    client.Client.Shutdown(SocketShutdown.Send);
-                }
-                catch (OperationCanceledException)
-                {
-                    // Expected during shutdown.
-                }
-                catch (IOException)
-                {
-                    // Client disconnected.
-                }
-                catch (SocketException)
-                {
-                    // Client reset connection.
-                }
-            }
-        }
-    }
-
-    private sealed class LoopbackPlan9HostSession : IAsyncDisposable
-    {
-        private readonly TcpListener _listener;
-        private readonly CancellationTokenSource _serverCts;
-        private readonly Task _serverTask;
-        private readonly TcpClient _clientTcp;
-
-        private LoopbackPlan9HostSession(
-            TcpListener listener,
-            CancellationTokenSource serverCts,
-            Task serverTask,
-            TcpClient clientTcp,
-            Plan9WinFspHost host)
-        {
-            _listener = listener;
-            _serverCts = serverCts;
-            _serverTask = serverTask;
-            _clientTcp = clientTcp;
-            Host = host;
-        }
-
-        public Plan9WinFspHost Host { get; }
-
-        public static async Task<LoopbackPlan9HostSession> StartAsync(
-            string rootDirectory,
-            string shareAccessName,
-            string mountPoint,
-            bool readOnly,
-            CancellationToken cancellationToken)
-        {
-            var server = new Plan9LocalServer(rootDirectory, readOnly, shareAccessName);
-            var listener = new TcpListener(IPAddress.Loopback, 0);
-            listener.Start();
-
-            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
-            var serverCts = new CancellationTokenSource();
-
-            Task serverTask = Task.Run(
-                async () =>
-                {
-                    try
-                    {
-                        using TcpClient accepted = await listener.AcceptTcpClientAsync(serverCts.Token)
-                            .ConfigureAwait(false);
-                        accepted.NoDelay = true;
-                        using NetworkStream serverStream = accepted.GetStream();
-                        await server.ServeAsync(serverStream, serverCts.Token).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        // Expected during test teardown.
-                    }
-                    catch (IOException)
-                    {
-                        // Expected when client disconnects.
-                    }
-                    catch (SocketException)
-                    {
-                        // Expected when listener stops.
-                    }
-                    catch (ObjectDisposedException)
-                    {
-                        // Expected when listener is disposed.
-                    }
-                },
-                CancellationToken.None);
-
-            var clientTcp = new TcpClient { NoDelay = true };
-            try
-            {
-                await clientTcp.ConnectAsync(IPAddress.Loopback, port, cancellationToken).ConfigureAwait(false);
-                Plan9WinFspHost host = await Plan9WinFspHost.ConnectAsync(
-                    clientTcp.GetStream(),
-                    shareAccessName,
-                    mountPoint,
-                    readOnly,
-                    leaveStreamOpen: false,
-                    cancellationToken: cancellationToken).ConfigureAwait(false);
-
-                return new LoopbackPlan9HostSession(listener, serverCts, serverTask, clientTcp, host);
-            }
-            catch
-            {
-                clientTcp.Dispose();
-                await serverCts.CancelAsync().ConfigureAwait(false);
-                listener.Stop();
-                listener.Dispose();
-                serverCts.Dispose();
-                throw;
-            }
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            await Host.DisposeAsync().ConfigureAwait(false);
-            _clientTcp.Dispose();
-            await _serverCts.CancelAsync().ConfigureAwait(false);
-            _listener.Stop();
-
-            try
-            {
-                await _serverTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
-            }
-            catch (TimeoutException)
-            {
-                // Best-effort wait on loopback server exit.
-            }
-
-            _listener.Dispose();
-            _serverCts.Dispose();
-        }
-    }
-
     // NTSTATUS and Win32 attribute constants matching WinFspNative.
     private const int StatusSuccess = 0x00000000;
     private const int StatusEndOfFile = unchecked((int)0xC0000011);
@@ -411,7 +206,7 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
     public async Task GuestRdpBridgeRelaysBidirectionalTcpTrafficAndDisposesCleanly()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        await using var echoServer = new LoopbackEchoServer();
+        await using var echoServer = new LoopbackTcpEchoServer();
 
         GuestRdpBridge bridge = GuestRdpBridge.CreateForTcpLoopback(
             listenPort: 0,
@@ -4173,7 +3968,7 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             enableVolatileRegistryPersistence: false,
             requireAuthenticatedChannelsForVpnAndRdp: true);
 
-        await using var rdpEchoTarget = new LoopbackEchoServer();
+        await using var rdpEchoTarget = new LoopbackTcpEchoServer();
         var rdpListener = new TcpListener(IPAddress.Loopback, 0);
         await using var rdpBridge = new GuestRdpBridge(
             rdpListener,
@@ -4880,6 +4675,383 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         }
 
         return data;
+    }
+
+    [Fact]
+    public async Task GuestAgentRailExecTracksInteractiveProcessTreeOverLocalNamedPipe()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // 1. Verify CLI parsing for --rail-exec mode and explorer /separate folder wrapping.
+        GuestAgentOptions parsed = GuestAgentOptions.Parse(
+        [
+            "--rail-exec",
+            "--workdir", @"C:\Shared\Incoming",
+            "--exe", @"C:\Windows\explorer.exe",
+            "--args", "\"C:\\Shared\\Incoming\"",
+        ]);
+        Assert.NotNull(parsed.RailExec);
+        Assert.Equal(@"C:\Shared\Incoming", parsed.RailExec.WorkingDirectory);
+        Assert.Equal(@"C:\Windows\explorer.exe", parsed.RailExec.ExecutablePath);
+        Assert.Equal(
+            "/separate,\"C:\\Shared\\Incoming\"",
+            GuestProcessStarter.BuildSeparateExplorerArguments(parsed.RailExec.Arguments, parsed.RailExec.WorkingDirectory));
+
+        // 2. Start GuestControlServer with an isolated interactive RAIL tracker named pipe.
+        string trackerPipeName = $"Sandvisor.RailTracker.Test.{Guid.NewGuid():N}";
+        await using var mountManager = new Plan9MountManager(startWinFspDispatcher: false);
+        await using GuestControlServer controlServer = GuestControlServer.CreateForTcpLoopback(
+            listenPort: 0,
+            mountManager: mountManager,
+            ownsMountManager: false,
+            railTrackerPipeName: trackerPipeName);
+
+        controlServer.Start();
+        Assert.True(controlServer.IsRunning);
+        Assert.NotNull(controlServer.LocalListenPort);
+
+        using var controlClient = new TcpClient { NoDelay = true };
+        await controlClient.ConnectAsync(IPAddress.Loopback, controlServer.LocalListenPort.Value, ct);
+        NetworkStream controlStream = controlClient.GetStream();
+
+        GuestControlResponse beforeStatus = await SendGuestControlDirectAsync(
+            controlStream,
+            new GuestControlRequest("before-1", GuestControlCommands.GetActiveProcesses),
+            ct);
+        Assert.True(beforeStatus.Success);
+        Assert.Equal(0, beforeStatus.ActiveProcessCount);
+        Assert.False(beforeStatus.ProcessTreeExited);
+
+        // 3. Launch a real process tree via RailProcessLauncher (--rail-exec) connected to the named pipe.
+        string cmdPath = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        Task<int> railExecTask = Task.Run(
+            () => RailProcessLauncher.RunAsync(
+                new RailExecOptions(
+                    ExecutablePath: cmdPath,
+                    FilePath: null,
+                    WorkingDirectory: _tempRoot,
+                    Arguments: "/c ping -n 3 127.0.0.1 >nul",
+                    PipeName: trackerPipeName,
+                    GracePeriodSeconds: 1,
+                    MonitorInteractiveDesktopWindows: false,
+                    CreateNoWindow: true),
+                ct),
+            ct);
+
+        // Confirm GuestControlServer observes active interactive RAIL process count >= 1 while running.
+        bool observedActive = false;
+        DateTimeOffset activeDeadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        int pollId = 0;
+        while (DateTimeOffset.UtcNow < activeDeadline)
+        {
+            GuestControlResponse activeStatus = await SendGuestControlDirectAsync(
+                controlStream,
+                new GuestControlRequest($"active-{++pollId}", GuestControlCommands.GetActiveProcesses),
+                ct);
+            Assert.True(activeStatus.Success);
+
+            if ((activeStatus.ActiveProcessCount ?? 0) >= 1)
+            {
+                observedActive = true;
+                Assert.False(activeStatus.ProcessTreeExited);
+                break;
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(100), ct);
+        }
+
+        Assert.True(observedActive, "GuestControlServer did not observe active RAIL process via local named pipe.");
+
+        // 4. Wait for RailProcessLauncher to complete after process tree exits, then confirm ProcessTreeExited=true.
+        int exitCode = await railExecTask.WaitAsync(TimeSpan.FromSeconds(15), ct);
+        Assert.Equal(0, exitCode);
+
+        GuestControlResponse? exitedStatus = null;
+        DateTimeOffset exitDeadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        while (DateTimeOffset.UtcNow < exitDeadline)
+        {
+            GuestControlResponse status = await SendGuestControlDirectAsync(
+                controlStream,
+                new GuestControlRequest($"exit-{++pollId}", GuestControlCommands.GetActiveProcesses),
+                ct);
+            Assert.True(status.Success);
+
+            if (status.ProcessTreeExited == true)
+            {
+                exitedStatus = status;
+                break;
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(150), ct);
+        }
+
+        Assert.NotNull(exitedStatus);
+        Assert.True(exitedStatus.ProcessTreeExited);
+        Assert.Equal(0, exitedStatus.ActiveProcessCount);
+
+        // 5. ReceiveFile creates missing parent directories and grants BUILTIN\Users Modify access on the received file.
+        string receivedFilePath = Path.Combine(_tempRoot, "received-drop", "notes.txt");
+        byte[] payloadBytes = "sandbox drop payload"u8.ToArray();
+        GuestControlResponse receiveResp = await SendGuestControlDirectAsync(
+            controlStream,
+            new GuestControlRequest(
+                RequestId: "recv-1",
+                Command: GuestControlCommands.ReceiveFile,
+                DestinationPath: receivedFilePath,
+                ContentBase64: Convert.ToBase64String(payloadBytes),
+                FileOffset: 0,
+                IsFinalChunk: true),
+            ct);
+        Assert.True(receiveResp.Success, receiveResp.ErrorMessage);
+        Assert.True(File.Exists(receivedFilePath));
+        Assert.Equal("sandbox drop payload", await File.ReadAllTextAsync(receivedFilePath, ct));
+
+        var builtinUsersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, domainSid: null);
+        FileSecurity receivedSecurity = new FileInfo(receivedFilePath).GetAccessControl();
+        AuthorizationRuleCollection fileRules = receivedSecurity.GetAccessRules(
+            includeExplicit: true,
+            includeInherited: true,
+            typeof(SecurityIdentifier));
+        bool hasBuiltinUsersModify = false;
+        foreach (FileSystemAccessRule rule in fileRules)
+        {
+            if (rule.AccessControlType == AccessControlType.Allow
+                && builtinUsersSid.Equals(rule.IdentityReference)
+                && (rule.FileSystemRights & FileSystemRights.Modify) == FileSystemRights.Modify)
+            {
+                hasBuiltinUsersModify = true;
+                break;
+            }
+        }
+
+        Assert.True(hasBuiltinUsersModify, "Received file must grant BUILTIN\\Users Modify access.");
+    }
+
+    [Fact]
+    public async Task GuestControlServerRailTrackerAttachPidTracksProcessTreeUntilExit()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string trackerPipeName = $"Sandvisor.RailAttach.Test.{Guid.NewGuid():N}";
+
+        await using var mountManager = new Plan9MountManager(startWinFspDispatcher: false);
+        await using GuestControlServer controlServer = GuestControlServer.CreateForTcpLoopback(
+            listenPort: 0,
+            mountManager: mountManager,
+            ownsMountManager: false,
+            railTrackerPipeName: trackerPipeName);
+
+        controlServer.Start();
+        Assert.NotNull(controlServer.LocalListenPort);
+
+        using var controlClient = new TcpClient { NoDelay = true };
+        await controlClient.ConnectAsync(IPAddress.Loopback, controlServer.LocalListenPort.Value, ct);
+        NetworkStream controlStream = controlClient.GetStream();
+
+        string cmdPath = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        using var targetProcess = Process.Start(new ProcessStartInfo
+        {
+            FileName = cmdPath,
+            Arguments = "/c ping -n 3 127.0.0.1 >nul",
+            WorkingDirectory = _tempRoot,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        });
+        Assert.NotNull(targetProcess);
+
+        try
+        {
+            await using var pipeClient = new NamedPipeClientStream(
+                ".",
+                trackerPipeName,
+                PipeDirection.InOut,
+                PipeOptions.Asynchronous,
+                TokenImpersonationLevel.Identification);
+            await pipeClient.ConnectAsync(2500, ct);
+
+            await IpcFraming.SendAsync(
+                pipeClient,
+                new RailTrackerMessage(
+                    Action: RailTrackerActions.AttachPid,
+                    SessionId: "elevated-attach-1",
+                    ProcessId: targetProcess.Id,
+                    ActiveProcessCount: 1,
+                    GracePeriodSeconds: 1),
+                RailTrackerJsonContext.Default.RailTrackerMessage,
+                ct);
+
+            RailTrackerAck? attachAck = await IpcFraming.ReceiveAsync(
+                pipeClient,
+                RailTrackerJsonContext.Default.RailTrackerAck,
+                ct);
+            Assert.NotNull(attachAck);
+            Assert.True(attachAck.Success, attachAck.ErrorMessage);
+
+            GuestControlResponse activeStatus = await SendGuestControlDirectAsync(
+                controlStream,
+                new GuestControlRequest("attach-active-1", GuestControlCommands.GetActiveProcesses),
+                ct);
+            Assert.True(activeStatus.Success);
+            Assert.True((activeStatus.ActiveProcessCount ?? 0) >= 1);
+            Assert.False(activeStatus.ProcessTreeExited);
+
+            await targetProcess.WaitForExitAsync(ct).WaitAsync(TimeSpan.FromSeconds(15), ct);
+
+            GuestControlResponse? exitedStatus = null;
+            DateTimeOffset exitDeadline = DateTimeOffset.UtcNow.AddSeconds(10);
+            int pollId = 0;
+            while (DateTimeOffset.UtcNow < exitDeadline)
+            {
+                GuestControlResponse status = await SendGuestControlDirectAsync(
+                    controlStream,
+                    new GuestControlRequest($"attach-exit-{++pollId}", GuestControlCommands.GetActiveProcesses),
+                    ct);
+                Assert.True(status.Success);
+
+                if (status.ProcessTreeExited == true)
+                {
+                    exitedStatus = status;
+                    break;
+                }
+
+                await Task.Delay(TimeSpan.FromMilliseconds(150), ct);
+            }
+
+            Assert.NotNull(exitedStatus);
+            Assert.True(exitedStatus.ProcessTreeExited);
+            Assert.Equal(0, exitedStatus.ActiveProcessCount);
+        }
+        finally
+        {
+            if (!targetProcess.HasExited)
+            {
+                targetProcess.Kill(entireProcessTree: true);
+            }
+        }
+
+        // Verify RailProcessLauncher logs launch failures cleanly when explicit DiagnosticLogPath is set.
+        string diagnosticLogPath = Path.Combine(_tempRoot, "rail-exec-test.log");
+        int failedExitCode = await RailProcessLauncher.RunAsync(
+            new RailExecOptions(
+                ExecutablePath: Path.Combine(_tempRoot, "nonexistent-installer.exe"),
+                FilePath: null,
+                WorkingDirectory: _tempRoot,
+                Arguments: null,
+                PipeName: trackerPipeName,
+                GracePeriodSeconds: 0,
+                DiagnosticLogPath: diagnosticLogPath,
+                CreateNoWindow: true),
+            ct);
+        Assert.Equal(1, failedExitCode);
+        Assert.True(File.Exists(diagnosticLogPath));
+        string logContent = await File.ReadAllTextAsync(diagnosticLogPath, ct);
+        Assert.Contains("LaunchTarget failed", logContent, StringComparison.Ordinal);
+        Assert.Contains("nonexistent-installer.exe", logContent, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task GuestControlServer_CheckFileSha256_VerifiesExistingMissingAndRejectsAds()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        string existingFile = Path.Combine(_tempRoot, "vpn-component.bin");
+        byte[] fileBytes = Enumerable.Range(0, 4096).Select(static i => (byte)((i * 37 + 13) & 0xFF)).ToArray();
+        await File.WriteAllBytesAsync(existingFile, fileBytes, ct);
+        string expectedSha256 = Convert.ToHexStringLower(SHA256.HashData(fileBytes));
+
+        await using var mountManager = new Plan9MountManager(startWinFspDispatcher: false);
+        await using GuestControlServer server = GuestControlServer.CreateForTcpLoopback(
+            listenPort: 0,
+            mountManager: mountManager,
+            ownsMountManager: false);
+
+        server.Start();
+        Assert.True(server.IsRunning);
+        Assert.NotNull(server.LocalListenPort);
+
+        using var client = new TcpClient { NoDelay = true };
+        await client.ConnectAsync(IPAddress.Loopback, server.LocalListenPort.Value, ct);
+        NetworkStream stream = client.GetStream();
+
+        // 1. Existing file returns exact lowercase SHA-256 hex digest.
+        GuestControlResponse existingResponse = await SendGuestControlDirectAsync(
+            stream,
+            new GuestControlRequest(
+                RequestId: "sha-existing",
+                Command: GuestControlCommands.CheckFileSha256,
+                DestinationPath: existingFile),
+            ct);
+
+        Assert.True(existingResponse.Success, existingResponse.ErrorMessage);
+        Assert.True(existingResponse.FileExists);
+        Assert.Equal(expectedSha256, existingResponse.FileSha256, StringComparer.Ordinal);
+        Assert.Equal(Path.GetFullPath(existingFile), existingResponse.ResolvedGuestPath, StringComparer.OrdinalIgnoreCase);
+
+        // 2. Missing file returns Success = true and FileExists = false.
+        string missingFile = Path.Combine(_tempRoot, "missing-component.bin");
+        GuestControlResponse missingResponse = await SendGuestControlDirectAsync(
+            stream,
+            new GuestControlRequest(
+                RequestId: "sha-missing",
+                Command: GuestControlCommands.CheckFileSha256,
+                DestinationPath: missingFile),
+            ct);
+
+        Assert.True(missingResponse.Success, missingResponse.ErrorMessage);
+        Assert.False(missingResponse.FileExists);
+        Assert.Null(missingResponse.FileSha256);
+
+        // 3. NTFS Alternate Data Stream path (:stream) is strictly rejected.
+        string adsPath = $"{existingFile}:hiddenstream";
+        GuestControlResponse adsResponse = await SendGuestControlDirectAsync(
+            stream,
+            new GuestControlRequest(
+                RequestId: "sha-ads",
+                Command: GuestControlCommands.CheckFileSha256,
+                DestinationPath: adsPath),
+            ct);
+
+        Assert.False(adsResponse.Success);
+        Assert.NotNull(adsResponse.ErrorMessage);
+        Assert.Contains("Alternate data streams", adsResponse.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static async Task WaitForGuestConditionAsync(
+        Func<bool> predicate,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        DateTimeOffset deadline = DateTimeOffset.UtcNow.Add(timeout);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            if (predicate())
+            {
+                return;
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(15), cancellationToken).ConfigureAwait(false);
+        }
+
+        Assert.True(predicate(), $"Condition was not satisfied within {timeout.TotalMilliseconds:0}ms.");
+    }
+
+    private static async Task<GuestControlResponse> SendGuestControlDirectAsync(
+        Stream stream,
+        GuestControlRequest request,
+        CancellationToken cancellationToken)
+    {
+        await IpcFraming.SendAsync(
+            stream,
+            request,
+            SandvisorIpcJsonContext.Default.GuestControlRequest,
+            cancellationToken).ConfigureAwait(false);
+
+        GuestControlResponse? response = await IpcFraming.ReceiveAsync(
+            stream,
+            SandvisorIpcJsonContext.Default.GuestControlResponse,
+            cancellationToken).ConfigureAwait(false);
+
+        Assert.NotNull(response);
+        return response;
     }
 
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "HandleRemoteThreadStart")]

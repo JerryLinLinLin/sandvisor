@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.IO.Compression;
@@ -999,7 +1000,7 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
                 new GuestControlClient(),
                 NullLogger.Instance),
             new VhdxOfflineDiffer(),
-            openOfflineVolumeAsync: (_, _) => Task.FromResult<IOfflineVolumeMount>(new TestDirectoryVolumeMount(offlineVolumeRoot)),
+            openOfflineVolumeAsync: (_, _) => Task.FromResult<IOfflineVolumeMount>(new DirectoryVolumeMount(offlineVolumeRoot)),
             isEffectiveAdmin: c => harness.Orchestrator.AdminLeases.IsEffectiveAdmin(c, touchLease: false));
 
         IpcResponse uncExtractResp = await telemetryCoordinator.HandleExtractArtifactsAsync(
@@ -1653,70 +1654,14 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
         return new TestOrchestratorHarness(configStore, vhdxManager, hcsComputeManager, hcnNetworkManager, warmStandbyPool, orchestrator);
     }
 
-    private static void CreateNtfsJunction(string junctionPath, string targetDirectory)
-    {
-        using Process? process = Process.Start(new ProcessStartInfo
-        {
-            FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe"),
-            Arguments = $"/c mklink /J \"{junctionPath}\" \"{targetDirectory}\"",
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        });
-        Assert.NotNull(process);
-        process.WaitForExit(10_000);
-        Assert.Equal(0, process.ExitCode);
-    }
+    private static void CreateNtfsJunction(string junctionPath, string targetDirectory) =>
+        TestFsHelpers.CreateNtfsJunction(junctionPath, targetDirectory);
 
-    private static void TryDeleteJunction(string junctionPath)
-    {
-        try
-        {
-            if (Directory.Exists(junctionPath))
-            {
-                Directory.Delete(junctionPath, recursive: false);
-            }
-        }
-        catch (IOException)
-        {
-            // Best-effort cleanup.
-        }
-        catch (UnauthorizedAccessException)
-        {
-            // Best-effort cleanup.
-        }
-    }
+    private static void TryDeleteJunction(string junctionPath) =>
+        TestFsHelpers.TryDeleteJunction(junctionPath);
 
-    private static void CleanupDirectory(string directoryPath)
-    {
-        if (!Directory.Exists(directoryPath))
-        {
-            return;
-        }
-
-        try
-        {
-            foreach (string file in Directory.EnumerateFiles(directoryPath, "*", SearchOption.AllDirectories))
-            {
-                FileAttributes attributes = File.GetAttributes(file);
-                if ((attributes & FileAttributes.ReadOnly) != 0)
-                {
-                    File.SetAttributes(file, attributes & ~FileAttributes.ReadOnly);
-                }
-            }
-
-            Directory.Delete(directoryPath, recursive: true);
-        }
-        catch (IOException)
-        {
-            // Best-effort cleanup.
-        }
-        catch (UnauthorizedAccessException)
-        {
-            // Best-effort cleanup.
-        }
-    }
+    private static void CleanupDirectory(string directoryPath) =>
+        TestFsHelpers.CleanupDirectory(directoryPath);
 
     [Fact]
     public void HostPathMappingPolicyPathsFileAndNoReparseHandlesEnforceSecurityBoundaries()
@@ -1873,15 +1818,6 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
             byte[] buf = new byte[14];
             int n = RandomAccess.Read(pinnedFile.Handle, buf.AsSpan(), 0);
             Assert.Equal("pinned-content", Encoding.UTF8.GetString(buf, 0, n));
-        }
-    }
-
-    private sealed class TestDirectoryVolumeMount(string volumeRootPath) : IOfflineVolumeMount
-    {
-        public string VolumeRootPath { get; } = volumeRootPath;
-
-        public void Dispose()
-        {
         }
     }
 
@@ -2869,4 +2805,127 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
         string lpFileName,
         string lpExistingFileName,
         nint lpSecurityAttributes);
+
+    [Fact]
+    public async Task AuthenticodeVerifierAndPeStripperVerifyNativeHashStripRealWindowsSignedPeAndHandleVpnSignedAndUnsignedPaths()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string realSignedPePath = PeTestHelper.ResolveEmbeddedSignedWindowsPePath();
+
+        string workDir = Path.Combine(_tempRoot, "pe-strip-verify");
+        Directory.CreateDirectory(workDir);
+        string signedCopyPath = Path.Combine(workDir, "signed-sample.exe");
+        File.Copy(realSignedPePath, signedCopyPath, overwrite: true);
+
+        // 1. Real Windows signed PE verifies as signed and yields a 64-char lowercase Authenticode SHA-256 hash.
+        string? originalSignerThumbprint = AuthenticodeVerifier.TryGetSignerThumbprint(signedCopyPath);
+        Assert.False(string.IsNullOrWhiteSpace(originalSignerThumbprint));
+
+        string? signedAuthenticodeSha = AuthenticodeVerifier.TryComputeAuthenticodeSha256Hex(signedCopyPath);
+        Assert.NotNull(signedAuthenticodeSha);
+        Assert.Equal(64, signedAuthenticodeSha.Length);
+        Assert.All(signedAuthenticodeSha, ch => Assert.True(char.IsAsciiHexDigitLower(ch)));
+
+        byte[] signedBytes = await File.ReadAllBytesAsync(signedCopyPath, ct);
+        (uint origCertOffset, uint origCertSize) = PeTestHelper.ReadSecurityDirectory(signedBytes);
+        Assert.True(origCertOffset > 0 && origCertSize > 0);
+        Assert.Equal((long)signedBytes.Length, (long)origCertOffset + origCertSize);
+
+        // 2. PeAuthenticodeStripper strips WIN_CERTIFICATE in memory, zeroes DataDirectory[4],
+        //    recomputes the exact Windows CheckSumMappedFile checksum, and leaves the PE strictly NotSigned.
+        byte[] strippedBytes = PeAuthenticodeStripper.StripToBytes(signedBytes);
+        Assert.Equal((int)origCertOffset, strippedBytes.Length);
+        (uint strippedCertOffset, uint strippedCertSize) = PeTestHelper.ReadSecurityDirectory(strippedBytes);
+        Assert.Equal(0u, strippedCertOffset);
+        Assert.Equal(0u, strippedCertSize);
+
+        uint headerCheckSum = PeTestHelper.ReadOptionalHeaderCheckSum(strippedBytes);
+        uint expectedWinCheckSum = PeTestHelper.ComputeWindowsImageHlpCheckSum(strippedBytes);
+        Assert.Equal(expectedWinCheckSum, headerCheckSum);
+
+        string strippedCopyPath = Path.Combine(workDir, "stripped-sample.exe");
+        await PeAuthenticodeStripper.CopyStrippedToFileAsync(signedCopyPath, strippedCopyPath, ct);
+        Assert.Equal(strippedBytes, await File.ReadAllBytesAsync(strippedCopyPath, ct));
+        Assert.Null(AuthenticodeVerifier.TryGetSignerThumbprint(strippedCopyPath));
+        Assert.Null(AuthenticodeVerifier.TryGetVerifiedSignerIdentity(strippedCopyPath));
+
+        // Native Windows Authenticode SHA-256 matches identically between the signed and stripped PE.
+        string? strippedAuthenticodeSha = AuthenticodeVerifier.TryComputeAuthenticodeSha256Hex(strippedCopyPath);
+        Assert.Equal(signedAuthenticodeSha, strippedAuthenticodeSha, StringComparer.OrdinalIgnoreCase);
+
+        // 3. Flipping a single code/body byte changes the Authenticode SHA-256 immediately.
+        byte[] tamperedBytes = (byte[])strippedBytes.Clone();
+        tamperedBytes[^1] ^= 0xFF;
+        string tamperedPath = Path.Combine(workDir, "tampered-sample.exe");
+        await File.WriteAllBytesAsync(tamperedPath, tamperedBytes, ct);
+        string? tamperedAuthenticodeSha = AuthenticodeVerifier.TryComputeAuthenticodeSha256Hex(tamperedPath);
+        Assert.NotNull(tamperedAuthenticodeSha);
+        Assert.NotEqual(signedAuthenticodeSha, tamperedAuthenticodeSha, StringComparer.OrdinalIgnoreCase);
+
+        // 4. Unsigned PE input passes through unchanged; invalid/non-PE input throws InvalidDataException.
+        Assert.Equal(strippedBytes, PeAuthenticodeStripper.StripToBytes(strippedBytes));
+        using (MemoryStream strippedStream = PeAuthenticodeStripper.StripToStream(signedBytes))
+        {
+            Assert.Equal(strippedBytes, strippedStream.ToArray());
+        }
+
+        Assert.Throws<InvalidDataException>(() => PeAuthenticodeStripper.StripToBytes("not-a-pe-file"u8));
+
+        // 5. GuestControlClient VPN runtime verification:
+        //    - IsSandvisorServiceBinary guard keeps ServiceSignerThumbprint null under dotnet test.
+        var defaultClient = new GuestControlClient(NullLogger.Instance);
+        Assert.Null(defaultClient.ServiceSignerThumbprint);
+
+        Assert.Equal(64, SandvisorConstants.HevSocks5TunnelExpectedPeAuthenticodeSha256.Length);
+        Assert.All(SandvisorConstants.HevSocks5TunnelExpectedPeAuthenticodeSha256, ch => Assert.True(char.IsAsciiHexDigitLower(ch)));
+
+        string signedVpnDir = Path.Combine(workDir, "vpn-host");
+        Directory.CreateDirectory(signedVpnDir);
+        string hevPath = Path.Combine(signedVpnDir, SandvisorConstants.HevSocks5TunnelFileName);
+        File.Copy(signedCopyPath, hevPath, overwrite: true);
+
+        const string PublisherThumbprint = "1111111111111111111111111111111111111111111111111111111111111111";
+        var signedVpnClient = new GuestControlClient(
+            logger: NullLogger.Instance,
+            hostBinaryDirectory: signedVpnDir,
+            serviceImagePath: @"C:\Program Files\Sandvisor\Sandvisor.Service.exe",
+            serviceSignerThumbprint: PublisherThumbprint,
+            useExplicitSignerThumbprint: true,
+            signerThumbprintResolver: _ => PublisherThumbprint,
+            authenticodeSha256Resolver: _ => SandvisorConstants.HevSocks5TunnelExpectedPeAuthenticodeSha256);
+
+        (byte[] deployedHevBytes, string deployedHevSha) = await signedVpnClient.PrepareVerifiedVpnTunnelPayloadAsync(ct);
+        Assert.Equal(strippedBytes, deployedHevBytes);
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(strippedBytes)), deployedHevSha, StringComparer.OrdinalIgnoreCase);
+
+        // Wrong publisher thumbprint or wrong Authenticode SHA-256 must fail closed.
+        var badPublisherVpnClient = new GuestControlClient(
+            logger: NullLogger.Instance,
+            hostBinaryDirectory: signedVpnDir,
+            serviceImagePath: @"C:\Program Files\Sandvisor\Sandvisor.Service.exe",
+            serviceSignerThumbprint: PublisherThumbprint,
+            useExplicitSignerThumbprint: true,
+            signerThumbprintResolver: _ => "2222222222222222222222222222222222222222222222222222222222222222",
+            authenticodeSha256Resolver: _ => SandvisorConstants.HevSocks5TunnelExpectedPeAuthenticodeSha256);
+        await Assert.ThrowsAsync<InvalidDataException>(() => badPublisherVpnClient.PrepareVerifiedVpnTunnelPayloadAsync(ct));
+
+        var badHashVpnClient = new GuestControlClient(
+            logger: NullLogger.Instance,
+            hostBinaryDirectory: signedVpnDir,
+            serviceImagePath: @"C:\Program Files\Sandvisor\Sandvisor.Service.exe",
+            serviceSignerThumbprint: PublisherThumbprint,
+            useExplicitSignerThumbprint: true,
+            signerThumbprintResolver: _ => PublisherThumbprint,
+            authenticodeSha256Resolver: _ => new string('0', 64));
+        await Assert.ThrowsAsync<InvalidDataException>(() => badHashVpnClient.PrepareVerifiedVpnTunnelPayloadAsync(ct));
+
+        // Unsigned service path rejects a mismatched raw SHA-256 hev-socks5-tunnel.exe.
+        var unsignedVpnClient = new GuestControlClient(
+            logger: NullLogger.Instance,
+            hostBinaryDirectory: signedVpnDir,
+            serviceImagePath: @"C:\Dev\Sandvisor.Service.exe",
+            serviceSignerThumbprint: null,
+            useExplicitSignerThumbprint: true);
+        await Assert.ThrowsAsync<InvalidDataException>(() => unsignedVpnClient.PrepareVerifiedVpnTunnelPayloadAsync(ct));
+    }
 }

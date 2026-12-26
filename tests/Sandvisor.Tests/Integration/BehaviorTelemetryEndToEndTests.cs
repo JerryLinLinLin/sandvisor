@@ -89,15 +89,6 @@ public sealed partial class BehaviorTelemetryEndToEndTests
     [LibraryImport("advapi32.dll")]
     private static partial int RegCloseKey(nint hKey);
 
-    private sealed class DirectoryVolumeMount(string rootPath) : IOfflineVolumeMount
-    {
-        public string VolumeRootPath { get; } = rootPath;
-
-        public void Dispose()
-        {
-        }
-    }
-
     [Fact]
     public async Task RealTestPayloadExercisesExplorerParentMemoryDumpTelemetryOfflineDiffAndArtifactZipEndToEnd()
     {

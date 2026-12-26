@@ -42,14 +42,11 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
     private static readonly byte[] s_startupApprovedEnabledBytes =
         [0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
 
-    private static readonly Lazy<Assembly> s_setupAssembly = new(LoadUpToDateSetupAssembly);
     private static readonly string[] s_silentFlags = ["/S", "/SILENT", "/VERYSILENT", "--silent"];
     private static readonly string[] s_mutuallyExclusivePurgeKeepArgs = ["--uninstall", "--purge-data", "--keep-data"];
     private static readonly string[] s_storeUpgradeSilentArgs = ["--silent", "--no-launch", "--no-autostart"];
     private static readonly string[] s_explicitDisableSilentArgs = ["--silent", "--no-context-menu", "--no-desktop-shortcut"];
     private static readonly string[] s_freshSilentArgs = ["--silent"];
-
-    internal static Assembly LoadSetupAssembly() => s_setupAssembly.Value;
 
     private readonly string _tempRoot;
     private readonly string _testRegistryBasePath;
@@ -66,7 +63,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
     [Fact]
     public void RuntimeBootstrapSha256HelperAcceptsValidBytesAndRejectsTamperedFile()
     {
-        Assembly setupAssembly = s_setupAssembly.Value;
+        Assembly setupAssembly = SetupAssemblyLoader.LoadSetupAssembly();
         Type runtimeBootstrapType = setupAssembly.GetType("Sandvisor.Setup.Engine.RuntimeBootstrap", throwOnError: true)!;
         MethodInfo extractMethod = runtimeBootstrapType.GetMethod(
             "ExtractStreamWithSha256",
@@ -113,7 +110,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
     [Fact]
     public void RuntimeBootstrapPrefersEmbeddedPayloadOverAdjacentDecoyDlls()
     {
-        Assembly setupAssembly = s_setupAssembly.Value;
+        Assembly setupAssembly = SetupAssemblyLoader.LoadSetupAssembly();
         Type runtimeBootstrapType = setupAssembly.GetType("Sandvisor.Setup.Engine.RuntimeBootstrap", throwOnError: true)!;
         PropertyInfo libraryNamesProperty = runtimeBootstrapType.GetProperty(
             "AvaloniaNativeLibraryNames",
@@ -195,7 +192,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
     public async Task InstallerEngineResolvesCustomDataRootsFromStateFileAndServiceArgsIgnoringReparsePoints()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        Assembly setupAssembly = s_setupAssembly.Value;
+        Assembly setupAssembly = SetupAssemblyLoader.LoadSetupAssembly();
         Type installerEngineType = setupAssembly.GetType("Sandvisor.Setup.Engine.InstallerEngine", throwOnError: true)!;
         MethodInfo resolveRootsMethod = installerEngineType.GetMethod(
             "ResolveEffectiveDataRoots",
@@ -673,7 +670,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
     [Fact]
     public unsafe void ShortcutHelperWritesAppUserModelIdAndToastActivatorClsidToLnkFile()
     {
-        Assembly setupAssembly = s_setupAssembly.Value;
+        Assembly setupAssembly = SetupAssemblyLoader.LoadSetupAssembly();
         Type shortcutHelperType = setupAssembly.GetType("Sandvisor.Setup.Engine.ShortcutHelper", throwOnError: true)!;
         MethodInfo createShortcutMethod = shortcutHelperType.GetMethod(
             "CreateShortcut",
@@ -775,7 +772,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
     [Fact]
     public void SynchronousSelfUninstallHandoffDeletesTargetBeforeExitRollsBackOnFailureAndAvoidsPendingRebootKeys()
     {
-        Assembly setupAssembly = s_setupAssembly.Value;
+        Assembly setupAssembly = SetupAssemblyLoader.LoadSetupAssembly();
         Type installerEngineType = setupAssembly.GetType("Sandvisor.Setup.Engine.InstallerEngine", throwOnError: true)!;
         Type diagnosticLogType = setupAssembly.GetType("Sandvisor.Setup.Engine.SetupDiagnosticLog", throwOnError: true)!;
         Type programType = setupAssembly.GetType("Sandvisor.Setup.Program", throwOnError: true)!;
@@ -1020,7 +1017,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
     [Fact]
     public void StrictAllowlistHasUserCreatedSandboxDataAndReparseSafeLocalAppDataCleanupProtectAssetsAndBlockEoP()
     {
-        Assembly setupAssembly = s_setupAssembly.Value;
+        Assembly setupAssembly = SetupAssemblyLoader.LoadSetupAssembly();
         Type installerEngineType = setupAssembly.GetType("Sandvisor.Setup.Engine.InstallerEngine", throwOnError: true)!;
         MethodInfo hasUserDataMethod = installerEngineType.GetMethod(
             "HasUserCreatedSandboxData",
@@ -1310,7 +1307,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
     [Fact]
     public void SetupOptionsParsingStorePreferencePreservationAutoStartHelperHvSocketUnregisterAndWin10ContextMenuShortCircuit()
     {
-        Assembly setupAssembly = s_setupAssembly.Value;
+        Assembly setupAssembly = SetupAssemblyLoader.LoadSetupAssembly();
         Type optionsType = setupAssembly.GetType("Sandvisor.Setup.Engine.SetupOptions", throwOnError: true)!;
         Type installedInfoType = setupAssembly.GetType("Sandvisor.Setup.Engine.InstalledVersionInfo", throwOnError: true)!;
         Type programType = setupAssembly.GetType("Sandvisor.Setup.Program", throwOnError: true)!;
@@ -1905,28 +1902,8 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         await serverPipe.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private static void CreateNtfsJunction(string junctionPath, string targetPath)
-    {
-        string cmdPath = Path.Combine(Environment.SystemDirectory, "cmd.exe");
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = cmdPath,
-            Arguments = $"/c mklink /J \"{junctionPath}\" \"{targetPath}\"",
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true,
-        };
-
-        using Process process = Process.Start(startInfo)
-            ?? throw new InvalidOperationException("Failed to start cmd.exe to create NTFS junction.");
-        string stdOut = process.StandardOutput.ReadToEnd();
-        string stdErr = process.StandardError.ReadToEnd();
-        Assert.True(process.WaitForExit(5000), "Timed out waiting for mklink /J.");
-        Assert.True(
-            process.ExitCode == 0,
-            $"mklink /J failed with exit code {process.ExitCode}. stdout='{stdOut}', stderr='{stdErr}'.");
-    }
+    private static void CreateNtfsJunction(string junctionPath, string targetPath) =>
+        TestFsHelpers.CreateNtfsJunction(junctionPath, targetPath);
 
     private static string ResolveProbeNativeDllPath()
     {
@@ -1965,116 +1942,10 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         }
     }
 
-    private static Assembly LoadUpToDateSetupAssembly()
-    {
-        string repoRoot = FindRepositoryRoot();
-        string setupDir = Path.Combine(repoRoot, "src", "Sandvisor.Setup");
-        string setupProjectPath = Path.Combine(setupDir, "Sandvisor.Setup.csproj");
-
-        DateTime sourceWriteTimeUtc = DateTime.MinValue;
-        foreach (string filePath in Directory.EnumerateFiles(setupDir, "*", SearchOption.AllDirectories))
-        {
-            string relative = Path.GetRelativePath(setupDir, filePath);
-            if (relative.StartsWith("bin" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
-                || relative.StartsWith("obj" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            string ext = Path.GetExtension(filePath);
-            if (!ext.Equals(".cs", StringComparison.OrdinalIgnoreCase)
-                && !ext.Equals(".axaml", StringComparison.OrdinalIgnoreCase)
-                && !ext.Equals(".json", StringComparison.OrdinalIgnoreCase)
-                && !ext.Equals(".csproj", StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            DateTime writeTime = File.GetLastWriteTimeUtc(filePath);
-            if (writeTime > sourceWriteTimeUtc)
-            {
-                sourceWriteTimeUtc = writeTime;
-            }
-        }
-
-        string[] candidates =
-        [
-            Path.Combine(repoRoot, "src", "Sandvisor.Setup", "bin", "Release", "net10.0-windows", "Sandvisor.Setup.dll"),
-            Path.Combine(repoRoot, "src", "Sandvisor.Setup", "bin", "Debug", "net10.0-windows", "Sandvisor.Setup.dll"),
-        ];
-
-        string? freshestUpToDate = null;
-        DateTime freshestTimeUtc = DateTime.MinValue;
-        for (int i = 0; i < candidates.Length; i++)
-        {
-            if (File.Exists(candidates[i]))
-            {
-                DateTime dllTimeUtc = File.GetLastWriteTimeUtc(candidates[i]);
-                if (dllTimeUtc >= sourceWriteTimeUtc && dllTimeUtc > freshestTimeUtc)
-                {
-                    freshestUpToDate = candidates[i];
-                    freshestTimeUtc = dllTimeUtc;
-                }
-            }
-        }
-
-        if (freshestUpToDate is null)
-        {
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = "dotnet",
-                Arguments = $"build \"{setupProjectPath}\" -c Release --nologo",
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true,
-            };
-
-            using Process process = Process.Start(startInfo)
-                ?? throw new InvalidOperationException("Failed to invoke dotnet build for Sandvisor.Setup.");
-            string buildOutput = process.StandardOutput.ReadToEnd();
-            string buildError = process.StandardError.ReadToEnd();
-            Assert.True(process.WaitForExit(120_000), "Timed out building Sandvisor.Setup for integration test.");
-            Assert.True(
-                process.ExitCode == 0,
-                $"Building Sandvisor.Setup failed (exit {process.ExitCode}): {buildOutput}\n{buildError}");
-
-            freshestUpToDate = candidates[0];
-        }
-
-        Assert.True(File.Exists(freshestUpToDate), $"Compiled Sandvisor.Setup.dll not found at '{freshestUpToDate}'.");
-        return Assembly.LoadFrom(freshestUpToDate);
-    }
-
-    private static string FindRepositoryRoot([CallerFilePath] string callerFilePath = "")
-    {
-        string? callerDirectory = Path.GetDirectoryName(callerFilePath);
-        string[] roots = string.IsNullOrWhiteSpace(callerDirectory)
-            ? [AppContext.BaseDirectory]
-            : [AppContext.BaseDirectory, callerDirectory];
-
-        for (int i = 0; i < roots.Length; i++)
-        {
-            DirectoryInfo? current = new DirectoryInfo(roots[i]);
-            while (current is not null)
-            {
-                if (File.Exists(Path.Combine(current.FullName, "Sandvisor.slnx")))
-                {
-                    return current.FullName;
-                }
-
-                current = current.Parent;
-            }
-        }
-
-        throw new InvalidOperationException(
-            $"Could not locate Sandvisor.slnx walking upward from '{AppContext.BaseDirectory}'.");
-    }
-
     [Fact]
     public void HostPrerequisiteEvaluatorClassifiesProfilesRebootMarkerAndSilentExitCodes()
     {
-        Assembly setupAssembly = s_setupAssembly.Value;
+        Assembly setupAssembly = SetupAssemblyLoader.LoadSetupAssembly();
         Type checkerType = setupAssembly.GetType("Sandvisor.Setup.Engine.PrerequisiteChecker", throwOnError: true)!;
         MethodInfo resolveExitCodeMethod = checkerType.GetMethod(
             "ResolveSilentBlockerExitCode",
@@ -2226,7 +2097,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
 
         // 2. F-04: SetupOptions rejects --dir with --uninstall / --uninstall-worker, and
         //    InstallerEngine.ResolveAndValidateUninstallDirectory refuses arbitrary directories.
-        Assembly setupAssembly = s_setupAssembly.Value;
+        Assembly setupAssembly = SetupAssemblyLoader.LoadSetupAssembly();
         Type optionsType = setupAssembly.GetType("Sandvisor.Setup.Engine.SetupOptions", throwOnError: true)!;
         MethodInfo parseMethod = optionsType.GetMethod("Parse", BindingFlags.Public | BindingFlags.Static)!;
         Assert.Throws<ArgumentException>(() => InvokeUnwrapping(parseMethod, [new[] { "--uninstall", "--dir", _tempRoot }]));
@@ -2346,7 +2217,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
     public async Task Round3InstallerPathGuardsStagingNonEmptyCheckRebootFallbackAndConfigStoreDataRootWorkEndToEnd()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        Assembly setupAssembly = s_setupAssembly.Value;
+        Assembly setupAssembly = SetupAssemblyLoader.LoadSetupAssembly();
         Type installerEngineType = setupAssembly.GetType("Sandvisor.Setup.Engine.InstallerEngine", throwOnError: true)!;
         Type installRequestType = setupAssembly.GetType("Sandvisor.Setup.Engine.InstallRequest", throwOnError: true)!;
 

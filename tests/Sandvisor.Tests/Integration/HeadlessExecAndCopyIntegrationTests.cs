@@ -1032,38 +1032,11 @@ public sealed class HeadlessExecAndCopyIntegrationTests : IAsyncDisposable
         return (exitCode, stdout.ToString(), stderr.ToString());
     }
 
-    private static void CreateNtfsJunction(string junctionPath, string targetDirectory)
-    {
-        using Process? process = Process.Start(new ProcessStartInfo
-        {
-            FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe"),
-            Arguments = $"/c mklink /J \"{junctionPath}\" \"{targetDirectory}\"",
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        });
-        Assert.NotNull(process);
-        process.WaitForExit(10_000);
-        Assert.Equal(0, process.ExitCode);
-    }
+    private static void CreateNtfsJunction(string junctionPath, string targetDirectory) =>
+        TestFsHelpers.CreateNtfsJunction(junctionPath, targetDirectory);
 
-    private static void TryDeleteJunction(string junctionPath)
-    {
-        try
-        {
-            if (Directory.Exists(junctionPath))
-            {
-                Directory.Delete(junctionPath, recursive: false);
-            }
-        }
-        catch (IOException)
-        {
-        }
-        catch (UnauthorizedAccessException)
-        {
-        }
-    }
+    private static void TryDeleteJunction(string junctionPath) =>
+        TestFsHelpers.TryDeleteJunction(junctionPath);
 
     private async Task<FullExecStackFixture> CreateFullExecStackFixtureAsync(string prefix, CancellationToken ct)
     {

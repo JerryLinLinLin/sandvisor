@@ -14132,7 +14132,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
     [AvaloniaFact]
     public void SetupCompleteScreenShowsSandvisorIconWithBottomRightCheckBadge()
     {
-        Assembly setupAssembly = SetupAndCliSecurityIntegrationTests.LoadSetupAssembly();
+        Assembly setupAssembly = SetupAssemblyLoader.LoadSetupAssembly();
         Type optionsType = setupAssembly.GetType("Sandvisor.Setup.Engine.SetupOptions", throwOnError: true)!;
         Type vmType = setupAssembly.GetType("Sandvisor.Setup.ViewModels.SetupViewModel", throwOnError: true)!;
         Type screenEnum = setupAssembly.GetType("Sandvisor.Setup.ViewModels.SetupScreen", throwOnError: true)!;
@@ -14214,7 +14214,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
     [AvaloniaFact]
     public void SetupInstallUninstallAndUpdateWindowsUseWin11RoundedCornersWithoutInnerSquareBorder()
     {
-        Assembly setupAssembly = SetupAndCliSecurityIntegrationTests.LoadSetupAssembly();
+        Assembly setupAssembly = SetupAssemblyLoader.LoadSetupAssembly();
         Type optionsType = setupAssembly.GetType("Sandvisor.Setup.Engine.SetupOptions", throwOnError: true)!;
         Type setupVmType = setupAssembly.GetType("Sandvisor.Setup.ViewModels.SetupViewModel", throwOnError: true)!;
         Type screenEnum = setupAssembly.GetType("Sandvisor.Setup.ViewModels.SetupScreen", throwOnError: true)!;
@@ -15884,7 +15884,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         }
 
         // 8. Sandvisor.Setup non-blocking amber Ready screen (Win11 Home without VMP).
-        Assembly setupAssembly = SetupAndCliSecurityIntegrationTests.LoadSetupAssembly();
+        Assembly setupAssembly = SetupAssemblyLoader.LoadSetupAssembly();
         Type optionsType = setupAssembly.GetType("Sandvisor.Setup.Engine.SetupOptions", throwOnError: true)!;
         Type setupVmType = setupAssembly.GetType("Sandvisor.Setup.ViewModels.SetupViewModel", throwOnError: true)!;
         Type setupWindowType = setupAssembly.GetType("Sandvisor.Setup.MainWindow", throwOnError: true)!;
@@ -19025,7 +19025,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
         byte[] msixBytes = await File.ReadAllBytesAsync(msixPath, ct);
 
-        await using var server = new TemplateSoftwareStoreIntegrationTests.LoopbackHttpFileServer(
+        await using var server = new LoopbackHttpFileServer(
             new Dictionary<string, (byte[] Body, string ContentType, string? ETag)>(StringComparer.OrdinalIgnoreCase)
             {
                 ["/catalog/v1/manifest.json"] = (BuildManifestBytes(shaA), "application/json", "\"v1\""),

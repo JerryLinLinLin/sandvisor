@@ -20,6 +20,7 @@ using Sandvisor.Core.Virtualization;
 using Sandvisor.GuestAgent.Hooks;
 using Sandvisor.GuestAgent.Services;
 using Sandvisor.Service.Orchestration;
+using Sandvisor.Tests.Helpers;
 using Xunit;
 
 namespace Sandvisor.Tests.Integration;
@@ -172,7 +173,7 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
 
         // 1. Build real binary baseline REGF hive (clean: PrimarySeq == SecondarySeq == 10)
         //    containing Software\Microsoft\Windows\CurrentVersion\Run\BaselineAgent = C:\Apps\clean.exe.
-        byte[] baselineHive = BuildMinimalRunHive(
+        byte[] baselineHive = HookTestPayloads.BuildMinimalRunHive(
             primarySeq: 10u,
             secondarySeq: 10u,
             ("BaselineAgent", @"C:\Apps\clean.exe"));
@@ -182,18 +183,18 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         // 2. Build real dirty active REGF hive (PrimarySeq=11 != SecondarySeq=10) whose on-disk hbin
         //    STILL contains the stale baseline bytes, paired with a real .LOG1 HvLE transaction log
         //    (with valid Marvin32 Hash1 & Hash2) that mutates BaselineAgent AND adds DroppedBeacon!
-        byte[] dirtyBaseHive = BuildMinimalRunHive(
+        byte[] dirtyBaseHive = HookTestPayloads.BuildMinimalRunHive(
             primarySeq: 11u,
             secondarySeq: 10u,
             ("BaselineAgent", @"C:\Apps\clean.exe"));
-        byte[] replayedTargetHive = BuildMinimalRunHive(
+        byte[] replayedTargetHive = HookTestPayloads.BuildMinimalRunHive(
             primarySeq: 11u,
             secondarySeq: 11u,
             ("BaselineAgent", @"C:\Users\admin\AppData\Local\hijacked-agent.exe"),
             ("DroppedBeacon", @"C:\Users\admin\AppData\Local\beacon-persist.exe"));
 
         byte[] dirtyHbinPage = replayedTargetHive[4096..8192];
-        byte[] hvleLog1 = BuildValidHvleLog1(sequenceNumber: 11u, hiveBinsDataSize: 4096u, dirtyPageOffset: 0u, dirtyPageBytes: dirtyHbinPage);
+        byte[] hvleLog1 = HookTestPayloads.BuildValidHvleLog1(sequenceNumber: 11u, hiveBinsDataSize: 4096u, dirtyPageOffset: 0u, dirtyPageBytes: dirtyHbinPage);
 
         string activeNtUserPath = Path.Combine(activeUserDir, "NTUSER.DAT");
         File.WriteAllBytes(activeNtUserPath, dirtyBaseHive);
@@ -252,8 +253,8 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         Assert.False(replayedTampered);
 
         // (c) Cyclic nk -> lf -> root nk self-loop in SOFTWARE hive + cyclic ri -> ri list in NTUSER.DAT.
-        byte[] cyclicNkHive = BuildCyclicSubkeyHive(useRiCycle: false);
-        byte[] cyclicRiHive = BuildCyclicSubkeyHive(useRiCycle: true);
+        byte[] cyclicNkHive = HookTestPayloads.BuildCyclicSubkeyHive(useRiCycle: false);
+        byte[] cyclicRiHive = HookTestPayloads.BuildCyclicSubkeyHive(useRiCycle: true);
         File.WriteAllBytes(Path.Combine(fuzzConfigDir, "SOFTWARE"), cyclicNkHive);
         File.WriteAllBytes(Path.Combine(fuzzUserDir, "NTUSER.DAT"), cyclicRiHive);
 
@@ -716,13 +717,13 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
     public void TlvV2DecoderHandlesAllWireTypesAndResistsAdversarialInput()
     {
         // 1. Structured bitmask + ptr + size + HandlePid (NtProtectVirtualMemory)
-        byte[] protectTlv = BuildTlv(w =>
+        byte[] protectTlv = HookTestPayloads.BuildTlv(w =>
         {
-            WriteHandlePid(w, 0, ulong.MaxValue, 4242u);
-            WritePtr(w, 1, 0x00007FF6_12340000UL);
-            WriteU64(w, 2, 4096UL);
-            WriteU32(w, 3, 0x00000140u); // PAGE_EXECUTE_READWRITE | PAGE_GUARD
-            WriteU32(w, 4, 0x00000004u); // PAGE_READWRITE
+            HookTestPayloads.WriteHandlePid(w, 0, ulong.MaxValue, 4242u);
+            HookTestPayloads.WritePtr(w, 1, 0x00007FF6_12340000UL);
+            HookTestPayloads.WriteU64(w, 2, 4096UL);
+            HookTestPayloads.WriteU32(w, 3, 0x00000140u); // PAGE_EXECUTE_READWRITE | PAGE_GUARD
+            HookTestPayloads.WriteU32(w, 4, 0x00000004u); // PAGE_READWRITE
         });
         Assert.True(HookMetadataGenerated.TryFormatTlvSummary((uint)SvApiId.NtProtectVirtualMemory, protectTlv, out string protectSummary));
         Assert.Equal(
@@ -730,64 +731,64 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
             protectSummary);
 
         // 2. Enum + signed duration_100ns (0ns, sub-ms, UTC FILETIME, long.MinValue) + SC_MANAGER_ACCESS split
-        byte[] delayTlv = BuildTlv(w =>
+        byte[] delayTlv = HookTestPayloads.BuildTlv(w =>
         {
-            WriteU32(w, 0, 0u);
-            WriteI64(w, 1, -300_000_000L);
+            HookTestPayloads.WriteU32(w, 0, 0u);
+            HookTestPayloads.WriteI64(w, 1, -300_000_000L);
         });
         Assert.True(HookMetadataGenerated.TryFormatTlvSummary((uint)SvApiId.NtDelayExecution, delayTlv, out string delaySummary));
         Assert.Equal("alertable=false, delay=30s", delaySummary);
 
-        byte[] zeroAndSubMsDelayTlv = BuildTlv(w =>
+        byte[] zeroAndSubMsDelayTlv = HookTestPayloads.BuildTlv(w =>
         {
-            WriteI64(w, 1, 0L);
-            WriteI64(w, 2, 5L);
+            HookTestPayloads.WriteI64(w, 1, 0L);
+            HookTestPayloads.WriteI64(w, 2, 5L);
         });
         Assert.True(HookMetadataGenerated.TryFormatTlvSummary((uint)SvApiId.NtSetTimer2, zeroAndSubMsDelayTlv, out string zeroSubMsSummary));
         Assert.Equal("dueTime=0ns, period=500ns", zeroSubMsSummary);
 
         long utcFt2026 = new DateTime(2026, 1, 15, 8, 30, 0, DateTimeKind.Utc).ToFileTimeUtc();
-        byte[] absFileTimeTlv = BuildTlv(w => WriteI64(w, 1, utcFt2026));
+        byte[] absFileTimeTlv = HookTestPayloads.BuildTlv(w => HookTestPayloads.WriteI64(w, 1, utcFt2026));
         Assert.True(HookMetadataGenerated.TryFormatTlvSummary((uint)SvApiId.NtDelayExecution, absFileTimeTlv, out string absFtSummary));
         Assert.Equal("delay=2026-01-15T08:30:00.0000000Z", absFtSummary);
 
-        byte[] minDelayTlv = BuildTlv(w => WriteI64(w, 1, long.MinValue));
+        byte[] minDelayTlv = HookTestPayloads.BuildTlv(w => HookTestPayloads.WriteI64(w, 1, long.MinValue));
         Assert.True(HookMetadataGenerated.TryFormatTlvSummary((uint)SvApiId.NtDelayExecution, minDelayTlv, out string minDelaySummary));
         Assert.Contains("delay=", minDelaySummary, StringComparison.Ordinal);
 
-        byte[] scmTlv = BuildTlv(w =>
+        byte[] scmTlv = HookTestPayloads.BuildTlv(w =>
         {
-            WriteUtf8(w, 0, string.Empty);
-            WriteU32(w, 1, 0x00000003u); // SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE
+            HookTestPayloads.WriteUtf8(w, 0, string.Empty);
+            HookTestPayloads.WriteU32(w, 1, 0x00000003u); // SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE
         });
         Assert.True(HookMetadataGenerated.TryFormatTlvSummary((uint)SvApiId.OpenSCManagerW, scmTlv, out string scmSummary));
         Assert.Equal("machine=, access=SC_MANAGER_CONNECT|SC_MANAGER_CREATE_SERVICE", scmSummary);
 
-        byte[] svcTlv = BuildTlv(w =>
+        byte[] svcTlv = HookTestPayloads.BuildTlv(w =>
         {
-            WriteUtf8(w, 0, "WinDefend");
-            WriteU32(w, 1, 0x000F003Fu); // Must NOT decode as SC_MANAGER_ALL_ACCESS on OpenServiceW
+            HookTestPayloads.WriteUtf8(w, 0, "WinDefend");
+            HookTestPayloads.WriteU32(w, 1, 0x000F003Fu); // Must NOT decode as SC_MANAGER_ALL_ACCESS on OpenServiceW
         });
         Assert.True(HookMetadataGenerated.TryFormatTlvSummary((uint)SvApiId.OpenServiceW, svcTlv, out string svcSummary));
         Assert.DoesNotContain("SC_MANAGER", svcSummary, StringComparison.Ordinal);
         Assert.Contains("SERVICE_CHANGE_CONFIG", svcSummary, StringComparison.Ordinal);
 
         // 3. UTF-16LE non-ASCII path + bitmask/enum (NtCreateFile)
-        byte[] unicodeFileTlv = BuildTlv(w =>
+        byte[] unicodeFileTlv = HookTestPayloads.BuildTlv(w =>
         {
-            WriteUtf16Le(w, 0, @"C:\Temp\测试文件.txt");
-            WriteU32(w, 1, 0x80000000u | 0x00100000u); // GENERIC_READ | SYNCHRONIZE
-            WriteU32(w, 3, 1u); // FILE_OPEN
+            HookTestPayloads.WriteUtf16Le(w, 0, @"C:\Temp\测试文件.txt");
+            HookTestPayloads.WriteU32(w, 1, 0x80000000u | 0x00100000u); // GENERIC_READ | SYNCHRONIZE
+            HookTestPayloads.WriteU32(w, 3, 1u); // FILE_OPEN
         });
         Assert.True(HookMetadataGenerated.TryFormatTlvSummary((uint)SvApiId.NtCreateFile, unicodeFileTlv, out string unicodeSummary));
         Assert.Equal(@"path=C:\Temp\测试文件.txt, access=SYNCHRONIZE|GENERIC_READ, disposition=FILE_OPEN", unicodeSummary);
 
         // 4. SockAddr IPv4 + IPv6 (WsaConnect)
         byte[] ipv4Sa = [2, 0, 0x01, 0xBB, 10, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0, 0];
-        byte[] wsaV4Tlv = BuildTlv(w =>
+        byte[] wsaV4Tlv = HookTestPayloads.BuildTlv(w =>
         {
-            WriteU64(w, 0, 0x120UL);
-            WriteSockAddr(w, 1, ipv4Sa);
+            HookTestPayloads.WriteU64(w, 0, 0x120UL);
+            HookTestPayloads.WriteSockAddr(w, 1, ipv4Sa);
         });
         Assert.True(HookMetadataGenerated.TryFormatTlvSummary((uint)SvApiId.WsaConnect, wsaV4Tlv, out string wsaV4Summary));
         Assert.Equal("socket=0x120, endpoint=10.0.0.42:443", wsaV4Summary);
@@ -797,17 +798,17 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         ipv6Sa[2] = 0x1F;
         ipv6Sa[3] = 0x90; // 8080
         ipv6Sa[23] = 1; // ::1
-        byte[] wsaV6Tlv = BuildTlv(w => WriteSockAddr(w, 1, ipv6Sa));
+        byte[] wsaV6Tlv = HookTestPayloads.BuildTlv(w => HookTestPayloads.WriteSockAddr(w, 1, ipv6Sa));
         Assert.True(HookMetadataGenerated.TryFormatTlvSummary((uint)SvApiId.WsaConnect, wsaV6Tlv, out string wsaV6Summary));
         Assert.Equal("endpoint=[::1]:8080", wsaV6Summary);
 
         // 5. GUID + UTF-8 (CoCreateInstance)
         var wbemGuid = new Guid("4590F811-1D3A-11D0-891F-00AA004B2E24");
-        byte[] comTlv = BuildTlv(w =>
+        byte[] comTlv = HookTestPayloads.BuildTlv(w =>
         {
-            WriteGuid(w, 0, wbemGuid);
-            WriteU32(w, 1, 0x17u);
-            WriteUtf8(w, 2, "CLSID_WbemLocator");
+            HookTestPayloads.WriteGuid(w, 0, wbemGuid);
+            HookTestPayloads.WriteU32(w, 1, 0x17u);
+            HookTestPayloads.WriteUtf8(w, 2, "CLSID_WbemLocator");
         });
         Assert.True(HookMetadataGenerated.TryFormatTlvSummary((uint)SvApiId.CoCreateInstance, comTlv, out string comSummary));
         Assert.Equal("clsid={4590F811-1D3A-11D0-891F-00AA004B2E24}, clsCtx=0x17, tag=CLSID_WbemLocator", comSummary);
@@ -817,11 +818,11 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         byte[] secret = new byte[32];
         Array.Fill(cr, (byte)0xAA);
         Array.Fill(secret, (byte)0x55);
-        byte[] tlsTlv = BuildTlv(w =>
+        byte[] tlsTlv = HookTestPayloads.BuildTlv(w =>
         {
-            WritePtr(w, 0, 0x1000UL);
-            WriteU32(w, 1, 32u);
-            WriteTlsSecret(w, 2, labelId: 4, cr, secret);
+            HookTestPayloads.WritePtr(w, 0, 0x1000UL);
+            HookTestPayloads.WriteU32(w, 1, 32u);
+            HookTestPayloads.WriteTlsSecret(w, 2, labelId: 4, cr, secret);
         });
         Assert.True(HookMetadataGenerated.TryFormatTlvSummary((uint)SvApiId.BCryptKeyDerivation, tlsTlv, out string tlsSummary));
         Assert.Contains("CLIENT_TRAFFIC_SECRET_0 ", tlsSummary, StringComparison.Ordinal);
@@ -829,14 +830,14 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         Assert.Contains(new string('5', 64), tlsSummary, StringComparison.Ordinal);
 
         // 7. BytesPreview + NtStatus + Win32Err + I32
-        byte[] miscTlv = BuildTlv(w =>
+        byte[] miscTlv = HookTestPayloads.BuildTlv(w =>
         {
-            WriteNtStatus(w, 1, unchecked((int)0xC0000022u));
+            HookTestPayloads.WriteNtStatus(w, 1, unchecked((int)0xC0000022u));
         });
         Assert.True(HookMetadataGenerated.TryFormatTlvSummary((uint)SvApiId.NtTerminateProcess, miscTlv, out string ntStatusSummary));
         Assert.Equal("exitStatus=0xC0000022", ntStatusSummary);
 
-        byte[] previewTlv = BuildTlv(w => WriteBytesPreview(w, 3, "MZ_PAYLOAD"u8, totalLen: 4096u));
+        byte[] previewTlv = HookTestPayloads.BuildTlv(w => HookTestPayloads.WriteBytesPreview(w, 3, "MZ_PAYLOAD"u8, totalLen: 4096u));
         Assert.True(HookMetadataGenerated.TryFormatTlvSummary((uint)SvApiId.NtWriteVirtualMemory, previewTlv, out string previewSummary));
         Assert.Equal("preview=MZ_PAYLOAD (4096 B)", previewSummary);
 
@@ -870,11 +871,11 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         }
 
         // Entry-count DoS: 33 valid U32 entries exceeds MaxTlvEntries (32).
-        byte[] entryFlood = BuildTlv(w =>
+        byte[] entryFlood = HookTestPayloads.BuildTlv(w =>
         {
             for (byte i = 0; i < 33; i++)
             {
-                WriteU32(w, i, i);
+                HookTestPayloads.WriteU32(w, i, i);
             }
         });
         Assert.False(HookMetadataGenerated.TryFormatTlvSummary((uint)SvApiId.NtProtectVirtualMemory, entryFlood, out _));
@@ -893,28 +894,28 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
     public void PeMemoryUnmapperRealignsPe32Pe64DotNetRecoversWipedMzAndResistsMalformedInputs()
     {
         // 1. Virtual-aligned PE32 (x86) with .text @ VA 0x1000 (old raw 0x400) and .rdata @ VA 0x2000 (old raw 0x800).
-        byte[] pe32Dump = BuildSyntheticVirtualPe(is64Bit: false, isDotNet: false, totalImageSize: 0x3000, wipeDos: 0);
+        byte[] pe32Dump = HookTestPayloads.BuildSyntheticVirtualPe(is64Bit: false, isDotNet: false, totalImageSize: 0x3000, wipeDos: 0);
         PeUnmapResult pe32Res = PeMemoryUnmapper.TryUnmap(pe32Dump);
         Assert.True(pe32Res.IsPe);
         Assert.False(pe32Res.Is64Bit);
         Assert.False(pe32Res.IsDotNet);
         Assert.True(pe32Res.WasUnmapped);
         Assert.Equal(2, pe32Res.SectionCount);
-        AssertSectionRawOffsetsMatchVirtual(pe32Res.Bytes, lfaNew: 0x80, is64Bit: false, expectedVas: [0x1000u, 0x2000u]);
+        HookTestPayloads.AssertSectionRawOffsetsMatchVirtual(pe32Res.Bytes, lfaNew: 0x80, is64Bit: false, expectedVas: [0x1000u, 0x2000u]);
         Assert.Contains("SANDVISOR_PE_RDATA_MARKER", Encoding.ASCII.GetString(pe32Res.Bytes, 0x2000, 64), StringComparison.Ordinal);
 
         // 2. Virtual-aligned PE32+ (x64) .NET assembly with CLR COM descriptor (DataDirectory[14]).
-        byte[] dotNetMapped = BuildSyntheticVirtualPe(is64Bit: true, isDotNet: true, totalImageSize: 0x3000, wipeDos: 0);
+        byte[] dotNetMapped = HookTestPayloads.BuildSyntheticVirtualPe(is64Bit: true, isDotNet: true, totalImageSize: 0x3000, wipeDos: 0);
         PeUnmapResult dotNetMappedRes = PeMemoryUnmapper.TryUnmap(dotNetMapped);
         Assert.True(dotNetMappedRes.IsPe);
         Assert.True(dotNetMappedRes.Is64Bit);
         Assert.True(dotNetMappedRes.IsDotNet);
         Assert.True(dotNetMappedRes.WasUnmapped);
         Assert.Equal(2, dotNetMappedRes.SectionCount);
-        AssertSectionRawOffsetsMatchVirtual(dotNetMappedRes.Bytes, lfaNew: 0x80, is64Bit: true, expectedVas: [0x1000u, 0x2000u]);
+        HookTestPayloads.AssertSectionRawOffsetsMatchVirtual(dotNetMappedRes.Bytes, lfaNew: 0x80, is64Bit: true, expectedVas: [0x1000u, 0x2000u]);
 
         // 3. Already file-aligned raw .NET Assembly.Load(byte[]) PE MUST NOT have raw offsets shifted!
-        byte[] rawDotNetFile = BuildSyntheticRawFileAlignedDotNetPe();
+        byte[] rawDotNetFile = HookTestPayloads.BuildSyntheticRawFileAlignedDotNetPe();
         PeUnmapResult rawDotNetRes = PeMemoryUnmapper.TryUnmap(rawDotNetFile);
         Assert.True(rawDotNetRes.IsPe);
         Assert.True(rawDotNetRes.Is64Bit);
@@ -941,17 +942,17 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         Assert.Equal(0x1000u, BinaryPrimitives.ReadUInt32LittleEndian(dotNetMappedRes.Bytes.AsSpan(0x80 + 24 + 60, 4)));
 
         // 4. Wiped MZ signature only (e_lfanew intact) -> recovers 'MZ' + unmaps sections.
-        byte[] wipedMzOnly = BuildSyntheticVirtualPe(is64Bit: true, isDotNet: false, totalImageSize: 0x3000, wipeDos: 1);
+        byte[] wipedMzOnly = HookTestPayloads.BuildSyntheticVirtualPe(is64Bit: true, isDotNet: false, totalImageSize: 0x3000, wipeDos: 1);
         PeUnmapResult wipedMzRes = PeMemoryUnmapper.TryUnmap(wipedMzOnly);
         Assert.True(wipedMzRes.IsPe);
         Assert.True(wipedMzRes.Is64Bit);
         Assert.True(wipedMzRes.WasUnmapped);
         Assert.Equal((byte)'M', wipedMzRes.Bytes[0]);
         Assert.Equal((byte)'Z', wipedMzRes.Bytes[1]);
-        AssertSectionRawOffsetsMatchVirtual(wipedMzRes.Bytes, lfaNew: 0x80, is64Bit: true, expectedVas: [0x1000u, 0x2000u]);
+        HookTestPayloads.AssertSectionRawOffsetsMatchVirtual(wipedMzRes.Bytes, lfaNew: 0x80, is64Bit: true, expectedVas: [0x1000u, 0x2000u]);
 
         // 5. Entire DOS header [0..0x3F] wiped to 0x00 (both MZ and e_lfanew zeroed) -> scans & recovers both!
-        byte[] wipedFullDos = BuildSyntheticVirtualPe(is64Bit: true, isDotNet: true, totalImageSize: 0x3000, wipeDos: 2);
+        byte[] wipedFullDos = HookTestPayloads.BuildSyntheticVirtualPe(is64Bit: true, isDotNet: true, totalImageSize: 0x3000, wipeDos: 2);
         PeUnmapResult wipedDosRes = PeMemoryUnmapper.TryUnmap(wipedFullDos);
         Assert.True(wipedDosRes.IsPe);
         Assert.True(wipedDosRes.Is64Bit);
@@ -960,7 +961,7 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         Assert.Equal((byte)'M', wipedDosRes.Bytes[0]);
         Assert.Equal((byte)'Z', wipedDosRes.Bytes[1]);
         Assert.Equal(0x80, BinaryPrimitives.ReadInt32LittleEndian(wipedDosRes.Bytes.AsSpan(0x3C, 4)));
-        AssertSectionRawOffsetsMatchVirtual(wipedDosRes.Bytes, lfaNew: 0x80, is64Bit: true, expectedVas: [0x1000u, 0x2000u]);
+        HookTestPayloads.AssertSectionRawOffsetsMatchVirtual(wipedDosRes.Bytes, lfaNew: 0x80, is64Bit: true, expectedVas: [0x1000u, 0x2000u]);
 
         // 6. Malformed, truncated, and adversarial inputs must never throw or OOB.
         byte[] badLfa = new byte[512];
@@ -968,10 +969,10 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         badLfa[1] = (byte)'Z';
         BinaryPrimitives.WriteInt32LittleEndian(badLfa.AsSpan(0x3C, 4), int.MaxValue);
 
-        byte[] badSecCount = BuildSyntheticVirtualPe(is64Bit: true, isDotNet: false, totalImageSize: 0x3000, wipeDos: 0);
+        byte[] badSecCount = HookTestPayloads.BuildSyntheticVirtualPe(is64Bit: true, isDotNet: false, totalImageSize: 0x3000, wipeDos: 0);
         BinaryPrimitives.WriteUInt16LittleEndian(badSecCount.AsSpan(0x80 + 6, 2), ushort.MaxValue);
 
-        byte[] oobSectionVa = BuildSyntheticVirtualPe(is64Bit: true, isDotNet: false, totalImageSize: 0x3000, wipeDos: 0);
+        byte[] oobSectionVa = HookTestPayloads.BuildSyntheticVirtualPe(is64Bit: true, isDotNet: false, totalImageSize: 0x3000, wipeDos: 0);
         int oobSec0 = 0x80 + 24 + 240;
         BinaryPrimitives.WriteUInt32LittleEndian(oobSectionVa.AsSpan(oobSec0 + 12, 4), 0xFFFF_F000u);
         BinaryPrimitives.WriteUInt32LittleEndian(oobSectionVa.AsSpan(oobSec0 + 16, 4), 0xFFFF_FFFFu);
@@ -1121,7 +1122,7 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
             TelemetryStreamProtocol.DecodePayload(TelemetryStreamFrameKind.MemoryArtifactChunk, bombFrame));
 
         // 0-byte chunk (chunkLen == 0) MUST fail decoding!
-        byte[] zeroChunkFrame = BuildRawUncompressedMemoryArtifactChunkPayload(
+        byte[] zeroChunkFrame = HookTestPayloads.BuildRawUncompressedMemoryArtifactChunkPayload(
             artifactId: artifactId,
             sha256Hex: expectedSha,
             totalLength: 4096,
@@ -1132,7 +1133,7 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
             TelemetryStreamProtocol.DecodePayload(TelemetryStreamFrameKind.MemoryArtifactChunk, zeroChunkFrame));
 
         // Trailing unread bytes appended to a valid MemoryArtifactChunk frame MUST fail decoding!
-        byte[] trailingBytesFrame = BuildRawUncompressedMemoryArtifactChunkPayload(
+        byte[] trailingBytesFrame = HookTestPayloads.BuildRawUncompressedMemoryArtifactChunkPayload(
             artifactId: artifactId,
             sha256Hex: expectedSha,
             totalLength: 16,
@@ -1181,13 +1182,13 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
             // 2. Allocate a 300 KiB (> 32 KiB inline threshold, > 256 KiB single HvSocket chunk!)
             //    virtual-aligned PE32+ image with wiped MZ header inside the remote child process!
             const int RemotePeSize = 300 * 1024;
-            byte[] remoteVirtualPe = BuildSyntheticVirtualPe(
+            byte[] remoteVirtualPe = HookTestPayloads.BuildSyntheticVirtualPe(
                 is64Bit: true,
                 isDotNet: true,
                 totalImageSize: RemotePeSize,
                 wipeDos: 1);
 
-            nint remotePeBase = AllocateAndWriteRemoteMemory(pi.ProcessHandle, remoteVirtualPe);
+            nint remotePeBase = HookTestPayloads.AllocateAndWriteRemoteMemory(pi.ProcessHandle, remoteVirtualPe);
             Assert.NotEqual(nint.Zero, remotePeBase);
 
             // 3. Create real unnamed ControlSection (RW) & DataSection (RW writer view for simulated
@@ -1214,7 +1215,7 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
             Assert.True(HookNative.NtMapViewOfSection(rawDataSec, HookNative.CurrentProcessPseudoHandle, ref dataRoBase, nuint.Zero, nuint.Zero, nint.Zero, ref dataRoMap, HookNative.ViewUnmap, 0u, HookNative.PageReadOnly) >= 0);
             var dataRoView = new SafeMappedSectionViewHandle(dataRoBase);
 
-            InitializeSnapshotTestSharedMemory(ctrlBase, dataRwBase, (uint)childPid);
+            HookTestPayloads.InitializeSnapshotTestSharedMemory(ctrlBase, dataRwBase, (uint)childPid);
 
             nint readyEvtRaw = HookNative.CreateEventW(nint.Zero, false, false, null);
             nint ackEvtRaw = HookNative.CreateEventW(nint.Zero, false, false, null);
@@ -1284,7 +1285,7 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
             using var untrackedProc = new SafeKernelHandle(untrackedPi.ProcessHandle, ownsHandle: true);
             using var untrackedThread = new SafeKernelHandle(untrackedPi.ThreadHandle, ownsHandle: true);
             int untrackedPid = unchecked((int)untrackedPi.ProcessId);
-            nint untrackedRemoteBase = AllocateAndWriteRemoteMemory(untrackedPi.ProcessHandle, remoteVirtualPe);
+            nint untrackedRemoteBase = HookTestPayloads.AllocateAndWriteRemoteMemory(untrackedPi.ProcessHandle, remoteVirtualPe);
             Assert.NotEqual(nint.Zero, untrackedRemoteBase);
 
             try
@@ -1326,7 +1327,7 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
                 // 4. Write Slot 0 (300 KiB remote wiped-MZ .NET PE snapshot on tracked childPid),
                 //    Slot 1 (THREAD_SUSPEND_RESUME handle-PID resolution with backing-file check on clean cmd.exe),
                 //    and Slot 2 (spoofed raw TargetPid pointing at untrackedPid -> MUST be rejected with zero dump!).
-                EnqueueTestSnapshotSlots(
+                HookTestPayloads.EnqueueTestSnapshotSlots(
                     dataRwBase,
                     unchecked((ulong)(long)remotePeBase),
                     (ulong)RemotePeSize,
@@ -1341,7 +1342,7 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
                 DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(5);
                 while (DateTimeOffset.UtcNow < deadline)
                 {
-                    (ulong c0, ulong d0, ulong c1, ulong d1, ulong c2, ulong d2, uint ack) = ReadSnapshotCompletionState(ctrlBase);
+                    (ulong c0, ulong d0, ulong c1, ulong d1, ulong c2, ulong d2, uint ack) = HookTestPayloads.ReadSnapshotCompletionState(ctrlBase);
                     if (d0 >= 2ul && d1 >= 2ul && d2 >= 2ul && ack >= 3u && c0 >= 2ul && c1 >= 2ul && c2 >= 2ul)
                     {
                         break;
@@ -1351,7 +1352,7 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
                 }
 
                 (ulong claimed0, ulong done0, ulong claimed1, ulong done1, ulong claimed2, ulong done2, uint ackSeq) =
-                    ReadSnapshotCompletionState(ctrlBase);
+                    HookTestPayloads.ReadSnapshotCompletionState(ctrlBase);
                 Assert.Equal(2ul, claimed0);
                 Assert.Equal(2ul, done0);
                 Assert.Equal(2ul, claimed1);
@@ -1553,7 +1554,7 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
             Assert.Equal(RemotePeSize, hostPeBytes.Length);
             Assert.Equal((byte)'M', hostPeBytes[0]);
             Assert.Equal((byte)'Z', hostPeBytes[1]);
-            AssertSectionRawOffsetsMatchVirtual(hostPeBytes, lfaNew: 0x80, is64Bit: true, expectedVas: [0x1000u, 0x2000u]);
+            HookTestPayloads.AssertSectionRawOffsetsMatchVirtual(hostPeBytes, lfaNew: 0x80, is64Bit: true, expectedVas: [0x1000u, 0x2000u]);
             Assert.Equal(ingestResult.Sha256Hex, Convert.ToHexStringLower(SHA256.HashData(hostPeBytes)));
 
             // Verify SQLite file_events AND artifacts tables durably contain the verified Host MemoryCapture entry
@@ -1702,12 +1703,12 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         const string PayloadTypeName = "SandvisorInMemPayloadType";
         int expectedReturnValue = PayloadMarker.Length + 0x5A00;
 
-        byte[] payloadPeBytes = BuildMinimalDotNetPayloadAssembly(PayloadTypeName, PayloadMarker);
+        byte[] payloadPeBytes = HookTestPayloads.BuildMinimalDotNetPayloadAssembly(PayloadTypeName, PayloadMarker);
         string payloadFilePath = Path.Combine(runnerDir, "inmem_payload.bin");
         await File.WriteAllBytesAsync(payloadFilePath, payloadPeBytes, ct);
 
         string runnerDllPath = Path.Combine(runnerDir, "SvDotNetProbeRunner.dll");
-        byte[] runnerBytes = BuildDotNetProbeRunnerAssembly(PayloadTypeName, expectedReturnValue);
+        byte[] runnerBytes = HookTestPayloads.BuildDotNetProbeRunnerAssembly(PayloadTypeName, expectedReturnValue);
         await File.WriteAllBytesAsync(runnerDllPath, runnerBytes, ct);
 
         string runtimeVersion = ResolveCurrentCoreClrVersion();
@@ -2529,7 +2530,7 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         Assert.EndsWith(".pe.bin", pe128kArtifact.HostFilePath, StringComparison.OrdinalIgnoreCase);
 
         byte[] persistedPeBytes = await File.ReadAllBytesAsync(pe128kArtifact.HostFilePath, ct);
-        AssertSectionRawOffsetsMatchVirtual(
+        HookTestPayloads.AssertSectionRawOffsetsMatchVirtual(
             persistedPeBytes,
             lfaNew: 0x80,
             is64Bit: string.Equals(architecture, "x64", StringComparison.Ordinal),
@@ -2695,636 +2696,6 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         return Environment.Version.ToString(3);
     }
 
-    private static byte[] BuildMinimalDotNetPayloadAssembly(string typeName, string markerString)
-    {
-        var ab = new PersistedAssemblyBuilder(
-            new AssemblyName("SvInMemPayload"),
-            typeof(object).Assembly);
-        ModuleBuilder mb = ab.DefineDynamicModule("SvInMemPayload");
-        TypeBuilder tb = mb.DefineType(
-            typeName,
-            TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed | TypeAttributes.Class);
-
-        MethodBuilder execMethod = tb.DefineMethod(
-            "Execute",
-            MethodAttributes.Public | MethodAttributes.Static,
-            typeof(int),
-            Type.EmptyTypes);
-        execMethod.SetImplementationFlags(MethodImplAttributes.NoInlining);
-
-        ILGenerator il = execMethod.GetILGenerator();
-        il.Emit(OpCodes.Ldstr, markerString);
-        il.Emit(OpCodes.Callvirt, typeof(string).GetProperty(nameof(string.Length))!.GetMethod!);
-        il.Emit(OpCodes.Ldc_I4, 0x5A00);
-        il.Emit(OpCodes.Add);
-        il.Emit(OpCodes.Ret);
-
-        _ = tb.CreateType();
-
-        MetadataBuilder metadataBuilder = ab.GenerateMetadata(out BlobBuilder ilStream, out BlobBuilder mappedFieldData);
-        var peBuilder = new ManagedPEBuilder(
-            PEHeaderBuilder.CreateLibraryHeader(),
-            new MetadataRootBuilder(metadataBuilder),
-            ilStream,
-            mappedFieldData);
-        var peBlob = new BlobBuilder();
-        _ = peBuilder.Serialize(peBlob);
-        return peBlob.ToArray();
-    }
-
-    private static byte[] BuildDotNetProbeRunnerAssembly(string payloadTypeName, int expectedReturnValue)
-    {
-        var ab = new PersistedAssemblyBuilder(
-            new AssemblyName("SvDotNetProbeRunner"),
-            typeof(object).Assembly);
-        ModuleBuilder mb = ab.DefineDynamicModule("SvDotNetProbeRunner");
-        TypeBuilder tb = mb.DefineType(
-            "Program",
-            TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed | TypeAttributes.Class);
-
-        MethodBuilder virtualProtect = tb.DefinePInvokeMethod(
-            "VirtualProtect",
-            "kernel32.dll",
-            MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.PinvokeImpl,
-            CallingConventions.Standard,
-            typeof(bool),
-            [typeof(nint), typeof(nuint), typeof(uint), typeof(uint).MakeByRefType()],
-            CallingConvention.Winapi,
-            CharSet.Unicode);
-        virtualProtect.SetImplementationFlags(virtualProtect.MethodImplementationFlags | MethodImplAttributes.PreserveSig);
-
-        MethodBuilder isDebuggerPresent = tb.DefinePInvokeMethod(
-            "IsDebuggerPresent",
-            "kernel32.dll",
-            MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.PinvokeImpl,
-            CallingConventions.Standard,
-            typeof(bool),
-            Type.EmptyTypes,
-            CallingConvention.Winapi,
-            CharSet.Unicode);
-        isDebuggerPresent.SetImplementationFlags(isDebuggerPresent.MethodImplementationFlags | MethodImplAttributes.PreserveSig);
-
-        MethodBuilder mainMethod = tb.DefineMethod(
-            "Main",
-            MethodAttributes.Public | MethodAttributes.Static,
-            typeof(int),
-            [typeof(string[])]);
-
-        ILGenerator il = mainMethod.GetILGenerator();
-        LocalBuilder localBytes = il.DeclareLocal(typeof(byte[]));
-        LocalBuilder localAsm = il.DeclareLocal(typeof(Assembly));
-        LocalBuilder localType = il.DeclareLocal(typeof(Type));
-        LocalBuilder localMethod = il.DeclareLocal(typeof(MethodInfo));
-        LocalBuilder localResult = il.DeclareLocal(typeof(int));
-        LocalBuilder localNtdll = il.DeclareLocal(typeof(nint));
-        LocalBuilder localEtwAddr = il.DeclareLocal(typeof(nint));
-        LocalBuilder localOldProt = il.DeclareLocal(typeof(uint));
-        LocalBuilder localLoopIdx = il.DeclareLocal(typeof(int));
-
-        // 1. byte[] raw = File.ReadAllBytes(args[0]);
-        il.Emit(OpCodes.Ldarg_0);
-        il.Emit(OpCodes.Ldc_I4_0);
-        il.Emit(OpCodes.Ldelem_Ref);
-        il.Emit(OpCodes.Call, typeof(File).GetMethod(nameof(File.ReadAllBytes), [typeof(string)])!);
-        il.Emit(OpCodes.Stloc, localBytes);
-
-        // 2. Assembly asm = Assembly.Load(raw);
-        il.Emit(OpCodes.Ldloc, localBytes);
-        il.Emit(OpCodes.Call, typeof(Assembly).GetMethod(nameof(Assembly.Load), [typeof(byte[])])!);
-        il.Emit(OpCodes.Stloc, localAsm);
-
-        // 3. Type t = asm.GetType(payloadTypeName, true);
-        il.Emit(OpCodes.Ldloc, localAsm);
-        il.Emit(OpCodes.Ldstr, payloadTypeName);
-        il.Emit(OpCodes.Ldc_I4_1);
-        il.Emit(OpCodes.Callvirt, typeof(Assembly).GetMethod(nameof(Assembly.GetType), [typeof(string), typeof(bool)])!);
-        il.Emit(OpCodes.Stloc, localType);
-
-        // 4. MethodInfo m = t.GetMethod("Execute");
-        il.Emit(OpCodes.Ldloc, localType);
-        il.Emit(OpCodes.Ldstr, "Execute");
-        il.Emit(OpCodes.Callvirt, typeof(Type).GetMethod(nameof(Type.GetMethod), [typeof(string)])!);
-        il.Emit(OpCodes.Stloc, localMethod);
-
-        // 5. int res = (int)m.Invoke(null, null);
-        il.Emit(OpCodes.Ldloc, localMethod);
-        il.Emit(OpCodes.Ldnull);
-        il.Emit(OpCodes.Ldnull);
-        il.Emit(OpCodes.Callvirt, typeof(MethodBase).GetMethod(nameof(MethodBase.Invoke), [typeof(object), typeof(object[])])!);
-        il.Emit(OpCodes.Unbox_Any, typeof(int));
-        il.Emit(OpCodes.Stloc, localResult);
-
-        // 6. Patch ntdll!EtwEventWriteFull with 0xC3 (ret) inside this disposable child process.
-        il.Emit(OpCodes.Ldstr, "ntdll.dll");
-        il.Emit(OpCodes.Call, typeof(NativeLibrary).GetMethod(nameof(NativeLibrary.Load), [typeof(string)])!);
-        il.Emit(OpCodes.Stloc, localNtdll);
-
-        il.Emit(OpCodes.Ldloc, localNtdll);
-        il.Emit(OpCodes.Ldstr, "EtwEventWriteFull");
-        il.Emit(OpCodes.Call, typeof(NativeLibrary).GetMethod(nameof(NativeLibrary.GetExport), [typeof(nint), typeof(string)])!);
-        il.Emit(OpCodes.Stloc, localEtwAddr);
-
-        Label skipPatchLabel = il.DefineLabel();
-        il.Emit(OpCodes.Ldloc, localEtwAddr);
-        il.Emit(OpCodes.Ldc_I4_8);
-        il.Emit(OpCodes.Conv_U);
-        il.Emit(OpCodes.Ldc_I4, 0x40); // PAGE_EXECUTE_READWRITE
-        il.Emit(OpCodes.Ldloca_S, localOldProt);
-        il.Emit(OpCodes.Call, virtualProtect);
-        il.Emit(OpCodes.Brfalse_S, skipPatchLabel);
-
-        il.Emit(OpCodes.Ldloc, localEtwAddr);
-        il.Emit(OpCodes.Ldc_I4, 0xC3);
-        il.Emit(OpCodes.Call, typeof(Marshal).GetMethod(nameof(Marshal.WriteByte), [typeof(nint), typeof(byte)])!);
-
-        il.Emit(OpCodes.Ldloc, localEtwAddr);
-        il.Emit(OpCodes.Ldc_I4_8);
-        il.Emit(OpCodes.Conv_U);
-        il.Emit(OpCodes.Ldloc, localOldProt);
-        il.Emit(OpCodes.Ldloca_S, localOldProt);
-        il.Emit(OpCodes.Call, virtualProtect);
-        il.Emit(OpCodes.Pop);
-        il.MarkLabel(skipPatchLabel);
-
-        // 7. Trigger SvVerifyHookIntegrity deterministically (>= 128 hooked API events).
-        Label loopStart = il.DefineLabel();
-        Label loopCheck = il.DefineLabel();
-        il.Emit(OpCodes.Ldc_I4_0);
-        il.Emit(OpCodes.Stloc, localLoopIdx);
-        il.Emit(OpCodes.Br_S, loopCheck);
-
-        il.MarkLabel(loopStart);
-        il.Emit(OpCodes.Call, isDebuggerPresent);
-        il.Emit(OpCodes.Pop);
-        il.Emit(OpCodes.Ldloc, localLoopIdx);
-        il.Emit(OpCodes.Ldc_I4_1);
-        il.Emit(OpCodes.Add);
-        il.Emit(OpCodes.Stloc, localLoopIdx);
-
-        il.MarkLabel(loopCheck);
-        il.Emit(OpCodes.Ldloc, localLoopIdx);
-        il.Emit(OpCodes.Ldc_I4, 136);
-        il.Emit(OpCodes.Blt_S, loopStart);
-
-        // 8. Sleep briefly to let async snapshot worker finish if triggered, then verify return value.
-        il.Emit(OpCodes.Ldc_I4, 250);
-        il.Emit(OpCodes.Call, typeof(Thread).GetMethod(nameof(Thread.Sleep), [typeof(int)])!);
-
-        Label okLabel = il.DefineLabel();
-        il.Emit(OpCodes.Ldloc, localResult);
-        il.Emit(OpCodes.Ldc_I4, expectedReturnValue);
-        il.Emit(OpCodes.Beq_S, okLabel);
-        il.Emit(OpCodes.Ldc_I4_4);
-        il.Emit(OpCodes.Ret);
-
-        il.MarkLabel(okLabel);
-        il.Emit(OpCodes.Ldc_I4_0);
-        il.Emit(OpCodes.Ret);
-
-        _ = tb.CreateType();
-
-        MetadataBuilder metadataBuilder = ab.GenerateMetadata(out BlobBuilder ilStream, out BlobBuilder mappedFieldData);
-        var peBuilder = new ManagedPEBuilder(
-            PEHeaderBuilder.CreateExecutableHeader(),
-            new MetadataRootBuilder(metadataBuilder),
-            ilStream,
-            mappedFieldData,
-            entryPoint: MetadataTokens.MethodDefinitionHandle(mainMethod.MetadataToken));
-        var peBlob = new BlobBuilder();
-        _ = peBuilder.Serialize(peBlob);
-        return peBlob.ToArray();
-    }
-
-    private static unsafe nint AllocateAndWriteRemoteMemory(nint processHandle, byte[] payload)
-    {
-        nint remoteBase = nint.Zero;
-        nuint regionSize = (nuint)payload.Length;
-        int allocSt = HookNative.NtAllocateVirtualMemory(
-            processHandle,
-            ref remoteBase,
-            nuint.Zero,
-            ref regionSize,
-            HookNative.MemReserve | HookNative.MemCommit,
-            HookNative.PageReadWrite);
-        if (allocSt < 0 || remoteBase == nint.Zero)
-        {
-            return nint.Zero;
-        }
-
-        fixed (byte* srcPtr = payload)
-        {
-            int writeSt = HookNative.NtWriteVirtualMemory(
-                processHandle,
-                remoteBase,
-                srcPtr,
-                (nuint)payload.Length,
-                out nuint written);
-            return writeSt >= 0 && written == (nuint)payload.Length ? remoteBase : nint.Zero;
-        }
-    }
-
-    private static unsafe void InitializeSnapshotTestSharedMemory(nint ctrlBase, nint dataRwBase, uint targetPid)
-    {
-        SvControlPage* ctrlPtr = (SvControlPage*)ctrlBase;
-        NativeMemory.Clear(ctrlPtr, (nuint)HookAbiConstants.ControlPageSizeBytes);
-        ctrlPtr->Magic = HookAbiConstants.ControlPageMagic;
-        ctrlPtr->Version = HookAbiConstants.HookAbiVersion;
-        ctrlPtr->TargetPid = targetPid;
-        ctrlPtr->EnabledCategoriesMask = HookAbiConstants.CategoryMaskAll;
-
-        SvDataRingHeader* dataRwHdr = (SvDataRingHeader*)dataRwBase;
-        NativeMemory.Clear(dataRwHdr, (nuint)HookAbiConstants.DataRingHeaderSizeBytes);
-        dataRwHdr->Magic = HookAbiConstants.DataRingMagic;
-        dataRwHdr->Version = HookAbiConstants.HookAbiVersion;
-        dataRwHdr->RingCapacity = HookAbiConstants.MinRingCapacityBytes;
-        dataRwHdr->TargetArch = 64u;
-    }
-
-    private static unsafe void EnqueueTestSnapshotSlots(
-        nint dataRwBase,
-        ulong remotePeBase,
-        ulong remotePeSize,
-        uint childPid,
-        ulong restrictedThreadHandle,
-        uint untrackedPid,
-        ulong untrackedRemoteBase)
-    {
-        SvDataRingHeader* dataRwHdr = (SvDataRingHeader*)dataRwBase;
-        ulong nowFt = unchecked((ulong)DateTimeOffset.UtcNow.ToFileTime());
-
-        SvMemorySnapshotRequest* slot0 = HookAbiMetadata.GetSnapshotSlot(dataRwHdr, 0);
-        slot0->Seq = 1ul;
-        slot0->BaseAddress = remotePeBase;
-        slot0->RegionSize = remotePeSize;
-        slot0->AuxHandle = 0ul;
-        slot0->TargetPid = childPid;
-        slot0->Reason = (uint)SvMemoryPayloadReason.DotNetAssembly;
-        slot0->Flags = HookAbiConstants.SnapFlagSyncWait;
-        slot0->CallerTid = 1001u;
-        slot0->TimestampFileTime = nowFt;
-        slot0->Reserved0 = 1ul;
-        Thread.MemoryBarrier();
-        Volatile.Write(ref slot0->Seq, 2ul);
-
-        SvMemorySnapshotRequest* slot1 = HookAbiMetadata.GetSnapshotSlot(dataRwHdr, 1);
-        slot1->Seq = 1ul;
-        slot1->BaseAddress = 0ul;
-        slot1->RegionSize = 0ul;
-        slot1->AuxHandle = restrictedThreadHandle;
-        slot1->TargetPid = 0u;
-        slot1->Reason = (uint)SvMemoryPayloadReason.HollowResumeDiff;
-        slot1->Flags = HookAbiConstants.SnapFlagResolveHandlePid
-            | HookAbiConstants.SnapFlagCheckBackingFile
-            | HookAbiConstants.SnapFlagSyncWait;
-        slot1->CallerTid = 1002u;
-        slot1->TimestampFileTime = nowFt;
-        slot1->Reserved0 = 2ul;
-        Thread.MemoryBarrier();
-        Volatile.Write(ref slot1->Seq, 2ul);
-
-        SvMemorySnapshotRequest* slot2 = HookAbiMetadata.GetSnapshotSlot(dataRwHdr, 2);
-        slot2->Seq = 1ul;
-        slot2->BaseAddress = untrackedRemoteBase;
-        slot2->RegionSize = remotePeSize;
-        slot2->AuxHandle = 0ul;
-        slot2->TargetPid = untrackedPid;
-        slot2->Reason = (uint)SvMemoryPayloadReason.RemotePeWrite;
-        slot2->Flags = HookAbiConstants.SnapFlagSyncWait;
-        slot2->CallerTid = 1003u;
-        slot2->TimestampFileTime = nowFt;
-        slot2->Reserved0 = 3ul;
-        Thread.MemoryBarrier();
-        Volatile.Write(ref slot2->Seq, 2ul);
-        Volatile.Write(ref dataRwHdr->SnapHeadSeq, 3u);
-    }
-
-    private static unsafe (ulong Claimed0, ulong Done0, ulong Claimed1, ulong Done1, ulong Claimed2, ulong Done2, uint AckSeq)
-        ReadSnapshotCompletionState(nint ctrlBase)
-    {
-        SvControlPage* ctrlPtr = (SvControlPage*)ctrlBase;
-        return (
-            Volatile.Read(ref ctrlPtr->SnapSlotClaimedSeq[0]),
-            Volatile.Read(ref ctrlPtr->SnapSlotDoneSeq[0]),
-            Volatile.Read(ref ctrlPtr->SnapSlotClaimedSeq[1]),
-            Volatile.Read(ref ctrlPtr->SnapSlotDoneSeq[1]),
-            Volatile.Read(ref ctrlPtr->SnapSlotClaimedSeq[2]),
-            Volatile.Read(ref ctrlPtr->SnapSlotDoneSeq[2]),
-            Volatile.Read(ref ctrlPtr->SnapAckSeq));
-    }
-
-    private static byte[] BuildRawUncompressedMemoryArtifactChunkPayload(
-        string artifactId,
-        string sha256Hex,
-        int totalLength,
-        int chunkOffset,
-        byte[] chunkBytes,
-        byte[] trailingBytes)
-    {
-        using var ms = new MemoryStream();
-        ms.WriteByte(0); // CompressionNone
-
-        void WriteI32(int v)
-        {
-            Span<byte> b = stackalloc byte[4];
-            BinaryPrimitives.WriteInt32LittleEndian(b, v);
-            ms.Write(b);
-        }
-
-        void WriteU32(uint v)
-        {
-            Span<byte> b = stackalloc byte[4];
-            BinaryPrimitives.WriteUInt32LittleEndian(b, v);
-            ms.Write(b);
-        }
-
-        void WriteI64(long v)
-        {
-            Span<byte> b = stackalloc byte[8];
-            BinaryPrimitives.WriteInt64LittleEndian(b, v);
-            ms.Write(b);
-        }
-
-        void WriteU64(ulong v)
-        {
-            Span<byte> b = stackalloc byte[8];
-            BinaryPrimitives.WriteUInt64LittleEndian(b, v);
-            ms.Write(b);
-        }
-
-        byte[] idUtf8 = Encoding.UTF8.GetBytes(artifactId);
-        WriteI32(idUtf8.Length);
-        ms.Write(idUtf8);
-        WriteI32(1234);
-        WriteU64(0ul);
-        WriteU64(0x10000ul);
-        WriteU32(1u);
-
-        byte[] shaUtf8 = Encoding.UTF8.GetBytes(sha256Hex);
-        WriteI32(shaUtf8.Length);
-        ms.Write(shaUtf8);
-        WriteI32(totalLength);
-        WriteI32(chunkOffset);
-        WriteI32(chunkBytes.Length);
-        ms.Write(chunkBytes);
-        WriteI32(-1); // null processName
-        WriteI64(0L); // null timestampUtc
-        if (trailingBytes.Length > 0)
-        {
-            ms.Write(trailingBytes);
-        }
-
-        return ms.ToArray();
-    }
-
-    private static byte[] BuildSyntheticVirtualPe(bool is64Bit, bool isDotNet, int totalImageSize, int wipeDos)
-    {
-        byte[] img = new byte[totalImageSize];
-        const int LfaNew = 0x80;
-        const int OptOff = LfaNew + 24;
-        int optSize = is64Bit ? 240 : 224;
-        int secTableOff = OptOff + optSize;
-
-        if (wipeDos == 0)
-        {
-            img[0] = (byte)'M';
-            img[1] = (byte)'Z';
-            BinaryPrimitives.WriteInt32LittleEndian(img.AsSpan(0x3C, 4), LfaNew);
-        }
-        else if (wipeDos == 1)
-        {
-            // Wiped MZ only; e_lfanew intact.
-            BinaryPrimitives.WriteInt32LittleEndian(img.AsSpan(0x3C, 4), LfaNew);
-        }
-
-        // PE\0\0 + FileHeader
-        BinaryPrimitives.WriteUInt32LittleEndian(img.AsSpan(LfaNew, 4), 0x00004550u);
-        BinaryPrimitives.WriteUInt16LittleEndian(img.AsSpan(LfaNew + 4, 2), is64Bit ? (ushort)0x8664 : (ushort)0x014C);
-        BinaryPrimitives.WriteUInt16LittleEndian(img.AsSpan(LfaNew + 6, 2), 2); // 2 sections
-        BinaryPrimitives.WriteUInt16LittleEndian(img.AsSpan(LfaNew + 20, 2), (ushort)optSize);
-
-        // OptionalHeader
-        BinaryPrimitives.WriteUInt16LittleEndian(img.AsSpan(OptOff, 2), is64Bit ? (ushort)0x020B : (ushort)0x010B);
-        BinaryPrimitives.WriteUInt32LittleEndian(img.AsSpan(OptOff + 16, 4), 0x1000u); // AddressOfEntryPoint
-        BinaryPrimitives.WriteUInt32LittleEndian(img.AsSpan(OptOff + 32, 4), 0x1000u); // SectionAlignment
-        BinaryPrimitives.WriteUInt32LittleEndian(img.AsSpan(OptOff + 36, 4), 0x0200u); // FileAlignment (stale on-disk)
-        BinaryPrimitives.WriteUInt32LittleEndian(img.AsSpan(OptOff + 56, 4), (uint)totalImageSize); // SizeOfImage
-        BinaryPrimitives.WriteUInt32LittleEndian(img.AsSpan(OptOff + 60, 4), 0x0400u); // SizeOfHeaders
-
-        int dataDirCountOff = is64Bit ? OptOff + 108 : OptOff + 92;
-        int dataDirsOff = is64Bit ? OptOff + 112 : OptOff + 96;
-        BinaryPrimitives.WriteUInt32LittleEndian(img.AsSpan(dataDirCountOff, 4), 16u);
-        if (isDotNet)
-        {
-            int comDirOff = dataDirsOff + (14 * 8);
-            BinaryPrimitives.WriteUInt32LittleEndian(img.AsSpan(comDirOff, 4), 0x2000u);
-            BinaryPrimitives.WriteUInt32LittleEndian(img.AsSpan(comDirOff + 4, 4), 0x48u);
-        }
-
-        // Section 0: .text (VA=0x1000, VirtualSize=0x600, stale PointerToRawData=0x400, SizeOfRawData=0x400)
-        Encoding.ASCII.GetBytes(".text").CopyTo(img.AsSpan(secTableOff));
-        BinaryPrimitives.WriteUInt32LittleEndian(img.AsSpan(secTableOff + 8, 4), 0x0600u);
-        BinaryPrimitives.WriteUInt32LittleEndian(img.AsSpan(secTableOff + 12, 4), 0x1000u);
-        BinaryPrimitives.WriteUInt32LittleEndian(img.AsSpan(secTableOff + 16, 4), 0x0400u);
-        BinaryPrimitives.WriteUInt32LittleEndian(img.AsSpan(secTableOff + 20, 4), 0x0400u);
-        BinaryPrimitives.WriteUInt32LittleEndian(img.AsSpan(secTableOff + 36, 4), 0x6000_0020u);
-
-        // Section 1: .rdata (VA=0x2000, VirtualSize=totalImageSize-0x2000, stale PointerToRawData=0x800, SizeOfRawData=0x400)
-        int sec1Off = secTableOff + 40;
-        Encoding.ASCII.GetBytes(".rdata").CopyTo(img.AsSpan(sec1Off));
-        BinaryPrimitives.WriteUInt32LittleEndian(img.AsSpan(sec1Off + 8, 4), (uint)(totalImageSize - 0x2000));
-        BinaryPrimitives.WriteUInt32LittleEndian(img.AsSpan(sec1Off + 12, 4), 0x2000u);
-        BinaryPrimitives.WriteUInt32LittleEndian(img.AsSpan(sec1Off + 16, 4), 0x0400u);
-        BinaryPrimitives.WriteUInt32LittleEndian(img.AsSpan(sec1Off + 20, 4), 0x0800u);
-        BinaryPrimitives.WriteUInt32LittleEndian(img.AsSpan(sec1Off + 36, 4), 0x4000_0040u);
-
-        // Populate virtual-aligned code/data at VA 0x1000 and VA 0x2000 (leaving 0x400..0xFFF zero padding).
-        img[0x1000] = 0x48;
-        img[0x1001] = 0x31;
-        img[0x1002] = 0xC0;
-        img[0x1003] = 0xC3;
-        Encoding.ASCII.GetBytes("SANDVISOR_PE_RDATA_MARKER").CopyTo(img.AsSpan(0x2000));
-        return img;
-    }
-
-    private static byte[] BuildSyntheticRawFileAlignedDotNetPe()
-    {
-        byte[] file = new byte[0x600];
-        const int LfaNew = 0x80;
-        const int OptOff = LfaNew + 24;
-        const int OptSize = 240;
-        const int SecTableOff = OptOff + OptSize;
-
-        file[0] = (byte)'M';
-        file[1] = (byte)'Z';
-        BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(0x3C, 4), LfaNew);
-        BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(LfaNew, 4), 0x00004550u);
-        BinaryPrimitives.WriteUInt16LittleEndian(file.AsSpan(LfaNew + 4, 2), 0x8664);
-        BinaryPrimitives.WriteUInt16LittleEndian(file.AsSpan(LfaNew + 6, 2), 1);
-        BinaryPrimitives.WriteUInt16LittleEndian(file.AsSpan(LfaNew + 20, 2), OptSize);
-
-        BinaryPrimitives.WriteUInt16LittleEndian(file.AsSpan(OptOff, 2), 0x020B);
-        BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(OptOff + 32, 4), 0x2000u);
-        BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(OptOff + 36, 4), 0x0200u);
-        BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(OptOff + 56, 4), 0x4000u);
-        BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(OptOff + 60, 4), 0x0200u);
-        BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(OptOff + 108, 4), 16u);
-        BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(OptOff + 112 + (14 * 8), 4), 0x2008u);
-        BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(OptOff + 112 + (14 * 8) + 4, 4), 0x48u);
-
-        Encoding.ASCII.GetBytes(".text").CopyTo(file.AsSpan(SecTableOff));
-        BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(SecTableOff + 8, 4), 0x0400u);
-        BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(SecTableOff + 12, 4), 0x2000u);
-        BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(SecTableOff + 16, 4), 0x0400u);
-        BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(SecTableOff + 20, 4), 0x0200u);
-        Encoding.ASCII.GetBytes("DOTNET_RAW_FILE_IL_BODY").CopyTo(file.AsSpan(0x0200));
-        return file;
-    }
-
-    private static void AssertSectionRawOffsetsMatchVirtual(
-        byte[] peBytes,
-        int lfaNew,
-        bool is64Bit,
-        uint[] expectedVas)
-    {
-        int optOff = lfaNew + 24;
-        int optSize = is64Bit ? 240 : 224;
-        int secTableOff = optOff + optSize;
-        Assert.Equal(0x1000u, BinaryPrimitives.ReadUInt32LittleEndian(peBytes.AsSpan(optOff + 36, 4)));
-
-        for (int i = 0; i < expectedVas.Length; i++)
-        {
-            int secOff = secTableOff + (i * 40);
-            uint rawSize = BinaryPrimitives.ReadUInt32LittleEndian(peBytes.AsSpan(secOff + 16, 4));
-            uint rawPtr = BinaryPrimitives.ReadUInt32LittleEndian(peBytes.AsSpan(secOff + 20, 4));
-            Assert.Equal(expectedVas[i], rawPtr);
-            Assert.True(rawSize > 0u && rawPtr + rawSize <= (uint)peBytes.Length);
-        }
-    }
-
-    private static byte[] BuildTlv(Action<List<byte>> build)
-    {
-        List<byte> buf = [];
-        build(buf);
-        return [.. buf];
-    }
-
-    private static void WriteU32(List<byte> w, byte slot, uint v)
-    {
-        w.Add(slot);
-        w.Add((byte)SvTlvWireType.U32);
-        Span<byte> tmp = stackalloc byte[4];
-        BinaryPrimitives.WriteUInt32LittleEndian(tmp, v);
-        w.AddRange(tmp);
-    }
-
-    private static void WriteU64(List<byte> w, byte slot, ulong v)
-    {
-        w.Add(slot);
-        w.Add((byte)SvTlvWireType.U64);
-        Span<byte> tmp = stackalloc byte[8];
-        BinaryPrimitives.WriteUInt64LittleEndian(tmp, v);
-        w.AddRange(tmp);
-    }
-
-    private static void WriteI64(List<byte> w, byte slot, long v)
-    {
-        w.Add(slot);
-        w.Add((byte)SvTlvWireType.I64);
-        Span<byte> tmp = stackalloc byte[8];
-        BinaryPrimitives.WriteInt64LittleEndian(tmp, v);
-        w.AddRange(tmp);
-    }
-
-    private static void WritePtr(List<byte> w, byte slot, ulong v)
-    {
-        w.Add(slot);
-        w.Add((byte)SvTlvWireType.Ptr);
-        Span<byte> tmp = stackalloc byte[8];
-        BinaryPrimitives.WriteUInt64LittleEndian(tmp, v);
-        w.AddRange(tmp);
-    }
-
-    private static void WriteNtStatus(List<byte> w, byte slot, int status)
-    {
-        w.Add(slot);
-        w.Add((byte)SvTlvWireType.NtStatus);
-        Span<byte> tmp = stackalloc byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(tmp, status);
-        w.AddRange(tmp);
-    }
-
-    private static void WriteUtf8(List<byte> w, byte slot, string text)
-    {
-        byte[] bytes = Encoding.UTF8.GetBytes(text);
-        w.Add(slot);
-        w.Add((byte)SvTlvWireType.Utf8);
-        Span<byte> len = stackalloc byte[2];
-        BinaryPrimitives.WriteUInt16LittleEndian(len, (ushort)bytes.Length);
-        w.AddRange(len);
-        w.AddRange(bytes);
-    }
-
-    private static void WriteUtf16Le(List<byte> w, byte slot, string text)
-    {
-        byte[] bytes = Encoding.Unicode.GetBytes(text);
-        w.Add(slot);
-        w.Add((byte)SvTlvWireType.Utf16Le);
-        Span<byte> len = stackalloc byte[2];
-        BinaryPrimitives.WriteUInt16LittleEndian(len, (ushort)bytes.Length);
-        w.AddRange(len);
-        w.AddRange(bytes);
-    }
-
-    private static void WriteBytesPreview(List<byte> w, byte slot, ReadOnlySpan<byte> sample, uint totalLen)
-    {
-        w.Add(slot);
-        w.Add((byte)SvTlvWireType.BytesPreview);
-        Span<byte> hdr = stackalloc byte[6];
-        BinaryPrimitives.WriteUInt32LittleEndian(hdr[..4], totalLen);
-        BinaryPrimitives.WriteUInt16LittleEndian(hdr.Slice(4, 2), (ushort)sample.Length);
-        w.AddRange(hdr);
-        w.AddRange(sample);
-    }
-
-    private static void WriteSockAddr(List<byte> w, byte slot, ReadOnlySpan<byte> sa)
-    {
-        w.Add(slot);
-        w.Add((byte)SvTlvWireType.SockAddr);
-        Span<byte> len = stackalloc byte[2];
-        BinaryPrimitives.WriteUInt16LittleEndian(len, (ushort)sa.Length);
-        w.AddRange(len);
-        w.AddRange(sa);
-    }
-
-    private static void WriteGuid(List<byte> w, byte slot, Guid guid)
-    {
-        w.Add(slot);
-        w.Add((byte)SvTlvWireType.Guid);
-        Span<byte> bytes = stackalloc byte[16];
-        Assert.True(guid.TryWriteBytes(bytes));
-        w.AddRange(bytes);
-    }
-
-    private static void WriteHandlePid(List<byte> w, byte slot, ulong handle, uint pid)
-    {
-        w.Add(slot);
-        w.Add((byte)SvTlvWireType.HandlePid);
-        Span<byte> buf = stackalloc byte[12];
-        BinaryPrimitives.WriteUInt64LittleEndian(buf[..8], handle);
-        BinaryPrimitives.WriteUInt32LittleEndian(buf.Slice(8, 4), pid);
-        w.AddRange(buf);
-    }
-
-    private static void WriteTlsSecret(List<byte> w, byte slot, byte labelId, ReadOnlySpan<byte> cr, ReadOnlySpan<byte> secret)
-    {
-        w.Add(slot);
-        w.Add((byte)SvTlvWireType.TlsSecret);
-        w.Add(labelId);
-        w.Add((byte)secret.Length);
-        w.AddRange(cr);
-        w.AddRange(secret);
-    }
-
     private static void DrainCollectorThroughWireProtocolIntoDb(
         KernelTelemetryCollector collector,
         SandboxTelemetryDatabase db,
@@ -3429,186 +2800,6 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         Directory.CreateDirectory(path);
         _tempDirectories.Add(path);
         return path;
-    }
-
-    // ---------- Minimal Binary REGF + HvLE .LOG1 Builders for OfflineRegistryHiveDiffer ----------
-
-    private static byte[] BuildMinimalRunHive(
-        uint primarySeq,
-        uint secondarySeq,
-        params (string Name, string Value)[] runEntries)
-    {
-        byte[] hive = new byte[8192]; // 4096-byte base block + 4096-byte hbin
-
-        // 1. regf base block
-        BinaryPrimitives.WriteUInt32LittleEndian(hive.AsSpan(0x00, 4), 0x66676572u); // "regf"
-        BinaryPrimitives.WriteUInt32LittleEndian(hive.AsSpan(0x04, 4), primarySeq);
-        BinaryPrimitives.WriteUInt32LittleEndian(hive.AsSpan(0x08, 4), secondarySeq);
-        BinaryPrimitives.WriteUInt32LittleEndian(hive.AsSpan(0x28, 4), 4096u); // HiveBinsDataSize
-
-        // 2. hbin header at file offset 0x1000
-        BinaryPrimitives.WriteUInt32LittleEndian(hive.AsSpan(0x1000, 4), 0x6E696268u); // "hbin"
-        BinaryPrimitives.WriteUInt32LittleEndian(hive.AsSpan(0x1004, 4), 0u);
-        BinaryPrimitives.WriteUInt32LittleEndian(hive.AsSpan(0x1008, 4), 4096u);
-
-        int cursor = 0x20; // relative to hbin start (0x1000)
-
-        uint AllocCell(ReadOnlySpan<byte> body)
-        {
-            int rawSize = 4 + body.Length;
-            int alignedSize = (rawSize + 7) & ~7;
-            uint cellOffset = (uint)cursor;
-            int fileOff = 0x1000 + cursor;
-            BinaryPrimitives.WriteInt32LittleEndian(hive.AsSpan(fileOff, 4), -alignedSize);
-            body.CopyTo(hive.AsSpan(fileOff + 4, body.Length));
-            cursor += alignedSize;
-            return cellOffset;
-        }
-
-        uint AllocLfSingle(uint childNkOffset, string childName)
-        {
-            byte[] lf = new byte[12];
-            BinaryPrimitives.WriteUInt16LittleEndian(lf.AsSpan(0, 2), 0x666C); // "lf"
-            BinaryPrimitives.WriteUInt16LittleEndian(lf.AsSpan(2, 2), 1);
-            BinaryPrimitives.WriteUInt32LittleEndian(lf.AsSpan(4, 4), childNkOffset);
-            for (int i = 0; i < Math.Min(4, childName.Length); i++)
-            {
-                lf[8 + i] = (byte)childName[i];
-            }
-
-            return AllocCell(lf);
-        }
-
-        uint AllocNk(string name, uint subkeyCount, uint subkeyListOff, uint valueCount, uint valueListOff)
-        {
-            byte[] nameBytes = Encoding.Latin1.GetBytes(name);
-            byte[] nk = new byte[0x4C + nameBytes.Length];
-            BinaryPrimitives.WriteUInt16LittleEndian(nk.AsSpan(0x00, 2), 0x6B6E); // "nk"
-            BinaryPrimitives.WriteUInt16LittleEndian(nk.AsSpan(0x02, 2), 0x0020); // NkFlagCompressedName
-            BinaryPrimitives.WriteUInt32LittleEndian(nk.AsSpan(0x14, 4), subkeyCount);
-            BinaryPrimitives.WriteUInt32LittleEndian(nk.AsSpan(0x1C, 4), subkeyListOff);
-            BinaryPrimitives.WriteUInt32LittleEndian(nk.AsSpan(0x24, 4), valueCount);
-            BinaryPrimitives.WriteUInt32LittleEndian(nk.AsSpan(0x28, 4), valueListOff);
-            BinaryPrimitives.WriteUInt16LittleEndian(nk.AsSpan(0x48, 2), (ushort)nameBytes.Length);
-            nameBytes.CopyTo(nk.AsSpan(0x4C));
-            return AllocCell(nk);
-        }
-
-        // Allocate Root nk FIRST at fixed offset 0x20 (matching real Windows REGF layout so
-        // dirty .LOG1 hbin page replay keeps base-block RootCellOffset == 0x20 invariant!).
-        uint rootNk = AllocNk("Root", 1u, 0xFFFF_FFFFu, 0u, 0xFFFF_FFFFu);
-        Assert.Equal(0x20u, rootNk);
-
-        // Build vk + data cells for Run key
-        uint[] vkOffsets = new uint[runEntries.Length];
-        for (int i = 0; i < runEntries.Length; i++)
-        {
-            byte[] dataBytes = Encoding.Unicode.GetBytes(runEntries[i].Value + "\0");
-            uint dataCellOff = AllocCell(dataBytes);
-            byte[] valNameBytes = Encoding.Latin1.GetBytes(runEntries[i].Name);
-            byte[] vk = new byte[0x14 + valNameBytes.Length];
-            BinaryPrimitives.WriteUInt16LittleEndian(vk.AsSpan(0x00, 2), 0x6B76); // "vk"
-            BinaryPrimitives.WriteUInt16LittleEndian(vk.AsSpan(0x02, 2), (ushort)valNameBytes.Length);
-            BinaryPrimitives.WriteUInt32LittleEndian(vk.AsSpan(0x04, 4), (uint)dataBytes.Length);
-            BinaryPrimitives.WriteUInt32LittleEndian(vk.AsSpan(0x08, 4), dataCellOff);
-            BinaryPrimitives.WriteUInt32LittleEndian(vk.AsSpan(0x0C, 4), 1u); // REG_SZ
-            BinaryPrimitives.WriteUInt16LittleEndian(vk.AsSpan(0x10, 2), 0x0001); // VkFlagCompressedName
-            valNameBytes.CopyTo(vk.AsSpan(0x14));
-            vkOffsets[i] = AllocCell(vk);
-        }
-
-        byte[] valListBody = new byte[vkOffsets.Length * 4];
-        for (int i = 0; i < vkOffsets.Length; i++)
-        {
-            BinaryPrimitives.WriteUInt32LittleEndian(valListBody.AsSpan(i * 4, 4), vkOffsets[i]);
-        }
-
-        uint valListOff = AllocCell(valListBody);
-
-        // Build key chain bottom-up: Software -> Microsoft -> Windows -> CurrentVersion -> Run
-        uint runNk = AllocNk("Run", 0u, 0xFFFF_FFFFu, (uint)vkOffsets.Length, valListOff);
-        uint cvNk = AllocNk("CurrentVersion", 1u, AllocLfSingle(runNk, "Run"), 0u, 0xFFFF_FFFFu);
-        uint winNk = AllocNk("Windows", 1u, AllocLfSingle(cvNk, "CurrentVersion"), 0u, 0xFFFF_FFFFu);
-        uint msNk = AllocNk("Microsoft", 1u, AllocLfSingle(winNk, "Windows"), 0u, 0xFFFF_FFFFu);
-        uint swNk = AllocNk("Software", 1u, AllocLfSingle(msNk, "Microsoft"), 0u, 0xFFFF_FFFFu);
-        uint rootSubkeyList = AllocLfSingle(swNk, "Software");
-
-        // Patch rootNk's subkeyListOffset at cell body + 0x1C (file offset 0x1000 + rootNk + 4 + 0x1C)
-        BinaryPrimitives.WriteUInt32LittleEndian(hive.AsSpan(0x1000 + (int)rootNk + 4 + 0x1C, 4), rootSubkeyList);
-        BinaryPrimitives.WriteUInt32LittleEndian(hive.AsSpan(0x24, 4), rootNk);
-        return hive;
-    }
-
-    private static byte[] BuildValidHvleLog1(
-        uint sequenceNumber,
-        uint hiveBinsDataSize,
-        uint dirtyPageOffset,
-        ReadOnlySpan<byte> dirtyPageBytes)
-    {
-        // Log base block (512 bytes) + 512-byte-aligned HvLE entry (40 header + 8 ref + 4096 data -> rounded up to 4608).
-        const int LogBaseBlock = 512;
-        const int HvleHeader = 40;
-        int rawEntrySize = HvleHeader + 8 + dirtyPageBytes.Length;
-        int entrySize = (rawEntrySize + 511) & ~511;
-
-        byte[] log = new byte[LogBaseBlock + entrySize];
-        BinaryPrimitives.WriteUInt32LittleEndian(log.AsSpan(0x00, 4), 0x66676572u); // "regf"
-
-        Span<byte> entry = log.AsSpan(LogBaseBlock, entrySize);
-        BinaryPrimitives.WriteUInt32LittleEndian(entry.Slice(0x00, 4), 0x454C7648u); // "HvLE"
-        BinaryPrimitives.WriteUInt32LittleEndian(entry.Slice(0x04, 4), (uint)entrySize);
-        BinaryPrimitives.WriteUInt32LittleEndian(entry.Slice(0x08, 4), 0u);
-        BinaryPrimitives.WriteUInt32LittleEndian(entry.Slice(0x0C, 4), sequenceNumber);
-        BinaryPrimitives.WriteUInt32LittleEndian(entry.Slice(0x10, 4), hiveBinsDataSize);
-        BinaryPrimitives.WriteUInt32LittleEndian(entry.Slice(0x14, 4), 1u); // dirtyPagesCount
-
-        // Dirty page reference at 0x28 + page bytes at 0x30
-        BinaryPrimitives.WriteUInt32LittleEndian(entry.Slice(0x28, 4), dirtyPageOffset);
-        BinaryPrimitives.WriteUInt32LittleEndian(entry.Slice(0x2C, 4), (uint)dirtyPageBytes.Length);
-        dirtyPageBytes.CopyTo(entry.Slice(0x30, dirtyPageBytes.Length));
-
-        // Compute valid Marvin32 Hash1 over payload [0x28..] and Hash2 over header [0x00..0x20]
-        ulong hash1 = OfflineRegistryHiveDiffer.ComputeHvleMarvin32(entry[HvleHeader..]);
-        BinaryPrimitives.WriteUInt64LittleEndian(entry.Slice(0x18, 8), hash1);
-
-        ulong hash2 = OfflineRegistryHiveDiffer.ComputeHvleMarvin32(entry[..0x20]);
-        BinaryPrimitives.WriteUInt64LittleEndian(entry.Slice(0x20, 8), hash2);
-
-        return log;
-    }
-
-    private static byte[] BuildCyclicSubkeyHive(bool useRiCycle)
-    {
-        byte[] hive = new byte[8192];
-        BinaryPrimitives.WriteUInt32LittleEndian(hive.AsSpan(0x00, 4), 0x66676572u); // "regf"
-        BinaryPrimitives.WriteUInt32LittleEndian(hive.AsSpan(0x04, 4), 1u);
-        BinaryPrimitives.WriteUInt32LittleEndian(hive.AsSpan(0x08, 4), 1u);
-        BinaryPrimitives.WriteUInt32LittleEndian(hive.AsSpan(0x24, 4), 0x20u); // root at 0x20
-        BinaryPrimitives.WriteUInt32LittleEndian(hive.AsSpan(0x28, 4), 4096u);
-        BinaryPrimitives.WriteUInt32LittleEndian(hive.AsSpan(0x1000, 4), 0x6E696268u); // "hbin"
-        BinaryPrimitives.WriteUInt32LittleEndian(hive.AsSpan(0x1008, 4), 4096u);
-
-        // Root nk at 0x20 (size 0x60) pointing to subkey list at 0x80
-        Span<byte> rootCell = hive.AsSpan(0x1020, 0x60);
-        BinaryPrimitives.WriteInt32LittleEndian(rootCell[..4], -0x60);
-        Span<byte> nk = rootCell[4..];
-        BinaryPrimitives.WriteUInt16LittleEndian(nk.Slice(0x00, 2), 0x6B6E); // "nk"
-        BinaryPrimitives.WriteUInt16LittleEndian(nk.Slice(0x02, 2), 0x0020);
-        BinaryPrimitives.WriteUInt32LittleEndian(nk.Slice(0x14, 4), 1u);
-        BinaryPrimitives.WriteUInt32LittleEndian(nk.Slice(0x1C, 4), 0x80u);
-        BinaryPrimitives.WriteUInt32LittleEndian(nk.Slice(0x28, 4), 0xFFFF_FFFFu);
-        BinaryPrimitives.WriteUInt16LittleEndian(nk.Slice(0x48, 2), 8);
-        Encoding.Latin1.GetBytes("Software").CopyTo(nk.Slice(0x4C));
-
-        // Subkey list at 0x80 (size 0x18) referencing either root nk (0x20) or itself (0x80)
-        Span<byte> listCell = hive.AsSpan(0x1080, 0x18);
-        BinaryPrimitives.WriteInt32LittleEndian(listCell[..4], -0x18);
-        Span<byte> listBody = listCell[4..];
-        BinaryPrimitives.WriteUInt16LittleEndian(listBody.Slice(0, 2), useRiCycle ? (ushort)0x6972u : (ushort)0x666Cu); // "ri" or "lf"
-        BinaryPrimitives.WriteUInt16LittleEndian(listBody.Slice(2, 2), 1);
-        BinaryPrimitives.WriteUInt32LittleEndian(listBody.Slice(4, 4), useRiCycle ? 0x80u : 0x20u);
-
-        return hive;
     }
 
     [Fact]

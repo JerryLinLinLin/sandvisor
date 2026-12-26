@@ -14,6 +14,7 @@ using Sandvisor.App.Services;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Shell;
+using Sandvisor.Tests.Helpers;
 using Xunit;
 
 namespace Sandvisor.Tests.Integration;
@@ -1535,22 +1536,7 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
         return parsed.ToFrozenDictionary(StringComparer.Ordinal);
     }
 
-    private static string FindRepositoryRoot()
-    {
-        DirectoryInfo? current = new DirectoryInfo(AppContext.BaseDirectory);
-        while (current is not null)
-        {
-            if (File.Exists(Path.Combine(current.FullName, "Sandvisor.slnx")))
-            {
-                return current.FullName;
-            }
-
-            current = current.Parent;
-        }
-
-        throw new InvalidOperationException(
-            $"Could not locate Sandvisor.slnx walking upward from '{AppContext.BaseDirectory}'.");
-    }
+    private static string FindRepositoryRoot() => TestFsHelpers.FindRepositoryRoot();
 
     [GeneratedRegex(@"\{(\d+)(?:,[^}]+)?(?::[^}]+)?\}")]
     private static partial Regex FormatPlaceholderRegex();

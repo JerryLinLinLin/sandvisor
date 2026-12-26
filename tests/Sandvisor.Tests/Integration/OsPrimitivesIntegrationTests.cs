@@ -12,109 +12,13 @@ using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Tests.Helpers;
 using Xunit;
 
 namespace Sandvisor.Tests.Integration;
 
 public sealed class OsPrimitivesIntegrationTests
 {
-    private sealed class LoopbackEchoServer : IAsyncDisposable
-    {
-        private readonly TcpListener _listener;
-        private readonly CancellationTokenSource _cts = new();
-        private readonly Task _acceptLoop;
-
-        public LoopbackEchoServer()
-        {
-            _listener = new TcpListener(IPAddress.Loopback, 0);
-            _listener.Start();
-            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
-            _acceptLoop = Task.Run(() => AcceptLoopAsync(_cts.Token));
-        }
-
-        public int Port { get; }
-
-        public async ValueTask DisposeAsync()
-        {
-            await _cts.CancelAsync().ConfigureAwait(false);
-            _listener.Stop();
-
-            try
-            {
-                await _acceptLoop.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
-            }
-            catch (TimeoutException)
-            {
-                // Best-effort wait on loopback server teardown.
-            }
-
-            _listener.Dispose();
-            _cts.Dispose();
-        }
-
-        private async Task AcceptLoopAsync(CancellationToken cancellationToken)
-        {
-            while (!cancellationToken.IsCancellationRequested)
-            {
-                TcpClient client;
-                try
-                {
-                    client = await _listener.AcceptTcpClientAsync(cancellationToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-                catch (ObjectDisposedException)
-                {
-                    break;
-                }
-                catch (SocketException)
-                {
-                    break;
-                }
-
-                _ = Task.Run(() => EchoClientAsync(client, cancellationToken), CancellationToken.None);
-            }
-        }
-
-        private static async Task EchoClientAsync(TcpClient client, CancellationToken cancellationToken)
-        {
-            using (client)
-            {
-                try
-                {
-                    client.NoDelay = true;
-                    NetworkStream stream = client.GetStream();
-                    byte[] buffer = new byte[16384];
-                    while (true)
-                    {
-                        int bytesRead = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
-                        if (bytesRead == 0)
-                        {
-                            break;
-                        }
-
-                        await stream.WriteAsync(buffer.AsMemory(0, bytesRead), cancellationToken).ConfigureAwait(false);
-                    }
-
-                    client.Client.Shutdown(SocketShutdown.Send);
-                }
-                catch (OperationCanceledException)
-                {
-                    // Expected during shutdown.
-                }
-                catch (IOException)
-                {
-                    // Client disconnected.
-                }
-                catch (SocketException)
-                {
-                    // Client reset connection.
-                }
-            }
-        }
-    }
 
     [Fact]
     public async Task ProcessTreeJobTrackerWaitsForGrandchildAfterParentExitsEarly()
@@ -225,7 +129,7 @@ public sealed class OsPrimitivesIntegrationTests
     public async Task LoopbackHvSocketTunnelRelaysAuthorizedPeerAndRejectsUnauthorizedPid()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        await using var echoServer = new LoopbackEchoServer();
+        await using var echoServer = new LoopbackTcpEchoServer();
 
         int authorizedUpstreamCalls = 0;
         await using var authorizedTunnel = new LoopbackHvSocketTunnel(
