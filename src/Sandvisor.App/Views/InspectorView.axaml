@@ -198,6 +198,17 @@
                       <Panel Classes="SpecimenMetricHost">
                         <Border Background="Transparent"
                                 HorizontalAlignment="Center"
+                                IsVisible="{Binding IsAgentTampered}"
+                                ToolTip.Tip="{Binding AgentTamperedShort, Source={x:Static loc:Loc.Instance}}">
+                          <controls:SvgIcon Kind="Shield"
+                                            IconSize="12.5"
+                                            StrokeThickness="1.75"
+                                            Foreground="{DynamicResource DangerBrush}"
+                                            VerticalAlignment="Center" />
+                        </Border>
+
+                        <Border Background="Transparent"
+                                HorizontalAlignment="Center"
                                 IsVisible="{Binding IsAgentUnresponsive}"
                                 ToolTip.Tip="{Binding InspectorOverviewAgentUnresponsive, Source={x:Static loc:Loc.Instance}}">
                           <controls:SvgIcon Kind="Unplug"

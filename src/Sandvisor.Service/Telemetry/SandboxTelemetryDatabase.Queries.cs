@@ -233,7 +233,7 @@ internal sealed partial class SandboxTelemetryDatabase
             "SELECT MAX(timestamp_utc) FROM file_events;",
             "SELECT MAX(timestamp_utc) FROM registry_events;",
             "SELECT MAX(timestamp_utc) FROM network_events;",
-            "SELECT MAX(timestamp_utc) FROM api_events;",
+            "SELECT timestamp_utc FROM api_events ORDER BY sequence DESC LIMIT 1;",
         ];
 
         for (int i = 0; i < isoQueries.Length; i++)

@@ -113,6 +113,7 @@ public sealed partial class InspectorSandboxOption : ObservableObject
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsAgentUnresponsive))]
+    [NotifyPropertyChangedFor(nameof(IsAgentTampered))]
     [NotifyPropertyChangedFor(nameof(ShowUnmonitoredIcon))]
     [NotifyPropertyChangedFor(nameof(ShowMicroMetricsRow))]
     [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
@@ -124,6 +125,7 @@ public sealed partial class InspectorSandboxOption : ObservableObject
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsAgentUnresponsive))]
+    [NotifyPropertyChangedFor(nameof(IsAgentTampered))]
     [NotifyPropertyChangedFor(nameof(ShowUnmonitoredIcon))]
     [NotifyPropertyChangedFor(nameof(ShowMicroMetricsRow))]
     [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
@@ -213,6 +215,8 @@ public sealed partial class InspectorSandboxOption : ObservableObject
 
     public bool IsAgentUnresponsive => IsRunning && AgentHealth == GuestAgentHealth.Unresponsive;
 
+    public bool IsAgentTampered => IsRunning && AgentHealth == GuestAgentHealth.Tampered;
+
     public bool IsUnmonitored => !IsMonitoringEnabled;
 
     public bool HasProcesses => ProcessCount > 0;
@@ -228,11 +232,12 @@ public sealed partial class InspectorSandboxOption : ObservableObject
         || PersistenceCount > 0
         || BlockedNetworkCount > 0;
 
-    public bool ShowUnmonitoredIcon => !IsAgentUnresponsive && !IsMonitoringEnabled;
+    public bool ShowUnmonitoredIcon => !IsAgentUnresponsive && !IsAgentTampered && !IsMonitoringEnabled;
 
-    public bool ShowMicroMetricsRow => !IsAgentUnresponsive && IsMonitoringEnabled && HasAnyMicroMetrics;
+    public bool ShowMicroMetricsRow => !IsAgentUnresponsive && !IsAgentTampered && IsMonitoringEnabled && HasAnyMicroMetrics;
 
     public bool ShowIdleTimeMetric => !IsAgentUnresponsive
+        && !IsAgentTampered
         && IsMonitoringEnabled
         && !HasAnyMicroMetrics
         && !string.IsNullOrEmpty(LastActiveRelativeText);
@@ -269,7 +274,11 @@ public sealed partial class InspectorSandboxOption : ObservableObject
                 details.Add(TemplateName);
             }
 
-            if (IsAgentUnresponsive)
+            if (IsAgentTampered)
+            {
+                details.Add(Loc.Instance.AgentTamperedShort);
+            }
+            else if (IsAgentUnresponsive)
             {
                 details.Add(Loc.Instance.InspectorOverviewAgentUnresponsive);
             }
