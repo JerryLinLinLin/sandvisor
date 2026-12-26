@@ -1652,6 +1652,14 @@ internal sealed partial class SandboxStorageCoordinator
                     }
 
                     SandvisorGlobalSettings callerSettings = state.GetEffectiveSettingsForUser(caller.Sid);
+                    bool resolvedMonitoring = incomingProfile.EnableBehaviorMonitoring
+                        ?? existing?.EnableBehaviorMonitoring
+                        ?? state.Settings.EnableBehaviorMonitoring;
+                    bool resolvedApiHooking = resolvedMonitoring
+                        && (incomingProfile.EnableApiHooking
+                            ?? existing?.EnableApiHooking
+                            ?? state.Settings.EnableApiHooking);
+
                     SandboxProfile normalized = incomingProfile with
                     {
                         Id = sandboxId,
@@ -1664,9 +1672,8 @@ internal sealed partial class SandboxStorageCoordinator
                         BorderAccentHex = validatedBorderAccentHex ?? callerSettings.DefaultBorderAccentHex,
                         CreatedAtUtc = existing?.CreatedAtUtc ?? now,
                         LastUsedAtUtc = existing?.LastUsedAtUtc ?? now,
-                        EnableBehaviorMonitoring = incomingProfile.EnableBehaviorMonitoring
-                            ?? existing?.EnableBehaviorMonitoring
-                            ?? state.Settings.EnableBehaviorMonitoring,
+                        EnableBehaviorMonitoring = resolvedMonitoring,
+                        EnableApiHooking = resolvedApiHooking,
                         OwnerSid = existing is not null
                             ? (string.IsNullOrWhiteSpace(existing.OwnerSid) && IsEffectiveAdmin(caller)
                                 ? caller.Sid
@@ -1678,7 +1685,7 @@ internal sealed partial class SandboxStorageCoordinator
 
                     if (isRunning
                         && runningSession is not null
-                        && runningSession.AgentHealth == GuestAgentHealth.Unresponsive
+                        && runningSession.AgentHealth != GuestAgentHealth.Healthy
                         && RequiresLiveGuestAgentUpdate(runningSession, normalized))
                     {
                         return new IpcResponse(
@@ -2636,6 +2643,11 @@ internal sealed partial class SandboxStorageCoordinator
             ? normalizedTransientName
             : runningSession.Name;
 
+        bool targetMonitoring = incomingProfile.EnableBehaviorMonitoring
+            ?? runningSession.IsTelemetryEnabled;
+        bool targetApiHooking = targetMonitoring
+            && (incomingProfile.EnableApiHooking ?? runningSession.IsApiHookingEnabled);
+
         SandboxProfile targetProfile = incomingProfile with
         {
             Id = runningSession.SandboxId,
@@ -2645,8 +2657,8 @@ internal sealed partial class SandboxStorageCoordinator
             BorderAccentHex = string.IsNullOrWhiteSpace(incomingProfile.BorderAccentHex)
                 ? runningSession.BorderAccentHex
                 : SandvisorConfigStore.NormalizeBorderAccentHex(incomingProfile.BorderAccentHex),
-            EnableBehaviorMonitoring = incomingProfile.EnableBehaviorMonitoring
-                ?? runningSession.IsTelemetryEnabled,
+            EnableBehaviorMonitoring = targetMonitoring,
+            EnableApiHooking = targetApiHooking,
             Network = incomingProfile.Network ?? runningSession.EffectiveNetwork,
             Redirection = incomingProfile.Redirection ?? runningSession.EffectiveRedirection,
             SharedFolders = incomingProfile.SharedFolders ?? [],
@@ -2765,7 +2777,8 @@ internal sealed partial class SandboxStorageCoordinator
             PinnedOnHome: false,
             CreatedAtUtc: session.StartedAtUtc,
             LastUsedAtUtc: DateTimeOffset.UtcNow,
-            EnableBehaviorMonitoring: session.IsTelemetryEnabled);
+            EnableBehaviorMonitoring: session.IsTelemetryEnabled,
+            EnableApiHooking: session.IsApiHookingEnabled);
     }
 
     private async Task<string?> ApplyRunningSandboxChangesAsync(
@@ -2819,12 +2832,30 @@ internal sealed partial class SandboxStorageCoordinator
 
             // 4. BehaviorMonitoring -> live-apply per-sandbox ETW telemetry toggle on running session.
             bool desiredMonitoring = updatedProfile.EnableBehaviorMonitoring ?? true;
+            bool wasApiHookingEnabled = session.IsApiHookingEnabled;
             if (session.IsTelemetryEnabled != desiredMonitoring)
             {
                 await _runtime
                     .SetRunningSessionTelemetryEnabledAsync(session, desiredMonitoring, cancellationToken)
                     .ConfigureAwait(false);
                 liveApplied.Add("BehaviorMonitoring");
+                if (!desiredMonitoring && wasApiHookingEnabled && !session.IsApiHookingEnabled)
+                {
+                    liveApplied.Add("ApiHooking");
+                }
+            }
+
+            // 4b. ApiHooking -> live-apply opt-in user-mode API hooking toggle on running session (gated behind monitoring).
+            bool desiredApiHooking = desiredMonitoring && (updatedProfile.EnableApiHooking ?? false);
+            if (session.IsApiHookingEnabled != desiredApiHooking)
+            {
+                bool appliedApiHooking = await _runtime
+                    .SetRunningSessionApiHookingEnabledAsync(session, desiredApiHooking, cancellationToken)
+                    .ConfigureAwait(false);
+                if (appliedApiHooking)
+                {
+                    liveApplied.Add("ApiHooking");
+                }
             }
 
             // 5. Hardware/VM-boot fields that require restart to take effect.
@@ -2892,7 +2923,7 @@ internal sealed partial class SandboxStorageCoordinator
             }
             else if (session.RuntimeVmId != Guid.Empty)
             {
-                if (session.AgentHealth == GuestAgentHealth.Unresponsive)
+                if (session.AgentHealth != GuestAgentHealth.Healthy)
                 {
                     throw new InvalidOperationException(
                         SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", session.Name));
@@ -2923,7 +2954,7 @@ internal sealed partial class SandboxStorageCoordinator
         {
             if (session.RuntimeVmId != Guid.Empty)
             {
-                if (session.AgentHealth == GuestAgentHealth.Unresponsive)
+                if (session.AgentHealth != GuestAgentHealth.Healthy)
                 {
                     throw new InvalidOperationException(
                         SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", session.Name));
@@ -2959,7 +2990,7 @@ internal sealed partial class SandboxStorageCoordinator
                 await existingBridge.DisposeAsync().ConfigureAwait(false);
             }
 
-            if (session.RuntimeVmId != Guid.Empty && session.AgentHealth != GuestAgentHealth.Unresponsive)
+            if (session.RuntimeVmId != Guid.Empty && session.AgentHealth == GuestAgentHealth.Healthy)
             {
                 _ = await _guestControlClient
                     .ConfigureVpnTunnelAsync(session.RuntimeVmId, enabled: false, cancellationToken: cancellationToken)
@@ -3075,7 +3106,7 @@ internal sealed partial class SandboxStorageCoordinator
             {
                 restartRequiredFields.Add("SharedFolders");
             }
-            else if (session.AgentHealth == GuestAgentHealth.Unresponsive)
+            else if (session.AgentHealth != GuestAgentHealth.Healthy)
             {
                 throw new InvalidOperationException(
                     SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", session.Name));
@@ -3228,7 +3259,7 @@ internal sealed partial class SandboxStorageCoordinator
 
         if (virtualToRemove.Count > 0 || virtualToAdd.Count > 0)
         {
-            if (session.AgentHealth == GuestAgentHealth.Unresponsive)
+            if (session.AgentHealth != GuestAgentHealth.Healthy)
             {
                 throw new InvalidOperationException(
                     SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", session.Name));
@@ -3417,12 +3448,14 @@ internal sealed partial class SandboxStorageCoordinator
             guestEnabled = true;
 
             Guid vpnVmGuid = session.RuntimeVmId;
+            string vpnSandboxId = session.SandboxId;
             newBridge = new HostVpnTunnelBridge(
                 runtimeVmId: session.RuntimeVmId,
                 vpnAdapterId: vpnNetwork.VpnAdapterId,
                 vpnAdapterName: vpnNetwork.VpnAdapterName,
                 logger: _logger,
-                sessionKeyProvider: () => _guestControlClient.TryGetVmSessionKey(vpnVmGuid));
+                sessionKeyProvider: () => _guestControlClient.TryGetVmSessionKey(vpnVmGuid),
+                onHostNetworkEvent: ev => _runtime.OnHostVpnNetworkEvent(vpnSandboxId, ev));
             newBridge.Start();
             session.VpnTunnelBridge = newBridge;
             newBridge = null;
@@ -3456,6 +3489,12 @@ internal sealed partial class SandboxStorageCoordinator
     {
         bool desiredMonitoring = nextProfile.EnableBehaviorMonitoring ?? true;
         if (session.IsTelemetryEnabled != desiredMonitoring)
+        {
+            return true;
+        }
+
+        bool desiredApiHooking = desiredMonitoring && (nextProfile.EnableApiHooking ?? false);
+        if (session.IsApiHookingEnabled != desiredApiHooking)
         {
             return true;
         }

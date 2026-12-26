@@ -97,6 +97,13 @@ lwIP (Lightweight IP, embedded in HevSocks5Tunnel)
   lwIP Contributors
 - Source: https://savannah.nongnu.org/projects/lwip/
 
+Zydis (x86/x86-64 Disassembler Library, embedded in Sandvisor.Hook)
+- License: MIT License
+- Copyright: Copyright (c) 2014-2025 Florian Bernd, Joel Hoener
+- Source: https://github.com/zyantific/zydis
+- Note: Unmodified official amalgamated Zydis v4.1.0 decoder is statically
+  compiled into Sandvisor.Hook.x64.dll and Sandvisor.Hook.x86.dll.
+
 ================================================================================
 3. Build & Test-Only Dependencies (Not Distributed in Release Installers)
 ================================================================================

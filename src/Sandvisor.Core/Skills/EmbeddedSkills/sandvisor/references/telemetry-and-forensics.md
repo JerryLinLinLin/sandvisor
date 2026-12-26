@@ -5,7 +5,7 @@
 ## Page-Size Limits & Compact Output Defaults
 
 - `processes`: `--page-size` max **500** (default `50`).
-- `artifacts`, `files`, `registry`, `network`: `--page-size` max **200** (default `50`).
+- `artifacts`, `files`, `registry`, `network`, `api`: `--page-size` max **200** (default `50`).
 - `ProcessIconsBase64` is stripped by default on `summary`, `query`, and `events` to avoid large base64 PNG blobs. Pass `--include-icons` only if needed.
 - `telemetry summary` omits `Graph*` arrays by default; pass `--include-graph` when graph edges/nodes are needed.
 - Passing `--sort` on `--tab processes` switches from hierarchical parent-child tree order (`processDepths`) to flat SQL sort order.
@@ -22,20 +22,23 @@ Repeatable; combine with `--logic and` (default) or `--logic or`. Split strictly
 | Tab (`--tab`) | Valid `--filter` Fields | Valid `--sort` Columns |
 | --- | --- | --- |
 | `processes` | `pid`, `ppid`, `name`, `imagename`, `path`, `imagepath`, `commandline`, `status` (`alive`/`exited`), `method`, `creationmethod` | `pid` (`processid`), `ppid` (`parentpid`, `parentprocessid`), `name` (`imagename`), `status` (`isalive`), `method` (`creationmethod`), `startedat` (`startedatutc`) |
-| `artifacts` | `name`, `filename`, `path`, `process`, `pid`, `size` (supports `KB`/`MB`/`GB`), `action`, `source` (`live`/`diskscan`), `extractable` (`true`/`false`) | `name` (`filename`), `path` (`normalizedpath`), `process`, `size` (`sizebytes`), `lastwrite` (`lastwriteutc`), `action` (`canextract`) |
+| `artifacts` | `name`, `filename`, `path`, `process`, `pid`, `size` (supports `KB`/`MB`/`GB`), `action`, `source` (`live`/`userapihook`/`diskscan`), `extractable` (`true`/`false`) | `name` (`filename`), `path` (`normalizedpath`), `process`, `size` (`sizebytes`), `lastwrite` (`lastwriteutc`), `action` (`canextract`) |
 | `files` | `seq`, `sequence`, `action`, `path`, `process`, `pid`, `size`, `extractable` | `seq` (`sequence`), `timestamp` (`timestamputc`), `action`, `path`, `process`, `size` (`sizebytes`) |
 | `registry` | `seq`, `sequence`, `action`, `key`, `keypath`, `valuename`, `valuedata`, `process`, `pid`, `persistence` (`true`/`false`) | `seq` (`sequence`), `timestamp` (`timestamputc`), `action`, `key` (`keypath`), `process` |
 | `network` | `seq`, `sequence`, `protocol`, `destination`, `endpoint`, `port`, `process`, `pid`, `status` (`blocked`/`allowed`) | `seq` (`sequence`), `timestamp` (`timestamputc`), `protocol`, `destination`, `process`, `status` (`isblocked`) |
+| `api` | `seq`, `sequence`, `category` (`Process`/`Memory`/`File`/`Registry`/`Network`/`Crypto`/`Script`/`System`), `api`, `module`, `args`, `result`, `process`, `pid`, `caller`, `trust`, `flagged` (`true`/`false`), `source` | `seq` (`sequence`), `timestamp` (`timestamputc`), `process`, `category`, `api` (`apiname`), `args`, `result` |
 
 ## Standard Malware / Installer Triage Workflow
 
-1. Launch with monitoring enabled and offline or internet-only isolation:
+1. Launch with monitoring (and optional `--api-hook` for deep user-mode API tracing) enabled and offline or internet-only isolation:
    ```powershell
-   sandvisor run --mode persistent --network air-gapped --monitoring --json "C:\Samples\installer.exe"
+   sandvisor run --mode persistent --network air-gapped --monitoring --api-hook --json "C:\Samples\installer.exe"
    ```
-2. Query live summary, spawned process hierarchy, persistence registry keys, and blocked network probes:
+2. Query live summary, spawned process hierarchy, security signals, API traces, persistence registry keys, and blocked network probes:
    ```powershell
    sandvisor telemetry summary <id> --json
+   sandvisor telemetry signals <id> --json
+   sandvisor telemetry api <id> --flagged --json
    sandvisor telemetry query <id> --tab processes --page-size 200 --json
    sandvisor telemetry query <id> --tab registry --filter persistence:eq:true --json
    sandvisor telemetry query <id> --tab network --filter status:eq:blocked --json

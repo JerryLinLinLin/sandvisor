@@ -1,0 +1,223 @@
+{
+  "schema_version": 1,
+  "domain": "script_com",
+  "apis": [
+    {
+      "id": "0x0701",
+      "symbol": "AmsiScanBuffer",
+      "api_name": "AmsiScanBuffer",
+      "module": "amsi.dll",
+      "category": "Script",
+      "params": [
+        { "slot": 0, "label": "contentName", "wire_type": "Utf8" },
+        { "slot": 1, "label": "script", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0702",
+      "symbol": "AmsiScanString",
+      "api_name": "AmsiScanString",
+      "module": "amsi.dll",
+      "category": "Script",
+      "params": [
+        { "slot": 0, "label": "contentName", "wire_type": "Utf8" },
+        { "slot": 1, "label": "script", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0703",
+      "symbol": "ClrJitCompileMethod",
+      "api_name": "compileMethod",
+      "module": "clrjit.dll",
+      "category": "Script",
+      "params": [
+        { "slot": 0, "label": "ilSize", "wire_type": "U32", "format": "size" },
+        { "slot": 1, "label": "il", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0704",
+      "symbol": "RtlDecompressBuffer",
+      "api_name": "RtlDecompressBuffer",
+      "module": "ntdll.dll",
+      "category": "Script",
+      "params": [
+        { "slot": 0, "label": "format", "wire_type": "U32", "format": "enum:COMPRESSION_FORMAT" },
+        { "slot": 1, "label": "inSize", "wire_type": "U32", "format": "size" },
+        { "slot": 2, "label": "outSize", "wire_type": "U32", "format": "size" },
+        { "slot": 3, "label": "preview", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0705",
+      "symbol": "RtlDecompressBufferEx",
+      "api_name": "RtlDecompressBufferEx",
+      "module": "ntdll.dll",
+      "category": "Script",
+      "params": [
+        { "slot": 0, "label": "format", "wire_type": "U32", "format": "enum:COMPRESSION_FORMAT" },
+        { "slot": 1, "label": "inSize", "wire_type": "U32", "format": "size" },
+        { "slot": 2, "label": "outSize", "wire_type": "U32", "format": "size" },
+        { "slot": 3, "label": "preview", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0706",
+      "symbol": "ActiveScriptParseText",
+      "api_name": "ActiveScriptParseText",
+      "module": "vbscript.dll",
+      "category": "Script",
+      "params": [
+        { "slot": 0, "label": "script", "wire_type": "Utf8" },
+        { "slot": 1, "label": "flags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0707",
+      "symbol": "JsRunScript",
+      "api_name": "JsRunScript",
+      "module": "chakra.dll",
+      "category": "Script",
+      "params": [
+        { "slot": 0, "label": "sourceUrl", "wire_type": "Utf8" },
+        { "slot": 1, "label": "script", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0708",
+      "symbol": "JsParseScript",
+      "api_name": "JsParseScript",
+      "module": "chakra.dll",
+      "category": "Script",
+      "params": [
+        { "slot": 0, "label": "sourceUrl", "wire_type": "Utf8" },
+        { "slot": 1, "label": "script", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0709",
+      "symbol": "JsRunSerializedScript",
+      "api_name": "JsRunSerializedScript",
+      "module": "chakra.dll",
+      "category": "Script",
+      "params": [
+        { "slot": 0, "label": "sourceUrl", "wire_type": "Utf8" },
+        { "slot": 1, "label": "script", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0A01",
+      "symbol": "CoCreateInstance",
+      "api_name": "CoCreateInstance",
+      "module": "combase.dll",
+      "category": "ComWmi",
+      "params": [
+        { "slot": 0, "label": "clsid", "wire_type": "Guid" },
+        { "slot": 1, "label": "clsCtx", "wire_type": "U32", "format": "hex" },
+        { "slot": 2, "label": "tag", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0A02",
+      "symbol": "MiniDumpWriteDump",
+      "api_name": "MiniDumpWriteDump",
+      "module": "dbghelp.dll",
+      "category": "ComWmi",
+      "params": [
+        { "slot": 0, "label": "targetPid", "wire_type": "U32" },
+        { "slot": 1, "label": "dumpType", "wire_type": "U32", "format": "hex" },
+        { "slot": 2, "label": "fileHandle", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0A03",
+      "symbol": "NetUserAdd",
+      "api_name": "NetUserAdd",
+      "module": "netapi32.dll",
+      "category": "ComWmi",
+      "params": [
+        { "slot": 0, "label": "user", "wire_type": "Utf8" },
+        { "slot": 1, "label": "server", "wire_type": "Utf8" },
+        { "slot": 2, "label": "level", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x0A04",
+      "symbol": "NetLocalGroupAddMembers",
+      "api_name": "NetLocalGroupAddMembers",
+      "module": "netapi32.dll",
+      "category": "ComWmi",
+      "params": [
+        { "slot": 0, "label": "group", "wire_type": "Utf8" },
+        { "slot": 1, "label": "level", "wire_type": "U32" },
+        { "slot": 2, "label": "count", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x0A05",
+      "symbol": "CoCreateInstanceEx",
+      "api_name": "CoCreateInstanceEx",
+      "module": "combase.dll",
+      "category": "ComWmi",
+      "params": [
+        { "slot": 0, "label": "clsid", "wire_type": "Guid" },
+        { "slot": 1, "label": "clsCtx", "wire_type": "U32", "format": "hex" },
+        { "slot": 2, "label": "server", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0A06",
+      "symbol": "CoGetObject",
+      "api_name": "CoGetObject",
+      "module": "ole32.dll",
+      "category": "ComWmi",
+      "params": [
+        { "slot": 0, "label": "moniker", "wire_type": "Utf8" },
+        { "slot": 1, "label": "riid", "wire_type": "Guid" }
+      ]
+    },
+    {
+      "id": "0x0A07",
+      "symbol": "RoActivateInstance",
+      "api_name": "RoActivateInstance",
+      "module": "combase.dll",
+      "category": "ComWmi",
+      "params": [
+        { "slot": 0, "label": "activatableClassId", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0A08",
+      "symbol": "RoGetActivationFactory",
+      "api_name": "RoGetActivationFactory",
+      "module": "combase.dll",
+      "category": "ComWmi",
+      "params": [
+        { "slot": 0, "label": "activatableClassId", "wire_type": "Utf8" },
+        { "slot": 1, "label": "iid", "wire_type": "Guid" }
+      ]
+    },
+    {
+      "id": "0x0A09",
+      "symbol": "WbemExecQuery",
+      "api_name": "WbemExecQuery",
+      "module": "fastprox.dll",
+      "category": "ComWmi",
+      "params": [
+        { "slot": 0, "label": "queryLang", "wire_type": "Utf8" },
+        { "slot": 1, "label": "query", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0A0A",
+      "symbol": "WbemExecMethod",
+      "api_name": "WbemExecMethod",
+      "module": "fastprox.dll",
+      "category": "ComWmi",
+      "params": [
+        { "slot": 0, "label": "objectPath", "wire_type": "Utf8" },
+        { "slot": 1, "label": "methodName", "wire_type": "Utf8" }
+      ]
+    }
+  ]
+}

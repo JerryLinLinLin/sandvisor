@@ -175,6 +175,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             TemplateNetworkMode = NetworkIsolationMode.InternetOnly;
             SelectedTemplateClipboard = ClipboardOptions[2];
             EnableBehaviorMonitoring = true;
+            EnableApiHooking = false;
             SelectedMaxTelemetryStorage = TelemetryStorageQuotaOptions[2];
             SelectedMaxActivityStorage = ActivityStorageQuotaOptions[3];
             IsServiceConnected = backend.IsServiceConnected;
@@ -432,7 +433,21 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     public partial ClipboardOptionItem? SelectedTemplateClipboard { get; set; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanToggleApiHooking))]
+    [NotifyPropertyChangedFor(nameof(ApiHookingRowOpacity))]
+    [NotifyPropertyChangedFor(nameof(ApiHookingToggleTooltip))]
     public partial bool EnableBehaviorMonitoring { get; set; }
+
+    [ObservableProperty]
+    public partial bool EnableApiHooking { get; set; }
+
+    public bool CanToggleApiHooking => EnableBehaviorMonitoring;
+
+    public double ApiHookingRowOpacity => EnableBehaviorMonitoring ? 1.0 : 0.46;
+
+    public string? ApiHookingToggleTooltip => EnableBehaviorMonitoring
+        ? null
+        : Loc.Instance.TipSettingsApiHookingRequiresMonitoring;
 
     [ObservableProperty]
     public partial StorageQuotaOptionItem? SelectedMaxTelemetryStorage { get; set; }
@@ -745,6 +760,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     public void RefreshLocalizedText()
     {
         OnPropertyChanged(nameof(DefaultGpuToggleTooltip));
+        OnPropertyChanged(nameof(ApiHookingToggleTooltip));
         for (int i = 0; i < LanguageOptions.Count; i++)
         {
             LanguageOptions[i].RefreshLocalizedText();
@@ -1306,6 +1322,50 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
 
         MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.EnableBehaviorMonitoring));
+        if (!value && EnableApiHooking)
+        {
+            bool prevSuppress = _suppressAutoSave;
+            _suppressAutoSave = true;
+            try
+            {
+                EnableApiHooking = false;
+            }
+            finally
+            {
+                _suppressAutoSave = prevSuppress;
+            }
+
+            MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.EnableApiHooking));
+        }
+
+        SandboxDefaultsChanged?.Invoke();
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnEnableApiHookingChanged(bool value)
+    {
+        if (_suppressAutoSave)
+        {
+            return;
+        }
+
+        if (value && !EnableBehaviorMonitoring)
+        {
+            bool prevSuppress = _suppressAutoSave;
+            _suppressAutoSave = true;
+            try
+            {
+                EnableApiHooking = false;
+            }
+            finally
+            {
+                _suppressAutoSave = prevSuppress;
+            }
+
+            return;
+        }
+
+        MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.EnableApiHooking));
         SandboxDefaultsChanged?.Invoke();
         TriggerAutoSave(debounce: false);
     }
@@ -1957,6 +2017,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         EnableAnimations = settings.EnableAnimations;
         EnableSidebarMica = settings.EnableSidebarMica;
         EnableBehaviorMonitoring = settings.EnableBehaviorMonitoring;
+        EnableApiHooking = settings.EnableBehaviorMonitoring && settings.EnableApiHooking;
         SelectedMaxTelemetryStorage = FindNearestStorageQuotaOption(TelemetryStorageQuotaOptions, settings.MaxTelemetryStorageMb);
         SelectedMaxActivityStorage = FindNearestStorageQuotaOption(ActivityStorageQuotaOptions, settings.MaxActivityStorageMb);
 
@@ -2071,6 +2132,11 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             EnableBehaviorMonitoring = editedFields.Contains(nameof(SandvisorGlobalSettings.EnableBehaviorMonitoring))
                 ? EnableBehaviorMonitoring
                 : _loadedSettings.EnableBehaviorMonitoring,
+            EnableApiHooking = editedFields.Contains(nameof(SandvisorGlobalSettings.EnableApiHooking))
+                ? (EnableBehaviorMonitoring && EnableApiHooking)
+                : (editedFields.Contains(nameof(SandvisorGlobalSettings.EnableBehaviorMonitoring)) && !EnableBehaviorMonitoring
+                    ? false
+                    : _loadedSettings.EnableApiHooking),
             MaxTelemetryStorageMb = editedFields.Contains(nameof(SandvisorGlobalSettings.MaxTelemetryStorageMb))
                 ? (SelectedMaxTelemetryStorage?.ValueMb ?? 1024)
                 : _loadedSettings.MaxTelemetryStorageMb,
@@ -2117,6 +2183,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             && SandboxesViewModel.AreNetworksEquivalent(left.TemplateCustomNetworkProfile, right.TemplateCustomNetworkProfile)
             && left.TemplateClipboardMode == right.TemplateClipboardMode
             && left.EnableBehaviorMonitoring == right.EnableBehaviorMonitoring
+            && left.EnableApiHooking == right.EnableApiHooking
             && left.MaxTelemetryStorageMb == right.MaxTelemetryStorageMb
             && left.MaxActivityStorageMb == right.MaxActivityStorageMb
             && string.Equals(NormalizeHomeTargetMode(left.HomeTargetMode), NormalizeHomeTargetMode(right.HomeTargetMode), StringComparison.Ordinal)

@@ -1,0 +1,495 @@
+{
+  "schema_version": 1,
+  "domain": "crypto_tls",
+  "apis": [
+    {
+      "id": "0x0501",
+      "symbol": "BCryptHashData",
+      "api_name": "BCryptHashData",
+      "module": "bcrypt.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0502",
+      "symbol": "BCryptKeyDerivation",
+      "api_name": "BCryptKeyDerivation",
+      "module": "bcrypt.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "keyHandle", "wire_type": "Ptr" },
+        { "slot": 1, "label": "derivedLen", "wire_type": "U32", "format": "size" },
+        { "slot": 2, "label": "tlsSecret", "wire_type": "TlsSecret" }
+      ]
+    },
+    {
+      "id": "0x0503",
+      "symbol": "BCryptDeriveKey",
+      "api_name": "BCryptDeriveKey",
+      "module": "bcrypt.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "kdf", "wire_type": "Utf8" },
+        { "slot": 1, "label": "derivedLen", "wire_type": "U32", "format": "size" },
+        { "slot": 2, "label": "tlsSecret", "wire_type": "TlsSecret" }
+      ]
+    },
+    {
+      "id": "0x0504",
+      "symbol": "BCryptEncrypt",
+      "api_name": "BCryptEncrypt",
+      "module": "bcrypt.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "input", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0505",
+      "symbol": "BCryptDecrypt",
+      "api_name": "BCryptDecrypt",
+      "module": "bcrypt.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "output", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0506",
+      "symbol": "BCryptGenerateSymmetricKey",
+      "api_name": "BCryptGenerateSymmetricKey",
+      "module": "bcrypt.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "secret", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0507",
+      "symbol": "SslEncryptPacket",
+      "api_name": "SslEncryptPacket",
+      "module": "ncrypt.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "plaintext", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0508",
+      "symbol": "SslDecryptPacket",
+      "api_name": "SslDecryptPacket",
+      "module": "ncrypt.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "plaintext", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0509",
+      "symbol": "NCryptOpenKey",
+      "api_name": "NCryptOpenKey",
+      "module": "ncrypt.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "keyName", "wire_type": "Utf8" },
+        { "slot": 1, "label": "flags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x050A",
+      "symbol": "NCryptDecrypt",
+      "api_name": "NCryptDecrypt",
+      "module": "ncrypt.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "output", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x050B",
+      "symbol": "CryptEncrypt",
+      "api_name": "CryptEncrypt",
+      "module": "advapi32.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x050C",
+      "symbol": "CryptDecrypt",
+      "api_name": "CryptDecrypt",
+      "module": "advapi32.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x050D",
+      "symbol": "CryptUnprotectData",
+      "api_name": "CryptUnprotectData",
+      "module": "crypt32.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "plaintext", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x050E",
+      "symbol": "CryptProtectData",
+      "api_name": "CryptProtectData",
+      "module": "crypt32.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "descr", "wire_type": "Utf8" },
+        { "slot": 1, "label": "flags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x050F",
+      "symbol": "CryptAcquireContextW",
+      "api_name": "CryptAcquireContextW",
+      "module": "advapi32.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "provider", "wire_type": "Utf8" },
+        { "slot": 1, "label": "provType", "wire_type": "U32" },
+        { "slot": 2, "label": "flags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0510",
+      "symbol": "CryptHashData",
+      "api_name": "CryptHashData",
+      "module": "advapi32.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0511",
+      "symbol": "CryptImportKey",
+      "api_name": "CryptImportKey",
+      "module": "advapi32.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "blob", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0512",
+      "symbol": "CertOpenSystemStoreW",
+      "api_name": "CertOpenSystemStoreW",
+      "module": "crypt32.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "store", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0513",
+      "symbol": "CertAddEncodedCertificateToStore",
+      "api_name": "CertAddEncodedCertificateToStore",
+      "module": "crypt32.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "store", "wire_type": "Ptr" },
+        { "slot": 1, "label": "encodingType", "wire_type": "U32", "format": "hex" },
+        { "slot": 2, "label": "certSize", "wire_type": "U32", "format": "size" },
+        { "slot": 3, "label": "disposition", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x0514",
+      "symbol": "OpenSslWrite",
+      "api_name": "SSL_write",
+      "module": "libssl",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0515",
+      "symbol": "OpenSslRead",
+      "api_name": "SSL_read",
+      "module": "libssl",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0516",
+      "symbol": "OpenSslWriteEx",
+      "api_name": "SSL_write_ex",
+      "module": "libssl",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0517",
+      "symbol": "OpenSslReadEx",
+      "api_name": "SSL_read_ex",
+      "module": "libssl",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0518",
+      "symbol": "OpenSslConnect",
+      "api_name": "SSL_connect",
+      "module": "libssl",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "ssl", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0519",
+      "symbol": "OpenSslSetSni",
+      "api_name": "SSL_set_tlsext_host_name",
+      "module": "libssl",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "sni", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x051A",
+      "symbol": "OpenSslEvpEncryptUpdate",
+      "api_name": "EVP_EncryptUpdate",
+      "module": "libcrypto",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x051B",
+      "symbol": "OpenSslEvpDecryptUpdate",
+      "api_name": "EVP_DecryptUpdate",
+      "module": "libcrypto",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x051C",
+      "symbol": "NssPrWrite",
+      "api_name": "PR_Write",
+      "module": "nspr4.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x051D",
+      "symbol": "NssPrRead",
+      "api_name": "PR_Read",
+      "module": "nspr4.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x051E",
+      "symbol": "NssPrSend",
+      "api_name": "PR_Send",
+      "module": "nspr4.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x051F",
+      "symbol": "NssPrRecv",
+      "api_name": "PR_Recv",
+      "module": "nspr4.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0520",
+      "symbol": "NssSslImportFd",
+      "api_name": "SSL_ImportFD",
+      "module": "ssl3.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "model", "wire_type": "Ptr" },
+        { "slot": 1, "label": "fd", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0521",
+      "symbol": "NssPk11Encrypt",
+      "api_name": "PK11_Encrypt",
+      "module": "nss3.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "mechanism", "wire_type": "U32", "format": "hex" },
+        { "slot": 1, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0522",
+      "symbol": "NssPk11Decrypt",
+      "api_name": "PK11_Decrypt",
+      "module": "nss3.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "mechanism", "wire_type": "U32", "format": "hex" },
+        { "slot": 1, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0523",
+      "symbol": "VaultOpenVault",
+      "api_name": "VaultOpenVault",
+      "module": "vaultcli.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "vaultGuid", "wire_type": "Guid" },
+        { "slot": 1, "label": "flags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0524",
+      "symbol": "VaultEnumerateVaults",
+      "api_name": "VaultEnumerateVaults",
+      "module": "vaultcli.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "flags", "wire_type": "U32", "format": "hex" },
+        { "slot": 1, "label": "count", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x0525",
+      "symbol": "VaultEnumerateItems",
+      "api_name": "VaultEnumerateItems",
+      "module": "vaultcli.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "vault", "wire_type": "Ptr" },
+        { "slot": 1, "label": "flags", "wire_type": "U32", "format": "hex" },
+        { "slot": 2, "label": "count", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x0526",
+      "symbol": "VaultGetItem",
+      "api_name": "VaultGetItem",
+      "module": "vaultcli.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "vault", "wire_type": "Ptr" },
+        { "slot": 1, "label": "schemaId", "wire_type": "Guid" }
+      ]
+    },
+    {
+      "id": "0x0527",
+      "symbol": "NCryptUnprotectSecret",
+      "api_name": "NCryptUnprotectSecret",
+      "module": "ncrypt.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "data", "wire_type": "BytesPreview" },
+        { "slot": 1, "label": "flags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0528",
+      "symbol": "NCryptProtectSecret",
+      "api_name": "NCryptProtectSecret",
+      "module": "ncrypt.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "descriptor", "wire_type": "Ptr" },
+        { "slot": 1, "label": "dataSize", "wire_type": "U32", "format": "size" },
+        { "slot": 2, "label": "flags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0529",
+      "symbol": "CredReadW",
+      "api_name": "CredReadW",
+      "module": "advapi32.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "targetName", "wire_type": "Utf8" },
+        { "slot": 1, "label": "type", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x052A",
+      "symbol": "CredReadDomainCredentialsW",
+      "api_name": "CredReadDomainCredentialsW",
+      "module": "advapi32.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "targetName", "wire_type": "Utf8" },
+        { "slot": 1, "label": "flags", "wire_type": "U32", "format": "hex" },
+        { "slot": 2, "label": "count", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x052B",
+      "symbol": "EncryptMessage",
+      "api_name": "EncryptMessage",
+      "module": "secur32.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "context", "wire_type": "Ptr" },
+        { "slot": 1, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x052C",
+      "symbol": "DecryptMessage",
+      "api_name": "DecryptMessage",
+      "module": "secur32.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "context", "wire_type": "Ptr" },
+        { "slot": 1, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x052D",
+      "symbol": "InitializeSecurityContextW",
+      "api_name": "InitializeSecurityContextW",
+      "module": "secur32.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "targetName", "wire_type": "Utf8" },
+        { "slot": 1, "label": "contextReq", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x052E",
+      "symbol": "CertEnumSystemStore",
+      "api_name": "CertEnumSystemStore",
+      "module": "crypt32.dll",
+      "category": "CryptoTls",
+      "params": [
+        { "slot": 0, "label": "flags", "wire_type": "U32", "format": "hex" },
+        { "slot": 1, "label": "location", "wire_type": "Utf8" }
+      ]
+    }
+  ]
+}

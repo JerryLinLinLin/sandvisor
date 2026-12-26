@@ -402,5 +402,9 @@
   "ServiceErr.InvalidResourceName": "名前は空にできず、制御文字を含めず、{0} 文字以内にする必要があります。",
   "Activity.SandboxRenamed": "{0} の名前を {1} に変更しました",
   "Activity.TemplateRenamed": "テンプレート {0} の名前を {1} に変更しました",
-  "Activity.BaseImageRenamed": "ベースイメージ {0} の名前を {1} に変更しました"
+  "Activity.BaseImageRenamed": "ベースイメージ {0} の名前を {1} に変更しました",
+  "Activity.ForensicHoldTriggered": "{0} をフォレンジック保留にしました",
+  "Activity.ForensicHoldTriggeredDetail": "不審な改ざんまたは強制終了を検出したため、分析用にディスクと動作記録を保持しました",
+  "Activity.ApiHookTamperDetected": "{0} で API 監視への改ざん試行を検出しました",
+  "Activity.ApiHookTamperDetectedDetail": "{0}"
 }

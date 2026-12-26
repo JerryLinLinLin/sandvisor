@@ -10,6 +10,15 @@ obj/
 TestResults/
 artifacts/
 
+# Native C17 hook build outputs (src/Sandvisor.Hook)
+src/Sandvisor.Hook/build/
+src/Sandvisor.Hook/out/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.tlog
+
 # Virtualization artifacts & OS images (never commit large disk images)
 *.vhdx
 *.vhd

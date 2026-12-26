@@ -1290,6 +1290,7 @@ public sealed class SandvisorConfigStore : IDisposable
             && resolvedTemplateMemoryMb == settings.TemplateMemoryLimitMb
             && resolvedMaxTelemetryMb == settings.MaxTelemetryStorageMb
             && resolvedMaxActivityMb == settings.MaxActivityStorageMb
+            && (settings.EnableBehaviorMonitoring || !settings.EnableApiHooking)
             && string.Equals(resolvedHomeTargetMode, settings.HomeTargetMode, StringComparison.Ordinal)
             && string.Equals(resolvedHomeSelectedSandboxId, settings.HomeSelectedSandboxId, StringComparison.Ordinal)
             && resolvedHomeFileDeliveryMode == settings.HomeFileDeliveryMode
@@ -1316,6 +1317,7 @@ public sealed class SandvisorConfigStore : IDisposable
             TemplateMemoryLimitMb = resolvedTemplateMemoryMb,
             MaxTelemetryStorageMb = resolvedMaxTelemetryMb,
             MaxActivityStorageMb = resolvedMaxActivityMb,
+            EnableApiHooking = settings.EnableBehaviorMonitoring && settings.EnableApiHooking,
             HomeTargetMode = resolvedHomeTargetMode,
             HomeSelectedSandboxId = resolvedHomeSelectedSandboxId,
             HomeFileDeliveryMode = resolvedHomeFileDeliveryMode,
@@ -2463,6 +2465,7 @@ public sealed class SandvisorConfigStore : IDisposable
             HomeFileDeliveryMode = settings.HomeFileDeliveryMode == FileDeliveryMode.MapReadWrite
                 ? FileDeliveryMode.Auto
                 : settings.HomeFileDeliveryMode,
+            EnableApiHooking = settings.EnableBehaviorMonitoring && settings.EnableApiHooking,
         };
         return true;
     }

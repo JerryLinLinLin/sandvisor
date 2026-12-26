@@ -4,7 +4,14 @@ using Sandvisor.Core.Storage;
 
 namespace Sandvisor.Service.Orchestration;
 
-internal sealed record OfflineDiffResult(IReadOnlyList<TelemetryFileEvent> Files);
+internal sealed record OfflineDiffResult(
+    IReadOnlyList<TelemetryFileEvent> Files,
+    bool GuestAgentBinaryTampered = false,
+    string? GuestAgentBinaryTamperDetail = null,
+    string? ObservedGuestAgentSha256 = null,
+    IReadOnlyList<OfflineRegistryDiffEntry>? RegistryChanges = null,
+    bool GuestAgentServiceTampered = false,
+    string? GuestAgentServiceTamperDetail = null);
 
 /// <summary>
 /// Performs strictly read-only offline VHDX filesystem diffing against a sandbox's
@@ -45,6 +52,8 @@ internal sealed class VhdxOfflineDiffer
         "Program Files (x86)",
         @"Windows\Temp",
         @"Windows\Tasks",
+        @"Windows\System32\Tasks",
+        @"Windows\System32\drivers",
     ];
 
     private static readonly string[] s_noisyPathPrefixes =
@@ -99,6 +108,10 @@ internal sealed class VhdxOfflineDiffer
         DateTimeOffset createdAfterUtc,
         IReadOnlyList<string>? additionalExcludedPrefixes = null,
         IReadOnlyDictionary<string, CopiedInBaselineEntry>? copiedInBaselineFiles = null,
+        string? guestAgentExecutablePath = null,
+        string? expectedGuestAgentSha256 = null,
+        string? guestAgentServiceName = null,
+        bool includeRegistryDiff = false,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(activeVhdxPath);
@@ -114,6 +127,7 @@ internal sealed class VhdxOfflineDiffer
         // Give template baseline capture and active diffing independent bounded budgets so a template baseline
         // timeout cleanly falls back to createdAfterUtc diffing instead of cancelling the active scan immediately.
         Dictionary<string, BaselineFileEntry>? baselineFiles = null;
+        OfflineRegistryHiveDiffer.VolumeRegistrySnapshot? baselineRegistrySnapshot = null;
         if (!string.IsNullOrWhiteSpace(templateVhdxPath))
         {
             string fullTemplatePath = Path.GetFullPath(templateVhdxPath);
@@ -129,12 +143,23 @@ internal sealed class VhdxOfflineDiffer
                     using var baselineTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                     baselineTimeoutCts.CancelAfter(s_baselineScanTimeout);
 
-                    baselineFiles = await Task.Run(
-                        () => CaptureBaselineFiles(
-                            templateMount.VolumeRootPath,
-                            additionalExcludedPrefixes,
-                            baselineTimeoutCts.Token,
-                            cancellationToken),
+                    (baselineFiles, baselineRegistrySnapshot) = await Task.Run(
+                        () =>
+                        {
+                            Dictionary<string, BaselineFileEntry>? capturedFiles = CaptureBaselineFiles(
+                                templateMount.VolumeRootPath,
+                                additionalExcludedPrefixes,
+                                baselineTimeoutCts.Token,
+                                cancellationToken);
+                            OfflineRegistryHiveDiffer.VolumeRegistrySnapshot? capturedRegistry = includeRegistryDiff
+                                ? CaptureRegistrySnapshotBestEffort(
+                                    templateMount.VolumeRootPath,
+                                    guestAgentServiceName,
+                                    baselineTimeoutCts.Token,
+                                    cancellationToken)
+                                : null;
+                            return (capturedFiles, capturedRegistry);
+                        },
                         cancellationToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -145,6 +170,7 @@ internal sealed class VhdxOfflineDiffer
                 {
                     // Fall back cleanly to createdAfterUtc comparison if the parent template cannot be attached or timed out.
                     baselineFiles = null;
+                    baselineRegistrySnapshot = null;
                 }
             }
         }
@@ -157,14 +183,28 @@ internal sealed class VhdxOfflineDiffer
         activeDiffTimeoutCts.CancelAfter(s_activeDiffScanTimeout);
 
         return await Task.Run(
-            () => new OfflineDiffResult(DiffFiles(
-                activeMount.VolumeRootPath,
-                baselineFiles,
-                createdAfterUtc,
-                additionalExcludedPrefixes,
-                copiedInBaselineFiles,
-                activeDiffTimeoutCts.Token,
-                cancellationToken)),
+            () =>
+            {
+                List<TelemetryFileEvent> diffFiles = DiffFiles(
+                    activeMount.VolumeRootPath,
+                    baselineFiles,
+                    createdAfterUtc,
+                    additionalExcludedPrefixes,
+                    copiedInBaselineFiles,
+                    activeDiffTimeoutCts.Token,
+                    cancellationToken);
+
+                return BuildForensicDiffResult(
+                    activeMount.VolumeRootPath,
+                    diffFiles,
+                    baselineRegistrySnapshot,
+                    guestAgentExecutablePath,
+                    expectedGuestAgentSha256,
+                    guestAgentServiceName,
+                    includeRegistryDiff,
+                    activeDiffTimeoutCts.Token,
+                    cancellationToken);
+            },
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -180,6 +220,10 @@ internal sealed class VhdxOfflineDiffer
             createdAfterUtc,
             additionalExcludedPrefixes: null,
             copiedInBaselineFiles: null,
+            guestAgentExecutablePath: null,
+            expectedGuestAgentSha256: null,
+            guestAgentServiceName: null,
+            includeRegistryDiff: false,
             cancellationToken: cancellationToken);
     }
 
@@ -189,16 +233,29 @@ internal sealed class VhdxOfflineDiffer
         DateTimeOffset createdAfterUtc,
         IReadOnlyList<string>? additionalExcludedPrefixes,
         IReadOnlyDictionary<string, CopiedInBaselineEntry>? copiedInBaselineFiles = null,
+        string? guestAgentExecutablePath = null,
+        string? expectedGuestAgentSha256 = null,
+        string? guestAgentServiceName = null,
+        bool includeRegistryDiff = false,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(activeRootDir);
 
         Dictionary<string, BaselineFileEntry>? baselineFiles = null;
+        OfflineRegistryHiveDiffer.VolumeRegistrySnapshot? baselineRegistrySnapshot = null;
         if (!string.IsNullOrWhiteSpace(templateRootDir) && Directory.Exists(templateRootDir))
         {
             using var baselineTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             baselineTimeoutCts.CancelAfter(s_baselineScanTimeout);
             baselineFiles = CaptureBaselineFiles(templateRootDir, additionalExcludedPrefixes, baselineTimeoutCts.Token, cancellationToken);
+            if (includeRegistryDiff)
+            {
+                baselineRegistrySnapshot = CaptureRegistrySnapshotBestEffort(
+                    templateRootDir,
+                    guestAgentServiceName,
+                    baselineTimeoutCts.Token,
+                    cancellationToken);
+            }
         }
 
         using var activeDiffTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -213,7 +270,157 @@ internal sealed class VhdxOfflineDiffer
             activeDiffTimeoutCts.Token,
             cancellationToken);
 
-        return new OfflineDiffResult(files);
+        return BuildForensicDiffResult(
+            activeRootDir,
+            files,
+            baselineRegistrySnapshot,
+            guestAgentExecutablePath,
+            expectedGuestAgentSha256,
+            guestAgentServiceName,
+            includeRegistryDiff,
+            activeDiffTimeoutCts.Token,
+            cancellationToken);
+    }
+
+    private static OfflineDiffResult BuildForensicDiffResult(
+        string activeVolumeRoot,
+        List<TelemetryFileEvent> files,
+        OfflineRegistryHiveDiffer.VolumeRegistrySnapshot? baselineRegistrySnapshot,
+        string? guestAgentExecutablePath,
+        string? expectedGuestAgentSha256,
+        string? guestAgentServiceName,
+        bool includeRegistryDiff,
+        CancellationToken scanToken,
+        CancellationToken callerToken)
+    {
+        bool binaryTampered = false;
+        string? binaryTamperDetail = null;
+        string? observedSha256 = null;
+
+        if (!string.IsNullOrWhiteSpace(guestAgentExecutablePath)
+            && !string.IsNullOrWhiteSpace(expectedGuestAgentSha256))
+        {
+            (binaryTampered, binaryTamperDetail, observedSha256) = VerifyGuestAgentBinaryOnVolume(
+                activeVolumeRoot,
+                guestAgentExecutablePath,
+                expectedGuestAgentSha256,
+                scanToken);
+        }
+
+        IReadOnlyList<OfflineRegistryDiffEntry>? registryChanges = null;
+        bool serviceTampered = false;
+        string? serviceTamperDetail = null;
+
+        if (includeRegistryDiff)
+        {
+            OfflineRegistryHiveDiffer.VolumeRegistrySnapshot? activeRegistry = CaptureRegistrySnapshotBestEffort(
+                activeVolumeRoot,
+                guestAgentServiceName,
+                scanToken,
+                callerToken);
+            if (activeRegistry is not null)
+            {
+                OfflineRegistryDiffResult regDiff = OfflineRegistryHiveDiffer.DiffSnapshots(
+                    baselineRegistrySnapshot,
+                    activeRegistry,
+                    guestAgentServiceName);
+                registryChanges = regDiff.Entries;
+                serviceTampered = regDiff.GuestAgentServiceTampered;
+                serviceTamperDetail = regDiff.GuestAgentServiceTamperDetail;
+            }
+        }
+
+        return new OfflineDiffResult(
+            Files: files,
+            GuestAgentBinaryTampered: binaryTampered,
+            GuestAgentBinaryTamperDetail: binaryTamperDetail,
+            ObservedGuestAgentSha256: observedSha256,
+            RegistryChanges: registryChanges,
+            GuestAgentServiceTampered: serviceTampered,
+            GuestAgentServiceTamperDetail: serviceTamperDetail);
+    }
+
+    private static OfflineRegistryHiveDiffer.VolumeRegistrySnapshot? CaptureRegistrySnapshotBestEffort(
+        string volumeRoot,
+        string? guestAgentServiceName,
+        CancellationToken scanToken,
+        CancellationToken callerToken)
+    {
+        try
+        {
+            return OfflineRegistryHiveDiffer.CaptureVolumeSnapshot(
+                volumeRoot,
+                guestAgentServiceName,
+                scanToken);
+        }
+        catch (OperationCanceledException) when (!callerToken.IsCancellationRequested)
+        {
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            return null;
+        }
+    }
+
+    private static (bool Tampered, string? Detail, string? ObservedSha256) VerifyGuestAgentBinaryOnVolume(
+        string volumeRoot,
+        string guestAgentExecutablePath,
+        string expectedSha256,
+        CancellationToken cancellationToken)
+    {
+        string normalizedRelative = NormalizeGuestPathToVolumeRelative(guestAgentExecutablePath);
+        if (string.IsNullOrWhiteSpace(normalizedRelative))
+        {
+            return (false, null, null);
+        }
+
+        if (ContainsReparsePointInRelativePath(volumeRoot, normalizedRelative))
+        {
+            return (
+                true,
+                $"GuestAgent binary path '{guestAgentExecutablePath}' contains an untrusted reparse point.",
+                null);
+        }
+
+        string fullPath = Path.Combine(volumeRoot, normalizedRelative);
+        if (!File.Exists(fullPath))
+        {
+            return (
+                true,
+                $"GuestAgent binary '{guestAgentExecutablePath}' is missing from the offline sandbox disk.",
+                null);
+        }
+
+        string? actualSha256 = TryComputeFileSha256Hex(fullPath, MaxHashFileBytes, cancellationToken, out _);
+        if (string.IsNullOrWhiteSpace(actualSha256))
+        {
+            return (
+                true,
+                $"GuestAgent binary '{guestAgentExecutablePath}' could not be hashed on the offline sandbox disk.",
+                null);
+        }
+
+        if (!string.Equals(actualSha256, expectedSha256.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return (
+                true,
+                $"GuestAgent binary SHA-256 mismatch on disk (expected={expectedSha256.Trim()}, actual={actualSha256}).",
+                actualSha256);
+        }
+
+        return (false, null, actualSha256);
+    }
+
+    private static string NormalizeGuestPathToVolumeRelative(string guestPath)
+    {
+        string trimmed = guestPath.Trim().Replace('/', '\\');
+        if (trimmed.Length >= 3 && char.IsAsciiLetter(trimmed[0]) && trimmed[1] == ':' && trimmed[2] == '\\')
+        {
+            return trimmed[3..].TrimStart('\\');
+        }
+
+        return trimmed.TrimStart('\\');
     }
 
     internal static bool IsNoisyRelativePath(string relativePath) =>

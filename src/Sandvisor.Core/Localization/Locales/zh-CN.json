@@ -402,5 +402,9 @@
   "ServiceErr.InvalidResourceName": "名称不能为空、包含控制字符，或超过 {0} 个字符。",
   "Activity.SandboxRenamed": "已将 {0} 重命名为 {1}",
   "Activity.TemplateRenamed": "已将模板 {0} 重命名为 {1}",
-  "Activity.BaseImageRenamed": "已将系统镜像 {0} 重命名为 {1}"
+  "Activity.BaseImageRenamed": "已将系统镜像 {0} 重命名为 {1}",
+  "Activity.ForensicHoldTriggered": "{0} 已进入取证保留状态",
+  "Activity.ForensicHoldTriggeredDetail": "检测到异常篡改或终止行为，已保留沙盒磁盘与行为记录以供分析",
+  "Activity.ApiHookTamperDetected": "在 {0} 中检测到 API 监视篡改尝试",
+  "Activity.ApiHookTamperDetectedDetail": "{0}"
 }

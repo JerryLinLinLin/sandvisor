@@ -14,7 +14,10 @@ internal sealed partial class SandboxTelemetryDatabase
     private const int SnapshotMaxFileEvents = 5_000;
     private const int SnapshotMaxRegistryEvents = 5_000;
     private const int SnapshotMaxNetworkEvents = 5_000;
+    private const int SnapshotMaxApiEvents = 5_000;
     private const int SnapshotMaxOfflineArtifacts = 5_000;
+    private const int SummaryMaxSecuritySignals = 100;
+    private const int SummaryMaxHealthMetrics = 20;
     private const int SnapshotMaxJsonBytes = 12 * 1024 * 1024;
 
     private const string ProcessSelectColumns = """
@@ -35,20 +38,22 @@ internal sealed partial class SandboxTelemetryDatabase
         bool canOfflineScan,
         GuestAgentHealth agentHealth = GuestAgentHealth.Healthy)
     {
-        lock (_syncLock)
+        lock (_readLock)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
 
             string effectiveName = !string.IsNullOrWhiteSpace(sandboxNameOverride)
                 ? sandboxNameOverride.Trim()
-                : _sandboxName;
+                : SandboxName;
 
-            int processCount = (int)ExecuteScalarLongLocked("SELECT COUNT(*) FROM processes;");
-            int artifactCount = (int)ExecuteScalarLongLocked("SELECT COUNT(*) FROM artifacts;");
-            int fileCount = (int)ExecuteScalarLongLocked("SELECT COUNT(*) FROM file_events;");
-            int registryCount = (int)ExecuteScalarLongLocked("SELECT COUNT(*) FROM registry_events;");
-            int networkCount = (int)ExecuteScalarLongLocked("SELECT COUNT(*) FROM network_events;");
-            bool hasExtractable = ExecuteScalarLongLocked("SELECT EXISTS(SELECT 1 FROM artifacts WHERE can_extract = 1 LIMIT 1);") != 0;
+            int processCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM processes;");
+            int artifactCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM artifacts;");
+            int fileCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM file_events;");
+            int registryCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM registry_events;");
+            int networkCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM network_events;");
+            int apiCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM api_events;");
+            int securitySignalCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM security_signals;");
+            bool hasExtractable = ExecuteReadScalarLongLocked("SELECT EXISTS(SELECT 1 FROM artifacts WHERE can_extract = 1 LIMIT 1);") != 0;
 
             List<TelemetryProcessRecord> graphProcesses = ReadProcessesLocked(
                 $"""
@@ -85,6 +90,24 @@ internal sealed partial class SandboxTelemetryDatabase
                 FROM network_events
                 ORDER BY is_blocked DESC, sequence ASC
                 LIMIT {GraphMaxNetwork};
+                """);
+
+            List<TelemetrySecuritySignal> securitySignals = ReadSecuritySignalsLocked(
+                $"""
+                SELECT sequence, timestamp_utc, signal_code, category, severity, trust_level,
+                       score, summary, detail, process_name, process_id, process_start_key, source
+                FROM security_signals
+                ORDER BY sequence DESC
+                LIMIT {SummaryMaxSecuritySignals};
+                """);
+
+            List<TelemetryHealthMetric> latestHealthMetrics = ReadHealthMetricsLocked(
+                $"""
+                SELECT timestamp_utc, session_name, events_lost, rt_buffers_lost,
+                       ring_dropped, hook_ring_dropped, bulk_shedding_active, detail
+                FROM telemetry_health_metrics
+                ORDER BY id DESC
+                LIMIT {SummaryMaxHealthMetrics};
                 """);
 
             var referencedPids = new HashSet<int>();
@@ -136,9 +159,9 @@ internal sealed partial class SandboxTelemetryDatabase
                 IsRunning: isRunning,
                 IsMonitoringEnabled: isMonitoringEnabled,
                 CanOfflineScan: canOfflineScan,
-                HasOfflineScan: _hasOfflineScan,
-                LastOfflineScanUtc: _lastOfflineScanUtc,
-                LastSequence: _globalSequence,
+                HasOfflineScan: HasOfflineScanSnapshot,
+                LastOfflineScanUtc: LastOfflineScanUtcSnapshot,
+                LastSequence: CurrentGlobalSequence,
                 DatabaseSizeBytes: dbSizeBytes,
                 ProcessCount: processCount,
                 ArtifactCount: artifactCount,
@@ -152,7 +175,11 @@ internal sealed partial class SandboxTelemetryDatabase
                 GraphNetwork: graphNetwork,
                 GraphProcessImagePathsByPid: pathsByPid,
                 ProcessIconsBase64: iconsByPath,
-                AgentHealth: agentHealth);
+                AgentHealth: agentHealth,
+                ApiCount: apiCount,
+                SecuritySignalCount: securitySignalCount,
+                SecuritySignals: securitySignals,
+                LatestHealthMetrics: latestHealthMetrics);
         }
     }
 
@@ -160,15 +187,15 @@ internal sealed partial class SandboxTelemetryDatabase
         bool isMonitoringEnabled,
         bool includePrimaryProcessIcon)
     {
-        lock (_syncLock)
+        lock (_readLock)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
 
-            int processCount = (int)ExecuteScalarLongLocked("SELECT COUNT(*) FROM processes;");
-            int artifactCount = (int)ExecuteScalarLongLocked("SELECT COUNT(*) FROM artifacts;");
-            int extractableArtifactCount = (int)ExecuteScalarLongLocked("SELECT COUNT(*) FROM artifacts WHERE can_extract = 1;");
-            int persistenceCount = (int)ExecuteScalarLongLocked("SELECT COUNT(*) FROM registry_events WHERE is_persistence = 1;");
-            int blockedNetworkCount = (int)ExecuteScalarLongLocked("SELECT COUNT(*) FROM network_events WHERE is_blocked = 1;");
+            int processCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM processes;");
+            int artifactCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM artifacts;");
+            int extractableArtifactCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM artifacts WHERE can_extract = 1;");
+            int persistenceCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM registry_events WHERE is_persistence = 1;");
+            int blockedNetworkCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM network_events WHERE is_blocked = 1;");
             DateTimeOffset? lastEventUtc = QueryLatestTelemetryTimestampLocked();
 
             string? primaryIconBase64 = null;
@@ -194,7 +221,7 @@ internal sealed partial class SandboxTelemetryDatabase
     {
         DateTimeOffset? latest = null;
 
-        long maxProcTicks = ExecuteScalarLongLocked("SELECT COALESCE(MAX(started_at_ticks), 0) FROM processes;");
+        long maxProcTicks = ExecuteReadScalarLongLocked("SELECT COALESCE(MAX(started_at_ticks), 0) FROM processes;");
         if (maxProcTicks > 0 && maxProcTicks <= DateTime.MaxValue.Ticks)
         {
             latest = new DateTimeOffset(new DateTime(maxProcTicks, DateTimeKind.Utc));
@@ -206,11 +233,12 @@ internal sealed partial class SandboxTelemetryDatabase
             "SELECT MAX(timestamp_utc) FROM file_events;",
             "SELECT MAX(timestamp_utc) FROM registry_events;",
             "SELECT MAX(timestamp_utc) FROM network_events;",
+            "SELECT timestamp_utc FROM api_events ORDER BY sequence DESC LIMIT 1;",
         ];
 
         for (int i = 0; i < isoQueries.Length; i++)
         {
-            using SqliteCommand cmd = _connection.CreateCommand();
+            using SqliteCommand cmd = _readConnection.CreateCommand();
             cmd.CommandText = isoQueries[i];
             object? scalar = cmd.ExecuteScalar();
             if (scalar is string raw
@@ -228,7 +256,7 @@ internal sealed partial class SandboxTelemetryDatabase
     private string? QueryPrimaryProcessIconBase64Locked()
     {
         string? primaryImagePath = null;
-        using (SqliteCommand cmd = _connection.CreateCommand())
+        using (SqliteCommand cmd = _readConnection.CreateCommand())
         {
             cmd.CommandText = """
                 SELECT p.image_path
@@ -276,9 +304,9 @@ internal sealed partial class SandboxTelemetryDatabase
         string? sortColumn = string.IsNullOrWhiteSpace(request.SortColumn) ? null : request.SortColumn.Trim();
         string? locateItemKey = string.IsNullOrWhiteSpace(request.LocateItemKey) ? null : request.LocateItemKey.Trim();
 
-        lock (_syncLock)
+        lock (_readLock)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
 
             return request.Tab switch
             {
@@ -332,6 +360,16 @@ internal sealed partial class SandboxTelemetryDatabase
                     locateItemKey,
                     request.IncludeIcons,
                     request.FilterGroup),
+                TelemetryPageTab.Api => QueryApiPageLocked(
+                    requestedPage,
+                    pageSize,
+                    searchText,
+                    filterKey,
+                    sortColumn,
+                    request.SortDescending,
+                    locateItemKey,
+                    request.IncludeIcons,
+                    request.FilterGroup),
                 _ => new TelemetryPageResponse(
                     SandboxId: SandboxId,
                     Tab: request.Tab,
@@ -339,7 +377,7 @@ internal sealed partial class SandboxTelemetryDatabase
                     PageSize: pageSize,
                     TotalCount: 0,
                     TotalPages: 1,
-                    LastSequence: _globalSequence),
+                    LastSequence: CurrentGlobalSequence),
             };
         }
     }
@@ -352,13 +390,13 @@ internal sealed partial class SandboxTelemetryDatabase
         long? afterSequence,
         GuestAgentHealth agentHealth = GuestAgentHealth.Healthy)
     {
-        lock (_syncLock)
+        lock (_readLock)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
 
             string effectiveName = !string.IsNullOrWhiteSpace(sandboxNameOverride)
                 ? sandboxNameOverride.Trim()
-                : _sandboxName;
+                : SandboxName;
             long cursor = afterSequence is > 0 ? afterSequence.Value : 0;
 
             List<TelemetryProcessRecord> rawProcesses = ReadProcessesLocked(
@@ -402,6 +440,36 @@ internal sealed partial class SandboxTelemetryDatabase
                 """,
                 cursor);
 
+            List<TelemetryApiEvent> rawApiEvents = ReadApiEventsLocked(
+                $"""
+                SELECT sequence, timestamp_utc, api_id, category, api_name, module_name,
+                       arguments_summary, return_status, process_name, process_id, thread_id,
+                       process_start_key, caller_trust_tier, caller_module, flags, detail, source
+                FROM api_events
+                WHERE sequence > @cursor
+                ORDER BY sequence ASC
+                LIMIT {SnapshotMaxApiEvents};
+                """,
+                cursor);
+
+            List<TelemetrySecuritySignal> rawSignals = ReadSecuritySignalsLocked(
+                $"""
+                SELECT sequence, timestamp_utc, signal_code, category, severity, trust_level,
+                       score, summary, detail, process_name, process_id, process_start_key, source
+                FROM security_signals
+                ORDER BY sequence DESC
+                LIMIT {SummaryMaxSecuritySignals};
+                """);
+
+            List<TelemetryHealthMetric> rawHealth = ReadHealthMetricsLocked(
+                $"""
+                SELECT timestamp_utc, session_name, events_lost, rt_buffers_lost,
+                       ring_dropped, hook_ring_dropped, bulk_shedding_active, detail
+                FROM telemetry_health_metrics
+                ORDER BY id DESC
+                LIMIT {SummaryMaxHealthMetrics};
+                """);
+
             List<TelemetryArtifactRecord> rawOfflineArtifacts = ReadArtifactsLocked(
                 $"""
                 SELECT normalized_path, file_name, initial_action, first_sequence, latest_sequence,
@@ -416,9 +484,12 @@ internal sealed partial class SandboxTelemetryDatabase
 
             int remainingJsonBytes = SnapshotMaxJsonBytes;
             List<TelemetryProcessRecord> processes = ApplySnapshotJsonByteBudget(rawProcesses, ref remainingJsonBytes, EstimateProcessJsonBytes);
+            List<TelemetrySecuritySignal> securitySignals = ApplySnapshotJsonByteBudget(rawSignals, ref remainingJsonBytes, EstimateSecuritySignalJsonBytes);
+            List<TelemetryHealthMetric> healthMetrics = ApplySnapshotJsonByteBudget(rawHealth, ref remainingJsonBytes, EstimateHealthMetricJsonBytes);
             List<TelemetryFileEvent> files = ApplySnapshotJsonByteBudget(rawFiles, ref remainingJsonBytes, EstimateFileEventJsonBytes);
             List<TelemetryRegistryEvent> registry = ApplySnapshotJsonByteBudget(rawRegistry, ref remainingJsonBytes, EstimateRegistryEventJsonBytes);
             List<TelemetryNetworkEvent> network = ApplySnapshotJsonByteBudget(rawNetwork, ref remainingJsonBytes, EstimateNetworkEventJsonBytes);
+            List<TelemetryApiEvent> apiEvents = ApplySnapshotJsonByteBudget(rawApiEvents, ref remainingJsonBytes, EstimateApiEventJsonBytes);
             List<TelemetryArtifactRecord> offlineArtifacts = ApplySnapshotJsonByteBudget(rawOfflineArtifacts, ref remainingJsonBytes, EstimateArtifactJsonBytes);
 
             var allProcessPaths = new List<string?>(processes.Count);
@@ -441,18 +512,21 @@ internal sealed partial class SandboxTelemetryDatabase
                 SandboxName: effectiveName,
                 IsRunning: isRunning,
                 CanOfflineScan: canOfflineScan,
-                HasOfflineScan: _hasOfflineScan,
-                LastOfflineScanUtc: _lastOfflineScanUtc,
+                HasOfflineScan: HasOfflineScanSnapshot,
+                LastOfflineScanUtc: LastOfflineScanUtcSnapshot,
                 Processes: processes,
                 Files: files,
                 Registry: registry,
                 Network: network,
-                LastSequence: _globalSequence,
+                LastSequence: CurrentGlobalSequence,
                 OfflineArtifacts: offlineArtifacts,
                 ProcessIconsBase64: icons,
                 DatabaseSizeBytes: dbSizeBytes,
                 IsMonitoringEnabled: isMonitoringEnabled,
-                AgentHealth: agentHealth);
+                AgentHealth: agentHealth,
+                ApiEvents: apiEvents,
+                SecuritySignals: securitySignals,
+                HealthMetrics: healthMetrics);
         }
     }
 
@@ -461,12 +535,12 @@ internal sealed partial class SandboxTelemetryDatabase
     public List<string> GetExtractableArtifactPaths(int maxCount = DefaultMaxExtractableArtifactPaths)
     {
         int effectiveLimit = Math.Clamp(maxCount, 1, 10_000);
-        lock (_syncLock)
+        lock (_readLock)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
 
             var paths = new List<string>();
-            using SqliteCommand cmd = _connection.CreateCommand();
+            using SqliteCommand cmd = _readConnection.CreateCommand();
             cmd.CommandText = """
                 SELECT normalized_path
                 FROM artifacts
@@ -776,7 +850,7 @@ internal sealed partial class SandboxTelemetryDatabase
                 PageSize: pageSize,
                 TotalCount: totalCount,
                 TotalPages: totalPages,
-                LastSequence: _globalSequence,
+                LastSequence: CurrentGlobalSequence,
                 LocatedRowIndexOnPage: locatedRowIndex,
                 Processes: pagedProcesses,
                 ProcessDepths: pagedDepths,
@@ -794,6 +868,18 @@ internal sealed partial class SandboxTelemetryDatabase
         else if (string.Equals(filterKey, "Exited", StringComparison.OrdinalIgnoreCase))
         {
             conditions.Add("is_alive = 0");
+        }
+        else if (string.Equals(filterKey, "WithSignals", StringComparison.OrdinalIgnoreCase))
+        {
+            conditions.Add("""
+                EXISTS (
+                    SELECT 1 FROM security_signals s
+                    WHERE s.severity > 0
+                      AND UPPER(COALESCE(s.signal_code, '')) <> 'GOTLSCAPTURED'
+                      AND ((processes.process_start_key > 0 AND s.process_start_key = processes.process_start_key)
+                           OR ((processes.process_start_key = 0 OR s.process_start_key = 0) AND s.process_id = processes.process_id))
+                )
+                """);
         }
 
         if (!string.IsNullOrEmpty(searchText))
@@ -891,7 +977,7 @@ internal sealed partial class SandboxTelemetryDatabase
             PageSize: pageSize,
             TotalCount: sqlTotalCount,
             TotalPages: sqlTotalPages,
-            LastSequence: _globalSequence,
+            LastSequence: CurrentGlobalSequence,
             LocatedRowIndexOnPage: sqlLocatedRowIndex,
             Processes: boundedRows,
             ProcessDepths: depths,
@@ -1007,7 +1093,7 @@ internal sealed partial class SandboxTelemetryDatabase
             PageSize: pageSize,
             TotalCount: totalCount,
             TotalPages: totalPages,
-            LastSequence: _globalSequence,
+            LastSequence: CurrentGlobalSequence,
             LocatedRowIndexOnPage: locatedRowIndex,
             Artifacts: rows,
             ProcessImagePathsByPid: pidPaths,
@@ -1141,7 +1227,7 @@ internal sealed partial class SandboxTelemetryDatabase
             PageSize: pageSize,
             TotalCount: totalCount,
             TotalPages: totalPages,
-            LastSequence: _globalSequence,
+            LastSequence: CurrentGlobalSequence,
             LocatedRowIndexOnPage: locatedRowIndex,
             Files: rows,
             ProcessImagePathsByPid: pidPaths,
@@ -1263,7 +1349,7 @@ internal sealed partial class SandboxTelemetryDatabase
             PageSize: pageSize,
             TotalCount: totalCount,
             TotalPages: totalPages,
-            LastSequence: _globalSequence,
+            LastSequence: CurrentGlobalSequence,
             LocatedRowIndexOnPage: locatedRowIndex,
             Registry: rows,
             ProcessImagePathsByPid: pidPaths,
@@ -1385,11 +1471,155 @@ internal sealed partial class SandboxTelemetryDatabase
             PageSize: pageSize,
             TotalCount: totalCount,
             TotalPages: totalPages,
-            LastSequence: _globalSequence,
+            LastSequence: CurrentGlobalSequence,
             LocatedRowIndexOnPage: locatedRowIndex,
             Network: rows,
             ProcessImagePathsByPid: pidPaths,
             ProcessIconsBase64: icons);
+    }
+
+    private TelemetryPageResponse QueryApiPageLocked(
+        int requestedPage,
+        int pageSize,
+        string searchText,
+        string filterKey,
+        string? sortColumn,
+        bool sortDescending,
+        string? locateItemKey,
+        bool includeIcons,
+        TelemetryFilterGroup? filterGroup)
+    {
+        var conditions = new List<string>(3);
+        var parameters = new List<SqliteParameter>(4);
+
+        if (!string.Equals(filterKey, "All", StringComparison.OrdinalIgnoreCase))
+        {
+            if (string.Equals(filterKey, "UntrustedCaller", StringComparison.OrdinalIgnoreCase))
+            {
+                conditions.Add("caller_trust_tier >= 2");
+            }
+            else if (string.Equals(filterKey, "Flagged", StringComparison.OrdinalIgnoreCase))
+            {
+                conditions.Add(TelemetryFilterSqlBuilder.ApiFlaggedSqlPredicate);
+            }
+            else if (filterKey.StartsWith("Flagged:", StringComparison.OrdinalIgnoreCase))
+            {
+                conditions.Add(TelemetryFilterSqlBuilder.ApiFlaggedSqlPredicate);
+                string categoryPart = filterKey["Flagged:".Length..].Trim();
+                if (!string.IsNullOrEmpty(categoryPart)
+                    && !string.Equals(categoryPart, "All", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (TelemetryFilterSqlBuilder.TryBuildCanonicalApiCategoryPredicate(categoryPart, out string combinedCat))
+                    {
+                        conditions.Add(combinedCat);
+                    }
+                    else
+                    {
+                        conditions.Add("category = @filterCat COLLATE NOCASE");
+                        parameters.Add(new SqliteParameter("@filterCat", categoryPart));
+                    }
+                }
+            }
+            else if (TelemetryFilterSqlBuilder.TryBuildCanonicalApiCategoryPredicate(filterKey, out string canonicalPredicate))
+            {
+                conditions.Add(canonicalPredicate);
+            }
+            else
+            {
+                conditions.Add("category = @filterCat COLLATE NOCASE");
+                parameters.Add(new SqliteParameter("@filterCat", filterKey));
+            }
+        }
+
+        if (!string.IsNullOrEmpty(searchText))
+        {
+            string pattern = BuildLikePattern(searchText);
+            conditions.Add("""
+                (api_name LIKE @search ESCAPE '\' COLLATE NOCASE
+                 OR category LIKE @search ESCAPE '\' COLLATE NOCASE
+                 OR (module_name IS NOT NULL AND module_name LIKE @search ESCAPE '\' COLLATE NOCASE)
+                 OR (arguments_summary IS NOT NULL AND arguments_summary LIKE @search ESCAPE '\' COLLATE NOCASE)
+                 OR (return_status IS NOT NULL AND return_status LIKE @search ESCAPE '\' COLLATE NOCASE)
+                 OR (caller_module IS NOT NULL AND caller_module LIKE @search ESCAPE '\' COLLATE NOCASE)
+                 OR (detail IS NOT NULL AND detail LIKE @search ESCAPE '\' COLLATE NOCASE)
+                 OR (process_name IS NOT NULL AND process_name LIKE @search ESCAPE '\' COLLATE NOCASE)
+                 OR (process_id > 0 AND CAST(process_id AS TEXT) LIKE @search ESCAPE '\'))
+                """);
+            parameters.Add(new SqliteParameter("@search", pattern));
+        }
+
+        if (TelemetryFilterSqlBuilder.TryBuildWhereFragment(
+            TelemetryPageTab.Api,
+            filterGroup,
+            parameters,
+            out string filterGroupFragment))
+        {
+            conditions.Add(filterGroupFragment);
+        }
+
+        string whereClause = conditions.Count > 0 ? "WHERE " + string.Join(" AND ", conditions) : string.Empty;
+        string orderByClause = BuildApiOrderByClause(sortColumn, sortDescending);
+
+        int totalCount = ExecuteCountWithParametersLocked($"SELECT COUNT(*) FROM api_events {whereClause};", parameters);
+        int totalPages = Math.Max(1, (totalCount + pageSize - 1) / pageSize);
+        int effectivePage = Math.Clamp(requestedPage, 1, totalPages);
+        int? locatedRowIndex = null;
+
+        long? locateSeq = TryParseLocateLong(locateItemKey, "api:");
+        if (totalCount > 0 && locateSeq.HasValue)
+        {
+            long? index = LocateRowIndexLocked(
+                $"SELECT sequence, (ROW_NUMBER() OVER (ORDER BY {orderByClause}) - 1) AS idx FROM api_events {whereClause}",
+                "sequence = @locateKey",
+                parameters,
+                "@locateKey",
+                locateSeq.Value);
+            if (index.HasValue)
+            {
+                effectivePage = (int)(index.Value / pageSize) + 1;
+                locatedRowIndex = (int)(index.Value % pageSize);
+            }
+        }
+
+        int offset = (effectivePage - 1) * pageSize;
+        List<TelemetryApiEvent> rows = ReadApiEventsLocked(
+            $"""
+            SELECT sequence, timestamp_utc, api_id, category, api_name, module_name,
+                   arguments_summary, return_status, process_name, process_id, thread_id,
+                   process_start_key, caller_trust_tier, caller_module, flags, detail, source
+            FROM api_events
+            {whereClause}
+            ORDER BY {orderByClause}
+            LIMIT @limit OFFSET @offset;
+            """,
+            parameters,
+            pageSize,
+            offset);
+
+        var pids = new HashSet<int>();
+        for (int i = 0; i < rows.Count; i++)
+        {
+            if (rows[i].ProcessId > 0)
+            {
+                pids.Add(rows[i].ProcessId);
+            }
+        }
+
+        Dictionary<int, string> pidPaths = QueryProcessImagePathsByPidLocked(pids);
+        Dictionary<string, string>? icons = includeIcons ? QueryIconsForPathsLocked(pidPaths.Values) : null;
+
+        return new TelemetryPageResponse(
+            SandboxId: SandboxId,
+            Tab: TelemetryPageTab.Api,
+            Page: effectivePage,
+            PageSize: pageSize,
+            TotalCount: totalCount,
+            TotalPages: totalPages,
+            LastSequence: CurrentGlobalSequence,
+            LocatedRowIndexOnPage: locatedRowIndex,
+            ProcessImagePathsByPid: pidPaths,
+            ProcessIconsBase64: icons,
+            ApiEvents: rows);
     }
 
     private long? LocateProcessRowIndexLocked(
@@ -1437,6 +1667,14 @@ internal sealed partial class SandboxTelemetryDatabase
         return null;
     }
 
+    private long ExecuteReadScalarLongLocked(string sql)
+    {
+        using SqliteCommand cmd = _readConnection.CreateCommand();
+        cmd.CommandText = sql;
+        object? scalar = cmd.ExecuteScalar();
+        return scalar is null or DBNull ? 0L : Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+    }
+
     private long? LocateRowIndexLocked(
         string rankedSubquerySql,
         string matchPredicateSql,
@@ -1444,7 +1682,7 @@ internal sealed partial class SandboxTelemetryDatabase
         string locateParameterName,
         object locateParameterValue)
     {
-        using SqliteCommand cmd = _connection.CreateCommand();
+        using SqliteCommand cmd = _readConnection.CreateCommand();
         cmd.CommandText = $"SELECT idx FROM ({rankedSubquerySql}) WHERE {matchPredicateSql} LIMIT 1;";
         AddClonedParameters(cmd, baseParameters);
         cmd.Parameters.AddWithValue(locateParameterName, locateParameterValue);
@@ -1457,7 +1695,7 @@ internal sealed partial class SandboxTelemetryDatabase
 
     private int ExecuteCountWithParametersLocked(string sql, List<SqliteParameter> parameters)
     {
-        using SqliteCommand cmd = _connection.CreateCommand();
+        using SqliteCommand cmd = _readConnection.CreateCommand();
         cmd.CommandText = sql;
         AddClonedParameters(cmd, parameters);
         object? scalar = cmd.ExecuteScalar();
@@ -1486,7 +1724,7 @@ internal sealed partial class SandboxTelemetryDatabase
         for (int start = 0; start < distinct.Count; start += ChunkSize)
         {
             int count = Math.Min(ChunkSize, distinct.Count - start);
-            using SqliteCommand cmd = _connection.CreateCommand();
+            using SqliteCommand cmd = _readConnection.CreateCommand();
             var inClause = new StringBuilder(count * 5);
 
             for (int i = 0; i < count; i++)
@@ -1559,7 +1797,7 @@ internal sealed partial class SandboxTelemetryDatabase
         for (int start = 0; start < requested.Count && totalBase64Chars < effectiveMaxBytes; start += ChunkSize)
         {
             int count = Math.Min(ChunkSize, requested.Count - start);
-            using SqliteCommand cmd = _connection.CreateCommand();
+            using SqliteCommand cmd = _readConnection.CreateCommand();
             var inClause = new StringBuilder(count * 5);
 
             for (int i = 0; i < count; i++)
@@ -1627,7 +1865,7 @@ internal sealed partial class SandboxTelemetryDatabase
             return result;
         }
 
-        using SqliteCommand cmd = _connection.CreateCommand();
+        using SqliteCommand cmd = _readConnection.CreateCommand();
         cmd.CommandText = string.Create(
             CultureInfo.InvariantCulture,
             $"SELECT image_path, icon_png FROM process_icons LIMIT {MaxProcessIconRows};");
@@ -1680,7 +1918,7 @@ internal sealed partial class SandboxTelemetryDatabase
         int? offset = null)
     {
         var results = new List<TelemetryProcessRecord>();
-        using SqliteCommand cmd = _connection.CreateCommand();
+        using SqliteCommand cmd = _readConnection.CreateCommand();
         cmd.CommandText = sql;
         if (parameters is not null)
         {
@@ -1728,7 +1966,7 @@ internal sealed partial class SandboxTelemetryDatabase
         int? offset = null)
     {
         var results = new List<TelemetryArtifactRecord>();
-        using SqliteCommand cmd = _connection.CreateCommand();
+        using SqliteCommand cmd = _readConnection.CreateCommand();
         cmd.CommandText = sql;
         if (parameters is not null)
         {
@@ -1780,7 +2018,7 @@ internal sealed partial class SandboxTelemetryDatabase
         int? offset)
     {
         var results = new List<TelemetryFileEvent>();
-        using SqliteCommand cmd = _connection.CreateCommand();
+        using SqliteCommand cmd = _readConnection.CreateCommand();
         cmd.CommandText = sql;
         if (parameters is not null)
         {
@@ -1833,7 +2071,7 @@ internal sealed partial class SandboxTelemetryDatabase
         int? offset)
     {
         var results = new List<TelemetryRegistryEvent>();
-        using SqliteCommand cmd = _connection.CreateCommand();
+        using SqliteCommand cmd = _readConnection.CreateCommand();
         cmd.CommandText = sql;
         if (parameters is not null)
         {
@@ -1886,7 +2124,7 @@ internal sealed partial class SandboxTelemetryDatabase
         int? offset)
     {
         var results = new List<TelemetryNetworkEvent>();
-        using SqliteCommand cmd = _connection.CreateCommand();
+        using SqliteCommand cmd = _readConnection.CreateCommand();
         cmd.CommandText = sql;
         if (parameters is not null)
         {
@@ -1918,6 +2156,117 @@ internal sealed partial class SandboxTelemetryDatabase
                 IsBlocked: reader.GetInt32(8) != 0,
                 BytesSent: reader.GetInt64(9),
                 Source: (TelemetrySource)reader.GetInt32(10)));
+        }
+
+        return results;
+    }
+
+    private List<TelemetryApiEvent> ReadApiEventsLocked(
+        string sql,
+        long? cursor = null)
+    {
+        List<SqliteParameter>? parameters = cursor.HasValue
+            ? [new SqliteParameter("@cursor", cursor.Value)]
+            : null;
+        return ReadApiEventsLocked(sql, parameters, limit: null, offset: null);
+    }
+
+    private List<TelemetryApiEvent> ReadApiEventsLocked(
+        string sql,
+        List<SqliteParameter>? parameters,
+        int? limit,
+        int? offset)
+    {
+        var results = new List<TelemetryApiEvent>();
+        using SqliteCommand cmd = _readConnection.CreateCommand();
+        cmd.CommandText = sql;
+        if (parameters is not null)
+        {
+            AddClonedParameters(cmd, parameters);
+        }
+
+        if (limit.HasValue)
+        {
+            cmd.Parameters.AddWithValue("@limit", limit.Value);
+        }
+
+        if (offset.HasValue)
+        {
+            cmd.Parameters.AddWithValue("@offset", offset.Value);
+        }
+
+        using SqliteDataReader reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            results.Add(new TelemetryApiEvent(
+                Sequence: reader.GetInt64(0),
+                TimestampUtc: ParseUtc(reader.GetString(1)),
+                ApiId: unchecked((uint)reader.GetInt64(2)),
+                Category: TruncateNonNull(reader.GetString(3), MaxCreationMethodChars),
+                ApiName: TruncateNonNull(reader.GetString(4), MaxImageNameChars),
+                ModuleName: reader.IsDBNull(5) ? null : TruncateNullable(reader.GetString(5), MaxImageNameChars),
+                ArgumentsSummary: reader.IsDBNull(6) ? null : TruncateNullable(reader.GetString(6), MaxApiSummaryChars),
+                ReturnStatus: reader.IsDBNull(7) ? null : TruncateNullable(reader.GetString(7), MaxCreationMethodChars),
+                ProcessName: reader.IsDBNull(8) ? null : TruncateNullable(reader.GetString(8), MaxImageNameChars),
+                ProcessId: reader.GetInt32(9),
+                ThreadId: reader.GetInt32(10),
+                ProcessStartKey: unchecked((ulong)reader.GetInt64(11)),
+                CallerTrustTier: unchecked((uint)reader.GetInt64(12)),
+                CallerModule: reader.IsDBNull(13) ? null : TruncateNullable(reader.GetString(13), MaxPathChars),
+                Flags: unchecked((uint)reader.GetInt64(14)),
+                Detail: reader.IsDBNull(15) ? null : TruncateNullable(reader.GetString(15), MaxApiSummaryChars),
+                Source: (TelemetrySource)reader.GetInt32(16)));
+        }
+
+        return results;
+    }
+
+    private List<TelemetrySecuritySignal> ReadSecuritySignalsLocked(string sql)
+    {
+        var results = new List<TelemetrySecuritySignal>();
+        using SqliteCommand cmd = _readConnection.CreateCommand();
+        cmd.CommandText = sql;
+
+        using SqliteDataReader reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            results.Add(new TelemetrySecuritySignal(
+                Sequence: reader.GetInt64(0),
+                TimestampUtc: ParseUtc(reader.GetString(1)),
+                SignalCode: TruncateNonNull(reader.GetString(2), MaxImageNameChars),
+                Category: TruncateNonNull(reader.GetString(3), MaxCreationMethodChars),
+                Severity: (TelemetrySignalSeverity)reader.GetInt32(4),
+                TrustLevel: (TelemetryTrustLevel)reader.GetInt32(5),
+                Score: reader.GetInt32(6),
+                Summary: TruncateNonNull(reader.GetString(7), MaxSignalSummaryChars),
+                Detail: reader.IsDBNull(8) ? null : TruncateNullable(reader.GetString(8), MaxApiSummaryChars),
+                ProcessName: reader.IsDBNull(9) ? null : TruncateNullable(reader.GetString(9), MaxImageNameChars),
+                ProcessId: reader.GetInt32(10),
+                ProcessStartKey: unchecked((ulong)reader.GetInt64(11)),
+                Source: (TelemetrySource)reader.GetInt32(12)));
+        }
+
+        return results;
+    }
+
+    private List<TelemetryHealthMetric> ReadHealthMetricsLocked(string sql)
+    {
+        var results = new List<TelemetryHealthMetric>();
+        using SqliteCommand cmd = _readConnection.CreateCommand();
+        cmd.CommandText = sql;
+
+        using SqliteDataReader reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            results.Add(new TelemetryHealthMetric(
+                TimestampUtc: ParseUtc(reader.GetString(0)),
+                SessionName: TruncateNonNull(reader.GetString(1), MaxImageNameChars),
+                EventsLost: reader.GetInt64(2),
+                RealTimeBuffersLost: reader.GetInt64(3),
+                RingDropped: reader.GetInt64(4),
+                HookRingDropped: reader.GetInt64(5),
+                BulkSheddingActive: reader.GetInt32(6) != 0,
+                Detail: reader.IsDBNull(7) ? null : TruncateNullable(reader.GetString(7), MaxSignalSummaryChars)));
         }
 
         return results;
@@ -2223,6 +2572,20 @@ internal sealed partial class SandboxTelemetryDatabase
         256 + EstimateJsonUtf8Bytes(a.ItemKey) + EstimateJsonUtf8Bytes(a.FileName)
             + EstimateJsonUtf8Bytes(a.NormalizedPath) + EstimateJsonUtf8Bytes(a.InitialAction)
             + EstimateJsonUtf8Bytes(a.Sha256) + EstimateJsonUtf8Bytes(a.ProcessName);
+
+    private static int EstimateApiEventJsonBytes(TelemetryApiEvent a) =>
+        256 + EstimateJsonUtf8Bytes(a.Category) + EstimateJsonUtf8Bytes(a.ApiName)
+            + EstimateJsonUtf8Bytes(a.ModuleName) + EstimateJsonUtf8Bytes(a.ArgumentsSummary)
+            + EstimateJsonUtf8Bytes(a.ReturnStatus) + EstimateJsonUtf8Bytes(a.ProcessName)
+            + EstimateJsonUtf8Bytes(a.CallerModule) + EstimateJsonUtf8Bytes(a.Detail);
+
+    private static int EstimateSecuritySignalJsonBytes(TelemetrySecuritySignal s) =>
+        256 + EstimateJsonUtf8Bytes(s.SignalCode) + EstimateJsonUtf8Bytes(s.Category)
+            + EstimateJsonUtf8Bytes(s.Summary) + EstimateJsonUtf8Bytes(s.Detail)
+            + EstimateJsonUtf8Bytes(s.ProcessName);
+
+    private static int EstimateHealthMetricJsonBytes(TelemetryHealthMetric h) =>
+        160 + EstimateJsonUtf8Bytes(h.SessionName) + EstimateJsonUtf8Bytes(h.Detail);
 
     private static int ResolveParentIndex(
         List<TelemetryProcessRecord> processes,
@@ -2563,6 +2926,31 @@ internal sealed partial class SandboxTelemetryDatabase
                 END COLLATE NOCASE {dir}, sequence {dir}
                 """,
             "STATUS" or "ISBLOCKED" => $"is_blocked {dir}, sequence {dir}",
+            _ => $"sequence {dir}",
+        };
+    }
+
+    private static string BuildApiOrderByClause(string? sortColumn, bool descending)
+    {
+        string dir = descending ? "DESC" : "ASC";
+        return (sortColumn?.ToUpperInvariant() ?? string.Empty) switch
+        {
+            "TIMESTAMP" or "TIMESTAMPUTC" or "TIME" => $"timestamp_utc {dir}, sequence {dir}",
+            "CATEGORY" => $"category COLLATE NOCASE {dir}, sequence {dir}",
+            "API" or "APINAME" => $"api_name COLLATE NOCASE {dir}, sequence {dir}",
+            "ARGUMENTS" or "ARGUMENTSSUMMARY" => $"COALESCE(arguments_summary, '') COLLATE NOCASE {dir}, sequence {dir}",
+            "MODULE" or "MODULENAME" => $"COALESCE(module_name, '') COLLATE NOCASE {dir}, sequence {dir}",
+            "RESULT" or "RETURNSTATUS" => $"COALESCE(return_status, '') COLLATE NOCASE {dir}, sequence {dir}",
+            "CALLER" or "CALLERMODULE" => $"COALESCE(caller_module, '') COLLATE NOCASE {dir}, sequence {dir}",
+            "TRUST_TIER" or "TRUSTTIER" or "CALLERTRUSTTIER" => $"caller_trust_tier {dir}, sequence {dir}",
+            "PROCESS" => $"""
+                CASE
+                    WHEN process_name IS NOT NULL AND length(trim(process_name)) > 0 THEN
+                        CASE WHEN process_id > 0 THEN process_name || ' (' || CAST(process_id AS TEXT) || ')' ELSE process_name END
+                    WHEN process_id > 0 THEN 'PID ' || CAST(process_id AS TEXT)
+                    ELSE '—'
+                END COLLATE NOCASE {dir}, sequence {dir}
+                """,
             _ => $"sequence {dir}",
         };
     }

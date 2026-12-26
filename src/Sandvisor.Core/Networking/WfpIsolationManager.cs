@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
@@ -111,9 +112,21 @@ public sealed partial class WfpIsolationManager : IDisposable
 
     private const uint FwpDataTypeUint8 = 1;
     private const uint FwpDataTypeUint16 = 2;
+    private const uint FwpDataTypeUint32 = 3;
     private const uint FwpDataTypeByteBlob = 12;
     private const uint FwpDataTypeV4AddrMask = 0x100;
     private const uint FwpDataTypeRange = 0x102;
+
+    private const uint FwpmEngineOptionCollectNetEvents = 0;
+    private const uint FwpmNetEventTypeClassifyDrop = 3;
+    private const uint FwpIpVersionV4 = 0;
+    private const uint FwpIpVersionV6 = 1;
+    private const uint FwpmNetEventFlagIpProtocolSet = 0x0000_0001;
+    private const uint FwpmNetEventFlagLocalAddrSet = 0x0000_0002;
+    private const uint FwpmNetEventFlagRemoteAddrSet = 0x0000_0004;
+    private const uint FwpmNetEventFlagLocalPortSet = 0x0000_0008;
+    private const uint FwpmNetEventFlagRemotePortSet = 0x0000_0010;
+    private const uint FwpmNetEventFlagIpVersionSet = 0x0000_0100;
 
     private const uint FwpMatchEqual = 0;
     private const uint FwpMatchRange = 5;
@@ -164,9 +177,14 @@ public sealed partial class WfpIsolationManager : IDisposable
     ];
 
     private readonly Lock _sync = new();
+    private readonly Lock _auditLock = new();
     private readonly Guid _subLayerKey;
     private readonly Dictionary<Guid, List<ulong>> _endpointFilters = [];
+    private readonly ConcurrentDictionary<ulong, TrackedWfpFilter> _filterToEndpoint = new();
     private SafeWfpEngineHandle? _engineHandle;
+    private nint _netEventSubscriptionHandle;
+    private GCHandle _netEventCallbackContext;
+    private Action<Guid, TelemetryNetworkEvent>? _onNetEventBlockedPacket;
     private bool _disposed;
 
     public WfpIsolationManager(Guid? subLayerKey = null)
@@ -194,6 +212,7 @@ public sealed partial class WfpIsolationManager : IDisposable
             SafeWfpEngineHandle engine = EnsureEngineAndSubLayerLocked();
             int removed = DeleteAllSubLayerFiltersLocked(engine.DangerousGetHandle());
             _endpointFilters.Clear();
+            _filterToEndpoint.Clear();
             return removed;
         }
     }
@@ -294,6 +313,7 @@ public sealed partial class WfpIsolationManager : IDisposable
                 }
 
                 var newFilterIds = new List<ulong>(32);
+                var hostInboundFilterIds = new HashSet<ulong>();
 
                 // Primary Layer (Hyper-V vSwitch Ingress): enforces pre-NAT 5-tuple IPv4 isolation and
                 // Layer-2 IPv6 hard-drop directly at the per-sandbox vSwitch before WinNAT/SharedAccess SNAT.
@@ -486,6 +506,7 @@ public sealed partial class WfpIsolationManager : IDisposable
                 }
 
                 // Layer A (Defense-in-Depth): FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4 + FWPM_LAYER_INBOUND_TRANSPORT_V4 (sandbox -> host).
+                int layerAStartIndex = newFilterIds.Count;
                 foreach (Guid inboundLayer in s_hostInboundLayers)
                 {
                     // Weight 15: Permit gateway DNS (UDP 53 and TCP 53) and DHCP (UDP 67 to gateway or broadcast only).
@@ -602,6 +623,14 @@ public sealed partial class WfpIsolationManager : IDisposable
                             localPortRange: null));
                 }
 
+                for (int i = layerAStartIndex; i < newFilterIds.Count; i++)
+                {
+                    if (newFilterIds[i] != 0)
+                    {
+                        hostInboundFilterIds.Add(newFilterIds[i]);
+                    }
+                }
+
                 // Layer B (Defense-in-Depth): FWPM_LAYER_IPFORWARD_V4 (sandbox -> private LAN & peer sandbox subnets).
                 // Weight 12: Permit StandardNat whitelist IP destinations on the forwarding path.
                 var permittedForwardTargets = new HashSet<Ipv4Cidr>();
@@ -643,6 +672,7 @@ public sealed partial class WfpIsolationManager : IDisposable
 
                 // Layer C (Defense-in-Depth): FWPM_LAYER_INBOUND_IPPACKET_V4 (pre-NAT L3 drop for guest -> host LAN IPs).
                 // Gateway DNS/DHCP (gatewayHost) is deliberately excluded so guest DHCP/DNS is never interrupted.
+                int layerCStartIndex = newFilterIds.Count;
                 foreach (Ipv4Cidr permittedTarget in permittedForwardTargets)
                 {
                     if (permittedTarget.PrefixLength > 0)
@@ -684,9 +714,35 @@ public sealed partial class WfpIsolationManager : IDisposable
                     }
                 }
 
+                for (int i = layerCStartIndex; i < newFilterIds.Count; i++)
+                {
+                    if (newFilterIds[i] != 0)
+                    {
+                        hostInboundFilterIds.Add(newFilterIds[i]);
+                    }
+                }
+
                 ThrowIfWfpError(nameof(NativeMethods.FwpmTransactionCommit0), NativeMethods.FwpmTransactionCommit0(rawHandle));
                 committed = true;
+                if (_endpointFilters.TryGetValue(endpointId, out List<ulong>? replacedFilterIds))
+                {
+                    for (int i = 0; i < replacedFilterIds.Count; i++)
+                    {
+                        _filterToEndpoint.TryRemove(replacedFilterIds[i], out _);
+                    }
+                }
+
                 _endpointFilters[endpointId] = newFilterIds;
+                for (int i = 0; i < newFilterIds.Count; i++)
+                {
+                    ulong filterId = newFilterIds[i];
+                    if (filterId != 0)
+                    {
+                        _filterToEndpoint[filterId] = new TrackedWfpFilter(
+                            endpointId,
+                            hostInboundFilterIds.Contains(filterId));
+                    }
+                }
             }
             finally
             {
@@ -738,6 +794,11 @@ public sealed partial class WfpIsolationManager : IDisposable
 
                 ThrowIfWfpError(nameof(NativeMethods.FwpmTransactionCommit0), NativeMethods.FwpmTransactionCommit0(rawHandle));
                 committed = true;
+                for (int i = 0; i < filterIds.Count; i++)
+                {
+                    _filterToEndpoint.TryRemove(filterIds[i], out _);
+                }
+
                 _endpointFilters.Remove(endpointId);
             }
             finally
@@ -798,8 +859,336 @@ public sealed partial class WfpIsolationManager : IDisposable
         }
     }
 
+    /// <summary>
+    /// Starts a best-effort kernel WFP dropped-packet event subscription mapped back to Sandvisor
+    /// sandbox endpoints via active filter IDs. Silently returns <see langword="false"/> when
+    /// running non-elevated, when BFE is unavailable, or when the OS does not expose the API.
+    /// </summary>
+    public unsafe bool TryStartNetEventAudit(Action<Guid, TelemetryNetworkEvent> onBlockedPacket)
+    {
+        ArgumentNullException.ThrowIfNull(onBlockedPacket);
+
+        bool cleanupAfterDispose = false;
+        try
+        {
+            lock (_auditLock)
+            {
+                SafeWfpEngineHandle? engine = null;
+                bool addedRef = false;
+                try
+                {
+                    lock (_sync)
+                    {
+                        if (_disposed)
+                        {
+                            return false;
+                        }
+
+                        if (_netEventSubscriptionHandle != nint.Zero)
+                        {
+                            Volatile.Write(ref _onNetEventBlockedPacket, onBlockedPacket);
+                            return true;
+                        }
+
+                        engine = EnsureEngineAndSubLayerLocked();
+                        engine.DangerousAddRef(ref addedRef);
+                    }
+
+                    nint rawEngine = engine.DangerousGetHandle();
+                    FwpValue0 enableCollect = new()
+                    {
+                        Type = FwpDataTypeUint32,
+                        Value = new FwpValueUnion { Uint32 = 1 },
+                    };
+
+                    uint optionStatus = NativeMethods.FwpmEngineSetOption0(
+                        rawEngine,
+                        FwpmEngineOptionCollectNetEvents,
+                        &enableCollect);
+                    if (optionStatus != ErrorSuccess || Volatile.Read(ref _disposed))
+                    {
+                        return false;
+                    }
+
+                    Volatile.Write(ref _onNetEventBlockedPacket, onBlockedPacket);
+                    GCHandle contextHandle = GCHandle.Alloc(this, GCHandleType.Normal);
+                    bool subscribed = false;
+                    try
+                    {
+                        var subscription = new FwpmNetEventSubscription0
+                        {
+                            EnumTemplate = nint.Zero,
+                            Flags = 0,
+                            SessionKey = Guid.Empty,
+                        };
+
+                        delegate* unmanaged[Stdcall]<nint, FwpmNetEvent5*, void> callback = &OnWfpNetEventNative;
+                        uint subStatus = NativeMethods.FwpmNetEventSubscribe4(
+                            rawEngine,
+                            &subscription,
+                            callback,
+                            GCHandle.ToIntPtr(contextHandle),
+                            out nint eventsHandle);
+                        if (subStatus != ErrorSuccess || eventsHandle == nint.Zero)
+                        {
+                            return false;
+                        }
+
+                        _netEventCallbackContext = contextHandle;
+                        _netEventSubscriptionHandle = eventsHandle;
+                        subscribed = true;
+
+                        if (Volatile.Read(ref _disposed))
+                        {
+                            // Dispose() began while FwpmNetEventSubscribe4 was in flight. Unsubscribe
+                            // outside _auditLock immediately below so neither eventsHandle nor GCHandle leaks.
+                            cleanupAfterDispose = true;
+                            return false;
+                        }
+
+                        return true;
+                    }
+                    finally
+                    {
+                        if (!subscribed)
+                        {
+                            Volatile.Write(ref _onNetEventBlockedPacket, null);
+                            if (contextHandle.IsAllocated)
+                            {
+                                contextHandle.Free();
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex) when (ex is WfpOperationException
+                    or DllNotFoundException
+                    or EntryPointNotFoundException
+                    or BadImageFormatException
+                    or UnauthorizedAccessException
+                    or ObjectDisposedException)
+                {
+                    Volatile.Write(ref _onNetEventBlockedPacket, null);
+                    return false;
+                }
+                finally
+                {
+                    if (addedRef && engine is not null)
+                    {
+                        engine.DangerousRelease();
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (cleanupAfterDispose)
+            {
+                StopNetEventAudit();
+            }
+        }
+    }
+
+    public void StopNetEventAudit()
+    {
+        nint eventsHandle;
+        GCHandle contextHandle;
+        SafeWfpEngineHandle? engine = null;
+        bool addedRef = false;
+
+        lock (_auditLock)
+        {
+            eventsHandle = _netEventSubscriptionHandle;
+            _netEventSubscriptionHandle = nint.Zero;
+            contextHandle = _netEventCallbackContext;
+            _netEventCallbackContext = default;
+            Volatile.Write(ref _onNetEventBlockedPacket, null);
+
+            if (eventsHandle != nint.Zero)
+            {
+                lock (_sync)
+                {
+                    if (_engineHandle is { IsInvalid: false, IsClosed: false })
+                    {
+                        engine = _engineHandle;
+                        try
+                        {
+                            engine.DangerousAddRef(ref addedRef);
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                            addedRef = false;
+                            engine = null;
+                        }
+                    }
+                }
+            }
+        }
+
+        try
+        {
+            if (eventsHandle != nint.Zero && addedRef && engine is not null)
+            {
+                try
+                {
+                    // Unsubscribe outside _sync and _auditLock so in-flight WFP callback threads can drain without deadlock.
+                    _ = NativeMethods.FwpmNetEventUnsubscribe0(engine.DangerousGetHandle(), eventsHandle);
+                }
+                catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+                {
+                    // Ignore if fwpuclnt is unavailable during teardown.
+                }
+            }
+        }
+        finally
+        {
+            if (addedRef && engine is not null)
+            {
+                engine.DangerousRelease();
+            }
+
+            if (contextHandle.IsAllocated)
+            {
+                contextHandle.Free();
+            }
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static unsafe void OnWfpNetEventNative(nint context, FwpmNetEvent5* netEvent)
+    {
+        if (context == nint.Zero || netEvent is null)
+        {
+            return;
+        }
+
+        try
+        {
+            if (netEvent->Type != FwpmNetEventTypeClassifyDrop || netEvent->EventData == nint.Zero)
+            {
+                return;
+            }
+
+            if (GCHandle.FromIntPtr(context).Target is not WfpIsolationManager manager)
+            {
+                return;
+            }
+
+            Action<Guid, TelemetryNetworkEvent>? callback = Volatile.Read(ref manager._onNetEventBlockedPacket);
+            if (callback is null)
+            {
+                return;
+            }
+
+            var classifyDrop = (FwpmNetEventClassifyDrop2*)netEvent->EventData;
+            ulong filterId = classifyDrop->FilterId;
+            if (filterId == 0 || !manager._filterToEndpoint.TryGetValue(filterId, out TrackedWfpFilter trackedFilter))
+            {
+                return;
+            }
+
+            FwpmNetEventHeader3* header = &netEvent->Header;
+            string blockedDestination;
+            ushort blockedPort;
+            if (trackedFilter.IsHostInboundLayer)
+            {
+                // Layer A/C (ALE_AUTH_RECV_ACCEPT_V4, INBOUND_TRANSPORT_V4, INBOUND_IPPACKET_V4):
+                // packets arrive from the sandbox toward the host, so LocalAddr/LocalPort identify
+                // the blocked host destination while RemoteAddr/RemotePort are the sandbox source.
+                blockedDestination = FormatNetEventAddress(header, useLocalAddress: true);
+                blockedPort = (header->Flags & FwpmNetEventFlagLocalPortSet) != 0
+                    ? header->LocalPort
+                    : (ushort)0;
+            }
+            else
+            {
+                blockedDestination = FormatNetEventAddress(header, useLocalAddress: false);
+                blockedPort = (header->Flags & FwpmNetEventFlagRemotePortSet) != 0
+                    ? header->RemotePort
+                    : (ushort)0;
+            }
+
+            string protocol = (header->Flags & FwpmNetEventFlagIpProtocolSet) != 0
+                ? FormatIpProtocol(header->IpProtocol)
+                : "IP";
+            DateTimeOffset timestampUtc = ParseFileTimeOrNow(header->TimeStamp);
+
+            var networkEvent = new TelemetryNetworkEvent(
+                Sequence: 0,
+                TimestampUtc: timestampUtc,
+                Protocol: protocol,
+                RemoteEndpoint: blockedDestination,
+                DomainName: null,
+                RemotePort: blockedPort,
+                ProcessName: null,
+                ProcessId: 0,
+                IsBlocked: true,
+                BytesSent: 0,
+                Source: TelemetrySource.HostNetwork);
+
+            callback(trackedFilter.EndpointId, networkEvent);
+        }
+        catch (Exception)
+        {
+            // Managed exceptions must never escape an UnmanagedCallersOnly WFP RPC callback.
+        }
+    }
+
+    private static unsafe string FormatNetEventAddress(FwpmNetEventHeader3* header, bool useLocalAddress)
+    {
+        uint requiredFlag = useLocalAddress
+            ? FwpmNetEventFlagLocalAddrSet
+            : FwpmNetEventFlagRemoteAddrSet;
+        if ((header->Flags & requiredFlag) == 0)
+        {
+            return "unknown";
+        }
+
+        FwpAddrUnion* address = useLocalAddress ? &header->LocalAddr : &header->RemoteAddr;
+        uint ipVersion = (header->Flags & FwpmNetEventFlagIpVersionSet) != 0
+            ? header->IpVersion
+            : FwpIpVersionV4;
+        if (ipVersion == FwpIpVersionV6)
+        {
+            var v6Span = new ReadOnlySpan<byte>(address->AddrV6, 16);
+            return new IPAddress(v6Span).ToString();
+        }
+
+        Span<byte> v4Bytes = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(v4Bytes, address->AddrV4);
+        return new IPAddress(v4Bytes).ToString();
+    }
+
+    private static string FormatIpProtocol(byte protocol) => protocol switch
+    {
+        ProtocolTcp => "TCP",
+        ProtocolUdp => "UDP",
+        ProtocolIcmpV4 => "ICMP",
+        58 => "ICMPv6",
+        _ => protocol.ToString(CultureInfo.InvariantCulture),
+    };
+
+    private static DateTimeOffset ParseFileTimeOrNow(FwpFileTime fileTime)
+    {
+        long ticks = ((long)fileTime.HighDateTime << 32) | fileTime.LowDateTime;
+        if (ticks <= 0)
+        {
+            return DateTimeOffset.UtcNow;
+        }
+
+        try
+        {
+            return DateTimeOffset.FromFileTime(ticks).ToUniversalTime();
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return DateTimeOffset.UtcNow;
+        }
+    }
+
     public unsafe void Dispose()
     {
+        // Mark _disposed = true under _sync BEFORE unsubscribing so concurrent TryStartNetEventAudit
+        // cannot register a new subscription or leak handles after Dispose() begins.
         lock (_sync)
         {
             if (_disposed)
@@ -807,8 +1196,13 @@ public sealed partial class WfpIsolationManager : IDisposable
                 return;
             }
 
-            _disposed = true;
+            Volatile.Write(ref _disposed, true);
+        }
 
+        StopNetEventAudit();
+
+        lock (_sync)
+        {
             if (_engineHandle is { IsInvalid: false })
             {
                 nint rawHandle = _engineHandle.DangerousGetHandle();
@@ -828,6 +1222,7 @@ public sealed partial class WfpIsolationManager : IDisposable
             }
 
             _endpointFilters.Clear();
+            _filterToEndpoint.Clear();
         }
     }
 
@@ -961,7 +1356,11 @@ public sealed partial class WfpIsolationManager : IDisposable
             || sizeof(FwpmSubLayer0) != 72
             || sizeof(FwpmAction0) != 20
             || sizeof(FwpmFilterCondition0) != 40
-            || sizeof(FwpmFilter0) != 200)
+            || sizeof(FwpmFilter0) != 200
+            || sizeof(FwpmNetEventSubscription0) != 32
+            || sizeof(FwpmNetEventHeader3) != 136
+            || sizeof(FwpmNetEventClassifyDrop2) != 56
+            || sizeof(FwpmNetEvent5) != 152)
         {
             throw new InvalidOperationException("WFP native structure sizes do not match the Windows x64 ABI.");
         }
@@ -975,6 +1374,14 @@ public sealed partial class WfpIsolationManager : IDisposable
         if (contextOffset != 152 || reservedOffset != 168 || filterIdOffset != 176 || effectiveWeightOffset != 184)
         {
             throw new InvalidOperationException("FWPM_FILTER0 field offsets do not match the Windows x64 ABI.");
+        }
+
+        FwpmNetEvent5 netEventSample = default;
+        nint netEventTypeOffset = Unsafe.ByteOffset(ref Unsafe.As<FwpmNetEvent5, byte>(ref netEventSample), ref Unsafe.As<uint, byte>(ref netEventSample.Type));
+        nint netEventDataOffset = Unsafe.ByteOffset(ref Unsafe.As<FwpmNetEvent5, byte>(ref netEventSample), ref Unsafe.As<nint, byte>(ref netEventSample.EventData));
+        if (netEventTypeOffset != 136 || netEventDataOffset != 144)
+        {
+            throw new InvalidOperationException("FWPM_NET_EVENT5 field offsets do not match the Windows x64 ABI.");
         }
     }
 
@@ -2428,6 +2835,8 @@ public sealed partial class WfpIsolationManager : IDisposable
 
     internal readonly record struct Ipv4Cidr(uint Address, uint Mask, int PrefixLength);
 
+    private readonly record struct TrackedWfpFilter(Guid EndpointId, bool IsHostInboundLayer);
+
     private readonly record struct PortRange(ushort Low, ushort High);
 
     private sealed record ParsedWhitelistEntry(
@@ -2570,6 +2979,75 @@ public sealed partial class WfpIsolationManager : IDisposable
         public FwpValue0 EffectiveWeight;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FwpFileTime
+    {
+        public uint LowDateTime;
+        public uint HighDateTime;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 16)]
+    private unsafe struct FwpAddrUnion
+    {
+        [FieldOffset(0)]
+        public uint AddrV4;
+
+        [FieldOffset(0)]
+        public fixed byte AddrV6[16];
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FwpmNetEventSubscription0
+    {
+        public nint EnumTemplate;
+        public uint Flags;
+        public Guid SessionKey;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FwpmNetEventHeader3
+    {
+        public FwpFileTime TimeStamp;
+        public uint Flags;
+        public uint IpVersion;
+        public byte IpProtocol;
+        public FwpAddrUnion LocalAddr;
+        public FwpAddrUnion RemoteAddr;
+        public ushort LocalPort;
+        public ushort RemotePort;
+        public uint ScopeId;
+        public FwpByteBlob AppId;
+        public nint UserId;
+        public uint AddressFamily;
+        public nint PackageSid;
+        public nint EnterpriseId;
+        public ulong PolicyFlags;
+        public FwpByteBlob EffectiveName;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FwpmNetEventClassifyDrop2
+    {
+        public ulong FilterId;
+        public ushort LayerId;
+        public uint ReauthReason;
+        public uint OriginalProfile;
+        public uint CurrentProfile;
+        public uint MsFwpDirection;
+        public int IsLoopback;
+        public FwpByteBlob VSwitchId;
+        public uint VSwitchSourcePort;
+        public uint VSwitchDestinationPort;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FwpmNetEvent5
+    {
+        public FwpmNetEventHeader3 Header;
+        public uint Type;
+        public nint EventData;
+    }
+
     private static partial class NativeMethods
     {
         private const string FwpuclntDll = "fwpuclnt.dll";
@@ -2584,6 +3062,25 @@ public sealed partial class WfpIsolationManager : IDisposable
 
         [LibraryImport(FwpuclntDll, EntryPoint = "FwpmEngineClose0")]
         internal static partial uint FwpmEngineClose0(nint engineHandle);
+
+        [LibraryImport(FwpuclntDll, EntryPoint = "FwpmEngineSetOption0")]
+        internal static unsafe partial uint FwpmEngineSetOption0(
+            nint engineHandle,
+            uint option,
+            FwpValue0* newValue);
+
+        [LibraryImport(FwpuclntDll, EntryPoint = "FwpmNetEventSubscribe4")]
+        internal static unsafe partial uint FwpmNetEventSubscribe4(
+            nint engineHandle,
+            FwpmNetEventSubscription0* subscription,
+            delegate* unmanaged[Stdcall]<nint, FwpmNetEvent5*, void> callback,
+            nint context,
+            out nint eventsHandle);
+
+        [LibraryImport(FwpuclntDll, EntryPoint = "FwpmNetEventUnsubscribe0")]
+        internal static partial uint FwpmNetEventUnsubscribe0(
+            nint engineHandle,
+            nint eventsHandle);
 
         [LibraryImport(FwpuclntDll, EntryPoint = "FwpmSubLayerAdd0")]
         internal static unsafe partial uint FwpmSubLayerAdd0(

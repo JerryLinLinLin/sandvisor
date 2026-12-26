@@ -1149,14 +1149,14 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 Assert.True(migratedChild.IsAlive);
             }
 
-            // Inspect migrated SQLite table directly to confirm schema_version='4' (v1->v2->v3->v4) and synthesized instance_key values.
+            // Inspect migrated SQLite table directly to confirm schema_version='5' (v1->v2->v3->v4->v5) and synthesized instance_key values.
             using (var verifyConn = new SqliteConnection(legacyConnBuilder.ToString()))
             {
                 verifyConn.Open();
                 using (SqliteCommand verCmd = verifyConn.CreateCommand())
                 {
                     verCmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                    Assert.Equal("4", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                    Assert.Equal("5", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
                 }
 
                 Dictionary<int, string> keysByPid = [];
@@ -1392,7 +1392,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 verifyConn.Open();
                 using SqliteCommand verCmd = verifyConn.CreateCommand();
                 verCmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                Assert.Equal("4", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                Assert.Equal("5", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
             }
 
             // 2. Run VhdxOfflineDiffer with the copied_in_files baseline:
@@ -3170,5 +3170,1109 @@ public sealed partial class BehaviorTelemetryEndToEndTests
         {
             _ = RegCloseKey(rootHandle);
         }
+    }
+
+    [Fact]
+    public void TelemetrySqliteV4ToV5MigrationPreservesRowsSetsUserVersionAndRefusesFutureV6()
+    {
+        string workspace = Path.Combine(Path.GetTempPath(), $"SandvisorTelemetryV4ToV5_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+        string v4DbPath = Path.Combine(workspace, "sbx-v4-legacy.db");
+        string v6DbPath = Path.Combine(workspace, "sbx-v6-future.db");
+        string v6UserVerOnlyDbPath = Path.Combine(workspace, "sbx-v6-userver-only.db");
+
+        try
+        {
+            SandboxTelemetryDatabase.EnsureSqliteInitialized();
+            DateTimeOffset seededTime = new(2026, 9, 1, 14, 30, 0, TimeSpan.Zero);
+            string seededIso = seededTime.ToString("O", CultureInfo.InvariantCulture);
+
+            // 1. Seed a genuine v4 SQLite telemetry database (processes, artifacts, file/registry/network events, copied_in_files).
+            var v4Builder = new SqliteConnectionStringBuilder
+            {
+                DataSource = v4DbPath,
+                Mode = SqliteOpenMode.ReadWriteCreate,
+                Pooling = false,
+            };
+
+            using (var seedConn = new SqliteConnection(v4Builder.ToString()))
+            {
+                seedConn.Open();
+                using SqliteCommand cmd = seedConn.CreateCommand();
+                cmd.CommandText = """
+                    PRAGMA user_version = 4;
+                    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+                    INSERT INTO meta (key, value) VALUES
+                        ('schema_version', '4'),
+                        ('sandbox_name', 'V4 Legacy Lab'),
+                        ('global_sequence', '10'),
+                        ('last_guest_sequence', '10');
+
+                    CREATE TABLE processes (
+                        instance_key TEXT PRIMARY KEY,
+                        process_id INTEGER NOT NULL,
+                        parent_process_id INTEGER NOT NULL,
+                        process_start_key INTEGER NOT NULL DEFAULT 0,
+                        parent_process_start_key INTEGER NOT NULL DEFAULT 0,
+                        creator_process_id INTEGER NOT NULL DEFAULT 0,
+                        creation_method TEXT,
+                        image_name TEXT NOT NULL,
+                        image_path TEXT,
+                        command_line TEXT,
+                        started_at_ticks INTEGER NOT NULL,
+                        exited_at_ticks INTEGER,
+                        exit_code INTEGER,
+                        is_alive INTEGER NOT NULL,
+                        is_tracked_root INTEGER NOT NULL,
+                        source INTEGER NOT NULL
+                    );
+                    INSERT INTO processes (
+                        instance_key, process_id, parent_process_id, process_start_key,
+                        image_name, image_path, command_line, started_at_ticks, is_alive, is_tracked_root, source)
+                    VALUES (
+                        'k:44001', 4400, 400, 44001,
+                        'legacy-v4.exe', 'C:\Apps\legacy-v4.exe', 'legacy-v4.exe --keep', @ticks, 0, 1, 0);
+
+                    CREATE TABLE artifacts (
+                        normalized_path TEXT PRIMARY KEY COLLATE NOCASE,
+                        file_name TEXT NOT NULL,
+                        initial_action TEXT NOT NULL,
+                        first_sequence INTEGER NOT NULL,
+                        latest_sequence INTEGER NOT NULL,
+                        last_write_utc TEXT NOT NULL,
+                        size_bytes INTEGER NOT NULL,
+                        sha256 TEXT,
+                        process_name TEXT,
+                        process_id INTEGER NOT NULL,
+                        can_extract INTEGER NOT NULL,
+                        source INTEGER NOT NULL,
+                        is_from_disk_scan INTEGER NOT NULL
+                    );
+                    INSERT INTO artifacts (
+                        normalized_path, file_name, initial_action, first_sequence, latest_sequence,
+                        last_write_utc, size_bytes, sha256, process_name, process_id, can_extract, source, is_from_disk_scan)
+                    VALUES (
+                        'C:\Users\admin\Desktop\v4-artifact.bin', 'v4-artifact.bin', 'Created', 1, 1,
+                        @ts, 2048, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                        'legacy-v4.exe', 4400, 1, 0, 0);
+
+                    CREATE TABLE file_events (
+                        sequence INTEGER PRIMARY KEY,
+                        timestamp_utc TEXT NOT NULL,
+                        action TEXT NOT NULL,
+                        path TEXT NOT NULL,
+                        process_name TEXT,
+                        process_id INTEGER NOT NULL,
+                        size_bytes INTEGER NOT NULL,
+                        sha256 TEXT,
+                        can_extract INTEGER NOT NULL,
+                        source INTEGER NOT NULL
+                    );
+                    INSERT INTO file_events (
+                        sequence, timestamp_utc, action, path, process_name, process_id, size_bytes, sha256, can_extract, source)
+                    VALUES (
+                        1, @ts, 'Created', 'C:\Users\admin\Desktop\v4-artifact.bin', 'legacy-v4.exe', 4400,
+                        2048, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1, 0);
+
+                    CREATE TABLE registry_events (
+                        sequence INTEGER PRIMARY KEY,
+                        timestamp_utc TEXT NOT NULL,
+                        action TEXT NOT NULL,
+                        key_path TEXT NOT NULL,
+                        value_name TEXT,
+                        value_data TEXT,
+                        process_name TEXT,
+                        process_id INTEGER NOT NULL,
+                        is_persistence INTEGER NOT NULL,
+                        source INTEGER NOT NULL
+                    );
+                    INSERT INTO registry_events (
+                        sequence, timestamp_utc, action, key_path, value_name, value_data,
+                        process_name, process_id, is_persistence, source)
+                    VALUES (
+                        2, @ts, 'SetValue', 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run',
+                        'V4Persist', 'C:\Apps\legacy-v4.exe', 'legacy-v4.exe', 4400, 1, 0);
+
+                    CREATE TABLE network_events (
+                        sequence INTEGER PRIMARY KEY,
+                        timestamp_utc TEXT NOT NULL,
+                        protocol TEXT NOT NULL,
+                        remote_endpoint TEXT NOT NULL,
+                        domain_name TEXT,
+                        remote_port INTEGER NOT NULL,
+                        process_name TEXT,
+                        process_id INTEGER NOT NULL,
+                        is_blocked INTEGER NOT NULL,
+                        bytes_sent INTEGER NOT NULL,
+                        source INTEGER NOT NULL
+                    );
+                    INSERT INTO network_events (
+                        sequence, timestamp_utc, protocol, remote_endpoint, domain_name, remote_port,
+                        process_name, process_id, is_blocked, bytes_sent, source)
+                    VALUES (
+                        3, @ts, 'TCP', '93.184.216.34', 'v4.example.test', 443, 'legacy-v4.exe', 4400, 0, 512, 0);
+
+                    CREATE TABLE copied_in_files (
+                        normalized_path TEXT PRIMARY KEY COLLATE NOCASE,
+                        size_bytes INTEGER NOT NULL,
+                        last_write_utc_ticks INTEGER NOT NULL,
+                        recorded_at_utc TEXT NOT NULL,
+                        sha256 TEXT
+                    );
+                    INSERT INTO copied_in_files (normalized_path, size_bytes, last_write_utc_ticks, recorded_at_utc, sha256)
+                    VALUES (
+                        'C:\Users\admin\Desktop\copied-v4.txt', 128, @ticks, @ts,
+                        'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
+                    """;
+                cmd.Parameters.AddWithValue("@ticks", seededTime.UtcTicks);
+                cmd.Parameters.AddWithValue("@ts", seededIso);
+                cmd.ExecuteNonQuery();
+            }
+
+            // 2. Open with SandboxTelemetryDatabase -> creates .bak-v4, migrates in-place to v5, preserves all v4 rows.
+            using (var migrated = new SandboxTelemetryDatabase("sbx-v4-legacy", "V4 Legacy Lab", v4DbPath, NullLogger.Instance))
+            {
+                string backupPath = v4DbPath + ".bak-v4";
+                Assert.True(File.Exists(backupPath), "Expected pre-migration '.bak-v4' backup file to be created.");
+                Assert.True(new FileInfo(backupPath).Length > 0);
+
+                TelemetrySummaryResponse summary = migrated.GetSummary(
+                    sandboxNameOverride: "V4 Legacy Lab",
+                    isRunning: false,
+                    isMonitoringEnabled: true,
+                    canOfflineScan: true);
+                Assert.Equal(1, summary.ProcessCount);
+                Assert.Equal(1, summary.ArtifactCount);
+                Assert.Equal(1, summary.FileCount);
+                Assert.Equal(1, summary.RegistryCount);
+                Assert.Equal(1, summary.NetworkCount);
+                Assert.Equal(0, summary.ApiCount);
+                Assert.Equal(0, summary.SecuritySignalCount);
+
+                TelemetryPageResponse procPage = migrated.QueryPage(new TelemetryPageQueryRequest("sbx-v4-legacy", TelemetryPageTab.ProcessTree));
+                TelemetryProcessRecord keptProc = Assert.Single(procPage.Processes!);
+                Assert.Equal("legacy-v4.exe", keptProc.ImageName);
+                Assert.Equal(44001ul, keptProc.ProcessStartKey);
+
+                TelemetryPageResponse artPage = migrated.QueryPage(new TelemetryPageQueryRequest("sbx-v4-legacy", TelemetryPageTab.Artifacts));
+                TelemetryArtifactRecord keptArt = Assert.Single(artPage.Artifacts!);
+                Assert.Equal("v4-artifact.bin", keptArt.FileName);
+
+                Dictionary<string, CopiedInBaselineEntry> copiedBaseline = migrated.GetCopiedInBaselineFiles();
+                Assert.True(copiedBaseline.ContainsKey(@"C:\Users\admin\Desktop\copied-v4.txt"));
+
+                // Verify new v5 tables accept writes immediately after migration.
+                migrated.MergeGuestBatch(
+                    "V4 Legacy Lab",
+                    new GuestTelemetryBatch(
+                        LastSequence: 11,
+                        Processes: [],
+                        Files: [],
+                        Registry: [],
+                        Network: [],
+                        ApiEvents:
+                        [
+                            new TelemetryApiEvent(
+                                Sequence: 11,
+                                TimestampUtc: seededTime.AddSeconds(1),
+                                ApiId: 0x0514u,
+                                Category: "CryptoTls",
+                                ApiName: "SSL_write",
+                                ModuleName: "libssl",
+                                ArgumentsSummary: "POST /v5-check",
+                                ReturnStatus: "0x00000010",
+                                ProcessName: "legacy-v4.exe",
+                                ProcessId: 4400,
+                                ThreadId: 4404,
+                                ProcessStartKey: 44001ul,
+                                CallerTrustTier: 1u,
+                                CallerModule: "RVA+0x1200",
+                                Flags: 0u,
+                                Detail: "Post-migration v5 event",
+                                Source: TelemetrySource.UserApiHook),
+                        ]));
+            }
+
+            // Verify meta.schema_version == "5", PRAGMA user_version == 5, and PRAGMA mmap_size == 0.
+            using (var verifyConn = new SqliteConnection(v4Builder.ToString()))
+            {
+                verifyConn.Open();
+                using (SqliteCommand schemaCmd = verifyConn.CreateCommand())
+                {
+                    schemaCmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
+                    Assert.Equal("5", Convert.ToString(schemaCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                }
+
+                using (SqliteCommand userVerCmd = verifyConn.CreateCommand())
+                {
+                    userVerCmd.CommandText = "PRAGMA user_version;";
+                    Assert.Equal(5L, Convert.ToInt64(userVerCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                }
+
+                using (SqliteCommand mmapCmd = verifyConn.CreateCommand())
+                {
+                    mmapCmd.CommandText = "PRAGMA mmap_size;";
+                    Assert.Equal(0L, Convert.ToInt64(mmapCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                }
+
+                using (SqliteCommand apiCountCmd = verifyConn.CreateCommand())
+                {
+                    apiCountCmd.CommandText = "SELECT COUNT(*) FROM api_events;";
+                    Assert.Equal(1L, Convert.ToInt64(apiCountCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                }
+            }
+
+            // 3. Downgrade protection: future v6 DB (both meta.schema_version='6' and PRAGMA user_version=6)
+            //    must refuse safely via SqliteException WITHOUT truncating, wiping, or mutating existing rows!
+            var v6Builder = new SqliteConnectionStringBuilder
+            {
+                DataSource = v6DbPath,
+                Mode = SqliteOpenMode.ReadWriteCreate,
+                Pooling = false,
+            };
+
+            using (var v6Conn = new SqliteConnection(v6Builder.ToString()))
+            {
+                v6Conn.Open();
+                using SqliteCommand cmd = v6Conn.CreateCommand();
+                cmd.CommandText = """
+                    PRAGMA user_version = 6;
+                    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+                    INSERT INTO meta (key, value) VALUES ('schema_version', '6'), ('sandbox_name', 'Future V6 Box');
+                    CREATE TABLE future_sentinel (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+                    INSERT INTO future_sentinel (id, payload) VALUES (1, 'DO_NOT_WIPE_V6_DATA');
+                    """;
+                cmd.ExecuteNonQuery();
+            }
+
+            long v6LengthBefore = new FileInfo(v6DbPath).Length;
+            SqliteException v6Ex = Assert.Throws<SqliteException>(
+                () => _ = new SandboxTelemetryDatabase("sbx-v6-future", "Future V6 Box", v6DbPath, NullLogger.Instance));
+            Assert.Contains("6", v6Ex.Message, StringComparison.Ordinal);
+
+            // Confirm file was NOT truncated/wiped and sentinel row survived intact.
+            Assert.True(new FileInfo(v6DbPath).Length >= v6LengthBefore);
+            using (var verifyV6 = new SqliteConnection(v6Builder.ToString()))
+            {
+                verifyV6.Open();
+                using SqliteCommand checkVer = verifyV6.CreateCommand();
+                checkVer.CommandText = "PRAGMA user_version;";
+                Assert.Equal(6L, Convert.ToInt64(checkVer.ExecuteScalar(), CultureInfo.InvariantCulture));
+
+                using SqliteCommand checkMeta = verifyV6.CreateCommand();
+                checkMeta.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
+                Assert.Equal("6", Convert.ToString(checkMeta.ExecuteScalar(), CultureInfo.InvariantCulture));
+
+                using SqliteCommand checkSentinel = verifyV6.CreateCommand();
+                checkSentinel.CommandText = "SELECT payload FROM future_sentinel WHERE id = 1;";
+                Assert.Equal("DO_NOT_WIPE_V6_DATA", Convert.ToString(checkSentinel.ExecuteScalar(), CultureInfo.InvariantCulture));
+            }
+
+            // Also refuse when ONLY PRAGMA user_version = 6 is set (even without meta table).
+            var v6UserVerBuilder = new SqliteConnectionStringBuilder
+            {
+                DataSource = v6UserVerOnlyDbPath,
+                Mode = SqliteOpenMode.ReadWriteCreate,
+                Pooling = false,
+            };
+
+            using (var v6UvConn = new SqliteConnection(v6UserVerBuilder.ToString()))
+            {
+                v6UvConn.Open();
+                using SqliteCommand cmd = v6UvConn.CreateCommand();
+                cmd.CommandText = "PRAGMA user_version = 6; CREATE TABLE keep_me (id INTEGER PRIMARY KEY); INSERT INTO keep_me VALUES (42);";
+                cmd.ExecuteNonQuery();
+            }
+
+            _ = Assert.Throws<SqliteException>(
+                () => _ = new SandboxTelemetryDatabase("sbx-v6-uv", "Future V6 UV", v6UserVerOnlyDbPath, NullLogger.Instance));
+        }
+        finally
+        {
+            SandboxTelemetryDatabase.DeleteDatabaseFiles(v4DbPath);
+            SandboxTelemetryDatabase.DeleteDatabaseFiles(v6DbPath);
+            SandboxTelemetryDatabase.DeleteDatabaseFiles(v6UserVerOnlyDbPath);
+            if (Directory.Exists(workspace))
+            {
+                try
+                {
+                    Directory.Delete(workspace, recursive: true);
+                }
+                catch (IOException)
+                {
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task TelemetrySqliteWalConcurrencyArtifactCoalescingApiQueriesAndProtectedSignalCapsWorkEndToEnd()
+    {
+        const string SandboxId = "sbx-v5-wal-api";
+        const string SandboxName = "V5 WAL API Box";
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string workspace = Path.Combine(Path.GetTempPath(), $"SandvisorTelemetryV5Wal_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+        string dbPath = SandboxTelemetryDatabase.GetDatabasePath(workspace, SandboxId);
+
+        try
+        {
+            DateTimeOffset baseUtc = new(2026, 10, 1, 12, 0, 0, TimeSpan.Zero);
+            using var db = new SandboxTelemetryDatabase(SandboxId, SandboxName, dbPath, NullLogger.Instance);
+
+            // 1. Artifact batch coalescing: 2,400 file_events hammering the exact same path collapse to 1 artifact row.
+            const string HotArtifactPath = @"C:\Users\admin\Desktop\coalesced-hot.dat";
+            var repeatedFiles = new List<TelemetryFileEvent>(2_400);
+            for (int i = 1; i <= 2_400; i++)
+            {
+                repeatedFiles.Add(new TelemetryFileEvent(
+                    Sequence: i,
+                    TimestampUtc: baseUtc.AddMilliseconds(i),
+                    Action: i == 1 ? "Created" : "Modified",
+                    Path: HotArtifactPath,
+                    ProcessName: "writer.exe",
+                    ProcessId: 3100,
+                    SizeBytes: i * 16L,
+                    Sha256: null,
+                    CanExtract: true,
+                    Source: TelemetrySource.LiveKernel));
+            }
+
+            var initialApiEvents = new List<TelemetryApiEvent>
+            {
+                new(2_401, baseUtc.AddSeconds(10), 0x0514u, "CryptoTls", "SSL_write", "libssl",
+                    "POST /beacon HTTP/1.1 Host: tls.example.test", "0x00000080", "beacon.exe", 3200, 3204, 88200ul,
+                    1u, "RVA+0x1200", 0u, "SNI=tls.example.test", TelemetrySource.UserApiHook),
+                new(2_402, baseUtc.AddSeconds(11), 0x0405u, "Memory", "NtProtectVirtualMemory", "ntdll.dll",
+                    "base=0x21000000 PAGE_READWRITE -> PAGE_EXECUTE_READ", "0x00000000", "dropper.exe", 3100, 3104, 88100ul,
+                    2u, "<unbacked>", 0x0100u, "Unpacked MZ payload", TelemetrySource.UserApiHook),
+                new(2_403, baseUtc.AddSeconds(12), 0x080Eu, "AntiEvasion", "GetSystemMetrics", "user32.dll",
+                    "index=SM_REMOTESESSION", "0x00000001", "dropper.exe", 3100, 3104, 88100ul,
+                    1u, "RVA+0x4400", 0x0001u, "Anti-RDP check", TelemetrySource.UserApiHook),
+                new(2_404, baseUtc.AddSeconds(13), 0x0504u, "CryptoTls", "BCryptEncrypt", "bcrypt.dll",
+                    "AES-256-CBC len=64", "0x00000000", "alpha.exe", 3300, 3304, 88300ul,
+                    0u, "RVA+0x0800", 0u, "CNG encrypt", TelemetrySource.UserApiHook),
+                new(2_405, baseUtc.AddSeconds(14), 0x0903u, "Integrity", "NtOpenSection", "ntdll.dll",
+                    @"\KnownDlls\ntdll.dll", "0xC0000022", "zebra.exe", 3400, 3404, 88400ul,
+                    2u, "<unbacked>", 0x0004u, "KnownDlls unhook probe", TelemetrySource.UserApiHook),
+            };
+
+            var protectedSignals = new List<TelemetrySecuritySignal>(25);
+            for (int i = 1; i <= 25; i++)
+            {
+                protectedSignals.Add(new TelemetrySecuritySignal(
+                    Sequence: i,
+                    TimestampUtc: baseUtc.AddSeconds(i),
+                    SignalCode: i % 2 == 0 ? "RwToRxUnpack" : "KnownDllsNtdllOpen",
+                    Category: i % 2 == 0 ? "Memory" : "Integrity",
+                    Severity: i % 5 == 0 ? TelemetrySignalSeverity.Critical : TelemetrySignalSeverity.High,
+                    TrustLevel: TelemetryTrustLevel.GuestReported,
+                    Score: 90,
+                    Summary: $"Protected security signal #{i}",
+                    Detail: $"Signal detail payload #{i}",
+                    ProcessName: "dropper.exe",
+                    ProcessId: 3100,
+                    ProcessStartKey: 88100ul,
+                    Source: TelemetrySource.UserApiHook));
+            }
+
+            var protectedHealth = new List<TelemetryHealthMetric>(12);
+            for (int i = 1; i <= 12; i++)
+            {
+                protectedHealth.Add(new TelemetryHealthMetric(
+                    TimestampUtc: baseUtc.AddSeconds(i * 2),
+                    SessionName: "SysDiagTrace_Bulk",
+                    EventsLost: 0,
+                    RealTimeBuffersLost: 0,
+                    RingDropped: i,
+                    HookRingDropped: 0,
+                    BulkSheddingActive: false,
+                    Detail: $"Health sample #{i}"));
+            }
+
+            db.MergeGuestBatch(
+                SandboxName,
+                new GuestTelemetryBatch(
+                    LastSequence: 2_405,
+                    Processes:
+                    [
+                        new TelemetryProcessRecord(3100, 400, "dropper.exe", @"C:\Apps\dropper.exe", "dropper.exe", baseUtc, IsAlive: true, IsTrackedRoot: true, ProcessStartKey: 88100ul),
+                        new TelemetryProcessRecord(3200, 3100, "beacon.exe", @"C:\Apps\beacon.exe", "beacon.exe", baseUtc.AddSeconds(1), IsAlive: true, ProcessStartKey: 88200ul),
+                    ],
+                    Files: repeatedFiles,
+                    Registry: [],
+                    Network: [],
+                    ApiEvents: initialApiEvents,
+                    SecuritySignals: protectedSignals,
+                    HealthMetrics: protectedHealth));
+
+            TelemetryPageResponse artifactsAfterCoalesce = db.QueryPage(new TelemetryPageQueryRequest(
+                SandboxId,
+                TelemetryPageTab.Artifacts,
+                Page: 1,
+                PageSize: 50));
+            TelemetryArtifactRecord coalesced = Assert.Single(artifactsAfterCoalesce.Artifacts!);
+            Assert.Equal(HotArtifactPath, coalesced.NormalizedPath, StringComparer.OrdinalIgnoreCase);
+            Assert.Equal(2_400 * 16L, coalesced.SizeBytes);
+
+            // 2. Verify ALL 6 TelemetryPageTab.Api sort columns and structured filters + search text.
+            string[] sortColumns = ["Timestamp", "Process", "Category", "ApiName", "Arguments", "Result"];
+            for (int s = 0; s < sortColumns.Length; s++)
+            {
+                TelemetryPageResponse asc = db.QueryPage(new TelemetryPageQueryRequest(
+                    SandboxId, TelemetryPageTab.Api, Page: 1, PageSize: 50, SortColumn: sortColumns[s], SortDescending: false));
+                TelemetryPageResponse desc = db.QueryPage(new TelemetryPageQueryRequest(
+                    SandboxId, TelemetryPageTab.Api, Page: 1, PageSize: 50, SortColumn: sortColumns[s], SortDescending: true));
+                Assert.Equal(5, asc.TotalCount);
+                Assert.Equal(5, desc.TotalCount);
+                Assert.NotEqual(asc.ApiEvents![0].Sequence, desc.ApiEvents![0].Sequence);
+            }
+
+            TelemetryPageResponse byNameAsc = db.QueryPage(new TelemetryPageQueryRequest(
+                SandboxId, TelemetryPageTab.Api, SortColumn: "ApiName", SortDescending: false));
+            Assert.Equal("BCryptEncrypt", byNameAsc.ApiEvents![0].ApiName);
+            Assert.Equal("SSL_write", byNameAsc.ApiEvents[^1].ApiName);
+
+            TelemetryPageResponse byProcAsc = db.QueryPage(new TelemetryPageQueryRequest(
+                SandboxId, TelemetryPageTab.Api, SortColumn: "Process", SortDescending: false));
+            Assert.Equal("alpha.exe", byProcAsc.ApiEvents![0].ProcessName);
+            Assert.Equal("zebra.exe", byProcAsc.ApiEvents[^1].ProcessName);
+
+            TelemetryPageResponse byCategoryCrypto = db.QueryPage(new TelemetryPageQueryRequest(
+                SandboxId,
+                TelemetryPageTab.Api,
+                FilterGroup: new TelemetryFilterGroup(
+                    TelemetryFilterLogic.And,
+                    [new TelemetryFilterCondition("Category", TelemetryFilterOperator.Equals, "CryptoTls")])));
+            Assert.Equal(2, byCategoryCrypto.TotalCount);
+            Assert.All(byCategoryCrypto.ApiEvents!, a => Assert.Equal("CryptoTls", a.Category));
+
+            TelemetryPageResponse byUnbackedTier = db.QueryPage(new TelemetryPageQueryRequest(
+                SandboxId,
+                TelemetryPageTab.Api,
+                FilterGroup: new TelemetryFilterGroup(
+                    TelemetryFilterLogic.And,
+                    [new TelemetryFilterCondition("CallerTier", TelemetryFilterOperator.Equals, "2")])));
+            Assert.Equal(2, byUnbackedTier.TotalCount);
+            Assert.All(byUnbackedTier.ApiEvents!, a => Assert.Equal(2u, a.CallerTrustTier));
+
+            TelemetryPageResponse bySearch = db.QueryPage(new TelemetryPageQueryRequest(
+                SandboxId,
+                TelemetryPageTab.Api,
+                SearchText: "tls.example.test"));
+            TelemetryApiEvent searchedApi = Assert.Single(bySearch.ApiEvents!);
+            Assert.Equal("SSL_write", searchedApi.ApiName);
+
+            // 3. WAL concurrent read/write stress: writer continuously merges batches while readers run QueryPage(Api) & GetSummary().
+            long nextSeq = 2_500;
+            const int WriterBatches = 24;
+            const int ApiPerBatch = 100;
+            using var writerDone = new ManualResetEventSlim(false);
+            int readerQueriesCompleted = 0;
+
+            Task writerTask = Task.Run(() =>
+            {
+                try
+                {
+                    for (int b = 0; b < WriterBatches; b++)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        var batchFiles = new List<TelemetryFileEvent>(40);
+                        var batchApis = new List<TelemetryApiEvent>(ApiPerBatch);
+                        for (int i = 0; i < 40; i++)
+                        {
+                            long seq = ++nextSeq;
+                            batchFiles.Add(new TelemetryFileEvent(
+                                seq,
+                                baseUtc.AddSeconds(30 + b).AddMilliseconds(i),
+                                "Modified",
+                                $@"C:\Users\admin\AppData\Local\Temp\wal-flood-{b:D2}-{i:D2}.tmp",
+                                "dropper.exe",
+                                3100,
+                                512,
+                                null,
+                                false,
+                                TelemetrySource.LiveKernel));
+                        }
+
+                        for (int i = 0; i < ApiPerBatch; i++)
+                        {
+                            long seq = ++nextSeq;
+                            batchApis.Add(new TelemetryApiEvent(
+                                seq,
+                                baseUtc.AddSeconds(30 + b).AddMilliseconds(i),
+                                0x0201u,
+                                "File",
+                                "NtCreateFile",
+                                "ntdll.dll",
+                                $@"\??\C:\Users\admin\Temp\wal_probe_{b}_{i}_{new string('x', 80)}.dat",
+                                "0x00000000",
+                                "dropper.exe",
+                                3100,
+                                3104,
+                                88100ul,
+                                1u,
+                                "RVA+0x2000",
+                                0u,
+                                null,
+                                TelemetrySource.UserApiHook));
+                        }
+
+                        db.MergeGuestBatch(
+                            SandboxName,
+                            new GuestTelemetryBatch(
+                                LastSequence: nextSeq,
+                                Processes: [],
+                                Files: batchFiles,
+                                Registry: [],
+                                Network: [],
+                                ApiEvents: batchApis));
+                    }
+                }
+                finally
+                {
+                    writerDone.Set();
+                }
+            }, ct);
+
+            Task RunConcurrentReaderAsync() => Task.Run(() =>
+            {
+                int prevApiCount = 0;
+                while (!writerDone.IsSet || Volatile.Read(ref readerQueriesCompleted) < 20)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    TelemetrySummaryResponse summary = db.GetSummary(SandboxName, isRunning: true, isMonitoringEnabled: true, canOfflineScan: false);
+                    TelemetryPageResponse page = db.QueryPage(new TelemetryPageQueryRequest(
+                        SandboxId, TelemetryPageTab.Api, Page: 1, PageSize: 25, SortColumn: "Timestamp", SortDescending: true));
+                    Assert.True(summary.ApiCount >= prevApiCount);
+                    Assert.True(page.TotalCount >= prevApiCount);
+                    Assert.Equal(25, summary.SecuritySignalCount);
+                    prevApiCount = summary.ApiCount;
+                    Interlocked.Increment(ref readerQueriesCompleted);
+                }
+            }, ct);
+
+            await Task.WhenAll(writerTask, RunConcurrentReaderAsync(), RunConcurrentReaderAsync());
+
+            TelemetrySummaryResponse postStressSummary = db.GetSummary(SandboxName, isRunning: true, isMonitoringEnabled: true, canOfflineScan: false);
+            int expectedApiBeforePrune = 5 + (WriterBatches * ApiPerBatch);
+            Assert.Equal(expectedApiBeforePrune, postStressSummary.ApiCount);
+            Assert.Equal(25, postStressSummary.SecuritySignalCount);
+            Assert.Equal(12, postStressSummary.LatestHealthMetrics!.Count);
+
+            // 4. Rolling quota pruning evicts bulky file_events/api_events while NEVER wiping protected security_signals or telemetry_health_metrics!
+            db.EnforceRollingQuotaNow(maxStorageBytes: 64 * 1024);
+
+            TelemetrySummaryResponse postPruneSummary = db.GetSummary(SandboxName, isRunning: true, isMonitoringEnabled: true, canOfflineScan: false);
+            Assert.True(
+                postPruneSummary.ApiCount < expectedApiBeforePrune,
+                $"Expected rolling quota to prune api_events below {expectedApiBeforePrune}, got {postPruneSummary.ApiCount}.");
+            Assert.Equal(25, postPruneSummary.SecuritySignalCount);
+            Assert.Equal(12, postPruneSummary.LatestHealthMetrics!.Count);
+        }
+        finally
+        {
+            SandboxTelemetryDatabase.DeleteDatabaseFiles(dbPath);
+            if (Directory.Exists(workspace))
+            {
+                try
+                {
+                    Directory.Delete(workspace, recursive: true);
+                }
+                catch (IOException)
+                {
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task TelemetryStreamProtocolRoundTripsFullBatchAndRejectsAdversarialFrames()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        DateTimeOffset t0 = new(2026, 11, 5, 8, 15, 0, TimeSpan.Zero);
+
+        // Build a rich batch containing ALL 8 payload sections (and repetitive strings to trigger DeflateFastest).
+        var apiList = new List<TelemetryApiEvent>(20);
+        for (int i = 1; i <= 20; i++)
+        {
+            apiList.Add(new TelemetryApiEvent(
+                Sequence: 100 + i,
+                TimestampUtc: t0.AddMilliseconds(i * 10),
+                ApiId: 0x0514u,
+                Category: "CryptoTls",
+                ApiName: "SSL_write",
+                ModuleName: "libssl",
+                ArgumentsSummary: $"POST /telemetry/roundtrip/{i} HTTP/1.1 Host: api.sandvisor.test",
+                ReturnStatus: "0x00000040",
+                ProcessName: "sample-payload.exe",
+                ProcessId: 5100,
+                ThreadId: 5104,
+                ProcessStartKey: 77001ul,
+                CallerTrustTier: (uint)(i % 3),
+                CallerModule: i % 3 == 2 ? "<unbacked>" : "RVA+0x2210",
+                Flags: 0x0080u,
+                Detail: "TLS record captured cleanly",
+                Source: TelemetrySource.UserApiHook));
+        }
+
+        var richBatch = new GuestTelemetryBatch(
+            LastSequence: 120,
+            Processes:
+            [
+                new TelemetryProcessRecord(
+                    ProcessId: 5100,
+                    ParentProcessId: 400,
+                    ImageName: "sample-payload.exe",
+                    ImagePath: @"C:\Samples\sample-payload.exe",
+                    CommandLine: "\"C:\\Samples\\sample-payload.exe\" --probe",
+                    StartedAtUtc: t0,
+                    ExitedAtUtc: t0.AddSeconds(5),
+                    ExitCode: 0,
+                    IsAlive: false,
+                    IsTrackedRoot: true,
+                    Source: TelemetrySource.LiveKernel,
+                    ProcessStartKey: 77001ul,
+                    ParentProcessStartKey: 4001ul,
+                    CreatorProcessId: 400,
+                    CreationMethod: "Direct"),
+            ],
+            Files:
+            [
+                new TelemetryFileEvent(
+                    Sequence: 10,
+                    TimestampUtc: t0.AddSeconds(1),
+                    Action: "Created",
+                    Path: @"C:\Users\admin\Desktop\dropped.bin",
+                    ProcessName: "sample-payload.exe",
+                    ProcessId: 5100,
+                    SizeBytes: 4096,
+                    Sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    CanExtract: true,
+                    Source: TelemetrySource.LiveKernel),
+            ],
+            Registry:
+            [
+                new TelemetryRegistryEvent(
+                    Sequence: 11,
+                    TimestampUtc: t0.AddSeconds(2),
+                    Action: "SetValue",
+                    KeyPath: @"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    ValueName: "SampleRun",
+                    ValueData: @"C:\Users\admin\Desktop\dropped.bin",
+                    ProcessName: "sample-payload.exe",
+                    ProcessId: 5100,
+                    IsPersistence: true,
+                    Source: TelemetrySource.LiveKernel),
+            ],
+            Network:
+            [
+                new TelemetryNetworkEvent(
+                    Sequence: 12,
+                    TimestampUtc: t0.AddSeconds(3),
+                    Protocol: "TCP",
+                    RemoteEndpoint: "93.184.216.34",
+                    DomainName: "api.sandvisor.test",
+                    RemotePort: 443,
+                    ProcessName: "sample-payload.exe",
+                    ProcessId: 5100,
+                    IsBlocked: true,
+                    BytesSent: 1024,
+                    Source: TelemetrySource.HostNetwork),
+            ],
+            ProcessIconsBase64: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                [@"C:\Samples\sample-payload.exe"] = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            },
+            AgentInstanceId: "agent-stream-test-01",
+            ProcessRevision: 7,
+            ApiEvents: apiList,
+            SecuritySignals:
+            [
+                new TelemetrySecuritySignal(
+                    Sequence: 1,
+                    TimestampUtc: t0.AddSeconds(4),
+                    SignalCode: "RwToRxUnpack",
+                    Category: "Memory",
+                    Severity: TelemetrySignalSeverity.Critical,
+                    TrustLevel: TelemetryTrustLevel.GuestReported,
+                    Score: 95,
+                    Summary: "Private RW->RX unpack detected",
+                    Detail: "addr=0x21000000",
+                    ProcessName: "sample-payload.exe",
+                    ProcessId: 5100,
+                    ProcessStartKey: 77001ul,
+                    Source: TelemetrySource.UserApiHook),
+            ],
+            HealthMetrics:
+            [
+                new TelemetryHealthMetric(
+                    TimestampUtc: t0.AddSeconds(4),
+                    SessionName: "SysDiagTrace_Critical",
+                    EventsLost: 1,
+                    RealTimeBuffersLost: 2,
+                    RingDropped: 3,
+                    HookRingDropped: 4,
+                    BulkSheddingActive: true,
+                    Detail: "High load"),
+            ]);
+
+        // 1. Direct EncodePayload / DecodePayload round-trip verifying DeflateFastest compression + exact equality.
+        var batchFrame = new TelemetryStreamFrame(
+            TelemetryStreamFrameKind.Batch,
+            TelemetryStreamBatchFlags.ContainsCriticalEvents,
+            Batch: richBatch);
+        byte[] encoded = TelemetryStreamProtocol.EncodePayload(batchFrame);
+        Assert.True(encoded.Length > 16);
+        Assert.Equal((byte)1, encoded[0]); // CompressionDeflate (DeflateFastest)
+
+        TelemetryStreamFrame decoded = TelemetryStreamProtocol.DecodePayload(TelemetryStreamFrameKind.Batch, encoded);
+        Assert.Equal(TelemetryStreamFrameKind.Batch, decoded.Kind);
+        Assert.Equal(TelemetryStreamBatchFlags.ContainsCriticalEvents, decoded.Flags);
+        Assert.NotNull(decoded.Batch);
+        GuestTelemetryBatch actual = decoded.Batch;
+
+        Assert.Equal(richBatch.LastSequence, actual.LastSequence);
+        Assert.Equal(richBatch.AgentInstanceId, actual.AgentInstanceId);
+        Assert.Equal(richBatch.ProcessRevision, actual.ProcessRevision);
+        Assert.Equal(richBatch.Processes, actual.Processes);
+        Assert.Equal(richBatch.Files, actual.Files);
+        Assert.Equal(richBatch.Registry, actual.Registry);
+        Assert.Equal(richBatch.Network, actual.Network);
+        Assert.Equal(richBatch.ApiEvents, actual.ApiEvents);
+        Assert.Equal(richBatch.SecuritySignals, actual.SecuritySignals);
+        Assert.Equal(richBatch.HealthMetrics, actual.HealthMetrics);
+        Assert.Equal(richBatch.ProcessIconsBase64!.Count, actual.ProcessIconsBase64!.Count);
+        Assert.Equal(
+            richBatch.ProcessIconsBase64[@"C:\Samples\sample-payload.exe"],
+            actual.ProcessIconsBase64[@"C:\Samples\sample-payload.exe"]);
+
+        // 2. Framed stream round-trip for CreditAck, Control, Heartbeat, and DyingGasp.
+        using (var wireStream = new MemoryStream())
+        {
+            await TelemetryStreamProtocol.WriteFrameAsync(
+                wireStream,
+                new TelemetryStreamFrame(TelemetryStreamFrameKind.CreditAck, CreditAck: new TelemetryStreamCreditAck(120, 8, KillSwitchActive: true, ApiHookingEnabled: true)),
+                ct);
+            await TelemetryStreamProtocol.WriteFrameAsync(
+                wireStream,
+                new TelemetryStreamFrame(TelemetryStreamFrameKind.Control, Control: new TelemetryStreamControlUpdate(TelemetryEnabled: true, ApiHookingEnabled: true, KillSwitchActive: false)),
+                ct);
+            await TelemetryStreamProtocol.WriteFrameAsync(
+                wireStream,
+                new TelemetryStreamFrame(TelemetryStreamFrameKind.Heartbeat),
+                ct);
+            await TelemetryStreamProtocol.WriteFrameAsync(
+                wireStream,
+                new TelemetryStreamFrame(TelemetryStreamFrameKind.DyingGasp, TelemetryStreamBatchFlags.DyingGasp, Batch: richBatch),
+                ct);
+
+            wireStream.Position = 0;
+            TelemetryStreamFrame? ack = await TelemetryStreamProtocol.ReadFrameAsync(wireStream, ct);
+            Assert.Equal(new TelemetryStreamCreditAck(120, 8, KillSwitchActive: true, ApiHookingEnabled: true), ack!.CreditAck);
+
+            TelemetryStreamFrame? ctrl = await TelemetryStreamProtocol.ReadFrameAsync(wireStream, ct);
+            Assert.Equal(new TelemetryStreamControlUpdate(true, true, false), ctrl!.Control);
+
+            TelemetryStreamFrame? hb = await TelemetryStreamProtocol.ReadFrameAsync(wireStream, ct);
+            Assert.Equal(TelemetryStreamFrameKind.Heartbeat, hb!.Kind);
+
+            TelemetryStreamFrame? dg = await TelemetryStreamProtocol.ReadFrameAsync(wireStream, ct);
+            Assert.Equal(TelemetryStreamFrameKind.DyingGasp, dg!.Kind);
+            Assert.Equal(richBatch.LastSequence, dg.Batch!.LastSequence);
+
+            Assert.Null(await TelemetryStreamProtocol.ReadFrameAsync(wireStream, ct));
+        }
+
+        // 3. Adversarial malformed frames MUST throw InvalidDataException cleanly without OOM.
+        // (a) Oversized string table count
+        byte[] oversizedStrings = new byte[5];
+        oversizedStrings[0] = 0; // CompressionNone
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(oversizedStrings.AsSpan(1, 4), TelemetryStreamProtocol.MaxStringsPerBatch + 1);
+        _ = Assert.Throws<InvalidDataException>(() => TelemetryStreamProtocol.DecodePayload(TelemetryStreamFrameKind.Batch, oversizedStrings));
+
+        // (b) Oversized string UTF-8 length
+        byte[] oversizedStringLen = new byte[9];
+        oversizedStringLen[0] = 0;
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(oversizedStringLen.AsSpan(1, 4), 1);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(oversizedStringLen.AsSpan(5, 4), TelemetryStreamProtocol.MaxStringUtf8Bytes + 1);
+        _ = Assert.Throws<InvalidDataException>(() => TelemetryStreamProtocol.DecodePayload(TelemetryStreamFrameKind.Batch, oversizedStringLen));
+
+        // (c) Invalid string table index (agentInstanceId index = 99 when stringCount = 0)
+        byte[] badStringIdx = new byte[1 + 4 + 1 + 8 + 4];
+        badStringIdx[0] = 0;
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(badStringIdx.AsSpan(1, 4), 0); // stringCount = 0
+        badStringIdx[5] = 0; // flags
+        System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(badStringIdx.AsSpan(6, 8), 1L); // lastSequence
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(badStringIdx.AsSpan(14, 4), 99); // invalid string index
+        _ = Assert.Throws<InvalidDataException>(() => TelemetryStreamProtocol.DecodePayload(TelemetryStreamFrameKind.Batch, badStringIdx));
+
+        // (d) Oversized processes count (MaxProcessesPerBatch + 1)
+        byte[] oversizedProcs = new byte[1 + 4 + 1 + 8 + 4 + 1 + 8 + 4];
+        oversizedProcs[0] = 0;
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(oversizedProcs.AsSpan(1, 4), 0); // stringCount = 0
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(oversizedProcs.AsSpan(14, 4), -1); // null agentInstanceId
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(oversizedProcs.AsSpan(27, 4), TelemetryStreamProtocol.MaxProcessesPerBatch + 1);
+        _ = Assert.Throws<InvalidDataException>(() => TelemetryStreamProtocol.DecodePayload(TelemetryStreamFrameKind.Batch, oversizedProcs));
+
+        // (e) Truncated payloads and unknown compression mode
+        _ = Assert.Throws<InvalidDataException>(() => TelemetryStreamProtocol.DecodePayload(TelemetryStreamFrameKind.Batch, []));
+        _ = Assert.Throws<InvalidDataException>(() => TelemetryStreamProtocol.DecodePayload(TelemetryStreamFrameKind.Batch, [0, 0, 0]));
+        _ = Assert.Throws<InvalidDataException>(() => TelemetryStreamProtocol.DecodePayload(TelemetryStreamFrameKind.Batch, [2, 0, 0, 0, 0]));
+        _ = Assert.Throws<InvalidDataException>(() => TelemetryStreamProtocol.DecodePayload(TelemetryStreamFrameKind.CreditAck, [1, 2, 3]));
+        _ = Assert.Throws<InvalidDataException>(() => TelemetryStreamProtocol.DecodePayload(TelemetryStreamFrameKind.Control, [1]));
+
+        // (f) Decompression bomb (> MaxDecompressedFrameBytes) must abort with InvalidDataException without OOM.
+        byte[] bombPayload;
+        using (var bombMs = new MemoryStream())
+        {
+            bombMs.WriteByte(1); // CompressionDeflate
+            using (var deflate = new DeflateStream(bombMs, CompressionLevel.Optimal, leaveOpen: true))
+            {
+                byte[] zeros = new byte[64 * 1024];
+                int targetBytes = TelemetryStreamProtocol.MaxDecompressedFrameBytes + (256 * 1024);
+                for (int written = 0; written < targetBytes; written += zeros.Length)
+                {
+                    deflate.Write(zeros, 0, zeros.Length);
+                }
+            }
+
+            bombPayload = bombMs.ToArray();
+        }
+
+        _ = Assert.Throws<InvalidDataException>(() => TelemetryStreamProtocol.DecodePayload(TelemetryStreamFrameKind.Batch, bombPayload));
+
+        // (g) ReadFrameAsync rejects bad protocol version and oversized frame lengths.
+        using (var badFrameStream = new MemoryStream())
+        {
+            byte[] header = new byte[6];
+            header[0] = 99; // invalid version
+            header[1] = (byte)TelemetryStreamFrameKind.Heartbeat;
+            badFrameStream.Write(header);
+            badFrameStream.Position = 0;
+            _ = await Assert.ThrowsAsync<InvalidDataException>(() => TelemetryStreamProtocol.ReadFrameAsync(badFrameStream, ct));
+        }
+
+        using (var hugeLenStream = new MemoryStream())
+        {
+            byte[] header = new byte[6];
+            header[0] = TelemetryStreamProtocol.ProtocolVersion;
+            header[1] = (byte)TelemetryStreamFrameKind.Batch;
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(2, 4), TelemetryStreamProtocol.MaxCompressedFrameBytes + 1);
+            hugeLenStream.Write(header);
+            hugeLenStream.Position = 0;
+            _ = await Assert.ThrowsAsync<InvalidDataException>(() => TelemetryStreamProtocol.ReadFrameAsync(hugeLenStream, ct));
+        }
+    }
+
+    [Fact]
+    public unsafe void EtwUnmanagedRingBufferWrapAroundAndAtomicPidBitmapStressWorkCleanly()
+    {
+        // 1. EtwUnmanagedRingBuffer deterministic wrap-around + full-drop recovery.
+        Guid providerId = new("11223344-5566-7788-99AA-BBCCDDEEFF00");
+        using (var ring = new EtwUnmanagedRingBuffer(capacityBytes: 4096, maxPayloadBytes: 512))
+        {
+            int[] variedLengths = [0, 1, 7, 13, 64, 199, 512];
+            byte[] scratch = new byte[512];
+
+            // Repeatedly fill and drain across dozens of 4096-byte ring wraps.
+            for (int iter = 0; iter < 400; iter++)
+            {
+                int payloadLen = variedLengths[iter % variedLengths.Length];
+                for (int b = 0; b < payloadLen; b++)
+                {
+                    scratch[b] = unchecked((byte)((iter * 31) + b));
+                }
+
+                fixed (byte* ptr = scratch)
+                {
+                    Assert.True(ring.TryEnqueue(
+                        in providerId,
+                        eventId: (ushort)(iter & 0xFFFF),
+                        version: 2,
+                        opcode: 1,
+                        pointerSize: 8,
+                        flags: 0,
+                        processId: (uint)(1000 + iter),
+                        timeStamp: 1_000_000L + iter,
+                        processStartKey: (ulong)(50_000 + iter),
+                        userData: payloadLen > 0 ? ptr : null,
+                        userDataLength: (ushort)payloadLen));
+                }
+
+                Assert.True(ring.TryPeek(out EtwRingRecordHeader hdr, out ReadOnlySpan<byte> payload, out int advance));
+                Assert.Equal(providerId, hdr.ProviderId);
+                Assert.Equal((ushort)(iter & 0xFFFF), hdr.EventId);
+                Assert.Equal((uint)(1000 + iter), hdr.ProcessId);
+                Assert.Equal((ulong)(50_000 + iter), hdr.ProcessStartKey);
+                Assert.Equal(payloadLen, payload.Length);
+                for (int b = 0; b < payloadLen; b++)
+                {
+                    Assert.Equal(unchecked((byte)((iter * 31) + b)), payload[b]);
+                }
+
+                ring.Advance(advance);
+                Assert.False(ring.HasData);
+            }
+
+            // Fill until full and verify DroppedCount increments without corrupting buffered records.
+            int buffered = 0;
+            fixed (byte* ptr = scratch)
+            {
+                while (ring.TryEnqueue(in providerId, (ushort)buffered, 1, 1, 8, 0, 42u, buffered, 99ul, ptr, 128))
+                {
+                    buffered++;
+                }
+
+                Assert.False(ring.TryEnqueue(in providerId, 9999, 1, 1, 8, 0, 42u, 9999, 99ul, ptr, 128));
+            }
+
+            Assert.True(buffered > 0);
+            Assert.True(ring.DroppedCount >= 2);
+
+            int drained = 0;
+            while (ring.TryPeek(out EtwRingRecordHeader h, out ReadOnlySpan<byte> p, out int adv))
+            {
+                Assert.Equal((ushort)drained, h.EventId);
+                Assert.Equal(128, p.Length);
+                ring.Advance(adv);
+                drained++;
+            }
+
+            Assert.Equal(buffered, drained);
+            Assert.False(ring.HasData);
+
+            // 2. Concurrent SPSC wrap-around stress (1 producer + 1 consumer over 15,000 events).
+            ring.Reset();
+            const int TotalEvents = 15_000;
+            int producerDone = 0;
+            long consumedCount = 0;
+            long previousSeq = -1;
+            Exception? consumerError = null;
+
+            var consumerThread = new Thread(() =>
+            {
+                try
+                {
+                    while (Volatile.Read(ref producerDone) == 0 || ring.HasData)
+                    {
+                        if (!ring.TryPeek(out EtwRingRecordHeader h, out ReadOnlySpan<byte> p, out int adv))
+                        {
+                            Thread.Yield();
+                            continue;
+                        }
+
+                        long seq = h.TimeStamp;
+                        if (seq <= previousSeq)
+                        {
+                            throw new InvalidOperationException($"Out-of-order ETW ring sequence {seq} after {previousSeq}.");
+                        }
+
+                        if (p.Length != 32 || System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(p) != seq)
+                        {
+                            throw new InvalidOperationException($"Corrupted ETW ring payload for sequence {seq}.");
+                        }
+
+                        previousSeq = seq;
+                        consumedCount++;
+                        ring.Advance(adv);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    consumerError = ex;
+                }
+            });
+            consumerThread.Start();
+
+            byte[] prodBuf = new byte[32];
+            fixed (byte* pProd = prodBuf)
+            {
+                for (int i = 0; i < TotalEvents; i++)
+                {
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(prodBuf, i);
+                    _ = ring.TryEnqueue(in providerId, (ushort)(i & 0xFFFF), 1, 1, 8, 0, (uint)i, i, (ulong)i, pProd, 32);
+                }
+            }
+
+            Volatile.Write(ref producerDone, 1);
+            Assert.True(consumerThread.Join(TimeSpan.FromSeconds(15)), "SPSC ring consumer thread timed out.");
+            Assert.Null(consumerError);
+            Assert.Equal(TotalEvents, consumedCount + ring.DroppedCount);
+            Assert.True(consumedCount > 0);
+        }
+
+        // 3. AtomicPidBitmap boundary PIDs + multi-threaded concurrent Set/Clear/Contains stress.
+        var bitmap = new AtomicPidBitmap();
+        Assert.False(bitmap.Contains(-1));
+        Assert.False(bitmap.Contains(int.MinValue));
+        bitmap.Set(-1);
+        bitmap.Clear(-1);
+        Assert.False(bitmap.Contains(-1));
+
+        int[] boundaryPids = [0, 1, 31, 32, 63, 64, 4096, AtomicPidBitmap.MaxBitmapPid - 1, AtomicPidBitmap.MaxBitmapPid];
+        for (int i = 0; i < boundaryPids.Length; i++)
+        {
+            int pid = boundaryPids[i];
+            Assert.False(bitmap.Contains(pid));
+            bitmap.Set(pid);
+            Assert.True(bitmap.Contains(pid));
+            bitmap.Clear(pid);
+            Assert.False(bitmap.Contains(pid));
+        }
+
+        // Overflow PIDs (> MaxBitmapPid) use ref-counted tracking.
+        int overflowA = AtomicPidBitmap.MaxBitmapPid + 1;
+        int overflowB = AtomicPidBitmap.MaxBitmapPid + 4096;
+        Assert.False(bitmap.Contains(overflowA));
+        bitmap.Set(overflowA);
+        bitmap.Set(overflowB);
+        Assert.True(bitmap.Contains(overflowA));
+        Assert.True(bitmap.Contains(overflowB));
+        bitmap.Clear(overflowA);
+        Assert.True(bitmap.Contains(overflowB));
+        bitmap.Clear(overflowB);
+        Assert.False(bitmap.Contains(overflowA));
+
+        // 8 threads hammering adjacent bit positions in shared 32-bit words concurrently.
+        const int ThreadCount = 8;
+        const int PidsPerThread = 256;
+        Parallel.For(0, ThreadCount, threadIndex =>
+        {
+            for (int round = 0; round < 50; round++)
+            {
+                for (int i = 0; i < PidsPerThread; i++)
+                {
+                    int pid = (i * ThreadCount) + threadIndex;
+                    bitmap.Set(pid);
+                    Assert.True(bitmap.Contains(pid));
+                }
+
+                for (int i = 0; i < PidsPerThread; i++)
+                {
+                    int pid = (i * ThreadCount) + threadIndex;
+                    Assert.True(bitmap.Contains(pid));
+                    bitmap.Clear(pid);
+                    Assert.False(bitmap.Contains(pid));
+                }
+            }
+        });
+
+        for (int pid = 0; pid < ThreadCount * PidsPerThread; pid++)
+        {
+            Assert.False(bitmap.Contains(pid));
+        }
+
+        bitmap.Set(1234);
+        bitmap.Set(overflowA);
+        bitmap.ClearAll();
+        Assert.False(bitmap.Contains(1234));
+        Assert.False(bitmap.Contains(overflowA));
     }
 }

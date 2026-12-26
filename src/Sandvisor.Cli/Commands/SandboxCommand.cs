@@ -41,6 +41,8 @@ internal static class SandboxCommand
         new("no-com-ports"),
         new("monitoring"),
         new("no-monitoring"),
+        new("api-hook"),
+        new("no-api-hook"),
         new("border-color", ExpectsValue: true),
         new("pin"),
         new("no-pin"),
@@ -55,6 +57,27 @@ internal static class SandboxCommand
         new("network", ExpectsValue: true),
         new("vpn-adapter", ExpectsValue: true),
         new("bridge-adapter", ExpectsValue: true),
+        new("api-hook"),
+        new("no-api-hook"),
+    ];
+
+    private static readonly CliOptionSpec[] s_launchOptions =
+    [
+        new("sandbox", ExpectsValue: true),
+        new("mode", ExpectsValue: true),
+        new("template", ExpectsValue: true),
+        new("network", ExpectsValue: true),
+        new("vpn-adapter", ExpectsValue: true),
+        new("bridge-adapter", ExpectsValue: true),
+        new("clipboard", ExpectsValue: true),
+        new("monitoring"),
+        new("no-monitoring"),
+        new("api-hook"),
+        new("no-api-hook"),
+        new("gpu", ExpectsValue: true),
+        new("gpu-device", ExpectsValue: true),
+        new("args", ExpectsValue: true),
+        new("no-attach"),
     ];
 
     private static readonly CliOptionSpec[] s_restartOptions =
@@ -101,6 +124,7 @@ internal static class SandboxCommand
             "update" or "set" => await HandleUpdateAsync(rest, ctx, cancellationToken).ConfigureAwait(false),
             "delete" or "rm" => await HandleDeleteAsync(rest, ctx, cancellationToken).ConfigureAwait(false),
             "start" => await HandleStartAsync(rest, ctx, cancellationToken).ConfigureAwait(false),
+            "launch" => await HandleLaunchAsync(rest, ctx, cancellationToken).ConfigureAwait(false),
             "stop" => await ExecuteStopAsync(rest, ctx, cancellationToken).ConfigureAwait(false),
             "restart" => await ExecuteRestartAsync(rest, ctx, cancellationToken).ConfigureAwait(false),
             "save-state" => await ExecuteSaveStateAsync(rest, ctx, cancellationToken).ConfigureAwait(false),
@@ -441,6 +465,7 @@ internal static class SandboxCommand
             ("Network", FormatNetworkSummary(dto.Network)),
             ("Clipboard", CliValueParsers.FormatClipboardModeCli(dto.Redirection.Clipboard)),
             ("Behavior Monitoring", dto.EnableBehaviorMonitoring == false ? "off" : "on"),
+            ("API Hooking", dto.EnableApiHooking == true ? "on" : "off"),
             ("Border Color", dto.BorderAccentHex),
             ("Disk Size", CliTextFormatter.FormatBytes(dto.FileSizeBytes)),
             ("Saved State", dto.HasSavedState ? "present" : "none"),
@@ -517,7 +542,8 @@ internal static class SandboxCommand
             PinnedOnHome: false,
             CreatedAtUtc: DateTimeOffset.UtcNow,
             LastUsedAtUtc: DateTimeOffset.UtcNow,
-            EnableBehaviorMonitoring: settings.EnableBehaviorMonitoring);
+            EnableBehaviorMonitoring: settings.EnableBehaviorMonitoring,
+            EnableApiHooking: settings.EnableApiHooking);
 
         SandboxProfile configured = ApplyProfileOptions(seedProfile, parsed, ctx, isRunningEphemeral: false, hasPlan9Device: true, "sandbox create");
 
@@ -682,13 +708,14 @@ internal static class SandboxCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, s_startOptions, "sandbox start");
         if (parsed.Positionals.Count != 1 || string.IsNullOrWhiteSpace(parsed.Positionals[0]))
         {
-            throw CliException.Usage("Usage: sandvisor sandbox start <id-or-name> [--no-attach] [--network ...]", command: "sandbox start");
+            throw CliException.Usage("Usage: sandvisor sandbox start <id-or-name> [--no-attach] [--network ...] [--api-hook|--no-api-hook]", command: "sandbox start");
         }
 
         string sandboxId = await ResourceResolver
             .ResolveSandboxIdForDirectCommandAsync(parsed.Positionals[0], ctx.Ipc, "sandbox start", cancellationToken)
             .ConfigureAwait(false);
 
+        bool? apiHookOverride = parsed.GetMutuallyExclusiveBool("api-hook", "no-api-hook", "sandbox start");
         NetworkIsolationMode? networkOverride = parsed.HasOption("network")
             ? CliValueParsers.ParseNetworkMode(parsed.GetValue("network")!, "sandbox start")
             : null;
@@ -713,7 +740,8 @@ internal static class SandboxCommand
             LifecycleMode: LifecycleMode.Persistent,
             SandboxId: sandboxId,
             NetworkOverride: networkOverride,
-            CustomNetworkProfile: customNetwork);
+            CustomNetworkProfile: customNetwork,
+            ApiHookingOverride: apiHookOverride);
 
         IpcResponse response = await ctx.Ipc.SendAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.LaunchSandbox, Launch: launchRequest),
@@ -763,6 +791,185 @@ internal static class SandboxCommand
             }
         }
 
+        return CliExitCodes.Success;
+    }
+
+    private static async Task<int> HandleLaunchAsync(
+        string[] args,
+        CliContext ctx,
+        CancellationToken cancellationToken)
+    {
+        const string Cmd = "sandbox launch";
+        ParsedCommandArgs parsed = CliArgumentParser.Parse(args, s_launchOptions, Cmd);
+        if (parsed.Positionals.Count > 1)
+        {
+            throw CliException.Usage(
+                "Usage: sandvisor sandbox launch [<sandbox-id-or-name> | <target-path>] [--sandbox <id-or-name>] [--mode ephemeral|persistent] [--template <id-or-name>] [--network ...] [--monitoring|--no-monitoring] [--api-hook|--no-api-hook] [--no-attach]",
+                command: Cmd);
+        }
+
+        bool hasModeOption = parsed.HasOption("mode");
+        LifecycleMode mode = hasModeOption
+            ? CliValueParsers.ParseLifecycleMode(parsed.GetValue("mode")!, Cmd)
+            : LifecycleMode.Ephemeral;
+
+        string? sandboxArg = parsed.GetValue("sandbox");
+        string? templateArg = parsed.GetValue("template");
+        string? rawPositional = parsed.Positionals.Count == 1 ? parsed.Positionals[0].Trim() : null;
+        string? targetPath = null;
+
+        if (!string.IsNullOrWhiteSpace(rawPositional))
+        {
+            bool looksLikeLocalPath = File.Exists(rawPositional)
+                || Directory.Exists(rawPositional)
+                || Path.IsPathRooted(rawPositional)
+                || rawPositional.Contains('\\')
+                || rawPositional.Contains('/');
+
+            if (!string.IsNullOrWhiteSpace(sandboxArg) || hasModeOption || !string.IsNullOrWhiteSpace(templateArg) || looksLikeLocalPath)
+            {
+                targetPath = CliPathHelper.NormalizeLocalHostPath(rawPositional, ctx.Env.CurrentDirectory, "target path", Cmd);
+            }
+            else
+            {
+                sandboxArg = rawPositional;
+            }
+        }
+
+        NetworkIsolationMode? networkOverride = parsed.HasOption("network")
+            ? CliValueParsers.ParseNetworkMode(parsed.GetValue("network")!, Cmd)
+            : null;
+        string? vpnAdapter = parsed.GetValue("vpn-adapter");
+        string? bridgeAdapter = parsed.GetValue("bridge-adapter");
+        ClipboardMode? clipboardOverride = parsed.HasOption("clipboard")
+            ? CliValueParsers.ParseClipboardMode(parsed.GetValue("clipboard")!, Cmd)
+            : null;
+        bool? monitoringOverride = parsed.GetMutuallyExclusiveBool("monitoring", "no-monitoring", Cmd);
+        bool? apiHookOverride = parsed.GetMutuallyExclusiveBool("api-hook", "no-api-hook", Cmd);
+        GpuMode? gpuModeOverride = parsed.HasOption("gpu")
+            ? CliValueParsers.ParseGpuMode(parsed.GetValue("gpu")!, Cmd, allowSpecific: true)
+            : null;
+        string? gpuDevicePath = parsed.GetValue("gpu-device")?.Trim();
+        string? passThroughArgs = parsed.GetValue("args");
+        bool noAttach = parsed.HasFlag("no-attach");
+
+        if (gpuModeOverride == GpuMode.SpecificDevice && string.IsNullOrWhiteSpace(gpuDevicePath))
+        {
+            throw CliException.Usage("Option '--gpu specific' requires '--gpu-device <interface-path>'.", command: Cmd);
+        }
+
+        if (!string.IsNullOrWhiteSpace(gpuDevicePath) && gpuModeOverride != GpuMode.SpecificDevice)
+        {
+            throw CliException.Usage("Option '--gpu-device' may only be used together with '--gpu specific'.", command: Cmd);
+        }
+
+        NetworkProfileConfig? customNetwork = null;
+        if (!string.IsNullOrWhiteSpace(vpnAdapter) || !string.IsNullOrWhiteSpace(bridgeAdapter))
+        {
+            customNetwork = CliValueParsers.BuildNetworkProfileWithOverrides(
+                existing: null,
+                modeOverride: networkOverride,
+                vpnAdapter: vpnAdapter,
+                bridgeAdapter: bridgeAdapter,
+                commandContext: Cmd);
+            networkOverride = customNetwork.Mode;
+        }
+
+        string? resolvedSandboxId = null;
+        if (!string.IsNullOrWhiteSpace(sandboxArg))
+        {
+            resolvedSandboxId = await ResourceResolver
+                .ResolveSandboxIdForDirectCommandAsync(sandboxArg, ctx.Ipc, Cmd, cancellationToken)
+                .ConfigureAwait(false);
+            if (!hasModeOption)
+            {
+                mode = LifecycleMode.Persistent;
+            }
+        }
+
+        string? resolvedTemplateId = null;
+        if (!string.IsNullOrWhiteSpace(templateArg))
+        {
+            resolvedTemplateId = await ResourceResolver
+                .ResolveTemplateIdForDirectCommandAsync(templateArg, ctx.Ipc, Cmd, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        string operationId = Guid.NewGuid().ToString("N");
+        var launchRequest = new LaunchSandboxRequest(
+            TargetPath: targetPath,
+            Arguments: passThroughArgs,
+            LifecycleMode: mode,
+            SandboxId: resolvedSandboxId,
+            TemplateId: resolvedTemplateId,
+            NetworkOverride: networkOverride,
+            CustomNetworkProfile: customNetwork,
+            ClipboardOverride: clipboardOverride,
+            BehaviorMonitoringOverride: monitoringOverride,
+            GpuModeOverride: gpuModeOverride,
+            OperationId: operationId,
+            GpuDeviceInterfacePathOverride: gpuDevicePath,
+            ApiHookingOverride: apiHookOverride);
+
+        IpcResponse response = await ctx.Ipc.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.LaunchSandbox, Launch: launchRequest),
+            Cmd,
+            cancellationToken,
+            defaultTimeout: s_launchTimeout).ConfigureAwait(false);
+
+        if (!response.Success || response.LaunchedSandbox is null)
+        {
+            throw CliException.FromIpcResponse(response, "Failed to launch sandbox.", Cmd);
+        }
+
+        RunningSandboxInfo launched = response.LaunchedSandbox;
+        var warnings = CollectWarnings(response.WarningMessage);
+        bool attached = false;
+        if (!noAttach)
+        {
+            (bool ok, string? err) = await DesktopAppActivator
+                .LaunchOrActivateAsync(["--attach", launched.SandboxId], ctx.Env, ctx.Logger, cancellationToken)
+                .ConfigureAwait(false);
+            attached = ok;
+            if (!ok)
+            {
+                warnings.Add($"Sandbox '{launched.SandboxId}' started, but attaching desktop RAIL display failed: {err ?? "Sandvisor.App.exe unavailable"}.");
+            }
+        }
+
+        var dto = new CliLaunchResultDto(
+            SandboxId: launched.SandboxId,
+            Name: launched.Name,
+            State: launched.State,
+            LifecycleMode: launched.LifecycleMode,
+            NetworkMode: launched.NetworkMode,
+            Attached: attached,
+            OperationId: operationId,
+            Sandbox: CliRunningSandboxDto.FromRunningInfo(launched));
+
+        if (ctx.Output.IsJson)
+        {
+            ctx.Output.WriteJsonSuccess(Cmd, dto, CliJsonContext.Default.CliLaunchResultDto, warnings);
+            return CliExitCodes.Success;
+        }
+
+        ctx.Output.WriteWarnings(warnings);
+        if (ctx.Output.IsQuiet)
+        {
+            ctx.Output.Stdout.WriteLine(launched.SandboxId);
+            return CliExitCodes.Success;
+        }
+
+        CliTextFormatter.WriteKeyValues(ctx.Output.Stdout,
+        [
+            ("Sandbox ID", launched.SandboxId),
+            ("Name", launched.Name),
+            ("State", launched.State.ToString()),
+            ("Mode", launched.LifecycleMode.ToString()),
+            ("Network", CliValueParsers.FormatNetworkModeCli(launched.NetworkMode)),
+            ("API Hooking", launched.IsApiHookingEnabled ? "on" : "off"),
+            ("Attached", attached ? "yes" : "no"),
+        ]);
         return CliExitCodes.Success;
     }
 
@@ -1218,7 +1425,8 @@ internal static class SandboxCommand
         PinnedOnHome: false,
         CreatedAtUtc: running.StartedAtUtc,
         LastUsedAtUtc: running.StartedAtUtc,
-        EnableBehaviorMonitoring: running.IsTelemetryEnabled);
+        EnableBehaviorMonitoring: running.IsTelemetryEnabled,
+        EnableApiHooking: running.IsApiHookingEnabled);
 
     private static SandboxProfile ApplyProfileOptions(
         SandboxProfile profile,
@@ -1244,6 +1452,7 @@ internal static class SandboxCommand
         bool? printers = parsed.GetMutuallyExclusiveBool("printers", "no-printers", commandContext);
         bool? comPorts = parsed.GetMutuallyExclusiveBool("com-ports", "no-com-ports", commandContext);
         bool? monitoring = parsed.GetMutuallyExclusiveBool("monitoring", "no-monitoring", commandContext);
+        bool? apiHooking = parsed.GetMutuallyExclusiveBool("api-hook", "no-api-hook", commandContext);
         bool? pinned = parsed.GetMutuallyExclusiveBool("pin", "no-pin", commandContext);
         string? borderColor = parsed.HasOption("border-color")
             ? CliValueParsers.ValidateHexBorderColor(parsed.GetValue("border-color")!, commandContext)
@@ -1269,7 +1478,7 @@ internal static class SandboxCommand
             {
                 throw CliException.PreconditionFailed(
                     IpcErrorCodes.PreconditionFailed,
-                    "Running ephemeral sandboxes only support live-applicable updates (--border-color, --monitoring/--no-monitoring, compatible --network/--vpn-adapter, and live --add-share/--remove-share).",
+                    "Running ephemeral sandboxes only support live-applicable updates (--border-color, --monitoring/--no-monitoring, --api-hook/--no-api-hook, compatible --network/--vpn-adapter, and live --add-share/--remove-share).",
                     command: commandContext);
             }
         }
@@ -1368,6 +1577,7 @@ internal static class SandboxCommand
             BorderAccentHex = borderColor ?? profile.BorderAccentHex,
             PinnedOnHome = pinned ?? profile.PinnedOnHome,
             EnableBehaviorMonitoring = monitoring ?? profile.EnableBehaviorMonitoring,
+            EnableApiHooking = apiHooking ?? profile.EnableApiHooking,
         };
     }
 

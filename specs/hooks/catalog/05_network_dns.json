@@ -1,0 +1,348 @@
+{
+  "schema_version": 1,
+  "domain": "network_dns",
+  "apis": [
+    {
+      "id": "0x0601",
+      "symbol": "WinHttpConnect",
+      "api_name": "WinHttpConnect",
+      "module": "winhttp.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "server", "wire_type": "Utf8" },
+        { "slot": 1, "label": "port", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x0602",
+      "symbol": "WinHttpOpenRequest",
+      "api_name": "WinHttpOpenRequest",
+      "module": "winhttp.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "verb", "wire_type": "Utf8" },
+        { "slot": 1, "label": "object", "wire_type": "Utf8" },
+        { "slot": 2, "label": "flags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0603",
+      "symbol": "WinHttpSendRequest",
+      "api_name": "WinHttpSendRequest",
+      "module": "winhttp.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "headers", "wire_type": "Utf8" },
+        { "slot": 1, "label": "body", "wire_type": "BytesPreview" },
+        { "slot": 2, "label": "totalLen", "wire_type": "U32", "format": "size" }
+      ]
+    },
+    {
+      "id": "0x0604",
+      "symbol": "WinHttpReadData",
+      "api_name": "WinHttpReadData",
+      "module": "winhttp.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0605",
+      "symbol": "InternetConnectW",
+      "api_name": "InternetConnectW",
+      "module": "wininet.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "server", "wire_type": "Utf8" },
+        { "slot": 1, "label": "port", "wire_type": "U32" },
+        { "slot": 2, "label": "service", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x0606",
+      "symbol": "HttpOpenRequestW",
+      "api_name": "HttpOpenRequestW",
+      "module": "wininet.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "verb", "wire_type": "Utf8" },
+        { "slot": 1, "label": "object", "wire_type": "Utf8" },
+        { "slot": 2, "label": "flags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0607",
+      "symbol": "HttpSendRequestW",
+      "api_name": "HttpSendRequestW",
+      "module": "wininet.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "headers", "wire_type": "Utf8" },
+        { "slot": 1, "label": "body", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0608",
+      "symbol": "InternetOpenUrlW",
+      "api_name": "InternetOpenUrlW",
+      "module": "wininet.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "url", "wire_type": "Utf8" },
+        { "slot": 1, "label": "flags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0609",
+      "symbol": "InternetReadFile",
+      "api_name": "InternetReadFile",
+      "module": "wininet.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x060A",
+      "symbol": "HttpQueryInfoW",
+      "api_name": "HttpQueryInfoW",
+      "module": "wininet.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "request", "wire_type": "Ptr" },
+        { "slot": 1, "label": "infoLevel", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x060B",
+      "symbol": "WsaConnect",
+      "api_name": "WSAConnect",
+      "module": "ws2_32.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "socket", "wire_type": "U64", "format": "hex" },
+        { "slot": 1, "label": "endpoint", "wire_type": "SockAddr" }
+      ]
+    },
+    {
+      "id": "0x060C",
+      "symbol": "WsaSend",
+      "api_name": "WSASend",
+      "module": "ws2_32.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x060D",
+      "symbol": "WsaRecv",
+      "api_name": "WSARecv",
+      "module": "ws2_32.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x060E",
+      "symbol": "SocketConnect",
+      "api_name": "connect",
+      "module": "ws2_32.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "socket", "wire_type": "U64", "format": "hex" },
+        { "slot": 1, "label": "endpoint", "wire_type": "SockAddr" }
+      ]
+    },
+    {
+      "id": "0x060F",
+      "symbol": "SocketSend",
+      "api_name": "send",
+      "module": "ws2_32.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0610",
+      "symbol": "SocketRecv",
+      "api_name": "recv",
+      "module": "ws2_32.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0611",
+      "symbol": "GetAddrInfoA",
+      "api_name": "getaddrinfo",
+      "module": "ws2_32.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "host", "wire_type": "Utf8" },
+        { "slot": 1, "label": "service", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0612",
+      "symbol": "GetAddrInfoW",
+      "api_name": "GetAddrInfoW",
+      "module": "ws2_32.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "host", "wire_type": "Utf8" },
+        { "slot": 1, "label": "service", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0613",
+      "symbol": "DnsQueryW",
+      "api_name": "DnsQuery_W",
+      "module": "dnsapi.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "name", "wire_type": "Utf8" },
+        { "slot": 1, "label": "type", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x0614",
+      "symbol": "DnsQueryEx",
+      "api_name": "DnsQueryEx",
+      "module": "dnsapi.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "name", "wire_type": "Utf8" },
+        { "slot": 1, "label": "type", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x0615",
+      "symbol": "WNetAddConnection2W",
+      "api_name": "WNetAddConnection2W",
+      "module": "mpr.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "remote", "wire_type": "Utf8" },
+        { "slot": 1, "label": "user", "wire_type": "Utf8" },
+        { "slot": 2, "label": "flags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0616",
+      "symbol": "WinHttpWriteData",
+      "api_name": "WinHttpWriteData",
+      "module": "winhttp.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "request", "wire_type": "Ptr" },
+        { "slot": 1, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0617",
+      "symbol": "WinHttpReceiveResponse",
+      "api_name": "WinHttpReceiveResponse",
+      "module": "winhttp.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "request", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0618",
+      "symbol": "WinHttpQueryHeaders",
+      "api_name": "WinHttpQueryHeaders",
+      "module": "winhttp.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "request", "wire_type": "Ptr" },
+        { "slot": 1, "label": "infoLevel", "wire_type": "U32", "format": "hex" },
+        { "slot": 2, "label": "headerName", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0619",
+      "symbol": "WinHttpSetOption",
+      "api_name": "WinHttpSetOption",
+      "module": "winhttp.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "handle", "wire_type": "Ptr" },
+        { "slot": 1, "label": "option", "wire_type": "U32", "format": "enum:WINHTTP_OPTION" },
+        { "slot": 2, "label": "bufLen", "wire_type": "U32", "format": "size" }
+      ]
+    },
+    {
+      "id": "0x061A",
+      "symbol": "WinHttpWebSocketCompleteUpgrade",
+      "api_name": "WinHttpWebSocketCompleteUpgrade",
+      "module": "winhttp.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "request", "wire_type": "Ptr" },
+        { "slot": 1, "label": "webSocket", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x061B",
+      "symbol": "WinHttpWebSocketSend",
+      "api_name": "WinHttpWebSocketSend",
+      "module": "winhttp.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "webSocket", "wire_type": "Ptr" },
+        { "slot": 1, "label": "bufferType", "wire_type": "U32" },
+        { "slot": 2, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x061C",
+      "symbol": "WinHttpWebSocketReceive",
+      "api_name": "WinHttpWebSocketReceive",
+      "module": "winhttp.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "webSocket", "wire_type": "Ptr" },
+        { "slot": 1, "label": "bufferType", "wire_type": "U32" },
+        { "slot": 2, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x061D",
+      "symbol": "MsQuicOpenVersion",
+      "api_name": "MsQuicOpenVersion",
+      "module": "msquic.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "version", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x061E",
+      "symbol": "MsQuicOpen2",
+      "api_name": "MsQuicOpen2",
+      "module": "msquic.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "apiTable", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x061F",
+      "symbol": "MsQuicStreamSend",
+      "api_name": "MsQuicStreamSend",
+      "module": "msquic.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "stream", "wire_type": "Ptr" },
+        { "slot": 1, "label": "flags", "wire_type": "U32", "format": "hex" },
+        { "slot": 2, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    }
+  ]
+}

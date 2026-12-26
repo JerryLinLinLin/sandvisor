@@ -11,6 +11,12 @@ indent_size = 4
 [*.{xml,csproj,props,targets,axaml,manifest,slnx}]
 indent_size = 2
 
+[src/Sandvisor.Hook/**/*.{c,h,asm,def}]
+indent_size = 2
+
+[src/Sandvisor.Hook/CMakeLists.txt]
+indent_size = 2
+
 [*.cs]
 # File-scoped namespaces, Allman braces, System usings first
 csharp_style_namespace_declarations = file_scoped:warning

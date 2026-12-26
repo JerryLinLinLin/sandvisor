@@ -1,0 +1,219 @@
+#ifndef SANDVISOR_HOOK_SRC_SV_MODULE_HOOKS_H_
+#define SANDVISOR_HOOK_SRC_SV_MODULE_HOOKS_H_
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include <windows.h>
+
+#include <sal.h>
+#include <winternl.h>
+
+#include "../include/sv_hook_abi.h"
+#include "sv_caller.h"
+#include "sv_tlv_encoder.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum SvModuleId {
+  kSvModUnknown = 0,
+  kSvModNtdll = 1,
+  kSvModKernelBase = 2,
+  kSvModKernel32 = 3,
+  kSvModUser32 = 4,
+  kSvModGdi32 = 5,
+  kSvModAdvapi32 = 6,
+  kSvModSechost = 7,
+  kSvModBcrypt = 8,
+  kSvModNcrypt = 9,
+  kSvModCrypt32 = 10,
+  kSvModCryptsp = 11,
+  kSvModWinHttp = 12,
+  kSvModWinInet = 13,
+  kSvModWs2_32 = 14,
+  kSvModDnsApi = 15,
+  kSvModShell32 = 16,
+  kSvModUrlmon = 17,
+  kSvModWtsApi32 = 18,
+  kSvModIphlpApi = 19,
+  kSvModAmsi = 20,
+  kSvModClrJit = 21,
+  kSvModOle32 = 22,
+  kSvModCombase = 23,
+  kSvModDbghelp = 24,
+  kSvModNetApi32 = 25,
+  kSvModMpr = 26,
+  kSvModOpenSsl = 27,
+  kSvModNss = 28,
+  kSvModRstrtMgr = 29,
+  kSvModVssApi = 30,
+  kSvModVaultCli = 31,
+  kSvModSspiCli = 32,
+  kSvModMsQuic = 33,
+  kSvModSetupApi = 34,
+  kSvModPowrProf = 35,
+  kSvModDxgi = 36,
+  kSvModJscript9Legacy = 37,
+  kSvModJscript9 = 38,
+  kSvModJscript = 39,
+  kSvModVbscript = 40,
+} SvModuleId;
+
+typedef struct SvIntegrityGuardSlot {
+  const char* name;
+  PVOID addr;
+  uint32_t generation;
+  uint8_t orig_bytes[8];
+  bool valid;
+} SvIntegrityGuardSlot;
+
+enum {
+  kSvMaxEtwGuardSlots = 5u,  // EtwEventWrite, Full, Ex, Transfer, NtTraceEvent
+};
+
+typedef struct SvHookSpec {
+  const char* export_name;
+  const char* display_name;
+  void* detour_fn;
+  void** orig_slot;
+  bool defer_last;
+} SvHookSpec;
+
+typedef struct SvPeExportInfo {
+  uint32_t size_of_image;
+  uint32_t export_dir_rva;
+  uint32_t export_dir_size;
+  uint32_t num_names;
+  uint32_t num_functions;
+  uint32_t addr_of_functions;
+  uint32_t addr_of_names;
+  uint32_t addr_of_ordinals;
+  size_t dll_name_len;
+  char dll_name[64];
+} SvPeExportInfo;
+
+// Records our own DLL instance handle (called from SvDllMain on DLL_PROCESS_ATTACH).
+void SvModuleHooksSetSelfModule(_In_opt_ PVOID module_base);
+
+// Walks already-loaded PEB->Ldr->InMemoryOrderModuleList, installs all matching hooks
+// in one immutable W^X startup batch slab, and registers LdrRegisterDllNotification
+// for dynamically loaded DLLs. Must be called from SvHookInit outside LdrpLoaderLock.
+NTSTATUS SvHooksInstallAll(_Out_ uint32_t* out_installed_count);
+
+// Serialized dynamic installation of a single non-exported hook (e.g. clrjit compileMethod).
+_Success_(NT_SUCCESS(return)) NTSTATUS
+    SvModuleInstallSingleDynamicHook(_In_z_ const char* name, _In_opt_ void* module_base,
+                                     _In_ void* target_addr, _In_ void* detour_addr,
+                                     _Outptr_ void** out_trampoline);
+
+// SEH-protected PE Export Directory helpers (safe under Loader Lock, detects forwarders).
+_Success_(return) bool SvPeGetExportInfo(_In_ PVOID module_base, _Out_ SvPeExportInfo* out_info);
+
+_Ret_maybenull_ PVOID SvPeResolveExport(_In_ PVOID module_base, _In_ const SvPeExportInfo* exp_info,
+                                        _In_z_ const char* func_name);
+
+// Checks whether an address falls within ntdll.dll, kernel32.dll, or kernelbase.dll.
+bool SvModuleIsSystemCoreAddress(_In_opt_ const void* addr,
+                                 _Outptr_opt_result_maybenull_ const char** out_dll_name,
+                                 _Out_opt_ uint16_t* out_name_len);
+
+// Checks whether an address falls specifically within ntdll.dll (Early Cascade detection).
+bool SvModuleIsNtdllAddress(_In_opt_ const void* addr);
+
+// Retrieves captured ntdll!EtwEventWrite address and initial 8-byte prologue snapshot.
+bool SvModuleGetEtwEventWriteInfo(_Outptr_result_maybenull_ PVOID* out_addr,
+                                  _Out_writes_bytes_(8) uint8_t out_orig_bytes[8]);
+
+// Retrieves all captured ntdll ETW integrity guard slots
+// (EtwEventWrite/Full/Ex/Transfer/NtTraceEvent).
+void SvModuleGetEtwGuardSlots(_Outptr_result_buffer_(*out_count)
+                                  const SvIntegrityGuardSlot** out_slots,
+                              _Out_ uint32_t* out_count);
+
+// Retrieves captured amsi!AmsiScanBuffer initial 8-byte prologue snapshot (when amsi.dll loaded).
+bool SvModuleGetAmsiGuardSlot(_Out_ SvIntegrityGuardSlot* out_slot);
+
+// Shared bounded SEH string & preview helpers (keep all hook frames < 1024 bytes).
+uint16_t SvHookReadWideToUtf8(_In_opt_ const uint16_t* wide_ptr,
+                              _Out_writes_bytes_to_(out_cap, return) char* out_buf,
+                              _In_ size_t out_cap, _Inout_opt_ uint16_t* io_flags);
+
+uint16_t SvHookReadUsToUtf8(_In_opt_ const UNICODE_STRING* us_ptr,
+                            _Out_writes_bytes_to_(out_cap, return) char* out_buf,
+                            _In_ size_t out_cap, _Inout_opt_ uint16_t* io_flags);
+
+uint16_t SvHookReadObjAttrPath(_In_opt_ const OBJECT_ATTRIBUTES* oa_ptr,
+                               _Out_writes_bytes_to_(out_cap, return) char* out_buf,
+                               _In_ size_t out_cap, _Inout_opt_ uint16_t* io_flags);
+
+uint16_t SvHookReadAnsiToUtf8(_In_opt_ const char* ansi_ptr,
+                              _Out_writes_bytes_to_(out_cap, return) char* out_buf,
+                              _In_ size_t out_cap, _Inout_opt_ uint16_t* io_flags);
+
+uint16_t SvHookReadBufferPreview(_In_opt_ const void* buf_ptr, _In_ size_t buf_len,
+                                 _Out_writes_bytes_to_(out_cap, return) char* out_buf,
+                                 _In_ size_t out_cap);
+
+uint32_t SvHookQueryPidFromProcessHandle(_In_opt_ HANDLE process_handle);
+
+void SvHookQueryPidTidFromThreadHandle(_In_opt_ HANDLE thread_handle, _Out_ uint32_t* out_pid,
+                                       _Out_ uint32_t* out_tid);
+
+// Publishes an API event with caller provenance (defaults detail to caller_module if NULL)
+// and periodically triggers throttled hook & ETW integrity verification.
+void SvHookPublishWithCaller(
+    _In_ SvApiId api_id, _In_ SvApiCategory category, _In_ uint16_t event_flags,
+    _In_ int32_t ntstatus_or_ret, _In_ const SvCallerInfo* caller, _In_ uint64_t aux_value,
+    _In_reads_bytes_opt_(arg1_len) const void* arg1, _In_ uint16_t arg1_len,
+    _In_reads_bytes_opt_(arg2_len) const void* arg2, _In_ uint16_t arg2_len,
+    _In_reads_bytes_opt_(detail_len) const void* detail, _In_ uint16_t detail_len);
+
+// Publishes a Compact Binary TLV v2 API event with caller module provenance and throttled
+// hook & ETW integrity verification.
+void SvHookPublishTlvWithCaller(_In_ SvApiId api_id, _In_ SvApiCategory category,
+                                _In_ uint16_t event_flags, _In_ int32_t ntstatus_or_ret,
+                                _In_ const SvCallerInfo* caller, _In_ uint64_t aux_value,
+                                _In_ const SvTlvBuilder* tlv);
+
+// Per-category hook catalog providers (implemented across the 6 modular .c files).
+void SvHooksProcessGetSpecs(_In_ SvModuleId mod_id,
+                            _Outptr_result_buffer_maybenull_(*out_count)
+                                const SvHookSpec** out_specs,
+                            _Out_ size_t* out_count);
+
+void SvHooksFileRegGetSpecs(_In_ SvModuleId mod_id,
+                            _Outptr_result_buffer_maybenull_(*out_count)
+                                const SvHookSpec** out_specs,
+                            _Out_ size_t* out_count);
+
+void SvHooksCryptoTlsGetSpecs(_In_ SvModuleId mod_id,
+                              _Outptr_result_buffer_maybenull_(*out_count)
+                                  const SvHookSpec** out_specs,
+                              _Out_ size_t* out_count);
+
+void SvHooksNetworkGetSpecs(_In_ SvModuleId mod_id,
+                            _Outptr_result_buffer_maybenull_(*out_count)
+                                const SvHookSpec** out_specs,
+                            _Out_ size_t* out_count);
+
+void SvHooksEvasionUnhookGetSpecs(_In_ SvModuleId mod_id,
+                                  _Outptr_result_buffer_maybenull_(*out_count)
+                                      const SvHookSpec** out_specs,
+                                  _Out_ size_t* out_count);
+
+void SvHooksScriptComGetSpecs(_In_ SvModuleId mod_id,
+                              _Outptr_result_buffer_maybenull_(*out_count)
+                                  const SvHookSpec** out_specs,
+                              _Out_ size_t* out_count);
+
+// Unhook & ETW integrity verifier implemented in sv_hooks_evasion_unhook.c.
+void SvVerifyHookIntegrity(_In_ const SvCallerInfo* caller, _In_ bool force);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif  // SANDVISOR_HOOK_SRC_SV_MODULE_HOOKS_H_

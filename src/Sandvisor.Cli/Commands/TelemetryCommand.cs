@@ -6,7 +6,7 @@ namespace Sandvisor.Cli.Commands;
 
 internal static class TelemetryCommand
 {
-    private static readonly string[] s_subcommands = ["summary", "query", "events", "scan", "extract", "dump-memory"];
+    private static readonly string[] s_subcommands = ["summary", "query", "api", "signals", "events", "scan", "extract", "dump-memory"];
 
     private static readonly HashSet<string> s_processFilterFields = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -31,6 +31,13 @@ internal static class TelemetryCommand
     private static readonly HashSet<string> s_networkFilterFields = new(StringComparer.OrdinalIgnoreCase)
     {
         "seq", "sequence", "protocol", "destination", "endpoint", "port", "process", "pid", "status",
+    };
+
+    private static readonly HashSet<string> s_apiFilterFields = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "seq", "sequence", "time", "process", "pid", "category", "api", "apiname",
+        "module", "arguments", "result", "returnstatus", "caller", "callermodule",
+        "callertier", "callertrusttier", "source",
     };
 
     private static readonly Dictionary<string, string> s_processSortColumns = new(StringComparer.OrdinalIgnoreCase)
@@ -103,6 +110,25 @@ internal static class TelemetryCommand
         ["isblocked"] = "IsBlocked",
     };
 
+    private static readonly Dictionary<string, string> s_apiSortColumns = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["seq"] = "Sequence",
+        ["sequence"] = "Sequence",
+        ["time"] = "Timestamp",
+        ["timestamp"] = "Timestamp",
+        ["timestamputc"] = "TimestampUtc",
+        ["process"] = "Process",
+        ["category"] = "Category",
+        ["api"] = "ApiName",
+        ["apiname"] = "ApiName",
+        ["module"] = "Module",
+        ["arguments"] = "Arguments",
+        ["result"] = "Result",
+        ["returnstatus"] = "Result",
+        ["callertier"] = "CallerTrustTier",
+        ["callertrusttier"] = "CallerTrustTier",
+    };
+
     public static async Task<int> ExecuteAsync(
         CliContext ctx,
         string[] args,
@@ -120,6 +146,8 @@ internal static class TelemetryCommand
         {
             "summary" => await HandleSummaryAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
             "query" => await HandleQueryAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
+            "api" => await HandleApiAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
+            "signals" => await HandleSignalsAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
             "events" => await HandleEventsAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
             "scan" => await HandleScanAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
             "extract" => await HandleExtractAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
@@ -191,7 +219,11 @@ internal static class TelemetryCommand
             GraphFiles: includeGraph ? s.GraphFiles : null,
             GraphRegistry: includeGraph ? s.GraphRegistry : null,
             GraphNetwork: includeGraph ? s.GraphNetwork : null,
-            ProcessIconsBase64: includeIcons ? s.ProcessIconsBase64 : null);
+            ProcessIconsBase64: includeIcons ? s.ProcessIconsBase64 : null,
+            ApiCount: s.ApiCount,
+            SecuritySignalCount: s.SecuritySignalCount,
+            SecuritySignals: s.SecuritySignals,
+            LatestHealthMetrics: s.LatestHealthMetrics);
 
         if (ctx.Output.IsJson)
         {
@@ -217,6 +249,8 @@ internal static class TelemetryCommand
             ("File Events", s.FileCount.ToString(CultureInfo.InvariantCulture)),
             ("Registry Events", s.RegistryCount.ToString(CultureInfo.InvariantCulture)),
             ("Network Events", s.NetworkCount.ToString(CultureInfo.InvariantCulture)),
+            ("API Events", s.ApiCount.ToString(CultureInfo.InvariantCulture)),
+            ("Security Signals", s.SecuritySignalCount.ToString(CultureInfo.InvariantCulture)),
             ("Extractable", s.HasExtractableArtifacts ? "yes" : "no"),
             ("Offline Scan", s.HasOfflineScan ? CliTextFormatter.FormatTimestamp(s.LastOfflineScanUtc) : (s.CanOfflineScan ? "available" : "unavailable")),
             ("Database Size", CliTextFormatter.FormatBytes(s.DatabaseSizeBytes)),
@@ -246,7 +280,7 @@ internal static class TelemetryCommand
         if (parsed.Positionals.Count != 1)
         {
             throw CliException.Usage(
-                "Usage: sandvisor telemetry query <sandbox-id-or-name> --tab <processes|artifacts|files|registry|network> [options]",
+                "Usage: sandvisor telemetry query <sandbox-id-or-name> --tab <processes|artifacts|files|registry|network|api> [options]",
                 command: "telemetry query");
         }
 
@@ -254,7 +288,7 @@ internal static class TelemetryCommand
         if (string.IsNullOrWhiteSpace(rawTab))
         {
             throw CliException.Usage(
-                "Option '--tab' is required. Valid tabs: processes, artifacts, files, registry, network.",
+                "Option '--tab' is required. Valid tabs: processes, artifacts, files, registry, network, api.",
                 command: "telemetry query");
         }
 
@@ -332,6 +366,230 @@ internal static class TelemetryCommand
             CultureInfo.InvariantCulture,
             $"Sandbox {pageResp.SandboxId} | Tab: {pageResp.Tab} | Page {pageResp.Page}/{Math.Max(1, pageResp.TotalPages)} | Total: {pageResp.TotalCount}"));
         WriteHumanPageTable(ctx.Output.Stdout, pageResp);
+        return CliExitCodes.Success;
+    }
+
+    private static async Task<int> HandleApiAsync(
+        CliContext ctx,
+        string[] args,
+        CancellationToken cancellationToken)
+    {
+        const string Cmd = "telemetry api";
+        CliOptionSpec[] specs =
+        [
+            new("page", ExpectsValue: true),
+            new("page-size", ExpectsValue: true),
+            new("search", ExpectsValue: true),
+            new("category", ExpectsValue: true),
+            new("filter", ExpectsValue: true, Repeatable: true),
+            new("logic", ExpectsValue: true),
+            new("sort", ExpectsValue: true),
+            new("desc"),
+            new("include-icons"),
+        ];
+
+        ParsedCommandArgs parsed = CliArgumentParser.Parse(args, specs, Cmd);
+        if (parsed.Positionals.Count != 1)
+        {
+            throw CliException.Usage(
+                "Usage: sandvisor telemetry api <sandbox-id-or-name> [--page N] [--page-size N] [--search text] [--category cat] [--filter field:op:value] [--logic and|or] [--sort col] [--desc]",
+                command: Cmd);
+        }
+
+        int page = parsed.GetInt("page", 1, 1_000_000, Cmd) ?? 1;
+        int pageSize = parsed.GetInt("page-size", 1, 200, Cmd) ?? 50;
+        TelemetryFilterLogic logic = ParseFilterLogic(parsed.GetValue("logic"));
+
+        var conditions = new List<TelemetryFilterCondition>();
+        string? rawCategory = parsed.GetValue("category");
+        if (!string.IsNullOrWhiteSpace(rawCategory))
+        {
+            conditions.Add(new TelemetryFilterCondition("category", TelemetryFilterOperator.Equals, rawCategory.Trim()));
+        }
+
+        IReadOnlyList<string> rawFilters = parsed.GetValues("filter");
+        for (int i = 0; i < rawFilters.Count; i++)
+        {
+            conditions.Add(ParseFilterCondition(rawFilters[i], TelemetryPageTab.Api));
+        }
+
+        TelemetryFilterGroup? filterGroup = conditions.Count > 0
+            ? new TelemetryFilterGroup(logic, conditions)
+            : null;
+
+        string? rawSort = parsed.GetValue("sort");
+        string? sortColumn = rawSort is not null ? ValidateAndMapSortColumn(rawSort, TelemetryPageTab.Api) : null;
+        bool includeIcons = parsed.HasFlag("include-icons");
+
+        string sandboxId = await ResourceResolver.ResolveSandboxIdForDirectCommandAsync(
+            parsed.Positionals[0],
+            ctx.Ipc,
+            Cmd,
+            cancellationToken).ConfigureAwait(false);
+
+        var query = new TelemetryPageQueryRequest(
+            SandboxId: sandboxId,
+            Tab: TelemetryPageTab.Api,
+            Page: page,
+            PageSize: pageSize,
+            SearchText: parsed.GetValue("search"),
+            SortColumn: sortColumn,
+            SortDescending: parsed.HasFlag("desc"),
+            IncludeIcons: includeIcons,
+            FilterGroup: filterGroup);
+
+        IpcResponse response = await ctx.Ipc.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.QuerySandboxTelemetryPage,
+                SandboxId: sandboxId,
+                TelemetryPageQuery: query),
+            Cmd,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!response.Success || response.TelemetryPage is null)
+        {
+            throw CliException.FromIpcResponse(response, $"Failed to query API telemetry for '{sandboxId}'.", Cmd);
+        }
+
+        TelemetryPageResponse pageResp = includeIcons
+            ? response.TelemetryPage
+            : response.TelemetryPage with { ProcessIconsBase64 = null };
+
+        if (ctx.Output.IsJson)
+        {
+            ctx.Output.WriteJsonSuccess(Cmd, pageResp, CliJsonContext.Default.TelemetryPageResponse);
+            return CliExitCodes.Success;
+        }
+
+        if (ctx.Output.IsQuiet)
+        {
+            WriteQuietPageRows(ctx.Output.Stdout, pageResp);
+            return CliExitCodes.Success;
+        }
+
+        ctx.Output.Stdout.WriteLine(string.Create(
+            CultureInfo.InvariantCulture,
+            $"Sandbox {pageResp.SandboxId} | Tab: {pageResp.Tab} | Page {pageResp.Page}/{Math.Max(1, pageResp.TotalPages)} | Total: {pageResp.TotalCount}"));
+        WriteHumanPageTable(ctx.Output.Stdout, pageResp);
+        return CliExitCodes.Success;
+    }
+
+    private static async Task<int> HandleSignalsAsync(
+        CliContext ctx,
+        string[] args,
+        CancellationToken cancellationToken)
+    {
+        const string Cmd = "telemetry signals";
+        CliOptionSpec[] specs =
+        [
+            new("min-severity", ExpectsValue: true),
+        ];
+
+        ParsedCommandArgs parsed = CliArgumentParser.Parse(args, specs, Cmd);
+        if (parsed.Positionals.Count != 1)
+        {
+            throw CliException.Usage(
+                "Usage: sandvisor telemetry signals <sandbox-id-or-name> [--min-severity <info|low|medium|high|critical>]",
+                command: Cmd);
+        }
+
+        TelemetrySignalSeverity? minSeverity = null;
+        string? rawSeverity = parsed.GetValue("min-severity");
+        if (!string.IsNullOrWhiteSpace(rawSeverity))
+        {
+            minSeverity = ParseSignalSeverity(rawSeverity, Cmd);
+        }
+
+        string sandboxId = await ResourceResolver.ResolveSandboxIdForDirectCommandAsync(
+            parsed.Positionals[0],
+            ctx.Ipc,
+            Cmd,
+            cancellationToken).ConfigureAwait(false);
+
+        IpcResponse response = await ctx.Ipc.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.GetSandboxTelemetrySummary,
+                SandboxId: sandboxId),
+            Cmd,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!response.Success || response.TelemetrySummary is null)
+        {
+            throw CliException.FromIpcResponse(response, $"Failed to query telemetry signals for '{sandboxId}'.", Cmd);
+        }
+
+        TelemetrySummaryResponse s = response.TelemetrySummary;
+        IReadOnlyList<TelemetrySecuritySignal> rawSignals = s.SecuritySignals ?? [];
+        List<TelemetrySecuritySignal> filtered = new(rawSignals.Count);
+        for (int i = 0; i < rawSignals.Count; i++)
+        {
+            if (!minSeverity.HasValue || rawSignals[i].Severity >= minSeverity.Value)
+            {
+                filtered.Add(rawSignals[i]);
+            }
+        }
+
+        var dto = new CliTelemetrySignalsDto(
+            SandboxId: s.SandboxId,
+            SandboxName: s.SandboxName,
+            IsRunning: s.IsRunning,
+            AgentHealth: s.AgentHealth,
+            SecuritySignalCount: filtered.Count,
+            Signals: filtered,
+            LatestHealthMetrics: s.LatestHealthMetrics);
+
+        if (ctx.Output.IsJson)
+        {
+            ctx.Output.WriteJsonSuccess(Cmd, dto, CliJsonContext.Default.CliTelemetrySignalsDto);
+            return CliExitCodes.Success;
+        }
+
+        if (ctx.Output.IsQuiet)
+        {
+            for (int i = 0; i < filtered.Count; i++)
+            {
+                TelemetrySecuritySignal sig = filtered[i];
+                ctx.Output.Stdout.WriteLine(CliTextFormatter.SanitizeDisplay($"{sig.SignalCode} ({sig.Severity})"));
+            }
+
+            return CliExitCodes.Success;
+        }
+
+        ctx.Output.Stdout.WriteLine(string.Create(
+            CultureInfo.InvariantCulture,
+            $"Sandbox {s.SandboxName} ({s.SandboxId}) | Security Signals: {filtered.Count}"));
+
+        if (filtered.Count == 0)
+        {
+            ctx.Output.Stdout.WriteLine("No security signals recorded.");
+            return CliExitCodes.Success;
+        }
+
+        var rows = new List<string[]>(filtered.Count);
+        for (int i = 0; i < filtered.Count; i++)
+        {
+            TelemetrySecuritySignal sig = filtered[i];
+            string proc = !string.IsNullOrWhiteSpace(sig.ProcessName)
+                ? (sig.ProcessId > 0 ? $"{sig.ProcessName} ({sig.ProcessId})" : sig.ProcessName)
+                : (sig.ProcessId > 0 ? $"PID {sig.ProcessId}" : "-");
+            rows.Add(
+            [
+                sig.TimestampUtc.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture),
+                sig.Severity.ToString(),
+                sig.TrustLevel == TelemetryTrustLevel.HostVerified ? "host" : "guest",
+                sig.Score.ToString(CultureInfo.InvariantCulture),
+                sig.SignalCode,
+                proc,
+                CliTextFormatter.Truncate(sig.Summary, 60),
+            ]);
+        }
+
+        CliTextFormatter.WriteTable(
+            ctx.Output.Stdout,
+            ["TIME", "SEVERITY", "TRUST", "SCORE", "CODE", "PROCESS", "SUMMARY"],
+            rows);
         return CliExitCodes.Success;
     }
 
@@ -586,7 +844,10 @@ internal static class TelemetryCommand
             Registry: snapshot.Registry,
             Network: snapshot.Network,
             OfflineArtifacts: snapshot.OfflineArtifacts,
-            ProcessIconsBase64: includeIcons ? snapshot.ProcessIconsBase64 : null);
+            ProcessIconsBase64: includeIcons ? snapshot.ProcessIconsBase64 : null,
+            ApiEvents: snapshot.ApiEvents,
+            SecuritySignals: snapshot.SecuritySignals,
+            HealthMetrics: snapshot.HealthMetrics);
 
         if (ctx.Output.IsJson)
         {
@@ -608,6 +869,8 @@ internal static class TelemetryCommand
             ("Files", snapshot.Files.Count.ToString(CultureInfo.InvariantCulture)),
             ("Registry", snapshot.Registry.Count.ToString(CultureInfo.InvariantCulture)),
             ("Network", snapshot.Network.Count.ToString(CultureInfo.InvariantCulture)),
+            ("API Events", (snapshot.ApiEvents?.Count ?? 0).ToString(CultureInfo.InvariantCulture)),
+            ("Security Signals", (snapshot.SecuritySignals?.Count ?? 0).ToString(CultureInfo.InvariantCulture)),
             ("Offline Artifacts", (snapshot.OfflineArtifacts?.Count ?? 0).ToString(CultureInfo.InvariantCulture)),
         ]);
         return CliExitCodes.Success;
@@ -620,9 +883,22 @@ internal static class TelemetryCommand
         "files" or "file" => TelemetryPageTab.Files,
         "registry" or "reg" => TelemetryPageTab.Registry,
         "network" or "net" => TelemetryPageTab.Network,
+        "api" or "apis" or "api-events" => TelemetryPageTab.Api,
         _ => throw CliException.Usage(
-            $"Invalid --tab value '{raw}'. Valid tabs: processes, artifacts, files, registry, network.",
+            $"Invalid --tab value '{raw}'. Valid tabs: processes, artifacts, files, registry, network, api.",
             command: "telemetry query"),
+    };
+
+    private static TelemetrySignalSeverity ParseSignalSeverity(string raw, string commandContext) => raw.Trim().ToLowerInvariant() switch
+    {
+        "info" => TelemetrySignalSeverity.Info,
+        "low" => TelemetrySignalSeverity.Low,
+        "medium" or "med" => TelemetrySignalSeverity.Medium,
+        "high" => TelemetrySignalSeverity.High,
+        "critical" or "crit" => TelemetrySignalSeverity.Critical,
+        _ => throw CliException.Usage(
+            $"Invalid --min-severity value '{raw}'. Valid values: info, low, medium, high, critical.",
+            command: commandContext),
     };
 
     private static TelemetryFilterLogic ParseFilterLogic(string? raw)
@@ -685,6 +961,7 @@ internal static class TelemetryCommand
         TelemetryPageTab.Files => s_fileFilterFields,
         TelemetryPageTab.Registry => s_registryFilterFields,
         TelemetryPageTab.Network => s_networkFilterFields,
+        TelemetryPageTab.Api => s_apiFilterFields,
         _ => s_processFilterFields,
     };
 
@@ -697,6 +974,7 @@ internal static class TelemetryCommand
             TelemetryPageTab.Files => s_fileSortColumns,
             TelemetryPageTab.Registry => s_registrySortColumns,
             TelemetryPageTab.Network => s_networkSortColumns,
+            TelemetryPageTab.Api => s_apiSortColumns,
             _ => s_processSortColumns,
         };
 
@@ -749,6 +1027,17 @@ internal static class TelemetryCommand
                     string dest = CliTextFormatter.SanitizeDisplay(
                         string.IsNullOrWhiteSpace(n.DomainName) ? n.RemoteEndpoint : n.DomainName);
                     stdout.WriteLine(string.Create(CultureInfo.InvariantCulture, $"{dest}:{n.RemotePort}"));
+                }
+
+                break;
+            case TelemetryPageTab.Api when page.ApiEvents is not null:
+                for (int i = 0; i < page.ApiEvents.Count; i++)
+                {
+                    TelemetryApiEvent e = page.ApiEvents[i];
+                    string name = string.IsNullOrWhiteSpace(e.ModuleName)
+                        ? e.ApiName
+                        : $"{e.ModuleName}!{e.ApiName}";
+                    stdout.WriteLine(CliTextFormatter.SanitizeDisplay(name));
                 }
 
                 break;
@@ -827,6 +1116,25 @@ internal static class TelemetryCommand
                         string.Create(CultureInfo.InvariantCulture, $"{(string.IsNullOrWhiteSpace(n.DomainName) ? n.RemoteEndpoint : n.DomainName)}:{n.RemotePort}"),
                         n.IsBlocked ? "blocked" : "allowed",
                         n.ProcessName ?? "-",
+                    }).ToArray());
+                break;
+
+            case TelemetryPageTab.Api when page.ApiEvents is { Count: > 0 }:
+                CliTextFormatter.WriteTable(
+                    stdout,
+                    ["TIME", "PROCESS", "CATEGORY", "API", "ARGUMENTS", "RESULT"],
+                    page.ApiEvents.Select(static e => new[]
+                    {
+                        e.TimestampUtc.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture),
+                        !string.IsNullOrWhiteSpace(e.ProcessName)
+                            ? (e.ProcessId > 0 ? $"{e.ProcessName} ({e.ProcessId})" : e.ProcessName)
+                            : (e.ProcessId > 0 ? $"PID {e.ProcessId}" : "-"),
+                        e.Category,
+                        e.ApiName,
+                        CliTextFormatter.Truncate(e.ArgumentsSummary, 48),
+                        e.CallerTrustTier >= 2
+                            ? $"{(string.IsNullOrWhiteSpace(e.ReturnStatus) ? "-" : e.ReturnStatus)} [unbacked]"
+                            : (string.IsNullOrWhiteSpace(e.ReturnStatus) ? "-" : e.ReturnStatus),
                     }).ToArray());
                 break;
 

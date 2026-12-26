@@ -37,6 +37,8 @@ internal static class ExecCommand
         new("target", ExpectsValue: true, Repeatable: true),
         new("monitoring"),
         new("no-monitoring"),
+        new("api-hook"),
+        new("no-api-hook"),
         new("keep"),
     ];
 
@@ -68,6 +70,7 @@ internal static class ExecCommand
         bool elevated = parsed.HasFlag("elevated");
         bool? explicitStdin = parsed.GetMutuallyExclusiveBool("stdin", "no-stdin", commandName);
         bool? monitoringOverride = parsed.GetMutuallyExclusiveBool("monitoring", "no-monitoring", commandName);
+        bool? apiHookOverride = parsed.GetMutuallyExclusiveBool("api-hook", "no-api-hook", commandName);
 
         string? shell = parsed.GetValue("shell")?.Trim().ToLowerInvariant();
         if (shell is not null && shell is not (ExecShellModes.Cmd or ExecShellModes.PowerShell or ExecShellModes.Pwsh))
@@ -135,12 +138,13 @@ internal static class ExecCommand
             || !string.IsNullOrWhiteSpace(networkArg)
             || ephemeralTargetSpecs.Count > 0
             || monitoringOverride.HasValue
+            || apiHookOverride.HasValue
             || keep;
 
         if (!ephemeral && hasEphemeralOnlyFlags)
         {
             throw CliException.Usage(
-                "Options --template, --network, --target, --monitoring/--no-monitoring, and --keep can only be used together with '--ephemeral'.",
+                "Options --template, --network, --target, --monitoring/--no-monitoring, --api-hook/--no-api-hook, and --keep can only be used together with '--ephemeral'.",
                 hint: "For advanced launch options, use 'sandvisor run --no-attach ...' followed by 'sandvisor exec <sandbox-id> -- <command>'.",
                 command: commandName);
         }
@@ -259,6 +263,7 @@ internal static class ExecCommand
                 networkArg,
                 ephemeralTargetSpecs,
                 monitoringOverride,
+                apiHookOverride,
                 ctx,
                 commandName,
                 cancellationToken).ConfigureAwait(false);
@@ -681,6 +686,7 @@ internal static class ExecCommand
         string? networkArg,
         IReadOnlyList<string> targetSpecs,
         bool? monitoringOverride,
+        bool? apiHookOverride,
         CliContext ctx,
         string commandName,
         CancellationToken cancellationToken)
@@ -744,6 +750,7 @@ internal static class ExecCommand
             TemplateId: resolvedTemplateId,
             NetworkOverride: networkOverride,
             BehaviorMonitoringOverride: monitoringOverride,
+            ApiHookingOverride: apiHookOverride,
             TargetEntries: targets,
             OperationId: operationId);
 

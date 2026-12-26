@@ -5,6 +5,7 @@ using System.Globalization;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
@@ -18,7 +19,13 @@ public sealed record HcnEndpointAllocation(
     string EndpointName,
     NetworkIsolationMode Mode);
 
-public sealed class HcnNetworkManager : IDisposable
+public sealed record HcnEndpointTrafficStats(
+    ulong BytesSent,
+    ulong BytesReceived,
+    ulong PacketsSent,
+    ulong PacketsReceived);
+
+public sealed partial class HcnNetworkManager : IDisposable
 {
     public const string SandvisorOwner = "Sandvisor";
     public const string NatNetworkName = "Sandvisor-NAT";
@@ -441,6 +448,262 @@ public sealed class HcnNetworkManager : IDisposable
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         return _wfpIsolation.IsFilterActiveInKernel(filterId);
+    }
+
+    public string? TryGetManagedEndpointSubnet(Guid endpointId)
+    {
+        if (endpointId == Guid.Empty || IsDisposed)
+        {
+            return null;
+        }
+
+        return _managedEndpoints.TryGetValue(endpointId, out ManagedEndpointState? state)
+            ? state.SubnetPrefix
+            : null;
+    }
+
+    public bool TryStartWfpNetEventAudit(Action<Guid, TelemetryNetworkEvent> onBlockedPacket)
+    {
+        ArgumentNullException.ThrowIfNull(onBlockedPacket);
+        if (IsDisposed)
+        {
+            return false;
+        }
+
+        return _wfpIsolation.TryStartNetEventAudit(onBlockedPacket);
+    }
+
+    public void StopWfpNetEventAudit()
+    {
+        _wfpIsolation.StopNetEventAudit();
+    }
+
+    public async Task<HcnEndpointTrafficStats?> TryQueryEndpointTrafficStatsAsync(
+        Guid endpointId,
+        CancellationToken cancellationToken = default)
+    {
+        if (endpointId == Guid.Empty || IsDisposed)
+        {
+            return null;
+        }
+
+        try
+        {
+            return await Task.Run(
+                () => TryQueryEndpointTrafficStatsCore(endpointId),
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is HcnOperationException
+            or UnauthorizedAccessException
+            or Win32Exception
+            or DllNotFoundException
+            or EntryPointNotFoundException
+            or BadImageFormatException
+            or JsonException
+            or ObjectDisposedException)
+        {
+            return null;
+        }
+    }
+
+    private static HcnEndpointTrafficStats? TryQueryEndpointTrafficStatsCore(Guid endpointId)
+    {
+        using SafeHcnEndpointHandle handle = ComputeNetwork.OpenEndpoint(endpointId);
+
+        string? statsJson = TryQueryRawEndpointStatsJson(handle);
+        if (!string.IsNullOrWhiteSpace(statsJson)
+            && TryParseEndpointTrafficStats(statsJson, out HcnEndpointTrafficStats? parsedStats))
+        {
+            return parsedStats;
+        }
+
+        string propsJson = ComputeNetwork.QueryEndpointProperties(handle, s_detailedQueryJson);
+        return TryParseEndpointTrafficStats(propsJson, out HcnEndpointTrafficStats? propsStats)
+            ? propsStats
+            : null;
+    }
+
+    private static string? TryQueryRawEndpointStatsJson(SafeHcnEndpointHandle handle)
+    {
+        nint statsPtr = nint.Zero;
+        nint errorPtr = nint.Zero;
+        try
+        {
+            int hr = NativeHcnStats.HcnQueryEndpointStats(
+                handle,
+                s_defaultQueryJson,
+                out statsPtr,
+                out errorPtr);
+            if (hr < 0 || statsPtr == nint.Zero)
+            {
+                return null;
+            }
+
+            return Marshal.PtrToStringUni(statsPtr);
+        }
+        catch (Exception ex) when (ex is EntryPointNotFoundException
+            or DllNotFoundException
+            or BadImageFormatException)
+        {
+            return null;
+        }
+        finally
+        {
+            if (statsPtr != nint.Zero)
+            {
+                Marshal.FreeCoTaskMem(statsPtr);
+            }
+
+            if (errorPtr != nint.Zero)
+            {
+                Marshal.FreeCoTaskMem(errorPtr);
+            }
+        }
+    }
+
+    internal static bool TryParseEndpointTrafficStats(
+        string? json,
+        out HcnEndpointTrafficStats? stats)
+    {
+        stats = null;
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return false;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(json);
+            ulong bytesSent = 0;
+            ulong bytesReceived = 0;
+            ulong packetsSent = 0;
+            ulong packetsReceived = 0;
+            bool foundAny = false;
+
+            ExtractEndpointTrafficStatsCore(
+                doc.RootElement,
+                maxDepth: 8,
+                ref bytesSent,
+                ref bytesReceived,
+                ref packetsSent,
+                ref packetsReceived,
+                ref foundAny);
+
+            if (!foundAny)
+            {
+                return false;
+            }
+
+            stats = new HcnEndpointTrafficStats(bytesSent, bytesReceived, packetsSent, packetsReceived);
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static void ExtractEndpointTrafficStatsCore(
+        JsonElement element,
+        int maxDepth,
+        ref ulong bytesSent,
+        ref ulong bytesReceived,
+        ref ulong packetsSent,
+        ref ulong packetsReceived,
+        ref bool foundAny)
+    {
+        if (maxDepth <= 0)
+        {
+            return;
+        }
+
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+                foreach (JsonProperty property in element.EnumerateObject())
+                {
+                    if (TryReadUnsignedLong(property.Value, out ulong value))
+                    {
+                        if (property.Name.Equals("BytesSent", StringComparison.OrdinalIgnoreCase)
+                            || property.Name.Equals("OutOctets", StringComparison.OrdinalIgnoreCase)
+                            || property.Name.Equals("TxBytes", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bytesSent = Math.Max(bytesSent, value);
+                            foundAny = true;
+                        }
+                        else if (property.Name.Equals("BytesReceived", StringComparison.OrdinalIgnoreCase)
+                            || property.Name.Equals("InOctets", StringComparison.OrdinalIgnoreCase)
+                            || property.Name.Equals("RxBytes", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bytesReceived = Math.Max(bytesReceived, value);
+                            foundAny = true;
+                        }
+                        else if (property.Name.Equals("PacketsSent", StringComparison.OrdinalIgnoreCase)
+                            || property.Name.Equals("OutUcastPkts", StringComparison.OrdinalIgnoreCase)
+                            || property.Name.Equals("TxPackets", StringComparison.OrdinalIgnoreCase))
+                        {
+                            packetsSent = Math.Max(packetsSent, value);
+                            foundAny = true;
+                        }
+                        else if (property.Name.Equals("PacketsReceived", StringComparison.OrdinalIgnoreCase)
+                            || property.Name.Equals("InUcastPkts", StringComparison.OrdinalIgnoreCase)
+                            || property.Name.Equals("RxPackets", StringComparison.OrdinalIgnoreCase))
+                        {
+                            packetsReceived = Math.Max(packetsReceived, value);
+                            foundAny = true;
+                        }
+                    }
+                    else
+                    {
+                        ExtractEndpointTrafficStatsCore(
+                            property.Value,
+                            maxDepth - 1,
+                            ref bytesSent,
+                            ref bytesReceived,
+                            ref packetsSent,
+                            ref packetsReceived,
+                            ref foundAny);
+                    }
+                }
+
+                break;
+
+            case JsonValueKind.Array:
+                foreach (JsonElement item in element.EnumerateArray())
+                {
+                    ExtractEndpointTrafficStatsCore(
+                        item,
+                        maxDepth - 1,
+                        ref bytesSent,
+                        ref bytesReceived,
+                        ref packetsSent,
+                        ref packetsReceived,
+                        ref foundAny);
+                }
+
+                break;
+        }
+    }
+
+    private static bool TryReadUnsignedLong(JsonElement value, out ulong result)
+    {
+        if (value.ValueKind == JsonValueKind.Number && value.TryGetUInt64(out result))
+        {
+            return true;
+        }
+
+        if (value.ValueKind == JsonValueKind.String
+            && ulong.TryParse(value.GetString(), NumberStyles.None, CultureInfo.InvariantCulture, out result))
+        {
+            return true;
+        }
+
+        result = 0;
+        return false;
     }
 
     public async Task<IReadOnlyList<HcnNetworkProperties>> EnumerateSandvisorNetworksAsync(
@@ -2270,4 +2533,14 @@ public sealed class HcnNetworkManager : IDisposable
         bool IsPerSandboxNetwork,
         NetworkProfileConfig? NetworkConfig = null,
         Guid? VSwitchId = null);
+
+    private static partial class NativeHcnStats
+    {
+        [LibraryImport("computenetwork.dll", StringMarshalling = StringMarshalling.Utf16)]
+        internal static partial int HcnQueryEndpointStats(
+            SafeHcnEndpointHandle endpoint,
+            string query,
+            out nint stats,
+            out nint errorRecord);
+    }
 }

@@ -11,6 +11,7 @@ using Microsoft.Win32.SafeHandles;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
+using Sandvisor.GuestAgent.Hooks;
 
 namespace Sandvisor.GuestAgent.Services;
 
@@ -364,6 +365,7 @@ internal sealed class GuestCommandExecutor : IAsyncDisposable
     private readonly Func<bool> _isGuestServiceRuntime;
     private readonly Func<string?> _resolveDefaultProfilePath;
     private readonly Action _onActiveExecCountBecameZero;
+    private readonly GuestApiHookManager? _apiHookManager;
     private readonly ILogger? _logger;
     private readonly GuestUserLogonCache _logonCache = new();
     private readonly Lock _jobsLock = new();
@@ -380,13 +382,15 @@ internal sealed class GuestCommandExecutor : IAsyncDisposable
         Func<bool> isGuestServiceRuntime,
         Func<string?> resolveDefaultProfilePath,
         Action onActiveExecCountBecameZero,
-        ILogger? logger = null)
+        ILogger? logger = null,
+        GuestApiHookManager? apiHookManager = null)
     {
         _telemetryCollector = telemetryCollector;
         _pathInspector = pathInspector;
         _isGuestServiceRuntime = isGuestServiceRuntime;
         _resolveDefaultProfilePath = resolveDefaultProfilePath;
         _onActiveExecCountBecameZero = onActiveExecCountBecameZero;
+        _apiHookManager = apiHookManager;
         _logger = logger;
     }
 
@@ -1213,6 +1217,45 @@ internal sealed class GuestCommandExecutor : IAsyncDisposable
         }
     }
 
+    private void TryInjectApiHooksFailOpen(
+        int pid,
+        SafeKernelHandle processHandle,
+        SafeKernelHandle threadHandle)
+    {
+        if (_apiHookManager is null || !_apiHookManager.CanInjectNewProcesses)
+        {
+            return;
+        }
+
+        bool procRef = false;
+        bool threadRef = false;
+        try
+        {
+            processHandle.DangerousAddRef(ref procRef);
+            threadHandle.DangerousAddRef(ref threadRef);
+            _ = _apiHookManager.TryInjectSuspendedProcess(
+                pid,
+                processHandle.DangerousGetHandle(),
+                threadHandle.DangerousGetHandle());
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Fail-Open: API hook injection errors MUST NEVER fail headless exec launches.
+        }
+        finally
+        {
+            if (threadRef)
+            {
+                threadHandle.DangerousRelease();
+            }
+
+            if (procRef)
+            {
+                processHandle.DangerousRelease();
+            }
+        }
+    }
+
     private (ManagedExecJob Job, OverlappedPipePair StdinPipe, OverlappedPipePair StdoutPipe, OverlappedPipePair StderrPipe)
         LaunchManagedProcess(GuestExecStartRequest start, bool isDetached, bool preferInteractiveSession = false)
     {
@@ -1355,6 +1398,8 @@ internal sealed class GuestCommandExecutor : IAsyncDisposable
                     commandDisplay,
                     isHeadlessExec: true);
             }
+
+            TryInjectApiHooksFailOpen(pid, processHandle, threadHandle);
 
             if (GuestSystemNative.ResumeThread(threadHandle) == uint.MaxValue)
             {

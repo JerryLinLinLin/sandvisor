@@ -1,0 +1,1514 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using Microsoft.Extensions.Logging;
+using Sandvisor.Core.Interop;
+using Sandvisor.Core.Models;
+using Sandvisor.GuestAgent.Services;
+
+namespace Sandvisor.GuestAgent.Hooks;
+
+/// <summary>
+/// Dedicated background zero-trust MPSC ring consumer supporting &gt;64 hooked processes via
+/// <see cref="ThreadPool.RegisterWaitForSingleObject"/> wakeups + 15 ms sweep, enforcing per-PID
+/// per-tick drain budgets, TOCTOU-free private frame copying, tamper isolation, B2-compliant
+/// <c>ChildInjectSlot</c> grandchild handoff (APC only, never <c>ResumeThread</c>), bounded memory
+/// payload artifact extraction, and a 3-crash-in-10s circuit breaker.
+/// </summary>
+internal sealed unsafe class HookRingConsumer : IDisposable
+{
+    private const int SweepIntervalMs = 15;
+    private const int FastDrainSweepIntervalMs = 2;
+    private const int MaxActiveHookSessions = 128;
+    private const int DefaultMaxRecordsPerPidPerTick = 4096;
+    private const int FastDrainMaxRecordsPerPidPerTick = 8192;
+    private const int DefaultMaxBytesPerPidPerTick = 1024 * 1024;
+    private const int FastDrainMaxBytesPerPidPerTick = 2 * 1024 * 1024;
+    private const int CursorPublishIntervalRecords = 64;
+    private const int CursorPublishIntervalBytes = 64 * 1024;
+    private const int MaxMemoryPayloadFiles = 16;
+    private const long MaxMemoryPayloadTotalBytes = 4L * 1024 * 1024;
+    private const int CircuitBreakerCrashThreshold = 3;
+    private const long MaxValidFileTimeTicks = 2_650_467_743_999_999_999L;
+
+    private const uint StatusAccessViolation = 0xC0000005u;
+    private const uint StatusStackBufferOverrun = 0xC0000409u;
+    private const uint StatusHeapCorruption = 0xC0000374u;
+
+    private static readonly TimeSpan s_circuitBreakerWindow = TimeSpan.FromSeconds(10);
+    private static readonly long s_fastDrainCooldownTicks = Stopwatch.Frequency * 2L;
+
+    private readonly KernelTelemetryCollector _telemetryCollector;
+    private readonly ApiHookInjector _injector;
+    private readonly Func<bool> _canInjectNewProcesses;
+    private readonly Action<string> _onCircuitBreakerTripped;
+    private readonly Action? _onSnapshotRequestPending;
+    private readonly string _memoryCaptureDirectory;
+    private readonly ILogger? _logger;
+
+    private readonly Lock _sessionsLock = new();
+    private readonly List<HookedProcessSession> _sessions = [];
+    private readonly Queue<long> _recentCrashTimestamps = new();
+    private readonly AutoResetEvent _wakeEvent = new(initialState: false);
+    private readonly byte[] _scratchFrame = new byte[HookAbiConstants.MaxMemoryPayloadRecordBytes];
+
+    private Thread? _consumerThread;
+    private int _started;
+    private int _stopRequested;
+    private int _wakePending;
+    private int _circuitBreakerTripped;
+    private int _disposed;
+    private int _memoryPayloadFileCount;
+    private long _memoryPayloadTotalBytes;
+    private long _memoryPayloadSequence;
+
+    public HookRingConsumer(
+        KernelTelemetryCollector telemetryCollector,
+        ApiHookInjector injector,
+        Func<bool> canInjectNewProcesses,
+        Action<string> onCircuitBreakerTripped,
+        string? memoryCaptureDirectory = null,
+        ILogger? logger = null,
+        Action? onSnapshotRequestPending = null)
+    {
+        ArgumentNullException.ThrowIfNull(telemetryCollector);
+        ArgumentNullException.ThrowIfNull(injector);
+        ArgumentNullException.ThrowIfNull(canInjectNewProcesses);
+        ArgumentNullException.ThrowIfNull(onCircuitBreakerTripped);
+
+        _telemetryCollector = telemetryCollector;
+        _injector = injector;
+        _canInjectNewProcesses = canInjectNewProcesses;
+        _onCircuitBreakerTripped = onCircuitBreakerTripped;
+        _onSnapshotRequestPending = onSnapshotRequestPending;
+        _memoryCaptureDirectory = string.IsNullOrWhiteSpace(memoryCaptureDirectory)
+            ? Path.Combine(Path.GetTempPath(), "sv_mempayloads")
+            : Path.GetFullPath(memoryCaptureDirectory.Trim());
+        _logger = logger;
+    }
+
+    public int ActiveSessionCount
+    {
+        get
+        {
+            lock (_sessionsLock)
+            {
+                return _sessions.Count;
+            }
+        }
+    }
+
+    public void EnsureStarted()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _started, 1, 0) != 0)
+        {
+            return;
+        }
+
+        var thread = new Thread(RunConsumerLoop)
+        {
+            Name = "ApiHookRingConsumer",
+            IsBackground = true,
+            Priority = ThreadPriority.AboveNormal,
+        };
+        _consumerThread = thread;
+        thread.Start();
+    }
+
+    public bool CanAcceptSession(int pid)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || pid <= 4 || pid == Environment.ProcessId)
+        {
+            return false;
+        }
+
+        lock (_sessionsLock)
+        {
+            return Volatile.Read(ref _disposed) == 0
+                && _sessions.Count < MaxActiveHookSessions
+                && !HasActiveSessionForPidLocked(pid);
+        }
+    }
+
+    public void CopyActiveSessionsWithRef(List<HookedProcessSession> destination)
+    {
+        ArgumentNullException.ThrowIfNull(destination);
+
+        lock (_sessionsLock)
+        {
+            for (int i = 0; i < _sessions.Count; i++)
+            {
+                HookedProcessSession session = _sessions[i];
+                if (!session.IsDisposed && session.TryAddRef())
+                {
+                    destination.Add(session);
+                }
+            }
+        }
+    }
+
+    public void RegisterSession(HookedProcessSession session)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+
+        if (!CanAcceptSession(session.Pid))
+        {
+            session.Dispose();
+            return;
+        }
+
+        EnsureStarted();
+
+        RegisteredWaitHandle dataWait = ThreadPool.RegisterWaitForSingleObject(
+            session.DataReadyWaitHandle,
+            static (state, _) => ((HookRingConsumer)state!).SignalWake(),
+            this,
+            Timeout.Infinite,
+            executeOnlyOnce: false);
+
+        RegisteredWaitHandle exitWait = ThreadPool.RegisterWaitForSingleObject(
+            session.ProcessExitWaitHandle,
+            static (state, _) => ((HookRingConsumer)state!).SignalWake(),
+            this,
+            Timeout.Infinite,
+            executeOnlyOnce: true);
+
+        session.AttachRegisteredWaits(dataWait, exitWait);
+
+        bool rejected = false;
+        lock (_sessionsLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0
+                || _sessions.Count >= MaxActiveHookSessions
+                || HasActiveSessionForPidLocked(session.Pid))
+            {
+                rejected = true;
+            }
+            else
+            {
+                _sessions.Add(session);
+            }
+        }
+
+        if (rejected)
+        {
+            // Dispose outside _sessionsLock so synchronous RegisteredWaitHandle unregistration never blocks lock holders.
+            session.Dispose();
+            return;
+        }
+
+        SignalWake();
+        _onSnapshotRequestPending?.Invoke();
+    }
+
+    public void SetAllSessionsKillSwitch(bool active)
+    {
+        lock (_sessionsLock)
+        {
+            for (int i = 0; i < _sessions.Count; i++)
+            {
+                _sessions[i].SetKillSwitch(active);
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        Volatile.Write(ref _stopRequested, 1);
+        SetAllSessionsKillSwitch(active: true);
+        SignalWake();
+
+        Thread? thread = _consumerThread;
+        _consumerThread = null;
+        if (thread is not null && thread.IsAlive && thread != Thread.CurrentThread)
+        {
+            _ = thread.Join(TimeSpan.FromSeconds(3));
+        }
+
+        List<HookedProcessSession> toDispose;
+        lock (_sessionsLock)
+        {
+            toDispose = [.. _sessions];
+            _sessions.Clear();
+        }
+
+        for (int i = 0; i < toDispose.Count; i++)
+        {
+            toDispose[i].Dispose();
+        }
+
+        _wakeEvent.Dispose();
+    }
+
+    private void SignalWake()
+    {
+        if (Interlocked.Exchange(ref _wakePending, 1) == 0)
+        {
+            try
+            {
+                _ = _wakeEvent.Set();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Consumer disposed concurrently.
+            }
+        }
+    }
+
+    private void RunConsumerLoop()
+    {
+        List<HookedProcessSession> snapshot = [];
+        List<HookedProcessSession> toRemove = [];
+
+        while (Volatile.Read(ref _stopRequested) == 0 && Volatile.Read(ref _disposed) == 0)
+        {
+            Volatile.Write(ref _wakePending, 0);
+
+            snapshot.Clear();
+            CopyActiveSessionsWithRef(snapshot);
+
+            bool moreWorkPending = false;
+            bool anyFastDrain = false;
+            long nowTicks = Stopwatch.GetTimestamp();
+            toRemove.Clear();
+
+            for (int i = 0; i < snapshot.Count; i++)
+            {
+                HookedProcessSession session = snapshot[i];
+                try
+                {
+                    if (session.IsDisposed)
+                    {
+                        toRemove.Add(session);
+                        continue;
+                    }
+
+                    // Wake the decoupled MemorySnapshotWorker immediately if any new 8-slot snapshot
+                    // request arrived on this session BEFORE spending budget draining the MPSC ring.
+                    SvDataRingHeader* snapHdr = session.DataRingHeader;
+                    if (snapHdr is not null)
+                    {
+                        uint snapHeadSeq = Volatile.Read(ref snapHdr->SnapHeadSeq);
+                        if (snapHeadSeq != session.LastSnapHeadSeqObserved)
+                        {
+                            session.LastSnapHeadSeqObserved = snapHeadSeq;
+                            _onSnapshotRequestPending?.Invoke();
+                        }
+                    }
+
+                    bool isFastDrain = session.FastDrainUntilTimestamp > nowTicks;
+                    bool hitBudget = DrainSessionRing(session, isFastDrain, out bool tampered, out bool pressureDetected);
+                    moreWorkPending |= hitBudget;
+
+                    bool droppedIncreased = ReportDroppedEventsDelta(session);
+                    if (pressureDetected || droppedIncreased)
+                    {
+                        session.FastDrainUntilTimestamp = nowTicks + s_fastDrainCooldownTicks;
+                        anyFastDrain = true;
+                    }
+                    else if (isFastDrain)
+                    {
+                        anyFastDrain = true;
+                    }
+
+                    if (tampered)
+                    {
+                        HandleTamperedSession(session);
+                        toRemove.Add(session);
+                        continue;
+                    }
+
+                    ServiceChildInjectSlot(session);
+
+                    if (IsSessionProcessExited(session, out uint exitCode))
+                    {
+                        // Final drain on process exit so tail events are captured.
+                        _ = DrainSessionRing(session, isFastDrain: true, out bool tailTampered, out _);
+                        _ = ReportDroppedEventsDelta(session);
+                        if (tailTampered)
+                        {
+                            HandleTamperedSession(session);
+                        }
+                        else
+                        {
+                            EvaluateProcessExitForCircuitBreaker(session.Pid, exitCode);
+                        }
+
+                        toRemove.Add(session);
+                    }
+                }
+                finally
+                {
+                    session.ReleaseRef();
+                }
+            }
+
+            if (toRemove.Count > 0)
+            {
+                lock (_sessionsLock)
+                {
+                    for (int i = 0; i < toRemove.Count; i++)
+                    {
+                        _ = _sessions.Remove(toRemove[i]);
+                    }
+                }
+
+                for (int i = 0; i < toRemove.Count; i++)
+                {
+                    toRemove[i].Dispose();
+                }
+            }
+
+            if (!moreWorkPending && Volatile.Read(ref _stopRequested) == 0)
+            {
+                _ = _wakeEvent.WaitOne(anyFastDrain ? FastDrainSweepIntervalMs : SweepIntervalMs);
+            }
+        }
+    }
+
+    private bool DrainSessionRing(
+        HookedProcessSession session,
+        bool isFastDrain,
+        out bool tampered,
+        out bool pressureDetected)
+    {
+        tampered = false;
+        pressureDetected = false;
+        SvDataRingHeader* header = session.DataRingHeader;
+        SvControlPage* control = session.ControlPage;
+        byte* ringBase = session.RingPayloadBase;
+        uint capacity = session.RingCapacity;
+
+        if (header is null
+            || control is null
+            || ringBase is null
+            || !ApiHookInjector.IsValidRingCapacity(capacity))
+        {
+            tampered = true;
+            return false;
+        }
+
+        // Snapshot write_reserve ONCE per tick with acquire semantics.
+        ulong writeReserve = Volatile.Read(ref header->WriteReserve);
+        Thread.MemoryBarrier();
+
+        ulong cursor = session.ReadCursor;
+        if (writeReserve > cursor)
+        {
+            ulong initialUnread = writeReserve - cursor;
+            if (initialUnread <= capacity && initialUnread > (capacity >> 1))
+            {
+                pressureDetected = true;
+            }
+        }
+
+        int maxRecords = (isFastDrain || pressureDetected)
+            ? FastDrainMaxRecordsPerPidPerTick
+            : DefaultMaxRecordsPerPidPerTick;
+        int maxBytes = (isFastDrain || pressureDetected)
+            ? FastDrainMaxBytesPerPidPerTick
+            : DefaultMaxBytesPerPidPerTick;
+
+        int recordsProcessed = 0;
+        int bytesProcessed = 0;
+        int recordsSincePublish = 0;
+        int bytesSincePublish = 0;
+        bool hitBudget = false;
+
+        while (recordsProcessed < maxRecords && bytesProcessed < maxBytes)
+        {
+            if (cursor >= writeReserve)
+            {
+                break;
+            }
+
+            ulong unread = writeReserve - cursor;
+            if (unread > capacity)
+            {
+                tampered = true;
+                break;
+            }
+
+            uint mask = capacity - 1u;
+            uint offset = (uint)(cursor & mask);
+            uint tailAvail = capacity - offset;
+            if (tailAvail < (uint)sizeof(SvRingRecordHeader))
+            {
+                tampered = true;
+                break;
+            }
+
+            SvRingRecordHeader* liveHeader = (SvRingRecordHeader*)(ringBase + offset);
+            ulong commitPos = Volatile.Read(ref liveHeader->CommitPos);
+            Thread.MemoryBarrier();
+            if (commitPos != cursor + 1ul)
+            {
+                // Producer has not committed this record yet (or stale lap).
+                break;
+            }
+
+            // Copy record header to private stack variable (anti-TOCTOU).
+            SvRingRecordHeader hdrCopy = *liveHeader;
+            if (hdrCopy.TotalSize < (uint)sizeof(SvRingRecordHeader)
+                || (hdrCopy.TotalSize & 7u) != 0u
+                || hdrCopy.TotalSize > tailAvail
+                || hdrCopy.TotalSize > (uint)HookAbiConstants.MaxMemoryPayloadRecordBytes)
+            {
+                tampered = true;
+                break;
+            }
+
+            ulong nextCursor = cursor + hdrCopy.TotalSize;
+            if (nextCursor < cursor || nextCursor > writeReserve)
+            {
+                tampered = true;
+                break;
+            }
+
+            SvRecordKind kind = (SvRecordKind)hdrCopy.RecordKind;
+            if (kind == SvRecordKind.PadWrap)
+            {
+                if (hdrCopy.TotalSize != tailAvail)
+                {
+                    tampered = true;
+                    break;
+                }
+
+                cursor = nextCursor;
+                recordsProcessed++;
+                bytesProcessed += (int)hdrCopy.TotalSize;
+                recordsSincePublish++;
+                bytesSincePublish += (int)hdrCopy.TotalSize;
+                if (recordsSincePublish >= CursorPublishIntervalRecords
+                    || bytesSincePublish >= CursorPublishIntervalBytes)
+                {
+                    session.ReadCursor = cursor;
+                    Thread.MemoryBarrier();
+                    Volatile.Write(ref control->ReadCursor, cursor);
+                    recordsSincePublish = 0;
+                    bytesSincePublish = 0;
+                }
+
+                continue;
+            }
+
+            int expectedMinSize = 0;
+            int expectedMaxSize = 0;
+            switch (kind)
+            {
+                case SvRecordKind.ApiEvent:
+                    expectedMinSize = sizeof(SvRingRecordHeader) + sizeof(SvApiEventRecord);
+                    expectedMaxSize = HookAbiConstants.MaxRecordBytes;
+                    break;
+                case SvRecordKind.SecuritySignal:
+                    expectedMinSize = sizeof(SvRingRecordHeader) + sizeof(SvSecuritySignalRecord);
+                    expectedMaxSize = HookAbiConstants.MaxRecordBytes;
+                    break;
+                case SvRecordKind.MemoryPayload:
+                    expectedMinSize = sizeof(SvRingRecordHeader) + sizeof(SvMemoryPayloadRecord);
+                    expectedMaxSize = HookAbiConstants.MaxMemoryPayloadRecordBytes;
+                    break;
+                default:
+                    tampered = true;
+                    break;
+            }
+
+            if (tampered)
+            {
+                break;
+            }
+
+            if (hdrCopy.TotalSize < (uint)expectedMinSize || hdrCopy.TotalSize > (uint)expectedMaxSize)
+            {
+                tampered = true;
+                break;
+            }
+
+            // Copy the entire frame into private managed memory BEFORE parsing (eliminates TOCTOU).
+            fixed (byte* dstPtr = _scratchFrame)
+            {
+                Buffer.MemoryCopy(ringBase + offset, dstPtr, _scratchFrame.Length, hdrCopy.TotalSize);
+            }
+
+            ReadOnlySpan<byte> frameSpan = _scratchFrame.AsSpan(0, (int)hdrCopy.TotalSize);
+            bool validRecord = kind switch
+            {
+                SvRecordKind.ApiEvent => ParseAndDispatchApiEvent(session, frameSpan),
+                SvRecordKind.SecuritySignal => ParseAndDispatchSecuritySignal(session, frameSpan),
+                SvRecordKind.MemoryPayload => ParseAndDispatchMemoryPayload(session, frameSpan),
+                _ => false,
+            };
+
+            if (!validRecord)
+            {
+                tampered = true;
+                break;
+            }
+
+            cursor = nextCursor;
+            recordsProcessed++;
+            bytesProcessed += (int)hdrCopy.TotalSize;
+            recordsSincePublish++;
+            bytesSincePublish += (int)hdrCopy.TotalSize;
+            if (recordsSincePublish >= CursorPublishIntervalRecords
+                || bytesSincePublish >= CursorPublishIntervalBytes)
+            {
+                session.ReadCursor = cursor;
+                Thread.MemoryBarrier();
+                Volatile.Write(ref control->ReadCursor, cursor);
+                recordsSincePublish = 0;
+                bytesSincePublish = 0;
+            }
+        }
+
+        if (!tampered && cursor < writeReserve && (recordsProcessed >= maxRecords || bytesProcessed >= maxBytes))
+        {
+            hitBudget = true;
+        }
+
+        session.ReadCursor = cursor;
+        Thread.MemoryBarrier();
+        Volatile.Write(ref control->ReadCursor, cursor);
+        return hitBudget;
+    }
+
+    private bool ParseAndDispatchApiEvent(HookedProcessSession session, ReadOnlySpan<byte> frame)
+    {
+        int headerBytes = sizeof(SvRingRecordHeader);
+        int bodyBytes = sizeof(SvApiEventRecord);
+        SvApiEventRecord rec = Unsafe.ReadUnaligned<SvApiEventRecord>(
+            ref MemoryMarshal.GetReference(frame[headerBytes..]));
+
+        int payloadAvail = frame.Length - headerBytes - bodyBytes;
+        int payloadNeeded = rec.Arg1Len + rec.Arg2Len + rec.DetailLen;
+        if (payloadNeeded > payloadAvail)
+        {
+            return false;
+        }
+
+        int pos = headerBytes + bodyBytes;
+        ReadOnlySpan<byte> arg1Span = frame.Slice(pos, rec.Arg1Len);
+        pos += rec.Arg1Len;
+        ReadOnlySpan<byte> arg2Span = frame.Slice(pos, rec.Arg2Len);
+        pos += rec.Arg2Len;
+        string? detail = DecodeBoundedUtf8(frame.Slice(pos, rec.DetailLen));
+
+        (string apiName, string moduleName) = HookAbiMetadata.ResolveApiMetadata((SvApiId)rec.ApiId);
+        string category = HookAbiMetadata.FormatCategory((SvApiCategory)rec.Category);
+        string? argsSummary;
+        if ((rec.EventFlags & HookAbiConstants.EventFlagTlvPayload) != 0)
+        {
+            SvDataRingHeader* ringHeader = session.DataRingHeader;
+            ulong ringAbiHash = ringHeader is not null
+                ? Volatile.Read(ref ringHeader->GeneratedAbiHash)
+                : 0UL;
+            if (ringAbiHash != HookMetadataGenerated.GeneratedAbiHash)
+            {
+                if (!session.AbiHashMismatchLogged)
+                {
+                    session.AbiHashMismatchLogged = true;
+                    if (_logger is not null)
+                    {
+                        HookRingConsumerLog.AbiHashMismatch(
+                            _logger,
+                            session.Pid,
+                            ringAbiHash,
+                            HookMetadataGenerated.GeneratedAbiHash);
+                    }
+                }
+
+                argsSummary = null;
+            }
+            else if (HookMetadataGenerated.TryFormatTlvSummary(rec.ApiId, arg1Span, out string tlvSummary))
+            {
+                argsSummary = tlvSummary;
+            }
+            else
+            {
+                argsSummary = null;
+            }
+        }
+        else
+        {
+            string? arg1 = DecodeBoundedUtf8(arg1Span);
+            string? arg2 = DecodeBoundedUtf8(arg2Span);
+            argsSummary = CombineArgumentsSummary(arg1, arg2);
+        }
+
+        string returnStatus = string.Create(CultureInfo.InvariantCulture, $"0x{unchecked((uint)rec.NtStatusOrRet):X8}");
+        string? callerModule = FormatCallerModule(rec.CallerTrustTier, rec.CallerRva);
+        DateTimeOffset timestamp = ConvertFileTimeUtc(rec.TimestampFileTime);
+        (string? processName, ulong processStartKey) = ResolveProcessContext(session);
+
+        _telemetryCollector.RecordApiEvent(new TelemetryApiEvent(
+            Sequence: 0,
+            TimestampUtc: timestamp,
+            ApiId: rec.ApiId,
+            Category: category,
+            ApiName: apiName,
+            ModuleName: moduleName,
+            ArgumentsSummary: argsSummary,
+            ReturnStatus: returnStatus,
+            ProcessName: processName,
+            ProcessId: session.Pid,
+            ThreadId: unchecked((int)rec.Tid),
+            ProcessStartKey: processStartKey,
+            CallerTrustTier: rec.CallerTrustTier,
+            CallerModule: callerModule,
+            Flags: rec.EventFlags,
+            Detail: detail,
+            Source: TelemetrySource.UserApiHook));
+
+        return true;
+    }
+
+    private bool ParseAndDispatchSecuritySignal(HookedProcessSession session, ReadOnlySpan<byte> frame)
+    {
+        int headerBytes = sizeof(SvRingRecordHeader);
+        int bodyBytes = sizeof(SvSecuritySignalRecord);
+        SvSecuritySignalRecord sig = Unsafe.ReadUnaligned<SvSecuritySignalRecord>(
+            ref MemoryMarshal.GetReference(frame[headerBytes..]));
+
+        int detailAvail = frame.Length - headerBytes - bodyBytes;
+        if (sig.DetailLen > detailAvail)
+        {
+            return false;
+        }
+
+        string? rawDetail = DecodeBoundedUtf8(frame.Slice(headerBytes + bodyBytes, sig.DetailLen));
+        (string signalCode, string category, string defaultSummary) =
+            HookAbiMetadata.ResolveSignalMetadata((SvSignalCode)sig.SignalCodeId);
+        TelemetrySignalSeverity severity = HookAbiMetadata.MapSignalSeverity((SvSignalSeverity)sig.Severity);
+        int score = Math.Clamp((int)sig.Score, 0, 100);
+        string summary = !string.IsNullOrWhiteSpace(rawDetail) ? rawDetail : defaultSummary;
+        string? fullDetail = sig.AuxValue != 0ul || sig.CallerRva != 0u
+            ? string.Create(
+                CultureInfo.InvariantCulture,
+                $"{summary} (tid={sig.Tid}, trustTier={sig.CallerTrustTier}, rva=0x{sig.CallerRva:X}, aux=0x{sig.AuxValue:X})")
+            : rawDetail;
+
+        DateTimeOffset timestamp = ConvertFileTimeUtc(sig.TimestampFileTime);
+        (string? processName, ulong processStartKey) = ResolveProcessContext(session);
+
+        _telemetryCollector.RecordSecuritySignal(
+            new TelemetrySecuritySignal(
+                Sequence: 0,
+                TimestampUtc: timestamp,
+                SignalCode: signalCode,
+                Category: category,
+                Severity: severity,
+                TrustLevel: TelemetryTrustLevel.GuestReported,
+                Score: score,
+                Summary: summary,
+                Detail: fullDetail,
+                ProcessName: processName,
+                ProcessId: session.Pid,
+                ProcessStartKey: processStartKey,
+                Source: TelemetrySource.UserApiHook),
+            isUrgent: severity >= TelemetrySignalSeverity.High);
+
+        return true;
+    }
+
+    private bool ParseAndDispatchMemoryPayload(HookedProcessSession session, ReadOnlySpan<byte> frame)
+    {
+        int headerBytes = sizeof(SvRingRecordHeader);
+        int bodyBytes = sizeof(SvMemoryPayloadRecord);
+        SvMemoryPayloadRecord memRec = Unsafe.ReadUnaligned<SvMemoryPayloadRecord>(
+            ref MemoryMarshal.GetReference(frame[headerBytes..]));
+
+        int payloadAvail = frame.Length - headerBytes - bodyBytes;
+        if (memRec.CapturedBytes > HookAbiConstants.MaxMemoryPayloadChunkBytes
+            || memRec.CapturedBytes > (uint)payloadAvail)
+        {
+            return false;
+        }
+
+        ReadOnlySpan<byte> payloadBytes = frame.Slice(headerBytes + bodyBytes, (int)memRec.CapturedBytes);
+        (string reasonTag, string reasonDisplay) =
+            HookAbiMetadata.FormatMemoryPayloadReason((SvMemoryPayloadReason)memRec.Reason);
+        DateTimeOffset timestamp = ConvertFileTimeUtc(memRec.TimestampFileTime);
+        (string? processName, ulong processStartKey) = ResolveProcessContext(session);
+
+        string? savedPath = TrySaveMemoryPayloadArtifact(
+            session.Pid,
+            reasonTag,
+            memRec.BaseAddress,
+            payloadBytes,
+            out string? sha256Hex);
+
+        string argsSummary = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{reasonDisplay} @ 0x{memRec.BaseAddress:X} (captured={memRec.CapturedBytes} B, region={memRec.RegionSize} B, targetPid={memRec.TargetPid})");
+        string? detail = savedPath is not null
+            ? string.Create(CultureInfo.InvariantCulture, $"Artifact={savedPath}; SHA-256={sha256Hex}")
+            : "Memory capture quota reached; payload not written to disk.";
+
+        _telemetryCollector.RecordApiEvent(new TelemetryApiEvent(
+            Sequence: 0,
+            TimestampUtc: timestamp,
+            ApiId: memRec.Reason == (uint)SvMemoryPayloadReason.RwToRxUnpack
+                ? (uint)SvApiId.NtProtectVirtualMemory
+                : (uint)SvApiId.NtWriteVirtualMemory,
+            Category: "Memory",
+            ApiName: "MemoryPayloadCapture",
+            ModuleName: "Sandvisor.Hook",
+            ArgumentsSummary: argsSummary,
+            ReturnStatus: "0x00000000",
+            ProcessName: processName,
+            ProcessId: session.Pid,
+            ThreadId: unchecked((int)memRec.Tid),
+            ProcessStartKey: processStartKey,
+            CallerTrustTier: memRec.CallerTrustTier,
+            CallerModule: FormatCallerModule(memRec.CallerTrustTier, memRec.CallerRva),
+            Flags: HookAbiConstants.EventFlagMemoryPayloadExtracted,
+            Detail: detail,
+            Source: TelemetrySource.UserApiHook));
+
+        if (!string.IsNullOrWhiteSpace(savedPath))
+        {
+            _telemetryCollector.RecordHookCapturedFileEvent(
+                action: "MemoryCapture",
+                path: savedPath,
+                processId: session.Pid,
+                sizeBytes: payloadBytes.Length,
+                sha256: sha256Hex,
+                timestampUtc: timestamp);
+        }
+
+        return true;
+    }
+
+    private string? TrySaveMemoryPayloadArtifact(
+        int pid,
+        string reasonTag,
+        ulong baseAddress,
+        ReadOnlySpan<byte> payloadBytes,
+        out string? sha256Hex)
+    {
+        sha256Hex = null;
+        if (payloadBytes.IsEmpty)
+        {
+            return null;
+        }
+
+        if (_memoryPayloadFileCount >= MaxMemoryPayloadFiles
+            || _memoryPayloadTotalBytes + payloadBytes.Length > MaxMemoryPayloadTotalBytes)
+        {
+            return null;
+        }
+
+        try
+        {
+            DirectoryInfo dirInfo = Directory.CreateDirectory(_memoryCaptureDirectory);
+            if ((dirInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                return null;
+            }
+
+            bool isPe = payloadBytes.Length >= 2 && payloadBytes[0] == (byte)'M' && payloadBytes[1] == (byte)'Z';
+            long seq = ++_memoryPayloadSequence;
+            string extension = isPe ? ".pe.bin" : ".bin";
+            string fileName = string.Create(
+                CultureInfo.InvariantCulture,
+                $"mem_pid{pid}_{reasonTag}_0x{baseAddress:X}_{seq}{extension}");
+            string fullPath = Path.Combine(_memoryCaptureDirectory, fileName);
+
+            using (var fs = new FileStream(fullPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
+            {
+                fs.Write(payloadBytes);
+            }
+
+            Span<byte> hash = stackalloc byte[SHA256.HashSizeInBytes];
+            _ = SHA256.HashData(payloadBytes, hash);
+            sha256Hex = Convert.ToHexStringLower(hash);
+
+            _memoryPayloadFileCount++;
+            _memoryPayloadTotalBytes += payloadBytes.Length;
+            return fullPath;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return null;
+        }
+    }
+
+    private void ServiceChildInjectSlot(HookedProcessSession parent)
+    {
+        SvDataRingHeader* header = parent.DataRingHeader;
+        SvControlPage* control = parent.ControlPage;
+        if (header is null || control is null)
+        {
+            return;
+        }
+
+        uint reqSeq = Volatile.Read(ref header->ChildRequestSeq);
+        uint lockBefore = Volatile.Read(ref header->ChildLock);
+        Thread.MemoryBarrier();
+        if (reqSeq == 0u
+            || (reqSeq & 1u) != 0u
+            || lockBefore == 0u
+            || unchecked((int)(reqSeq - parent.LastChildSeqHandled)) <= 0)
+        {
+            return;
+        }
+
+        // Snapshot untrusted fields once under seqlock.
+        uint childPid = header->ChildPid;
+        uint childTid = header->ChildTid;
+        uint childIsWow64 = header->ChildIsWow64;
+        ulong rawChildProc = header->ChildProcessHandle;
+        ulong rawChildThread = header->ChildThreadHandle;
+
+        // Seqlock torn-read verification: abort safely without injecting if writer mutated
+        // sequence or released ChildLock while we were snapshotting the slot.
+        Thread.MemoryBarrier();
+        uint reqSeqAfter = Volatile.Read(ref header->ChildRequestSeq);
+        uint lockAfter = Volatile.Read(ref header->ChildLock);
+        if (reqSeqAfter != reqSeq || lockAfter == 0u)
+        {
+            return;
+        }
+
+        _ = childIsWow64;
+
+        try
+        {
+            if (_canInjectNewProcesses()
+                && childPid > 4u
+                && childPid != (uint)Environment.ProcessId
+                && childPid != unchecked((uint)parent.Pid)
+                && childTid != 0u
+                && CanAcceptSession(unchecked((int)childPid)))
+            {
+                InjectNotifiedChildProcess(parent, childPid, childTid, rawChildProc, rawChildThread);
+            }
+        }
+        finally
+        {
+            // Always acknowledge the monotonic sequence and wake parent's InjectAckEvent so
+            // parent process creation never stalls even if injection is disabled or skipped.
+            parent.LastChildSeqHandled = reqSeq;
+            Thread.MemoryBarrier();
+            Volatile.Write(ref control->LastInjectAckSeq, reqSeq);
+            TrySetEvent(parent.InjectAckEventHandle);
+        }
+    }
+
+    private void InjectNotifiedChildProcess(
+        HookedProcessSession parent,
+        uint childPid,
+        uint childTid,
+        ulong rawChildProc,
+        ulong rawChildThread)
+    {
+        if ((rawChildProc != 0ul && IsPseudoHandle(rawChildProc))
+            || (rawChildThread != 0ul && IsPseudoHandle(rawChildThread)))
+        {
+            EmitChildSlotTamperedSignal(
+                parent,
+                childPid,
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Rejected pseudo-handle in ChildInjectSlot (childPid={childPid}, childTid={childTid}, procHandle=0x{rawChildProc:X}, threadHandle=0x{rawChildThread:X})."));
+            return;
+        }
+
+        SafeKernelHandle? childProcHandle = null;
+        SafeKernelHandle? childThreadHandle = null;
+
+        try
+        {
+            // Prefer duplicating handles directly from parent process, strictly validating handle identity.
+            bool parentRefAdded = false;
+            try
+            {
+                parent.ProcessHandle.DangerousAddRef(ref parentRefAdded);
+                nint parentProc = parent.ProcessHandle.DangerousGetHandle();
+                nint self = HookNative.CurrentProcessPseudoHandle;
+
+                if (rawChildProc != 0ul
+                    && HookNative.DuplicateHandle(
+                        parentProc,
+                        unchecked((nint)(long)rawChildProc),
+                        self,
+                        out nint dupChildProc,
+                        HookNative.ProcessAllAccess,
+                        inheritHandle: false,
+                        0u)
+                    && dupChildProc != nint.Zero)
+                {
+                    childProcHandle = new SafeKernelHandle(dupChildProc, ownsHandle: true);
+                }
+
+                if (rawChildThread != 0ul
+                    && HookNative.DuplicateHandle(
+                        parentProc,
+                        unchecked((nint)(long)rawChildThread),
+                        self,
+                        out nint dupChildThread,
+                        HookNative.ThreadAllAccess,
+                        inheritHandle: false,
+                        0u)
+                    && dupChildThread != nint.Zero)
+                {
+                    childThreadHandle = new SafeKernelHandle(dupChildThread, ownsHandle: true);
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
+            finally
+            {
+                if (parentRefAdded)
+                {
+                    parent.ProcessHandle.DangerousRelease();
+                }
+            }
+
+            if (childProcHandle is not null)
+            {
+                if (!ValidateChildProcessHandle(parent, childProcHandle, childPid, out string? mismatchReason))
+                {
+                    if (mismatchReason is not null)
+                    {
+                        EmitChildSlotTamperedSignal(parent, childPid, mismatchReason);
+                    }
+
+                    return;
+                }
+            }
+            else
+            {
+                // Never open PROCESS_ALL_ACCESS on an unverified PID: query ProcessBasicInformation
+                // with minimal ProcessQueryLimitedInformation first to prove parentage.
+                HookNative.ObjectAttributes oa = new() { Length = (uint)sizeof(HookNative.ObjectAttributes) };
+                HookNative.ClientId cid = new() { UniqueProcess = unchecked((nint)(long)childPid) };
+                if (HookNative.NtOpenProcess(out nint rawQueryProc, HookNative.ProcessQueryLimitedInformation, ref oa, ref cid) < 0
+                    || rawQueryProc == nint.Zero)
+                {
+                    return;
+                }
+
+                using (var queryProcHandle = new SafeKernelHandle(rawQueryProc, ownsHandle: true))
+                {
+                    if (!ValidateChildProcessHandle(parent, queryProcHandle, childPid, out string? mismatchReason))
+                    {
+                        if (mismatchReason is not null)
+                        {
+                            EmitChildSlotTamperedSignal(parent, childPid, mismatchReason);
+                        }
+
+                        return;
+                    }
+                }
+
+                if (HookNative.NtOpenProcess(out nint rawProc, HookNative.ProcessAllAccess, ref oa, ref cid) < 0
+                    || rawProc == nint.Zero)
+                {
+                    return;
+                }
+
+                childProcHandle = new SafeKernelHandle(rawProc, ownsHandle: true);
+
+                // Re-verify after opening PROCESS_ALL_ACCESS to close any PID-reuse TOCTOU window.
+                if (!ValidateChildProcessHandle(parent, childProcHandle, childPid, out string? postOpenMismatch))
+                {
+                    if (postOpenMismatch is not null)
+                    {
+                        EmitChildSlotTamperedSignal(parent, childPid, postOpenMismatch);
+                    }
+
+                    return;
+                }
+            }
+
+            if (childThreadHandle is null)
+            {
+                HookNative.ObjectAttributes oa = new() { Length = (uint)sizeof(HookNative.ObjectAttributes) };
+                HookNative.ClientId cid = new()
+                {
+                    UniqueProcess = unchecked((nint)(long)childPid),
+                    UniqueThread = unchecked((nint)(long)childTid),
+                };
+                if (HookNative.NtOpenThread(out nint rawThread, HookNative.ThreadAllAccess, ref oa, ref cid) >= 0
+                    && rawThread != nint.Zero)
+                {
+                    childThreadHandle = new SafeKernelHandle(rawThread, ownsHandle: true);
+                }
+            }
+
+            if (childThreadHandle is null)
+            {
+                return;
+            }
+
+            if (!ValidateChildThreadHandle(childThreadHandle, childPid, childTid, out string? threadMismatch))
+            {
+                if (threadMismatch is not null)
+                {
+                    EmitChildSlotTamperedSignal(parent, childPid, threadMismatch);
+                }
+
+                return;
+            }
+
+            if (!CanAcceptSession(unchecked((int)childPid)))
+            {
+                return;
+            }
+
+            bool procRef = false;
+            bool threadRef = false;
+            try
+            {
+                childProcHandle.DangerousAddRef(ref procRef);
+                childThreadHandle.DangerousAddRef(ref threadRef);
+
+                // CRITICAL B2 RULE: Queue APC ONLY — NEVER call ResumeThread on hook-notified children!
+                HookInjectionResult result = _injector.TryInjectSuspendedProcess(
+                    unchecked((int)childPid),
+                    childProcHandle.DangerousGetHandle(),
+                    childThreadHandle.DangerousGetHandle(),
+                    isRootProcess: false,
+                    activeSessionCount: ActiveSessionCount);
+                if (result.Status == HookInjectionStatus.Injected && result.Session is not null)
+                {
+                    RegisterSession(result.Session);
+                }
+            }
+            finally
+            {
+                if (threadRef)
+                {
+                    childThreadHandle.DangerousRelease();
+                }
+
+                if (procRef)
+                {
+                    childProcHandle.DangerousRelease();
+                }
+            }
+        }
+        finally
+        {
+            childThreadHandle?.Dispose();
+            childProcHandle?.Dispose();
+        }
+    }
+
+    private bool HasActiveSessionForPidLocked(int pid)
+    {
+        for (int i = 0; i < _sessions.Count; i++)
+        {
+            if (_sessions[i].Pid == pid && !_sessions[i].IsDisposed)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsPseudoHandle(ulong rawHandle)
+    {
+        return rawHandle >= unchecked((ulong)-16L)
+            || (rawHandle <= uint.MaxValue && rawHandle >= 0xFFFFFFF0ul);
+    }
+
+    private static bool ValidateChildProcessHandle(
+        HookedProcessSession parent,
+        SafeKernelHandle procHandle,
+        uint expectedChildPid,
+        out string? tamperReason)
+    {
+        tamperReason = null;
+        bool refAdded = false;
+        try
+        {
+            procHandle.DangerousAddRef(ref refAdded);
+            nint rawHandle = procHandle.DangerousGetHandle();
+
+            uint actualPid = HookNative.GetProcessId(rawHandle);
+            if (actualPid != expectedChildPid)
+            {
+                tamperReason = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"ChildInjectSlot process handle PID mismatch (expected={expectedChildPid}, actual={actualPid}).");
+                return false;
+            }
+
+            HookNative.ProcessBasicInformation pbi = default;
+            int status = HookNative.NtQueryInformationProcess(
+                rawHandle,
+                HookNative.ProcessBasicInformationClass,
+                &pbi,
+                (uint)sizeof(HookNative.ProcessBasicInformation),
+                out _);
+            if (status < 0)
+            {
+                return false;
+            }
+
+            if (pbi.UniqueProcessId != (nuint)expectedChildPid
+                || pbi.InheritedFromUniqueProcessId != (nuint)unchecked((uint)parent.Pid))
+            {
+                tamperReason = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"ChildInjectSlot parentage violation for PID {expectedChildPid} (uniquePid={(ulong)pbi.UniqueProcessId}, inheritedFrom={(ulong)pbi.InheritedFromUniqueProcessId}, expectedParent={parent.Pid}).");
+                return false;
+            }
+
+            return true;
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+        finally
+        {
+            if (refAdded)
+            {
+                procHandle.DangerousRelease();
+            }
+        }
+    }
+
+    private static bool ValidateChildThreadHandle(
+        SafeKernelHandle threadHandle,
+        uint expectedChildPid,
+        uint expectedChildTid,
+        out string? tamperReason)
+    {
+        tamperReason = null;
+        bool refAdded = false;
+        try
+        {
+            threadHandle.DangerousAddRef(ref refAdded);
+            nint rawHandle = threadHandle.DangerousGetHandle();
+
+            uint actualTid = HookNative.GetThreadId(rawHandle);
+            uint actualOwnerPid = HookNative.GetProcessIdOfThread(rawHandle);
+            if (actualTid != expectedChildTid || actualOwnerPid != expectedChildPid)
+            {
+                tamperReason = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"ChildInjectSlot thread handle mismatch (expected tid={expectedChildTid}/pid={expectedChildPid}, actual tid={actualTid}/pid={actualOwnerPid}).");
+                return false;
+            }
+
+            return true;
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+        finally
+        {
+            if (refAdded)
+            {
+                threadHandle.DangerousRelease();
+            }
+        }
+    }
+
+    private void EmitChildSlotTamperedSignal(HookedProcessSession parent, uint childPid, string detail)
+    {
+        (string? processName, ulong processStartKey) = ResolveProcessContext(parent);
+        _telemetryCollector.RecordSecuritySignal(
+            new TelemetrySecuritySignal(
+                Sequence: 0,
+                TimestampUtc: DateTimeOffset.UtcNow,
+                SignalCode: "HookRingTampered",
+                Category: "Integrity",
+                Severity: TelemetrySignalSeverity.High,
+                TrustLevel: TelemetryTrustLevel.GuestReported,
+                Score: 90,
+                Summary: "Rejected spoofed or mismatched ChildInjectSlot handoff request.",
+                Detail: detail,
+                ProcessName: processName,
+                ProcessId: parent.Pid,
+                ProcessStartKey: processStartKey,
+                Source: TelemetrySource.UserApiHook),
+            isUrgent: true);
+
+        if (_logger is not null)
+        {
+            HookRingConsumerLog.ChildSlotTampered(_logger, parent.Pid, childPid, detail);
+        }
+    }
+
+    private bool ReportDroppedEventsDelta(HookedProcessSession session)
+    {
+        SvDataRingHeader* header = session.DataRingHeader;
+        if (header is null)
+        {
+            return false;
+        }
+
+        ulong currentDropped = Volatile.Read(ref header->DroppedEvents);
+        if (currentDropped > session.LastReportedDroppedEvents)
+        {
+            ulong delta = currentDropped - session.LastReportedDroppedEvents;
+            session.LastReportedDroppedEvents = currentDropped;
+            _telemetryCollector.RecordHookRingDropped(delta > long.MaxValue ? long.MaxValue : (long)delta);
+            return true;
+        }
+
+        return false;
+    }
+
+    private void HandleTamperedSession(HookedProcessSession session)
+    {
+        session.IsTampered = true;
+        session.SetKillSwitch(active: true);
+
+        (string? processName, ulong processStartKey) = ResolveProcessContext(session);
+        _telemetryCollector.RecordSecuritySignal(
+            new TelemetrySecuritySignal(
+                Sequence: 0,
+                TimestampUtc: DateTimeOffset.UtcNow,
+                SignalCode: "HookRingTampered",
+                Category: "Integrity",
+                Severity: TelemetrySignalSeverity.High,
+                TrustLevel: TelemetryTrustLevel.GuestReported,
+                Score: 90,
+                Summary: "Isolated API hook ring buffer after detecting malformed or tampered framing.",
+                Detail: string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"PID={session.Pid} readCursor={session.ReadCursor}"),
+                ProcessName: processName,
+                ProcessId: session.Pid,
+                ProcessStartKey: processStartKey,
+                Source: TelemetrySource.UserApiHook),
+            isUrgent: true);
+
+        if (_logger is not null)
+        {
+            HookRingConsumerLog.RingTampered(_logger, session.Pid, session.ReadCursor);
+        }
+    }
+
+    private void EvaluateProcessExitForCircuitBreaker(int pid, uint exitCode)
+    {
+        if (exitCode is not (StatusAccessViolation or StatusStackBufferOverrun or StatusHeapCorruption))
+        {
+            return;
+        }
+
+        long now = Stopwatch.GetTimestamp();
+        bool tripNow = false;
+        int recentCount;
+
+        lock (_sessionsLock)
+        {
+            _recentCrashTimestamps.Enqueue(now);
+            while (_recentCrashTimestamps.Count > 0
+                && Stopwatch.GetElapsedTime(_recentCrashTimestamps.Peek(), now) > s_circuitBreakerWindow)
+            {
+                _ = _recentCrashTimestamps.Dequeue();
+            }
+
+            recentCount = _recentCrashTimestamps.Count;
+            if (recentCount >= CircuitBreakerCrashThreshold)
+            {
+                tripNow = true;
+            }
+        }
+
+        if (tripNow && Interlocked.Exchange(ref _circuitBreakerTripped, 1) == 0)
+        {
+            SetAllSessionsKillSwitch(active: true);
+            string detail = string.Create(
+                CultureInfo.InvariantCulture,
+                $"Tripped after {recentCount} hooked process crashes within 10s (latest PID={pid}, exitCode=0x{exitCode:X8}).");
+            _onCircuitBreakerTripped(detail);
+
+            (string? processName, ulong processStartKey) = _telemetryCollector.TryGetHookProcessContext(pid);
+            _telemetryCollector.RecordSecuritySignal(
+                new TelemetrySecuritySignal(
+                    Sequence: 0,
+                    TimestampUtc: DateTimeOffset.UtcNow,
+                    SignalCode: "ApiHookCircuitBreakerTripped",
+                    Category: "Integrity",
+                    Severity: TelemetrySignalSeverity.High,
+                    TrustLevel: TelemetryTrustLevel.GuestReported,
+                    Score: 95,
+                    Summary: "API hooking circuit breaker tripped after repeated target crashes; kill switch activated.",
+                    Detail: detail,
+                    ProcessName: processName,
+                    ProcessId: pid,
+                    ProcessStartKey: processStartKey,
+                    Source: TelemetrySource.UserApiHook),
+                isUrgent: true);
+
+            if (_logger is not null)
+            {
+                HookRingConsumerLog.CircuitBreakerTripped(_logger, pid, exitCode, recentCount);
+            }
+        }
+    }
+
+    private (string? ProcessName, ulong ProcessStartKey) ResolveProcessContext(HookedProcessSession session)
+    {
+        (string? procName, ulong collectorStartKey) = _telemetryCollector.TryGetHookProcessContext(session.Pid);
+        ulong startKey = collectorStartKey != 0ul ? collectorStartKey : session.ProcessStartKey;
+        if (collectorStartKey != 0ul && session.ProcessStartKey == 0ul)
+        {
+            session.ProcessStartKey = collectorStartKey;
+        }
+
+        return (procName, startKey);
+    }
+
+    private static bool IsSessionProcessExited(HookedProcessSession session, out uint exitCode)
+    {
+        exitCode = 0u;
+        bool refAdded = false;
+        try
+        {
+            session.ProcessHandle.DangerousAddRef(ref refAdded);
+            nint handle = session.ProcessHandle.DangerousGetHandle();
+            if (HookNative.WaitForSingleObject(handle, 0u) != HookNative.WaitObject0)
+            {
+                return false;
+            }
+
+            if (!HookNative.GetExitCodeProcess(handle, out exitCode))
+            {
+                exitCode = 0u;
+            }
+
+            return true;
+        }
+        catch (ObjectDisposedException)
+        {
+            return true;
+        }
+        finally
+        {
+            if (refAdded)
+            {
+                session.ProcessHandle.DangerousRelease();
+            }
+        }
+    }
+
+    private static void TrySetEvent(SafeKernelHandle eventHandle)
+    {
+        bool refAdded = false;
+        try
+        {
+            eventHandle.DangerousAddRef(ref refAdded);
+            _ = HookNative.SetEvent(eventHandle.DangerousGetHandle());
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        finally
+        {
+            if (refAdded)
+            {
+                eventHandle.DangerousRelease();
+            }
+        }
+    }
+
+    private static string? DecodeBoundedUtf8(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.IsEmpty)
+        {
+            return null;
+        }
+
+        int nullIdx = bytes.IndexOf((byte)0);
+        ReadOnlySpan<byte> trimmed = nullIdx >= 0 ? bytes[..nullIdx] : bytes;
+        if (trimmed.IsEmpty)
+        {
+            return null;
+        }
+
+        string text = Encoding.UTF8.GetString(trimmed);
+        return string.IsNullOrWhiteSpace(text) ? null : text;
+    }
+
+    private static string? CombineArgumentsSummary(string? arg1, string? arg2)
+    {
+        if (!string.IsNullOrEmpty(arg1) && !string.IsNullOrEmpty(arg2))
+        {
+            return $"{arg1}, {arg2}";
+        }
+
+        return !string.IsNullOrEmpty(arg1) ? arg1 : arg2;
+    }
+
+    private static string? FormatCallerModule(uint trustTier, uint callerRva)
+    {
+        if (trustTier == (uint)SvCallerTrustTier.UnbackedExec)
+        {
+            return "<unbacked>";
+        }
+
+        return callerRva != 0u
+            ? string.Create(CultureInfo.InvariantCulture, $"RVA+0x{callerRva:X}")
+            : null;
+    }
+
+    private static DateTimeOffset ConvertFileTimeUtc(ulong rawFileTime)
+    {
+        if (rawFileTime == 0ul || rawFileTime > (ulong)MaxValidFileTimeTicks)
+        {
+            return DateTimeOffset.UtcNow;
+        }
+
+        try
+        {
+            return DateTimeOffset.FromFileTime(unchecked((long)rawFileTime)).ToUniversalTime();
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return DateTimeOffset.UtcNow;
+        }
+    }
+}
+
+internal static partial class HookRingConsumerLog
+{
+    [LoggerMessage(
+        EventId = 6301,
+        Level = LogLevel.Warning,
+        Message = "Isolated tampered API hook ring for PID {Pid} at cursor {ReadCursor}.")]
+    internal static partial void RingTampered(ILogger logger, int pid, ulong readCursor);
+
+    [LoggerMessage(
+        EventId = 6302,
+        Level = LogLevel.Warning,
+        Message = "API hook circuit breaker tripped after {CrashCount} crashes in 10s (latest PID={Pid}, ExitCode=0x{ExitCode:X8}).")]
+    internal static partial void CircuitBreakerTripped(ILogger logger, int pid, uint exitCode, int crashCount);
+
+    [LoggerMessage(
+        EventId = 6303,
+        Level = LogLevel.Warning,
+        Message = "Rejected tampered ChildInjectSlot handoff from parent PID {ParentPid} targeting PID {ChildPid}: {Detail}")]
+    internal static partial void ChildSlotTampered(ILogger logger, int parentPid, uint childPid, string detail);
+
+    [LoggerMessage(
+        EventId = 6304,
+        Level = LogLevel.Warning,
+        Message = "Skipped TLV v2 decoding for PID {Pid} due to GeneratedAbiHash mismatch (ring=0x{RingAbiHash:X16}, expected=0x{ExpectedAbiHash:X16}).")]
+    internal static partial void AbiHashMismatch(ILogger logger, int pid, ulong ringAbiHash, ulong expectedAbiHash);
+}

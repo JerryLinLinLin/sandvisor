@@ -31,6 +31,9 @@
 
 .PARAMETER PackOnly
     Pack an already-staged artifacts/installer-work/payload directory into payload.zip, build Sandvisor.Setup, and emit SHA256SUMS.txt.
+
+.PARAMETER SkipHookBuild
+    Skip building Sandvisor.Hook (x64 & x86) and reuse pre-built DLLs from src/Sandvisor.Hook/out/Release.
 #>
 [CmdletBinding()]
 param(
@@ -40,7 +43,8 @@ param(
     [string]$OutputDir = '',
     [switch]$KeepWorkDir,
     [switch]$StageOnly,
-    [switch]$PackOnly
+    [switch]$PackOnly,
+    [switch]$SkipHookBuild
 )
 
 Set-StrictMode -Version Latest
@@ -371,6 +375,32 @@ if (-not $PackOnly) {
         -TargetRuntime $Runtime `
         -VendorCacheDir $vendorCacheDir `
         -DestinationPayloadDir $payloadDir
+
+    $hookBuildScript = Join-Path -Path $repoRoot -ChildPath 'src\Sandvisor.Hook\scripts\Build-Hook.ps1'
+    if (-not $SkipHookBuild) {
+        if (-not (Test-Path -LiteralPath $hookBuildScript -PathType Leaf)) {
+            throw "Hook build script not found: '$hookBuildScript'"
+        }
+
+        Write-Host '==> Building Sandvisor.Hook native DLLs (x64 & x86, Release)...' -ForegroundColor Cyan
+        & pwsh -NoProfile -ExecutionPolicy Bypass -File $hookBuildScript -Configuration Release
+        if ($LASTEXITCODE -ne 0) {
+            throw "Build-Hook.ps1 failed with exit code $LASTEXITCODE."
+        }
+    }
+    else {
+        Write-Host '==> Reusing pre-built Sandvisor.Hook native DLLs (-SkipHookBuild)...' -ForegroundColor Cyan
+    }
+
+    $hookOutDir = Join-Path -Path $repoRoot -ChildPath 'src\Sandvisor.Hook\out\Release'
+    foreach ($hookDll in @('Sandvisor.Hook.x64.dll', 'Sandvisor.Hook.x86.dll')) {
+        $hookDllSource = Join-Path -Path $hookOutDir -ChildPath $hookDll
+        if (-not (Test-Path -LiteralPath $hookDllSource -PathType Leaf)) {
+            throw "Required native hook DLL '$hookDll' not found at '$hookDllSource'."
+        }
+
+        Copy-Item -LiteralPath $hookDllSource -Destination (Join-Path -Path $payloadDir -ChildPath $hookDll) -Force
+    }
 }
 
 function Invoke-DotNetPublish {
@@ -462,6 +492,8 @@ $requiredBinaries = @(
     'Sandvisor.App.exe',
     'Sandvisor.Service.exe',
     'Sandvisor.GuestAgent.exe',
+    'Sandvisor.Hook.x64.dll',
+    'Sandvisor.Hook.x86.dll',
     'sandvisor.exe',
     'ShellExt\Sandvisor.ShellExt.dll',
     'Assets\StoreLogo.png',

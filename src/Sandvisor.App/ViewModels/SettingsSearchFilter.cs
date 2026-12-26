@@ -10,7 +10,7 @@ namespace Sandvisor.App.ViewModels;
 /// </summary>
 public sealed partial class SettingsSearchFilter : ObservableObject
 {
-    private const int TotalSettingsRowCount = 33;
+    private const int TotalSettingsRowCount = 34;
 
     // Section 1: General & Appearance
     [ObservableProperty] public partial bool ShowLanguage { get; set; } = true;
@@ -46,6 +46,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
 
     // Section 4: Behavior Analysis
     [ObservableProperty] public partial bool ShowBehaviorMonitoring { get; set; } = true;
+    [ObservableProperty] public partial bool ShowApiHooking { get; set; } = true;
     [ObservableProperty] public partial bool ShowMaxTelemetryStorage { get; set; } = true;
     [ObservableProperty] public partial bool ShowSectionBehaviorAnalysis { get; set; } = true;
 
@@ -146,8 +147,9 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         // Section 4: Behavior Analysis
         string secBehavior = $"{loc.SettingsSectionBehaviorAnalysis} behavior analysis inspector telemetry 行为监视 行为分析";
         ShowBehaviorMonitoring = Matches(terms, secBehavior, loc.SettingsEnableBehaviorMonitoringLabel, $"{loc.TipSettingsBehaviorMonitoring} monitoring process file registry network 进程 文件 注册表");
+        ShowApiHooking = Matches(terms, secBehavior, loc.SettingsEnableApiHookingLabel, $"{loc.TipSettingsApiHooking} api deep tracing hook tls memory syscall payload 深度 追踪 追蹤 トレース");
         ShowMaxTelemetryStorage = Matches(terms, secBehavior, loc.SettingsMaxTelemetryStorageLabel, $"{loc.TipSettingsMaxTelemetryStorage} storage quota limit trace sqlite 容量 上限 记录");
-        ShowSectionBehaviorAnalysis = ShowBehaviorMonitoring || ShowMaxTelemetryStorage;
+        ShowSectionBehaviorAnalysis = ShowBehaviorMonitoring || ShowApiHooking || ShowMaxTelemetryStorage;
 
         // Section 5: Quick Launch & Storage
         string secSystem = $"{loc.SettingsSectionSystem} quick launch storage system 快速启动 存储 系统";
@@ -217,6 +219,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         if (ShowTemplateNetwork) { matches++; }
         if (ShowTemplateClipboard) { matches++; }
         if (ShowBehaviorMonitoring) { matches++; }
+        if (ShowApiHooking) { matches++; }
         if (ShowMaxTelemetryStorage) { matches++; }
         if (ShowWarmStandby) { matches++; }
         if (ShowStorageLocation) { matches++; }
@@ -270,6 +273,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         ShowSectionTemplateDefaults = true;
 
         ShowBehaviorMonitoring = true;
+        ShowApiHooking = true;
         ShowMaxTelemetryStorage = true;
         ShowSectionBehaviorAnalysis = true;
 

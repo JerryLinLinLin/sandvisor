@@ -353,6 +353,7 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
     private readonly Func<string?, string?, ResolvedHostVpnAdapter?> _adapterResolver;
     private readonly Func<ResolvedHostVpnAdapter?, VpnEgressAccessPolicy> _policyBuilder;
     private readonly Func<byte[]?>? _sessionKeyProvider;
+    private readonly Action<TelemetryNetworkEvent>? _onHostNetworkEvent;
     private readonly bool _allowLoopbackForTests;
     private readonly ushort _dnsPortOverride;
     private readonly ILogger? _logger;
@@ -387,7 +388,8 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
         string? vpnAdapterId,
         string? vpnAdapterName,
         ILogger? logger = null,
-        Func<byte[]?>? sessionKeyProvider = null)
+        Func<byte[]?>? sessionKeyProvider = null,
+        Action<TelemetryNetworkEvent>? onHostNetworkEvent = null)
         : this(
             async ct => await HvSocketClient.ConnectAsync(
                 runtimeVmId,
@@ -401,7 +403,8 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
             allowLoopbackForTests: false,
             dnsPortOverride: StandardDnsPort,
             logger: logger,
-            sessionKeyProvider: sessionKeyProvider)
+            sessionKeyProvider: sessionKeyProvider,
+            onHostNetworkEvent: onHostNetworkEvent)
     {
         if (runtimeVmId == Guid.Empty)
         {
@@ -418,7 +421,8 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
         bool allowLoopbackForTests = false,
         ushort dnsPortOverride = StandardDnsPort,
         ILogger? logger = null,
-        Func<byte[]?>? sessionKeyProvider = null)
+        Func<byte[]?>? sessionKeyProvider = null,
+        Action<TelemetryNetworkEvent>? onHostNetworkEvent = null)
     {
         ArgumentNullException.ThrowIfNull(transportFactory);
 
@@ -426,6 +430,7 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
         _adapterResolver = adapterResolver ?? HostVpnAdapterDiscovery.ResolveAdapterBinding;
         _policyBuilder = policyBuilder ?? HostVpnAdapterDiscovery.BuildHostAndNonVpnBlockedPolicy;
         _sessionKeyProvider = sessionKeyProvider;
+        _onHostNetworkEvent = onHostNetworkEvent;
         _vpnAdapterId = string.IsNullOrWhiteSpace(vpnAdapterId) ? null : vpnAdapterId.Trim();
         _vpnAdapterName = string.IsNullOrWhiteSpace(vpnAdapterName) ? null : vpnAdapterName.Trim();
         _allowLoopbackForTests = allowLoopbackForTests;
@@ -943,6 +948,13 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
 
         if (!_allowLoopbackForTests && policy.IsBlocked(targetIp, isDnsQuery))
         {
+            EmitHostNetworkEventBestEffort(
+                protocol: isDnsQuery ? "DNS" : "TCP",
+                remoteEndpoint: targetIp.ToString(),
+                domainName: string.IsNullOrWhiteSpace(request.DomainName) ? null : request.DomainName.Trim(),
+                remotePort: targetPort,
+                isBlocked: true,
+                bytesSent: 0);
             await SendReplyBestEffortAsync(muxStream, VpnSocks5Protocol.ReplyNotAllowedByRuleset, bridgeToken)
                 .ConfigureAwait(false);
             return;
@@ -983,6 +995,14 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
                 await SendReplyBestEffortAsync(muxStream, replyCode, bridgeToken).ConfigureAwait(false);
                 return;
             }
+
+            EmitHostNetworkEventBestEffort(
+                protocol: isDnsQuery ? "DNS" : "TCP",
+                remoteEndpoint: targetIp.ToString(),
+                domainName: string.IsNullOrWhiteSpace(request.DomainName) ? null : request.DomainName.Trim(),
+                remotePort: targetPort,
+                isBlocked: false,
+                bytesSent: 0);
 
             // Never echo the host VPN adapter's local IP or ephemeral source port back to the guest.
             IPAddress zeroBindAddr = targetIp.AddressFamily == AddressFamily.InterNetworkV6
@@ -1138,8 +1158,19 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
                     }
                 }
 
+                string? udpDomain = string.IsNullOrWhiteSpace(datagram.DestinationDomain)
+                    ? (isDnsQuery ? TryExtractDnsQuestionName(payloadBuffer.AsSpan(0, datagram.PayloadLength)) : null)
+                    : datagram.DestinationDomain.Trim();
+
                 if (!_allowLoopbackForTests && policy.IsBlocked(targetIp, isDnsQuery))
                 {
+                    EmitHostNetworkEventBestEffort(
+                        protocol: isDnsQuery ? "DNS" : "UDP",
+                        remoteEndpoint: targetIp.ToString(),
+                        domainName: udpDomain,
+                        remotePort: targetPort,
+                        isBlocked: true,
+                        bytesSent: 0);
                     continue;
                 }
 
@@ -1162,6 +1193,14 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
                         SocketFlags.None,
                         new IPEndPoint(targetIp, targetPort),
                         sessionToken).ConfigureAwait(false);
+
+                    EmitHostNetworkEventBestEffort(
+                        protocol: isDnsQuery ? "DNS" : "UDP",
+                        remoteEndpoint: targetIp.ToString(),
+                        domainName: udpDomain,
+                        remotePort: targetPort,
+                        isBlocked: false,
+                        bytesSent: datagram.PayloadLength);
                 }
                 catch (SocketException)
                 {
@@ -1433,6 +1472,13 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
 
         if (!_allowLoopbackForTests && policy.IsBlocked(dnsServerIp, isDnsQuery: true))
         {
+            EmitHostNetworkEventBestEffort(
+                protocol: "DNS",
+                remoteEndpoint: dnsServerIp.ToString(),
+                domainName: domain,
+                remotePort: _dnsPortOverride,
+                isBlocked: true,
+                bytesSent: 0);
             return null;
         }
 
@@ -1453,6 +1499,14 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
                 adapter,
                 cancellationToken).ConfigureAwait(false);
         }
+
+        EmitHostNetworkEventBestEffort(
+            protocol: "DNS",
+            remoteEndpoint: resolved?.ToString() ?? dnsServerIp.ToString(),
+            domainName: domain,
+            remotePort: _dnsPortOverride,
+            isBlocked: false,
+            bytesSent: 0);
 
         return resolved;
     }
@@ -1687,6 +1741,87 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
             }
 
             offset += rdLength;
+        }
+
+        return null;
+    }
+
+    private void EmitHostNetworkEventBestEffort(
+        string protocol,
+        string remoteEndpoint,
+        string? domainName,
+        ushort remotePort,
+        bool isBlocked,
+        long bytesSent)
+    {
+        Action<TelemetryNetworkEvent>? callback = _onHostNetworkEvent;
+        if (callback is null)
+        {
+            return;
+        }
+
+        try
+        {
+            callback(new TelemetryNetworkEvent(
+                Sequence: 0,
+                TimestampUtc: DateTimeOffset.UtcNow,
+                Protocol: protocol,
+                RemoteEndpoint: remoteEndpoint,
+                DomainName: domainName,
+                RemotePort: remotePort,
+                ProcessName: null,
+                ProcessId: 0,
+                IsBlocked: isBlocked,
+                BytesSent: bytesSent,
+                Source: TelemetrySource.HostNetwork));
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Host network telemetry observation must never disrupt VPN packet forwarding.
+        }
+    }
+
+    internal static string? TryExtractDnsQuestionName(ReadOnlySpan<byte> payload)
+    {
+        if (payload.Length < 14)
+        {
+            return null;
+        }
+
+        ushort flags = BinaryPrimitives.ReadUInt16BigEndian(payload.Slice(2, 2));
+        if ((flags & 0x8000) != 0)
+        {
+            return null;
+        }
+
+        ushort qdCount = BinaryPrimitives.ReadUInt16BigEndian(payload.Slice(4, 2));
+        if (qdCount == 0)
+        {
+            return null;
+        }
+
+        var builder = new StringBuilder(64);
+        int offset = 12;
+        for (int guard = 0; guard < 64 && offset < payload.Length; guard++)
+        {
+            byte labelLen = payload[offset++];
+            if (labelLen == 0)
+            {
+                return builder.Length > 0 ? builder.ToString() : null;
+            }
+
+            if ((labelLen & 0xC0) != 0 || offset + labelLen > payload.Length || builder.Length + labelLen + 1 > 253)
+            {
+                return null;
+            }
+
+            if (builder.Length > 0)
+            {
+                builder.Append('.');
+            }
+
+            builder.Append(Encoding.ASCII.GetString(payload.Slice(offset, labelLen)));
+            offset += labelLen;
         }
 
         return null;

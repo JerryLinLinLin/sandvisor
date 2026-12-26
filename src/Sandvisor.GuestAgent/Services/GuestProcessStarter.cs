@@ -122,7 +122,8 @@ internal static class GuestProcessStarter
         string? workingDirectory = null,
         bool spoofExplorerParent = true,
         Action<int>? onProcessCreatedSuspended = null,
-        bool createNoWindow = false)
+        bool createNoWindow = false,
+        Action<int, nint, nint>? onProcessCreatedSuspendedWithHandles = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
 
@@ -134,7 +135,8 @@ internal static class GuestProcessStarter
                 arguments,
                 workingDirectory,
                 onProcessCreatedSuspended,
-                createNoWindow);
+                createNoWindow,
+                onProcessCreatedSuspendedWithHandles);
         }
 
         int? explorerPid = TryFindInteractiveExplorerProcessId();
@@ -146,7 +148,8 @@ internal static class GuestProcessStarter
                 arguments,
                 workingDirectory,
                 onProcessCreatedSuspended,
-                createNoWindow);
+                createNoWindow,
+                onProcessCreatedSuspendedWithHandles);
         }
 
         bool fallbackToDirectLaunch = false;
@@ -278,6 +281,14 @@ internal static class GuestProcessStarter
                                         int createdPid = checked((int)processInfo.ProcessId);
                                         tracker?.AssignProcess(createdPid);
                                         onProcessCreatedSuspended?.Invoke(createdPid);
+                                        if (onProcessCreatedSuspendedWithHandles is not null)
+                                        {
+                                            InvokeSuspendedHandleCallbackFailOpen(
+                                                onProcessCreatedSuspendedWithHandles,
+                                                createdPid,
+                                                processHandle,
+                                                threadHandle);
+                                        }
 
                                         if (GuestSystemNative.ResumeThread(threadHandle) == uint.MaxValue)
                                         {
@@ -329,7 +340,8 @@ internal static class GuestProcessStarter
                 arguments,
                 workingDirectory,
                 onProcessCreatedSuspended,
-                createNoWindow)
+                createNoWindow,
+                onProcessCreatedSuspendedWithHandles)
             : throw new InvalidOperationException($"Unexpected process launch state for '{fileName}'.");
     }
 
@@ -343,7 +355,8 @@ internal static class GuestProcessStarter
         Action<int>? onProcessCreatedSuspended = null,
         bool createNoWindow = false,
         bool spoofExplorerParent = true,
-        bool allowInteractiveUacPrompt = true)
+        bool allowInteractiveUacPrompt = true,
+        Action<int, nint, nint>? onProcessCreatedSuspendedWithHandles = null)
     {
         bool hasExecutable = !string.IsNullOrWhiteSpace(executablePath);
         bool hasFile = !string.IsNullOrWhiteSpace(filePath);
@@ -371,7 +384,8 @@ internal static class GuestProcessStarter
                 onProcessCreatedSuspended,
                 createNoWindow,
                 spoofExplorerParent,
-                allowInteractiveUacPrompt);
+                allowInteractiveUacPrompt,
+                onProcessCreatedSuspendedWithHandles);
         }
 
         return LaunchOrShellOpenFile(
@@ -383,7 +397,8 @@ internal static class GuestProcessStarter
             onProcessCreatedSuspended,
             createNoWindow,
             spoofExplorerParent,
-            allowInteractiveUacPrompt);
+            allowInteractiveUacPrompt,
+            onProcessCreatedSuspendedWithHandles);
     }
 
     public static string? ResolveWorkingDirectory(string? explicitWorkingDirectory, string targetPath)
@@ -462,9 +477,12 @@ internal static class GuestProcessStarter
         string? arguments,
         string? workingDirectory,
         Action<int>? onProcessCreatedSuspended,
-        bool createNoWindow)
+        bool createNoWindow,
+        Action<int, nint, nint>? onProcessCreatedSuspendedWithHandles = null)
     {
-        if (tracker is not null && onProcessCreatedSuspended is null)
+        if (tracker is not null
+            && onProcessCreatedSuspended is null
+            && onProcessCreatedSuspendedWithHandles is null)
         {
             return tracker.LaunchAndTrackProcess(fileName, arguments, workingDirectory, createNoWindow);
         }
@@ -519,6 +537,14 @@ internal static class GuestProcessStarter
             int createdPid = checked((int)processInfo.ProcessId);
             tracker?.AssignProcess(createdPid);
             onProcessCreatedSuspended?.Invoke(createdPid);
+            if (onProcessCreatedSuspendedWithHandles is not null)
+            {
+                InvokeSuspendedHandleCallbackFailOpen(
+                    onProcessCreatedSuspendedWithHandles,
+                    createdPid,
+                    processHandle,
+                    threadHandle);
+            }
 
             if (GuestSystemNative.ResumeThread(threadHandle) == uint.MaxValue)
             {
@@ -540,6 +566,38 @@ internal static class GuestProcessStarter
         }
     }
 
+    private static void InvokeSuspendedHandleCallbackFailOpen(
+        Action<int, nint, nint> callback,
+        int createdPid,
+        SafeKernelHandle processHandle,
+        SafeKernelHandle threadHandle)
+    {
+        bool procRef = false;
+        bool threadRef = false;
+        try
+        {
+            processHandle.DangerousAddRef(ref procRef);
+            threadHandle.DangerousAddRef(ref threadRef);
+            callback(createdPid, processHandle.DangerousGetHandle(), threadHandle.DangerousGetHandle());
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Fail-Open: suspended-window hook/attachment errors MUST NEVER fail process launch.
+        }
+        finally
+        {
+            if (threadRef)
+            {
+                threadHandle.DangerousRelease();
+            }
+
+            if (procRef)
+            {
+                processHandle.DangerousRelease();
+            }
+        }
+    }
+
     private static GuestProcessLaunchResult LaunchExecutableWithElevationFallback(
         ProcessTreeJobTracker? tracker,
         string executablePath,
@@ -548,7 +606,8 @@ internal static class GuestProcessStarter
         Action<int>? onProcessCreatedSuspended,
         bool createNoWindow,
         bool spoofExplorerParent,
-        bool allowInteractiveUacPrompt)
+        bool allowInteractiveUacPrompt,
+        Action<int, nint, nint>? onProcessCreatedSuspendedWithHandles = null)
     {
         try
         {
@@ -559,7 +618,8 @@ internal static class GuestProcessStarter
                 workingDirectory,
                 spoofExplorerParent: spoofExplorerParent,
                 onProcessCreatedSuspended: onProcessCreatedSuspended,
-                createNoWindow: createNoWindow);
+                createNoWindow: createNoWindow,
+                onProcessCreatedSuspendedWithHandles: onProcessCreatedSuspendedWithHandles);
             return new GuestProcessLaunchResult(pid);
         }
         catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorElevationRequired && allowInteractiveUacPrompt)
@@ -585,7 +645,8 @@ internal static class GuestProcessStarter
         Action<int>? onProcessCreatedSuspended,
         bool createNoWindow,
         bool spoofExplorerParent,
-        bool allowInteractiveUacPrompt)
+        bool allowInteractiveUacPrompt,
+        Action<int, nint, nint>? onProcessCreatedSuspendedWithHandles = null)
     {
         if (Directory.Exists(filePath))
         {
@@ -609,7 +670,8 @@ internal static class GuestProcessStarter
                     effectiveExplorerWorkingDir,
                     spoofExplorerParent: false,
                     onProcessCreatedSuspended: onProcessCreatedSuspended,
-                    createNoWindow: createNoWindow));
+                    createNoWindow: createNoWindow,
+                    onProcessCreatedSuspendedWithHandles: onProcessCreatedSuspendedWithHandles));
         }
 
         string extension = Path.GetExtension(filePath);
@@ -627,7 +689,8 @@ internal static class GuestProcessStarter
                 onProcessCreatedSuspended,
                 createNoWindow,
                 spoofExplorerParent,
-                allowInteractiveUacPrompt);
+                allowInteractiveUacPrompt,
+                onProcessCreatedSuspendedWithHandles);
         }
 
         if (extension.Equals(".bat", StringComparison.OrdinalIgnoreCase)
@@ -644,7 +707,8 @@ internal static class GuestProcessStarter
                     workingDirectory,
                     spoofExplorerParent: spoofExplorerParent,
                     onProcessCreatedSuspended: onProcessCreatedSuspended,
-                    createNoWindow: createNoWindow));
+                    createNoWindow: createNoWindow,
+                    onProcessCreatedSuspendedWithHandles: onProcessCreatedSuspendedWithHandles));
         }
 
         if (extension.Equals(".msi", StringComparison.OrdinalIgnoreCase))
@@ -660,7 +724,8 @@ internal static class GuestProcessStarter
                     workingDirectory,
                     spoofExplorerParent: spoofExplorerParent,
                     onProcessCreatedSuspended: onProcessCreatedSuspended,
-                    createNoWindow: createNoWindow));
+                    createNoWindow: createNoWindow,
+                    onProcessCreatedSuspendedWithHandles: onProcessCreatedSuspendedWithHandles));
         }
 
         if (extension.Equals(".ps1", StringComparison.OrdinalIgnoreCase))
@@ -676,7 +741,8 @@ internal static class GuestProcessStarter
                     workingDirectory,
                     spoofExplorerParent: spoofExplorerParent,
                     onProcessCreatedSuspended: onProcessCreatedSuspended,
-                    createNoWindow: createNoWindow));
+                    createNoWindow: createNoWindow,
+                    onProcessCreatedSuspendedWithHandles: onProcessCreatedSuspendedWithHandles));
         }
 
         try

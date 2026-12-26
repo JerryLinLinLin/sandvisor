@@ -1,0 +1,364 @@
+{
+  "schema_version": 1,
+  "categories": [
+    { "id": 0, "symbol": "Lifecycle", "display_name": "Lifecycle" },
+    { "id": 1, "symbol": "Process", "display_name": "Process" },
+    { "id": 2, "symbol": "File", "display_name": "File" },
+    { "id": 3, "symbol": "Registry", "display_name": "Registry" },
+    { "id": 4, "symbol": "Memory", "display_name": "Memory" },
+    { "id": 5, "symbol": "CryptoTls", "display_name": "CryptoTls" },
+    { "id": 6, "symbol": "Network", "display_name": "Network" },
+    { "id": 7, "symbol": "Script", "display_name": "Script" },
+    { "id": 8, "symbol": "AntiEvasion", "display_name": "AntiEvasion" },
+    { "id": 9, "symbol": "Unhook", "display_name": "Integrity" },
+    { "id": 10, "symbol": "ComWmi", "display_name": "ComWmi" },
+    { "id": 11, "symbol": "Input", "display_name": "Input" },
+    { "id": 12, "symbol": "Service", "display_name": "Service" },
+    { "id": 13, "symbol": "GoRuntime", "display_name": "GoRuntime" },
+    { "id": 14, "symbol": "SyscallMonitor", "display_name": "SyscallMonitor" }
+  ],
+  "signals": [
+    {
+      "id": 1,
+      "symbol": "AntiRdpProbe",
+      "signal_code": "AntiRdpProbe",
+      "category": "AntiEvasion",
+      "severity": "High",
+      "score": 85,
+      "default_summary": "Detected RDP or remote-session anti-analysis probe."
+    },
+    {
+      "id": 2,
+      "symbol": "AntiVmRootDevice",
+      "signal_code": "AntiVmRootDevice",
+      "category": "AntiEvasion",
+      "severity": "High",
+      "score": 85,
+      "default_summary": "Detected anti-VM device or guest artifact probe."
+    },
+    {
+      "id": 3,
+      "symbol": "AntiVmFirmware",
+      "signal_code": "AntiVmFirmware",
+      "category": "AntiEvasion",
+      "severity": "High",
+      "score": 85,
+      "default_summary": "Detected SMBIOS or ACPI firmware table anti-VM query."
+    },
+    {
+      "id": 4,
+      "symbol": "AntiDebugHideThread",
+      "signal_code": "AntiDebugHideThread",
+      "category": "AntiEvasion",
+      "severity": "Critical",
+      "score": 95,
+      "default_summary": "Detected ThreadHideFromDebugger anti-debugging call."
+    },
+    {
+      "id": 5,
+      "symbol": "AntiDebugQuery",
+      "signal_code": "AntiDebugQuery",
+      "category": "AntiEvasion",
+      "severity": "High",
+      "score": 80,
+      "default_summary": "Detected debugger presence check."
+    },
+    {
+      "id": 6,
+      "symbol": "EvasiveLongSleep",
+      "signal_code": "EvasiveLongSleep",
+      "category": "AntiEvasion",
+      "severity": "Medium",
+      "score": 75,
+      "default_summary": "Detected prolonged evasive sleep delay."
+    },
+    {
+      "id": 7,
+      "symbol": "UnhookProtectText",
+      "signal_code": "UnhookProtectText",
+      "category": "Integrity",
+      "severity": "High",
+      "score": 88,
+      "default_summary": "Detected writable protection change on a system DLL code section."
+    },
+    {
+      "id": 8,
+      "symbol": "KnownDllsNtdllOpen",
+      "signal_code": "KnownDllsNtdllOpen",
+      "category": "Integrity",
+      "severity": "High",
+      "score": 90,
+      "default_summary": "Detected KnownDlls ntdll.dll section open for potential unhooking."
+    },
+    {
+      "id": 9,
+      "symbol": "HookTamperedOrUnhooked",
+      "signal_code": "HookTamperedOrUnhooked",
+      "category": "Integrity",
+      "severity": "Critical",
+      "score": 95,
+      "default_summary": "Detected inline API hook tampering or unhooking."
+    },
+    {
+      "id": 10,
+      "symbol": "EtwEventWritePatched",
+      "signal_code": "EtwEventWritePatched",
+      "category": "Integrity",
+      "severity": "Critical",
+      "score": 95,
+      "default_summary": "Detected in-memory patching of ntdll!EtwEventWrite."
+    },
+    {
+      "id": 11,
+      "symbol": "RemotePeInjection",
+      "signal_code": "RemotePeInjection",
+      "category": "Memory",
+      "severity": "High",
+      "score": 90,
+      "default_summary": "Detected remote PE image write into another process."
+    },
+    {
+      "id": 12,
+      "symbol": "RwToRxUnpack",
+      "signal_code": "RwToRxUnpack",
+      "category": "Memory",
+      "severity": "High",
+      "score": 90,
+      "default_summary": "Detected RW-to-RX memory unpacking transition."
+    },
+    {
+      "id": 13,
+      "symbol": "RogueRootCertInstall",
+      "signal_code": "RogueRootCertInstall",
+      "category": "CryptoTls",
+      "severity": "High",
+      "score": 85,
+      "default_summary": "Detected certificate installation into a Windows certificate store."
+    },
+    {
+      "id": 14,
+      "symbol": "CredentialDump",
+      "signal_code": "CredentialDump",
+      "category": "Process",
+      "severity": "Critical",
+      "score": 95,
+      "default_summary": "Detected credential enumeration or process memory dump attempt."
+    },
+    {
+      "id": 15,
+      "symbol": "EtwSessionTamper",
+      "signal_code": "EtwSessionTamper",
+      "category": "Integrity",
+      "severity": "Critical",
+      "score": 95,
+      "default_summary": "Detected attempt to stop or modify an ETW trace session."
+    },
+    {
+      "id": 16,
+      "symbol": "ComWmiLateralOrExec",
+      "signal_code": "ComWmiLateralOrExec",
+      "category": "ComWmi",
+      "severity": "High",
+      "score": 85,
+      "default_summary": "Detected suspicious COM or WMI execution attempt."
+    },
+    {
+      "id": 17,
+      "symbol": "ScreenCapture",
+      "signal_code": "ScreenCapture",
+      "category": "Input",
+      "severity": "Medium",
+      "score": 70,
+      "default_summary": "Detected screen capture via BitBlt."
+    },
+    {
+      "id": 18,
+      "symbol": "KeyloggerOrHook",
+      "signal_code": "KeyloggerOrHook",
+      "category": "Input",
+      "severity": "High",
+      "score": 85,
+      "default_summary": "Detected global keyboard or mouse hook installation."
+    },
+    {
+      "id": 19,
+      "symbol": "AntiVmAdapterProbe",
+      "signal_code": "AntiVmAdapterProbe",
+      "category": "AntiEvasion",
+      "severity": "Low",
+      "score": 55,
+      "default_summary": "Detected network adapter enumeration anti-VM probe."
+    },
+    {
+      "id": 20,
+      "symbol": "ProcessHollowing",
+      "signal_code": "ProcessHollowing",
+      "category": "Process",
+      "severity": "Critical",
+      "score": 95,
+      "default_summary": "Detected process hollowing sequence."
+    },
+    {
+      "id": 21,
+      "symbol": "EarlyCascadeInjection",
+      "signal_code": "EarlyCascadeInjection",
+      "category": "Process",
+      "severity": "Critical",
+      "score": 96,
+      "default_summary": "Detected Early Cascade injection targeting ntdll shim pointer."
+    },
+    {
+      "id": 22,
+      "symbol": "WaitingThreadHijacking",
+      "signal_code": "WaitingThreadHijacking",
+      "category": "Process",
+      "severity": "Critical",
+      "score": 94,
+      "default_summary": "Detected Waiting Thread Hijacking return-address overwrite."
+    },
+    {
+      "id": 23,
+      "symbol": "ProcessGhosting",
+      "signal_code": "ProcessGhosting",
+      "category": "Process",
+      "severity": "Critical",
+      "score": 96,
+      "default_summary": "Detected Process Ghosting from a delete-pending image section."
+    },
+    {
+      "id": 24,
+      "symbol": "ProcessHerpaderping",
+      "signal_code": "ProcessHerpaderping",
+      "category": "Process",
+      "severity": "Critical",
+      "score": 94,
+      "default_summary": "Detected Process Herpaderping modifying an image file after section creation."
+    },
+    {
+      "id": 25,
+      "symbol": "PoolPartyInjection",
+      "signal_code": "PoolPartyInjection",
+      "category": "Process",
+      "severity": "Critical",
+      "score": 95,
+      "default_summary": "Detected PoolParty remote Windows Thread Pool injection."
+    },
+    {
+      "id": 26,
+      "symbol": "RansomwareRestartManager",
+      "signal_code": "RansomwareRestartManager",
+      "category": "File",
+      "severity": "High",
+      "score": 85,
+      "default_summary": "Detected Restart Manager session shutting down file-locking processes."
+    },
+    {
+      "id": 27,
+      "symbol": "VssShadowCopyDelete",
+      "signal_code": "VssShadowCopyDelete",
+      "category": "File",
+      "severity": "Critical",
+      "score": 95,
+      "default_summary": "Detected Volume Shadow Copy deletion attempt."
+    },
+    {
+      "id": 28,
+      "symbol": "ChromiumAbeAttempt",
+      "signal_code": "ChromiumAbeAttempt",
+      "category": "CryptoTls",
+      "severity": "Critical",
+      "score": 92,
+      "default_summary": "Detected Chromium App-Bound Encryption credential decryption attempt."
+    },
+    {
+      "id": 29,
+      "symbol": "ComTaskScheduler",
+      "signal_code": "ComTaskScheduler",
+      "category": "ComWmi",
+      "severity": "High",
+      "score": 78,
+      "default_summary": "Detected scheduled task persistence via COM Task Scheduler."
+    },
+    {
+      "id": 30,
+      "symbol": "DotNetInMemoryAssembly",
+      "signal_code": "DotNetInMemoryAssembly",
+      "category": "Script",
+      "severity": "High",
+      "score": 82,
+      "default_summary": "Detected reflective or in-memory .NET assembly loading."
+    },
+    {
+      "id": 31,
+      "symbol": "DotNetEtwTampered",
+      "signal_code": "DotNetEtwTampered",
+      "category": "Integrity",
+      "severity": "Critical",
+      "score": 92,
+      "default_summary": "Detected tampering of .NET CLR ETW telemetry provider."
+    },
+    {
+      "id": 32,
+      "symbol": "AmsiTampered",
+      "signal_code": "AmsiTampered",
+      "category": "Integrity",
+      "severity": "Critical",
+      "score": 96,
+      "default_summary": "Detected in-memory patching or bypass of amsi.dll."
+    },
+    {
+      "id": 33,
+      "symbol": "GoTlsCaptured",
+      "signal_code": "GoTlsCaptured",
+      "category": "GoRuntime",
+      "severity": "Medium",
+      "score": 55,
+      "default_summary": "Captured plaintext Go crypto/tls traffic via .gopclntab hook."
+    },
+    {
+      "id": 34,
+      "symbol": "DirectSyscallDetected",
+      "signal_code": "DirectSyscallDetected",
+      "category": "SyscallMonitor",
+      "severity": "Critical",
+      "score": 98,
+      "default_summary": "Detected direct syscall invocation bypassing ntdll.dll."
+    },
+    {
+      "id": 35,
+      "symbol": "IndirectSyscallBypass",
+      "signal_code": "IndirectSyscallBypass",
+      "category": "SyscallMonitor",
+      "severity": "Critical",
+      "score": 96,
+      "default_summary": "Detected indirect syscall stub jumping mid-stub into ntdll.dll."
+    },
+    {
+      "id": 36,
+      "symbol": "CallStackSpoofedSyscall",
+      "signal_code": "CallStackSpoofedSyscall",
+      "category": "SyscallMonitor",
+      "severity": "Critical",
+      "score": 95,
+      "default_summary": "Detected call-stack spoofing on a sensitive NT syscall."
+    },
+    {
+      "id": 37,
+      "symbol": "InstrumentationCallbackTampered",
+      "signal_code": "InstrumentationCallbackTampered",
+      "category": "SyscallMonitor",
+      "severity": "Critical",
+      "score": 98,
+      "default_summary": "Detected attempt to overwrite or clear ProcessInstrumentationCallback."
+    },
+    {
+      "id": 38,
+      "symbol": "Wow64HeavensGateStub",
+      "signal_code": "Wow64HeavensGateStub",
+      "category": "SyscallMonitor",
+      "severity": "Critical",
+      "score": 94,
+      "default_summary": "Detected WoW64 Heaven's Gate 32-to-64-bit mode transition stub."
+    }
+  ]
+}

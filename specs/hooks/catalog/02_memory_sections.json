@@ -1,0 +1,170 @@
+{
+  "schema_version": 1,
+  "domain": "memory_sections",
+  "apis": [
+    {
+      "id": "0x0401",
+      "symbol": "NtAllocateVirtualMemory",
+      "api_name": "NtAllocateVirtualMemory",
+      "module": "ntdll.dll",
+      "category": "Memory",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "base", "wire_type": "Ptr" },
+        { "slot": 2, "label": "size", "wire_type": "U64", "format": "size" },
+        { "slot": 3, "label": "allocType", "wire_type": "U32", "format": "bitmask:MEM_ALLOC_TYPE" },
+        { "slot": 4, "label": "protect", "wire_type": "U32", "format": "bitmask:PAGE_PROTECT" }
+      ]
+    },
+    {
+      "id": "0x0402",
+      "symbol": "NtAllocateVirtualMemoryEx",
+      "api_name": "NtAllocateVirtualMemoryEx",
+      "module": "ntdll.dll",
+      "category": "Memory",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "base", "wire_type": "Ptr" },
+        { "slot": 2, "label": "size", "wire_type": "U64", "format": "size" },
+        { "slot": 3, "label": "allocType", "wire_type": "U32", "format": "bitmask:MEM_ALLOC_TYPE" },
+        { "slot": 4, "label": "protect", "wire_type": "U32", "format": "bitmask:PAGE_PROTECT" }
+      ]
+    },
+    {
+      "id": "0x0403",
+      "symbol": "NtWriteVirtualMemory",
+      "api_name": "NtWriteVirtualMemory",
+      "module": "ntdll.dll",
+      "category": "Memory",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "base", "wire_type": "Ptr" },
+        { "slot": 2, "label": "size", "wire_type": "U64", "format": "size" },
+        { "slot": 3, "label": "preview", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0404",
+      "symbol": "NtReadVirtualMemory",
+      "api_name": "NtReadVirtualMemory",
+      "module": "ntdll.dll",
+      "category": "Memory",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "base", "wire_type": "Ptr" },
+        { "slot": 2, "label": "size", "wire_type": "U64", "format": "size" }
+      ]
+    },
+    {
+      "id": "0x0405",
+      "symbol": "NtProtectVirtualMemory",
+      "api_name": "NtProtectVirtualMemory",
+      "module": "ntdll.dll",
+      "category": "Memory",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "base", "wire_type": "Ptr" },
+        { "slot": 2, "label": "size", "wire_type": "U64", "format": "size" },
+        { "slot": 3, "label": "newProtect", "wire_type": "U32", "format": "bitmask:PAGE_PROTECT" },
+        { "slot": 4, "label": "oldProtect", "wire_type": "U32", "format": "bitmask:PAGE_PROTECT" }
+      ]
+    },
+    {
+      "id": "0x0406",
+      "symbol": "NtMapViewOfSection",
+      "api_name": "NtMapViewOfSection",
+      "module": "ntdll.dll",
+      "category": "Memory",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "section", "wire_type": "Ptr" },
+        { "slot": 2, "label": "base", "wire_type": "Ptr" },
+        { "slot": 3, "label": "viewSize", "wire_type": "U64", "format": "size" },
+        { "slot": 4, "label": "protect", "wire_type": "U32", "format": "bitmask:PAGE_PROTECT" }
+      ]
+    },
+    {
+      "id": "0x0407",
+      "symbol": "NtUnmapViewOfSection",
+      "api_name": "NtUnmapViewOfSection",
+      "module": "ntdll.dll",
+      "category": "Memory",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "base", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0408",
+      "symbol": "NtCreateSection",
+      "api_name": "NtCreateSection",
+      "module": "ntdll.dll",
+      "category": "Memory",
+      "params": [
+        { "slot": 0, "label": "name", "wire_type": "Utf8" },
+        { "slot": 1, "label": "protect", "wire_type": "U32", "format": "bitmask:PAGE_PROTECT" },
+        { "slot": 2, "label": "allocAttrs", "wire_type": "U32", "format": "bitmask:SECTION_ALLOC_ATTRS" },
+        { "slot": 3, "label": "fileHandle", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0409",
+      "symbol": "NtOpenSection",
+      "api_name": "NtOpenSection",
+      "module": "ntdll.dll",
+      "category": "Memory",
+      "params": [
+        { "slot": 0, "label": "name", "wire_type": "Utf8" },
+        { "slot": 1, "label": "access", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x040A",
+      "symbol": "LdrLoadDll",
+      "api_name": "LdrLoadDll",
+      "module": "ntdll.dll",
+      "category": "Memory",
+      "params": [
+        { "slot": 0, "label": "module", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x040B",
+      "symbol": "LdrGetProcedureAddress",
+      "api_name": "LdrGetProcedureAddress",
+      "module": "ntdll.dll",
+      "category": "Memory",
+      "params": [
+        { "slot": 0, "label": "procName", "wire_type": "Utf8" },
+        { "slot": 1, "label": "ordinal", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x040C",
+      "symbol": "NtCreateSectionEx",
+      "api_name": "NtCreateSectionEx",
+      "module": "ntdll.dll",
+      "category": "Memory",
+      "params": [
+        { "slot": 0, "label": "name", "wire_type": "Utf8" },
+        { "slot": 1, "label": "protect", "wire_type": "U32", "format": "bitmask:PAGE_PROTECT" },
+        { "slot": 2, "label": "allocAttrs", "wire_type": "U32", "format": "bitmask:SECTION_ALLOC_ATTRS" },
+        { "slot": 3, "label": "fileHandle", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x040D",
+      "symbol": "NtMapViewOfSectionEx",
+      "api_name": "NtMapViewOfSectionEx",
+      "module": "ntdll.dll",
+      "category": "Memory",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "section", "wire_type": "Ptr" },
+        { "slot": 2, "label": "base", "wire_type": "Ptr" },
+        { "slot": 3, "label": "viewSize", "wire_type": "U64", "format": "size" },
+        { "slot": 4, "label": "protect", "wire_type": "U32", "format": "bitmask:PAGE_PROTECT" }
+      ]
+    }
+  ]
+}

@@ -12,11 +12,12 @@ public sealed partial class InspectorViewModel
     private readonly HashSet<string> _processParentKeys = new(StringComparer.Ordinal);
     private bool _isProcessTreeHierarchical;
 
-    public bool HasExpandableProcessTree => _isProcessTreeHierarchical && _processParentKeys.Count > 0;
+    public bool HasExpandableProcessTree => !IsProcessSignalsOnly && _isProcessTreeHierarchical && _processParentKeys.Count > 0;
 
-    public bool CanExpandAllProcesses => _isProcessTreeHierarchical && _collapsedProcessKeys.Count > 0;
+    public bool CanExpandAllProcesses => !IsProcessSignalsOnly && _isProcessTreeHierarchical && _collapsedProcessKeys.Count > 0;
 
-    public bool CanCollapseAllProcesses => _isProcessTreeHierarchical
+    public bool CanCollapseAllProcesses => !IsProcessSignalsOnly
+        && _isProcessTreeHierarchical
         && _processParentKeys.Count > 0
         && _collapsedProcessKeys.Count < _processParentKeys.Count;
 
@@ -92,6 +93,7 @@ public sealed partial class InspectorViewModel
         }
 
         _isProcessTreeHierarchical = !_processExplicitSort
+            && !IsProcessSignalsOnly
             && string.IsNullOrWhiteSpace(ProcessSearchText)
             && !HasActiveFilterForTab(InspectorTab.ProcessTree);
 
@@ -162,11 +164,12 @@ public sealed partial class InspectorViewModel
             return null;
         }
 
-        if (!_isProcessTreeHierarchical)
+        if (!_isProcessTreeHierarchical || IsProcessSignalsOnly)
         {
             for (int i = 0; i < _rawProcessPageItems.Count; i++)
             {
                 TelemetryProcessRecord proc = _rawProcessPageItems[i];
+                IReadOnlyList<TelemetrySecuritySignal> procSignals = GetSignalsForProcess(proc);
                 string itemKey = GetProcessItemKey(proc);
                 Bitmap? icon = _iconCache.TryGet(proc.ImagePath);
                 var row = new InspectorProcessRow(
@@ -174,9 +177,11 @@ public sealed partial class InspectorViewModel
                     depth: 0,
                     iconBitmap: icon,
                     nodeKey: itemKey,
-                    showTreeToggleSlot: false)
+                    showTreeToggleSlot: false,
+                    signals: procSignals)
                 {
-                    IsSelected = string.Equals(itemKey, activeSelectionKey, StringComparison.Ordinal),
+                    IsSelected = string.Equals(itemKey, activeSelectionKey, StringComparison.Ordinal)
+                        || (locateKey.HasValue && MatchesProcessLocateKey(proc, locateKey.Value)),
                 };
 
                 if (locateKey.HasValue && MatchesProcessLocateKey(proc, locateKey.Value) && !locatedVisibleIndex.HasValue)
@@ -280,6 +285,7 @@ public sealed partial class InspectorViewModel
             int hiddenCount = isCollapsed ? CountDescendants(key) : 0;
 
             Bitmap? icon = _iconCache.TryGet(proc.ImagePath);
+            IReadOnlyList<TelemetrySecuritySignal> procSignals = GetSignalsForProcess(proc);
             var row = new InspectorProcessRow(
                 record: proc,
                 depth: depth,
@@ -290,7 +296,8 @@ public sealed partial class InspectorViewModel
                 hasChildren: hasChildren,
                 isCollapsed: isCollapsed,
                 hiddenDescendantCount: hiddenCount,
-                showTreeToggleSlot: anyParentExists)
+                showTreeToggleSlot: anyParentExists,
+                signals: procSignals)
             {
                 IsSelected = string.Equals(key, activeSelectionKey, StringComparison.Ordinal),
             };

@@ -1,0 +1,534 @@
+// Sandvisor.Hook Phase 3 & Phase 4 dual-architecture (x64 & x86 WoW64) verification target.
+// Exercises every telemetry category without mutating host registry or ProgramData:
+//   1. Multi-threaded MPSC ring wrap-around stress (8 worker threads).
+//   2. Read-only Registry probe (RegOpenKeyExW on HKCU\Environment).
+//   3. Bad-pointer / PAGE_NOACCESS / boundary-straddling SEH recovery + \\.\VBoxGuest probe.
+//   4. Private RW -> RX memory protection transition with MZ test header (payload extraction).
+//   5. Live Windows CNG (bcrypt.dll) dynamic load: BCryptHashData + BCryptGenerateSymmetricKey +
+//      BCryptEncrypt.
+//   6. Live dynamic LoadLibraryW + FreeLibrary of sv_test_openssl_{x64,x86}.dll (OpenSSL hooks).
+//   7. Live dynamic LoadLibraryW + FreeLibrary of sv_test_nss_{x64,x86}.dll (NSS/NSPR hooks).
+//   8. Tier B anti-RDP / anti-VM / anti-debug probes (GetSystemMetrics, GetSystemFirmwareTable,
+//      IsDebuggerPresent, GetEnvironmentVariableW("SESSIONNAME")).
+//   9. KnownDlls section query (NtOpenSection on \KnownDlls\ntdll.dll -> unhook detection).
+//  10. Recursive grandchild CreateProcessW launch (--grandchild) verifying B2 handoff safety.
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include <windows.h>
+
+#include <stdio.h>
+#include <string.h>
+#include <winternl.h>
+
+typedef NTSTATUS(NTAPI* TargetNtCreateFileFn)(PHANDLE file_handle, ACCESS_MASK desired_access,
+                                              POBJECT_ATTRIBUTES object_attributes,
+                                              PIO_STATUS_BLOCK io_status_block,
+                                              PLARGE_INTEGER allocation_size, ULONG file_attributes,
+                                              ULONG share_access, ULONG create_disposition,
+                                              ULONG create_options, PVOID ea_buffer,
+                                              ULONG ea_length);
+
+typedef NTSTATUS(NTAPI* TargetNtOpenSectionFn)(PHANDLE section_handle, ACCESS_MASK desired_access,
+                                               POBJECT_ATTRIBUTES object_attributes);
+
+typedef NTSTATUS(NTAPI* TargetNtCloseFn)(HANDLE handle);
+
+typedef int(WINAPI* TargetGetSystemMetricsFn)(int index);
+
+// Dynamic bcrypt.dll function pointers (loaded via LoadLibraryW to test dynamic hooking).
+typedef NTSTATUS(WINAPI* TargetBCryptOpenAlgFn)(PVOID* ph_alg, LPCWSTR alg_id, LPCWSTR impl,
+                                                ULONG flags);
+typedef NTSTATUS(WINAPI* TargetBCryptCloseAlgFn)(PVOID h_alg, ULONG flags);
+typedef NTSTATUS(WINAPI* TargetBCryptCreateHashFn)(PVOID h_alg, PVOID* ph_hash, PUCHAR obj,
+                                                   ULONG cb_obj, PUCHAR secret, ULONG cb_secret,
+                                                   ULONG flags);
+typedef NTSTATUS(WINAPI* TargetBCryptHashDataFn)(PVOID h_hash, PUCHAR input, ULONG cb_input,
+                                                 ULONG flags);
+typedef NTSTATUS(WINAPI* TargetBCryptFinishHashFn)(PVOID h_hash, PUCHAR output, ULONG cb_output,
+                                                   ULONG flags);
+typedef NTSTATUS(WINAPI* TargetBCryptDestroyHashFn)(PVOID h_hash);
+typedef NTSTATUS(WINAPI* TargetBCryptGenSymKeyFn)(PVOID h_alg, PVOID* ph_key, PUCHAR obj,
+                                                  ULONG cb_obj, PUCHAR secret, ULONG cb_secret,
+                                                  ULONG flags);
+typedef NTSTATUS(WINAPI* TargetBCryptEncryptFn)(PVOID h_key, PUCHAR input, ULONG cb_input,
+                                                VOID* padding, PUCHAR iv, ULONG cb_iv,
+                                                PUCHAR output, ULONG cb_output, ULONG* pcb_result,
+                                                ULONG flags);
+typedef NTSTATUS(WINAPI* TargetBCryptDestroyKeyFn)(PVOID h_key);
+
+// Dynamic OpenSSL / NSS synthetic test DLL function pointers (__cdecl).
+typedef long(__cdecl* TestSslSetSniFn)(void* ssl, const char* name);
+typedef int(__cdecl* TestSslConnectFn)(void* ssl);
+typedef int(__cdecl* TestSslWriteFn)(void* ssl, const void* buf, int num);
+typedef int(__cdecl* TestSslReadFn)(void* ssl, void* buf, int num);
+
+typedef void*(__cdecl* TestSslImportFdFn)(void* model, void* fd);
+typedef int32_t(__cdecl* TestPrWriteFn)(void* fd, const void* buf, int32_t amount);
+typedef int32_t(__cdecl* TestPrReadFn)(void* fd, void* buf, int32_t amount);
+
+typedef struct WorkerContext {
+  uint32_t worker_id;
+  uint32_t iterations;
+  wchar_t temp_dir[MAX_PATH];
+} WorkerContext;
+
+static DWORD WINAPI StressWorkerProc(LPVOID param) {
+  const WorkerContext* ctx = (const WorkerContext*)param;
+  wchar_t path[MAX_PATH] = {0};
+
+  void* page = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+  if (page != NULL) {
+    ((volatile uint8_t*)page)[0] = (uint8_t)ctx->worker_id;
+  }
+
+  for (uint32_t i = 0u; i < ctx->iterations; ++i) {
+    (void)swprintf_s(path, MAX_PATH,
+                     L"%s\\sv_poc_stress_probe_worker_%02u_iter_%04u_padding_0123456789abcdef.tmp",
+                     ctx->temp_dir, ctx->worker_id, i);
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+      CloseHandle(h);
+    }
+
+    if (page != NULL && (i & 3u) == 0u) {
+      DWORD old_prot = 0u;
+      (void)VirtualProtect(page, 4096, PAGE_READONLY, &old_prot);
+      (void)VirtualProtect(page, 4096, PAGE_READWRITE, &old_prot);
+    }
+  }
+
+  if (page != NULL) {
+    VirtualFree(page, 0, MEM_RELEASE);
+  }
+  return 0u;
+}
+
+static void ExerciseRegistryReadOnly(void) {
+  HKEY hkey = NULL;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Environment", 0u, KEY_READ, &hkey) == ERROR_SUCCESS) {
+    RegCloseKey(hkey);
+  }
+}
+
+static void ExerciseBadPointersAndRootDeviceProbes(void) {
+  HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  if (ntdll == NULL) {
+    return;
+  }
+  TargetNtCreateFileFn fn_nt_create_file =
+      (TargetNtCreateFileFn)(void*)GetProcAddress(ntdll, "NtCreateFile");
+  if (fn_nt_create_file == NULL) {
+    return;
+  }
+
+  HANDLE h = NULL;
+  IO_STATUS_BLOCK iosb = {0};
+
+  // 1. Unmapped low address for OBJECT_ATTRIBUTES.
+  (void)fn_nt_create_file(&h, FILE_READ_ATTRIBUTES, (POBJECT_ATTRIBUTES)(uintptr_t)0x1234u, &iosb,
+                          NULL, 0u, FILE_SHARE_READ, 1u, 0u, NULL, 0u);
+
+  // 2. PAGE_NOACCESS UNICODE_STRING + boundary-straddling UNICODE_STRING.
+  void* no_access = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+  if (no_access != NULL) {
+    OBJECT_ATTRIBUTES oa = {0};
+    oa.Length = sizeof(oa);
+    oa.ObjectName = (PUNICODE_STRING)no_access;
+    (void)fn_nt_create_file(&h, FILE_READ_ATTRIBUTES, &oa, &iosb, NULL, 0u, FILE_SHARE_READ, 1u, 0u,
+                            NULL, 0u);
+
+    void* two_pages = VirtualAlloc(NULL, 8192, MEM_RESERVE, PAGE_NOACCESS);
+    if (two_pages != NULL) {
+      void* first_page = VirtualAlloc(two_pages, 4096, MEM_COMMIT, PAGE_READWRITE);
+      if (first_page != NULL) {
+        wchar_t* edge_buf = (wchar_t*)((uint8_t*)first_page + 4092);
+        edge_buf[0] = L'\\';
+        edge_buf[1] = L'?';
+        UNICODE_STRING straddle = {0};
+        straddle.Length = 32u;
+        straddle.MaximumLength = 32u;
+        straddle.Buffer = edge_buf;
+        oa.ObjectName = &straddle;
+        (void)fn_nt_create_file(&h, FILE_READ_ATTRIBUTES, &oa, &iosb, NULL, 0u, FILE_SHARE_READ, 1u,
+                                0u, NULL, 0u);
+      }
+      VirtualFree(two_pages, 0, MEM_RELEASE);
+    }
+    VirtualFree(no_access, 0, MEM_RELEASE);
+  }
+
+  // 3. Root-device probe (\\.\VBoxGuest).
+  HANDLE dev = CreateFileW(L"\\\\.\\VBoxGuest", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, 0u, NULL);
+  if (dev != INVALID_HANDLE_VALUE) {
+    CloseHandle(dev);
+  }
+}
+
+static void ExercisePrivateRwToRxExtraction(void) {
+  uint8_t* region = (uint8_t*)VirtualAlloc(NULL, 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+  if (region == NULL) {
+    return;
+  }
+  // Write a benign test buffer starting with standard DOS magic bytes (never executed).
+  memset(region, 0, 4096u);
+  region[0] = 'M';
+  region[1] = 'Z';
+  region[2] = 0x90u;
+  region[3] = 0x00u;
+  const char marker[] = "SANDVISOR_RW_TO_RX_MEMORY_EXTRACT_TEST";
+  memcpy(region + 64, marker, sizeof(marker) - 1u);
+
+  DWORD old_prot = 0u;
+  if (VirtualProtect(region, 4096u, PAGE_EXECUTE_READ, &old_prot)) {
+    (void)VirtualProtect(region, 4096u, PAGE_READWRITE, &old_prot);
+  }
+  VirtualFree(region, 0u, MEM_RELEASE);
+}
+
+static void ExerciseWindowsCngCrypto(void) {
+  HMODULE bcrypt = LoadLibraryW(L"bcrypt.dll");
+  if (bcrypt == NULL) {
+    return;
+  }
+
+  TargetBCryptOpenAlgFn fn_open =
+      (TargetBCryptOpenAlgFn)(void*)GetProcAddress(bcrypt, "BCryptOpenAlgorithmProvider");
+  TargetBCryptCloseAlgFn fn_close =
+      (TargetBCryptCloseAlgFn)(void*)GetProcAddress(bcrypt, "BCryptCloseAlgorithmProvider");
+  TargetBCryptCreateHashFn fn_create_hash =
+      (TargetBCryptCreateHashFn)(void*)GetProcAddress(bcrypt, "BCryptCreateHash");
+  TargetBCryptHashDataFn fn_hash_data =
+      (TargetBCryptHashDataFn)(void*)GetProcAddress(bcrypt, "BCryptHashData");
+  TargetBCryptFinishHashFn fn_finish_hash =
+      (TargetBCryptFinishHashFn)(void*)GetProcAddress(bcrypt, "BCryptFinishHash");
+  TargetBCryptDestroyHashFn fn_destroy_hash =
+      (TargetBCryptDestroyHashFn)(void*)GetProcAddress(bcrypt, "BCryptDestroyHash");
+  TargetBCryptGenSymKeyFn fn_gen_key =
+      (TargetBCryptGenSymKeyFn)(void*)GetProcAddress(bcrypt, "BCryptGenerateSymmetricKey");
+  TargetBCryptEncryptFn fn_encrypt =
+      (TargetBCryptEncryptFn)(void*)GetProcAddress(bcrypt, "BCryptEncrypt");
+  TargetBCryptDestroyKeyFn fn_destroy_key =
+      (TargetBCryptDestroyKeyFn)(void*)GetProcAddress(bcrypt, "BCryptDestroyKey");
+
+  if (fn_open != NULL && fn_close != NULL && fn_create_hash != NULL && fn_hash_data != NULL &&
+      fn_finish_hash != NULL && fn_destroy_hash != NULL) {
+    PVOID h_sha = NULL;
+    if (fn_open(&h_sha, L"SHA256", NULL, 0u) == 0 && h_sha != NULL) {
+      PVOID h_hash = NULL;
+      if (fn_create_hash(h_sha, &h_hash, NULL, 0u, NULL, 0u, 0u) == 0 && h_hash != NULL) {
+        uint8_t msg[] = "SandvisorCngHashVerificationData";
+        (void)fn_hash_data(h_hash, msg, (ULONG)(sizeof(msg) - 1u), 0u);
+        uint8_t digest[32] = {0};
+        (void)fn_finish_hash(h_hash, digest, sizeof(digest), 0u);
+        (void)fn_destroy_hash(h_hash);
+      }
+      (void)fn_close(h_sha, 0u);
+    }
+  }
+
+  if (fn_open != NULL && fn_close != NULL && fn_gen_key != NULL && fn_encrypt != NULL &&
+      fn_destroy_key != NULL) {
+    PVOID h_aes = NULL;
+    if (fn_open(&h_aes, L"AES", NULL, 0u) == 0 && h_aes != NULL) {
+      uint8_t key_bytes[16] = {0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
+                               0x98, 0xA9, 0xBA, 0xCB, 0xDC, 0xED, 0xFE, 0x0F};
+      PVOID h_key = NULL;
+      if (fn_gen_key(h_aes, &h_key, NULL, 0u, key_bytes, sizeof(key_bytes), 0u) == 0 &&
+          h_key != NULL) {
+        uint8_t plain[32] = "SandvisorCngAesTestMessage12345";
+        uint8_t cipher[64] = {0};
+        ULONG out_len = 0u;
+        (void)fn_encrypt(h_key, plain, 32u, NULL, NULL, 0u, cipher, sizeof(cipher), &out_len,
+                         0x00000001u /* BCRYPT_BLOCK_PADDING */);
+        (void)fn_destroy_key(h_key);
+      }
+      (void)fn_close(h_aes, 0u);
+    }
+  }
+}
+
+static bool BuildSiblingPath(const wchar_t* filename, wchar_t out_path[MAX_PATH]) {
+  wchar_t self_path[MAX_PATH] = {0};
+  if (GetModuleFileNameW(NULL, self_path, MAX_PATH) == 0u) {
+    return false;
+  }
+  wchar_t* slash = wcsrchr(self_path, L'\\');
+  if (slash == NULL) {
+    return false;
+  }
+  *(slash + 1) = L'\0';
+  return swprintf_s(out_path, MAX_PATH, L"%s%s", self_path, filename) > 0;
+}
+
+static void ExerciseDynamicOpenSslAndNss(void) {
+#if defined(_M_AMD64)
+  const wchar_t* openssl_name = L"sv_test_openssl_x64.dll";
+  const wchar_t* nss_name = L"sv_test_nss_x64.dll";
+#else
+  const wchar_t* openssl_name = L"sv_test_openssl_x86.dll";
+  const wchar_t* nss_name = L"sv_test_nss_x86.dll";
+#endif
+
+  wchar_t dll_path[MAX_PATH] = {0};
+  if (BuildSiblingPath(openssl_name, dll_path)) {
+    HMODULE mod = LoadLibraryW(dll_path);
+    if (mod != NULL) {
+      TestSslSetSniFn fn_sni =
+          (TestSslSetSniFn)(void*)GetProcAddress(mod, "SSL_set_tlsext_host_name");
+      TestSslConnectFn fn_conn = (TestSslConnectFn)(void*)GetProcAddress(mod, "SSL_connect");
+      TestSslWriteFn fn_write = (TestSslWriteFn)(void*)GetProcAddress(mod, "SSL_write");
+      TestSslReadFn fn_read = (TestSslReadFn)(void*)GetProcAddress(mod, "SSL_read");
+
+      int dummy_ssl = 1;
+      if (fn_sni != NULL) {
+        (void)fn_sni(&dummy_ssl, "api.sandvisor.test");
+      }
+      if (fn_conn != NULL) {
+        (void)fn_conn(&dummy_ssl);
+      }
+      if (fn_write != NULL) {
+        const char req[] = "GET /health HTTP/1.1\r\nHost: api.sandvisor.test\r\n\r\n";
+        (void)fn_write(&dummy_ssl, req, (int)(sizeof(req) - 1u));
+      }
+      if (fn_read != NULL) {
+        char resp[64] = {0};
+        (void)fn_read(&dummy_ssl, resp, (int)sizeof(resp));
+      }
+      FreeLibrary(mod);
+    }
+  }
+
+  if (BuildSiblingPath(nss_name, dll_path)) {
+    HMODULE mod = LoadLibraryW(dll_path);
+    if (mod != NULL) {
+      TestSslImportFdFn fn_imp = (TestSslImportFdFn)(void*)GetProcAddress(mod, "SSL_ImportFD");
+      TestPrWriteFn fn_write = (TestPrWriteFn)(void*)GetProcAddress(mod, "PR_Write");
+      TestPrReadFn fn_read = (TestPrReadFn)(void*)GetProcAddress(mod, "PR_Read");
+
+      int dummy_fd = 2;
+      void* ssl_fd = (fn_imp != NULL) ? fn_imp(NULL, &dummy_fd) : &dummy_fd;
+      if (fn_write != NULL) {
+        const char req[] = "NSS_CLIENT_VERIFICATION_FRAME";
+        (void)fn_write(ssl_fd, req, (int32_t)(sizeof(req) - 1u));
+      }
+      if (fn_read != NULL) {
+        char resp[64] = {0};
+        (void)fn_read(ssl_fd, resp, (int32_t)sizeof(resp));
+      }
+      FreeLibrary(mod);
+    }
+  }
+}
+
+static void ExerciseAntiEvasionAndKnownDllsProbes(void) {
+  // 1. Anti-RDP: user32!GetSystemMetrics(SM_REMOTESESSION) + GetEnvironmentVariableW("SESSIONNAME")
+  HMODULE user32 = LoadLibraryW(L"user32.dll");
+  if (user32 != NULL) {
+    TargetGetSystemMetricsFn fn_gsm =
+        (TargetGetSystemMetricsFn)(void*)GetProcAddress(user32, "GetSystemMetrics");
+    if (fn_gsm != NULL) {
+      volatile int is_remote = fn_gsm(SM_REMOTESESSION);
+      (void)is_remote;
+    }
+  }
+
+  wchar_t env_buf[64] = {0};
+  (void)GetEnvironmentVariableW(L"SESSIONNAME", env_buf, 64u);
+
+  // 2. Anti-VM: GetSystemFirmwareTable('RSMB', 0, NULL, 0)
+  volatile UINT fw_len = GetSystemFirmwareTable(0x52534D42u, 0u, NULL, 0u);
+  (void)fw_len;
+
+  // 3. Anti-Debug: IsDebuggerPresent()
+  volatile BOOL dbg = IsDebuggerPresent();
+  (void)dbg;
+
+  // 4. Unhook/Remapping probe: NtOpenSection(\KnownDlls\ntdll.dll, SECTION_QUERY)
+  HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  if (ntdll != NULL) {
+    TargetNtOpenSectionFn fn_open_sec =
+        (TargetNtOpenSectionFn)(void*)GetProcAddress(ntdll, "NtOpenSection");
+    TargetNtCloseFn fn_close = (TargetNtCloseFn)(void*)GetProcAddress(ntdll, "NtClose");
+    if (fn_open_sec != NULL && fn_close != NULL) {
+#if defined(_M_AMD64)
+      const wchar_t* sec_name = L"\\KnownDlls\\ntdll.dll";
+#else
+      const wchar_t* sec_name = L"\\KnownDlls32\\ntdll.dll";
+#endif
+      UNICODE_STRING us = {0};
+      us.Buffer = (PWSTR)sec_name;
+      us.Length = (USHORT)(wcslen(sec_name) * sizeof(wchar_t));
+      us.MaximumLength = (USHORT)(us.Length + sizeof(wchar_t));
+      OBJECT_ATTRIBUTES oa = {0};
+      oa.Length = sizeof(oa);
+      oa.Attributes = OBJ_CASE_INSENSITIVE;
+      oa.ObjectName = &us;
+      HANDLE h_sec = NULL;
+      if (fn_open_sec(&h_sec, SECTION_QUERY, &oa) >= 0 && h_sec != NULL) {
+        (void)fn_close(h_sec);
+      }
+    }
+  }
+}
+
+static int RunGrandchildMode(void) {
+  wchar_t temp_dir[MAX_PATH] = {0};
+  (void)GetTempPathW(MAX_PATH, temp_dir);
+
+  wchar_t marker_path[MAX_PATH] = {0};
+  (void)swprintf_s(marker_path, MAX_PATH, L"%s\\sv_grandchild_probe_marker.tmp", temp_dir);
+  HANDLE h = CreateFileW(marker_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (h != INVALID_HANDLE_VALUE) {
+    CloseHandle(h);
+  }
+
+  void* page = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+  if (page != NULL) {
+    DWORD old_prot = 0u;
+    (void)VirtualProtect(page, 4096, PAGE_READONLY, &old_prot);
+    (void)VirtualProtect(page, 4096, PAGE_READWRITE, &old_prot);
+    VirtualFree(page, 0, MEM_RELEASE);
+  }
+
+  HMODULE user32 = LoadLibraryW(L"user32.dll");
+  if (user32 != NULL) {
+    TargetGetSystemMetricsFn fn_gsm =
+        (TargetGetSystemMetricsFn)(void*)GetProcAddress(user32, "GetSystemMetrics");
+    if (fn_gsm != NULL) {
+      volatile int is_remote = fn_gsm(SM_REMOTESESSION);
+      (void)is_remote;
+    }
+  }
+
+  printf("[TARGET-GRANDCHILD pid=%lu arch=%u] completed cleanly.\n",
+         (unsigned long)GetCurrentProcessId(), (unsigned)(sizeof(void*) * 8u));
+  fflush(stdout);
+  return 0;
+}
+
+static bool LaunchAndWaitGrandchild(void) {
+  wchar_t exe_path[MAX_PATH] = {0};
+  if (GetModuleFileNameW(NULL, exe_path, MAX_PATH) == 0u) {
+    return false;
+  }
+
+  wchar_t cmd_line[MAX_PATH + 32] = {0};
+  (void)swprintf_s(cmd_line, MAX_PATH + 32, L"\"%s\" --grandchild", exe_path);
+
+  STARTUPINFOW si = {0};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi = {0};
+
+  // Deliberately launch WITHOUT CREATE_SUSPENDED to verify B2 CsrClientCallServer safety.
+  if (!CreateProcessW(exe_path, cmd_line, NULL, NULL, FALSE, 0u, NULL, NULL, &si, &pi)) {
+    printf("[TARGET] CreateProcessW grandchild failed: err=%lu\n", (unsigned long)GetLastError());
+    return false;
+  }
+
+  DWORD wait_res = WaitForSingleObject(pi.hProcess, 15000u);
+  DWORD exit_code = 0xFFFFFFFFu;
+  if (wait_res == WAIT_OBJECT_0) {
+    (void)GetExitCodeProcess(pi.hProcess, &exit_code);
+  }
+
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+
+  printf("[TARGET] Grandchild pid=%lu wait=%lu exit=%lu\n", (unsigned long)pi.dwProcessId,
+         (unsigned long)wait_res, (unsigned long)exit_code);
+  fflush(stdout);
+  return (wait_res == WAIT_OBJECT_0 && exit_code == 0u);
+}
+
+int wmain(int argc, wchar_t* argv[]) {
+  bool is_grandchild = false;
+  bool quick_mode = false;
+  for (int i = 1; i < argc; ++i) {
+    if (wcscmp(argv[i], L"--grandchild") == 0) {
+      is_grandchild = true;
+    } else if (wcscmp(argv[i], L"--quick") == 0) {
+      quick_mode = true;
+    }
+  }
+
+  if (is_grandchild) {
+    return RunGrandchildMode();
+  }
+
+  PROCESS_MITIGATION_CONTROL_FLOW_GUARD_POLICY cfg_pol = {0};
+  PROCESS_MITIGATION_DYNAMIC_CODE_POLICY acg_pol = {0};
+  (void)GetProcessMitigationPolicy(GetCurrentProcess(), ProcessControlFlowGuardPolicy, &cfg_pol,
+                                   sizeof(cfg_pol));
+  (void)GetProcessMitigationPolicy(GetCurrentProcess(), ProcessDynamicCodePolicy, &acg_pol,
+                                   sizeof(acg_pol));
+
+  printf("[TARGET pid=%lu arch=%u] CFG=%u ACG=%u\n", (unsigned long)GetCurrentProcessId(),
+         (unsigned)(sizeof(void*) * 8u), (unsigned)cfg_pol.EnableControlFlowGuard,
+         (unsigned)acg_pol.ProhibitDynamicCode);
+  fflush(stdout);
+
+  // 1. Multi-threaded MPSC stress + wrap-around.
+  wchar_t temp_dir[MAX_PATH] = {0};
+  (void)GetTempPathW(MAX_PATH, temp_dir);
+
+  enum {
+    kWorkerCount = 8
+  };
+  HANDLE threads[kWorkerCount] = {0};
+  WorkerContext contexts[kWorkerCount] = {0};
+  const uint32_t iters = quick_mode ? 40u : 1200u;
+
+  for (uint32_t i = 0u; i < kWorkerCount; ++i) {
+    contexts[i].worker_id = i;
+    contexts[i].iterations = iters;
+    (void)wcscpy_s(contexts[i].temp_dir, MAX_PATH, temp_dir);
+    threads[i] = CreateThread(NULL, 0u, StressWorkerProc, &contexts[i], 0u, NULL);
+  }
+  (void)WaitForMultipleObjects(kWorkerCount, threads, TRUE, 30000u);
+  for (uint32_t i = 0u; i < kWorkerCount; ++i) {
+    if (threads[i] != NULL) {
+      CloseHandle(threads[i]);
+    }
+  }
+
+  // Allow the consumer thread to finish draining the 8-thread TLV v2 ring-wrap burst
+  // before running single-call functional probes in stages 2..7.
+  Sleep(100u);
+
+  // 2. Registry read-only check.
+  ExerciseRegistryReadOnly();
+
+  // 3. SEH bad-pointer recovery + root device probe.
+  ExerciseBadPointersAndRootDeviceProbes();
+
+  // 4. Full Phase 3 & Phase 4 verification stages (skipped under quick/ACG mode).
+  if (!quick_mode) {
+    printf("[TARGET] stage: rw_to_rx\n");
+    fflush(stdout);
+    ExercisePrivateRwToRxExtraction();
+    printf("[TARGET] stage: cng_crypto\n");
+    fflush(stdout);
+    ExerciseWindowsCngCrypto();
+    printf("[TARGET] stage: openssl_nss\n");
+    fflush(stdout);
+    ExerciseDynamicOpenSslAndNss();
+    printf("[TARGET] stage: anti_evasion_knowndlls\n");
+    fflush(stdout);
+    ExerciseAntiEvasionAndKnownDllsProbes();
+    printf("[TARGET] stage: grandchild\n");
+    fflush(stdout);
+
+    if (!LaunchAndWaitGrandchild()) {
+      return 2;
+    }
+  }
+
+  printf("[TARGET pid=%lu] ALL_STAGES_OK\n", (unsigned long)GetCurrentProcessId());
+  fflush(stdout);
+  return 0;
+}

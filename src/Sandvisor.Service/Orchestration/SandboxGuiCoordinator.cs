@@ -419,7 +419,7 @@ internal sealed class SandboxGuiCoordinator
                 ErrorCode: IpcErrorCodes.AccessDenied));
         }
 
-        if (session.AgentHealth == GuestAgentHealth.Unresponsive)
+        if (session.AgentHealth != GuestAgentHealth.Healthy)
         {
             return (null, new IpcResponse(
                 requestId,

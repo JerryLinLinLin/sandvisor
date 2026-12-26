@@ -1,0 +1,431 @@
+{
+  "schema_version": 1,
+  "domain": "evasion_unhook",
+  "apis": [
+    {
+      "id": "0x0801",
+      "symbol": "NtQuerySystemInformation",
+      "api_name": "NtQuerySystemInformation",
+      "module": "ntdll.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "infoClass", "wire_type": "U32", "format": "enum:SYSTEM_INFO_CLASS" },
+        { "slot": 1, "label": "length", "wire_type": "U32", "format": "size" }
+      ]
+    },
+    {
+      "id": "0x0802",
+      "symbol": "NtQueryInformationProcess",
+      "api_name": "NtQueryInformationProcess",
+      "module": "ntdll.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "infoClass", "wire_type": "U32", "format": "enum:PROCESS_INFO_CLASS" },
+        { "slot": 2, "label": "length", "wire_type": "U32", "format": "size" }
+      ]
+    },
+    {
+      "id": "0x0803",
+      "symbol": "NtSetInformationThread",
+      "api_name": "NtSetInformationThread",
+      "module": "ntdll.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "tid", "wire_type": "U32" },
+        { "slot": 2, "label": "infoClass", "wire_type": "U32", "format": "enum:THREAD_INFO_CLASS" },
+        { "slot": 3, "label": "length", "wire_type": "U32", "format": "size" }
+      ]
+    },
+    {
+      "id": "0x0804",
+      "symbol": "NtDelayExecution",
+      "api_name": "NtDelayExecution",
+      "module": "ntdll.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "alertable", "wire_type": "U32", "format": "bool" },
+        { "slot": 1, "label": "delay", "wire_type": "I64", "format": "duration_100ns" }
+      ]
+    },
+    {
+      "id": "0x0805",
+      "symbol": "GetSystemFirmwareTable",
+      "api_name": "GetSystemFirmwareTable",
+      "module": "kernel32.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "provider", "wire_type": "U32", "format": "enum:FIRMWARE_PROVIDER" },
+        { "slot": 1, "label": "tableId", "wire_type": "U32", "format": "hex" },
+        { "slot": 2, "label": "bufSize", "wire_type": "U32", "format": "size" }
+      ]
+    },
+    {
+      "id": "0x0806",
+      "symbol": "IsDebuggerPresent",
+      "api_name": "IsDebuggerPresent",
+      "module": "kernel32.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "present", "wire_type": "U32", "format": "bool" }
+      ]
+    },
+    {
+      "id": "0x0807",
+      "symbol": "CheckRemoteDebuggerPresent",
+      "api_name": "CheckRemoteDebuggerPresent",
+      "module": "kernel32.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "present", "wire_type": "U32", "format": "bool" }
+      ]
+    },
+    {
+      "id": "0x0808",
+      "symbol": "OutputDebugStringW",
+      "api_name": "OutputDebugStringW",
+      "module": "kernel32.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "message", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0809",
+      "symbol": "GetEnvironmentVariableW",
+      "api_name": "GetEnvironmentVariableW",
+      "module": "kernel32.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "name", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x080A",
+      "symbol": "GetVolumeInformationW",
+      "api_name": "GetVolumeInformationW",
+      "module": "kernel32.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "rootPath", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x080B",
+      "symbol": "GetDiskFreeSpaceExW",
+      "api_name": "GetDiskFreeSpaceExW",
+      "module": "kernel32.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "directory", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x080C",
+      "symbol": "GetSystemInfo",
+      "api_name": "GetSystemInfo",
+      "module": "kernel32.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "processors", "wire_type": "U32" },
+        { "slot": 1, "label": "pageSize", "wire_type": "U32", "format": "size" }
+      ]
+    },
+    {
+      "id": "0x080D",
+      "symbol": "GlobalMemoryStatusEx",
+      "api_name": "GlobalMemoryStatusEx",
+      "module": "kernel32.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "totalPhys", "wire_type": "U64", "format": "size" },
+        { "slot": 1, "label": "memLoadPct", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x080E",
+      "symbol": "GetSystemMetrics",
+      "api_name": "GetSystemMetrics",
+      "module": "user32.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "index", "wire_type": "I32", "format": "enum:SYSTEM_METRICS" },
+        { "slot": 1, "label": "result", "wire_type": "I32" }
+      ]
+    },
+    {
+      "id": "0x080F",
+      "symbol": "EnumDisplayDevicesW",
+      "api_name": "EnumDisplayDevicesW",
+      "module": "user32.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "device", "wire_type": "Utf8" },
+        { "slot": 1, "label": "devNum", "wire_type": "U32" },
+        { "slot": 2, "label": "flags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0810",
+      "symbol": "GetLastInputInfo",
+      "api_name": "GetLastInputInfo",
+      "module": "user32.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "lastInputTick", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x0811",
+      "symbol": "GetCursorPos",
+      "api_name": "GetCursorPos",
+      "module": "user32.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "x", "wire_type": "I32" },
+        { "slot": 1, "label": "y", "wire_type": "I32" }
+      ]
+    },
+    {
+      "id": "0x0812",
+      "symbol": "FindWindowW",
+      "api_name": "FindWindowW",
+      "module": "user32.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "className", "wire_type": "Utf8" },
+        { "slot": 1, "label": "windowName", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0813",
+      "symbol": "GetForegroundWindow",
+      "api_name": "GetForegroundWindow",
+      "module": "user32.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "hwnd", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0814",
+      "symbol": "WtsQuerySessionInformationW",
+      "api_name": "WTSQuerySessionInformationW",
+      "module": "wtsapi32.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "sessionId", "wire_type": "U32" },
+        { "slot": 1, "label": "infoClass", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x0815",
+      "symbol": "GetAdaptersAddresses",
+      "api_name": "GetAdaptersAddresses",
+      "module": "iphlpapi.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "family", "wire_type": "U32" },
+        { "slot": 1, "label": "flags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0816",
+      "symbol": "NtQueryLicenseValue",
+      "api_name": "NtQueryLicenseValue",
+      "module": "ntdll.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "valueName", "wire_type": "Utf8" },
+        { "slot": 1, "label": "type", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x0817",
+      "symbol": "NtQueryObject",
+      "api_name": "NtQueryObject",
+      "module": "ntdll.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "handle", "wire_type": "Ptr" },
+        { "slot": 1, "label": "infoClass", "wire_type": "U32", "format": "enum:OBJECT_INFO_CLASS" },
+        { "slot": 2, "label": "length", "wire_type": "U32", "format": "size" }
+      ]
+    },
+    {
+      "id": "0x0818",
+      "symbol": "SetupDiGetClassDevsW",
+      "api_name": "SetupDiGetClassDevsW",
+      "module": "setupapi.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "classGuid", "wire_type": "Guid" },
+        { "slot": 1, "label": "enumerator", "wire_type": "Utf8" },
+        { "slot": 2, "label": "flags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0819",
+      "symbol": "SetupDiEnumDeviceInfo",
+      "api_name": "SetupDiEnumDeviceInfo",
+      "module": "setupapi.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "devInfoSet", "wire_type": "Ptr" },
+        { "slot": 1, "label": "memberIndex", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x081A",
+      "symbol": "SetupDiGetDeviceRegistryPropertyW",
+      "api_name": "SetupDiGetDeviceRegistryPropertyW",
+      "module": "setupapi.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "property", "wire_type": "U32" },
+        { "slot": 1, "label": "value", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x081B",
+      "symbol": "SetupDiGetDeviceInstanceIdW",
+      "api_name": "SetupDiGetDeviceInstanceIdW",
+      "module": "setupapi.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "instanceId", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x081C",
+      "symbol": "CallNtPowerInformation",
+      "api_name": "CallNtPowerInformation",
+      "module": "powrprof.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "infoLevel", "wire_type": "U32" },
+        { "slot": 1, "label": "outLen", "wire_type": "U32", "format": "size" }
+      ]
+    },
+    {
+      "id": "0x081D",
+      "symbol": "GetPwrCapabilities",
+      "api_name": "GetPwrCapabilities",
+      "module": "powrprof.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "thermalControl", "wire_type": "U32", "format": "bool" }
+      ]
+    },
+    {
+      "id": "0x081E",
+      "symbol": "CreateDXGIFactory",
+      "api_name": "CreateDXGIFactory",
+      "module": "dxgi.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "riid", "wire_type": "Guid" }
+      ]
+    },
+    {
+      "id": "0x081F",
+      "symbol": "CreateDXGIFactory1",
+      "api_name": "CreateDXGIFactory1",
+      "module": "dxgi.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "riid", "wire_type": "Guid" }
+      ]
+    },
+    {
+      "id": "0x0820",
+      "symbol": "CreateDXGIFactory2",
+      "api_name": "CreateDXGIFactory2",
+      "module": "dxgi.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "flags", "wire_type": "U32", "format": "hex" },
+        { "slot": 1, "label": "riid", "wire_type": "Guid" }
+      ]
+    },
+    {
+      "id": "0x0821",
+      "symbol": "EnumWindows",
+      "api_name": "EnumWindows",
+      "module": "user32.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "callback", "wire_type": "Ptr" },
+        { "slot": 1, "label": "lParam", "wire_type": "I64", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0822",
+      "symbol": "GetPhysicallyInstalledSystemMemory",
+      "api_name": "GetPhysicallyInstalledSystemMemory",
+      "module": "kernel32.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "totalMemoryKb", "wire_type": "U64" }
+      ]
+    },
+    {
+      "id": "0x0823",
+      "symbol": "RtlGetVersion",
+      "api_name": "RtlGetVersion",
+      "module": "ntdll.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "major", "wire_type": "U32" },
+        { "slot": 1, "label": "minor", "wire_type": "U32" },
+        { "slot": 2, "label": "build", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x0901",
+      "symbol": "UnhookAttempt",
+      "api_name": "UnhookAttempt",
+      "module": "ntdll.dll",
+      "category": "Unhook",
+      "params": [
+        { "slot": 0, "label": "targetModule", "wire_type": "Utf8" },
+        { "slot": 1, "label": "newProtect", "wire_type": "U32", "format": "bitmask:PAGE_PROTECT" }
+      ]
+    },
+    {
+      "id": "0x0902",
+      "symbol": "UnhookIntegrityViolation",
+      "api_name": "UnhookIntegrityViolation",
+      "module": "ntdll.dll",
+      "category": "Unhook",
+      "params": [
+        { "slot": 0, "label": "hookName", "wire_type": "Utf8" },
+        { "slot": 1, "label": "tamperedCount", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x0903",
+      "symbol": "NtOpenSectionKnownDlls",
+      "api_name": "NtOpenSection",
+      "module": "ntdll.dll",
+      "category": "Unhook",
+      "params": [
+        { "slot": 0, "label": "section", "wire_type": "Utf8" },
+        { "slot": 1, "label": "access", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0904",
+      "symbol": "EtwEventWritePatched",
+      "api_name": "EtwEventWrite",
+      "module": "ntdll.dll",
+      "category": "Unhook",
+      "params": [
+        { "slot": 0, "label": "symbol", "wire_type": "Utf8" },
+        { "slot": 1, "label": "prologue", "wire_type": "BytesPreview" }
+      ]
+    }
+  ]
+}

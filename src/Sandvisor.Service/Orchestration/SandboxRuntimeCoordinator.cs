@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net.Sockets;
 using System.Security;
+using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Extensions.Logging;
 using Microsoft.Win32.SafeHandles;
@@ -240,9 +241,17 @@ internal sealed partial class SandboxRuntimeCoordinator
     private const string VpnUnavailableWarningKey = "ServiceWarn.VpnUnavailableBlocked";
     private const int MaxRetainedGuestLogFiles = 16;
     private const int MaxRetainedGuestLogsPerSandbox = 2;
+    internal const string ForensicHoldDirectoryName = "ForensicHold";
+    internal const int MaxForensicHoldEntries = 5;
+    internal const long MaxForensicHoldTotalBytes = 20L * 1024 * 1024 * 1024;
+    private const long NetworkMismatchMinHostEvents = 3;
+    private const long NetworkMismatchMinHostUserDomainEvents = 2;
+    private const ulong NetworkMismatchMinHcnEgressBytes = 65_536UL;
 
     private static readonly TimeSpan s_guestBootReadyTimeout = TimeSpan.FromSeconds(120);
     private static readonly TimeSpan s_processPollInterval = TimeSpan.FromMilliseconds(1500);
+    private static readonly TimeSpan s_networkAuditCheckInterval = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan s_networkAuditBootGracePeriod = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan s_guestShutdownCommandTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan s_gracefulShutdownTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan s_templateUnlockWaitTimeout = TimeSpan.FromSeconds(5);
@@ -277,11 +286,19 @@ internal sealed partial class SandboxRuntimeCoordinator
     private readonly TimeSpan _processPollInterval;
     private readonly TimeSpan _templateUnlockWaitTimeout;
     private readonly int _agentUnresponsiveFailureThreshold;
-    private readonly Func<Guid, CancellationToken, Task<GuestControlResponse?>> _probeActiveProcessesAsync;
+    private readonly Func<Guid, CancellationToken, Task<GuestActiveProcessProbeResult>> _probeActiveProcessesAsync;
+    private readonly Func<ActiveSandboxSession, CancellationToken, Task<bool>>? _isHcsVmRunningOverrideAsync;
     private readonly Func<ActiveSandboxSession, CancellationToken, Task<string?>>? _waitForVmExitAsync;
     private readonly Func<string?, string?, ResolvedHostVpnAdapter?> _vpnAdapterResolver;
     private readonly Func<CallerIdentityInfo, bool>? _isEffectiveAdmin;
     private Func<ActiveSandboxSession, CancellationToken, Task>? _pollTelemetryAsync;
+    private Func<string, Guid, string, string?, CancellationToken, Task>? _runTelemetryStreamAsync;
+    private Action<string, TelemetryNetworkEvent>? _recordHostNetworkEvent;
+    private Action<string, TelemetrySecuritySignal>? _recordHostSecuritySignal;
+    private Func<string, long>? _getMaxGuestNetworkSequence;
+    private Func<string, long, long>? _countGuestNetworkEventsAfterSequence;
+    private Func<string, Dictionary<string, CopiedInBaselineEntry>?>? _tryGetCopiedInBaselineFiles;
+    private Func<string, IReadOnlyList<TelemetryFileEvent>, int>? _countUnreportedOfflineFiles;
     private Action<string>? _onSandboxTelemetryCleanup;
     private Action<string>? _onSandboxStopped;
     private Action<string, string?>? _onAgentRestarted;
@@ -289,6 +306,7 @@ internal sealed partial class SandboxRuntimeCoordinator
     private Action? _onBackgroundDiskMutation;
     private Func<string, bool>? _hasActiveSoftwareJobForTemplate;
     private bool _defaultBehaviorMonitoringEnabled = true;
+    private bool _defaultApiHookingEnabled;
     private int _debugLoggingEnabled;
     private int _activeCopyCount;
     private int _activeVpnSetupCount;
@@ -339,7 +357,9 @@ internal sealed partial class SandboxRuntimeCoordinator
         Func<ActiveSandboxSession, CancellationToken, Task<string?>>? waitForVmExitAsync = null,
         Func<string?, string?, ResolvedHostVpnAdapter?>? vpnAdapterResolver = null,
         int agentUnresponsiveFailureThreshold = DefaultAgentUnresponsiveFailureThreshold,
-        Func<CallerIdentityInfo, bool>? isEffectiveAdmin = null)
+        Func<CallerIdentityInfo, bool>? isEffectiveAdmin = null,
+        Func<Guid, CancellationToken, Task<GuestActiveProcessProbeResult>>? typedProbeActiveProcessesAsync = null,
+        Func<ActiveSandboxSession, CancellationToken, Task<bool>>? isHcsVmRunningAsync = null)
     {
         _configStore = configStore;
         _hcsComputeManager = hcsComputeManager;
@@ -356,7 +376,11 @@ internal sealed partial class SandboxRuntimeCoordinator
         _processPollInterval = processPollInterval ?? s_processPollInterval;
         _templateUnlockWaitTimeout = templateUnlockWaitTimeout ?? s_templateUnlockWaitTimeout;
         _agentUnresponsiveFailureThreshold = Math.Max(1, agentUnresponsiveFailureThreshold);
-        _probeActiveProcessesAsync = probeActiveProcessesAsync ?? _guestControlClient.TryGetActiveProcessesAsync;
+        _probeActiveProcessesAsync = typedProbeActiveProcessesAsync
+            ?? (probeActiveProcessesAsync is not null
+                ? WrapLegacyProbeDelegate(probeActiveProcessesAsync)
+                : _guestControlClient.ProbeActiveProcessesAsync);
+        _isHcsVmRunningOverrideAsync = isHcsVmRunningAsync;
         _waitForVmExitAsync = waitForVmExitAsync;
         _vpnAdapterResolver = vpnAdapterResolver ?? HostVpnAdapterDiscovery.ResolveAdapterBinding;
         _isEffectiveAdmin = isEffectiveAdmin;
@@ -389,6 +413,39 @@ internal sealed partial class SandboxRuntimeCoordinator
     {
         ArgumentNullException.ThrowIfNull(pollTelemetryAsync);
         _pollTelemetryAsync = pollTelemetryAsync;
+    }
+
+    internal void AttachTelemetryStreamRunner(
+        Func<string, Guid, string, string?, CancellationToken, Task> runTelemetryStreamAsync)
+    {
+        ArgumentNullException.ThrowIfNull(runTelemetryStreamAsync);
+        _runTelemetryStreamAsync = runTelemetryStreamAsync;
+    }
+
+    internal void AttachHostTelemetrySinks(
+        Action<string, TelemetryNetworkEvent> recordHostNetworkEvent,
+        Action<string, TelemetrySecuritySignal> recordHostSecuritySignal)
+    {
+        ArgumentNullException.ThrowIfNull(recordHostNetworkEvent);
+        ArgumentNullException.ThrowIfNull(recordHostSecuritySignal);
+        _recordHostNetworkEvent = recordHostNetworkEvent;
+        _recordHostSecuritySignal = recordHostSecuritySignal;
+    }
+
+    internal void AttachTelemetryAuditReaders(
+        Func<string, long> getMaxGuestNetworkSequence,
+        Func<string, long, long> countGuestNetworkEventsAfterSequence,
+        Func<string, Dictionary<string, CopiedInBaselineEntry>?> tryGetCopiedInBaselineFiles,
+        Func<string, IReadOnlyList<TelemetryFileEvent>, int> countUnreportedOfflineFiles)
+    {
+        ArgumentNullException.ThrowIfNull(getMaxGuestNetworkSequence);
+        ArgumentNullException.ThrowIfNull(countGuestNetworkEventsAfterSequence);
+        ArgumentNullException.ThrowIfNull(tryGetCopiedInBaselineFiles);
+        ArgumentNullException.ThrowIfNull(countUnreportedOfflineFiles);
+        _getMaxGuestNetworkSequence = getMaxGuestNetworkSequence;
+        _countGuestNetworkEventsAfterSequence = countGuestNetworkEventsAfterSequence;
+        _tryGetCopiedInBaselineFiles = tryGetCopiedInBaselineFiles;
+        _countUnreportedOfflineFiles = countUnreportedOfflineFiles;
     }
 
     internal void AttachTelemetryCleanup(Action<string> cleanupSandboxTelemetry)
@@ -543,7 +600,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 return ElevationRequiredResponse(requestId);
             }
 
-            if (session.AgentHealth == GuestAgentHealth.Unresponsive)
+            if (session.AgentHealth != GuestAgentHealth.Healthy)
             {
                 return new IpcResponse(
                     requestId,
@@ -649,11 +706,18 @@ internal sealed partial class SandboxRuntimeCoordinator
 
     internal bool DefaultBehaviorMonitoringEnabled => Volatile.Read(ref _defaultBehaviorMonitoringEnabled);
 
+    internal bool DefaultApiHookingEnabled => Volatile.Read(ref _defaultApiHookingEnabled);
+
     internal bool IsDebugLoggingEnabled => Volatile.Read(ref _debugLoggingEnabled) != 0;
 
     internal void SetDefaultBehaviorMonitoringEnabled(bool enabled)
     {
         Volatile.Write(ref _defaultBehaviorMonitoringEnabled, enabled);
+    }
+
+    internal void SetDefaultApiHookingEnabled(bool enabled)
+    {
+        Volatile.Write(ref _defaultApiHookingEnabled, enabled);
     }
 
     internal void SetDebugLoggingEnabled(bool enabled)
@@ -669,7 +733,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         {
             if (session.IsTemplateMaintenance
                 || session.RuntimeVmId == Guid.Empty
-                || session.AgentHealth == GuestAgentHealth.Unresponsive)
+                || session.AgentHealth != GuestAgentHealth.Healthy)
             {
                 continue;
             }
@@ -689,7 +753,7 @@ internal sealed partial class SandboxRuntimeCoordinator
     {
         foreach (ActiveSandboxSession session in _runningSessions.Values)
         {
-            if (session.RuntimeVmId == Guid.Empty || session.AgentHealth == GuestAgentHealth.Unresponsive)
+            if (session.RuntimeVmId == Guid.Empty || session.AgentHealth != GuestAgentHealth.Healthy)
             {
                 continue;
             }
@@ -871,13 +935,18 @@ internal sealed partial class SandboxRuntimeCoordinator
     {
         ArgumentNullException.ThrowIfNull(session);
 
-        if (session.AgentHealth == GuestAgentHealth.Unresponsive)
+        if (session.AgentHealth != GuestAgentHealth.Healthy)
         {
             throw new InvalidOperationException(
                 SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", session.Name));
         }
 
         session.IsTelemetryEnabled = enabled;
+        bool? nextApiHooking = enabled ? null : false;
+        if (!enabled)
+        {
+            session.IsApiHookingEnabled = false;
+        }
 
         if (session.IsTemplateMaintenance || session.RuntimeVmId == Guid.Empty)
         {
@@ -889,7 +958,56 @@ internal sealed partial class SandboxRuntimeCoordinator
             telemetryEnabled: enabled,
             trackInteractiveShellChildren: null,
             watchLaunchPaths: null,
+            enableApiHooking: nextApiHooking,
             cancellationToken: cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<bool> SetRunningSessionApiHookingEnabledAsync(
+        ActiveSandboxSession session,
+        bool enabled,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+
+        if (session.AgentHealth != GuestAgentHealth.Healthy)
+        {
+            throw new InvalidOperationException(
+                SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", session.Name));
+        }
+
+        if (session.IsTemplateMaintenance)
+        {
+            session.IsApiHookingEnabled = false;
+            return false;
+        }
+
+        bool effectiveEnabled = enabled && session.IsTelemetryEnabled;
+        if (session.RuntimeVmId == Guid.Empty)
+        {
+            session.IsApiHookingEnabled = effectiveEnabled;
+            return true;
+        }
+
+        if (effectiveEnabled)
+        {
+            await DeployHookBinariesBestEffortAsync(session.RuntimeVmId, session.SandboxId, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        bool configured = await _guestControlClient.ConfigureTelemetryAsync(
+            session.RuntimeVmId,
+            telemetryEnabled: null,
+            trackInteractiveShellChildren: null,
+            watchLaunchPaths: null,
+            enableApiHooking: effectiveEnabled,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+
+        if (configured)
+        {
+            session.IsApiHookingEnabled = effectiveEnabled;
+        }
+
+        return configured;
     }
 
     public Task<IDisposable> AcquireSandboxLockAsync(string sandboxId, CancellationToken cancellationToken = default)
@@ -2685,6 +2803,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                             maintenanceTemplateId: null,
                             standbyVm: null,
                             defaultBehaviorMonitoring: state.Settings.EnableBehaviorMonitoring,
+                            defaultApiHooking: state.Settings.EnableApiHooking,
                             cancellationToken: cancellationToken).ConfigureAwait(false);
                     }
                     catch (SandboxAdmissionException ex)
@@ -2761,7 +2880,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 return ElevationRequiredResponse(requestId);
             }
 
-            if (session.AgentHealth == GuestAgentHealth.Unresponsive)
+            if (session.AgentHealth != GuestAgentHealth.Healthy)
             {
                 return new IpcResponse(
                     requestId,
@@ -2883,7 +3002,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         ErrorMessage: SandvisorLocalizer.Get("ServiceErr.SandboxCannotSaveStatePlan9"));
                 }
 
-                if (session.AgentHealth == GuestAgentHealth.Unresponsive)
+                if (session.AgentHealth != GuestAgentHealth.Healthy)
                 {
                     return new IpcResponse(
                         requestId,
@@ -3053,7 +3172,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             await DisposeVpnTunnelBridgeBestEffortAsync(session).ConfigureAwait(false);
             await DisposeRdpTunnelBestEffortAsync(session).ConfigureAwait(false);
 
-            if (session.RuntimeVmId != Guid.Empty && session.AgentHealth != GuestAgentHealth.Unresponsive)
+            if (session.RuntimeVmId != Guid.Empty && session.AgentHealth == GuestAgentHealth.Healthy)
             {
                 try
                 {
@@ -3070,10 +3189,19 @@ internal sealed partial class SandboxRuntimeCoordinator
                 }
             }
 
+            string? forensicHoldDir = null;
+            string? emergencyVmrsPath = null;
+            if (session.IsForensicHoldActive && !session.IsTemplateMaintenance)
+            {
+                (forensicHoldDir, emergencyVmrsPath) = await TryCaptureEmergencyForensicVmrsBestEffortAsync(session)
+                    .ConfigureAwait(false);
+            }
+
             try
             {
                 bool gracefulGuestShutdown = session.LifecycleMode != LifecycleMode.Ephemeral
-                    && session.AgentHealth != GuestAgentHealth.Unresponsive;
+                    && session.AgentHealth == GuestAgentHealth.Healthy
+                    && !session.IsForensicHoldActive;
                 await ShutdownOrTerminateVmAsync(
                     session.SystemHandle,
                     session.ComputeSystemId,
@@ -3099,9 +3227,20 @@ internal sealed partial class SandboxRuntimeCoordinator
 
             if (session.LifecycleMode == LifecycleMode.Ephemeral)
             {
-                HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, session.VhdxPath);
-                HostEnvironmentService.TryDeleteFileBestEffort(session.VmgsPath);
-                InvokeTelemetryCleanupBestEffort(session.SandboxId);
+                if (session.IsForensicHoldActive)
+                {
+                    await CompleteForensicHoldTeardownBestEffortAsync(
+                        session,
+                        preserveEphemeralArtifacts: true,
+                        existingHoldDir: forensicHoldDir,
+                        emergencyVmrsPath: emergencyVmrsPath).ConfigureAwait(false);
+                }
+                else
+                {
+                    HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, session.VhdxPath);
+                    HostEnvironmentService.TryDeleteFileBestEffort(session.VmgsPath);
+                    InvokeTelemetryCleanupBestEffort(session.SandboxId);
+                }
             }
             else if (session.IsTemplateMaintenance)
             {
@@ -3118,7 +3257,19 @@ internal sealed partial class SandboxRuntimeCoordinator
             }
             else
             {
-                InvokeTelemetrySandboxStoppedBestEffort(session.SandboxId);
+                if (session.IsForensicHoldActive)
+                {
+                    await CompleteForensicHoldTeardownBestEffortAsync(
+                        session,
+                        preserveEphemeralArtifacts: false,
+                        existingHoldDir: forensicHoldDir,
+                        emergencyVmrsPath: emergencyVmrsPath).ConfigureAwait(false);
+                }
+                else
+                {
+                    InvokeTelemetrySandboxStoppedBestEffort(session.SandboxId);
+                }
+
                 await TryTouchSandboxLastUsedAsync(session.SandboxId).ConfigureAwait(false);
             }
 
@@ -3631,6 +3782,16 @@ internal sealed partial class SandboxRuntimeCoordinator
                         }
                         : persisted;
 
+                    if (launchRequest.ApiHookingOverride.HasValue)
+                    {
+                        bool effectiveMonitoring = effectiveProfile.EnableBehaviorMonitoring
+                            ?? state.Settings.EnableBehaviorMonitoring;
+                        effectiveProfile = effectiveProfile with
+                        {
+                            EnableApiHooking = effectiveMonitoring && launchRequest.ApiHookingOverride.Value,
+                        };
+                    }
+
                     bool allowSavedStateRestore = SandboxStorageCoordinator.AreNetworkConfigsEqual(
                         persisted.Network,
                         effectiveProfile.Network);
@@ -3710,6 +3871,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         caller: caller,
                         claimedStandby: null,
                         defaultBehaviorMonitoring: state.Settings.EnableBehaviorMonitoring,
+                        defaultApiHooking: state.Settings.EnableBehaviorMonitoring && state.Settings.EnableApiHooking,
                         allowSavedStateRestore: allowSavedStateRestore,
                         cancellationToken: cancellationToken).ConfigureAwait(false);
                 }
@@ -3743,6 +3905,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         IDisposable? newSandboxLock = null;
         string? trackedEphemeralTemplateId = null;
         bool defaultBehaviorMonitoring = Volatile.Read(ref _defaultBehaviorMonitoringEnabled);
+        bool defaultApiHooking = Volatile.Read(ref _defaultApiHookingEnabled);
         bool allowStandbyAttempt = true;
 
         try
@@ -3828,6 +3991,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                     bool effectiveBehaviorMonitoring = launchRequest.BehaviorMonitoringOverride
                         ?? state.Settings.EnableBehaviorMonitoring;
                     defaultBehaviorMonitoring = effectiveBehaviorMonitoring;
+                    bool effectiveApiHooking = effectiveBehaviorMonitoring
+                        && (launchRequest.ApiHookingOverride ?? state.Settings.EnableApiHooking);
+                    defaultApiHooking = effectiveApiHooking;
                     ClipboardMode effectiveClipboard = launchRequest.ClipboardOverride
                         ?? callerSettings.DefaultClipboardMode;
                     GpuMode effectiveGpuMode = launchRequest.GpuModeOverride
@@ -3914,6 +4080,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                             launchRequest.CustomNetworkProfile,
                             effectiveClipboard,
                             effectiveBehaviorMonitoring,
+                            effectiveApiHooking,
                             effectiveGpuSettings,
                             caller.Sid,
                             cancellationToken).ConfigureAwait(false);
@@ -4040,7 +4207,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                             EnableBehaviorMonitoring: effectiveBehaviorMonitoring,
                             OwnerSid: caller.Sid,
                             LaunchTargetPath: ephemeralLaunchTargetPath,
-                            LaunchTargetIsDirectory: ephemeralLaunchTargetIsDirectory);
+                            LaunchTargetIsDirectory: ephemeralLaunchTargetIsDirectory,
+                            EnableApiHooking: effectiveApiHooking);
                     }
 
                     if (!pendingReservation.HasReservation)
@@ -4190,6 +4358,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 caller: caller,
                 claimedStandby: claimedStandby,
                 defaultBehaviorMonitoring: defaultBehaviorMonitoring,
+                defaultApiHooking: defaultApiHooking,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -4219,6 +4388,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         CallerIdentityInfo caller,
         ActiveVmHandle? claimedStandby,
         bool defaultBehaviorMonitoring,
+        bool defaultApiHooking = false,
         bool allowSavedStateRestore = true,
         CancellationToken cancellationToken = default)
     {
@@ -4269,6 +4439,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 maintenanceTemplateId: null,
                 standbyVm: claimedStandby,
                 defaultBehaviorMonitoring: defaultBehaviorMonitoring,
+                defaultApiHooking: defaultApiHooking,
                 allowSavedStateRestore: allowSavedStateRestore,
                 resolvedTargets: resolvedTargets,
                 trackedCopyOp: trackedCopyOp,
@@ -4346,6 +4517,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         string? maintenanceTemplateId,
         ActiveVmHandle? standbyVm,
         bool? defaultBehaviorMonitoring = null,
+        bool? defaultApiHooking = null,
         bool allowSavedStateRestore = true,
         IReadOnlyList<ResolvedTargetItem>? resolvedTargets = null,
         TrackedCopyOperation? trackedCopyOp = null,
@@ -4781,6 +4953,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             string? initialAgentInstanceId;
             string? reportedGuestUserProfilePath;
             bool guestAgentUpToDate;
+            bool supportsTelemetryStream = false;
             if (fromStandby
                 && standbyVm!.GuestAgentUpToDate
                 && !string.IsNullOrWhiteSpace(standbyVm.GuestAgentInstanceId))
@@ -4788,6 +4961,13 @@ internal sealed partial class SandboxRuntimeCoordinator
                 initialAgentInstanceId = standbyVm.GuestAgentInstanceId;
                 reportedGuestUserProfilePath = standbyVm.GuestUserProfilePath;
                 guestAgentUpToDate = true;
+                GuestAgentIdentity standbyIdentity = await _guestControlClient
+                    .PingIdentityAsync(vmGuid, cancellationToken)
+                    .ConfigureAwait(false);
+                if (standbyIdentity.Ready)
+                {
+                    supportsTelemetryStream = standbyIdentity.SupportsTelemetryStream;
+                }
             }
             else
             {
@@ -4809,6 +4989,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 initialAgentInstanceId = upgradeResult.AgentInstanceId;
                 reportedGuestUserProfilePath = upgradeResult.GuestUserProfilePath;
                 guestAgentUpToDate = upgradeResult.UpToDate;
+                supportsTelemetryStream = upgradeResult.SupportsTelemetryStream;
                 if (!guestAgentUpToDate)
                 {
                     GuestAgentIdentity fallbackIdentity = await _guestControlClient
@@ -4825,6 +5006,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                     reportedGuestUserProfilePath = !string.IsNullOrWhiteSpace(fallbackIdentity.GuestUserProfilePath)
                         ? fallbackIdentity.GuestUserProfilePath
                         : reportedGuestUserProfilePath;
+                    supportsTelemetryStream = fallbackIdentity.SupportsTelemetryStream;
                     guestAgentUpToDate = await _guestControlClient
                         .IsIdentityUpToDateAsync(fallbackIdentity, cancellationToken)
                         .ConfigureAwait(false);
@@ -5121,9 +5303,13 @@ internal sealed partial class SandboxRuntimeCoordinator
                 }
             }
 
-            // Configure GuestAgent lineage-scoped ETW telemetry and debug logging before file copy + VPN setup.
+            // Configure GuestAgent lineage-scoped ETW telemetry, opt-in API hooking, and debug logging before file copy + VPN setup.
             bool fallbackMonitoring = defaultBehaviorMonitoring ?? Volatile.Read(ref _defaultBehaviorMonitoringEnabled);
             bool initialTelemetryEnabled = !isTemplateMaintenance && (profile.EnableBehaviorMonitoring ?? fallbackMonitoring);
+            bool fallbackApiHooking = defaultApiHooking ?? Volatile.Read(ref _defaultApiHookingEnabled);
+            bool initialApiHookingEnabled = !isTemplateMaintenance
+                && initialTelemetryEnabled
+                && (profile.EnableApiHooking ?? fallbackApiHooking);
             bool trackInteractiveShellChildren = !isTemplateMaintenance
                 && ShouldTrackInteractiveShellChildren(targetPaths, launchDescriptor);
             List<string>? watchPaths = isTemplateMaintenance
@@ -5136,12 +5322,19 @@ internal sealed partial class SandboxRuntimeCoordinator
                     plannedDirectoryCopies,
                     plannedVirtualMounts);
 
+            if (initialApiHookingEnabled)
+            {
+                await DeployHookBinariesBestEffortAsync(vmGuid, profile.Id, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
             _ = await _guestControlClient.ConfigureTelemetryAsync(
                 vmGuid,
                 telemetryEnabled: initialTelemetryEnabled,
                 trackInteractiveShellChildren: trackInteractiveShellChildren,
                 watchLaunchPaths: watchPaths is { Count: > 0 } ? watchPaths : null,
                 debugLoggingEnabled: IsDebugLoggingEnabled,
+                enableApiHooking: initialApiHookingEnabled,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             // Enforce guest-side native Windows 11 SCClipLevel policy for HostToGuestOnly clipboard isolation.
@@ -5213,12 +5406,14 @@ internal sealed partial class SandboxRuntimeCoordinator
                     phaseToken.ThrowIfCancellationRequested();
 
                     Guid vpnVmGuid = vmGuid;
+                    string vpnSandboxId = profile.Id;
                     var bridge = new HostVpnTunnelBridge(
                         runtimeVmId: vmGuid,
                         vpnAdapterId: profile.Network.VpnAdapterId,
                         vpnAdapterName: profile.Network.VpnAdapterName,
                         logger: _logger,
-                        sessionKeyProvider: () => _guestControlClient.TryGetVmSessionKey(vpnVmGuid));
+                        sessionKeyProvider: () => _guestControlClient.TryGetVmSessionKey(vpnVmGuid),
+                        onHostNetworkEvent: ev => OnHostVpnNetworkEvent(vpnSandboxId, ev));
                     try
                     {
                         bridge.Start();
@@ -5356,11 +5551,17 @@ internal sealed partial class SandboxRuntimeCoordinator
                 guestUserProfilePath: validatedGuestUserProfilePath,
                 effectiveRedirection: effectiveProfile.Redirection,
                 launchTargetPath: sessionLaunchTargetPath,
-                launchTargetIsDirectory: sessionLaunchTargetIsDirectory);
+                launchTargetIsDirectory: sessionLaunchTargetIsDirectory,
+                initialApiHookingEnabled: initialApiHookingEnabled,
+                supportsTelemetryStream: supportsTelemetryStream);
 
             session.LastKnownAgentInstanceId = initialAgentInstanceId;
             session.TrackInteractiveShellChildren = trackInteractiveShellChildren;
             session.VirtualPlan9Server = virtualPlan9Server;
+            if (!isTemplateMaintenance)
+            {
+                session.BaselineGuestNetworkSequence = _getMaxGuestNetworkSequence?.Invoke(profile.Id) ?? 0L;
+            }
             if (!string.IsNullOrWhiteSpace(aggregatedShareName) && !string.IsNullOrWhiteSpace(aggregatedGuestMountPoint))
             {
                 session.SetAggregatedMappedFilesMount(aggregatedShareName, aggregatedGuestMountPoint);
@@ -5572,7 +5773,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                     $"Sandbox '{session.SandboxId}' is in state '{session.State}' and cannot accept new launches.");
             }
 
-            if (session.AgentHealth == GuestAgentHealth.Unresponsive)
+            if (session.AgentHealth != GuestAgentHealth.Healthy)
             {
                 throw new InvalidOperationException(
                     SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", session.Name));
@@ -6099,6 +6300,17 @@ internal sealed partial class SandboxRuntimeCoordinator
             }
 
             string? lastTelemetryPollErrorKey = null;
+            long lastNetworkAuditTimestamp = Stopwatch.GetTimestamp();
+
+            if (!watcherToken.IsCancellationRequested
+                && session.SupportsTelemetryStream
+                && _runTelemetryStreamAsync is not null
+                && session.RuntimeVmId != Guid.Empty)
+            {
+                session.TelemetryStreamTask = Task.Run(
+                    () => SuperviseTelemetryStreamAsync(session, watcherToken),
+                    CancellationToken.None);
+            }
 
             while (!watcherToken.IsCancellationRequested)
             {
@@ -6125,39 +6337,79 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                 try
                 {
-                    GuestControlResponse? status = await _probeActiveProcessesAsync(session.RuntimeVmId, watcherToken)
+                    GuestActiveProcessProbeResult probe = await _probeActiveProcessesAsync(session.RuntimeVmId, watcherToken)
                         .ConfigureAwait(false);
 
-                    bool validInstanceId = status is { Success: true }
+                    // Check #2 (periodic): Cross-check Host-observed network telemetry (VPN/WFP/HCN) against guest reports.
+                    if (Stopwatch.GetElapsedTime(lastNetworkAuditTimestamp) >= s_networkAuditCheckInterval
+                        || (session.AgentHealth != GuestAgentHealth.Healthy && session.HostNetworkObservedCount > 0))
+                    {
+                        lastNetworkAuditTimestamp = Stopwatch.GetTimestamp();
+                        await EvaluateHostNetworkMismatchAuditAsync(session, watcherToken).ConfigureAwait(false);
+                    }
+
+                    if (probe.FailureKind == GuestProbeFailureKind.Sva1MacMismatch)
+                    {
+                        _ = session.IncrementConsecutiveProbeFailures();
+                        _ = session.IncrementConsecutiveTamperProbes();
+                        HandleTamperDetected(
+                            session,
+                            signalCode: "GuestAgentAuthTamper",
+                            summary: "GuestAgent HvSocket SVA1 authentication mismatch detected",
+                            detail: probe.Detail ?? "SVA1 MAC verification failed while VM remained active.",
+                            score: 100);
+                        continue;
+                    }
+
+                    GuestControlResponse? status = probe.Response;
+                    bool validInstanceId = probe.FailureKind == GuestProbeFailureKind.None
+                        && status is { Success: true }
                         && GuestControlClient.TryNormalizeAgentInstanceId(status.AgentInstanceId, out _);
 
-                    if (status is not { Success: true } || !validInstanceId)
+                    if (probe.FailureKind != GuestProbeFailureKind.None || status is not { Success: true } || !validInstanceId)
                     {
                         int failures = session.IncrementConsecutiveProbeFailures();
-                        if (failures >= _agentUnresponsiveFailureThreshold
-                            && session.AgentHealth == GuestAgentHealth.Healthy)
+                        int tamperProbes = session.IncrementConsecutiveTamperProbes();
+                        if (failures >= _agentUnresponsiveFailureThreshold)
                         {
-                            session.AgentHealth = GuestAgentHealth.Unresponsive;
-                            LogGuestAgentUnresponsive(_logger, session.SandboxId, session.ComputeSystemId, failures);
-                            _activityLog?.Record(
-                                ActivityCategory.Sandbox,
-                                ActivitySeverity.Warning,
-                                SandvisorLocalizer.Format("Activity.GuestAgentUnresponsive", session.Name),
-                                SandvisorLocalizer.Get("Activity.GuestAgentUnresponsiveDetail"),
-                                session.SandboxId,
-                                titleKey: "Activity.GuestAgentUnresponsive",
-                                titleArgs: [session.Name],
-                                detailKey: "Activity.GuestAgentUnresponsiveDetail",
-                                diagnosticTrace: string.Create(
-                                    CultureInfo.InvariantCulture,
-                                    $"vmId={session.ComputeSystemId}\nruntimeVmId={session.RuntimeVmId:D}\nsandboxId={session.SandboxId}\nconsecutiveProbeFailures={failures}\nthreshold={_agentUnresponsiveFailureThreshold}"),
-                                ownerSid: session.IsTemplateMaintenance ? null : session.OwnerSid);
+                            bool vmConfirmedRunning = await IsHcsVmConfirmedRunningAsync(session, watcherToken)
+                                .ConfigureAwait(false);
+                            if (vmConfirmedRunning)
+                            {
+                                HandleTamperDetected(
+                                    session,
+                                    signalCode: "GuestAgentKilledOrUnresponsive",
+                                    summary: "GuestAgent unresponsive while VM remains running",
+                                    detail: string.Create(
+                                        CultureInfo.InvariantCulture,
+                                        $"FailureKind={probe.FailureKind}, consecutiveFailures={failures}, tamperProbes={tamperProbes}, detail={probe.Detail ?? "(none)"}"),
+                                    score: 95);
+                            }
+                            else if (session.AgentHealth == GuestAgentHealth.Healthy)
+                            {
+                                session.AgentHealth = GuestAgentHealth.Unresponsive;
+                                LogGuestAgentUnresponsive(_logger, session.SandboxId, session.ComputeSystemId, failures);
+                                _activityLog?.Record(
+                                    ActivityCategory.Sandbox,
+                                    ActivitySeverity.Warning,
+                                    SandvisorLocalizer.Format("Activity.GuestAgentUnresponsive", session.Name),
+                                    SandvisorLocalizer.Get("Activity.GuestAgentUnresponsiveDetail"),
+                                    session.SandboxId,
+                                    titleKey: "Activity.GuestAgentUnresponsive",
+                                    titleArgs: [session.Name],
+                                    detailKey: "Activity.GuestAgentUnresponsiveDetail",
+                                    diagnosticTrace: string.Create(
+                                        CultureInfo.InvariantCulture,
+                                        $"vmId={session.ComputeSystemId}\nruntimeVmId={session.RuntimeVmId:D}\nsandboxId={session.SandboxId}\nconsecutiveProbeFailures={failures}\nthreshold={_agentUnresponsiveFailureThreshold}\nfailureKind={probe.FailureKind}"),
+                                    ownerSid: session.IsTemplateMaintenance ? null : session.OwnerSid);
+                            }
                         }
 
                         continue;
                     }
 
                     session.ConsecutiveProbeFailures = 0;
+                    session.ConsecutiveTamperProbes = 0;
 
                     _ = GuestControlClient.TryNormalizeAgentInstanceId(status.AgentInstanceId, out string? incomingInstanceId);
                     bool agentRestarted = false;
@@ -6185,17 +6437,25 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                     if (agentRestarted)
                     {
-                        session.AgentHealth = GuestAgentHealth.Healthy;
+                        if (session.AgentHealth != GuestAgentHealth.Tampered)
+                        {
+                            session.AgentHealth = GuestAgentHealth.Healthy;
+                        }
+
                         await ResyncRecoveredGuestAgentAsync(session, incomingInstanceId!, watcherToken)
                             .ConfigureAwait(false);
                     }
                     else if (restartThrottled)
                     {
-                        if (session.AgentHealth == GuestAgentHealth.Healthy)
-                        {
-                            session.AgentHealth = GuestAgentHealth.Unresponsive;
-                            LogGuestAgentRestartThrottled(_logger, session.SandboxId, session.ComputeSystemId, incomingInstanceId!);
-                        }
+                        LogGuestAgentRestartThrottled(_logger, session.SandboxId, session.ComputeSystemId, incomingInstanceId!);
+                        HandleTamperDetected(
+                            session,
+                            signalCode: "GuestAgentKillLoop",
+                            summary: "GuestAgent rapid restart kill-loop detected",
+                            detail: string.Create(
+                                CultureInfo.InvariantCulture,
+                                $"AgentInstanceId churn exceeded restart rate budget (candidate={incomingInstanceId ?? "(none)"})."),
+                            score: 95);
                     }
                     else if (session.AgentHealth == GuestAgentHealth.Unresponsive)
                     {
@@ -6211,6 +6471,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                     if (_pollTelemetryAsync is not null
                         && session.IsTelemetryEnabled
+                        && !session.IsTelemetryStreamActive
                         && session.RuntimeVmId != Guid.Empty
                         && !watcherToken.IsCancellationRequested)
                     {
@@ -6251,6 +6512,19 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                     if (status.ProcessTreeExited == true)
                     {
+                        // Zero-trust rule: NEVER trust ProcessTreeExited == true when GuestAgent health
+                        // is degraded/tampered or a forensic hold is active, so a hostile guest cannot
+                        // self-trigger ephemeral VHDX and telemetry deletion.
+                        if (session.AgentHealth != GuestAgentHealth.Healthy || session.IsForensicHoldActive)
+                        {
+                            LogUntrustedProcessTreeExitIgnored(
+                                _logger,
+                                session.SandboxId,
+                                session.AgentHealth,
+                                session.IsForensicHoldActive);
+                            continue;
+                        }
+
                         session.HasLaunchedTargetProcess = true;
                         LogProcessTreeExited(_logger, session.SandboxId, session.LifecycleMode);
                         string detailKey = session.LifecycleMode == LifecycleMode.Ephemeral
@@ -6464,9 +6738,20 @@ internal sealed partial class SandboxRuntimeCoordinator
                 bool shouldReconcileWarmStandby = false;
                 if (session.LifecycleMode == LifecycleMode.Ephemeral)
                 {
-                    HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, session.VhdxPath);
-                    HostEnvironmentService.TryDeleteFileBestEffort(session.VmgsPath);
-                    InvokeTelemetryCleanupBestEffort(session.SandboxId);
+                    if (session.IsForensicHoldActive)
+                    {
+                        await CompleteForensicHoldTeardownBestEffortAsync(
+                            session,
+                            preserveEphemeralArtifacts: true,
+                            existingHoldDir: null,
+                            emergencyVmrsPath: null).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, session.VhdxPath);
+                        HostEnvironmentService.TryDeleteFileBestEffort(session.VmgsPath);
+                        InvokeTelemetryCleanupBestEffort(session.SandboxId);
+                    }
                 }
                 else if (session.IsTemplateMaintenance)
                 {
@@ -6480,7 +6765,19 @@ internal sealed partial class SandboxRuntimeCoordinator
                 }
                 else
                 {
-                    InvokeTelemetrySandboxStoppedBestEffort(session.SandboxId);
+                    if (session.IsForensicHoldActive)
+                    {
+                        await CompleteForensicHoldTeardownBestEffortAsync(
+                            session,
+                            preserveEphemeralArtifacts: false,
+                            existingHoldDir: null,
+                            emergencyVmrsPath: null).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        InvokeTelemetrySandboxStoppedBestEffort(session.SandboxId);
+                    }
+
                     await TryTouchSandboxLastUsedAsync(session.SandboxId).ConfigureAwait(false);
                 }
 
@@ -6736,17 +7033,31 @@ internal sealed partial class SandboxRuntimeCoordinator
     private static async Task StopWatcherAsync(ActiveSandboxSession session, bool calledFromWatcher)
     {
         await session.WatcherCts.CancelAsync().ConfigureAwait(false);
-        if (calledFromWatcher)
+
+        if (!calledFromWatcher)
         {
-            return;
+            Task? watcherTask = session.WatcherTask;
+            if (watcherTask is not null)
+            {
+                try
+                {
+                    await watcherTask.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // Expected on cancel.
+                }
+            }
         }
 
-        Task? watcherTask = session.WatcherTask;
-        if (watcherTask is not null)
+        // Read and await TelemetryStreamTask AFTER WatcherTask completes so a late-started stream
+        // supervisor is always awaited before teardown deletes ephemeral VHDX / SQLite DB files.
+        Task? streamTask = session.TelemetryStreamTask;
+        if (streamTask is not null)
         {
             try
             {
-                await watcherTask.ConfigureAwait(false);
+                await streamTask.ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -6830,6 +7141,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         NetworkProfileConfig? customNetworkProfile,
         ClipboardMode effectiveClipboard,
         bool effectiveBehaviorMonitoring,
+        bool effectiveApiHooking,
         GpuSettings effectiveGpuSettings,
         string ownerSid,
         CancellationToken cancellationToken)
@@ -6868,7 +7180,8 @@ internal sealed partial class SandboxRuntimeCoordinator
             EnableBehaviorMonitoring: effectiveBehaviorMonitoring,
             OwnerSid: ownerSid,
             LaunchTargetPath: launchTargetPath,
-            LaunchTargetIsDirectory: launchTargetIsDirectory);
+            LaunchTargetIsDirectory: launchTargetIsDirectory,
+            EnableApiHooking: effectiveApiHooking);
 
         return await _configStore.UpsertSandboxAsync(profile, cancellationToken).ConfigureAwait(false);
     }
@@ -8269,9 +8582,16 @@ internal sealed partial class SandboxRuntimeCoordinator
 
         if (session.RuntimeVmId != Guid.Empty)
         {
-            // 2. Re-apply telemetry configuration and watched launch paths.
+            // 2. Re-apply hook deployment, telemetry configuration, and watched launch paths.
             if (!session.IsTemplateMaintenance)
             {
+                bool effectiveApiHooking = session.IsTelemetryEnabled && session.IsApiHookingEnabled;
+                if (effectiveApiHooking)
+                {
+                    await DeployHookBinariesBestEffortAsync(session.RuntimeVmId, session.SandboxId, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
                 IReadOnlyList<string> watchPaths = session.GetWatchLaunchPathsSnapshot();
                 _ = await _guestControlClient.ConfigureTelemetryAsync(
                     session.RuntimeVmId,
@@ -8279,6 +8599,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                     trackInteractiveShellChildren: session.TrackInteractiveShellChildren,
                     watchLaunchPaths: watchPaths.Count > 0 ? watchPaths : null,
                     debugLoggingEnabled: IsDebugLoggingEnabled,
+                    enableApiHooking: effectiveApiHooking,
                     cancellationToken: cancellationToken).ConfigureAwait(false);
             }
 
@@ -8435,12 +8756,14 @@ internal sealed partial class SandboxRuntimeCoordinator
                     cancellationToken).ConfigureAwait(false);
 
                 Guid resyncVmGuid = session.RuntimeVmId;
+                string resyncSandboxId = session.SandboxId;
                 newBridge = new HostVpnTunnelBridge(
                     runtimeVmId: session.RuntimeVmId,
                     vpnAdapterId: effectiveNetwork.VpnAdapterId,
                     vpnAdapterName: effectiveNetwork.VpnAdapterName,
                     logger: _logger,
-                    sessionKeyProvider: () => _guestControlClient.TryGetVmSessionKey(resyncVmGuid));
+                    sessionKeyProvider: () => _guestControlClient.TryGetVmSessionKey(resyncVmGuid),
+                    onHostNetworkEvent: ev => OnHostVpnNetworkEvent(resyncSandboxId, ev));
                 newBridge.Start();
                 session.VpnTunnelBridge = newBridge;
                 newBridge = null;
@@ -8467,6 +8790,840 @@ internal sealed partial class SandboxRuntimeCoordinator
         finally
         {
             session.SessionLock.Release();
+        }
+    }
+
+    private static Func<Guid, CancellationToken, Task<GuestActiveProcessProbeResult>> WrapLegacyProbeDelegate(
+        Func<Guid, CancellationToken, Task<GuestControlResponse?>> legacyProbe)
+    {
+        return async (vmId, ct) =>
+        {
+            GuestControlResponse? response = await legacyProbe(vmId, ct).ConfigureAwait(false);
+            if (response is null)
+            {
+                return new GuestActiveProcessProbeResult(null, GuestProbeFailureKind.TimeoutOrFrozen, "Legacy probe returned null.");
+            }
+
+            if (!response.Success || !GuestControlClient.TryNormalizeAgentInstanceId(response.AgentInstanceId, out _))
+            {
+                return new GuestActiveProcessProbeResult(response, GuestProbeFailureKind.ProtocolError, response.ErrorMessage);
+            }
+
+            return new GuestActiveProcessProbeResult(response, GuestProbeFailureKind.None);
+        };
+    }
+
+    private async Task SuperviseTelemetryStreamAsync(
+        ActiveSandboxSession session,
+        CancellationToken watcherToken)
+    {
+        Func<string, Guid, string, string?, CancellationToken, Task>? streamRunner = _runTelemetryStreamAsync;
+        if (streamRunner is null)
+        {
+            return;
+        }
+
+        int consecutiveFailures = 0;
+        while (!watcherToken.IsCancellationRequested)
+        {
+            if (!session.IsTelemetryEnabled || session.RuntimeVmId == Guid.Empty)
+            {
+                session.IsTelemetryStreamActive = false;
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(1), watcherToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+
+                continue;
+            }
+
+            long attemptStart = Stopwatch.GetTimestamp();
+            try
+            {
+                session.IsTelemetryStreamActive = true;
+                await streamRunner(
+                    session.SandboxId,
+                    session.RuntimeVmId,
+                    session.Name,
+                    session.OwnerSid,
+                    watcherToken).ConfigureAwait(false);
+                consecutiveFailures = Stopwatch.GetElapsedTime(attemptStart) >= TimeSpan.FromSeconds(3)
+                    ? 0
+                    : consecutiveFailures + 1;
+            }
+            catch (OperationCanceledException) when (watcherToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                consecutiveFailures++;
+                HandleTamperDetected(
+                    session,
+                    signalCode: "GuestAgentAuthTamper",
+                    summary: "Telemetry stream HvSocket SVA1 authentication mismatch detected",
+                    detail: ex.Message,
+                    score: 100);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                consecutiveFailures++;
+                LogTelemetryStreamReconnect(_logger, session.SandboxId, consecutiveFailures, ex.Message);
+            }
+            finally
+            {
+                session.IsTelemetryStreamActive = false;
+            }
+
+            if (watcherToken.IsCancellationRequested)
+            {
+                break;
+            }
+
+            int delayMs = consecutiveFailures switch
+            {
+                <= 0 => 500,
+                1 => 750,
+                2 => 1500,
+                3 => 3000,
+                _ => 5000,
+            };
+
+            try
+            {
+                await Task.Delay(delayMs, watcherToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+    }
+
+    private static readonly (string Arch, string FileName)[] s_hookBinaryTargets =
+    [
+        ("x64", SandvisorConstants.HookX64DllFileName),
+        ("x86", SandvisorConstants.HookX86DllFileName),
+    ];
+
+    internal async Task DeployHookBinariesBestEffortAsync(
+        Guid runtimeVmId,
+        string sandboxId,
+        CancellationToken cancellationToken)
+    {
+        if (runtimeVmId == Guid.Empty)
+        {
+            return;
+        }
+
+        for (int i = 0; i < s_hookBinaryTargets.Length; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            (string arch, string fileName) = s_hookBinaryTargets[i];
+
+            string? hostDllPath = TryLocateHostHookBinary(fileName);
+            if (string.IsNullOrWhiteSpace(hostDllPath))
+            {
+                continue;
+            }
+
+            try
+            {
+                string fullPath = Path.GetFullPath(hostDllPath);
+                if (!_guestControlClient.VerifyHostBinaryPublisherForHook(fullPath, fileName))
+                {
+                    continue;
+                }
+
+                byte[] rawBytes = await File.ReadAllBytesAsync(fullPath, cancellationToken).ConfigureAwait(false);
+                byte[] strippedBytes = PeAuthenticodeStripper.StripToBytes(rawBytes);
+                string strippedSha256 = Convert.ToHexStringLower(SHA256.HashData(strippedBytes));
+
+                bool deployed = await _guestControlClient
+                    .DeployHookBinaryAsync(runtimeVmId, arch, strippedBytes, strippedSha256, cancellationToken)
+                    .ConfigureAwait(false);
+                if (deployed)
+                {
+                    LogHookBinaryDeployed(_logger, sandboxId, arch, strippedBytes.Length, strippedSha256);
+                }
+                else
+                {
+                    LogHookBinaryDeploySkipped(_logger, sandboxId, arch, "GuestAgent rejected or does not support DeployHookBinaries.");
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                LogHookBinaryDeploySkipped(_logger, sandboxId, arch, ex.Message);
+            }
+        }
+    }
+
+    private string? TryLocateHostHookBinary(string fileName)
+    {
+        string primaryCandidate = Path.Combine(_guestControlClient.HostBinaryDirectory, fileName);
+        if (File.Exists(primaryCandidate))
+        {
+            return primaryCandidate;
+        }
+
+        // In unsigned local development builds, also probe src/Sandvisor.Hook/out/Release.
+        if (!string.IsNullOrEmpty(_serviceSignerThumbprint) || _selfSignatureVerificationFailed)
+        {
+            return null;
+        }
+
+        string? current = _guestControlClient.HostBinaryDirectory;
+        for (int depth = 0; depth < 8 && !string.IsNullOrWhiteSpace(current); depth++)
+        {
+            string directDevCandidate = Path.Combine(current, "src", "Sandvisor.Hook", "out", "Release", fileName);
+            if (File.Exists(directDevCandidate))
+            {
+                return directDevCandidate;
+            }
+
+            string archSubdir = fileName.Contains("x86", StringComparison.OrdinalIgnoreCase) ? "x86" : "x64";
+            string archDevCandidate = Path.Combine(current, "src", "Sandvisor.Hook", "out", "Release", archSubdir, fileName);
+            if (File.Exists(archDevCandidate))
+            {
+                return archDevCandidate;
+            }
+
+            current = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(current));
+        }
+
+        return null;
+    }
+
+    internal void OnHostVpnNetworkEvent(string sandboxId, TelemetryNetworkEvent ev)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId) || ev is null)
+        {
+            return;
+        }
+
+        InvokeHostNetworkEventSinkBestEffort(sandboxId, ev);
+
+        if (!IsOsNoiseNetworkEvent(ev)
+            && _runningSessions.TryGetValue(sandboxId, out ActiveSandboxSession? session))
+        {
+            _ = session.IncrementHostNetworkObservedCount();
+            if (!string.IsNullOrWhiteSpace(ev.DomainName))
+            {
+                _ = session.IncrementHostUserDomainNetworkObservedCount();
+            }
+        }
+    }
+
+    internal void OnHostWfpBlockedPacket(Guid endpointId, TelemetryNetworkEvent ev)
+    {
+        if (endpointId == Guid.Empty || ev is null)
+        {
+            return;
+        }
+
+        ActiveSandboxSession? matchedSession = null;
+        foreach (ActiveSandboxSession candidate in _runningSessions.Values)
+        {
+            if (candidate.NetworkEndpoint?.EndpointId == endpointId)
+            {
+                matchedSession = candidate;
+                break;
+            }
+        }
+
+        if (matchedSession is null)
+        {
+            return;
+        }
+
+        InvokeHostNetworkEventSinkBestEffort(matchedSession.SandboxId, ev);
+        if (!IsOsNoiseNetworkEvent(ev))
+        {
+            _ = matchedSession.IncrementHostNetworkObservedCount();
+        }
+    }
+
+    private async Task<bool> IsHcsVmConfirmedRunningAsync(
+        ActiveSandboxSession session,
+        CancellationToken cancellationToken)
+    {
+        if (_isHcsVmRunningOverrideAsync is not null)
+        {
+            return await _isHcsVmRunningOverrideAsync(session, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (session.SystemHandle.IsInvalid || session.SystemHandle.IsClosed)
+        {
+            return false;
+        }
+
+        try
+        {
+            HcsSystemProperties props = await _hcsComputeManager
+                .QueryPropertiesAsync(session.SystemHandle, propertyTypes: null, cancellationToken)
+                .ConfigureAwait(false);
+            return string.Equals(props.State, "Running", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            return false;
+        }
+    }
+
+    private async Task EvaluateHostNetworkMismatchAuditAsync(
+        ActiveSandboxSession session,
+        CancellationToken cancellationToken)
+    {
+        if (!session.IsTelemetryEnabled || session.IsTemplateMaintenance)
+        {
+            return;
+        }
+
+        ulong hcnEgressDeltaBytes = 0;
+        if (session.NetworkEndpoint is not null && session.NetworkEndpoint.EndpointId != Guid.Empty)
+        {
+            HcnEndpointTrafficStats? stats = await _hcnNetworkManager
+                .TryQueryEndpointTrafficStatsAsync(session.NetworkEndpoint.EndpointId, cancellationToken)
+                .ConfigureAwait(false);
+            if (stats is not null)
+            {
+                hcnEgressDeltaBytes = session.ComputeHcnEgressDeltaBytes(stats.BytesSent);
+            }
+        }
+
+        long hostObserved = session.HostNetworkObservedCount;
+        long hostUserDomainObserved = session.HostUserDomainNetworkObservedCount;
+
+        if (session.AgentHealth != GuestAgentHealth.Healthy)
+        {
+            bool hasHostObservedTraffic = hostObserved >= NetworkMismatchMinHostEvents
+                || hostUserDomainObserved >= NetworkMismatchMinHostUserDomainEvents
+                || hcnEgressDeltaBytes >= NetworkMismatchMinHcnEgressBytes;
+
+            if (!hasHostObservedTraffic)
+            {
+                _ = session.RecordNetworkMismatchObservation(isMismatch: false);
+                return;
+            }
+
+            if (session.TryMarkNetworkMismatchSignalEmitted())
+            {
+                HandleTamperDetected(
+                    session,
+                    signalCode: "TelemetryMismatchTampering",
+                    summary: "Host observed network egress while GuestAgent is unhealthy",
+                    detail: string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"HostObservedEvents={hostObserved}, HostUserDomainEvents={hostUserDomainObserved}, HcnEgressDeltaBytes={hcnEgressDeltaBytes}, AgentHealth={session.AgentHealth}."),
+                    score: 100);
+            }
+
+            return;
+        }
+
+        // Never falsely flag a healthy sandbox for Windows OS background HCN bytes or WFP drops.
+        // Only trigger for a healthy sandbox when HostVpnTunnelBridge observes non-OS user domain
+        // traffic (>= 2 events) after boot grace while guest-reported network_events after this
+        // boot's baseline sequence remain 0.
+        if (hostUserDomainObserved < NetworkMismatchMinHostUserDomainEvents)
+        {
+            _ = session.RecordNetworkMismatchObservation(isMismatch: false);
+            return;
+        }
+
+        if ((DateTimeOffset.UtcNow - session.StartedAtUtc) < s_networkAuditBootGracePeriod)
+        {
+            return;
+        }
+
+        long baselineSequence = session.BaselineGuestNetworkSequence;
+        long guestReportedCount = _countGuestNetworkEventsAfterSequence?.Invoke(session.SandboxId, baselineSequence) ?? 0L;
+        session.GuestNetworkReportedCount = guestReportedCount;
+
+        if (guestReportedCount == 0)
+        {
+            int consecutiveMismatches = session.RecordNetworkMismatchObservation(isMismatch: true);
+            if (consecutiveMismatches >= 2 && session.TryMarkNetworkMismatchSignalEmitted())
+            {
+                HandleTamperDetected(
+                    session,
+                    signalCode: "TelemetryMismatchTampering",
+                    summary: "Host observed user domain network traffic unreported by GuestAgent ETW",
+                    detail: string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"HostUserDomainEvents={hostUserDomainObserved}, HostObservedEvents={hostObserved}, BaselineGuestNetworkSeq={baselineSequence}, GuestReportedNetworkEventsAfterBaseline=0."),
+                    score: 100);
+            }
+        }
+        else
+        {
+            _ = session.RecordNetworkMismatchObservation(isMismatch: false);
+        }
+    }
+
+    private void HandleTamperDetected(
+        ActiveSandboxSession session,
+        string signalCode,
+        string summary,
+        string detail,
+        int score)
+    {
+        bool newlyTampered = session.AgentHealth != GuestAgentHealth.Tampered;
+        session.AgentHealth = GuestAgentHealth.Tampered;
+        bool newlyHeld = session.TryActivateForensicHold(detail);
+
+        InvokeHostSecuritySignalSinkBestEffort(
+            session.SandboxId,
+            new TelemetrySecuritySignal(
+                Sequence: 0,
+                TimestampUtc: DateTimeOffset.UtcNow,
+                SignalCode: signalCode,
+                Category: "Tamper",
+                Severity: TelemetrySignalSeverity.Critical,
+                TrustLevel: TelemetryTrustLevel.HostVerified,
+                Score: Math.Clamp(score, 0, 100),
+                Summary: summary,
+                Detail: detail,
+                ProcessName: null,
+                ProcessId: 0,
+                ProcessStartKey: 0,
+                Source: TelemetrySource.HostAudit));
+
+        if (newlyTampered)
+        {
+            LogHostTamperDetected(_logger, session.SandboxId, session.ComputeSystemId, signalCode, detail);
+            _activityLog?.Record(
+                ActivityCategory.Sandbox,
+                ActivitySeverity.Error,
+                SandvisorLocalizer.Format("Activity.ApiHookTamperDetected", session.Name),
+                SandvisorLocalizer.Format("Activity.ApiHookTamperDetectedDetail", detail),
+                session.SandboxId,
+                titleKey: "Activity.ApiHookTamperDetected",
+                titleArgs: [session.Name],
+                detailKey: "Activity.ApiHookTamperDetectedDetail",
+                detailArgs: [detail],
+                diagnosticTrace: string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"vmId={session.ComputeSystemId}\nruntimeVmId={session.RuntimeVmId:D}\nsandboxId={session.SandboxId}\nsignalCode={signalCode}\ndetail={detail}"),
+                ownerSid: session.IsTemplateMaintenance ? null : session.OwnerSid);
+        }
+
+        if (newlyHeld)
+        {
+            LogForensicHoldActivated(_logger, session.SandboxId, session.Name, detail);
+            _activityLog?.Record(
+                ActivityCategory.Sandbox,
+                ActivitySeverity.Warning,
+                SandvisorLocalizer.Format("Activity.ForensicHoldTriggered", session.Name),
+                SandvisorLocalizer.Get("Activity.ForensicHoldTriggeredDetail"),
+                session.SandboxId,
+                titleKey: "Activity.ForensicHoldTriggered",
+                titleArgs: [session.Name],
+                detailKey: "Activity.ForensicHoldTriggeredDetail",
+                diagnosticTrace: string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"vmId={session.ComputeSystemId}\nsandboxId={session.SandboxId}\nreason={detail}"),
+                ownerSid: session.IsTemplateMaintenance ? null : session.OwnerSid);
+        }
+    }
+
+    private async Task<(string? HoldDir, string? EmergencyVmrsPath)> TryCaptureEmergencyForensicVmrsBestEffortAsync(
+        ActiveSandboxSession session)
+    {
+        if (!session.CanSaveVmState
+            || !HostEnvironmentService.IsRunningElevated()
+            || session.SystemHandle.IsInvalid
+            || session.SystemHandle.IsClosed
+            || !session.TryMarkEmergencyVmrsCaptured())
+        {
+            return (null, null);
+        }
+
+        try
+        {
+            GuestControlClient.EnsureHostFreeSpaceReserve(
+                _configStore.DataRootPath,
+                GuestControlClient.MinHostFreeDiskReserveBytes);
+
+            string holdDir = CreateForensicHoldDirectory(session.SandboxId);
+            string vmrsPath = Path.Combine(holdDir, "emergency.vmrs");
+            await _hcsComputeManager
+                .SaveVmStateAsync(
+                    session.SystemHandle,
+                    session.ComputeSystemId,
+                    vmrsPath,
+                    profile: null,
+                    CancellationToken.None)
+                .ConfigureAwait(false);
+            LogEmergencyVmrsCaptured(_logger, session.SandboxId, vmrsPath);
+            return (holdDir, vmrsPath);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogForensicHoldOperationWarning(_logger, session.SandboxId, "emergency-vmrs-capture", ex);
+            return (null, null);
+        }
+    }
+
+    private async Task CompleteForensicHoldTeardownBestEffortAsync(
+        ActiveSandboxSession session,
+        bool preserveEphemeralArtifacts,
+        string? existingHoldDir,
+        string? emergencyVmrsPath)
+    {
+        // Flush/close SQLite first so offline queries and preservation copies see clean state.
+        InvokeTelemetrySandboxStoppedBestEffort(session.SandboxId);
+
+        // Run best-effort offline VHDX + pure-C# REGF dirty-hive + GuestAgent binary SHA-256 verification.
+        if (!string.IsNullOrWhiteSpace(session.VhdxPath)
+            && File.Exists(session.VhdxPath)
+            && HostEnvironmentService.IsRunningElevated())
+        {
+            await RunPostExitForensicOfflineAuditBestEffortAsync(session).ConfigureAwait(false);
+            // Re-flush SQLite after emitting any post-exit HostVerified Critical signals.
+            InvokeTelemetrySandboxStoppedBestEffort(session.SandboxId);
+        }
+
+        if (!preserveEphemeralArtifacts)
+        {
+            return;
+        }
+
+        try
+        {
+            string holdDir = !string.IsNullOrWhiteSpace(existingHoldDir) && Directory.Exists(existingHoldDir)
+                ? existingHoldDir
+                : CreateForensicHoldDirectory(session.SandboxId);
+
+            if (!string.IsNullOrWhiteSpace(session.VhdxPath) && File.Exists(session.VhdxPath))
+            {
+                string destVhdx = Path.Combine(holdDir, Path.GetFileName(session.VhdxPath));
+                File.Move(session.VhdxPath, destVhdx, overwrite: true);
+            }
+
+            if (!string.IsNullOrWhiteSpace(session.VmgsPath) && File.Exists(session.VmgsPath))
+            {
+                string destVmgs = Path.Combine(holdDir, Path.GetFileName(session.VmgsPath));
+                File.Move(session.VmgsPath, destVmgs, overwrite: true);
+            }
+
+            string telemetryDbPath = SandboxTelemetryDatabase.GetDatabasePath(_configStore.DataRootPath, session.SandboxId);
+            if (File.Exists(telemetryDbPath))
+            {
+                string destDb = Path.Combine(holdDir, Path.GetFileName(telemetryDbPath));
+                File.Copy(telemetryDbPath, destDb, overwrite: true);
+            }
+
+            string manifestPath = Path.Combine(holdDir, "forensic-hold.txt");
+            string manifest = string.Create(
+                CultureInfo.InvariantCulture,
+                $"SandboxId={session.SandboxId}\nSandboxName={session.Name}\nCapturedAtUtc={DateTimeOffset.UtcNow:O}\nReason={session.ForensicHoldReason ?? "Tamper detected"}\nEmergencyVmrs={emergencyVmrsPath ?? "(none)"}\n");
+            await File.WriteAllTextAsync(manifestPath, manifest, s_utf8NoBom, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            EnforceForensicHoldQuota(Path.Combine(_configStore.DataRootPath, ForensicHoldDirectoryName));
+            LogForensicHoldPreserved(_logger, session.SandboxId, holdDir);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogForensicHoldOperationWarning(_logger, session.SandboxId, "preserve-artifacts", ex);
+        }
+    }
+
+    private async Task RunPostExitForensicOfflineAuditBestEffortAsync(ActiveSandboxSession session)
+    {
+        try
+        {
+            string? expectedAgentSha256 = await _guestControlClient
+                .TryGetExpectedHostAgentSha256Async(CancellationToken.None)
+                .ConfigureAwait(false);
+            string guestAgentServiceName = BaseImageBuilder.ResolveGuestAgentServiceName(session.Template, session.BaseImage);
+            IReadOnlyList<string> exclusionPrefixes =
+                GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(session.Template, session.BaseImage);
+            Dictionary<string, CopiedInBaselineEntry>? copiedInBaselineFiles =
+                _tryGetCopiedInBaselineFiles?.Invoke(session.SandboxId);
+
+            var differ = new VhdxOfflineDiffer();
+            OfflineDiffResult diff = await differ.ScanVhdxDiffAsync(
+                activeVhdxPath: session.VhdxPath,
+                templateVhdxPath: session.Template?.VhdxPath,
+                createdAfterUtc: session.StartedAtUtc,
+                additionalExcludedPrefixes: exclusionPrefixes,
+                copiedInBaselineFiles: copiedInBaselineFiles,
+                guestAgentExecutablePath: session.GuestAgentExecutablePath,
+                expectedGuestAgentSha256: expectedAgentSha256,
+                guestAgentServiceName: guestAgentServiceName,
+                includeRegistryDiff: true,
+                cancellationToken: CancellationToken.None).ConfigureAwait(false);
+
+            if (diff.GuestAgentBinaryTampered)
+            {
+                InvokeHostSecuritySignalSinkBestEffort(
+                    session.SandboxId,
+                    new TelemetrySecuritySignal(
+                        Sequence: 0,
+                        TimestampUtc: DateTimeOffset.UtcNow,
+                        SignalCode: "GuestAgentBinaryTamperedOnDisk",
+                        Category: "Tamper",
+                        Severity: TelemetrySignalSeverity.Critical,
+                        TrustLevel: TelemetryTrustLevel.HostVerified,
+                        Score: 100,
+                        Summary: "GuestAgent executable tampered or missing on offline sandbox disk",
+                        Detail: diff.GuestAgentBinaryTamperDetail,
+                        ProcessName: null,
+                        ProcessId: 0,
+                        ProcessStartKey: 0,
+                        Source: TelemetrySource.HostAudit));
+            }
+
+            bool hasPersistenceChanges = diff.GuestAgentServiceTampered
+                || (diff.RegistryChanges is { Count: > 0 }
+                    && diff.RegistryChanges.Any(static e => e.IsPersistence && e.Action is "Added" or "Modified" or "Deleted"));
+            if (hasPersistenceChanges)
+            {
+                int changeCount = diff.RegistryChanges?.Count ?? 0;
+                string detail = diff.GuestAgentServiceTampered
+                    ? (diff.GuestAgentServiceTamperDetail ?? "GuestAgent service tampered in offline SYSTEM hive.")
+                    : string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Detected {changeCount} offline registry persistence change(s) in guest hives (first: {diff.RegistryChanges![0].Action} {diff.RegistryChanges[0].KeyPath}\\{diff.RegistryChanges[0].ValueName ?? "(Key)"}).");
+
+                InvokeHostSecuritySignalSinkBestEffort(
+                    session.SandboxId,
+                    new TelemetrySecuritySignal(
+                        Sequence: 0,
+                        TimestampUtc: DateTimeOffset.UtcNow,
+                        SignalCode: "OfflinePersistenceMismatch",
+                        Category: "Persistence",
+                        Severity: TelemetrySignalSeverity.Critical,
+                        TrustLevel: TelemetryTrustLevel.HostVerified,
+                        Score: 95,
+                        Summary: "Offline registry hive audit detected hidden persistence or agent service tampering",
+                        Detail: detail,
+                        ProcessName: null,
+                        ProcessId: 0,
+                        ProcessStartKey: 0,
+                        Source: TelemetrySource.HostAudit));
+            }
+
+            if (diff.Files.Count > 0)
+            {
+                int unreportedCount = _countUnreportedOfflineFiles?.Invoke(session.SandboxId, diff.Files)
+                    ?? diff.Files.Count;
+                if (unreportedCount > 0)
+                {
+                    InvokeHostSecuritySignalSinkBestEffort(
+                        session.SandboxId,
+                        new TelemetrySecuritySignal(
+                            Sequence: 0,
+                            TimestampUtc: DateTimeOffset.UtcNow,
+                            SignalCode: "SilentArtifactMismatchTampering",
+                            Category: "Tamper",
+                            Severity: TelemetrySignalSeverity.Critical,
+                            TrustLevel: TelemetryTrustLevel.HostVerified,
+                            Score: 95,
+                            Summary: "Offline VHDX diff detected disk artifacts never reported by GuestAgent telemetry",
+                            Detail: string.Create(
+                                CultureInfo.InvariantCulture,
+                                $"Offline diff found {unreportedCount} unreported file(s) out of {diff.Files.Count} disk change(s) (sample: {diff.Files[0].Path})."),
+                            ProcessName: null,
+                            ProcessId: 0,
+                            ProcessStartKey: 0,
+                            Source: TelemetrySource.HostAudit));
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogForensicHoldOperationWarning(_logger, session.SandboxId, "offline-forensic-audit", ex);
+        }
+    }
+
+    internal string CreateForensicHoldDirectory(string sandboxId)
+    {
+        string forensicRoot = Path.Combine(_configStore.DataRootPath, ForensicHoldDirectoryName);
+        _ = DirectoryAclHelper.EnsureAdminOnlyDirectoryAtomically(
+            forensicRoot,
+            quarantineUntrustedExisting: false,
+            takeOwnershipIfExistingRealDirectory: false);
+        Directory.CreateDirectory(forensicRoot);
+
+        EnforceForensicHoldQuota(forensicRoot, reserveSlotForIncoming: true);
+
+        string safeId = DiagnosticLogPaths.SanitizeFileToken(sandboxId, "sandbox");
+        string stamp = DateTimeOffset.UtcNow.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture);
+        string holdDir = Path.Combine(forensicRoot, $"{safeId}-{stamp}");
+        Directory.CreateDirectory(holdDir);
+        return holdDir;
+    }
+
+    internal static void EnforceForensicHoldQuota(string forensicRoot, bool reserveSlotForIncoming = false)
+    {
+        if (string.IsNullOrWhiteSpace(forensicRoot) || !Directory.Exists(forensicRoot))
+        {
+            return;
+        }
+
+        int maxAllowedCount = reserveSlotForIncoming ? Math.Max(0, MaxForensicHoldEntries - 1) : MaxForensicHoldEntries;
+        try
+        {
+            var entries = new List<(string DirPath, DateTime CreatedUtc, long SizeBytes)>();
+            long totalBytes = 0;
+
+            foreach (string dir in Directory.EnumerateDirectories(forensicRoot))
+            {
+                if (DirectoryAclHelper.IsDirectoryReparsePoint(dir))
+                {
+                    continue;
+                }
+
+                long dirBytes = ComputeDirectorySizeSafe(dir);
+                DateTime createdUtc = Directory.GetCreationTimeUtc(dir);
+                entries.Add((dir, createdUtc, dirBytes));
+                totalBytes += dirBytes;
+            }
+
+            if (entries.Count <= maxAllowedCount && totalBytes <= MaxForensicHoldTotalBytes)
+            {
+                return;
+            }
+
+            // Oldest first eviction.
+            entries.Sort(static (left, right) => left.CreatedUtc.CompareTo(right.CreatedUtc));
+
+            int remaining = entries.Count;
+            for (int i = 0; i < entries.Count; i++)
+            {
+                if (remaining <= maxAllowedCount && totalBytes <= MaxForensicHoldTotalBytes)
+                {
+                    break;
+                }
+
+                try
+                {
+                    Directory.Delete(entries[i].DirPath, recursive: true);
+                    totalBytes = Math.Max(0L, totalBytes - entries[i].SizeBytes);
+                    remaining--;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Skip locked hold directory; retry on next quota pass.
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Best-effort forensic hold quota enforcement.
+        }
+    }
+
+    private static long ComputeDirectorySizeSafe(string dirPath)
+    {
+        long total = 0;
+        try
+        {
+            var options = new EnumerationOptions
+            {
+                AttributesToSkip = FileAttributes.ReparsePoint,
+                IgnoreInaccessible = true,
+                RecurseSubdirectories = true,
+            };
+            foreach (string file in Directory.EnumerateFiles(dirPath, "*", options))
+            {
+                try
+                {
+                    var fi = new FileInfo(file);
+                    if ((fi.Attributes & FileAttributes.ReparsePoint) == 0)
+                    {
+                        total += Math.Max(0L, fi.Length);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+
+        return total;
+    }
+
+    internal static bool IsOsNoiseNetworkEvent(TelemetryNetworkEvent ev)
+    {
+        if (ev.RemotePort is 67 or 68 or 123 or 5353 or 5355)
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(ev.RemoteEndpoint))
+        {
+            string ep = ev.RemoteEndpoint.Trim();
+            if (ep.Equals("255.255.255.255", StringComparison.Ordinal)
+                || ep.StartsWith("127.", StringComparison.Ordinal)
+                || ep.Equals("::1", StringComparison.Ordinal)
+                || ep.StartsWith("224.", StringComparison.Ordinal)
+                || ep.StartsWith("239.", StringComparison.Ordinal)
+                || ep.StartsWith("ff", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(ev.DomainName))
+        {
+            string domain = ev.DomainName.Trim().TrimEnd('.');
+            if (domain.Equals("www.msftconnecttest.com", StringComparison.OrdinalIgnoreCase)
+                || domain.Equals("msftconnecttest.com", StringComparison.OrdinalIgnoreCase)
+                || domain.Equals("dns.msftncsi.com", StringComparison.OrdinalIgnoreCase)
+                || domain.Equals("www.msftncsi.com", StringComparison.OrdinalIgnoreCase)
+                || domain.Equals("time.windows.com", StringComparison.OrdinalIgnoreCase)
+                || domain.EndsWith(".windowsupdate.com", StringComparison.OrdinalIgnoreCase)
+                || domain.Equals("windowsupdate.com", StringComparison.OrdinalIgnoreCase)
+                || domain.Equals("ctldl.windowsupdate.com", StringComparison.OrdinalIgnoreCase)
+                || domain.Equals("wpad", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void InvokeHostNetworkEventSinkBestEffort(string sandboxId, TelemetryNetworkEvent ev)
+    {
+        try
+        {
+            _recordHostNetworkEvent?.Invoke(sandboxId, ev);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogTelemetryLifecycleHookWarning(_logger, sandboxId, "host-network-event", ex);
+        }
+    }
+
+    private void InvokeHostSecuritySignalSinkBestEffort(string sandboxId, TelemetrySecuritySignal signal)
+    {
+        try
+        {
+            _recordHostSecuritySignal?.Invoke(sandboxId, signal);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogTelemetryLifecycleHookWarning(_logger, sandboxId, "host-security-signal", ex);
         }
     }
 
@@ -9303,4 +10460,94 @@ internal sealed partial class SandboxRuntimeCoordinator
         long totalServiceMs,
         long gpuMs,
         long copyMs);
+
+    [LoggerMessage(
+        EventId = 2051,
+        Level = LogLevel.Error,
+        Message = "HostVerified tamper signal '{SignalCode}' triggered for sandbox {SandboxId} (vm={ComputeSystemId}): {Detail}")]
+    private static partial void LogHostTamperDetected(
+        ILogger logger,
+        string sandboxId,
+        string computeSystemId,
+        string signalCode,
+        string detail);
+
+    [LoggerMessage(
+        EventId = 2052,
+        Level = LogLevel.Warning,
+        Message = "Forensic hold activated for sandbox {SandboxId} ('{SandboxName}'): {Reason}")]
+    private static partial void LogForensicHoldActivated(
+        ILogger logger,
+        string sandboxId,
+        string sandboxName,
+        string reason);
+
+    [LoggerMessage(
+        EventId = 2053,
+        Level = LogLevel.Warning,
+        Message = "Ignored untrusted ProcessTreeExited signal from sandbox {SandboxId} (agentHealth={AgentHealth}, forensicHold={ForensicHold}).")]
+    private static partial void LogUntrustedProcessTreeExitIgnored(
+        ILogger logger,
+        string sandboxId,
+        GuestAgentHealth agentHealth,
+        bool forensicHold);
+
+    [LoggerMessage(
+        EventId = 2054,
+        Level = LogLevel.Debug,
+        Message = "Telemetry push stream disconnected for sandbox {SandboxId} (attempt={Attempt}); reconnecting: {Reason}")]
+    private static partial void LogTelemetryStreamReconnect(
+        ILogger logger,
+        string sandboxId,
+        int attempt,
+        string reason);
+
+    [LoggerMessage(
+        EventId = 2055,
+        Level = LogLevel.Information,
+        Message = "Deployed stripped hook binary ({Architecture}, {ByteCount} bytes, sha256={Sha256}) into sandbox {SandboxId}.")]
+    private static partial void LogHookBinaryDeployed(
+        ILogger logger,
+        string sandboxId,
+        string architecture,
+        int byteCount,
+        string sha256);
+
+    [LoggerMessage(
+        EventId = 2056,
+        Level = LogLevel.Debug,
+        Message = "Skipped hook binary deployment ({Architecture}) for sandbox {SandboxId}: {Reason}")]
+    private static partial void LogHookBinaryDeploySkipped(
+        ILogger logger,
+        string sandboxId,
+        string architecture,
+        string reason);
+
+    [LoggerMessage(
+        EventId = 2057,
+        Level = LogLevel.Information,
+        Message = "Preserved forensic hold artifacts for sandbox {SandboxId} at '{HoldDirectory}'.")]
+    private static partial void LogForensicHoldPreserved(
+        ILogger logger,
+        string sandboxId,
+        string holdDirectory);
+
+    [LoggerMessage(
+        EventId = 2058,
+        Level = LogLevel.Information,
+        Message = "Captured emergency forensic saved-state (.vmrs) for sandbox {SandboxId} at '{VmrsPath}'.")]
+    private static partial void LogEmergencyVmrsCaptured(
+        ILogger logger,
+        string sandboxId,
+        string vmrsPath);
+
+    [LoggerMessage(
+        EventId = 2059,
+        Level = LogLevel.Warning,
+        Message = "Forensic hold step '{Step}' failed for sandbox {SandboxId}.")]
+    private static partial void LogForensicHoldOperationWarning(
+        ILogger logger,
+        string sandboxId,
+        string step,
+        Exception exception);
 }

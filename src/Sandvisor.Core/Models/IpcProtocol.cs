@@ -45,6 +45,9 @@ public static class SandvisorConstants
     public const string HevSocks5TunnelDownloadUrl = "https://github.com/heiher/hev-socks5-tunnel/releases/download/2.21.0/hev-socks5-tunnel-win-x64.zip";
     public const string HevSocks5TunnelZipExpectedSha256 = "cd29efd53b03948e234bf94cd111e11e3504156e6b1f8c5d575c15dfbbc5bf5e";
 
+    public const string HookX64DllFileName = "Sandvisor.Hook.x64.dll";
+    public const string HookX86DllFileName = "Sandvisor.Hook.x86.dll";
+
     public const string GuestVpnAdapterName = "Ethernet2";
     public const string GuestVpnIpv4Address = "10.253.0.2";
     public const string GuestVpnGatewayIpv4 = "10.253.0.1";
@@ -179,6 +182,8 @@ public static class GuestControlCommands
     public const string ScanInstalledSoftware = "ScanInstalledSoftware";
     public const string GuiCommand = "GuiCommand";
     public const string PrepareForSaveState = "PrepareForSaveState";
+    public const string TelemetryStream = "TelemetryStream";
+    public const string DeployHookBinaries = "DeployHookBinaries";
 }
 
 public static class ExecStreamFrameTypes
@@ -419,7 +424,8 @@ public sealed record LaunchSandboxRequest(
     IReadOnlyList<TargetDeliveryEntry>? TargetEntries = null,
     bool RestartForPlan9IfNeeded = false,
     string? OperationId = null,
-    string? GpuDeviceInterfacePathOverride = null);
+    string? GpuDeviceInterfacePathOverride = null,
+    bool? ApiHookingOverride = null);
 
 public sealed record BuildBaseImageRequest(
     string IsoPath,
@@ -558,7 +564,9 @@ public sealed record GuestControlRequest(
     GuestWinGetBootstrapRequest? WinGetBootstrap = null,
     GuestSoftwareOpRequest? SoftwareOp = null,
     GuestSoftwareScanRequest? SoftwareScan = null,
-    GuiCommandRequest? GuiCommand = null);
+    GuiCommandRequest? GuiCommand = null,
+    bool? EnableApiHooking = null,
+    string? HookArchitecture = null);
 
 public sealed record GuestControlResponse(
     string RequestId,
@@ -598,7 +606,9 @@ public sealed record GuestControlResponse(
     GuiCommandResponse? GuiResult = null,
     bool? HasInteractiveUserSession = null,
     bool? RdpListenerReady = null,
-    bool? InteractiveSessionDisconnected = null);
+    bool? InteractiveSessionDisconnected = null,
+    bool? SupportsTelemetryStream = null,
+    bool? SupportsApiHooking = null);
 
 public sealed record GuestSessionPrimeBootstrap(
     int WorkerProcessId,
@@ -650,6 +660,14 @@ public sealed record GuestSessionPrimeResult(
 [JsonSerializable(typeof(TelemetryFileEvent))]
 [JsonSerializable(typeof(TelemetryRegistryEvent))]
 [JsonSerializable(typeof(TelemetryNetworkEvent))]
+[JsonSerializable(typeof(TelemetryApiEvent))]
+[JsonSerializable(typeof(IReadOnlyList<TelemetryApiEvent>))]
+[JsonSerializable(typeof(TelemetrySecuritySignal))]
+[JsonSerializable(typeof(IReadOnlyList<TelemetrySecuritySignal>))]
+[JsonSerializable(typeof(TelemetryHealthMetric))]
+[JsonSerializable(typeof(IReadOnlyList<TelemetryHealthMetric>))]
+[JsonSerializable(typeof(TelemetryTrustLevel))]
+[JsonSerializable(typeof(TelemetrySignalSeverity))]
 [JsonSerializable(typeof(SandboxTelemetrySnapshot))]
 [JsonSerializable(typeof(TelemetrySummaryResponse))]
 [JsonSerializable(typeof(TelemetrySandboxOverviewItem))]

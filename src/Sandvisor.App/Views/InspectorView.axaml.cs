@@ -31,6 +31,7 @@ public sealed partial class InspectorView : UserControl
         FileTableHost.SizeChanged += (_, e) => AutoFitTable(InspectorTab.Files, e.NewSize.Width);
         RegistryTableHost.SizeChanged += (_, e) => AutoFitTable(InspectorTab.Registry, e.NewSize.Width);
         NetworkTableHost.SizeChanged += (_, e) => AutoFitTable(InspectorTab.Network, e.NewSize.Width);
+        ApiTableHost.SizeChanged += (_, e) => AutoFitTable(InspectorTab.Api, e.NewSize.Width);
 
         AddHandler(PointerPressedEvent, OnInspectorPointerPressed, RoutingStrategies.Tunnel);
     }
@@ -71,6 +72,7 @@ public sealed partial class InspectorView : UserControl
             AutoFitTable(InspectorTab.Files, FileTableHost.Bounds.Width);
             AutoFitTable(InspectorTab.Registry, RegistryTableHost.Bounds.Width);
             AutoFitTable(InspectorTab.Network, NetworkTableHost.Bounds.Width);
+            AutoFitTable(InspectorTab.Api, ApiTableHost.Bounds.Width);
         }
     }
 
@@ -229,6 +231,9 @@ public sealed partial class InspectorView : UserControl
             case "Network":
                 tab = InspectorTab.Network;
                 return true;
+            case "Api":
+                tab = InspectorTab.Api;
+                return true;
             default:
                 tab = default;
                 return false;
@@ -246,6 +251,7 @@ public sealed partial class InspectorView : UserControl
                 InspectorTab.Files => (FileBodyScrollViewer, FileItemsControl),
                 InspectorTab.Registry => (RegistryBodyScrollViewer, RegistryItemsControl),
                 InspectorTab.Network => (NetworkBodyScrollViewer, NetworkItemsControl),
+                InspectorTab.Api => (ApiBodyScrollViewer, ApiItemsControl),
                 _ => (null, null),
             };
 
@@ -374,6 +380,20 @@ public sealed partial class InspectorView : UserControl
             && DataContext is InspectorViewModel vm)
         {
             vm.SelectNetworkRowCommand.Execute(row);
+        }
+    }
+
+    private void OnApiRowPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+        {
+            return;
+        }
+
+        if (sender is Border { DataContext: InspectorApiRow row }
+            && DataContext is InspectorViewModel vm)
+        {
+            vm.SelectApiRowCommand.Execute(row);
         }
     }
 }

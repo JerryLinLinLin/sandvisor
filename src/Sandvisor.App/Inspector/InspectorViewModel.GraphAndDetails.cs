@@ -98,6 +98,29 @@ public sealed partial class InspectorViewModel
                     string.Equals(proc.CreationMethod, "Wmi", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(proc.CreationMethod, "ScheduledTask", StringComparison.OrdinalIgnoreCase);
 
+                IReadOnlyList<TelemetrySecuritySignal> procSignals = GetSignalsForProcess(proc);
+                int alertSignalCount = 0;
+                bool hasDangerSignal = false;
+                bool hasWarnSignal = false;
+                for (int s = 0; s < procSignals.Count; s++)
+                {
+                    InspectorSignalTaxonomy.SignalPresentation pres = InspectorSignalTaxonomy.ClassifySignal(procSignals[s]);
+                    if (pres.IsInformational || string.IsNullOrWhiteSpace(pres.Label))
+                    {
+                        continue;
+                    }
+
+                    alertSignalCount++;
+                    if (pres.IsDanger)
+                    {
+                        hasDangerSignal = true;
+                    }
+                    else if (pres.IsWarn)
+                    {
+                        hasWarnSignal = true;
+                    }
+                }
+
                 int nodeSeed = proc.ProcessStartKey != 0
                     ? HashCode.Combine(proc.ProcessId, proc.ProcessStartKey)
                     : HashCode.Combine(proc.ProcessId, proc.StartedAtUtc.UtcTicks);
@@ -108,8 +131,9 @@ public sealed partial class InspectorViewModel
                     label: proc.ImageName,
                     subLabel: $"PID {proc.ProcessId}",
                     isRoot: proc.IsTrackedRoot,
-                    isWarning: isWarnCreation,
-                    isDanger: isSuspiciousCreation,
+                    isWarning: isWarnCreation || (!hasDangerSignal && hasWarnSignal),
+                    isDanger: isSuspiciousCreation || hasDangerSignal,
+                    signalCount: alertSignalCount,
                     payload: proc,
                     seed: nodeSeed));
             }
@@ -139,10 +163,14 @@ public sealed partial class InspectorViewModel
 
                 if (parentNodeId is not null && !string.Equals(parentNodeId, childNodeId, StringComparison.Ordinal))
                 {
+                    bool isInjectedEdge = string.Equals(proc.CreationMethod, "RemoteThread", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(proc.CreationMethod, "PpidSpoofed", StringComparison.OrdinalIgnoreCase);
                     edges.Add(new BehaviorGraphEdge
                     {
                         SourceId = parentNodeId,
                         TargetId = childNodeId,
+                        IsDanger = isInjectedEdge,
+                        IsDashed = isInjectedEdge,
                     });
                 }
             }
@@ -334,6 +362,45 @@ public sealed partial class InspectorViewModel
             monoSb.Append(proc.CommandLine);
         }
 
+        IReadOnlyList<TelemetrySecuritySignal> rawSignals = GetSignalsForProcess(proc);
+        List<InspectorDetailSignalItem> signalItems = [];
+        bool hasDangerSignal = false;
+        bool hasWarnSignal = false;
+        for (int i = 0; i < rawSignals.Count; i++)
+        {
+            TelemetrySecuritySignal sig = rawSignals[i];
+            InspectorSignalTaxonomy.SignalPresentation pres = InspectorSignalTaxonomy.ClassifySignal(sig);
+            if (pres.IsInformational || string.IsNullOrWhiteSpace(pres.Label))
+            {
+                continue;
+            }
+
+            if (pres.IsDanger)
+            {
+                hasDangerSignal = true;
+            }
+            else if (pres.IsWarn)
+            {
+                hasWarnSignal = true;
+            }
+
+            signalItems.Add(new InspectorDetailSignalItem(
+                sig,
+                pres.Label,
+                pres.AttackId,
+                sig.Summary,
+                pres.IsDanger,
+                pres.IsWarn));
+        }
+
+        StatusIconState processIconState = hasDangerSignal
+            ? StatusIconState.Error
+            : hasWarnSignal
+                ? StatusIconState.Warning
+                : proc.IsAlive
+                    ? StatusIconState.Active
+                    : StatusIconState.Neutral;
+
         SelectedGraphNodeId = setGraphSelection ? key : null;
         SelectedDetail = new InspectorDetailViewModel
         {
@@ -342,14 +409,18 @@ public sealed partial class InspectorViewModel
             HeaderTitle = Loc.Instance.InspectorDetailProcessTitle,
             Title = proc.ImageName,
             HeaderIcon = IconKind.Activity,
-            IconState = proc.IsAlive ? StatusIconState.Active : StatusIconState.Neutral,
+            IconState = processIconState,
             Metadata = fields,
+            Signals = signalItems,
             MonospaceLabel = string.IsNullOrWhiteSpace(proc.CommandLine)
                 ? Loc.Instance.InspectorDetailImagePathLabel
                 : Loc.Instance.InspectorDetailCommandLineLabel,
             MonospaceText = monoSb.ToString().Trim(),
             CanDumpMemory = proc.IsAlive && IsSelectedRunning,
+            CanViewProcessApiCalls = proc.ProcessId > 0,
+            CanLocateProcessInGraph = !setGraphSelection && proc.ProcessId > 0,
             TargetProcessId = proc.ProcessId,
+            TargetProcessStartKey = proc.ProcessStartKey,
             TargetProcessName = proc.ImageName,
         };
 
@@ -434,6 +505,9 @@ public sealed partial class InspectorViewModel
             MonospaceText = monoSb.ToString(),
             CanExtractArtifact = artifact.CanExtract,
             TargetGuestPath = artifact.NormalizedPath,
+            CanLocateTriggeringApi = artifact.Source == TelemetrySource.UserApiHook && artifact.ProcessId > 0,
+            TargetProcessId = artifact.ProcessId > 0 ? artifact.ProcessId : null,
+            TargetProcessName = artifact.ProcessName,
         };
 
         UpdateRowSelectionFlags();
@@ -613,6 +687,122 @@ public sealed partial class InspectorViewModel
         UpdateRowSelectionFlags();
     }
 
+    private void OpenApiDetail(TelemetryApiEvent api)
+    {
+        string key = $"api:{api.Sequence}";
+        _selectedDetailSourceRecord = api;
+
+        List<InspectorDetailField> fields =
+        [
+            new(Loc.Instance.InspectorColTime, api.TimestampUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture), IsMonospace: true),
+            new(Loc.Instance.InspectorColSourceProcess, FormatSourceProcess(api.ProcessName, api.ProcessId, api.Source)),
+        ];
+
+        string? apiProcessPath = ResolveProcessImagePath(api.ProcessId);
+        if (!string.IsNullOrWhiteSpace(apiProcessPath))
+        {
+            fields.Add(new(Loc.Instance.InspectorDetailProcessPathLabel, apiProcessPath, IsMonospace: true));
+        }
+
+        fields.Add(new(
+            Loc.Instance.InspectorDetailThreadIdLabel,
+            api.ThreadId > 0 ? api.ThreadId.ToString(CultureInfo.InvariantCulture) : "—",
+            IsMonospace: true));
+        fields.Add(new(Loc.Instance.InspectorColApiCategory, InspectorSignalTaxonomy.FormatCategoryLabel(api.Category, api.ModuleName)));
+        fields.Add(new(Loc.Instance.InspectorColApiName, api.ApiName, IsMonospace: true));
+        fields.Add(new(
+            Loc.Instance.InspectorDetailModuleLabel,
+            string.IsNullOrWhiteSpace(api.ModuleName) ? "—" : api.ModuleName,
+            IsMonospace: !string.IsNullOrWhiteSpace(api.ModuleName)));
+        fields.Add(new(
+            Loc.Instance.InspectorDetailCallerLabel,
+            string.IsNullOrWhiteSpace(api.CallerModule) ? "—" : api.CallerModule,
+            IsMonospace: !string.IsNullOrWhiteSpace(api.CallerModule)));
+        fields.Add(new(
+            Loc.Instance.InspectorDetailCallerTierLabel,
+            FormatCallerTrustTier(api.CallerTrustTier)));
+        fields.Add(new(
+            Loc.Instance.InspectorColApiResult,
+            FormatApiReturnStatus(api.ReturnStatus),
+            IsMonospace: true));
+
+        InspectorSignalTaxonomy.ParsedApiArguments parsedArgs = InspectorSignalTaxonomy.ParseStructuredArguments(
+            api.ArgumentsSummary);
+
+        bool hasArgs = !string.IsNullOrWhiteSpace(api.ArgumentsSummary);
+        bool hasDetail = !string.IsNullOrWhiteSpace(api.Detail);
+        string? monoLabel = null;
+        string? monoText = null;
+        string? previewLabel = null;
+        string? previewText = null;
+
+        if (parsedArgs.Pairs.Count > 0 || !string.IsNullOrWhiteSpace(parsedArgs.PreviewText))
+        {
+            if (!string.IsNullOrWhiteSpace(parsedArgs.PreviewText))
+            {
+                previewLabel = Loc.Instance.InspectorDetailPreviewSection;
+                previewText = parsedArgs.PreviewText;
+            }
+
+            if (hasDetail)
+            {
+                monoLabel = Loc.Instance.InspectorDetailApiDetailLabel;
+                monoText = api.Detail;
+            }
+        }
+        else if (hasArgs && hasDetail)
+        {
+            monoLabel = Loc.Instance.InspectorDetailApiArgsAndDetailLabel;
+            monoText = $"{api.ArgumentsSummary}\n\n{api.Detail}";
+        }
+        else if (hasArgs)
+        {
+            monoLabel = Loc.Instance.InspectorColApiArguments;
+            monoText = api.ArgumentsSummary;
+        }
+        else if (hasDetail)
+        {
+            monoLabel = Loc.Instance.InspectorDetailApiDetailLabel;
+            monoText = api.Detail;
+        }
+
+        string title = string.IsNullOrWhiteSpace(api.ModuleName)
+            ? api.ApiName
+            : $"{api.ModuleName}!{api.ApiName}";
+
+        StatusIconState iconState = InspectorSignalTaxonomy.IsCriticalApiEvent(api)
+            ? StatusIconState.Error
+            : api.CallerTrustTier >= 2
+                ? StatusIconState.Warning
+                : IsApiFailedReturnStatus(api.ReturnStatus)
+                    ? StatusIconState.Error
+                    : StatusIconState.Neutral;
+
+        SelectedGraphNodeId = null;
+        SelectedDetail = new InspectorDetailViewModel
+        {
+            Kind = BehaviorGraphNodeKind.Api,
+            ItemKey = key,
+            HeaderTitle = Loc.Instance.InspectorDetailApiTitle,
+            Title = title,
+            HeaderIcon = IconKind.Code,
+            IconState = iconState,
+            Metadata = fields,
+            ParsedArguments = parsedArgs.Pairs,
+            PreviewLabel = previewLabel,
+            PreviewText = previewText,
+            MonospaceLabel = monoLabel,
+            MonospaceText = monoText,
+            CanLocateProcessInTree = api.ProcessId > 0,
+            CanLocateProcessInGraph = api.ProcessId > 0,
+            TargetProcessId = api.ProcessId > 0 ? api.ProcessId : null,
+            TargetProcessStartKey = api.ProcessStartKey,
+            TargetProcessName = api.ProcessName,
+        };
+
+        UpdateRowSelectionFlags();
+    }
+
     private void RebuildSelectedDetailIfOpen()
     {
         if (SelectedDetail is null || _selectedDetailSourceRecord is null)
@@ -641,6 +831,10 @@ public sealed partial class InspectorViewModel
 
             case TelemetryNetworkEvent net:
                 OpenNetworkDetail(net, setGraphSelection: isGraph);
+                break;
+
+            case TelemetryApiEvent api:
+                OpenApiDetail(api);
                 break;
         }
     }
@@ -672,6 +866,36 @@ public sealed partial class InspectorViewModel
         {
             PagedNetwork[i].IsSelected = string.Equals($"net:{PagedNetwork[i].Sequence}", key, StringComparison.Ordinal);
         }
+
+        for (int i = 0; i < PagedApiEvents.Count; i++)
+        {
+            PagedApiEvents[i].IsSelected = string.Equals($"api:{PagedApiEvents[i].Sequence}", key, StringComparison.Ordinal);
+        }
+    }
+
+    internal IReadOnlyList<TelemetrySecuritySignal> GetSignalsForProcess(TelemetryProcessRecord proc)
+    {
+        IReadOnlyList<TelemetrySecuritySignal>? allSignals = _summary?.SecuritySignals;
+        if (allSignals is null || allSignals.Count == 0)
+        {
+            return [];
+        }
+
+        List<TelemetrySecuritySignal>? matched = null;
+        for (int i = 0; i < allSignals.Count; i++)
+        {
+            TelemetrySecuritySignal sig = allSignals[i];
+            bool match = (proc.ProcessStartKey != 0 && sig.ProcessStartKey != 0)
+                ? sig.ProcessStartKey == proc.ProcessStartKey
+                : (proc.ProcessId > 0 && sig.ProcessId == proc.ProcessId);
+            if (match)
+            {
+                matched ??= [];
+                matched.Add(sig);
+            }
+        }
+
+        return matched ?? (IReadOnlyList<TelemetrySecuritySignal>)[];
     }
 
     private static BehaviorGraphNode CreateGraphNode(
@@ -683,7 +907,8 @@ public sealed partial class InspectorViewModel
         bool isWarning,
         bool isDanger,
         object payload,
-        int seed)
+        int seed,
+        int signalCount = 0)
     {
         int s = Math.Abs(seed == 0 ? 17 : seed);
         return new BehaviorGraphNode
@@ -695,6 +920,7 @@ public sealed partial class InspectorViewModel
             IsRoot = isRoot,
             IsWarning = isWarning,
             IsDanger = isDanger,
+            SignalCount = signalCount,
             Payload = payload,
             FloatPhaseX = (s % 628) / 100.0,
             FloatPhaseY = ((s * 7) % 628) / 100.0,

@@ -1120,6 +1120,70 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string AgentSkillToastTitle => GetApp("AgentSkill.ToastTitle");
     public string AgentSkillInvalidProjectDirTitle => GetApp("AgentSkill.InvalidProjectDirTitle");
 
+    public string InspectorTabApi => GetApp("Inspector.TabApi");
+    public string InspectorColApiCategory => GetApp("Inspector.ColApiCategory");
+    public string InspectorColApiName => GetApp("Inspector.ColApiName");
+    public string InspectorColApiArguments => GetApp("Inspector.ColApiArguments");
+    public string InspectorColApiResult => GetApp("Inspector.ColApiResult");
+    public string InspectorDetailApiTitle => GetApp("Inspector.DetailApiTitle");
+    public string InspectorDetailThreadIdLabel => GetApp("Inspector.DetailThreadIdLabel");
+    public string InspectorDetailModuleLabel => GetApp("Inspector.DetailModuleLabel");
+    public string InspectorDetailCallerLabel => GetApp("Inspector.DetailCallerLabel");
+    public string InspectorDetailCallerTierLabel => GetApp("Inspector.DetailCallerTierLabel");
+    public string InspectorDetailApiDetailLabel => GetApp("Inspector.DetailApiDetailLabel");
+    public string InspectorDetailApiArgsAndDetailLabel => GetApp("Inspector.DetailApiArgsAndDetailLabel");
+    public string InspectorApiCatProcess => GetApp("Inspector.ApiCatProcess");
+    public string InspectorApiCatFile => GetApp("Inspector.ApiCatFile");
+    public string InspectorApiCatRegistry => GetApp("Inspector.ApiCatRegistry");
+    public string InspectorApiCatMemory => GetApp("Inspector.ApiCatMemory");
+    public string InspectorApiCatNetwork => GetApp("Inspector.ApiCatNetwork");
+    public string InspectorApiCatScript => GetApp("Inspector.ApiCatScript");
+    public string InspectorApiCallerTierSystem => GetApp("Inspector.ApiCallerTierSystem");
+    public string InspectorApiCallerTierApp => GetApp("Inspector.ApiCallerTierApp");
+    public string InspectorApiCallerTierUnbacked => GetApp("Inspector.ApiCallerTierUnbacked");
+    public string InspectorFilterSourceApiHook => GetApp("Inspector.FilterSourceApiHook");
+    public string InspectorApiPresetProcessMemory => GetApp("Inspector.ApiPresetProcessMemory");
+    public string InspectorApiPresetUnbackedCaller => GetApp("Inspector.ApiPresetUnbackedCaller");
+
+    public string SettingsEnableApiHookingLabel => GetApp("Settings.EnableApiHookingLabel");
+    public string TipSettingsApiHooking => GetApp("Tip.SettingsApiHooking");
+    public string TipSettingsApiHookingRequiresMonitoring => GetApp("Tip.SettingsApiHookingRequiresMonitoring");
+    public string SandboxesApiHookingLabel => GetApp("Sandboxes.ApiHookingLabel");
+    public string TipSandboxesApiHooking => GetApp("Sandboxes.TipApiHooking");
+    public string SandboxesApiHookingRequiresMonitoringTooltip => GetApp("Sandboxes.ApiHookingRequiresMonitoringTooltip");
+    public string SandboxesLiveChangeApiHooking => GetApp("Sandboxes.LiveChangeApiHooking");
+
+    public string InspectorApiCatCrypto => GetApp("Inspector.ApiCatCrypto");
+    public string InspectorApiCatSystem => GetApp("Inspector.ApiCatSystem");
+    public string InspectorApiFlaggedFilter => GetApp("Inspector.ApiFlaggedFilter");
+    public string InspectorSignalDirectSyscall => GetApp("Inspector.SignalDirectSyscall");
+    public string InspectorSignalInjection => GetApp("Inspector.SignalInjection");
+    public string InspectorSignalProcessTampering => GetApp("Inspector.SignalProcessTampering");
+    public string InspectorSignalTampering => GetApp("Inspector.SignalTampering");
+    public string InspectorSignalCredentialAccess => GetApp("Inspector.SignalCredentialAccess");
+    public string InspectorSignalRansomware => GetApp("Inspector.SignalRansomware");
+    public string InspectorSignalUnpack => GetApp("Inspector.SignalUnpack");
+    public string InspectorSignalInMemoryDotNet => GetApp("Inspector.SignalInMemoryDotNet");
+    public string InspectorSignalAntiAnalysis => GetApp("Inspector.SignalAntiAnalysis");
+    public string InspectorSignalCollection => GetApp("Inspector.SignalCollection");
+    public string InspectorSignalPersistence => GetApp("Inspector.SignalPersistence");
+    public string InspectorSignalCertificate => GetApp("Inspector.SignalCertificate");
+
+    public string InspectorDetailSignalsSection => GetApp("Inspector.DetailSignalsSection");
+    public string InspectorDetailParsedArgsSection => GetApp("Inspector.DetailParsedArgsSection");
+    public string InspectorDetailPreviewSection => GetApp("Inspector.DetailPreviewSection");
+    public string InspectorDetailViewProcessApis => GetApp("Inspector.DetailViewProcessApis");
+    public string InspectorDetailLocateInProcessTree => GetApp("Inspector.DetailLocateInProcessTree");
+    public string InspectorDetailLocateInGraph => GetApp("Inspector.DetailLocateInGraph");
+    public string InspectorDetailLocateTriggeringApi => GetApp("Inspector.DetailLocateTriggeringApi");
+    public string InspectorArtifactMemoryCaptureBadge => GetApp("Inspector.ArtifactMemoryCaptureBadge");
+    public string InspectorFilterSourceMemoryCapture => GetApp("Inspector.FilterSourceMemoryCapture");
+    public string InspectorProcessFilterWithSignals => GetApp("Inspector.ProcessFilterWithSignals");
+
+    public string AgentTamperedShort => GetApp("Agent.TamperedShort");
+    public string AgentInspectorTamperedBanner => GetApp("Agent.InspectorTamperedBanner");
+    public string AgentInspectorViewTamperEvents => GetApp("Agent.InspectorViewTamperEvents");
+
     public static bool HasAppKey(string? key) => AppStrings.HasKey(key);
 
     public static string GetApp(string key) => AppStrings.Get(key);

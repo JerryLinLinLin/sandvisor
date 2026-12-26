@@ -253,6 +253,10 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             logger: _logger,
             isEffectiveAdmin: c => _adminLeases.IsEffectiveAdmin(c, touchLease: false));
         _runtimeCoordinator.AttachTelemetryPoller(_telemetryCoordinator.PollRunningSessionAsync);
+        _runtimeCoordinator.AttachTelemetryStreamRunner(_telemetryCoordinator.RunTelemetryStreamSessionAsync);
+        _runtimeCoordinator.AttachHostTelemetrySinks(
+            _telemetryCoordinator.RecordHostNetworkEvent,
+            _telemetryCoordinator.RecordHostSecuritySignal);
         _runtimeCoordinator.AttachTelemetryCleanup(_telemetryCoordinator.DeleteSandboxTelemetry);
         _runtimeCoordinator.AttachTelemetrySessionLifecycleHooks(
             _telemetryCoordinator.MarkSandboxStopped,
@@ -334,6 +338,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         _onDebugLogLevelChanged?.Invoke(isDebug);
         _runtimeCoordinator.SetDebugLoggingEnabled(isDebug);
         _runtimeCoordinator.SetDefaultBehaviorMonitoringEnabled(state.Settings.EnableBehaviorMonitoring);
+        _runtimeCoordinator.SetDefaultApiHookingEnabled(
+            state.Settings.EnableBehaviorMonitoring && state.Settings.EnableApiHooking);
         _telemetryCoordinator.SetMaxTelemetryStorageMb(state.Settings.MaxTelemetryStorageMb);
 
         // Expire any stale boot-session reboot marker left over from a previous OS boot before evaluating prerequisites.
@@ -369,6 +375,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 _configStore,
                 _logger,
                 cancellationToken).ConfigureAwait(false);
+
+            _ = _hcnNetworkManager.TryStartWfpNetEventAudit(_runtimeCoordinator.OnHostWfpBlockedPacket);
 
             InitializeSystemPowerMonitor();
 
@@ -726,6 +734,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         }
 
         await _orchestratorCts.CancelAsync().ConfigureAwait(false);
+        _hcnNetworkManager.StopWfpNetEventAudit();
         DisposeSystemPowerMonitor();
         await _remediationService.DisposeAsync().ConfigureAwait(false);
         await _provisioningService.DisposeAsync().ConfigureAwait(false);
@@ -1399,6 +1408,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         _onDebugLogLevelChanged?.Invoke(isDebug);
         _runtimeCoordinator.SetDebugLoggingEnabled(isDebug);
         _runtimeCoordinator.SetDefaultBehaviorMonitoringEnabled(updated.EnableBehaviorMonitoring);
+        _runtimeCoordinator.SetDefaultApiHookingEnabled(
+            updated.EnableBehaviorMonitoring && updated.EnableApiHooking);
         _telemetryCoordinator.SetMaxTelemetryStorageMb(updated.MaxTelemetryStorageMb);
         _activityLog.SetMaxStorageMb(updated.MaxActivityStorageMb);
         await _runtimeCoordinator.SyncRunningSessionsDebugLoggingAsync(isDebug, cancellationToken).ConfigureAwait(false);
@@ -1675,6 +1686,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"DefaultGpuMode: {state.Settings.DefaultGpuMode}"));
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"DefaultDropLocation: {state.Settings.DefaultDropLocation}"));
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"EnableBehaviorMonitoring: {state.Settings.EnableBehaviorMonitoring}"));
+        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"EnableApiHooking: {state.Settings.EnableApiHooking}"));
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"MaxTelemetryStorageMb: {state.Settings.MaxTelemetryStorageMb}"));
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"MaxActivityStorageMb: {state.Settings.MaxActivityStorageMb}"));
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"ModernContextMenuInstalled: {state.Settings.ModernContextMenuInstalled}"));
@@ -2257,6 +2269,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             || current.MaxTelemetryStorageMb != incoming.MaxTelemetryStorageMb
             || current.MaxActivityStorageMb != incoming.MaxActivityStorageMb
             || current.EnableBehaviorMonitoring != incoming.EnableBehaviorMonitoring
+            || current.EnableApiHooking != incoming.EnableApiHooking
             || current.TemplateProcessorCount != incoming.TemplateProcessorCount
             || current.TemplateMemoryLimitMb != incoming.TemplateMemoryLimitMb
             || current.TemplateNetworkMode != incoming.TemplateNetworkMode
