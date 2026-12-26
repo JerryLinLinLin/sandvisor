@@ -33,7 +33,7 @@ internal static class TrayBridgeCommands
     public const string RemoveNotification = "RemoveNotification";
     public const string SaveUiWindowState = "SaveUiWindowState";
     public const string SyncPreferences = "SyncPreferences";
-    public const string GetSavedUiWindowState = "GetSavedUiWindowState";
+    public const string GetStartupSnapshot = "GetStartupSnapshot";
     public const string GetUpdateStatus = "GetUpdateStatus";
     public const string CheckForUpdates = "CheckForUpdates";
     public const string DownloadUpdate = "DownloadUpdate";
@@ -62,6 +62,24 @@ public sealed record TrayUiWindowState(
     int? PositionY,
     bool IsMaximized,
     string? ActiveSection);
+
+public sealed record TrayUiStartupSnapshot(
+    TrayUiWindowState? WindowState = null,
+    string? UiTheme = null,
+    string? UiLanguage = null,
+    bool? EnableSidebarMica = null,
+    bool? EnableAnimations = null,
+    Dictionary<string, int>? TrackedWindowCounts = null,
+    Dictionary<string, int>? WorkerProcessIdsBySandbox = null,
+    long? WorkerProcessIdsVersion = null,
+    UpdateStateSnapshot? UpdateState = null,
+    bool HasServiceSnapshot = false,
+    bool ServiceConnected = false,
+    bool HostEnvironmentReady = true,
+    SandvisorStateDocument? CachedState = null,
+    IReadOnlyList<RunningSandboxInfo>? CachedRunningSandboxes = null,
+    WarmStandbyStatus? CachedStandbyStatus = null,
+    IReadOnlyList<HostGpuDeviceInfo>? CachedHostGpus = null);
 
 internal sealed record TrayBridgeRequest(
     string RequestId,
@@ -95,6 +113,8 @@ internal sealed record TrayBridgeRequest(
     bool? IsClosingToTray = null,
     string? UiTheme = null,
     string? UiLanguage = null,
+    bool? EnableSidebarMica = null,
+    bool? EnableAnimations = null,
     UpdateChannel? UpdateChannel = null,
     bool? AutoCheckUpdates = null,
     bool? AutoDownloadUpdates = null,
@@ -110,7 +130,7 @@ internal sealed record TrayBridgeResponse(
     Dictionary<string, int>? TrackedWindowCounts = null,
     Dictionary<string, int>? WorkerProcessIdsBySandbox = null,
     long? WorkerProcessIdsVersion = null,
-    TrayUiWindowState? WindowState = null,
+    TrayUiStartupSnapshot? StartupSnapshot = null,
     UpdateStateSnapshot? UpdateState = null,
     int? UpdateApplyStatus = null);
 
@@ -141,6 +161,12 @@ internal sealed record TrayBridgeEnvelope(
 [JsonSerializable(typeof(TrayBridgeResponse))]
 [JsonSerializable(typeof(TrayBridgeEvent))]
 [JsonSerializable(typeof(TrayUiWindowState))]
+[JsonSerializable(typeof(TrayUiStartupSnapshot))]
+[JsonSerializable(typeof(SandvisorStateDocument))]
+[JsonSerializable(typeof(WarmStandbyStatus))]
+[JsonSerializable(typeof(HostGpuDeviceInfo))]
+[JsonSerializable(typeof(IReadOnlyList<RunningSandboxInfo>))]
+[JsonSerializable(typeof(IReadOnlyList<HostGpuDeviceInfo>))]
 [JsonSerializable(typeof(UpdateStateSnapshot))]
 internal sealed partial class TrayBridgeJsonContext : JsonSerializerContext;
 
@@ -939,6 +965,34 @@ internal sealed class TrayBridgeRailController : IRailSessionController
         }
     }
 
+    public void ApplyInitialSnapshot(
+        Dictionary<string, int>? trackedWindowCounts,
+        Dictionary<string, int>? workerProcessIdsBySandbox,
+        long? workerProcessIdsVersion)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        if (trackedWindowCounts is not null)
+        {
+            // Merge snapshot entries without overwriting any newer live WindowCountChanged / SessionDisconnected events.
+            foreach (KeyValuePair<string, int> pair in trackedWindowCounts)
+            {
+                if (!_liveUpdatedSandboxIds.ContainsKey(pair.Key))
+                {
+                    _trackedWindowCounts.TryAdd(pair.Key, pair.Value);
+                }
+            }
+        }
+
+        if (workerProcessIdsBySandbox is not null)
+        {
+            ReplaceWorkerProcessIds(workerProcessIdsBySandbox, workerProcessIdsVersion);
+        }
+    }
+
     public async Task SyncInitialWindowCountsAsync(CancellationToken cancellationToken = default)
     {
         if (_disposed || !_bridge.IsConnected)
@@ -952,22 +1006,10 @@ internal sealed class TrayBridgeRailController : IRailSessionController
 
         if (resp.Success)
         {
-            if (resp.TrackedWindowCounts is not null)
-            {
-                // Merge snapshot entries without overwriting any newer live WindowCountChanged / SessionDisconnected events.
-                foreach (KeyValuePair<string, int> pair in resp.TrackedWindowCounts)
-                {
-                    if (!_liveUpdatedSandboxIds.ContainsKey(pair.Key))
-                    {
-                        _trackedWindowCounts.TryAdd(pair.Key, pair.Value);
-                    }
-                }
-            }
-
-            if (resp.WorkerProcessIdsBySandbox is not null)
-            {
-                ReplaceWorkerProcessIds(resp.WorkerProcessIdsBySandbox, resp.WorkerProcessIdsVersion);
-            }
+            ApplyInitialSnapshot(
+                resp.TrackedWindowCounts,
+                resp.WorkerProcessIdsBySandbox,
+                resp.WorkerProcessIdsVersion);
         }
     }
 

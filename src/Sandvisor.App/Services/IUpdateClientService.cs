@@ -47,6 +47,7 @@ internal sealed class TrayBridgeUpdateClientService : IUpdateClientService
     private readonly TrayHostBridgeClient _bridgeClient;
     private readonly Lock _lock = new();
     private UpdateStateSnapshot _currentSnapshot;
+    private bool _hasAuthoritativeSnapshot;
     private bool _disposed;
 
     public event Action<UpdateStateSnapshot>? StateChanged;
@@ -181,6 +182,7 @@ internal sealed class TrayBridgeUpdateClientService : IUpdateClientService
         UpdateStateSnapshot? updated = null;
         lock (_lock)
         {
+            _hasAuthoritativeSnapshot = true;
             if (_currentSnapshot.JustUpdatedFromVersion is not null)
             {
                 _currentSnapshot = _currentSnapshot with { JustUpdatedFromVersion = null };
@@ -197,6 +199,26 @@ internal sealed class TrayBridgeUpdateClientService : IUpdateClientService
                     new TrayBridgeRequest(Guid.NewGuid().ToString("N"), TrayBridgeCommands.ClearJustUpdatedFlag));
             }
         }
+    }
+
+    internal void TrySeedSnapshot(UpdateStateSnapshot? snapshot)
+    {
+        if (snapshot is null || _disposed)
+        {
+            return;
+        }
+
+        lock (_lock)
+        {
+            if (_hasAuthoritativeSnapshot)
+            {
+                return;
+            }
+
+            _currentSnapshot = snapshot;
+        }
+
+        StateChanged?.Invoke(snapshot);
     }
 
     public void Dispose()
@@ -230,6 +252,7 @@ internal sealed class TrayBridgeUpdateClientService : IUpdateClientService
     {
         lock (_lock)
         {
+            _hasAuthoritativeSnapshot = true;
             _currentSnapshot = snapshot;
         }
 

@@ -61,10 +61,13 @@ public sealed partial class MainWindow : Window
     private DispatcherTimer? _pollTimer;
     private CancellationTokenSource? _pageTransitionCts;
     private IDisposable? _licensesForegroundBinding;
-    private bool _initialized;
+    private Task? _preloadTask;
+    private Task? _postOpenInitTask;
+    private bool _hasCompletedInitialOpen;
+    private bool _postOpenInitialized;
     private bool _cleanedUp;
     private bool _isWindowDeactivated;
-    private bool _wasWindowVisibleToUser = true;
+    private bool _wasWindowVisibleToUser;
     private bool _isExitingToTrayHost;
     private bool _exitAbortedByReactivation;
 
@@ -126,7 +129,10 @@ public sealed partial class MainWindow : Window
 
     internal TimeSpan? CurrentPollingInterval => _pollTimer is { IsEnabled: true } ? _pollTimer.Interval : null;
 
-    internal void ApplySavedWindowState(TrayUiWindowState saved)
+    internal void ApplySavedWindowState(
+        TrayUiWindowState saved,
+        bool isPreShow = false,
+        bool suppressSectionRestore = false)
     {
         ArgumentNullException.ThrowIfNull(saved);
         if (_cleanedUp)
@@ -134,13 +140,13 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        if (saved.Width >= MinWidth && !double.IsNaN(saved.Width))
+        if (double.IsFinite(saved.Width) && saved.Width >= MinWidth)
         {
             _lastNormalWidth = saved.Width;
             Width = saved.Width;
         }
 
-        if (saved.Height >= MinHeight && !double.IsNaN(saved.Height))
+        if (double.IsFinite(saved.Height) && saved.Height >= MinHeight)
         {
             _lastNormalHeight = saved.Height;
             Height = saved.Height;
@@ -148,29 +154,43 @@ public sealed partial class MainWindow : Window
 
         if (saved.PositionX.HasValue && saved.PositionY.HasValue)
         {
-            var pt = new PixelPoint(saved.PositionX.Value, saved.PositionY.Value);
-            _lastNormalPosition = pt;
-            Position = pt;
+            if (IsSavedPositionVisibleOnAnyScreen(
+                saved.PositionX.Value,
+                saved.PositionY.Value,
+                _lastNormalWidth,
+                _lastNormalHeight))
+            {
+                var pt = new PixelPoint(saved.PositionX.Value, saved.PositionY.Value);
+                _lastNormalPosition = pt;
+                if (isPreShow)
+                {
+                    WindowStartupLocation = WindowStartupLocation.Manual;
+                }
+
+                Position = pt;
+            }
+            else if (isPreShow)
+            {
+                _lastNormalPosition = null;
+                WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            }
         }
+
+        _lastWindowStateBeforeHide = saved.IsMaximized
+            ? WindowState.Maximized
+            : WindowState.Normal;
 
         if (saved.IsMaximized)
         {
             WindowState = WindowState.Maximized;
         }
 
-        bool hasUpdateStartupNavigation = false;
-        for (int i = 0; i < _startupArgs.Count; i++)
+        if (suppressSectionRestore)
         {
-            if (string.Equals(_startupArgs[i], "--open-updates", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(_startupArgs[i], "--apply-update", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(_startupArgs[i], "--open-software-job", StringComparison.OrdinalIgnoreCase))
-            {
-                hasUpdateStartupNavigation = true;
-                break;
-            }
+            return;
         }
 
-        if (!hasUpdateStartupNavigation
+        if (!App.ContainsNavigationOverrideFlag(_startupArgs)
             && !string.IsNullOrWhiteSpace(saved.ActiveSection)
             && Enum.TryParse(saved.ActiveSection, ignoreCase: true, out NavigationSection parsedSection)
             && parsedSection != _viewModel.CurrentSection
@@ -180,14 +200,30 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    public async Task InitializeAsync()
+    internal Task PreloadStateAsync()
     {
-        if (_initialized)
+        return _preloadTask ??= PreloadStateCoreAsync();
+    }
+
+    public Task InitializeAsync()
+    {
+        return CompletePostOpenInitializationAsync();
+    }
+
+    internal Task WaitForStateReadyAsync()
+    {
+        _ = PreloadStateAsync();
+        return _stateReadyTcs.Task;
+    }
+
+    private async Task PreloadStateCoreAsync()
+    {
+        if (_cleanedUp)
         {
+            _stateReadyTcs.TrySetResult();
             return;
         }
 
-        _initialized = true;
         if (_startupArgs.Count > 0)
         {
             _viewModel.NotifyStartupActivationArgs(_startupArgs);
@@ -197,9 +233,30 @@ public sealed partial class MainWindow : Window
         {
             await _viewModel.RefreshStateAsync();
         }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Warning("Startup", "Initial state preload failed.", ex);
+        }
         finally
         {
             _stateReadyTcs.TrySetResult();
+        }
+    }
+
+    private Task CompletePostOpenInitializationAsync()
+    {
+        return _postOpenInitTask ??= CompletePostOpenInitializationCoreAsync();
+    }
+
+    private async Task CompletePostOpenInitializationCoreAsync()
+    {
+        await PreloadStateAsync();
+        if (_cleanedUp)
+        {
+            return;
         }
 
         if (_startupArgs.Count > 0)
@@ -207,20 +264,48 @@ public sealed partial class MainWindow : Window
             await _viewModel.HandleStartupArgumentsAsync(_startupArgs);
         }
 
+        _postOpenInitialized = true;
         if (_enableBackgroundPolling && !_cleanedUp)
         {
             UpdatePollingSchedule();
         }
     }
 
-    internal Task WaitForStateReadyAsync()
+    private bool IsSavedPositionVisibleOnAnyScreen(int posX, int posY, double widthDip, double heightDip)
     {
-        if (!_initialized)
+        IReadOnlyList<Avalonia.Platform.Screen>? screens = Screens?.All;
+        if (screens is null || screens.Count == 0)
         {
-            _ = InitializeAsync();
+            return false;
         }
 
-        return _stateReadyTcs.Task;
+        double safeWidth = double.IsFinite(widthDip) && widthDip > 0 ? widthDip : MinWidth;
+        double safeHeight = double.IsFinite(heightDip) && heightDip > 0 ? heightDip : MinHeight;
+
+        for (int i = 0; i < screens.Count; i++)
+        {
+            Avalonia.Platform.Screen screen = screens[i];
+            double scale = double.IsFinite(screen.Scaling) && screen.Scaling > 0 ? screen.Scaling : 1.0;
+            int pxWidth = Math.Max(1, (int)Math.Round(safeWidth * scale));
+            int pxHeight = Math.Max(1, (int)Math.Round(safeHeight * scale));
+            var candidate = new PixelRect(posX, posY, pxWidth, pxHeight);
+            PixelRect work = screen.WorkingArea;
+
+            int interLeft = Math.Max(candidate.X, work.X);
+            int interTop = Math.Max(candidate.Y, work.Y);
+            int interRight = Math.Min(candidate.Right, work.Right);
+            int interBottom = Math.Min(candidate.Bottom, work.Bottom);
+
+            if (interRight - interLeft >= 100
+                && interBottom - interTop >= 48
+                && candidate.Y >= work.Y - 16
+                && candidate.Y <= work.Bottom - 48)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public void RestoreFromTray()
@@ -267,7 +352,7 @@ public sealed partial class MainWindow : Window
         }
 
         BringToForeground();
-        if (_initialized && !_cleanedUp)
+        if (_hasCompletedInitialOpen && !_cleanedUp)
         {
             _ = RefreshStateSafeAsync();
         }
@@ -348,8 +433,10 @@ public sealed partial class MainWindow : Window
 
     private async void OnWindowOpened(object? sender, EventArgs e)
     {
+        _hasCompletedInitialOpen = true;
+        _wasWindowVisibleToUser = IsWindowVisibleToUser();
         RecordNormalBoundsIfApplicable();
-        await InitializeAsync();
+        await CompletePostOpenInitializationAsync();
     }
 
     private void OnWindowClosing(object? sender, WindowClosingEventArgs e)
@@ -472,17 +559,22 @@ public sealed partial class MainWindow : Window
         }
 
         bool isVisibleNow = IsWindowVisibleToUser();
-        bool becameVisible = !_wasWindowVisibleToUser && isVisibleNow;
-        _wasWindowVisibleToUser = isVisibleNow;
-
         if (isVisibleNow && WindowState is WindowState.Normal or WindowState.Maximized)
         {
             _lastWindowStateBeforeHide = WindowState;
         }
 
+        if (!_hasCompletedInitialOpen)
+        {
+            return;
+        }
+
+        bool becameVisible = !_wasWindowVisibleToUser && isVisibleNow;
+        _wasWindowVisibleToUser = isVisibleNow;
+
         UpdatePollingSchedule();
 
-        if (becameVisible && _initialized && !_cleanedUp)
+        if (becameVisible && _postOpenInitialized && !_cleanedUp)
         {
             _ = RefreshStateSafeAsync();
         }
@@ -495,7 +587,7 @@ public sealed partial class MainWindow : Window
 
     internal void UpdatePollingSchedule()
     {
-        if (!_enableBackgroundPolling || !_initialized || _cleanedUp)
+        if (!_enableBackgroundPolling || !_postOpenInitialized || _cleanedUp)
         {
             return;
         }
