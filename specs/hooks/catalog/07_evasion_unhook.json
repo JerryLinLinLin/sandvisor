@@ -384,6 +384,17 @@
       ]
     },
     {
+      "id": "0x0824",
+      "symbol": "RtlSetEnvironmentVar",
+      "api_name": "RtlSetEnvironmentVar",
+      "module": "ntdll.dll",
+      "category": "AntiEvasion",
+      "params": [
+        { "slot": 0, "label": "name", "wire_type": "Utf8" },
+        { "slot": 1, "label": "value", "wire_type": "Utf8" }
+      ]
+    },
+    {
       "id": "0x0901",
       "symbol": "UnhookAttempt",
       "api_name": "UnhookAttempt",

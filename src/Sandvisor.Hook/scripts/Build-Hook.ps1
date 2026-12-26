@@ -343,6 +343,29 @@ $disasmCmdLine
             throw "[$Arch PE Gate FAIL] Release DLL size ($sizeBytes bytes) exceeds ceiling ($maxBytes bytes)."
         }
 
+        if ($Arch -eq "x86") {
+            # 6. Tier-1 x86 .gfids gate: 4-slot CoreCLR __thiscall MASM thunks MUST appear in
+            #    Guard CF Function Table so CFG-enabled WoW64 coreclr.dll accepts atomic vtable[0] CAS.
+            foreach ($thunkName in @(
+                "_SvClrCompileMethodThiscallSlot0X86",
+                "_SvClrCompileMethodThiscallSlot1X86",
+                "_SvClrCompileMethodThiscallSlot2X86",
+                "_SvClrCompileMethodThiscallSlot3X86"
+            )) {
+                $thunkMatch = [regex]::Match(
+                    $mapText,
+                    "(?m)^\s*0001:[0-9A-Fa-f]+\s+$([regex]::Escape($thunkName))\s+([0-9A-Fa-f]{8,16})\b"
+                )
+                if (-not $thunkMatch.Success) {
+                    throw "[$Arch PE Gate FAIL] $thunkName not found in Release MAP file."
+                }
+                $thunkVa = [System.Convert]::ToUInt64($thunkMatch.Groups[1].Value, 16)
+                if (-not $gfidsSet.Contains($thunkVa)) {
+                    throw ("[$Arch PE Gate FAIL] {0} (VA=0x{1:X8}) is missing from Guard CF Function Table (.gfids)." -f $thunkName, $thunkVa)
+                }
+            }
+        }
+
         if ($Arch -eq "x64") {
             # 6. Tier-1 .gfids gate: SvInstrumentationCallbackStub MUST appear in Guard CF Function Table
             #    so ntoskrnl!NtSetInformationProcess(40) accepts it on CFG-enforced processes.

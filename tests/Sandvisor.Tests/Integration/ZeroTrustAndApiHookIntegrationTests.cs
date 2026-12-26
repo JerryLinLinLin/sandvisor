@@ -922,8 +922,39 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         Assert.True(rawDotNetRes.Is64Bit);
         Assert.True(rawDotNetRes.IsDotNet);
         Assert.False(rawDotNetRes.WasUnmapped);
+        Assert.Null(rawDotNetRes.DotNetAssemblyName);
+        Assert.Null(rawDotNetRes.DotNetModuleName);
+        Assert.Null(rawDotNetRes.DotNetRuntimeVersion);
         int rawSecTable = 0x80 + 24 + 240;
         Assert.Equal(0x200u, BinaryPrimitives.ReadUInt32LittleEndian(rawDotNetRes.Bytes.AsSpan(rawSecTable + 20, 4)));
+
+        // 3a. Real compiled ECMA-335 assembly extracts exact AssemblyName, ModuleName, and RuntimeVersion.
+        byte[] realServicePe = File.ReadAllBytes(typeof(PeMemoryUnmapper).Assembly.Location);
+        PeUnmapResult realServiceRes = PeMemoryUnmapper.TryUnmap(realServicePe);
+        Assert.True(realServiceRes.IsPe);
+        Assert.True(realServiceRes.IsDotNet);
+        Assert.False(realServiceRes.WasUnmapped);
+        Assert.Equal("Sandvisor.Service", realServiceRes.DotNetAssemblyName);
+        Assert.Equal("Sandvisor.Service.dll", realServiceRes.DotNetModuleName);
+        Assert.False(string.IsNullOrWhiteSpace(realServiceRes.DotNetRuntimeVersion));
+        Assert.StartsWith("v", realServiceRes.DotNetRuntimeVersion, StringComparison.OrdinalIgnoreCase);
+
+        // 3a-ii. Large BCL assembly (>65,535 metadata rows, exercising 4-byte table & heap indices).
+        byte[] coreLibPe = File.ReadAllBytes(typeof(object).Assembly.Location);
+        PeUnmapResult coreLibRes = PeMemoryUnmapper.TryUnmap(coreLibPe);
+        Assert.True(coreLibRes.IsPe);
+        Assert.True(coreLibRes.IsDotNet);
+        Assert.Equal("System.Private.CoreLib", coreLibRes.DotNetAssemblyName);
+        Assert.Equal("System.Private.CoreLib.dll", coreLibRes.DotNetModuleName);
+        Assert.StartsWith("v", coreLibRes.DotNetRuntimeVersion, StringComparison.OrdinalIgnoreCase);
+
+        Assert.Equal("My_Evil_Loader", SandboxTelemetryCoordinator.SanitizeMemoryCaptureDotNetTag("My.Evil.Loader.dll"));
+        Assert.Equal("etc_passwd", SandboxTelemetryCoordinator.SanitizeMemoryCaptureDotNetTag("../../etc/passwd.exe"));
+        Assert.Equal("evil_stream", SandboxTelemetryCoordinator.SanitizeMemoryCaptureDotNetTag("evil:stream"));
+        Assert.Null(SandboxTelemetryCoordinator.SanitizeMemoryCaptureDotNetTag("...---___"));
+        string? truncatedTag = SandboxTelemetryCoordinator.SanitizeMemoryCaptureDotNetTag(new string('A', 48));
+        Assert.NotNull(truncatedTag);
+        Assert.Equal(32, truncatedTag.Length);
 
         // 3b. Signed / overlay already-file-aligned .NET PE with data.Length >= maxVaEnd (e.g., Authenticode
         //     certificate table or appended overlay) MUST ALSO be preserved intact without shifting sections!
@@ -1695,7 +1726,6 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
 
         string workspace = CreateTempWorkspace("SandvisorDotNetHookE2E");
         string stagingDir = Path.Combine(workspace, "hook-staging");
-        string memCapDir = Path.Combine(workspace, "inline-memcaptures");
         string runnerDir = Path.Combine(workspace, "dotnet-runner");
         Directory.CreateDirectory(runnerDir);
 
@@ -1748,7 +1778,7 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
             logger: null,
             hookStagingDirectory: stagingDir,
             localFallbackDirectory: null,
-            memoryCaptureDirectory: memCapDir);
+            memoryCaptureDirectory: null);
         _disposables.Add(hookManager);
 
         byte[] hookX64Bytes = await File.ReadAllBytesAsync(hookX64Src, ct);
@@ -1982,6 +2012,12 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
                 && dumpedBytes.AsSpan().IndexOf(utf16Marker) >= 0
                 && dumpedBytes.AsSpan().IndexOf(asciiTypeMarker) >= 0)
             {
+                Assert.Equal("SvInMemPayload", unmapped.DotNetAssemblyName);
+                Assert.Equal("SvInMemPayload", unmapped.DotNetModuleName);
+                Assert.False(string.IsNullOrWhiteSpace(unmapped.DotNetRuntimeVersion));
+                Assert.True(
+                    dumpedBytes.Length <= payloadPeBytes.Length + 0x200,
+                    $"[dotnet] Expected flat-file capture near {payloadPeBytes.Length} B (not inflated SizeOfImage), got {dumpedBytes.Length} B.");
                 verifiedRecoveredDotNetPe = true;
                 verifiedArtifactPath = candidatePath;
                 verifiedArtifactBytes = dumpedBytes.Length;
@@ -1992,6 +2028,10 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         Assert.True(
             verifiedRecoveredDotNetPe,
             $"[dotnet] None of {candidatePePaths.Count} captured artifact(s) contained a valid .NET PE with marker '{PayloadMarker}'.");
+        Assert.Contains(
+            hostIngested,
+            ing => string.Equals(ing.DotNetAssemblyName, "SvInMemPayload", StringComparison.Ordinal)
+                && Path.GetFileName(ing.HostFilePath).Contains("_SvInMemPayload_", StringComparison.Ordinal));
 
         TestContext.Current.TestOutputHelper?.WriteLine(
             $"[DOTNET E2E] signals=[{string.Join(", ", allSignals.OrderBy(s => s, StringComparer.Ordinal))}], ClrJitEvents={clrJitPage.TotalCount}, RecoveredDotNetPe='{Path.GetFileName(verifiedArtifactPath)}' ({verifiedArtifactBytes} B)");
@@ -2047,6 +2087,12 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
                 "DOTNET_EnableDiagnostics=0x00\0\0",
                 out string? hexEnvMatch));
         Assert.Equal("DOTNET_EnableDiagnostics=0x00", hexEnvMatch);
+
+        Assert.True(
+            KernelTelemetryCollector.TryFindDotNetEtwTamperInEnvironmentBlock(
+                "PATH=C:\\Windows\0DOTNET_ETWEnabled=0\0\0",
+                out string? dotNetEtwEnvMatch));
+        Assert.Equal("DOTNET_ETWEnabled=0", dotNetEtwEnvMatch);
 
         // 2. PowerShell [Environment]::SetEnvironmentVariable and quoted setx wired via InspectTierACommandLine.
         collector.InspectTierACommandLine(

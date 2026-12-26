@@ -16,11 +16,24 @@ enum {
   kSvCallerModuleMaxLen = 48u,
 };
 
+typedef enum SvClrEngineKind {
+  kSvClrEngineNone = 0u,
+  // CLR engine DLL under admin-protected \Windows\Microsoft.NET\, \Program Files\dotnet\,
+  // or \Program Files (x86)\dotnet\ (trusted for MEM_PRIVATE W^X & Syscall IC tracking).
+  kSvClrEngineTrustedPath = 1u,
+  // Self-contained coreclr.dll outside protected roots (trust_tier stays App; MEM_MAPPED only).
+  kSvClrEngineSelfContainedDll = 2u,
+  // .NET 6-10 singlefilehost.exe (trust_tier stays App; MEM_MAPPED W^X tracking only).
+  kSvClrEngineSingleFileHost = 3u,
+} SvClrEngineKind;
+
 typedef struct SvCallerInfo {
   uint32_t trust_tier;  // SvCallerTrustTier (0=System/UI, 1=App, 2=Unbacked)
   uint32_t caller_rva;  // Offset from image base (0 if unbacked)
-  uint16_t module_len;  // UTF-8 length of caller_module (<= 48)
-  uint16_t reserved;
+  uintptr_t module_base;
+  uint16_t module_len;    // UTF-8 length of caller_module (<= 48)
+  uint8_t clr_engine_kind;  // SvClrEngineKind (0=None, 1=TrustedPath, 2=SelfContainedDll, 3=SingleFile)
+  uint8_t reserved;
   char caller_module[kSvCallerModuleMaxLen];  // Short basename (e.g. "app.exe" or "<unbacked>")
 } SvCallerInfo;
 
