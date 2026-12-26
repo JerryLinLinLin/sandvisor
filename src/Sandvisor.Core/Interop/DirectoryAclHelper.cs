@@ -48,10 +48,10 @@ public static class DirectoryAclHelper
             s_privilegeScopeLock.Enter();
             try
             {
-                nint currentProcess = PipeSecurityNative.GetCurrentProcess();
-                bool tokenOpened = PipeSecurityNative.OpenProcessTokenRaw(
+                nint currentProcess = Kernel32.GetCurrentProcess();
+                bool tokenOpened = Advapi32.OpenProcessTokenRaw(
                     currentProcess,
-                    DirectoryAclNative.TokenAdjustPrivileges | PipeSecurityNative.TokenQuery,
+                    Advapi32.TokenAdjustPrivileges | Advapi32.TokenQuery,
                     out SafeKernelHandle tokenHandle);
 
                 if (!tokenOpened || tokenHandle.IsInvalid)
@@ -107,7 +107,7 @@ public static class DirectoryAclHelper
                         TOKEN_PRIVILEGES previous = _previousStates[i];
                         if (previous.PrivilegeCount > 0)
                         {
-                            _ = DirectoryAclNative.AdjustTokenPrivileges(
+                            _ = Advapi32.AdjustTokenPrivileges(
                                 _tokenHandle,
                                 disableAllPrivileges: false,
                                 in previous,
@@ -128,7 +128,7 @@ public static class DirectoryAclHelper
 
     internal static IDisposable AcquireOwnershipPrivilegeScope(bool isElevated)
     {
-        return isElevated && PipeSecurityHelper.IsCurrentProcessElevatedAdmin()
+        return isElevated && ProcessTokenHelper.IsCurrentProcessElevatedAdmin()
             ? new OwnershipPrivilegeScope()
             : NoOpDisposable.Instance;
     }
@@ -260,7 +260,7 @@ public static class DirectoryAclHelper
                 $"Directory '{fullPath}' is missing or is a reparse point.");
         }
 
-        if (PipeSecurityHelper.IsCurrentProcessElevatedAdmin() && !IsOwnedByAdminOrSystem(fullPath))
+        if (ProcessTokenHelper.IsCurrentProcessElevatedAdmin() && !IsOwnedByAdminOrSystem(fullPath))
         {
             throw new UnauthorizedAccessException(
                 $"Directory '{fullPath}' is not owned by SYSTEM or Administrators.");
@@ -276,7 +276,7 @@ public static class DirectoryAclHelper
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
 
         string fullPath = NormalizePathWithoutTrailingSeparator(Path.GetFullPath(path));
-        bool isElevated = PipeSecurityHelper.IsCurrentProcessElevatedAdmin();
+        bool isElevated = ProcessTokenHelper.IsCurrentProcessElevatedAdmin();
         bool canEnforceAcl = enforceWhenNonElevated || isElevated;
 
         if (!canEnforceAcl)
@@ -450,7 +450,7 @@ public static class DirectoryAclHelper
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(prefix);
 
-        bool isElevated = PipeSecurityHelper.IsCurrentProcessElevatedAdmin();
+        bool isElevated = ProcessTokenHelper.IsCurrentProcessElevatedAdmin();
         string baseDir = !string.IsNullOrWhiteSpace(baseTempDirectory)
             ? Path.GetFullPath(baseTempDirectory)
             : (isElevated
@@ -662,7 +662,7 @@ public static class DirectoryAclHelper
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
 
         string fullPath = NormalizePathWithoutTrailingSeparator(Path.GetFullPath(path));
-        bool isElevated = PipeSecurityHelper.IsCurrentProcessElevatedAdmin();
+        bool isElevated = ProcessTokenHelper.IsCurrentProcessElevatedAdmin();
         if (!isElevated)
         {
             if (requireProtectedAncestors)
@@ -801,7 +801,7 @@ public static class DirectoryAclHelper
                 $"Install directory '{fullPath}' cannot be a reparse point or symbolic link.");
         }
 
-        if (!PipeSecurityHelper.IsCurrentProcessElevatedAdmin()
+        if (!ProcessTokenHelper.IsCurrentProcessElevatedAdmin()
             || !Directory.Exists(fullPath))
         {
             return;
@@ -875,13 +875,13 @@ public static class DirectoryAclHelper
 
                 if ((attrs & FileAttributes.ReparsePoint) != 0)
                 {
-                    using SafeFileHandle handle = PipeSecurityNative.CreateFileW(
+                    using SafeFileHandle handle = Kernel32.CreateFileW(
                         normalized,
-                        PipeSecurityNative.FileReadAttributes,
-                        PipeSecurityNative.FileShareRead | PipeSecurityNative.FileShareWrite | PipeSecurityNative.FileShareDelete,
+                        Kernel32.FileReadAttributes,
+                        Kernel32.FileShareRead | Kernel32.FileShareWrite | Kernel32.FileShareDelete,
                         nint.Zero,
-                        PipeSecurityNative.OpenExisting,
-                        PipeSecurityNative.FileFlagBackupSemantics | DirectoryAclNative.FileFlagOpenReparsePoint,
+                        Kernel32.OpenExisting,
+                        Kernel32.FileFlagBackupSemantics | Kernel32.FileFlagOpenReparsePoint,
                         nint.Zero);
 
                     if (handle.IsInvalid)
@@ -891,9 +891,9 @@ public static class DirectoryAclHelper
                     }
 
                     FILE_ATTRIBUTE_TAG_INFO tagInfo = default;
-                    if (!PipeSecurityNative.GetFileInformationByHandleEx(
+                    if (!Kernel32.GetFileInformationByHandleEx(
                             handle,
-                            PipeSecurityNative.FileAttributeTagInfoClass,
+                            Kernel32.FileAttributeTagInfoClass,
                             &tagInfo,
                             (uint)sizeof(FILE_ATTRIBUTE_TAG_INFO)))
                     {
@@ -901,8 +901,8 @@ public static class DirectoryAclHelper
                             $"Ancestor directory '{normalized}' is a reparse point whose tag could not be verified.");
                     }
 
-                    if ((tagInfo.FileAttributes & PipeSecurityNative.FileAttributeReparsePoint) != 0
-                        && !PipeSecurityHelper.IsSafeNonRedirectingFilterReparseTag(tagInfo.ReparseTag))
+                    if ((tagInfo.FileAttributes & Kernel32.FileAttributeReparsePoint) != 0
+                        && !SafeHostFileAccess.IsSafeNonRedirectingFilterReparseTag(tagInfo.ReparseTag))
                     {
                         throw new UnauthorizedAccessException(
                             $"Ancestor directory '{normalized}' is a name-surrogate or unsupported reparse point (0x{tagInfo.ReparseTag:X8}).");
@@ -939,7 +939,7 @@ public static class DirectoryAclHelper
         out TOKEN_PRIVILEGES previousState)
     {
         previousState = default;
-        if (!DirectoryAclNative.LookupPrivilegeValueW(lpSystemName: null, privilegeName, out LUID luid))
+        if (!Advapi32.LookupPrivilegeValueW(lpSystemName: null, privilegeName, out LUID luid))
         {
             return false;
         }
@@ -950,13 +950,13 @@ public static class DirectoryAclHelper
             Privileges = new LUID_AND_ATTRIBUTES
             {
                 Luid = luid,
-                Attributes = DirectoryAclNative.SePrivilegeEnabled,
+                Attributes = Advapi32.SePrivilegeEnabled,
             },
         };
 
         TOKEN_PRIVILEGES previous = default;
         uint returnLength = 0;
-        if (!DirectoryAclNative.AdjustTokenPrivileges(
+        if (!Advapi32.AdjustTokenPrivileges(
                 tokenHandle,
                 disableAllPrivileges: false,
                 in privileges,
@@ -1149,20 +1149,20 @@ public static class DirectoryAclHelper
             throw new InvalidOperationException("Security DACL binary form cannot be null or empty.");
         }
 
-        const uint Flags = PipeSecurityNative.FileFlagBackupSemantics
-            | DirectoryAclNative.FileFlagOpenReparsePoint;
-        const uint ShareMode = PipeSecurityNative.FileShareRead | PipeSecurityNative.FileShareWrite;
+        const uint Flags = Kernel32.FileFlagBackupSemantics
+            | Kernel32.FileFlagOpenReparsePoint;
+        const uint ShareMode = Kernel32.FileShareRead | Kernel32.FileShareWrite;
 
         SafeFileHandle? ownerLockHandle = null;
         SafeFileHandle? handle = null;
         try
         {
-            handle = PipeSecurityNative.CreateFileW(
+            handle = Kernel32.CreateFileW(
                 fullPath,
                 DirectoryAclNative.SecurityWriteAccess,
                 ShareMode,
                 nint.Zero,
-                PipeSecurityNative.OpenExisting,
+                Kernel32.OpenExisting,
                 Flags,
                 nint.Zero);
 
@@ -1172,7 +1172,7 @@ public static class DirectoryAclHelper
                 handle.Dispose();
                 handle = null;
 
-                if (openError != PipeSecurityNative.ErrorAccessDenied)
+                if (openError != Kernel32.ErrorAccessDenied)
                 {
                     throw CreateHandleSecurityException(fullPath, openError);
                 }
@@ -1181,12 +1181,12 @@ public static class DirectoryAclHelper
                 // hold a WRITE_OWNER handle without FILE_SHARE_DELETE, verify it is not a reparse point,
                 // transfer ownership to Administrators (granting implicit WRITE_DAC), then reopen with
                 // full security write access while holding the first handle to prevent path-swap TOCTOU.
-                ownerLockHandle = PipeSecurityNative.CreateFileW(
+                ownerLockHandle = Kernel32.CreateFileW(
                     fullPath,
-                    DirectoryAclNative.WriteOwner | DirectoryAclNative.FileReadAttributes,
+                    DirectoryAclNative.WriteOwner | Kernel32.FileReadAttributes,
                     ShareMode,
                     nint.Zero,
-                    PipeSecurityNative.OpenExisting,
+                    Kernel32.OpenExisting,
                     Flags,
                     nint.Zero);
 
@@ -1203,10 +1203,10 @@ public static class DirectoryAclHelper
 
                 fixed (byte* ownerSidPtr = s_builtinAdministratorsSidBytes)
                 {
-                    uint ownerTransferResult = DirectoryAclNative.SetSecurityInfo(
+                    uint ownerTransferResult = Advapi32.SetSecurityInfo(
                         ownerLockHandle,
                         DirectoryAclNative.SeFileObject,
-                        DirectoryAclNative.OwnerSecurityInformation,
+                        Advapi32.OwnerSecurityInformation,
                         (nint)ownerSidPtr,
                         nint.Zero,
                         nint.Zero,
@@ -1217,12 +1217,12 @@ public static class DirectoryAclHelper
                     }
                 }
 
-                handle = PipeSecurityNative.CreateFileW(
+                handle = Kernel32.CreateFileW(
                     fullPath,
                     DirectoryAclNative.SecurityWriteAccess,
                     ShareMode,
                     nint.Zero,
-                    PipeSecurityNative.OpenExisting,
+                    Kernel32.OpenExisting,
                     Flags,
                     nint.Zero);
 
@@ -1252,10 +1252,10 @@ public static class DirectoryAclHelper
             fixed (byte* ownerSidPtr = s_builtinAdministratorsSidBytes)
             fixed (byte* daclPtr = daclBytes)
             {
-                uint ownerResult = DirectoryAclNative.SetSecurityInfo(
+                uint ownerResult = Advapi32.SetSecurityInfo(
                     handle,
                     DirectoryAclNative.SeFileObject,
-                    DirectoryAclNative.OwnerSecurityInformation,
+                    Advapi32.OwnerSecurityInformation,
                     (nint)ownerSidPtr,
                     nint.Zero,
                     nint.Zero,
@@ -1265,13 +1265,13 @@ public static class DirectoryAclHelper
                     throw CreateSetSecurityInfoException(fullPath, ownerResult);
                 }
 
-                uint daclFlags = DirectoryAclNative.OwnerSecurityInformation
+                uint daclFlags = Advapi32.OwnerSecurityInformation
                     | DirectoryAclNative.DaclSecurityInformation
                     | (protectDacl
                         ? DirectoryAclNative.ProtectedDaclSecurityInformation
                         : DirectoryAclNative.UnprotectedDaclSecurityInformation);
 
-                uint daclResult = DirectoryAclNative.SetSecurityInfo(
+                uint daclResult = Advapi32.SetSecurityInfo(
                     handle,
                     DirectoryAclNative.SeFileObject,
                     daclFlags,
@@ -1297,19 +1297,19 @@ public static class DirectoryAclHelper
         string fullPath,
         bool expectedIsDirectory)
     {
-        if (!PipeSecurityNative.GetFileInformationByHandle(handle, out BY_HANDLE_FILE_INFORMATION fileInfo))
+        if (!Kernel32.GetFileInformationByHandle(handle, out BY_HANDLE_FILE_INFORMATION fileInfo))
         {
             int error = Marshal.GetLastPInvokeError();
             throw CreateHandleSecurityException(fullPath, error);
         }
 
-        if ((fileInfo.dwFileAttributes & DirectoryAclNative.FileAttributeReparsePoint) != 0)
+        if ((fileInfo.dwFileAttributes & Kernel32.FileAttributeReparsePoint) != 0)
         {
             throw new ReparsePointDetectedException(
                 $"Filesystem entry '{fullPath}' is a reparse point and cannot have security applied in place.");
         }
 
-        bool isDirectory = (fileInfo.dwFileAttributes & PipeSecurityNative.FileAttributeDirectory) != 0;
+        bool isDirectory = (fileInfo.dwFileAttributes & Kernel32.FileAttributeDirectory) != 0;
         if (isDirectory != expectedIsDirectory)
         {
             throw new UnauthorizedAccessException(
@@ -1325,12 +1325,12 @@ public static class DirectoryAclHelper
     {
         return win32Error switch
         {
-            PipeSecurityNative.ErrorFileNotFound => new FileNotFoundException(
+            Kernel32.ErrorFileNotFound => new FileNotFoundException(
                 $"Filesystem entry '{fullPath}' was not found.",
                 fullPath),
-            PipeSecurityNative.ErrorPathNotFound => new DirectoryNotFoundException(
+            Kernel32.ErrorPathNotFound => new DirectoryNotFoundException(
                 $"Filesystem path '{fullPath}' was not found."),
-            PipeSecurityNative.ErrorAccessDenied
+            Kernel32.ErrorAccessDenied
                 or DirectoryAclNative.ErrorNotAllAssigned
                 or DirectoryAclNative.ErrorInvalidOwner
                 or DirectoryAclNative.ErrorPrivilegeNotHeld => new UnauthorizedAccessException(
@@ -1347,12 +1347,12 @@ public static class DirectoryAclHelper
         int error = unchecked((int)win32Error);
         return error switch
         {
-            PipeSecurityNative.ErrorFileNotFound => new FileNotFoundException(
+            Kernel32.ErrorFileNotFound => new FileNotFoundException(
                 $"Filesystem entry '{fullPath}' was not found.",
                 fullPath),
-            PipeSecurityNative.ErrorPathNotFound => new DirectoryNotFoundException(
+            Kernel32.ErrorPathNotFound => new DirectoryNotFoundException(
                 $"Filesystem path '{fullPath}' was not found."),
-            PipeSecurityNative.ErrorAccessDenied
+            Kernel32.ErrorAccessDenied
                 or DirectoryAclNative.ErrorNotAllAssigned
                 or DirectoryAclNative.ErrorInvalidOwner
                 or DirectoryAclNative.ErrorPrivilegeNotHeld => new UnauthorizedAccessException(
@@ -1388,7 +1388,7 @@ public static class DirectoryAclHelper
 
             return string.Equals(
                 ownerSid.Value,
-                PipeSecurityHelper.GetCurrentUserSid(),
+                ProcessTokenHelper.GetCurrentUserSid(),
                 StringComparison.OrdinalIgnoreCase);
         }
         catch (DirectoryNotFoundException)
@@ -1414,46 +1414,19 @@ public static class DirectoryAclHelper
     }
 }
 
-[StructLayout(LayoutKind.Sequential)]
-internal struct LUID
+internal static class DirectoryAclNative
 {
-    public uint LowPart;
-    public int HighPart;
-}
-
-[StructLayout(LayoutKind.Sequential)]
-internal struct LUID_AND_ATTRIBUTES
-{
-    public LUID Luid;
-    public uint Attributes;
-}
-
-[StructLayout(LayoutKind.Sequential)]
-internal struct TOKEN_PRIVILEGES
-{
-    public uint PrivilegeCount;
-    public LUID_AND_ATTRIBUTES Privileges;
-}
-
-internal static partial class DirectoryAclNative
-{
-    internal const uint TokenAdjustPrivileges = 0x0020u;
-    internal const uint SePrivilegeEnabled = 0x00000002u;
     internal const int ErrorSuccess = 0;
     internal const int ErrorNotAllAssigned = 1300;
     internal const int ErrorInvalidOwner = 1307;
     internal const int ErrorPrivilegeNotHeld = 1314;
 
-    internal const uint FileReadAttributes = 0x00000080u;
     internal const uint ReadControl = 0x00020000u;
     internal const uint WriteDac = 0x00040000u;
     internal const uint WriteOwner = 0x00080000u;
-    internal const uint SecurityWriteAccess = WriteOwner | WriteDac | ReadControl | FileReadAttributes;
-    internal const uint FileAttributeReparsePoint = 0x00000400u;
-    internal const uint FileFlagOpenReparsePoint = 0x00200000u;
+    internal const uint SecurityWriteAccess = WriteOwner | WriteDac | ReadControl | Kernel32.FileReadAttributes;
 
     internal const int SeFileObject = 1;
-    internal const uint OwnerSecurityInformation = 0x00000001u;
     internal const uint DaclSecurityInformation = 0x00000004u;
     internal const uint UnprotectedDaclSecurityInformation = 0x20000000u;
     internal const uint ProtectedDaclSecurityInformation = 0x80000000u;
@@ -1461,36 +1434,4 @@ internal static partial class DirectoryAclNative
     internal const string SeTakeOwnershipName = "SeTakeOwnershipPrivilege";
     internal const string SeRestoreName = "SeRestorePrivilege";
     internal const string SeBackupName = "SeBackupPrivilege";
-
-    private const string Advapi32Dll = "advapi32.dll";
-
-    [LibraryImport(Advapi32Dll, EntryPoint = "LookupPrivilegeValueW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    internal static partial bool LookupPrivilegeValueW(
-        string? lpSystemName,
-        string lpName,
-        out LUID lpLuid);
-
-    [LibraryImport(Advapi32Dll, EntryPoint = "AdjustTokenPrivileges", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    internal static unsafe partial bool AdjustTokenPrivileges(
-        SafeKernelHandle tokenHandle,
-        [MarshalAs(UnmanagedType.Bool)] bool disableAllPrivileges,
-        in TOKEN_PRIVILEGES newState,
-        uint bufferLength,
-        TOKEN_PRIVILEGES* previousState,
-        uint* returnLength);
-
-    [LibraryImport(Advapi32Dll, EntryPoint = "SetSecurityInfo")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    internal static partial uint SetSecurityInfo(
-        SafeFileHandle handle,
-        int objectType,
-        uint securityInfo,
-        nint psidOwner,
-        nint psidGroup,
-        nint pDacl,
-        nint pSacl);
 }

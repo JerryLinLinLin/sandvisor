@@ -1102,6 +1102,12 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                         $"Timed out after {(int)s_specializationTimeout.TotalMinutes} minutes waiting for SandvisorGuestAgent during template specialization.");
                 }
 
+                // Bootstrap K_vm immediately after GuestAgent readiness so both optional first-logon
+                // priming and subsequent ShutdownGuest execute over an authenticated Control channel.
+                _ = await _guestControlClient
+                    .TryBootstrapSessionKeyAsync(runtimeVmId, cancellationToken)
+                    .ConfigureAwait(false);
+
                 // Best-effort one-time interactive Full-Desktop first logon to bake Windows 11
                 // profile initialization (UsrClass.dat, Active Setup, AppReadiness, inbox AppX
                 // registrations) into the sealed template VHDX so every future child sandbox skips

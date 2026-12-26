@@ -90,15 +90,6 @@ public sealed partial class BehaviorTelemetryEndToEndTests
     [LibraryImport("advapi32.dll")]
     private static partial int RegCloseKey(nint hKey);
 
-    private sealed class DirectoryVolumeMount(string rootPath) : IOfflineVolumeMount
-    {
-        public string VolumeRootPath { get; } = rootPath;
-
-        public void Dispose()
-        {
-        }
-    }
-
     [Fact]
     public async Task RealTestPayloadExercisesExplorerParentMemoryDumpTelemetryOfflineDiffAndArtifactZipEndToEnd()
     {
@@ -438,7 +429,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
             var vhdx = new VhdxManager();
             await using var standby = new WarmStandbyPool(configStore, hcs, hcn, vhdx);
             var runtime = new SandboxRuntimeCoordinator(configStore, hcs, hcn, vhdx, standby, new GuestControlClient(), NullLogger.Instance);
-            var caller = new CallerIdentityInfo(Environment.ProcessId, PipeSecurityHelper.GetCurrentUserSid());
+            var caller = new CallerIdentityInfo(Environment.ProcessId, ProcessTokenHelper.GetCurrentUserSid());
 
             using var telemetryCoordinator = new SandboxTelemetryCoordinator(
                 configStore,
@@ -1069,7 +1060,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
 
         try
         {
-            SandboxTelemetryDatabase.EnsureSqliteInitialized();
+            SqliteDatabaseSupport.EnsureSqliteInitialized();
 
             // 1. Seed a genuine legacy v1 SQLite database (processes table without instance_key column).
             DateTimeOffset rootStarted = new(2026, 1, 15, 10, 0, 0, TimeSpan.Zero);
@@ -1210,7 +1201,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
             var vhdx = new VhdxManager();
             await using var standby = new WarmStandbyPool(configStore, hcs, hcn, vhdx);
             var runtime = new SandboxRuntimeCoordinator(configStore, hcs, hcn, vhdx, standby, new GuestControlClient(), NullLogger.Instance);
-            var caller = new CallerIdentityInfo(Environment.ProcessId, PipeSecurityHelper.GetCurrentUserSid());
+            var caller = new CallerIdentityInfo(Environment.ProcessId, ProcessTokenHelper.GetCurrentUserSid());
 
             using var coordinator = new SandboxTelemetryCoordinator(
                 configStore,
@@ -1832,7 +1823,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
 
             var caller = new CallerIdentityInfo(
                 Environment.ProcessId,
-                PipeSecurityHelper.GetCurrentUserSid(),
+                ProcessTokenHelper.GetCurrentUserSid(),
                 IsElevatedAdmin: true);
 
             // 1. Writing telemetry opens the SQLite database slot.
@@ -1953,7 +1944,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
             using var coordinator = new SandboxTelemetryCoordinator(configStore, guestClient, runtime);
 
             Guid runtimeVmId = Guid.NewGuid();
-            string ownerSid = PipeSecurityHelper.GetCurrentUserSid();
+            string ownerSid = ProcessTokenHelper.GetCurrentUserSid();
             await using var rdpTunnel = new LoopbackHvSocketTunnel(
                 static _ => Task.FromResult<Stream>(new MemoryStream()),
                 authorizedUserSid: ownerSid);
@@ -3188,7 +3179,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
 
         try
         {
-            SandboxTelemetryDatabase.EnsureSqliteInitialized();
+            SqliteDatabaseSupport.EnsureSqliteInitialized();
             DateTimeOffset seededTime = new(2026, 9, 1, 14, 30, 0, TimeSpan.Zero);
             string seededIso = seededTime.ToString("O", CultureInfo.InvariantCulture);
 
@@ -4300,7 +4291,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
         try
         {
             // 1. Seed a pre-upgrade v5 SQLite DB WITHOUT boot_seq column (simulating an already-hibernated .vmrs sandbox).
-            SandboxTelemetryDatabase.EnsureSqliteInitialized();
+            SqliteDatabaseSupport.EnsureSqliteInitialized();
             string connStr = new SqliteConnectionStringBuilder
             {
                 DataSource = dbPath,

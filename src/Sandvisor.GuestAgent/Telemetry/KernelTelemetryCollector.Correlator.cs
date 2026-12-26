@@ -248,7 +248,7 @@ public sealed partial class KernelTelemetryCollector
     private void SetAgentDirectory(string rawDirectory) =>
         SetMonitoredDirectory(rawDirectory, ref _agentDirectory, ref _agentDirectoryTail);
 
-    private static void SetMonitoredDirectory(string rawDirectory, ref string? targetDir, ref string? targetTail)
+    private void SetMonitoredDirectory(string rawDirectory, ref string? targetDir, ref string? targetTail)
     {
         string normalized = NormalizeWatchPath(rawDirectory).TrimEnd('\\');
         if (normalized.Length <= 3)

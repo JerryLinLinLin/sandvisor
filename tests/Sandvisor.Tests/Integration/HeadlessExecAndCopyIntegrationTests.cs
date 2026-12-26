@@ -49,7 +49,7 @@ public sealed class HeadlessExecAndCopyIntegrationTests : IAsyncDisposable
 
         for (int i = _junctionsToCleanup.Count - 1; i >= 0; i--)
         {
-            TryDeleteJunction(_junctionsToCleanup[i]);
+            TestFsHelpers.TryDeleteJunction(_junctionsToCleanup[i]);
         }
 
         try
@@ -295,7 +295,7 @@ public sealed class HeadlessExecAndCopyIntegrationTests : IAsyncDisposable
         await fixture.SeedStoppedSandboxAsync("sbx-other-stopped", OtherUserSecretName, "S-1-5-21-999-999-999-1002", ct);
         var nonAdminCaller = new CallerIdentityInfo(
             ProcessId: 0,
-            Sid: PipeSecurityHelper.GetCurrentUserSid(),
+            Sid: ProcessTokenHelper.GetCurrentUserSid(),
             IsElevatedAdmin: false);
         IpcResponse crossJobResp = await fixture.Orchestrator.HandleRequestAsync(
             new IpcRequest(
@@ -605,7 +605,7 @@ public sealed class HeadlessExecAndCopyIntegrationTests : IAsyncDisposable
 
         // 6a. Host source junction rejected (to-sandbox).
         string hostSrcJunction = Path.Combine(hostWork, "src-junction");
-        CreateNtfsJunction(hostSrcJunction, outsideSecretDir);
+        TestFsHelpers.CreateNtfsJunction(hostSrcJunction, outsideSecretDir);
         _junctionsToCleanup.Add(hostSrcJunction);
         (int hostSrcJuncExit, _, _) = await fixture.InvokeCliAsync(
             ["cp", hostSrcJunction, $"{fixture.SandboxId}:{Path.Combine(guestWork, "from-junc")}", "--json"]);
@@ -614,7 +614,7 @@ public sealed class HeadlessExecAndCopyIntegrationTests : IAsyncDisposable
 
         // 6b. Host destination junction rejected (from-sandbox) and outside dir untouched.
         string hostDstJunction = Path.Combine(hostWork, "dst-junction");
-        CreateNtfsJunction(hostDstJunction, outsideSecretDir);
+        TestFsHelpers.CreateNtfsJunction(hostDstJunction, outsideSecretDir);
         _junctionsToCleanup.Add(hostDstJunction);
         (int hostDstJuncExit, _, _) = await fixture.InvokeCliAsync(
             ["cp", $"{fixture.SandboxId}:{Path.Combine(guestSubDir, "note.txt")}", Path.Combine(hostDstJunction, "pwn.txt"), "--json"]);
@@ -623,7 +623,7 @@ public sealed class HeadlessExecAndCopyIntegrationTests : IAsyncDisposable
 
         // 6c. Guest destination junction rejected (to-sandbox) and outside dir untouched.
         string guestDstJunction = Path.Combine(guestWork, "guest-dst-junction");
-        CreateNtfsJunction(guestDstJunction, outsideSecretDir);
+        TestFsHelpers.CreateNtfsJunction(guestDstJunction, outsideSecretDir);
         _junctionsToCleanup.Add(guestDstJunction);
         (int guestDstJuncExit, _, _) = await fixture.InvokeCliAsync(
             ["cp", smallHostFile, $"{fixture.SandboxId}:{Path.Combine(guestDstJunction, "escape.txt")}", "--json"]);
@@ -635,7 +635,7 @@ public sealed class HeadlessExecAndCopyIntegrationTests : IAsyncDisposable
         Directory.CreateDirectory(guestTreeWithJunc);
         await File.WriteAllTextAsync(Path.Combine(guestTreeWithJunc, "safe.txt"), "safe", ct);
         string guestNestedJunc = Path.Combine(guestTreeWithJunc, "escape-link");
-        CreateNtfsJunction(guestNestedJunc, outsideSecretDir);
+        TestFsHelpers.CreateNtfsJunction(guestNestedJunc, outsideSecretDir);
         _junctionsToCleanup.Add(guestNestedJunc);
 
         string hostCopyFromJuncTree = Path.Combine(hostWork, "out-from-junc-tree");
@@ -701,7 +701,7 @@ public sealed class HeadlessExecAndCopyIntegrationTests : IAsyncDisposable
     public async Task CliExecAndCpEdgeCasesParsingUacRetryRunNoAttachAndSkillContentAsync()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string currentUserSidString = PipeSecurityHelper.GetCurrentUserSid();
+        string currentUserSidString = ProcessTokenHelper.GetCurrentUserSid();
         var currentUserSid = new SecurityIdentifier(currentUserSidString);
 
         // 1. Streaming ElevationRequired UAC retry on exec: denies once -> elevates -> streams frames -> revokes lease on close!
@@ -1032,39 +1032,6 @@ public sealed class HeadlessExecAndCopyIntegrationTests : IAsyncDisposable
         return (exitCode, stdout.ToString(), stderr.ToString());
     }
 
-    private static void CreateNtfsJunction(string junctionPath, string targetDirectory)
-    {
-        using Process? process = Process.Start(new ProcessStartInfo
-        {
-            FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe"),
-            Arguments = $"/c mklink /J \"{junctionPath}\" \"{targetDirectory}\"",
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        });
-        Assert.NotNull(process);
-        process.WaitForExit(10_000);
-        Assert.Equal(0, process.ExitCode);
-    }
-
-    private static void TryDeleteJunction(string junctionPath)
-    {
-        try
-        {
-            if (Directory.Exists(junctionPath))
-            {
-                Directory.Delete(junctionPath, recursive: false);
-            }
-        }
-        catch (IOException)
-        {
-        }
-        catch (UnauthorizedAccessException)
-        {
-        }
-    }
-
     private async Task<FullExecStackFixture> CreateFullExecStackFixtureAsync(string prefix, CancellationToken ct)
     {
         string root = Path.Combine(_tempRoot, prefix);
@@ -1180,7 +1147,7 @@ public sealed class HeadlessExecAndCopyIntegrationTests : IAsyncDisposable
             GuestAgentExecutablePath: fakeAgentExe);
         await configStore.UpsertTemplateAsync(template, ct);
 
-        string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
+        string currentUserSid = ProcessTokenHelper.GetCurrentUserSid();
         string sandboxId = "sbx-exec-e2e";
         string unauthSandboxId = "sbx-exec-nokey";
         string dummyVhdx = Path.Combine(dataRoot, "sandboxes", $"{sandboxId}.vhdx");

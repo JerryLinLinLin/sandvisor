@@ -246,7 +246,7 @@ internal static class UpdateCommand
 
         try
         {
-            if (!PipeSecurityHelper.TryInspectLocalPathNoReparse(
+            if (!SafeHostFileAccess.TryInspectLocalPathNoReparse(
                 statePath,
                 out bool exists,
                 out bool isDirectory,
@@ -378,12 +378,6 @@ internal static class UpdateCommand
         }
     }
 
-    private static CliException UnknownSubcommand(string sub)
-    {
-        string? suggestion = CliArgumentParser.SuggestClosest(sub, s_subcommands);
-        string hint = suggestion is not null
-            ? $"Did you mean 'sandvisor update {suggestion}'? Valid subcommands: {string.Join(", ", s_subcommands)}."
-            : $"Valid subcommands: {string.Join(", ", s_subcommands)}.";
-        return CliException.Usage($"Unknown 'update' subcommand '{sub}'.", hint: hint, command: "update");
-    }
+    private static CliException UnknownSubcommand(string sub) =>
+        CliArgumentParser.UnknownSubcommand("update", sub, s_subcommands);
 }

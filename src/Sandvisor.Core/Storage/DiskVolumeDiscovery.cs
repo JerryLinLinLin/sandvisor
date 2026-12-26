@@ -13,10 +13,6 @@ internal readonly record struct DiskVolumeInfo(
 
 internal static partial class DiskVolumeDiscovery
 {
-    private const uint FileShareRead = 0x00000001u;
-    private const uint FileShareWrite = 0x00000002u;
-    private const uint FileShareDelete = 0x00000004u;
-    private const uint OpenExisting = 3u;
     private const uint IoctlStorageGetDeviceNumber = 0x002D1080u;
     private const uint FileDeviceDisk = 7u;
 
@@ -219,12 +215,12 @@ internal static partial class DiskVolumeDiscovery
             return false;
         }
 
-        using SafeKernelHandle volumeHandle = CreateFileW(
+        using SafeKernelHandle volumeHandle = Kernel32.CreateDeviceHandleW(
             devicePath,
             dwDesiredAccess: 0,
-            FileShareRead | FileShareWrite | FileShareDelete,
+            Kernel32.FileShareRead | Kernel32.FileShareWrite | Kernel32.FileShareDelete,
             lpSecurityAttributes: nint.Zero,
-            OpenExisting,
+            Kernel32.OpenExisting,
             dwFlagsAndAttributes: 0,
             hTemplateFile: nint.Zero);
 
@@ -234,7 +230,7 @@ internal static partial class DiskVolumeDiscovery
         }
 
         StorageDeviceNumber deviceNumber = default;
-        if (!DeviceIoControl(
+        if (!Kernel32.DeviceIoControl(
                 volumeHandle,
                 IoctlStorageGetDeviceNumber,
                 lpInBuffer: null,
@@ -298,30 +294,6 @@ internal static partial class DiskVolumeDiscovery
 
         return length > 0 ? new string(buffer, 0, length) : string.Empty;
     }
-
-    [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial SafeKernelHandle CreateFileW(
-        string lpFileName,
-        uint dwDesiredAccess,
-        uint dwShareMode,
-        nint lpSecurityAttributes,
-        uint dwCreationDisposition,
-        uint dwFlagsAndAttributes,
-        nint hTemplateFile);
-
-    [LibraryImport("kernel32.dll", EntryPoint = "DeviceIoControl", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static unsafe partial bool DeviceIoControl(
-        SafeKernelHandle hDevice,
-        uint dwIoControlCode,
-        void* lpInBuffer,
-        uint nInBufferSize,
-        void* lpOutBuffer,
-        uint nOutBufferSize,
-        out uint lpBytesReturned,
-        nint lpOverlapped);
 
     [LibraryImport("kernel32.dll", EntryPoint = "GetVolumeInformationW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

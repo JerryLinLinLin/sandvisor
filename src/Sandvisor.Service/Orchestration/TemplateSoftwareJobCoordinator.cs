@@ -445,7 +445,7 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
         TrackedSoftwareJob job;
         {
             SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-            SoftwareTemplateRecord? template = FindTemplate(state, templateId);
+            SoftwareTemplateRecord? template = ServiceRequestHelpers.FindTemplate(state, templateId);
             if (template is null)
             {
                 return new IpcResponse(
@@ -760,7 +760,7 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
             .ConfigureAwait(false);
         {
             SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-            SoftwareTemplateRecord? template = FindTemplate(state, trimmedId);
+            SoftwareTemplateRecord? template = ServiceRequestHelpers.FindTemplate(state, trimmedId);
             if (template is null)
             {
                 return new IpcResponse(
@@ -1418,19 +1418,6 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
         return value.Length <= maxChars ? value : value[..maxChars];
     }
 
-    private static SoftwareTemplateRecord? FindTemplate(SandvisorStateDocument state, string templateId)
-    {
-        for (int i = 0; i < state.Templates.Count; i++)
-        {
-            if (string.Equals(state.Templates[i].Id, templateId, StringComparison.OrdinalIgnoreCase))
-            {
-                return state.Templates[i];
-            }
-        }
-
-        return null;
-    }
-
     private sealed class LiveTemplateSoftwareExecutionDriver : ITemplateSoftwareExecutionDriver
     {
         private readonly SandvisorConfigStore _configStore;
@@ -1684,7 +1671,7 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
             BaseImageRecord? baseImage = await _configStore
                 .GetBaseImageAsync(template.BaseImageId, cancellationToken)
                 .ConfigureAwait(false);
-            return BaseImageBuilder.ResolveProtectedPasswordBase64(template, baseImage);
+            return GuestEnvironmentLayout.ResolveProtectedPasswordBase64(template, baseImage);
         }
 
         private async Task<(string Username, string Password)> ResolveGuestCredentialsAsync(
@@ -1697,10 +1684,10 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
                 .ConfigureAwait(false);
             string username = !string.IsNullOrWhiteSpace(session.GuestUsername)
                 ? session.GuestUsername
-                : BaseImageBuilder.ResolveGuestUsername(template, baseImage);
+                : GuestEnvironmentLayout.ResolveGuestUsername(template, baseImage);
             string protectedPassword = !string.IsNullOrWhiteSpace(session.ProtectedPasswordBase64)
                 ? session.ProtectedPasswordBase64
-                : BaseImageBuilder.ResolveProtectedPasswordBase64(template, baseImage);
+                : GuestEnvironmentLayout.ResolveProtectedPasswordBase64(template, baseImage);
             string plainPassword = !string.IsNullOrWhiteSpace(protectedPassword)
                 ? BaseImageBuilder.UnprotectPassword(protectedPassword)
                 : string.Empty;

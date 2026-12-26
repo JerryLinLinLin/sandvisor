@@ -278,10 +278,12 @@ public sealed partial class ActivityViewModel : ObservableObject
 
     public ActivityViewModel(
         ISandvisorBackendClient backend,
-        Action<string, string> showToast)
+        ShellUiCallbacks ui)
     {
+        ArgumentNullException.ThrowIfNull(ui);
+
         _backend = backend;
-        _showToast = showToast;
+        _showToast = ui.ShowInfoToast;
         SelectedFilter = ActivityFilterMode.All;
     }
 

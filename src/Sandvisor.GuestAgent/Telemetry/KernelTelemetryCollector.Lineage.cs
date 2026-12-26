@@ -2636,7 +2636,7 @@ public sealed partial class KernelTelemetryCollector
                 continue;
             }
 
-            string exeName = ReadNullTerminatedChars(entry.SzExeFile, 260);
+            string exeName = DevicePathNormalizer.ReadNullTerminatedChars(entry.SzExeFile, 260);
             if (string.IsNullOrWhiteSpace(exeName))
             {
                 continue;

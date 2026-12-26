@@ -5,10 +5,8 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
-using Avalonia.Controls;
-using Avalonia.Threading;
-using Devolutions.MsRdpEx.Avalonia;
 using MSTSCLib;
+using Sandvisor.App.Interop;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
@@ -34,7 +32,7 @@ public sealed partial class RailSessionManager : IDisposable
     private const int SmCxVirtualScreen = 78;
     private const int SmCyVirtualScreen = 79;
     private const int MinDesktopDimension = 1024;
-    private const int MaxDesktopDimension = 8192;
+    internal const int MaxDesktopDimension = 8192;
     private const uint MinDesktopScalePercent = 100u;
     private const uint MaxDesktopScalePercent = 500u;
     private const uint DeviceScale100Percent = 100u;
@@ -43,7 +41,7 @@ public sealed partial class RailSessionManager : IDisposable
     private const uint MinPhysicalDimensionMm = 10u;
     private const uint MaxPhysicalDimensionMm = 10000u;
     private const uint MonitorDefaultToPrimary = 1u;
-    private const uint MonitorDefaultToNearest = 2u;
+    internal const uint MonitorDefaultToNearest = 2u;
     private const int MdtEffectiveDpi = 0;
 
     private readonly IRailStaDispatcher _staDispatcher;
@@ -374,17 +372,17 @@ public sealed partial class RailSessionManager : IDisposable
 
     public static VirtualDesktopSize QueryVirtualDesktopSize()
     {
-        int rawWidth = GetSystemMetrics(SmCxVirtualScreen);
-        int rawHeight = GetSystemMetrics(SmCyVirtualScreen);
+        int rawWidth = User32.GetSystemMetrics(SmCxVirtualScreen);
+        int rawHeight = User32.GetSystemMetrics(SmCyVirtualScreen);
 
         if (rawWidth <= 0)
         {
-            rawWidth = GetSystemMetrics(SmCxScreen);
+            rawWidth = User32.GetSystemMetrics(SmCxScreen);
         }
 
         if (rawHeight <= 0)
         {
-            rawHeight = GetSystemMetrics(SmCyScreen);
+            rawHeight = User32.GetSystemMetrics(SmCyScreen);
         }
 
         return NormalizeVirtualDesktopSize(rawWidth, rawHeight);
@@ -399,7 +397,7 @@ public sealed partial class RailSessionManager : IDisposable
 
     internal static uint QueryDesktopScaleFactorPercent()
     {
-        nint primaryMonitor = MonitorFromPoint(default, MonitorDefaultToPrimary);
+        nint primaryMonitor = User32.MonitorFromPoint(default, MonitorDefaultToPrimary);
         if (TryQueryMonitorScaleFactorPercent(primaryMonitor, out uint monitorScale))
         {
             return monitorScale;
@@ -628,10 +626,10 @@ public sealed partial class RailSessionManager : IDisposable
         }
     }
 
-    private static bool TryQueryMonitorScaleFactorPercent(nint hMonitor, out uint scalePercent)
+    internal static bool TryQueryMonitorScaleFactorPercent(nint hMonitor, out uint scalePercent)
     {
         if (hMonitor != nint.Zero
-            && GetDpiForMonitor(hMonitor, MdtEffectiveDpi, out uint dpiX, out _) == 0
+            && DwmAndShellNative.GetDpiForMonitor(hMonitor, MdtEffectiveDpi, out uint dpiX, out _) == 0
             && dpiX > 0)
         {
             scalePercent = NormalizeDesktopScaleFactorPercent((uint)Math.Round(dpiX * 100.0 / 96.0));
@@ -693,39 +691,13 @@ public sealed partial class RailSessionManager : IDisposable
         return _staDispatcher.InvokeAsync(session.Dispose);
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct NativePoint
-    {
-        public int X;
-        public int Y;
-    }
-
     [LibraryImport("user32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial uint GetDpiForSystem();
 
     [LibraryImport("user32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial int GetSystemMetrics(int nIndex);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint MonitorFromPoint(NativePoint pt, uint dwFlags);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint MonitorFromWindow(nint hwnd, uint dwFlags);
-
-    [LibraryImport("shcore.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial int GetDpiForMonitor(nint hmonitor, int dpiType, out uint dpiX, out uint dpiY);
-
-    private interface IFullDesktopHost : IDisposable
-    {
-        void UpdateTitle(string sandboxName);
-
-        void OnLoginCompleted();
-    }
+    internal static partial nint MonitorFromWindow(nint hwnd, uint dwFlags);
 
     private sealed class RailSessionInstance : IDisposable
     {
@@ -1454,673 +1426,5 @@ public sealed partial class RailSessionManager : IDisposable
                     $"RemoteProgramResultReceived OK sandbox='{_sandbox.SandboxId}' program='{programText}' isExecutable={isExecutable}.");
             }
         }
-    }
-
-    /// <summary>
-    /// Isolated Avalonia Full-Desktop window host, instantiated exclusively when
-    /// <see cref="RunningSandboxInfo.UseFullDesktopRdp"/> is <see langword="true"/> so headless
-    /// RAIL sessions never allocate or touch Avalonia / Skia types.
-    /// </summary>
-    private sealed class FullDesktopHostAdapter : IFullDesktopHost
-    {
-        private readonly RunningSandboxInfo _sandbox;
-        private readonly DeviceRedirectionSettings _redirection;
-        private readonly string _password;
-        private readonly RollingDiagnosticLogger? _diagnosticLogger;
-        private readonly Action<IMsRdpClient10, bool> _onClientConfigured;
-        private readonly Action _onLoginCompleted;
-        private readonly Action<Exception> _onError;
-        private readonly Action _onWindowClosed;
-        private readonly Action _onViewDisconnected;
-        private readonly Func<bool> _isSessionActive;
-
-        private Window? _desktopHostWindow;
-        private RdpClientView? _rdpView;
-        private DispatcherTimer? _desktopResizeDebounceTimer;
-        private VirtualDesktopSize? _appliedDesktopSize;
-        private uint _appliedDesktopScalePercent;
-        private bool _disposed;
-
-        public FullDesktopHostAdapter(
-            RunningSandboxInfo sandbox,
-            DeviceRedirectionSettings redirection,
-            string password,
-            RollingDiagnosticLogger? diagnosticLogger,
-            Action<IMsRdpClient10, bool> onClientConfigured,
-            Action onLoginCompleted,
-            Action<Exception> onError,
-            Action onWindowClosed,
-            Action onViewDisconnected,
-            Func<bool> isSessionActive)
-        {
-            _sandbox = sandbox;
-            _redirection = redirection;
-            _password = password;
-            _diagnosticLogger = diagnosticLogger;
-            _onClientConfigured = onClientConfigured;
-            _onLoginCompleted = onLoginCompleted;
-            _onError = onError;
-            _onWindowClosed = onWindowClosed;
-            _onViewDisconnected = onViewDisconnected;
-            _isSessionActive = isSessionActive;
-
-            _rdpView = new RdpClientView
-            {
-                DisplayMode = RdpDisplayMode.FitToWindow,
-            };
-            _rdpView.ClientReady += OnClientReady;
-            _rdpView.LoginCompleted += OnViewLoginCompleted;
-            _rdpView.Disconnected += OnViewDisconnected;
-
-            _desktopHostWindow = new Window
-            {
-                Width = 1280,
-                Height = 800,
-                MinWidth = 840,
-                MinHeight = 540,
-                WindowStartupLocation = WindowStartupLocation.CenterScreen,
-                ShowInTaskbar = true,
-                CanResize = true,
-                Content = _rdpView,
-                Title = $"Sandvisor — {_sandbox.Name}",
-            };
-
-            try
-            {
-                using Stream iconStream = Avalonia.Platform.AssetLoader.Open(new Uri("avares://Sandvisor.App/Assets/sandvisor.ico"));
-                _desktopHostWindow.Icon = new WindowIcon(iconStream);
-            }
-            catch (Exception ex) when (ex is IOException or FileNotFoundException or InvalidOperationException)
-            {
-                _diagnosticLogger?.Debug("RailSession", $"Failed to load full-desktop window icon: {ex.Message}");
-            }
-
-            _desktopHostWindow.Resized += OnDesktopWindowResized;
-            _desktopHostWindow.ScalingChanged += OnDesktopWindowScalingChanged;
-            _desktopHostWindow.Closed += OnDesktopWindowClosed;
-            _desktopHostWindow.Show();
-            _diagnosticLogger?.Info("RailSession", $"Opened full-desktop template editor window for sandbox='{_sandbox.SandboxId}'.");
-        }
-
-        public void UpdateTitle(string sandboxName)
-        {
-            if (!_disposed && _desktopHostWindow is not null)
-            {
-                _desktopHostWindow.Title = $"Sandvisor — {sandboxName}";
-            }
-        }
-
-        public void OnLoginCompleted()
-        {
-            if (_disposed || _rdpView is null)
-            {
-                return;
-            }
-
-            // Avoid sending a redundant synchronous DisplayControl mode-set PDU right during
-            // OnLoginCompleted when the window size and DPI already match initial Connect()
-            // parameters; doing so on a freshly reconnected session can crash guest RdpIdd.dll.
-            VirtualDesktopSize currentSize = QueryDesktopWindowSize();
-            uint currentScale = QueryFullDesktopWindowScalePercent();
-            if (_appliedDesktopSize != currentSize || _appliedDesktopScalePercent != currentScale)
-            {
-                ScheduleDesktopDisplaySettingsUpdate();
-            }
-        }
-
-        public void Dispose()
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            _disposed = true;
-            StopDesktopDisplayDebounceTimer();
-
-            if (_desktopHostWindow is not null)
-            {
-                _desktopHostWindow.Resized -= OnDesktopWindowResized;
-                _desktopHostWindow.ScalingChanged -= OnDesktopWindowScalingChanged;
-                _desktopHostWindow.Closed -= OnDesktopWindowClosed;
-            }
-
-            if (_rdpView is not null)
-            {
-                _rdpView.ClientReady -= OnClientReady;
-                _rdpView.LoginCompleted -= OnViewLoginCompleted;
-                _rdpView.Disconnected -= OnViewDisconnected;
-                try
-                {
-                    if (_rdpView.IsConnectionActive)
-                    {
-                        _rdpView.Disconnect();
-                    }
-                }
-                catch (InvalidOperationException ex)
-                {
-                    _diagnosticLogger?.Debug("RailSession", $"RdpClientView.Disconnect ignored on dispose: {ex.Message}");
-                }
-
-                _rdpView.Dispose();
-                _rdpView = null;
-            }
-
-            _desktopHostWindow?.Close();
-            _desktopHostWindow = null;
-        }
-
-        private void OnClientReady(object? sender, EventArgs e)
-        {
-            if (_rdpView is null || _disposed)
-            {
-                return;
-            }
-
-            try
-            {
-                VirtualDesktopSize desktopSize = QueryDesktopWindowSize();
-                uint scalePercent = QueryFullDesktopWindowScalePercent();
-                uint deviceScalePercent = ResolveDeviceScaleFactorPercent(scalePercent);
-
-                IMsRdpClient10 client = _rdpView.GetClient<IMsRdpClient10>();
-                bool manualClipboardSync = ConfigureClientSettings(
-                    client,
-                    _sandbox,
-                    _redirection,
-                    _password,
-                    desktopSize,
-                    scalePercent,
-                    _diagnosticLogger);
-
-                _onClientConfigured(client, manualClipboardSync);
-                _appliedDesktopSize = desktopSize;
-                _appliedDesktopScalePercent = scalePercent;
-
-                _diagnosticLogger?.Info(
-                    "RailSession",
-                    string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"Connecting full-desktop RDP session sandbox='{_sandbox.SandboxId}' port={_sandbox.LocalRdpTunnelPort} desktop={desktopSize.Width}x{desktopSize.Height} scale={scalePercent}% deviceScale={deviceScalePercent}%."));
-
-                _rdpView.ConnectConfigured(false);
-            }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
-            {
-                _diagnosticLogger?.Error(
-                    "RailSession",
-                    $"Full-desktop OnClientReady failed for sandbox='{_sandbox.SandboxId}'.",
-                    ex);
-                _onError(ex);
-            }
-        }
-
-        private void OnViewLoginCompleted(object? sender, EventArgs e)
-        {
-            if (!_disposed)
-            {
-                _onLoginCompleted();
-            }
-        }
-
-        private void OnDesktopWindowResized(object? sender, WindowResizedEventArgs e)
-        {
-            ScheduleDesktopDisplaySettingsUpdate();
-        }
-
-        private void OnDesktopWindowScalingChanged(object? sender, EventArgs e)
-        {
-            ScheduleDesktopDisplaySettingsUpdate();
-        }
-
-        private void OnDesktopWindowClosed(object? sender, EventArgs e)
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            StopDesktopDisplayDebounceTimer();
-            if (_desktopHostWindow is not null)
-            {
-                _desktopHostWindow.Resized -= OnDesktopWindowResized;
-                _desktopHostWindow.ScalingChanged -= OnDesktopWindowScalingChanged;
-                _desktopHostWindow.Closed -= OnDesktopWindowClosed;
-                _desktopHostWindow = null;
-            }
-
-            _onWindowClosed();
-        }
-
-        private void OnViewDisconnected(object? sender, EventArgs e)
-        {
-            if (!_disposed)
-            {
-                _onViewDisconnected();
-            }
-        }
-
-        private VirtualDesktopSize QueryDesktopWindowSize()
-        {
-            if (_desktopHostWindow is null)
-            {
-                return new VirtualDesktopSize(1280, 800);
-            }
-
-            double scaling = _desktopHostWindow.RenderScaling > 0 ? _desktopHostWindow.RenderScaling : 1.0;
-            int pxWidth = (int)Math.Round(_desktopHostWindow.ClientSize.Width * scaling);
-            int pxHeight = (int)Math.Round(_desktopHostWindow.ClientSize.Height * scaling);
-            if (pxWidth < 640 || pxHeight < 480)
-            {
-                pxWidth = (int)Math.Round(1280 * scaling);
-                pxHeight = (int)Math.Round(800 * scaling);
-            }
-
-            return new VirtualDesktopSize(
-                Math.Clamp(pxWidth, 640, MaxDesktopDimension) & ~1,
-                Math.Clamp(pxHeight, 480, MaxDesktopDimension) & ~1);
-        }
-
-        private uint QueryFullDesktopWindowScalePercent()
-        {
-            if (_desktopHostWindow is not null)
-            {
-                nint hwnd = _desktopHostWindow.TryGetPlatformHandle()?.Handle ?? nint.Zero;
-                if (hwnd != nint.Zero)
-                {
-                    nint monitor = MonitorFromWindow(hwnd, MonitorDefaultToNearest);
-                    if (TryQueryMonitorScaleFactorPercent(monitor, out uint monitorScale))
-                    {
-                        return monitorScale;
-                    }
-                }
-
-                if (_desktopHostWindow.RenderScaling > 0)
-                {
-                    return NormalizeDesktopScaleFactorPercent((uint)Math.Round(_desktopHostWindow.RenderScaling * 100.0));
-                }
-            }
-
-            return QueryDesktopScaleFactorPercent();
-        }
-
-        private void ApplyFullDesktopDisplaySettings()
-        {
-            if (_rdpView is null)
-            {
-                return;
-            }
-
-            VirtualDesktopSize desktopSize = QueryDesktopWindowSize();
-            uint scalePercent = QueryFullDesktopWindowScalePercent();
-            if (_appliedDesktopSize == desktopSize && _appliedDesktopScalePercent == scalePercent)
-            {
-                return;
-            }
-
-            uint deviceScalePercent = ResolveDeviceScaleFactorPercent(scalePercent);
-            uint physicalWidthMm = ComputePhysicalDimensionMillimeters(desktopSize.Width, scalePercent);
-            uint physicalHeightMm = ComputePhysicalDimensionMillimeters(desktopSize.Height, scalePercent);
-
-            if (_rdpView.TryUpdateSessionDisplaySettings(
-                (uint)desktopSize.Width,
-                (uint)desktopSize.Height,
-                physicalWidthMm,
-                physicalHeightMm,
-                0u,
-                scalePercent,
-                deviceScalePercent))
-            {
-                _appliedDesktopSize = desktopSize;
-                _appliedDesktopScalePercent = scalePercent;
-            }
-        }
-
-        private void ScheduleDesktopDisplaySettingsUpdate()
-        {
-            if (!_isSessionActive() || _disposed || _rdpView is null)
-            {
-                return;
-            }
-
-            if (_desktopResizeDebounceTimer is null)
-            {
-                _desktopResizeDebounceTimer = new DispatcherTimer
-                {
-                    Interval = TimeSpan.FromMilliseconds(250),
-                };
-                _desktopResizeDebounceTimer.Tick += OnDesktopDisplayDebounceTick;
-            }
-
-            _desktopResizeDebounceTimer.Stop();
-            _desktopResizeDebounceTimer.Start();
-        }
-
-        private void OnDesktopDisplayDebounceTick(object? sender, EventArgs e)
-        {
-            _desktopResizeDebounceTimer?.Stop();
-            if (_disposed || !_isSessionActive() || _rdpView is null)
-            {
-                return;
-            }
-
-            try
-            {
-                ApplyFullDesktopDisplaySettings();
-            }
-            catch (Exception ex) when (ex is COMException or InvalidOperationException)
-            {
-                _diagnosticLogger?.Debug("RailSession", $"Debounced TryUpdateSessionDisplaySettings skipped: {ex.Message}");
-            }
-        }
-
-        private void StopDesktopDisplayDebounceTimer()
-        {
-            if (_desktopResizeDebounceTimer is null)
-            {
-                return;
-            }
-
-            _desktopResizeDebounceTimer.Stop();
-            _desktopResizeDebounceTimer.Tick -= OnDesktopDisplayDebounceTick;
-            _desktopResizeDebounceTimer = null;
-        }
-    }
-
-    /// <summary>
-    /// Host-enforced one-way clipboard synchronizer for <see cref="ClipboardMode.HostToGuestOnly"/>.
-    /// Pairs with <c>ManualClipboardSyncEnabled = true</c> on <c>mstscax</c> so automatic bidirectional
-    /// synchronization is disabled at the RDP client layer: guest-to-host clipboard data is never pulled,
-    /// while host clipboard updates are pushed one-way to the guest via
-    /// <see cref="IMsRdpClipboard.SyncLocalClipboardToRemoteSession"/> on the STA UI thread.
-    /// </summary>
-    private sealed partial class HostToGuestClipboardSync : IDisposable
-    {
-        private const uint WmClipboardUpdate = 0x031D;
-        private static readonly nint s_hwndMessage = new(-3);
-        private static readonly string s_syncClassName = "SandvisorClipboardSyncClass";
-        private static readonly ConcurrentDictionary<nint, HostToGuestClipboardSync> s_instancesByHwnd = new();
-        private static readonly int[] s_initialSyncRetryDelaysMs = [250, 750, 1500, 3000];
-        private static int s_classRegistered;
-
-        private readonly Func<IMsRdpClipboard?> _clipboardProvider;
-        private readonly IRailStaDispatcher _staDispatcher;
-        private readonly RollingDiagnosticLogger? _diagnosticLogger;
-        private readonly CancellationTokenSource _disposeCts = new();
-
-        private nint _listenerHwnd;
-        private int _syncPending;
-        private bool _syncInProgress;
-        private volatile bool _disposed;
-
-        public HostToGuestClipboardSync(
-            Func<IMsRdpClipboard?> clipboardProvider,
-            IRailStaDispatcher staDispatcher,
-            RollingDiagnosticLogger? diagnosticLogger)
-        {
-            _clipboardProvider = clipboardProvider;
-            _staDispatcher = staDispatcher;
-            _diagnosticLogger = diagnosticLogger;
-
-            EnsureClassRegistered();
-            _listenerHwnd = CreateWindowExW(
-                0,
-                s_syncClassName,
-                string.Empty,
-                0,
-                0,
-                0,
-                0,
-                0,
-                s_hwndMessage,
-                nint.Zero,
-                GetModuleHandleW(null),
-                nint.Zero);
-
-            if (_listenerHwnd != nint.Zero)
-            {
-                s_instancesByHwnd[_listenerHwnd] = this;
-                _ = AddClipboardFormatListener(_listenerHwnd);
-            }
-        }
-
-        public void StartInitialSyncWithRetries()
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            if (TrySyncLocalToRemoteOnUiThread())
-            {
-                return;
-            }
-
-            CancellationToken ct = _disposeCts.Token;
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    for (int i = 0; i < s_initialSyncRetryDelaysMs.Length; i++)
-                    {
-                        await Task.Delay(s_initialSyncRetryDelaysMs[i], ct).ConfigureAwait(false);
-                        if (_disposed || ct.IsCancellationRequested)
-                        {
-                            return;
-                        }
-
-                        bool synced = await _staDispatcher.InvokeAsync(TrySyncLocalToRemoteOnUiThread).ConfigureAwait(false);
-                        if (synced)
-                        {
-                            return;
-                        }
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                }
-                catch (ObjectDisposedException)
-                {
-                }
-            }, CancellationToken.None);
-        }
-
-        public void Dispose()
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            _disposed = true;
-            try
-            {
-                _disposeCts.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-
-            if (_listenerHwnd != nint.Zero)
-            {
-                s_instancesByHwnd.TryRemove(_listenerHwnd, out _);
-                _ = RemoveClipboardFormatListener(_listenerHwnd);
-                _ = DestroyWindow(_listenerHwnd);
-                _listenerHwnd = nint.Zero;
-            }
-
-            _disposeCts.Dispose();
-        }
-
-        private void NotifyHostClipboardChanged()
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            // Coalesce burst updates and marshal COM access safely onto the STA thread
-            // (never invoke COM methods re-entrantly inside WndProc).
-            if (Interlocked.Exchange(ref _syncPending, 1) == 0)
-            {
-                _staDispatcher.Post(DrainPendingSyncOnUiThread);
-            }
-        }
-
-        private void DrainPendingSyncOnUiThread()
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            // Reset BEFORE invoking SyncLocalClipboardToRemoteSession so a host clipboard update
-            // arriving mid-sync can re-arm _syncPending and schedule a follow-up push.
-            Interlocked.Exchange(ref _syncPending, 0);
-            _ = TrySyncLocalToRemoteOnUiThread();
-        }
-
-        private bool TrySyncLocalToRemoteOnUiThread()
-        {
-            if (_disposed || _syncInProgress)
-            {
-                return false;
-            }
-
-            _syncInProgress = true;
-            try
-            {
-                IMsRdpClipboard? clipboard = _clipboardProvider();
-                if (clipboard is null || !clipboard.CanSyncLocalClipboardToRemoteSession())
-                {
-                    return false;
-                }
-
-                // Strictly one-way host -> guest push; never call SyncRemoteClipboardToLocalSession().
-                clipboard.SyncLocalClipboardToRemoteSession();
-                return true;
-            }
-            catch (Exception ex) when (ex is COMException
-                or InvalidOperationException
-                or InvalidCastException
-                or NotImplementedException
-                or NotSupportedException)
-            {
-                _diagnosticLogger?.Debug(
-                    "RailClipboard",
-                    $"SyncLocalClipboardToRemoteSession skipped while cliprdr channel settles ({ex.GetType().Name}): {ex.Message}");
-                return false;
-            }
-            finally
-            {
-                _syncInProgress = false;
-            }
-        }
-
-        private static void EnsureClassRegistered()
-        {
-            if (Interlocked.Exchange(ref s_classRegistered, 1) != 0)
-            {
-                return;
-            }
-
-            unsafe
-            {
-                fixed (char* classNamePtr = s_syncClassName)
-                {
-                    var wc = new WndClassExW
-                    {
-                        Size = (uint)sizeof(WndClassExW),
-                        WndProc = &GuardWndProc,
-                        Instance = GetModuleHandleW(null),
-                        ClassName = classNamePtr,
-                    };
-                    RegisterClassExW(in wc);
-                }
-            }
-        }
-
-        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
-        private static nint GuardWndProc(nint hwnd, uint msg, nuint wParam, nint lParam)
-        {
-            try
-            {
-                if (msg == WmClipboardUpdate)
-                {
-                    if (s_instancesByHwnd.TryGetValue(hwnd, out HostToGuestClipboardSync? instance))
-                    {
-                        instance.NotifyHostClipboardChanged();
-                    }
-
-                    return nint.Zero;
-                }
-            }
-            catch
-            {
-                // Never allow managed exceptions to cross an [UnmanagedCallersOnly] Win32 callback boundary.
-            }
-
-            return DefWindowProcW(hwnd, msg, wParam, lParam);
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private unsafe struct WndClassExW
-        {
-            public uint Size;
-            public uint Style;
-            public delegate* unmanaged[Stdcall]<nint, uint, nuint, nint, nint> WndProc;
-            public int ClassExtra;
-            public int WindowExtra;
-            public nint Instance;
-            public nint Icon;
-            public nint Cursor;
-            public nint Background;
-            public char* MenuName;
-            public char* ClassName;
-            public nint IconSmall;
-        }
-
-        [LibraryImport("user32.dll")]
-        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static partial bool AddClipboardFormatListener(nint hwnd);
-
-        [LibraryImport("user32.dll")]
-        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static partial bool RemoveClipboardFormatListener(nint hwnd);
-
-        [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
-        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        private static partial nint CreateWindowExW(
-            uint dwExStyle,
-            string lpClassName,
-            string lpWindowName,
-            uint dwStyle,
-            int x,
-            int y,
-            int nWidth,
-            int nHeight,
-            nint hWndParent,
-            nint hMenu,
-            nint hInstance,
-            nint lpParam);
-
-        [LibraryImport("user32.dll")]
-        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        private static partial ushort RegisterClassExW(in WndClassExW lpwcx);
-
-        [LibraryImport("user32.dll")]
-        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        private static partial nint DefWindowProcW(nint hWnd, uint msg, nuint wParam, nint lParam);
-
-        [LibraryImport("user32.dll")]
-        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static partial bool DestroyWindow(nint hWnd);
-
-        [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]
-        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        private static partial nint GetModuleHandleW(string? lpModuleName);
     }
 }

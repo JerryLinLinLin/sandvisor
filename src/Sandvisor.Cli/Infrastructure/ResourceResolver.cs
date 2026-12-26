@@ -102,63 +102,13 @@ internal static class ResourceResolver
         bool allowHiddenDispatch)
     {
         string trimmed = idOrName.Trim();
-        IReadOnlyList<SandboxProfile> persisted = status.State?.Sandboxes ?? [];
-        IReadOnlyList<RunningSandboxInfo> running = status.RunningSandboxes ?? [];
-
-        // 1. Exact ID match (persisted or running).
-        for (int i = 0; i < persisted.Count; i++)
+        string? resolved = TryResolveSandboxIdFromStatus(trimmed, status, commandContext);
+        if (resolved is not null)
         {
-            if (string.Equals(persisted[i].Id, trimmed, StringComparison.OrdinalIgnoreCase))
-            {
-                return persisted[i].Id;
-            }
+            return resolved;
         }
 
-        for (int i = 0; i < running.Count; i++)
-        {
-            if (string.Equals(running[i].SandboxId, trimmed, StringComparison.OrdinalIgnoreCase))
-            {
-                return running[i].SandboxId;
-            }
-        }
-
-        // 2. Exact case-insensitive Name match across deduplicated IDs.
-        var matched = new List<(string Id, string Name)>();
-        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        for (int i = 0; i < persisted.Count; i++)
-        {
-            if (string.Equals(persisted[i].Name, trimmed, StringComparison.OrdinalIgnoreCase)
-                && seenIds.Add(persisted[i].Id))
-            {
-                matched.Add((persisted[i].Id, persisted[i].Name));
-            }
-        }
-
-        for (int i = 0; i < running.Count; i++)
-        {
-            if (string.Equals(running[i].Name, trimmed, StringComparison.OrdinalIgnoreCase)
-                && seenIds.Add(running[i].SandboxId))
-            {
-                matched.Add((running[i].SandboxId, running[i].Name));
-            }
-        }
-
-        if (matched.Count == 1)
-        {
-            return matched[0].Id;
-        }
-
-        if (matched.Count > 1)
-        {
-            string candidates = string.Join(", ", matched.Select(m => $"{m.Id} ({m.Name})"));
-            throw CliException.Usage(
-                $"Sandbox name '{trimmed}' is ambiguous. Matching sandboxes: {candidates}.",
-                hint: "Specify an exact sandbox ID instead.",
-                command: commandContext);
-        }
-
-        // 3. Preserve hidden cross-user / maintenance ElevationRequired semantics strictly for canonical sandbox IDs.
+        // Preserve hidden cross-user / maintenance ElevationRequired semantics strictly for canonical sandbox IDs.
         if (allowHiddenDispatch
             && !status.HasAdminAccess
             && (status.HasOtherUsersResources || status.HasOtherUsersRunningSandboxes || status.HasActiveTemplateMaintenance)

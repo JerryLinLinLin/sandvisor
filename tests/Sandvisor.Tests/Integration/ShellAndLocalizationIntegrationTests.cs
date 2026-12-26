@@ -14,6 +14,7 @@ using Sandvisor.App.Services;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Shell;
+using Sandvisor.Tests.Helpers;
 using Xunit;
 
 namespace Sandvisor.Tests.Integration;
@@ -255,7 +256,7 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
             chooseBatchLine);
 
         // 2. AppxManifest.xml declares CLSID, AllowExternalContent, Certum Publisher, 4 locales, and Explorer verbs.
-        string repoRoot = FindRepositoryRoot();
+        string repoRoot = TestFsHelpers.FindRepositoryRoot();
         string manifestPath = Path.Combine(repoRoot, "src", "Sandvisor.ShellExt", "Package", "AppxManifest.xml");
         Assert.True(File.Exists(manifestPath), $"AppxManifest.xml not found: '{manifestPath}'.");
 
@@ -790,7 +791,7 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
                 TestLocaleJsonContext.Default.DictionaryStringString);
         AssertCatalogSetParity("Sandvisor.App", appCatalogs, forbidMiddot: true);
 
-        string repoRoot = FindRepositoryRoot();
+        string repoRoot = TestFsHelpers.FindRepositoryRoot();
 
         // 3. Sandvisor.Setup JSON locale files on disk (including Tooltip.LanguageSwitch for LanguageMenuTooltip).
         string setupLocalesDir = Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Localization", "Locales");
@@ -813,7 +814,7 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
     [Fact]
     public void SetupCompleteScreenIsMinimalAndInstallerStagesShellExtPayload()
     {
-        string repoRoot = FindRepositoryRoot();
+        string repoRoot = TestFsHelpers.FindRepositoryRoot();
 
         // 1. Setup Complete screen omits CompleteSubtitle and uses the minimal Lucide CircleCheck outline paths.
         string setupMainWindowPath = Path.Combine(repoRoot, "src", "Sandvisor.Setup", "MainWindow.axaml");
@@ -1324,7 +1325,7 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
             return localCopy;
         }
 
-        string repoRoot = FindRepositoryRoot();
+        string repoRoot = TestFsHelpers.FindRepositoryRoot();
         bool isReleaseBuild = AppContext.BaseDirectory.Contains(
             $"{Path.DirectorySeparatorChar}Release{Path.DirectorySeparatorChar}",
             StringComparison.OrdinalIgnoreCase);
@@ -1533,23 +1534,6 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
             TestLocaleJsonContext.Default.DictionaryStringString);
         Assert.NotNull(parsed);
         return parsed.ToFrozenDictionary(StringComparer.Ordinal);
-    }
-
-    private static string FindRepositoryRoot()
-    {
-        DirectoryInfo? current = new DirectoryInfo(AppContext.BaseDirectory);
-        while (current is not null)
-        {
-            if (File.Exists(Path.Combine(current.FullName, "Sandvisor.slnx")))
-            {
-                return current.FullName;
-            }
-
-            current = current.Parent;
-        }
-
-        throw new InvalidOperationException(
-            $"Could not locate Sandvisor.slnx walking upward from '{AppContext.BaseDirectory}'.");
     }
 
     [GeneratedRegex(@"\{(\d+)(?:,[^}]+)?(?::[^}]+)?\}")]

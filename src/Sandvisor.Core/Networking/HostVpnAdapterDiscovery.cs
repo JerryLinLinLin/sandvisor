@@ -815,7 +815,7 @@ public static partial class HostVpnAdapterDiscovery
             }
             finally
             {
-                NativeMethods.FreeMibTable(tableV4Ptr);
+                WindowsNetworkInterfaceTable.FreeMibTable(tableV4Ptr);
             }
         }
 
@@ -827,7 +827,7 @@ public static partial class HostVpnAdapterDiscovery
             }
             finally
             {
-                NativeMethods.FreeMibTable(tableV6Ptr);
+                WindowsNetworkInterfaceTable.FreeMibTable(tableV6Ptr);
             }
         }
 
@@ -918,9 +918,5 @@ public static partial class HostVpnAdapterDiscovery
         [LibraryImport("iphlpapi.dll")]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial uint GetIpForwardTable2(ushort family, out nint table);
-
-        [LibraryImport("iphlpapi.dll")]
-        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        internal static partial void FreeMibTable(nint memory);
     }
 }

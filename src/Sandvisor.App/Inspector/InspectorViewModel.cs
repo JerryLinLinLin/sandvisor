@@ -16,6 +16,15 @@ namespace Sandvisor.App.ViewModels;
 
 public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 {
+    private sealed class TablePaginationState
+    {
+        public int Page { get; set; } = 1;
+
+        public int TotalCount { get; set; }
+
+        public int TotalPages { get; set; } = 1;
+    }
+
     public const int PageSize = 50;
     public const int ProcessTreePageSize = 200;
 
@@ -47,42 +56,29 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     private CancellationTokenSource? _searchDebounceCts;
     private Task _activePageQueryTask = Task.CompletedTask;
 
-    private int _processPage = 1;
-    private int _processTotalCount;
-    private int _processTotalPages = 1;
-
-    private int _artifactPage = 1;
-    private int _artifactTotalCount;
-    private int _artifactTotalPages = 1;
-
-    private int _filePage = 1;
-    private int _fileTotalCount;
-    private int _fileTotalPages = 1;
-
-    private int _registryPage = 1;
-    private int _registryTotalCount;
-    private int _registryTotalPages = 1;
-
-    private int _networkPage = 1;
-    private int _networkTotalCount;
-    private int _networkTotalPages = 1;
-
-    private int _apiPage = 1;
-    private int _apiTotalCount;
-    private int _apiTotalPages = 1;
+    private readonly Dictionary<InspectorTab, TablePaginationState> _paginationByTab = new()
+    {
+        [InspectorTab.ProcessTree] = new(),
+        [InspectorTab.Artifacts] = new(),
+        [InspectorTab.Files] = new(),
+        [InspectorTab.Registry] = new(),
+        [InspectorTab.Network] = new(),
+        [InspectorTab.Api] = new(),
+    };
 
     public InspectorViewModel(
         ISandvisorBackendClient backend,
-        Action<string, string, bool> showToast,
-        Action<string> showErrorDialog,
+        ShellUiCallbacks ui,
         Action? openSettings = null,
         Action? openHome = null,
         Action<string>? openSelectedSandboxGeneral = null,
         SandboxLaunchIconCache? launchIconCache = null)
     {
+        ArgumentNullException.ThrowIfNull(ui);
+
         _backend = backend;
-        _showToast = showToast;
-        _showErrorDialog = showErrorDialog;
+        _showToast = ui.ShowToastWithErrorFlag;
+        _showErrorDialog = ui.ShowErrorDialog;
         _openSettings = openSettings;
         _openHome = openHome;
         _openSelectedSandboxGeneral = openSelectedSandboxGeneral;
@@ -754,38 +750,17 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
     // ---------- Active Table Pagination ----------
 
-    public int ActivePage => SelectedTab switch
-    {
-        InspectorTab.ProcessTree => _processPage,
-        InspectorTab.Artifacts => _artifactPage,
-        InspectorTab.Files => _filePage,
-        InspectorTab.Registry => _registryPage,
-        InspectorTab.Network => _networkPage,
-        InspectorTab.Api => _apiPage,
-        _ => 1,
-    };
+    public int ActivePage => _paginationByTab.TryGetValue(SelectedTab, out TablePaginationState? state)
+        ? state.Page
+        : 1;
 
-    public int ActiveTotalPages => SelectedTab switch
-    {
-        InspectorTab.ProcessTree => _processTotalPages,
-        InspectorTab.Artifacts => _artifactTotalPages,
-        InspectorTab.Files => _fileTotalPages,
-        InspectorTab.Registry => _registryTotalPages,
-        InspectorTab.Network => _networkTotalPages,
-        InspectorTab.Api => _apiTotalPages,
-        _ => 1,
-    };
+    public int ActiveTotalPages => _paginationByTab.TryGetValue(SelectedTab, out TablePaginationState? state)
+        ? state.TotalPages
+        : 1;
 
-    public int ActiveTotalCount => SelectedTab switch
-    {
-        InspectorTab.ProcessTree => _processTotalCount,
-        InspectorTab.Artifacts => _artifactTotalCount,
-        InspectorTab.Files => _fileTotalCount,
-        InspectorTab.Registry => _registryTotalCount,
-        InspectorTab.Network => _networkTotalCount,
-        InspectorTab.Api => _apiTotalCount,
-        _ => 0,
-    };
+    public int ActiveTotalCount => _paginationByTab.TryGetValue(SelectedTab, out TablePaginationState? state)
+        ? state.TotalCount
+        : 0;
 
     public string ActivePageSummaryText
     {
@@ -1226,12 +1201,11 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         {
             CancelPendingPageQuery();
             CancelPendingSearchDebounce();
-            _processPage = 1;
-            _artifactPage = 1;
-            _filePage = 1;
-            _registryPage = 1;
-            _networkPage = 1;
-            _apiPage = 1;
+            foreach (TablePaginationState state in _paginationByTab.Values)
+            {
+                state.Page = 1;
+            }
+
             _highlightedRowKey = null;
             _selectedDetailSourceRecord = null;
             SelectedDetail = null;
@@ -1299,7 +1273,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             return;
         }
 
-        _processPage = 1;
+        ResetPageForTab(InspectorTab.ProcessTree);
         ScheduleDebouncedPageQuery(InspectorTab.ProcessTree);
     }
 
@@ -1310,7 +1284,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             return;
         }
 
-        _artifactPage = 1;
+        ResetPageForTab(InspectorTab.Artifacts);
         ScheduleDebouncedPageQuery(InspectorTab.Artifacts);
     }
 
@@ -1321,7 +1295,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             return;
         }
 
-        _filePage = 1;
+        ResetPageForTab(InspectorTab.Files);
         ScheduleDebouncedPageQuery(InspectorTab.Files);
     }
 
@@ -1332,7 +1306,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             return;
         }
 
-        _registryPage = 1;
+        ResetPageForTab(InspectorTab.Registry);
         ScheduleDebouncedPageQuery(InspectorTab.Registry);
     }
 
@@ -1343,7 +1317,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             return;
         }
 
-        _networkPage = 1;
+        ResetPageForTab(InspectorTab.Network);
         ScheduleDebouncedPageQuery(InspectorTab.Network);
     }
 
@@ -1354,7 +1328,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             return;
         }
 
-        _apiPage = 1;
+        ResetPageForTab(InspectorTab.Api);
         ScheduleDebouncedPageQuery(InspectorTab.Api);
     }
 
@@ -1399,7 +1373,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         }
 
         SetActiveApiCategorySilent(chip.Key);
-        _apiPage = 1;
+        ResetPageForTab(InspectorTab.Api);
         if (SelectedTab == InspectorTab.Api)
         {
             _activePageQueryTask = LoadTabPageAsync(InspectorTab.Api);
@@ -1410,7 +1384,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     private void ToggleApiFlaggedOnly()
     {
         IsApiFlaggedOnly = !IsApiFlaggedOnly;
-        _apiPage = 1;
+        ResetPageForTab(InspectorTab.Api);
         if (SelectedTab == InspectorTab.Api)
         {
             _activePageQueryTask = LoadTabPageAsync(InspectorTab.Api);
@@ -1421,7 +1395,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     private void ToggleProcessSignalsOnly()
     {
         IsProcessSignalsOnly = !IsProcessSignalsOnly;
-        _processPage = 1;
+        ResetPageForTab(InspectorTab.ProcessTree);
         NotifyProcessTreeControlsChanged();
         if (SelectedTab == InspectorTab.ProcessTree)
         {
@@ -1440,7 +1414,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             ApiSearchText = string.Empty;
             SetActiveApiCategorySilent(InspectorSignalTaxonomy.CategorySystem);
             IsApiFlaggedOnly = true;
-            _apiPage = 1;
+            ResetPageForTab(InspectorTab.Api);
         }
         finally
         {
@@ -1521,7 +1495,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             ClearTabFilterStateSilent(InspectorTab.ProcessTree);
             ProcessSearchText = string.Empty;
             IsProcessSignalsOnly = false;
-            _processPage = 1;
+            ResetPageForTab(InspectorTab.ProcessTree);
         }
         finally
         {
@@ -1622,7 +1596,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             SetActiveApiCategorySilent(InspectorSignalTaxonomy.CategoryAll);
             IsApiFlaggedOnly = false;
             ApiSearchText = searchText ?? string.Empty;
-            _apiPage = 1;
+            ResetPageForTab(InspectorTab.Api);
 
             if (pid > 0)
             {
@@ -1749,27 +1723,24 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         try
         {
             ClearTabFilterStateSilent(targetTab.Value);
+            ResetPageForTab(targetTab.Value);
             switch (targetTab.Value)
             {
                 case InspectorTab.ProcessTree:
                     ProcessSearchText = string.Empty;
                     IsProcessSignalsOnly = false;
-                    _processPage = 1;
                     break;
 
                 case InspectorTab.Files:
                     FileSearchText = string.Empty;
-                    _filePage = 1;
                     break;
 
                 case InspectorTab.Registry:
                     RegistrySearchText = string.Empty;
-                    _registryPage = 1;
                     break;
 
                 case InspectorTab.Network:
                     NetworkSearchText = string.Empty;
-                    _networkPage = 1;
                     break;
             }
         }
@@ -1862,7 +1833,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             ProcessSortDescending = false;
         }
 
-        _processPage = 1;
+        ResetPageForTab(InspectorTab.ProcessTree);
         NotifyProcessSortHeaders();
         _activePageQueryTask = LoadTabPageAsync(InspectorTab.ProcessTree);
     }
@@ -1885,7 +1856,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             ArtifactSortDescending = false;
         }
 
-        _artifactPage = 1;
+        ResetPageForTab(InspectorTab.Artifacts);
         _activePageQueryTask = LoadTabPageAsync(InspectorTab.Artifacts);
     }
 
@@ -1907,7 +1878,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             FileSortDescending = false;
         }
 
-        _filePage = 1;
+        ResetPageForTab(InspectorTab.Files);
         _activePageQueryTask = LoadTabPageAsync(InspectorTab.Files);
     }
 
@@ -1929,7 +1900,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             RegistrySortDescending = false;
         }
 
-        _registryPage = 1;
+        ResetPageForTab(InspectorTab.Registry);
         _activePageQueryTask = LoadTabPageAsync(InspectorTab.Registry);
     }
 
@@ -1951,7 +1922,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             NetworkSortDescending = false;
         }
 
-        _networkPage = 1;
+        ResetPageForTab(InspectorTab.Network);
         _activePageQueryTask = LoadTabPageAsync(InspectorTab.Network);
     }
 
@@ -1973,7 +1944,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             ApiSortDescending = false;
         }
 
-        _apiPage = 1;
+        ResetPageForTab(InspectorTab.Api);
         _activePageQueryTask = LoadTabPageAsync(InspectorTab.Api);
     }
 
@@ -1982,74 +1953,22 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void PreviousPage()
     {
-        switch (SelectedTab)
+        if (_paginationByTab.TryGetValue(SelectedTab, out TablePaginationState? state)
+            && state.Page > 1)
         {
-            case InspectorTab.ProcessTree when _processPage > 1:
-                _processPage--;
-                _activePageQueryTask = LoadTabPageAsync(InspectorTab.ProcessTree);
-                break;
-
-            case InspectorTab.Artifacts when _artifactPage > 1:
-                _artifactPage--;
-                _activePageQueryTask = LoadTabPageAsync(InspectorTab.Artifacts);
-                break;
-
-            case InspectorTab.Files when _filePage > 1:
-                _filePage--;
-                _activePageQueryTask = LoadTabPageAsync(InspectorTab.Files);
-                break;
-
-            case InspectorTab.Registry when _registryPage > 1:
-                _registryPage--;
-                _activePageQueryTask = LoadTabPageAsync(InspectorTab.Registry);
-                break;
-
-            case InspectorTab.Network when _networkPage > 1:
-                _networkPage--;
-                _activePageQueryTask = LoadTabPageAsync(InspectorTab.Network);
-                break;
-
-            case InspectorTab.Api when _apiPage > 1:
-                _apiPage--;
-                _activePageQueryTask = LoadTabPageAsync(InspectorTab.Api);
-                break;
+            state.Page--;
+            _activePageQueryTask = LoadTabPageAsync(SelectedTab);
         }
     }
 
     [RelayCommand]
     private void NextPage()
     {
-        switch (SelectedTab)
+        if (_paginationByTab.TryGetValue(SelectedTab, out TablePaginationState? state)
+            && state.Page < state.TotalPages)
         {
-            case InspectorTab.ProcessTree when _processPage < _processTotalPages:
-                _processPage++;
-                _activePageQueryTask = LoadTabPageAsync(InspectorTab.ProcessTree);
-                break;
-
-            case InspectorTab.Artifacts when _artifactPage < _artifactTotalPages:
-                _artifactPage++;
-                _activePageQueryTask = LoadTabPageAsync(InspectorTab.Artifacts);
-                break;
-
-            case InspectorTab.Files when _filePage < _fileTotalPages:
-                _filePage++;
-                _activePageQueryTask = LoadTabPageAsync(InspectorTab.Files);
-                break;
-
-            case InspectorTab.Registry when _registryPage < _registryTotalPages:
-                _registryPage++;
-                _activePageQueryTask = LoadTabPageAsync(InspectorTab.Registry);
-                break;
-
-            case InspectorTab.Network when _networkPage < _networkTotalPages:
-                _networkPage++;
-                _activePageQueryTask = LoadTabPageAsync(InspectorTab.Network);
-                break;
-
-            case InspectorTab.Api when _apiPage < _apiTotalPages:
-                _apiPage++;
-                _activePageQueryTask = LoadTabPageAsync(InspectorTab.Api);
-                break;
+            state.Page++;
+            _activePageQueryTask = LoadTabPageAsync(SelectedTab);
         }
     }
 
@@ -2540,18 +2459,12 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             PagedRegistry.Clear();
             PagedNetwork.Clear();
             PagedApiEvents.Clear();
-            _processTotalCount = 0;
-            _processTotalPages = 1;
-            _artifactTotalCount = 0;
-            _artifactTotalPages = 1;
-            _fileTotalCount = 0;
-            _fileTotalPages = 1;
-            _registryTotalCount = 0;
-            _registryTotalPages = 1;
-            _networkTotalCount = 0;
-            _networkTotalPages = 1;
-            _apiTotalCount = 0;
-            _apiTotalPages = 1;
+            foreach (TablePaginationState state in _paginationByTab.Values)
+            {
+                state.TotalCount = 0;
+                state.TotalPages = 1;
+            }
+
             NotifyTableEmptinessChanged();
             NotifyPaginationChanged();
             NotifyProcessTreeControlsChanged();
@@ -2714,13 +2627,16 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         string? locateItemKey)
     {
         TelemetryFilterGroup? filterGroup = GetTabFilterGroup(tab);
+        int requestedPage = Math.Max(
+            1,
+            pageOverride ?? (_paginationByTab.TryGetValue(tab, out TablePaginationState? pagination) ? pagination.Page : 1));
 
         return tab switch
         {
             InspectorTab.ProcessTree => new TelemetryPageQueryRequest(
                 SandboxId: sandboxId,
                 Tab: TelemetryPageTab.ProcessTree,
-                Page: Math.Max(1, pageOverride ?? _processPage),
+                Page: requestedPage,
                 PageSize: ProcessTreePageSize,
                 SearchText: ProcessSearchText.Trim(),
                 FilterKey: IsProcessSignalsOnly ? "WithSignals" : "All",
@@ -2733,7 +2649,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             InspectorTab.Artifacts => new TelemetryPageQueryRequest(
                 SandboxId: sandboxId,
                 Tab: TelemetryPageTab.Artifacts,
-                Page: Math.Max(1, pageOverride ?? _artifactPage),
+                Page: requestedPage,
                 PageSize: PageSize,
                 SearchText: ArtifactSearchText.Trim(),
                 FilterKey: "All",
@@ -2746,7 +2662,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             InspectorTab.Files => new TelemetryPageQueryRequest(
                 SandboxId: sandboxId,
                 Tab: TelemetryPageTab.Files,
-                Page: Math.Max(1, pageOverride ?? _filePage),
+                Page: requestedPage,
                 PageSize: PageSize,
                 SearchText: FileSearchText.Trim(),
                 FilterKey: "All",
@@ -2759,7 +2675,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             InspectorTab.Registry => new TelemetryPageQueryRequest(
                 SandboxId: sandboxId,
                 Tab: TelemetryPageTab.Registry,
-                Page: Math.Max(1, pageOverride ?? _registryPage),
+                Page: requestedPage,
                 PageSize: PageSize,
                 SearchText: RegistrySearchText.Trim(),
                 FilterKey: "All",
@@ -2772,7 +2688,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             InspectorTab.Network => new TelemetryPageQueryRequest(
                 SandboxId: sandboxId,
                 Tab: TelemetryPageTab.Network,
-                Page: Math.Max(1, pageOverride ?? _networkPage),
+                Page: requestedPage,
                 PageSize: PageSize,
                 SearchText: NetworkSearchText.Trim(),
                 FilterKey: "All",
@@ -2785,7 +2701,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             _ => new TelemetryPageQueryRequest(
                 SandboxId: sandboxId,
                 Tab: TelemetryPageTab.Api,
-                Page: Math.Max(1, pageOverride ?? _apiPage),
+                Page: requestedPage,
                 PageSize: PageSize,
                 SearchText: ApiSearchText.Trim(),
                 FilterKey: BuildApiFilterKey(),
@@ -2819,14 +2735,17 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         int safeTotalPages = Math.Max(1, page.TotalPages);
         int safePage = Math.Clamp(page.Page, 1, safeTotalPages);
         int? locatedRowIndex = page.LocatedRowIndexOnPage;
+        if (_paginationByTab.TryGetValue(tab, out TablePaginationState? pagination))
+        {
+            pagination.TotalCount = page.TotalCount;
+            pagination.TotalPages = safeTotalPages;
+            pagination.Page = safePage;
+        }
 
         switch (tab)
         {
             case InspectorTab.ProcessTree:
             {
-                _processTotalCount = page.TotalCount;
-                _processTotalPages = safeTotalPages;
-                _processPage = safePage;
                 locatedRowIndex = ApplyProcessTreePage(page.Processes ?? [], activeSelectionKey, locateItemKey)
                     ?? locatedRowIndex;
                 if (locatedRowIndex is int resolvedIdx && resolvedIdx >= 0 && resolvedIdx < PagedProcesses.Count)
@@ -2840,10 +2759,6 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
             case InspectorTab.Artifacts:
             {
-                _artifactTotalCount = page.TotalCount;
-                _artifactTotalPages = safeTotalPages;
-                _artifactPage = safePage;
-
                 PagedArtifacts.Clear();
                 IReadOnlyList<TelemetryArtifactRecord> items = page.Artifacts ?? [];
                 for (int i = 0; i < items.Count; i++)
@@ -2872,10 +2787,6 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
             case InspectorTab.Files:
             {
-                _fileTotalCount = page.TotalCount;
-                _fileTotalPages = safeTotalPages;
-                _filePage = safePage;
-
                 PagedFiles.Clear();
                 IReadOnlyList<TelemetryFileEvent> items = page.Files ?? [];
                 for (int i = 0; i < items.Count; i++)
@@ -2895,10 +2806,6 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
             case InspectorTab.Registry:
             {
-                _registryTotalCount = page.TotalCount;
-                _registryTotalPages = safeTotalPages;
-                _registryPage = safePage;
-
                 PagedRegistry.Clear();
                 IReadOnlyList<TelemetryRegistryEvent> items = page.Registry ?? [];
                 for (int i = 0; i < items.Count; i++)
@@ -2918,10 +2825,6 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
             case InspectorTab.Network:
             {
-                _networkTotalCount = page.TotalCount;
-                _networkTotalPages = safeTotalPages;
-                _networkPage = safePage;
-
                 PagedNetwork.Clear();
                 IReadOnlyList<TelemetryNetworkEvent> items = page.Network ?? [];
                 for (int i = 0; i < items.Count; i++)
@@ -2941,10 +2844,6 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
             case InspectorTab.Api:
             {
-                _apiTotalCount = page.TotalCount;
-                _apiTotalPages = safeTotalPages;
-                _apiPage = safePage;
-
                 PagedApiEvents.Clear();
                 IReadOnlyList<TelemetryApiEvent> items = page.ApiEvents ?? [];
                 for (int i = 0; i < items.Count; i++)
@@ -2971,26 +2870,9 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
     private void ResetPageForTab(InspectorTab tab)
     {
-        switch (tab)
+        if (_paginationByTab.TryGetValue(tab, out TablePaginationState? state))
         {
-            case InspectorTab.ProcessTree:
-                _processPage = 1;
-                break;
-            case InspectorTab.Artifacts:
-                _artifactPage = 1;
-                break;
-            case InspectorTab.Files:
-                _filePage = 1;
-                break;
-            case InspectorTab.Registry:
-                _registryPage = 1;
-                break;
-            case InspectorTab.Network:
-                _networkPage = 1;
-                break;
-            case InspectorTab.Api:
-                _apiPage = 1;
-                break;
+            state.Page = 1;
         }
     }
 

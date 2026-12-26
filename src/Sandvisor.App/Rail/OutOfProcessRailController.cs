@@ -404,7 +404,7 @@ public sealed class OutOfProcessRailController : IRailSessionController
     {
         string workerExePath = ResolveWorkerExecutablePath();
         string pipeName = BuildWorkerPipeName();
-        var currentUserSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        var currentUserSid = new SecurityIdentifier(ProcessTokenHelper.GetCurrentUserSid());
 
         NamedPipeServerStream serverPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
             pipeName,

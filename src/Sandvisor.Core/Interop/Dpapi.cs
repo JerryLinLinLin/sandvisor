@@ -70,7 +70,7 @@ public static class DpapiProtector
 
             if (outputBlob.pbData != nint.Zero)
             {
-                _ = DpapiNative.LocalFree(outputBlob.pbData);
+                _ = Kernel32.LocalFree(outputBlob.pbData);
             }
         }
     }
@@ -135,7 +135,7 @@ public static class DpapiProtector
                         new Span<byte>((void*)outputBlob.pbData, checked((int)outputBlob.cbData)));
                 }
 
-                _ = DpapiNative.LocalFree(outputBlob.pbData);
+                _ = Kernel32.LocalFree(outputBlob.pbData);
             }
         }
     }
@@ -154,7 +154,6 @@ internal static partial class DpapiNative
     internal const uint CRYPTPROTECT_LOCAL_MACHINE = 0x04;
 
     private const string Crypt32Dll = "crypt32.dll";
-    private const string Kernel32Dll = "kernel32.dll";
 
     [LibraryImport(Crypt32Dll, EntryPoint = "CryptProtectData", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -179,8 +178,4 @@ internal static partial class DpapiNative
         nint pPromptStruct,
         uint dwFlags,
         out DATA_BLOB pDataOut);
-
-    [LibraryImport(Kernel32Dll, EntryPoint = "LocalFree", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    internal static partial nint LocalFree(nint hMem);
 }

@@ -144,18 +144,18 @@ internal static class Program
         {
             if (remaining.Length == 0)
             {
-                return await VersionCommand.ExecuteAsync([], ctx, cancellationToken).ConfigureAwait(false);
+                return await VersionCommand.ExecuteAsync(ctx, [], cancellationToken).ConfigureAwait(false);
             }
 
             if (remaining.Length == 1
                 && string.Equals(remaining[0], "--check-service", StringComparison.OrdinalIgnoreCase))
             {
-                return await VersionCommand.ExecuteAsync(remaining, ctx, cancellationToken).ConfigureAwait(false);
+                return await VersionCommand.ExecuteAsync(ctx, remaining, cancellationToken).ConfigureAwait(false);
             }
 
             if (string.Equals(remaining[0], "version", StringComparison.OrdinalIgnoreCase))
             {
-                return await VersionCommand.ExecuteAsync(remaining[1..], ctx, cancellationToken).ConfigureAwait(false);
+                return await VersionCommand.ExecuteAsync(ctx, remaining[1..], cancellationToken).ConfigureAwait(false);
             }
 
             var verUsageErr = CliException.Usage(
@@ -192,19 +192,19 @@ internal static class Program
         {
             int exitCode = command switch
             {
-                "version" => await VersionCommand.ExecuteAsync(subArgs, ctx, cancellationToken).ConfigureAwait(false),
-                "status" => await StatusCommand.ExecuteAsync(subArgs, ctx, cancellationToken).ConfigureAwait(false),
-                "run" => await RunCommand.ExecuteRunAsync(subArgs, ctx, cancellationToken).ConfigureAwait(false),
-                "exec" => await ExecCommand.ExecuteAsync(subArgs, ctx, cancellationToken).ConfigureAwait(false),
-                "cp" => await CpCommand.ExecuteAsync(subArgs, ctx, cancellationToken).ConfigureAwait(false),
-                "gui" => await GuiCommand.ExecuteAsync(subArgs, ctx, cancellationToken).ConfigureAwait(false),
-                "choose" => await RunCommand.ExecuteChooseAsync(subArgs, ctx, cancellationToken).ConfigureAwait(false),
-                "launch" => await RunCommand.ExecuteLaunchGroupAsync(subArgs, ctx, cancellationToken).ConfigureAwait(false),
-                "sandbox" => await SandboxCommand.ExecuteAsync(subArgs, ctx, cancellationToken).ConfigureAwait(false),
-                "stop" => await SandboxCommand.ExecuteStopAsync(subArgs, ctx, cancellationToken).ConfigureAwait(false),
-                "save-state" => await SandboxCommand.ExecuteSaveStateAsync(subArgs, ctx, cancellationToken).ConfigureAwait(false),
-                "restart" => await SandboxCommand.ExecuteRestartAsync(subArgs, ctx, cancellationToken).ConfigureAwait(false),
-                "snapshot" => await SnapshotCommand.ExecuteAsync(subArgs, ctx, cancellationToken).ConfigureAwait(false),
+                "version" => await VersionCommand.ExecuteAsync(ctx, subArgs, cancellationToken).ConfigureAwait(false),
+                "status" => await StatusCommand.ExecuteAsync(ctx, subArgs, cancellationToken).ConfigureAwait(false),
+                "run" => await RunCommand.ExecuteRunAsync(ctx, subArgs, cancellationToken).ConfigureAwait(false),
+                "exec" => await ExecCommand.ExecuteAsync(ctx, subArgs, cancellationToken).ConfigureAwait(false),
+                "cp" => await CpCommand.ExecuteAsync(ctx, subArgs, cancellationToken).ConfigureAwait(false),
+                "gui" => await GuiCommand.ExecuteAsync(ctx, subArgs, cancellationToken).ConfigureAwait(false),
+                "choose" => await RunCommand.ExecuteChooseAsync(ctx, subArgs, cancellationToken).ConfigureAwait(false),
+                "launch" => await RunCommand.ExecuteLaunchGroupAsync(ctx, subArgs, cancellationToken).ConfigureAwait(false),
+                "sandbox" => await SandboxCommand.ExecuteAsync(ctx, subArgs, cancellationToken).ConfigureAwait(false),
+                "stop" => await SandboxCommand.ExecuteStopAsync(ctx, subArgs, cancellationToken).ConfigureAwait(false),
+                "save-state" => await SandboxCommand.ExecuteSaveStateAsync(ctx, subArgs, cancellationToken).ConfigureAwait(false),
+                "restart" => await SandboxCommand.ExecuteRestartAsync(ctx, subArgs, cancellationToken).ConfigureAwait(false),
+                "snapshot" => await SnapshotCommand.ExecuteAsync(ctx, subArgs, cancellationToken).ConfigureAwait(false),
                 "network" => await NetworkCommand.ExecuteAsync(ctx, subArgs, cancellationToken).ConfigureAwait(false),
                 "telemetry" => await TelemetryCommand.ExecuteAsync(ctx, subArgs, cancellationToken).ConfigureAwait(false),
                 "template" => await TemplateCommand.ExecuteAsync(ctx, subArgs, cancellationToken).ConfigureAwait(false),
@@ -265,7 +265,7 @@ internal static class Program
 
     private static RollingDiagnosticLogger? CreateCliLoggerOrNull(CliRuntimeEnvironment env)
     {
-        if (PipeSecurityHelper.IsCurrentProcessElevatedAdmin())
+        if (ProcessTokenHelper.IsCurrentProcessElevatedAdmin())
         {
             // Never write elevated CLI logs into user-writable %LocalAppData%\Sandvisor\logs,
             // and never touch host C:\ProgramData during in-process test runs.

@@ -5,6 +5,7 @@ using Avalonia.Markup.Xaml;
 using Avalonia.Media;
 using Avalonia.Styling;
 using Avalonia.Threading;
+using Sandvisor.App.Interop;
 using Sandvisor.App.Rail;
 using Sandvisor.App.Services;
 using Sandvisor.App.Tray;
@@ -217,7 +218,10 @@ public sealed partial class App : Application, IDisposable
             INativeNotificationService notificationService;
             if (isManagedByTrayHost && bridgeClient is not null && bridgeRail is not null)
             {
-                notificationService = new TrayBridgeNotificationService(this, bridgeClient, bridgeRail);
+                notificationService = new TrayBridgeNotificationService(
+                    IsMainWindowCurrentlyFocused,
+                    bridgeClient,
+                    bridgeRail);
             }
             else
             {
@@ -1074,7 +1078,7 @@ public sealed partial class App : Application, IDisposable
 
         if (hwnd != nint.Zero)
         {
-            return WinRtNotificationInterop.GetForegroundWindow() == hwnd;
+            return User32.GetForegroundWindow() == hwnd;
         }
 
         return Dispatcher.UIThread.CheckAccess()
@@ -1089,140 +1093,13 @@ public sealed partial class App : Application, IDisposable
             return false;
         }
 
-        nint foregroundHwnd = WinRtNotificationInterop.GetForegroundWindow();
+        nint foregroundHwnd = User32.GetForegroundWindow();
         if (foregroundHwnd == nint.Zero)
         {
             return false;
         }
 
-        _ = WinRtNotificationInterop.GetWindowThreadProcessId(foregroundHwnd, out uint processId);
+        _ = User32.GetWindowThreadProcessId(foregroundHwnd, out uint processId);
         return processId > 0 && railController.IsWorkerProcessForSandbox(sandboxId, unchecked((int)processId));
-    }
-
-    private static bool IsBridgeRailWorkerWindowCurrentlyFocused(TrayBridgeRailController bridgeRail, string sandboxId)
-    {
-        if (string.IsNullOrWhiteSpace(sandboxId))
-        {
-            return false;
-        }
-
-        nint foregroundHwnd = WinRtNotificationInterop.GetForegroundWindow();
-        if (foregroundHwnd == nint.Zero)
-        {
-            return false;
-        }
-
-        _ = WinRtNotificationInterop.GetWindowThreadProcessId(foregroundHwnd, out uint processId);
-        return processId > 0 && bridgeRail.IsWorkerProcessForSandbox(sandboxId, unchecked((int)processId));
-    }
-
-    private sealed class TrayBridgeNotificationService(
-        App app,
-        TrayHostBridgeClient bridgeClient,
-        TrayBridgeRailController bridgeRail)
-        : INativeNotificationService
-    {
-        public bool IsMainWindowFocused => app.IsMainWindowCurrentlyFocused();
-
-        public bool IsRailWindowFocusedForSandbox(string sandboxId) =>
-            IsBridgeRailWorkerWindowCurrentlyFocused(bridgeRail, sandboxId);
-
-        public void Show(
-            string title,
-            string message,
-            NativeNotificationSeverity severity = NativeNotificationSeverity.Info,
-            string? sandboxIdToOpen = null,
-            string? tag = null,
-            string? group = null)
-        {
-            if (!bridgeClient.IsConnected)
-            {
-                return;
-            }
-
-            _ = bridgeClient.SendRequestAsync(new TrayBridgeRequest(
-                RequestId: Guid.NewGuid().ToString("N"),
-                Command: TrayBridgeCommands.ShowNotification,
-                NotificationTitle: title,
-                NotificationMessage: message,
-                NotificationSeverity: (int)severity,
-                NotificationSandboxId: string.IsNullOrWhiteSpace(sandboxIdToOpen) ? null : sandboxIdToOpen,
-                NotificationTag: tag,
-                NotificationGroup: group));
-        }
-
-        public void ShowProgress(
-            string tag,
-            string group,
-            string title,
-            string targetLabel,
-            string statusText,
-            double progressValue,
-            string? valueStringOverride = null,
-            bool isIndeterminate = false,
-            string? sandboxIdToOpen = null,
-            string? cancelActionLabel = null,
-            string? cancelOperationId = null)
-        {
-            if (!bridgeClient.IsConnected)
-            {
-                return;
-            }
-
-            _ = bridgeClient.SendRequestAsync(new TrayBridgeRequest(
-                RequestId: Guid.NewGuid().ToString("N"),
-                Command: TrayBridgeCommands.ShowProgressNotification,
-                NotificationTag: tag,
-                NotificationGroup: group,
-                NotificationTitle: title,
-                NotificationTargetLabel: targetLabel,
-                NotificationStatusText: statusText,
-                NotificationProgressValue: progressValue,
-                NotificationValueStringOverride: valueStringOverride,
-                NotificationIsIndeterminate: isIndeterminate,
-                NotificationSandboxId: string.IsNullOrWhiteSpace(sandboxIdToOpen) ? null : sandboxIdToOpen,
-                NotificationCancelLabel: cancelActionLabel,
-                NotificationCancelOperationId: cancelOperationId));
-        }
-
-        public void UpdateProgress(
-            string tag,
-            string group,
-            uint sequenceNumber,
-            string statusText,
-            double progressValue,
-            string? valueStringOverride = null,
-            bool isIndeterminate = false)
-        {
-            if (!bridgeClient.IsConnected)
-            {
-                return;
-            }
-
-            _ = bridgeClient.SendRequestAsync(new TrayBridgeRequest(
-                RequestId: Guid.NewGuid().ToString("N"),
-                Command: TrayBridgeCommands.UpdateProgressNotification,
-                NotificationTag: tag,
-                NotificationGroup: group,
-                NotificationSequenceNumber: sequenceNumber,
-                NotificationStatusText: statusText,
-                NotificationProgressValue: progressValue,
-                NotificationValueStringOverride: valueStringOverride,
-                NotificationIsIndeterminate: isIndeterminate));
-        }
-
-        public void Remove(string tag, string group)
-        {
-            if (!bridgeClient.IsConnected)
-            {
-                return;
-            }
-
-            _ = bridgeClient.SendRequestAsync(new TrayBridgeRequest(
-                RequestId: Guid.NewGuid().ToString("N"),
-                Command: TrayBridgeCommands.RemoveNotification,
-                NotificationTag: tag,
-                NotificationGroup: group));
-        }
     }
 }

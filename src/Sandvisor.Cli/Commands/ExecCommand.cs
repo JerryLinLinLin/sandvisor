@@ -9,6 +9,27 @@ namespace Sandvisor.Cli.Commands;
 
 internal static class ExecCommand
 {
+    private sealed record ParsedExecInvocation(
+        bool Ephemeral,
+        bool Keep,
+        bool AutoStart,
+        bool Detach,
+        bool Elevated,
+        bool StdinEnabled,
+        string? Shell,
+        string? WorkDir,
+        IReadOnlyList<string> EnvVars,
+        int MaxOutputKb,
+        string OutputEncoding,
+        int? ExecTimeoutSeconds,
+        string? SandboxSelector,
+        string[] CommandArgs,
+        string? TemplateArg,
+        string? NetworkArg,
+        IReadOnlyList<string> EphemeralTargetSpecs,
+        bool? MonitoringOverride,
+        bool? ApiHookOverride);
+
     private const int DefaultForegroundTimeoutSeconds = 120;
     private const int DefaultForegroundMaxOutputKb = 1024;
     private const int DefaultDetachedMaxOutputKb = 512;
@@ -42,23 +63,131 @@ internal static class ExecCommand
         new("keep"),
     ];
 
-    private static readonly HashSet<string> s_valueExpectingExecOptions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "--shell", "-s",
-        "--workdir", "-w",
-        "--env", "-e",
-        "--max-output-kb",
-        "--output-encoding",
-        "--template",
-        "--network",
-        "--target",
-    };
+    private static readonly HashSet<string> s_valueExpectingExecOptions =
+        CliArgumentParser.BuildValueExpectingOptionSet(s_execOptions);
 
     public static async Task<int> ExecuteAsync(
-        string[] args,
         CliContext ctx,
+        string[] args,
         CancellationToken cancellationToken,
         string commandName = "exec")
+    {
+        ParsedExecInvocation invocation = ParseAndValidateInvocation(ctx, args, commandName);
+        var warnings = new List<string>();
+        (string sandboxId, string sandboxName, bool sandboxStarted) = await ResolveTargetSandboxAsync(
+            ctx,
+            invocation,
+            warnings,
+            commandName,
+            cancellationToken).ConfigureAwait(false);
+        bool? sandboxKept = invocation.Ephemeral ? invocation.Keep : null;
+
+        try
+        {
+            var execRequest = new ExecCommandRequest(
+                SandboxId: sandboxId,
+                CommandArgs: invocation.CommandArgs,
+                Shell: invocation.Shell,
+                WorkingDirectory: invocation.WorkDir,
+                EnvironmentVariables: invocation.EnvVars.Count > 0 ? invocation.EnvVars : null,
+                Elevated: invocation.Elevated,
+                StdinEnabled: invocation.StdinEnabled,
+                TimeoutSeconds: invocation.ExecTimeoutSeconds,
+                MaxOutputKb: invocation.MaxOutputKb,
+                Detach: invocation.Detach);
+
+            await using CliExecStreamConnection stream = await ctx.Ipc.OpenExecStreamAsync(
+                new IpcRequest(
+                    RequestId: Guid.NewGuid().ToString("N"),
+                    Command: IpcCommandNames.ExecCommand,
+                    ExecCommand: execRequest),
+                commandName,
+                cancellationToken).ConfigureAwait(false);
+
+            if (stream.Sandbox is not null && !string.IsNullOrWhiteSpace(stream.Sandbox.Name))
+            {
+                sandboxName = stream.Sandbox.Name;
+            }
+
+            ExecStreamFrame? startedFrame = await stream.ReceiveFrameAsync(cancellationToken).ConfigureAwait(false);
+            if (startedFrame is null)
+            {
+                throw CliException.ServiceUnavailable(
+                    "Sandvisor service closed exec stream before sending start metadata.",
+                    command: commandName);
+            }
+
+            if (string.Equals(startedFrame.Type, ExecStreamFrameTypes.Error, StringComparison.OrdinalIgnoreCase))
+            {
+                throw MapStreamError(startedFrame, commandName);
+            }
+
+            string executionId = startedFrame.ExecutionId ?? string.Empty;
+            int guestPid = startedFrame.GuestPid ?? 0;
+            string resolvedWorkDir = startedFrame.WorkingDirectory ?? string.Empty;
+            string userContext = startedFrame.UserContext ?? (invocation.Elevated ? "elevated" : "standard");
+            DateTimeOffset startedAtUtc = startedFrame.StartedAtUtc ?? DateTimeOffset.UtcNow;
+
+            if (invocation.Detach)
+            {
+                return WriteDetachedResult(
+                    ctx,
+                    commandName,
+                    sandboxId,
+                    sandboxName,
+                    sandboxStarted,
+                    sandboxKept,
+                    executionId,
+                    guestPid,
+                    startedAtUtc,
+                    resolvedWorkDir,
+                    userContext,
+                    invocation.OutputEncoding,
+                    warnings);
+            }
+
+            return await RunForegroundStreamAsync(
+                ctx,
+                stream,
+                invocation,
+                commandName,
+                sandboxId,
+                sandboxName,
+                sandboxStarted,
+                sandboxKept,
+                executionId,
+                guestPid,
+                startedAtUtc,
+                resolvedWorkDir,
+                userContext,
+                warnings,
+                cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (invocation.Ephemeral && !invocation.Keep)
+            {
+                try
+                {
+                    _ = await ctx.Ipc.SendAsync(
+                        new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.StopSandbox, SandboxId: sandboxId),
+                        commandName,
+                        CancellationToken.None,
+                        defaultTimeout: TimeSpan.FromSeconds(30),
+                        allowUacRetry: false,
+                        ignoreGlobalTimeoutOverride: true).ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                }
+            }
+        }
+    }
+
+    private static ParsedExecInvocation ParseAndValidateInvocation(
+        CliContext ctx,
+        string[] args,
+        string commandName)
     {
         (string[] optionAndTargetArgs, string[]? postDashCommandArgs) = SplitAtFirstDoubleDash(args);
         ParsedCommandArgs parsed = CliArgumentParser.Parse(optionAndTargetArgs, s_execOptions, commandName);
@@ -164,65 +293,11 @@ internal static class ExecCommand
                 command: commandName);
         }
 
-        string? sandboxSelector = null;
-        string[] commandArgs;
-
-        if (ephemeral)
-        {
-            if (postDashCommandArgs is not null)
-            {
-                if (parsed.Positionals.Count > 0)
-                {
-                    throw CliException.Usage(
-                        $"Unexpected positional argument '{parsed.Positionals[0]}' when using '--ephemeral'.",
-                        hint: "Usage: sandvisor exec --ephemeral [options] -- <command> [args...]",
-                        command: commandName);
-                }
-
-                commandArgs = postDashCommandArgs;
-            }
-            else
-            {
-                commandArgs = [.. parsed.Positionals];
-            }
-        }
-        else
-        {
-            if (postDashCommandArgs is not null)
-            {
-                if (parsed.Positionals.Count == 0)
-                {
-                    throw CliException.Usage(
-                        "Missing <sandbox-id-or-name> before '--'.",
-                        hint: "Usage: sandvisor exec <sandbox-id-or-name> [options] -- <command> [args...]",
-                        command: commandName);
-                }
-
-                if (parsed.Positionals.Count > 1)
-                {
-                    throw CliException.Usage(
-                        $"Unexpected positional argument '{parsed.Positionals[1]}' before '--'.",
-                        hint: "Place all guest command arguments after '--'.",
-                        command: commandName);
-                }
-
-                sandboxSelector = parsed.Positionals[0].Trim();
-                commandArgs = postDashCommandArgs;
-            }
-            else
-            {
-                if (parsed.Positionals.Count < 2)
-                {
-                    throw CliException.Usage(
-                        "Usage: sandvisor exec <sandbox-id-or-name> [options] -- <command> [args...]",
-                        hint: "Or use '--ephemeral' for a one-shot clean sandbox.",
-                        command: commandName);
-                }
-
-                sandboxSelector = parsed.Positionals[0].Trim();
-                commandArgs = [.. parsed.Positionals.Skip(1)];
-            }
-        }
+        (string? sandboxSelector, string[] commandArgs) = ExtractSelectorAndCommandArgs(
+            parsed.Positionals,
+            postDashCommandArgs,
+            ephemeral,
+            commandName);
 
         if (commandArgs.Length == 0 || string.IsNullOrWhiteSpace(commandArgs[0]))
         {
@@ -250,367 +325,405 @@ internal static class ExecCommand
 
         bool stdinEnabled = !detach && (explicitStdin ?? ctx.Env.IsInputRedirected);
 
-        string sandboxId;
-        string sandboxName;
-        bool sandboxStarted = false;
-        bool? sandboxKept = ephemeral ? keep : null;
-        var warnings = new List<string>();
+        return new ParsedExecInvocation(
+            Ephemeral: ephemeral,
+            Keep: keep,
+            AutoStart: autoStart,
+            Detach: detach,
+            Elevated: elevated,
+            StdinEnabled: stdinEnabled,
+            Shell: shell,
+            WorkDir: workdir,
+            EnvVars: envVars,
+            MaxOutputKb: maxOutputKb,
+            OutputEncoding: outputEncoding,
+            ExecTimeoutSeconds: execTimeoutSeconds,
+            SandboxSelector: sandboxSelector,
+            CommandArgs: commandArgs,
+            TemplateArg: templateArg,
+            NetworkArg: networkArg,
+            EphemeralTargetSpecs: ephemeralTargetSpecs,
+            MonitoringOverride: monitoringOverride,
+            ApiHookOverride: apiHookOverride);
+    }
 
+    private static (string? SandboxSelector, string[] CommandArgs) ExtractSelectorAndCommandArgs(
+        IReadOnlyList<string> positionals,
+        string[]? postDashCommandArgs,
+        bool ephemeral,
+        string commandName)
+    {
         if (ephemeral)
         {
-            (sandboxId, sandboxName, string? launchWarn) = await LaunchEphemeralForExecAsync(
-                templateArg,
-                networkArg,
-                ephemeralTargetSpecs,
-                monitoringOverride,
-                apiHookOverride,
+            if (postDashCommandArgs is not null)
+            {
+                if (positionals.Count > 0)
+                {
+                    throw CliException.Usage(
+                        $"Unexpected positional argument '{positionals[0]}' when using '--ephemeral'.",
+                        hint: "Usage: sandvisor exec --ephemeral [options] -- <command> [args...]",
+                        command: commandName);
+                }
+
+                return (null, postDashCommandArgs);
+            }
+
+            return (null, [.. positionals]);
+        }
+
+        if (postDashCommandArgs is not null)
+        {
+            if (positionals.Count == 0)
+            {
+                throw CliException.Usage(
+                    "Missing <sandbox-id-or-name> before '--'.",
+                    hint: "Usage: sandvisor exec <sandbox-id-or-name> [options] -- <command> [args...]",
+                    command: commandName);
+            }
+
+            if (positionals.Count > 1)
+            {
+                throw CliException.Usage(
+                    $"Unexpected positional argument '{positionals[1]}' before '--'.",
+                    hint: "Place all guest command arguments after '--'.",
+                    command: commandName);
+            }
+
+            return (positionals[0].Trim(), postDashCommandArgs);
+        }
+
+        if (positionals.Count < 2)
+        {
+            throw CliException.Usage(
+                "Usage: sandvisor exec <sandbox-id-or-name> [options] -- <command> [args...]",
+                hint: "Or use '--ephemeral' for a one-shot clean sandbox.",
+                command: commandName);
+        }
+
+        return (positionals[0].Trim(), [.. positionals.Skip(1)]);
+    }
+
+    private static async Task<(string SandboxId, string SandboxName, bool SandboxStarted)> ResolveTargetSandboxAsync(
+        CliContext ctx,
+        ParsedExecInvocation invocation,
+        List<string> warnings,
+        string commandName,
+        CancellationToken cancellationToken)
+    {
+        if (invocation.Ephemeral)
+        {
+            (string sandboxId, string sandboxName, string? launchWarn) = await LaunchEphemeralForExecAsync(
+                invocation.TemplateArg,
+                invocation.NetworkArg,
+                invocation.EphemeralTargetSpecs,
+                invocation.MonitoringOverride,
+                invocation.ApiHookOverride,
                 ctx,
                 commandName,
                 cancellationToken).ConfigureAwait(false);
-            sandboxStarted = true;
             if (!string.IsNullOrWhiteSpace(launchWarn))
             {
                 warnings.Add(launchWarn);
             }
+
+            return (sandboxId, sandboxName, true);
         }
-        else if (autoStart)
+
+        if (invocation.AutoStart)
         {
-            (sandboxId, sandboxName, sandboxStarted, string? startWarn) = await ResolveAndEnsureRunningAsync(
-                sandboxSelector!,
-                ctx,
-                commandName,
-                cancellationToken).ConfigureAwait(false);
+            (string sandboxId, string sandboxName, bool sandboxStarted, string? startWarn) =
+                await ResolveAndEnsureRunningAsync(
+                    invocation.SandboxSelector!,
+                    ctx,
+                    commandName,
+                    cancellationToken).ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(startWarn))
             {
                 warnings.Add(startWarn);
             }
+
+            return (sandboxId, sandboxName, sandboxStarted);
         }
-        else
+
+        string directId = await ResourceResolver
+            .ResolveSandboxIdForDirectCommandAsync(invocation.SandboxSelector!, ctx.Ipc, commandName, cancellationToken)
+            .ConfigureAwait(false);
+        return (directId, directId, false);
+    }
+
+    private static int WriteDetachedResult(
+        CliContext ctx,
+        string commandName,
+        string sandboxId,
+        string sandboxName,
+        bool sandboxStarted,
+        bool? sandboxKept,
+        string executionId,
+        int guestPid,
+        DateTimeOffset startedAtUtc,
+        string resolvedWorkDir,
+        string userContext,
+        string outputEncoding,
+        List<string> warnings)
+    {
+        var detachDto = new CliExecResultDto(
+            SandboxId: sandboxId,
+            SandboxName: sandboxName,
+            SandboxStarted: sandboxStarted,
+            SandboxKept: sandboxKept,
+            ExecutionId: executionId,
+            Status: ExecJobStatuses.Running,
+            GuestPid: guestPid,
+            ExitCode: null,
+            TimedOut: false,
+            Canceled: false,
+            StartedAtUtc: startedAtUtc,
+            CompletedAtUtc: null,
+            DurationMs: 0,
+            WorkingDirectory: resolvedWorkDir,
+            UserContext: userContext,
+            OutputEncoding: outputEncoding,
+            Stdout: null,
+            Stderr: null,
+            StdoutBytes: 0,
+            StderrBytes: 0,
+            StdoutTruncated: false,
+            StderrTruncated: false);
+
+        return ctx.Output.WriteResult(
+            commandName,
+            detachDto,
+            CliJsonContext.Default.CliExecResultDto,
+            writeHuman: () => CliTextFormatter.WriteKeyValues(ctx.Output.Stdout,
+            [
+                ("Execution ID", executionId),
+                ("Sandbox ID", sandboxId),
+                ("Guest PID", guestPid.ToString(CultureInfo.InvariantCulture)),
+                ("Status", ExecJobStatuses.Running),
+                ("Working Directory", resolvedWorkDir),
+                ("User Context", userContext),
+            ]),
+            writeQuiet: () => ctx.Output.Stdout.WriteLine(CliTextFormatter.SanitizeDisplay(executionId)),
+            warnings: warnings);
+    }
+
+    private static async Task<int> RunForegroundStreamAsync(
+        CliContext ctx,
+        CliExecStreamConnection stream,
+        ParsedExecInvocation invocation,
+        string commandName,
+        string sandboxId,
+        string sandboxName,
+        bool sandboxStarted,
+        bool? sandboxKept,
+        string executionId,
+        int guestPid,
+        DateTimeOffset startedAtUtc,
+        string resolvedWorkDir,
+        string userContext,
+        List<string> warnings,
+        CancellationToken cancellationToken)
+    {
+        using var stdinPumpCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        Task? stdinPumpTask = invocation.StdinEnabled
+            ? Task.Run(() => PumpHostStdinAsync(ctx.Env, stream, stdinPumpCts.Token), CancellationToken.None)
+            : null;
+
+        using CancellationTokenRegistration cancelReg = cancellationToken.Register(() =>
         {
-            sandboxId = await ResourceResolver
-                .ResolveSandboxIdForDirectCommandAsync(sandboxSelector!, ctx.Ipc, commandName, cancellationToken)
-                .ConfigureAwait(false);
-            sandboxName = sandboxId;
-        }
+            _ = TrySendCancelFrameAsync(stream);
+        });
+
+        int maxCaptureBytes = invocation.MaxOutputKb * 1024;
+        using var jsonStdoutBuffer = ctx.Output.IsJson ? new MemoryStream() : null;
+        using var jsonStderrBuffer = ctx.Output.IsJson ? new MemoryStream() : null;
+        long observedStdoutBytes = 0;
+        long observedStderrBytes = 0;
+        bool stdoutTruncated = false;
+        bool stderrTruncated = false;
+
+        Stream? humanStdoutRaw = !ctx.Output.IsJson ? ResolveRawOutputStream(ctx.Env, isStderr: false) : null;
+        Stream? humanStderrRaw = !ctx.Output.IsJson ? ResolveRawOutputStream(ctx.Env, isStderr: true) : null;
+
+        ExecStreamFrame? exitedFrame = null;
 
         try
         {
-            var execRequest = new ExecCommandRequest(
-                SandboxId: sandboxId,
-                CommandArgs: commandArgs,
-                Shell: shell,
-                WorkingDirectory: workdir,
-                EnvironmentVariables: envVars.Count > 0 ? envVars : null,
-                Elevated: elevated,
-                StdinEnabled: stdinEnabled,
-                TimeoutSeconds: execTimeoutSeconds,
-                MaxOutputKb: maxOutputKb,
-                Detach: detach);
-
-            await using CliExecStreamConnection stream = await ctx.Ipc.OpenExecStreamAsync(
-                new IpcRequest(
-                    RequestId: Guid.NewGuid().ToString("N"),
-                    Command: IpcCommandNames.ExecCommand,
-                    ExecCommand: execRequest),
-                commandName,
-                cancellationToken).ConfigureAwait(false);
-
-            if (stream.Sandbox is not null && !string.IsNullOrWhiteSpace(stream.Sandbox.Name))
+            while (true)
             {
-                sandboxName = stream.Sandbox.Name;
-            }
-
-            ExecStreamFrame? startedFrame = await stream.ReceiveFrameAsync(cancellationToken).ConfigureAwait(false);
-            if (startedFrame is null)
-            {
-                throw CliException.ServiceUnavailable(
-                    "Sandvisor service closed exec stream before sending start metadata.",
-                    command: commandName);
-            }
-
-            if (string.Equals(startedFrame.Type, ExecStreamFrameTypes.Error, StringComparison.OrdinalIgnoreCase))
-            {
-                throw MapStreamError(startedFrame, commandName);
-            }
-
-            string executionId = startedFrame.ExecutionId ?? string.Empty;
-            int guestPid = startedFrame.GuestPid ?? 0;
-            string resolvedWorkDir = startedFrame.WorkingDirectory ?? string.Empty;
-            string userContext = startedFrame.UserContext ?? (elevated ? "elevated" : "standard");
-            DateTimeOffset startedAtUtc = startedFrame.StartedAtUtc ?? DateTimeOffset.UtcNow;
-
-            if (detach)
-            {
-                var detachDto = new CliExecResultDto(
-                    SandboxId: sandboxId,
-                    SandboxName: sandboxName,
-                    SandboxStarted: sandboxStarted,
-                    SandboxKept: sandboxKept,
-                    ExecutionId: executionId,
-                    Status: ExecJobStatuses.Running,
-                    GuestPid: guestPid,
-                    ExitCode: null,
-                    TimedOut: false,
-                    Canceled: false,
-                    StartedAtUtc: startedAtUtc,
-                    CompletedAtUtc: null,
-                    DurationMs: 0,
-                    WorkingDirectory: resolvedWorkDir,
-                    UserContext: userContext,
-                    OutputEncoding: outputEncoding,
-                    Stdout: null,
-                    Stderr: null,
-                    StdoutBytes: 0,
-                    StderrBytes: 0,
-                    StdoutTruncated: false,
-                    StderrTruncated: false);
-
-                if (ctx.Output.IsJson)
+                ExecStreamFrame? frame = await stream.ReceiveFrameAsync(cancellationToken).ConfigureAwait(false);
+                if (frame is null)
                 {
-                    ctx.Output.WriteJsonSuccess(commandName, detachDto, CliJsonContext.Default.CliExecResultDto, warnings);
-                }
-                else if (ctx.Output.IsQuiet)
-                {
-                    ctx.Output.Stdout.WriteLine(CliTextFormatter.SanitizeDisplay(executionId));
-                }
-                else
-                {
-                    ctx.Output.WriteWarnings(warnings);
-                    CliTextFormatter.WriteKeyValues(ctx.Output.Stdout,
-                    [
-                        ("Execution ID", executionId),
-                        ("Sandbox ID", sandboxId),
-                        ("Guest PID", guestPid.ToString(CultureInfo.InvariantCulture)),
-                        ("Status", ExecJobStatuses.Running),
-                        ("Working Directory", resolvedWorkDir),
-                        ("User Context", userContext),
-                    ]);
+                    break;
                 }
 
-                return CliExitCodes.Success;
-            }
-
-            // Foreground streaming execution.
-            using var stdinPumpCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            Task? stdinPumpTask = stdinEnabled
-                ? Task.Run(() => PumpHostStdinAsync(ctx.Env, stream, stdinPumpCts.Token), CancellationToken.None)
-                : null;
-
-            using CancellationTokenRegistration cancelReg = cancellationToken.Register(() =>
-            {
-                _ = TrySendCancelFrameAsync(stream);
-            });
-
-            int maxCaptureBytes = maxOutputKb * 1024;
-            using var jsonStdoutBuffer = ctx.Output.IsJson ? new MemoryStream() : null;
-            using var jsonStderrBuffer = ctx.Output.IsJson ? new MemoryStream() : null;
-            long observedStdoutBytes = 0;
-            long observedStderrBytes = 0;
-            bool stdoutTruncated = false;
-            bool stderrTruncated = false;
-
-            Stream? humanStdoutRaw = !ctx.Output.IsJson ? ResolveRawOutputStream(ctx.Env, isStderr: false) : null;
-            Stream? humanStderrRaw = !ctx.Output.IsJson ? ResolveRawOutputStream(ctx.Env, isStderr: true) : null;
-
-            ExecStreamFrame? exitedFrame = null;
-
-            try
-            {
-                while (true)
+                if (string.Equals(frame.Type, ExecStreamFrameTypes.Stdout, StringComparison.OrdinalIgnoreCase))
                 {
-                    ExecStreamFrame? frame = await stream.ReceiveFrameAsync(cancellationToken).ConfigureAwait(false);
-                    if (frame is null)
+                    byte[] bytes = DecodeFrameBytes(frame.DataBase64);
+                    if (bytes.Length > 0)
                     {
-                        break;
-                    }
-
-                    if (string.Equals(frame.Type, ExecStreamFrameTypes.Stdout, StringComparison.OrdinalIgnoreCase))
-                    {
-                        byte[] bytes = DecodeFrameBytes(frame.DataBase64);
-                        if (bytes.Length > 0)
+                        observedStdoutBytes += bytes.Length;
+                        if (ctx.Output.IsJson)
                         {
-                            observedStdoutBytes += bytes.Length;
-                            if (ctx.Output.IsJson)
-                            {
-                                AppendBounded(jsonStdoutBuffer!, bytes, maxCaptureBytes, ref stdoutTruncated);
-                            }
-                            else
-                            {
-                                await WriteHumanOutputChunkAsync(bytes, humanStdoutRaw, ctx.Env.Stdout, cancellationToken).ConfigureAwait(false);
-                            }
+                            AppendBounded(jsonStdoutBuffer!, bytes, maxCaptureBytes, ref stdoutTruncated);
                         }
-
-                        continue;
-                    }
-
-                    if (string.Equals(frame.Type, ExecStreamFrameTypes.Stderr, StringComparison.OrdinalIgnoreCase))
-                    {
-                        byte[] bytes = DecodeFrameBytes(frame.DataBase64);
-                        if (bytes.Length > 0)
+                        else
                         {
-                            observedStderrBytes += bytes.Length;
-                            if (ctx.Output.IsJson)
-                            {
-                                AppendBounded(jsonStderrBuffer!, bytes, maxCaptureBytes, ref stderrTruncated);
-                            }
-                            else
-                            {
-                                await WriteHumanOutputChunkAsync(bytes, humanStderrRaw, ctx.Env.Stderr, cancellationToken).ConfigureAwait(false);
-                            }
+                            await WriteHumanOutputChunkAsync(bytes, humanStdoutRaw, ctx.Env.Stdout, cancellationToken).ConfigureAwait(false);
                         }
-
-                        continue;
                     }
 
-                    if (string.Equals(frame.Type, ExecStreamFrameTypes.Exited, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                }
+
+                if (string.Equals(frame.Type, ExecStreamFrameTypes.Stderr, StringComparison.OrdinalIgnoreCase))
+                {
+                    byte[] bytes = DecodeFrameBytes(frame.DataBase64);
+                    if (bytes.Length > 0)
                     {
-                        exitedFrame = frame;
-                        break;
+                        observedStderrBytes += bytes.Length;
+                        if (ctx.Output.IsJson)
+                        {
+                            AppendBounded(jsonStderrBuffer!, bytes, maxCaptureBytes, ref stderrTruncated);
+                        }
+                        else
+                        {
+                            await WriteHumanOutputChunkAsync(bytes, humanStderrRaw, ctx.Env.Stderr, cancellationToken).ConfigureAwait(false);
+                        }
                     }
 
-                    if (string.Equals(frame.Type, ExecStreamFrameTypes.Error, StringComparison.OrdinalIgnoreCase))
-                    {
-                        throw MapStreamError(frame, commandName);
-                    }
+                    continue;
                 }
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                await TrySendCancelFrameAsync(stream).ConfigureAwait(false);
-                throw CliException.Canceled("Command cancelled by user.", command: commandName);
-            }
-            finally
-            {
-                await stdinPumpCts.CancelAsync().ConfigureAwait(false);
-                if (humanStdoutRaw is not null)
+
+                if (string.Equals(frame.Type, ExecStreamFrameTypes.Exited, StringComparison.OrdinalIgnoreCase))
                 {
-                    await humanStdoutRaw.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+                    exitedFrame = frame;
+                    break;
                 }
 
-                if (humanStderrRaw is not null)
+                if (string.Equals(frame.Type, ExecStreamFrameTypes.Error, StringComparison.OrdinalIgnoreCase))
                 {
-                    await humanStderrRaw.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+                    throw MapStreamError(frame, commandName);
                 }
             }
-
-            _ = stdinPumpTask;
-
-            if (exitedFrame is null)
-            {
-                throw CliException.ServiceUnavailable(
-                    "Exec stream terminated unexpectedly before command completion.",
-                    command: commandName);
-            }
-
-            if (exitedFrame.Warnings is { Count: > 0 })
-            {
-                warnings.AddRange(exitedFrame.Warnings);
-            }
-
-            if (stdoutTruncated)
-            {
-                warnings.Add(string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"stdout exceeded --max-output-kb ({maxOutputKb} KB) and was truncated in JSON output (total {observedStdoutBytes} bytes)."));
-            }
-
-            if (stderrTruncated)
-            {
-                warnings.Add(string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"stderr exceeded --max-output-kb ({maxOutputKb} KB) and was truncated in JSON output (total {observedStderrBytes} bytes)."));
-            }
-
-            bool timedOut = exitedFrame.TimedOut;
-            bool canceled = exitedFrame.Canceled;
-            int? guestExitCode = exitedFrame.ExitCode;
-            DateTimeOffset completedAtUtc = exitedFrame.CompletedAtUtc ?? DateTimeOffset.UtcNow;
-            long durationMs = exitedFrame.DurationMs ?? Math.Max(0L, (long)(completedAtUtc - startedAtUtc).TotalMilliseconds);
-            string status = exitedFrame.Status
-                ?? (timedOut ? ExecJobStatuses.TimedOut : canceled ? ExecJobStatuses.Canceled : ExecJobStatuses.Completed);
-
-            if (ctx.Output.IsJson)
-            {
-                if (canceled && !timedOut)
-                {
-                    throw CliException.Canceled("Command execution was canceled.", command: commandName);
-                }
-
-                string encodedStdout = EncodeCapturedBytes(jsonStdoutBuffer!, outputEncoding);
-                string encodedStderr = EncodeCapturedBytes(jsonStderrBuffer!, outputEncoding);
-
-                var dto = new CliExecResultDto(
-                    SandboxId: sandboxId,
-                    SandboxName: sandboxName,
-                    SandboxStarted: sandboxStarted,
-                    SandboxKept: sandboxKept,
-                    ExecutionId: executionId,
-                    Status: status,
-                    GuestPid: guestPid,
-                    ExitCode: timedOut ? null : guestExitCode,
-                    TimedOut: timedOut,
-                    Canceled: canceled,
-                    StartedAtUtc: startedAtUtc,
-                    CompletedAtUtc: completedAtUtc,
-                    DurationMs: durationMs,
-                    WorkingDirectory: resolvedWorkDir,
-                    UserContext: userContext,
-                    OutputEncoding: outputEncoding,
-                    Stdout: encodedStdout,
-                    Stderr: encodedStderr,
-                    StdoutBytes: exitedFrame.StdoutBytes ?? observedStdoutBytes,
-                    StderrBytes: exitedFrame.StderrBytes ?? observedStderrBytes,
-                    StdoutTruncated: stdoutTruncated,
-                    StderrTruncated: stderrTruncated);
-
-                ctx.Output.WriteJsonSuccess(commandName, dto, CliJsonContext.Default.CliExecResultDto, warnings);
-                return timedOut ? CliExitCodes.Timeout : CliExitCodes.Success;
-            }
-
-            // Human mode: stdout/stderr already streamed raw; emit warnings to stderr unless -q.
-            if (!ctx.Output.IsQuiet)
-            {
-                if (timedOut)
-                {
-                    ctx.Output.Stderr.WriteLine(string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"Command timed out after {execTimeoutSeconds}s and was terminated."));
-                }
-
-                ctx.Output.WriteWarnings(warnings);
-            }
-
-            if (timedOut)
-            {
-                return CliExitCodes.Timeout;
-            }
-
-            if (canceled)
-            {
-                return CliExitCodes.Canceled;
-            }
-
-            return guestExitCode ?? CliExitCodes.GeneralError;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            await TrySendCancelFrameAsync(stream).ConfigureAwait(false);
+            throw CliException.Canceled("Command cancelled by user.", command: commandName);
         }
         finally
         {
-            if (ephemeral && !keep)
+            await stdinPumpCts.CancelAsync().ConfigureAwait(false);
+            if (humanStdoutRaw is not null)
             {
-                try
-                {
-                    _ = await ctx.Ipc.SendAsync(
-                        new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.StopSandbox, SandboxId: sandboxId),
-                        commandName,
-                        CancellationToken.None,
-                        defaultTimeout: TimeSpan.FromSeconds(30),
-                        allowUacRetry: false,
-                        ignoreGlobalTimeoutOverride: true).ConfigureAwait(false);
-                }
-                catch (Exception)
-                {
-                }
+                await humanStdoutRaw.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+
+            if (humanStderrRaw is not null)
+            {
+                await humanStderrRaw.FlushAsync(CancellationToken.None).ConfigureAwait(false);
             }
         }
+
+        _ = stdinPumpTask;
+
+        if (exitedFrame is null)
+        {
+            throw CliException.ServiceUnavailable(
+                "Exec stream terminated unexpectedly before command completion.",
+                command: commandName);
+        }
+
+        if (exitedFrame.Warnings is { Count: > 0 })
+        {
+            warnings.AddRange(exitedFrame.Warnings);
+        }
+
+        if (stdoutTruncated)
+        {
+            warnings.Add(string.Create(
+                CultureInfo.InvariantCulture,
+                $"stdout exceeded --max-output-kb ({invocation.MaxOutputKb} KB) and was truncated in JSON output (total {observedStdoutBytes} bytes)."));
+        }
+
+        if (stderrTruncated)
+        {
+            warnings.Add(string.Create(
+                CultureInfo.InvariantCulture,
+                $"stderr exceeded --max-output-kb ({invocation.MaxOutputKb} KB) and was truncated in JSON output (total {observedStderrBytes} bytes)."));
+        }
+
+        bool timedOut = exitedFrame.TimedOut;
+        bool canceled = exitedFrame.Canceled;
+        int? guestExitCode = exitedFrame.ExitCode;
+        DateTimeOffset completedAtUtc = exitedFrame.CompletedAtUtc ?? DateTimeOffset.UtcNow;
+        long durationMs = exitedFrame.DurationMs ?? Math.Max(0L, (long)(completedAtUtc - startedAtUtc).TotalMilliseconds);
+        string status = exitedFrame.Status
+            ?? (timedOut ? ExecJobStatuses.TimedOut : canceled ? ExecJobStatuses.Canceled : ExecJobStatuses.Completed);
+
+        if (ctx.Output.IsJson)
+        {
+            if (canceled && !timedOut)
+            {
+                throw CliException.Canceled("Command execution was canceled.", command: commandName);
+            }
+
+            string encodedStdout = EncodeCapturedBytes(jsonStdoutBuffer!, invocation.OutputEncoding);
+            string encodedStderr = EncodeCapturedBytes(jsonStderrBuffer!, invocation.OutputEncoding);
+
+            var dto = new CliExecResultDto(
+                SandboxId: sandboxId,
+                SandboxName: sandboxName,
+                SandboxStarted: sandboxStarted,
+                SandboxKept: sandboxKept,
+                ExecutionId: executionId,
+                Status: status,
+                GuestPid: guestPid,
+                ExitCode: timedOut ? null : guestExitCode,
+                TimedOut: timedOut,
+                Canceled: canceled,
+                StartedAtUtc: startedAtUtc,
+                CompletedAtUtc: completedAtUtc,
+                DurationMs: durationMs,
+                WorkingDirectory: resolvedWorkDir,
+                UserContext: userContext,
+                OutputEncoding: invocation.OutputEncoding,
+                Stdout: encodedStdout,
+                Stderr: encodedStderr,
+                StdoutBytes: exitedFrame.StdoutBytes ?? observedStdoutBytes,
+                StderrBytes: exitedFrame.StderrBytes ?? observedStderrBytes,
+                StdoutTruncated: stdoutTruncated,
+                StderrTruncated: stderrTruncated);
+
+            ctx.Output.WriteJsonSuccess(commandName, dto, CliJsonContext.Default.CliExecResultDto, warnings);
+            return timedOut ? CliExitCodes.Timeout : CliExitCodes.Success;
+        }
+
+        // Human mode: stdout/stderr already streamed raw; emit warnings to stderr unless -q.
+        if (!ctx.Output.IsQuiet)
+        {
+            if (timedOut)
+            {
+                ctx.Output.Stderr.WriteLine(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Command timed out after {invocation.ExecTimeoutSeconds}s and was terminated."));
+            }
+
+            ctx.Output.WriteWarnings(warnings);
+        }
+
+        if (timedOut)
+        {
+            return CliExitCodes.Timeout;
+        }
+
+        if (canceled)
+        {
+            return CliExitCodes.Canceled;
+        }
+
+        return guestExitCode ?? CliExitCodes.GeneralError;
     }
 
     internal static async Task<(string SandboxId, string SandboxName, bool Started, string? Warning)> ResolveAndEnsureRunningAsync(

@@ -343,14 +343,15 @@ public sealed partial class AgentSkillModalViewModel : ObservableObject
 
     public AgentSkillModalViewModel(
         Func<AgentSkillEnvironment> environmentFactory,
-        Action<string, string> showToast,
-        Action<string> showErrorDialog,
+        ShellUiCallbacks ui,
         Func<Task> onAppliedAsync,
         Action closeModal)
     {
+        ArgumentNullException.ThrowIfNull(ui);
+
         _environmentFactory = environmentFactory;
-        _showToast = showToast;
-        _showErrorDialog = showErrorDialog;
+        _showToast = ui.ShowInfoToast;
+        _showErrorDialog = ui.ShowErrorDialog;
         _onAppliedAsync = onAppliedAsync;
         _closeModal = closeModal;
     }

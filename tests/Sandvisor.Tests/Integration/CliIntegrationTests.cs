@@ -49,7 +49,7 @@ public sealed class CliIntegrationTests : IAsyncDisposable
 
         for (int i = _junctionsToCleanup.Count - 1; i >= 0; i--)
         {
-            TryDeleteJunction(_junctionsToCleanup[i]);
+            TestFsHelpers.TryDeleteJunction(_junctionsToCleanup[i]);
         }
 
         try
@@ -173,11 +173,11 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         (int vpnSetExit, _, _) = await InvokeCliAsync(["settings", "set", "default-vpn-adapter", "WireGuard0"], MakeEnv);
         Assert.Equal(0, vpnSetExit);
         SandvisorStateDocument afterVpnState = await fixture.ConfigStore.GetStateAsync(ct);
-        NetworkIsolationMode expectedGlobalDefaultMode = PipeSecurityHelper.IsCurrentProcessElevatedAdmin()
+        NetworkIsolationMode expectedGlobalDefaultMode = ProcessTokenHelper.IsCurrentProcessElevatedAdmin()
             ? NetworkIsolationMode.VpnTunnel
             : NetworkIsolationMode.InternetOnly;
         Assert.Equal(expectedGlobalDefaultMode, afterVpnState.Settings.DefaultNetworkMode);
-        SandvisorGlobalSettings afterVpnSettings = afterVpnState.GetEffectiveSettingsForUser(PipeSecurityHelper.GetCurrentUserSid());
+        SandvisorGlobalSettings afterVpnSettings = afterVpnState.GetEffectiveSettingsForUser(ProcessTokenHelper.GetCurrentUserSid());
         Assert.Equal(NetworkIsolationMode.VpnTunnel, afterVpnSettings.DefaultNetworkMode);
         Assert.Equal(NetworkIsolationMode.VpnTunnel, afterVpnSettings.DefaultCustomNetworkProfile?.Mode);
         Assert.Equal("WireGuard0", afterVpnSettings.DefaultCustomNetworkProfile?.VpnAdapterName);
@@ -335,7 +335,7 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         }
 
         // Verify Page 1 with pinned active operations >= --limit preserves a non-null nextBeforeId cursor and sets hasMore=true.
-        string callerSid = PipeSecurityHelper.GetCurrentUserSid();
+        string callerSid = ProcessTokenHelper.GetCurrentUserSid();
         long activeOp1 = fixture.Orchestrator.ActivityLog.StartOperation(ActivityCategory.Sandbox, "Active Op 1", ownerSid: callerSid);
         long activeOp2 = fixture.Orchestrator.ActivityLog.StartOperation(ActivityCategory.Sandbox, "Active Op 2", ownerSid: callerSid);
         try
@@ -381,7 +381,7 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         BaseImageRecord baseImage = await fixture.SeedBaseImageAsync("base-live-01", "Win11 Base", "SECRET_BASE", ct);
         SoftwareTemplateRecord template = await fixture.SeedSealedTemplateAsync("tpl-live-01", "Base Tpl", baseImage.Id, "SECRET_TPL", ct);
 
-        string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
+        string currentUserSid = ProcessTokenHelper.GetCurrentUserSid();
         string ephVhdx = Path.Combine(dataRoot, "sandboxes", "eph-live-01.vhdx");
         Directory.CreateDirectory(Path.GetDirectoryName(ephVhdx)!);
         await File.WriteAllBytesAsync(ephVhdx, [0x01], ct);
@@ -474,7 +474,7 @@ public sealed class CliIntegrationTests : IAsyncDisposable
     public async Task CliUacElevationLeaseRevocationAndConfirmationBoundariesAsync()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string currentUserSidString = PipeSecurityHelper.GetCurrentUserSid();
+        string currentUserSidString = ProcessTokenHelper.GetCurrentUserSid();
         var currentUserSid = new SecurityIdentifier(currentUserSidString);
 
         // 1. Non-interactive mode fails immediately with exit 5 WITHOUT invoking ElevationRequester.
@@ -852,7 +852,7 @@ public sealed class CliIntegrationTests : IAsyncDisposable
     public async Task DiagnosticsExportFallbackAndSecurityDenialBoundariesAsync()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string currentUserSidString = PipeSecurityHelper.GetCurrentUserSid();
+        string currentUserSidString = ProcessTokenHelper.GetCurrentUserSid();
         var currentUserSid = new SecurityIdentifier(currentUserSidString);
 
         // 1. --offline succeeds without touching the pipe.
@@ -1276,7 +1276,7 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         string junctionParent = Path.Combine(_tempRoot, "junction-parent");
         Directory.CreateDirectory(junctionParent);
         string junctionSkillDir = Path.Combine(junctionParent, "sandvisor");
-        CreateNtfsJunction(junctionSkillDir, outsideSecretDir);
+        TestFsHelpers.CreateNtfsJunction(junctionSkillDir, outsideSecretDir);
         _junctionsToCleanup.Add(junctionSkillDir);
 
         (int juncExit, _, string juncErr) = await InvokeCliAsync(
@@ -1292,7 +1292,7 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         Assert.Equal(0, (await InvokeCliAsync(["skill", "install", "--dir", subJuncParent], (o, e) => MakeEnv(o, e))).ExitCode);
         string subJuncRefs = Path.Combine(subJuncParent, "sandvisor", "references");
         Directory.Delete(subJuncRefs, recursive: true);
-        CreateNtfsJunction(subJuncRefs, outsideSecretDir);
+        TestFsHelpers.CreateNtfsJunction(subJuncRefs, outsideSecretDir);
         _junctionsToCleanup.Add(subJuncRefs);
 
         (int subJuncExit, _, string subJuncErr) = await InvokeCliAsync(
@@ -1781,39 +1781,6 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 
-    private static void CreateNtfsJunction(string junctionPath, string targetDirectory)
-    {
-        using Process? process = Process.Start(new ProcessStartInfo
-        {
-            FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe"),
-            Arguments = $"/c mklink /J \"{junctionPath}\" \"{targetDirectory}\"",
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        });
-        Assert.NotNull(process);
-        process.WaitForExit(10_000);
-        Assert.Equal(0, process.ExitCode);
-    }
-
-    private static void TryDeleteJunction(string junctionPath)
-    {
-        try
-        {
-            if (Directory.Exists(junctionPath))
-            {
-                Directory.Delete(junctionPath, recursive: false);
-            }
-        }
-        catch (IOException)
-        {
-        }
-        catch (UnauthorizedAccessException)
-        {
-        }
-    }
-
     private static async Task<RealCliServiceFixture> CreateRealServiceFixtureAsync(
         string dataRoot,
         string pipeName,
@@ -1841,7 +1808,7 @@ public sealed class CliIntegrationTests : IAsyncDisposable
 
         await orchestrator.InitializeAsync(cancellationToken);
 
-        var currentUserSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        var currentUserSid = new SecurityIdentifier(ProcessTokenHelper.GetCurrentUserSid());
         var ipcServer = new NamedPipeIpcServer(orchestrator, pipeName, allowedUserSid: currentUserSid);
         ipcServer.Start();
 

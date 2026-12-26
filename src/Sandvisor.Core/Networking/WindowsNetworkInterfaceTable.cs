@@ -231,5 +231,5 @@ internal static unsafe partial class WindowsNetworkInterfaceTable
 
     [LibraryImport("iphlpapi.dll", EntryPoint = "FreeMibTable")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial void FreeMibTable(nint memory);
+    internal static partial void FreeMibTable(nint memory);
 }

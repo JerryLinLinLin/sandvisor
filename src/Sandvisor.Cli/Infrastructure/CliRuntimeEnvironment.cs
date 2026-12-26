@@ -79,7 +79,7 @@ internal sealed class CliRuntimeEnvironment
         IsInteractiveTerminal = isInteractiveOverride ?? (!hasInjectedWriters && DetectInteractiveTerminal());
         IsInputRedirected = isInputRedirectedOverride
             ?? (rawStdin is not null || stdin is not null || DetectInputRedirected());
-        IsElevatedAdmin = isElevatedOverride ?? PipeSecurityHelper.IsCurrentProcessElevatedAdmin();
+        IsElevatedAdmin = isElevatedOverride ?? ProcessTokenHelper.IsCurrentProcessElevatedAdmin();
         SessionId = sessionIdOverride ?? DetectCurrentSessionId();
         ElevationRequester = elevationRequester;
         DesktopActivator = desktopActivator;

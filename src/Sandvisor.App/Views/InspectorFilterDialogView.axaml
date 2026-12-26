@@ -1,0 +1,215 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Class="Sandvisor.App.Views.InspectorFilterDialogView"
+             x:DataType="vm:InspectorViewModel">
+  <Border x:Name="InspectorFilterDialogBackdrop"
+          Classes="ModalBackdrop"
+          Background="{DynamicResource MaskBgBrush}"
+          Padding="20"
+          PointerPressed="OnFilterDialogBackdropPointerPressed">
+    <Border Classes="ModalCard"
+            Width="544"
+            MaxWidth="580"
+            HorizontalAlignment="Center"
+            VerticalAlignment="Center"
+            CornerRadius="12"
+            Background="{DynamicResource MainBgBrush}"
+            BorderBrush="{DynamicResource PopBorderBrush}"
+            BorderThickness="1"
+            BoxShadow="0 16 40 -8 #380F172A">
+      <Grid RowDefinitions="Auto,Auto,*,Auto">
+        <!-- Header: [Filter icon] Filter + InfoTip + Close -->
+        <Border Grid.Row="0"
+                Padding="18,13,12,13"
+                BorderBrush="{DynamicResource LineBrush}"
+                BorderThickness="0,0,0,1">
+          <Grid ColumnDefinitions="*,Auto">
+            <StackPanel Grid.Column="0"
+                        Orientation="Horizontal"
+                        Spacing="8"
+                        VerticalAlignment="Center">
+              <controls:SvgIcon Kind="Filter"
+                                IconSize="15"
+                                Foreground="{DynamicResource AccentTextBrush}"
+                                VerticalAlignment="Center" />
+              <TextBlock Text="{Binding InspectorFilterDialogTitle, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="14.5"
+                         FontWeight="SemiBold"
+                         VerticalAlignment="Center" />
+              <controls:InfoTip Tip="{Binding InspectorFilterDialogTip, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+            <Button Grid.Column="1"
+                    Classes="IconBtn"
+                    Command="{Binding CloseGlobalFilterDialogCommand}"
+                    ToolTip.Tip="{Binding InspectorDetailCloseTooltip, Source={x:Static loc:Loc.Instance}}">
+              <controls:SvgIcon Kind="Close" IconSize="15" />
+            </Button>
+          </Grid>
+        </Border>
+
+        <!-- Top Bar: [AND | OR] + Preset Chips -->
+        <Border Grid.Row="1"
+                Padding="18,11,18,11"
+                BorderBrush="{DynamicResource LineBrush}"
+                BorderThickness="0,0,0,1">
+          <Grid ColumnDefinitions="Auto,*">
+            <Border Grid.Column="0" Classes="SegTrack" VerticalAlignment="Center">
+              <StackPanel Orientation="Horizontal" Spacing="2">
+                <Button Classes="SegBtn"
+                        Classes.Active="{Binding IsDraftFilterLogicAnd}"
+                        Height="24"
+                        Padding="10,0"
+                        FontSize="12"
+                        Command="{Binding SetDraftFilterLogicAndCommand}"
+                        Content="{Binding InspectorFilterLogicAnd, Source={x:Static loc:Loc.Instance}}" />
+                <Button Classes="SegBtn"
+                        Classes.Active="{Binding IsDraftFilterLogicOr}"
+                        Height="24"
+                        Padding="10,0"
+                        FontSize="12"
+                        Command="{Binding SetDraftFilterLogicOrCommand}"
+                        Content="{Binding InspectorFilterLogicOr, Source={x:Static loc:Loc.Instance}}" />
+              </StackPanel>
+            </Border>
+
+            <ItemsControl Grid.Column="1"
+                          HorizontalAlignment="Right"
+                          VerticalAlignment="Center"
+                          Margin="12,0,0,0"
+                          ItemsSource="{Binding ActiveTabPresets}"
+                          IsVisible="{Binding HasActiveTabPresets}">
+              <ItemsControl.ItemsPanel>
+                <ItemsPanelTemplate>
+                  <WrapPanel Orientation="Horizontal" />
+                </ItemsPanelTemplate>
+              </ItemsControl.ItemsPanel>
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:InspectorFilterPresetItem">
+                  <Button Classes="PresetChipBtn"
+                          Margin="6,2,0,2"
+                          Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).ApplyFilterPresetCommand}"
+                          CommandParameter="{Binding}">
+                    <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                      <controls:SvgIcon Kind="{Binding Icon}" IconSize="12" VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding Label}" VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Button>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </Grid>
+        </Border>
+
+        <!-- Rule Rows -->
+        <ScrollViewer Grid.Row="2"
+                      MaxHeight="280"
+                      HorizontalScrollBarVisibility="Disabled"
+                      VerticalScrollBarVisibility="Auto">
+          <ItemsControl ItemsSource="{Binding DraftFilterRules}"
+                        Margin="18,12,18,4">
+            <ItemsControl.ItemTemplate>
+              <DataTemplate x:DataType="vm:InspectorFilterRuleRow">
+                <Grid ColumnDefinitions="130,84,*,Auto"
+                      Margin="0,0,0,8">
+                  <ComboBox Grid.Column="0"
+                            Classes="SelectField Compact"
+                            ItemsSource="{Binding AvailableFields}"
+                            SelectedItem="{Binding SelectedField}">
+                    <ComboBox.ItemTemplate>
+                      <DataTemplate x:DataType="vm:InspectorFilterFieldOption">
+                        <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" />
+                      </DataTemplate>
+                    </ComboBox.ItemTemplate>
+                  </ComboBox>
+
+                  <ComboBox Grid.Column="1"
+                            Margin="8,0,0,0"
+                            Classes="SelectField Compact"
+                            ItemsSource="{Binding AvailableOperators}"
+                            SelectedItem="{Binding SelectedOperator}">
+                    <ComboBox.ItemTemplate>
+                      <DataTemplate x:DataType="vm:InspectorFilterOperatorOption">
+                        <TextBlock Text="{Binding Label}" />
+                      </DataTemplate>
+                    </ComboBox.ItemTemplate>
+                  </ComboBox>
+
+                  <Panel Grid.Column="2" Margin="8,0,0,0">
+                    <TextBox Classes="Field Compact"
+                             IsVisible="{Binding IsTextField}"
+                             PlaceholderText="{Binding InspectorFilterValuePlaceholder, Source={x:Static loc:Loc.Instance}}"
+                             Text="{Binding ValueText}"
+                             KeyDown="OnGlobalFilterValueKeyDown" />
+                    <ComboBox Classes="SelectField Compact"
+                              IsVisible="{Binding IsEnumField}"
+                              ItemsSource="{Binding EnumOptions}"
+                              SelectedItem="{Binding SelectedEnumOption}">
+                      <ComboBox.ItemTemplate>
+                        <DataTemplate x:DataType="vm:InspectorFilterEnumOption">
+                          <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" />
+                        </DataTemplate>
+                      </ComboBox.ItemTemplate>
+                    </ComboBox>
+                  </Panel>
+
+                  <Button Grid.Column="3"
+                          Margin="6,0,0,0"
+                          Classes="IconBtn"
+                          Width="29"
+                          Height="29"
+                          Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).RemoveDraftFilterRuleCommand}"
+                          CommandParameter="{Binding}"
+                          ToolTip.Tip="{Binding InspectorFilterRemoveChipTooltip, Source={x:Static loc:Loc.Instance}}">
+                    <controls:SvgIcon Kind="Trash" IconSize="13.5" />
+                  </Button>
+                </Grid>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+        </ScrollViewer>
+
+        <!-- Footer: Clear on left; Add Condition + Apply on right -->
+        <Border Grid.Row="3"
+                Padding="18,11,18,12"
+                BorderBrush="{DynamicResource LineBrush}"
+                BorderThickness="0,1,0,0">
+          <Grid ColumnDefinitions="Auto,*,Auto">
+            <Button Grid.Column="0"
+                    Classes="BtnSecondary Compact"
+                    Command="{Binding ClearDraftFilterRulesCommand}">
+              <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <controls:SvgIcon Kind="Trash" IconSize="13" VerticalAlignment="Center" />
+                <TextBlock Text="{Binding InspectorFilterClear, Source={x:Static loc:Loc.Instance}}"
+                           VerticalAlignment="Center" />
+              </StackPanel>
+            </Button>
+
+            <StackPanel Grid.Column="2"
+                        Orientation="Horizontal"
+                        Spacing="8"
+                        VerticalAlignment="Center">
+              <Button Classes="BtnSecondary Compact"
+                      Command="{Binding AddDraftFilterRuleCommand}">
+                <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                  <controls:SvgIcon Kind="Plus" IconSize="13" VerticalAlignment="Center" />
+                  <TextBlock Text="{Binding InspectorFilterAddCondition, Source={x:Static loc:Loc.Instance}}"
+                             VerticalAlignment="Center" />
+                </StackPanel>
+              </Button>
+              <Button x:Name="ApplyGlobalFilterButton"
+                      Classes="BtnPrimary"
+                      Height="28"
+                      Padding="14,0"
+                      FontSize="12.5"
+                      Command="{Binding ApplyGlobalFilterDialogCommand}"
+                      Content="{Binding InspectorFilterApply, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+          </Grid>
+        </Border>
+      </Grid>
+    </Border>
+  </Border>
+</UserControl>

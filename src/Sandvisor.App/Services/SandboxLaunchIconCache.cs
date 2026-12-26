@@ -1,9 +1,9 @@
 using System.Collections.Concurrent;
-using System.Runtime.InteropServices;
 using System.Text;
 using Avalonia.Media.Imaging;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Protocols;
+using static Sandvisor.App.Interop.DwmAndShellNative;
 
 namespace Sandvisor.App.Services;
 
@@ -769,12 +769,4 @@ public sealed partial class SandboxLaunchIconCache : IDisposable
         {
         }
     }
-
-    [LibraryImport("ole32.dll", EntryPoint = "CoInitializeEx")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial int CoInitializeEx(nint reserved, uint coInit);
-
-    [LibraryImport("ole32.dll", EntryPoint = "CoUninitialize")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial void CoUninitialize();
 }

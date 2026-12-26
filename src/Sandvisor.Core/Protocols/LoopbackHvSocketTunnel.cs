@@ -269,9 +269,9 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
             return false;
         }
 
-        using SafeTunnelWin32Handle processHandle = LoopbackTunnelNative.OpenProcess(
-            LoopbackTunnelNative.ProcessQueryLimitedInformation,
-            inheritHandle: 0,
+        using SafeKernelHandle processHandle = Kernel32.OpenProcess(
+            Kernel32.ProcessQueryLimitedInformation,
+            bInheritHandle: false,
             (uint)processId);
 
         if (processHandle.IsInvalid)
@@ -279,21 +279,21 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
             return false;
         }
 
-        int tokenOpened = LoopbackTunnelNative.OpenProcessToken(
+        bool tokenOpened = Advapi32.OpenProcessToken(
             processHandle,
-            LoopbackTunnelNative.TokenQuery,
-            out SafeTunnelWin32Handle tokenHandle);
+            Advapi32.TokenQuery,
+            out SafeKernelHandle tokenHandle);
 
         using (tokenHandle)
         {
-            if (tokenOpened == 0 || tokenHandle.IsInvalid)
+            if (!tokenOpened || tokenHandle.IsInvalid)
             {
                 return false;
             }
 
-            _ = LoopbackTunnelNative.GetTokenInformation(
+            _ = Advapi32.GetTokenInformation(
                 tokenHandle,
-                LoopbackTunnelNative.TokenUserClass,
+                TokenInformationClass.TokenUser,
                 null,
                 0,
                 out uint requiredLength);
@@ -308,14 +308,14 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
             {
                 fixed (byte* bufferPtr = buffer)
                 {
-                    int success = LoopbackTunnelNative.GetTokenInformation(
+                    bool success = Advapi32.GetTokenInformation(
                         tokenHandle,
-                        LoopbackTunnelNative.TokenUserClass,
+                        TokenInformationClass.TokenUser,
                         bufferPtr,
                         requiredLength,
                         out _);
 
-                    if (success == 0)
+                    if (!success)
                     {
                         return false;
                     }
@@ -373,8 +373,8 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
             return false;
         }
 
-        using SafeKernelHandle processHandle = PipeSecurityNative.OpenProcess(
-            PipeSecurityNative.ProcessQueryLimitedInformation,
+        using SafeKernelHandle processHandle = Kernel32.OpenProcess(
+            Kernel32.ProcessQueryLimitedInformation,
             bInheritHandle: false,
             (uint)processId);
         if (processHandle.IsInvalid)
@@ -382,7 +382,7 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
             return false;
         }
 
-        if (!PipeSecurityNative.GetProcessTimes(
+        if (!Kernel32.GetProcessTimes(
                 processHandle,
                 out FILETIME creationTime,
                 out _,
@@ -799,21 +799,6 @@ public sealed class LoopbackHvSocketTunnel : IAsyncDisposable
     }
 }
 
-internal sealed class SafeTunnelWin32Handle : SafeHandle
-{
-    public SafeTunnelWin32Handle()
-        : base(0, ownsHandle: true)
-    {
-    }
-
-    public override bool IsInvalid => handle == 0 || handle == -1;
-
-    protected override bool ReleaseHandle()
-    {
-        return LoopbackTunnelNative.CloseHandle(handle) != 0;
-    }
-}
-
 internal static unsafe partial class LoopbackTunnelNative
 {
     [StructLayout(LayoutKind.Sequential)]
@@ -835,11 +820,9 @@ internal static unsafe partial class LoopbackTunnelNative
     internal const uint MibTcpStateDeleteTcb = 12;
     internal const uint ErrorSuccess = 0;
     internal const uint ErrorInsufficientBuffer = 122;
-    internal const uint ProcessQueryLimitedInformation = 0x1000;
-    internal const uint TokenQuery = 0x0008;
-    internal const uint TokenUserClass = 1;
 
     [LibraryImport("iphlpapi.dll", EntryPoint = "GetExtendedTcpTable")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial uint GetExtendedTcpTable(
         byte* tcpTable,
         ref uint size,
@@ -847,27 +830,4 @@ internal static unsafe partial class LoopbackTunnelNative
         uint addressFamily,
         int tableClass,
         uint reserved);
-
-    [LibraryImport("kernel32.dll", EntryPoint = "OpenProcess", SetLastError = true)]
-    internal static partial SafeTunnelWin32Handle OpenProcess(
-        uint desiredAccess,
-        int inheritHandle,
-        uint processId);
-
-    [LibraryImport("kernel32.dll", EntryPoint = "CloseHandle", SetLastError = true)]
-    internal static partial int CloseHandle(nint handle);
-
-    [LibraryImport("advapi32.dll", EntryPoint = "OpenProcessToken", SetLastError = true)]
-    internal static partial int OpenProcessToken(
-        SafeTunnelWin32Handle processHandle,
-        uint desiredAccess,
-        out SafeTunnelWin32Handle tokenHandle);
-
-    [LibraryImport("advapi32.dll", EntryPoint = "GetTokenInformation", SetLastError = true)]
-    internal static partial int GetTokenInformation(
-        SafeTunnelWin32Handle tokenHandle,
-        uint tokenInformationClass,
-        byte* tokenInformation,
-        uint tokenInformationLength,
-        out uint returnLength);
 }

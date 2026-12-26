@@ -14,8 +14,8 @@ internal static class VersionCommand
     ];
 
     public static async Task<int> ExecuteAsync(
-        string[] args,
         CliContext ctx,
+        string[] args,
         CancellationToken cancellationToken)
     {
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, s_options, "version");

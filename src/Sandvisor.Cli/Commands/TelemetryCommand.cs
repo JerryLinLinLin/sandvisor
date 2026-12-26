@@ -258,11 +258,12 @@ internal static class TelemetryCommand
         return CliExitCodes.Success;
     }
 
-    private static async Task<int> HandleQueryAsync(
+    private static Task<int> HandleQueryAsync(
         CliContext ctx,
         string[] args,
         CancellationToken cancellationToken)
     {
+        const string Cmd = "telemetry query";
         CliOptionSpec[] specs =
         [
             new("tab", ExpectsValue: true),
@@ -276,12 +277,12 @@ internal static class TelemetryCommand
             new("include-icons"),
         ];
 
-        ParsedCommandArgs parsed = CliArgumentParser.Parse(args, specs, "telemetry query");
+        ParsedCommandArgs parsed = CliArgumentParser.Parse(args, specs, Cmd);
         if (parsed.Positionals.Count != 1)
         {
             throw CliException.Usage(
                 "Usage: sandvisor telemetry query <sandbox-id-or-name> --tab <processes|artifacts|files|registry|network|api> [options]",
-                command: "telemetry query");
+                command: Cmd);
         }
 
         string? rawTab = parsed.GetValue("tab");
@@ -289,87 +290,23 @@ internal static class TelemetryCommand
         {
             throw CliException.Usage(
                 "Option '--tab' is required. Valid tabs: processes, artifacts, files, registry, network, api.",
-                command: "telemetry query");
+                command: Cmd);
         }
 
         TelemetryPageTab tab = ParseTab(rawTab);
         int maxPageSize = tab == TelemetryPageTab.ProcessTree ? 500 : 200;
-        int page = parsed.GetInt("page", 1, 1_000_000, "telemetry query") ?? 1;
-        int pageSize = parsed.GetInt("page-size", 1, maxPageSize, "telemetry query") ?? 50;
-
-        TelemetryFilterLogic logic = ParseFilterLogic(parsed.GetValue("logic"));
-        IReadOnlyList<string> rawFilters = parsed.GetValues("filter");
-        TelemetryFilterGroup? filterGroup = null;
-        if (rawFilters.Count > 0)
-        {
-            var conditions = new List<TelemetryFilterCondition>(rawFilters.Count);
-            for (int i = 0; i < rawFilters.Count; i++)
-            {
-                conditions.Add(ParseFilterCondition(rawFilters[i], tab));
-            }
-
-            filterGroup = new TelemetryFilterGroup(logic, conditions);
-        }
-
-        string? rawSort = parsed.GetValue("sort");
-        string? sortColumn = rawSort is not null ? ValidateAndMapSortColumn(rawSort, tab) : null;
-        bool includeIcons = parsed.HasFlag("include-icons");
-
-        string sandboxId = await ResourceResolver.ResolveSandboxIdForDirectCommandAsync(
-            parsed.Positionals[0],
-            ctx.Ipc,
-            "telemetry query",
-            cancellationToken).ConfigureAwait(false);
-
-        var query = new TelemetryPageQueryRequest(
-            SandboxId: sandboxId,
-            Tab: tab,
-            Page: page,
-            PageSize: pageSize,
-            SearchText: parsed.GetValue("search"),
-            SortColumn: sortColumn,
-            SortDescending: parsed.HasFlag("desc"),
-            IncludeIcons: includeIcons,
-            FilterGroup: filterGroup);
-
-        IpcResponse response = await ctx.Ipc.SendAsync(
-            new IpcRequest(
-                Guid.NewGuid().ToString("N"),
-                IpcCommandNames.QuerySandboxTelemetryPage,
-                SandboxId: sandboxId,
-                TelemetryPageQuery: query),
-            "telemetry query",
-            cancellationToken).ConfigureAwait(false);
-
-        if (!response.Success || response.TelemetryPage is null)
-        {
-            throw CliException.FromIpcResponse(response, $"Failed to query telemetry page for '{sandboxId}'.", "telemetry query");
-        }
-
-        TelemetryPageResponse pageResp = includeIcons
-            ? response.TelemetryPage
-            : response.TelemetryPage with { ProcessIconsBase64 = null };
-
-        if (ctx.Output.IsJson)
-        {
-            ctx.Output.WriteJsonSuccess("telemetry query", pageResp, CliJsonContext.Default.TelemetryPageResponse);
-            return CliExitCodes.Success;
-        }
-
-        if (ctx.Output.IsQuiet)
-        {
-            WriteQuietPageRows(ctx.Output.Stdout, pageResp);
-            return CliExitCodes.Success;
-        }
-
-        ctx.Output.Stdout.WriteLine(string.Create(
-            CultureInfo.InvariantCulture,
-            $"Sandbox {pageResp.SandboxId} | Tab: {pageResp.Tab} | Page {pageResp.Page}/{Math.Max(1, pageResp.TotalPages)} | Total: {pageResp.TotalCount}"));
-        WriteHumanPageTable(ctx.Output.Stdout, pageResp);
-        return CliExitCodes.Success;
+        return ExecuteQueryCoreAsync(
+            ctx,
+            Cmd,
+            parsed,
+            tab,
+            maxPageSize,
+            extraCondition: null,
+            failureLabel: "telemetry page",
+            cancellationToken);
     }
 
-    private static async Task<int> HandleApiAsync(
+    private static Task<int> HandleApiAsync(
         CliContext ctx,
         string[] args,
         CancellationToken cancellationToken)
@@ -396,40 +333,67 @@ internal static class TelemetryCommand
                 command: Cmd);
         }
 
-        int page = parsed.GetInt("page", 1, 1_000_000, Cmd) ?? 1;
-        int pageSize = parsed.GetInt("page-size", 1, 200, Cmd) ?? 50;
-        TelemetryFilterLogic logic = ParseFilterLogic(parsed.GetValue("logic"));
-
-        var conditions = new List<TelemetryFilterCondition>();
         string? rawCategory = parsed.GetValue("category");
-        if (!string.IsNullOrWhiteSpace(rawCategory))
-        {
-            conditions.Add(new TelemetryFilterCondition("category", TelemetryFilterOperator.Equals, rawCategory.Trim()));
-        }
-
-        IReadOnlyList<string> rawFilters = parsed.GetValues("filter");
-        for (int i = 0; i < rawFilters.Count; i++)
-        {
-            conditions.Add(ParseFilterCondition(rawFilters[i], TelemetryPageTab.Api));
-        }
-
-        TelemetryFilterGroup? filterGroup = conditions.Count > 0
-            ? new TelemetryFilterGroup(logic, conditions)
+        TelemetryFilterCondition? categoryCondition = !string.IsNullOrWhiteSpace(rawCategory)
+            ? new TelemetryFilterCondition("category", TelemetryFilterOperator.Equals, rawCategory.Trim())
             : null;
 
+        return ExecuteQueryCoreAsync(
+            ctx,
+            Cmd,
+            parsed,
+            TelemetryPageTab.Api,
+            maxPageSize: 200,
+            extraCondition: categoryCondition,
+            failureLabel: "API telemetry",
+            cancellationToken);
+    }
+
+    private static async Task<int> ExecuteQueryCoreAsync(
+        CliContext ctx,
+        string commandName,
+        ParsedCommandArgs parsed,
+        TelemetryPageTab tab,
+        int maxPageSize,
+        TelemetryFilterCondition? extraCondition,
+        string failureLabel,
+        CancellationToken cancellationToken)
+    {
+        int page = parsed.GetInt("page", 1, 1_000_000, commandName) ?? 1;
+        int pageSize = parsed.GetInt("page-size", 1, maxPageSize, commandName) ?? 50;
+        TelemetryFilterLogic logic = ParseFilterLogic(parsed.GetValue("logic"));
+
+        IReadOnlyList<string> rawFilters = parsed.GetValues("filter");
+        TelemetryFilterGroup? filterGroup = null;
+        if (extraCondition is not null || rawFilters.Count > 0)
+        {
+            var conditions = new List<TelemetryFilterCondition>((extraCondition is not null ? 1 : 0) + rawFilters.Count);
+            if (extraCondition is not null)
+            {
+                conditions.Add(extraCondition);
+            }
+
+            for (int i = 0; i < rawFilters.Count; i++)
+            {
+                conditions.Add(ParseFilterCondition(rawFilters[i], tab));
+            }
+
+            filterGroup = new TelemetryFilterGroup(logic, conditions);
+        }
+
         string? rawSort = parsed.GetValue("sort");
-        string? sortColumn = rawSort is not null ? ValidateAndMapSortColumn(rawSort, TelemetryPageTab.Api) : null;
+        string? sortColumn = rawSort is not null ? ValidateAndMapSortColumn(rawSort, tab) : null;
         bool includeIcons = parsed.HasFlag("include-icons");
 
         string sandboxId = await ResourceResolver.ResolveSandboxIdForDirectCommandAsync(
             parsed.Positionals[0],
             ctx.Ipc,
-            Cmd,
+            commandName,
             cancellationToken).ConfigureAwait(false);
 
         var query = new TelemetryPageQueryRequest(
             SandboxId: sandboxId,
-            Tab: TelemetryPageTab.Api,
+            Tab: tab,
             Page: page,
             PageSize: pageSize,
             SearchText: parsed.GetValue("search"),
@@ -444,35 +408,30 @@ internal static class TelemetryCommand
                 IpcCommandNames.QuerySandboxTelemetryPage,
                 SandboxId: sandboxId,
                 TelemetryPageQuery: query),
-            Cmd,
+            commandName,
             cancellationToken).ConfigureAwait(false);
 
         if (!response.Success || response.TelemetryPage is null)
         {
-            throw CliException.FromIpcResponse(response, $"Failed to query API telemetry for '{sandboxId}'.", Cmd);
+            throw CliException.FromIpcResponse(response, $"Failed to query {failureLabel} for '{sandboxId}'.", commandName);
         }
 
         TelemetryPageResponse pageResp = includeIcons
             ? response.TelemetryPage
             : response.TelemetryPage with { ProcessIconsBase64 = null };
 
-        if (ctx.Output.IsJson)
-        {
-            ctx.Output.WriteJsonSuccess(Cmd, pageResp, CliJsonContext.Default.TelemetryPageResponse);
-            return CliExitCodes.Success;
-        }
-
-        if (ctx.Output.IsQuiet)
-        {
-            WriteQuietPageRows(ctx.Output.Stdout, pageResp);
-            return CliExitCodes.Success;
-        }
-
-        ctx.Output.Stdout.WriteLine(string.Create(
-            CultureInfo.InvariantCulture,
-            $"Sandbox {pageResp.SandboxId} | Tab: {pageResp.Tab} | Page {pageResp.Page}/{Math.Max(1, pageResp.TotalPages)} | Total: {pageResp.TotalCount}"));
-        WriteHumanPageTable(ctx.Output.Stdout, pageResp);
-        return CliExitCodes.Success;
+        return ctx.Output.WriteResult(
+            commandName,
+            pageResp,
+            CliJsonContext.Default.TelemetryPageResponse,
+            writeHuman: () =>
+            {
+                ctx.Output.Stdout.WriteLine(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Sandbox {pageResp.SandboxId} | Tab: {pageResp.Tab} | Page {pageResp.Page}/{Math.Max(1, pageResp.TotalPages)} | Total: {pageResp.TotalCount}"));
+                WriteHumanPageTable(ctx.Output.Stdout, pageResp);
+            },
+            writeQuiet: () => WriteQuietPageRows(ctx.Output.Stdout, pageResp));
     }
 
     private static async Task<int> HandleSignalsAsync(
@@ -1144,12 +1103,6 @@ internal static class TelemetryCommand
         }
     }
 
-    private static CliException UnknownSubcommand(string sub)
-    {
-        string? suggestion = CliArgumentParser.SuggestClosest(sub, s_subcommands);
-        string hint = suggestion is not null
-            ? $"Did you mean 'sandvisor telemetry {suggestion}'? Valid subcommands: {string.Join(", ", s_subcommands)}."
-            : $"Valid subcommands: {string.Join(", ", s_subcommands)}.";
-        return CliException.Usage($"Unknown 'telemetry' subcommand '{sub}'.", hint: hint, command: "telemetry");
-    }
+    private static CliException UnknownSubcommand(string sub) =>
+        CliArgumentParser.UnknownSubcommand("telemetry", sub, s_subcommands);
 }

@@ -75,7 +75,7 @@ public static class SkillPathSecurity
 
         try
         {
-            return PipeSecurityHelper.ValidateCallerHostPathSyntax(fullPath);
+            return SafeHostFileAccess.ValidateCallerHostPathSyntax(fullPath);
         }
         catch (ArgumentException ex)
         {
@@ -147,7 +147,7 @@ public static class SkillPathSecurity
         }
 
         string normalizedRoot = root.EndsWith('\\') ? root : root + @"\";
-        if (!PipeSecurityHelper.TryInspectLocalPathNoReparse(
+        if (!SafeHostFileAccess.TryInspectLocalPathNoReparse(
             normalizedRoot,
             out bool rootExists,
             out _,
@@ -193,7 +193,7 @@ public static class SkillPathSecurity
         for (int i = 0; i < segments.Length; i++)
         {
             current = Path.Combine(current, segments[i]);
-            if (!PipeSecurityHelper.TryInspectLocalPathNoReparse(
+            if (!SafeHostFileAccess.TryInspectLocalPathNoReparse(
                 current,
                 out bool exists,
                 out _,
@@ -274,7 +274,7 @@ public static class SkillPathSecurity
             }
 
             current = Path.Combine(current, segment);
-            if (!PipeSecurityHelper.TryInspectLocalPathNoReparse(
+            if (!SafeHostFileAccess.TryInspectLocalPathNoReparse(
                 current,
                 out bool exists,
                 out bool isDirectory,
@@ -322,7 +322,7 @@ public static class SkillPathSecurity
             {
                 Directory.CreateDirectory(current);
 
-                if (!PipeSecurityHelper.TryInspectLocalPathNoReparse(
+                if (!SafeHostFileAccess.TryInspectLocalPathNoReparse(
                     current,
                     out bool createdExists,
                     out bool createdIsDir,
@@ -366,7 +366,7 @@ public static class SkillPathSecurity
                 $"File path '{normalizedLeaf}' escapes skill directory '{normalizedRoot}'.");
         }
 
-        if (!PipeSecurityHelper.TryInspectLocalPathNoReparse(
+        if (!SafeHostFileAccess.TryInspectLocalPathNoReparse(
             normalizedLeaf,
             out bool exists,
             out bool isDirectory,

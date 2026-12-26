@@ -384,7 +384,7 @@ public sealed class GuiAutomationIntegrationTests : IAsyncDisposable
             guestControlClient: guestControlClient);
         await orchestrator.InitializeAsync(ct);
 
-        string ownerSid = PipeSecurityHelper.GetCurrentUserSid();
+        string ownerSid = ProcessTokenHelper.GetCurrentUserSid();
         await using var rdpA = new LoopbackHvSocketTunnel(static _ => Task.FromResult<Stream>(new MemoryStream()), authorizedUserSid: ownerSid);
         await using var rdpB = new LoopbackHvSocketTunnel(static _ => Task.FromResult<Stream>(new MemoryStream()), authorizedUserSid: ownerSid);
         await using var rdpMaint = new LoopbackHvSocketTunnel(static _ => Task.FromResult<Stream>(new MemoryStream()), authorizedUserSid: ownerSid);
@@ -529,7 +529,7 @@ public sealed class GuiAutomationIntegrationTests : IAsyncDisposable
         Assert.Equal(0, pasteDisabledClipCode);
 
         // 3. Template maintenance session (maint-*) rejects non-elevated caller (when test runs non-elevated).
-        if (!PipeSecurityHelper.IsCurrentProcessElevatedAdmin())
+        if (!ProcessTokenHelper.IsCurrentProcessElevatedAdmin())
         {
             (int maintCode, _, string maintErr) = await RunCliAsync(
                 pipeName,
@@ -883,7 +883,7 @@ public sealed class GuiAutomationIntegrationTests : IAsyncDisposable
             guestControlClient: guestControlClient);
         await orchestrator.InitializeAsync(ct);
 
-        string ownerSid = PipeSecurityHelper.GetCurrentUserSid();
+        string ownerSid = ProcessTokenHelper.GetCurrentUserSid();
         await using var rdp = new LoopbackHvSocketTunnel(static _ => Task.FromResult<Stream>(new MemoryStream()), authorizedUserSid: ownerSid);
         var session = new ActiveSandboxSession(
             sandboxId: "sbx-uac-1",

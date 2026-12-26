@@ -56,12 +56,7 @@ public sealed partial class GpuDriverCacheManager
     public const string ManifestFileName = "sandvisor-gpu-manifest.json";
     public const int CurrentManifestSchemaVersion = 1;
 
-    private const uint FileShareRead = 0x00000001u;
-    private const uint FileShareWrite = 0x00000002u;
-    private const uint GenericRead = 0x80000000u;
-    private const uint GenericWrite = 0x40000000u;
     private const uint FileWriteAttributes = 0x00000100u;
-    private const uint OpenExisting = 3u;
     private const uint FsctlLockVolume = 0x00090018u;
     private const uint FsctlDismountVolume = 0x00090020u;
     private const int VolumeLockMaxAttempts = 20;
@@ -552,7 +547,7 @@ public sealed partial class GpuDriverCacheManager
                 await File.WriteAllTextAsync(phase1ScriptPath, phase1Script, Encoding.ASCII, cancellationToken)
                     .ConfigureAwait(false);
 
-                _ = await RunDiskpartAsync(phase1ScriptPath, cancellationToken).ConfigureAwait(false);
+                _ = await DiskpartRunner.RunScriptAsync(phase1ScriptPath, cancellationToken).ConfigureAwait(false);
 
                 DiskVolumeInfo dataVolume = await DiskVolumeDiscovery.WaitForSingleVolumeAsync(
                     diskNumber,
@@ -583,7 +578,7 @@ public sealed partial class GpuDriverCacheManager
                 await File.WriteAllTextAsync(phase2ScriptPath, phase2Script, Encoding.ASCII, cancellationToken)
                     .ConfigureAwait(false);
 
-                _ = await RunDiskpartAsync(phase2ScriptPath, cancellationToken).ConfigureAwait(false);
+                _ = await DiskpartRunner.RunScriptAsync(phase2ScriptPath, cancellationToken).ConfigureAwait(false);
 
                 VirtDisk.Detach(vhdxHandle, tmpVhdxPath);
                 vhdxAttached = false;
@@ -774,10 +769,10 @@ public sealed partial class GpuDriverCacheManager
 
     private static void CreateFreshDirectoryNoReparse(string directoryPath)
     {
-        if (!PipeSecurityNative.CreateDirectoryW(directoryPath, nint.Zero))
+        if (!Kernel32.CreateDirectoryW(directoryPath, nint.Zero))
         {
             int error = Marshal.GetLastPInvokeError();
-            if (error == PipeSecurityNative.ErrorAlreadyExists)
+            if (error == Kernel32.ErrorAlreadyExists)
             {
                 throw new UnauthorizedAccessException(
                     $"Refusing to stage GPU driver cache into pre-existing directory '{directoryPath}'.");
@@ -800,13 +795,13 @@ public sealed partial class GpuDriverCacheManager
         string destinationFilePath,
         CancellationToken cancellationToken)
     {
-        using SafeFileHandle srcHandle = PipeSecurityNative.CreateFileW(
+        using SafeFileHandle srcHandle = Kernel32.CreateFileW(
             sourceFilePath,
-            PipeSecurityNative.GenericRead,
-            PipeSecurityNative.FileShareRead | PipeSecurityNative.FileShareWrite | PipeSecurityNative.FileShareDelete,
+            Kernel32.GenericRead,
+            Kernel32.FileShareRead | Kernel32.FileShareWrite | Kernel32.FileShareDelete,
             nint.Zero,
-            PipeSecurityNative.OpenExisting,
-            PipeSecurityNative.FileFlagOpenReparsePoint,
+            Kernel32.OpenExisting,
+            Kernel32.FileFlagOpenReparsePoint,
             nint.Zero);
 
         if (srcHandle.IsInvalid)
@@ -815,27 +810,27 @@ public sealed partial class GpuDriverCacheManager
             throw new IOException($"Failed to open host GPU driver source file '{sourceFilePath}' (Win32 error {error}).");
         }
 
-        if (PipeSecurityNative.GetFileType(srcHandle) != PipeSecurityNative.FileTypeDisk
-            || !PipeSecurityNative.GetFileInformationByHandle(srcHandle, out BY_HANDLE_FILE_INFORMATION srcInfo)
-            || (srcInfo.dwFileAttributes & (PipeSecurityNative.FileAttributeReparsePoint | PipeSecurityNative.FileAttributeDirectory)) != 0)
+        if (Kernel32.GetFileType(srcHandle) != Kernel32.FileTypeDisk
+            || !Kernel32.GetFileInformationByHandle(srcHandle, out BY_HANDLE_FILE_INFORMATION srcInfo)
+            || (srcInfo.dwFileAttributes & (Kernel32.FileAttributeReparsePoint | Kernel32.FileAttributeDirectory)) != 0)
         {
             throw new UnauthorizedAccessException(
                 $"Host GPU driver source file '{sourceFilePath}' is not a regular non-reparse file.");
         }
 
-        using SafeFileHandle dstHandle = PipeSecurityNative.CreateFileW(
+        using SafeFileHandle dstHandle = Kernel32.CreateFileW(
             destinationFilePath,
-            GenericWrite | FileWriteAttributes,
+            Kernel32.GenericWrite | FileWriteAttributes,
             dwShareMode: 0u,
             nint.Zero,
-            PipeSecurityNative.CreateNew,
-            PipeSecurityNative.FileAttributeNormal | PipeSecurityNative.FileFlagOpenReparsePoint,
+            Kernel32.CreateNew,
+            Kernel32.FileAttributeNormal | Kernel32.FileFlagOpenReparsePoint,
             nint.Zero);
 
         if (dstHandle.IsInvalid)
         {
             int error = Marshal.GetLastPInvokeError();
-            if (error is PipeSecurityNative.ErrorFileExists or PipeSecurityNative.ErrorAlreadyExists)
+            if (error is Kernel32.ErrorFileExists or Kernel32.ErrorAlreadyExists)
             {
                 throw new UnauthorizedAccessException(
                     $"Refusing to overwrite pre-existing file '{destinationFilePath}' in GPU driver cache volume.");
@@ -846,9 +841,9 @@ public sealed partial class GpuDriverCacheManager
                 $"CreateFileW(CREATE_NEW) failed for '{destinationFilePath}' (Win32 error {error}).");
         }
 
-        if (PipeSecurityNative.GetFileType(dstHandle) != PipeSecurityNative.FileTypeDisk
-            || !PipeSecurityNative.GetFileInformationByHandle(dstHandle, out BY_HANDLE_FILE_INFORMATION dstInfo)
-            || (dstInfo.dwFileAttributes & (PipeSecurityNative.FileAttributeReparsePoint | PipeSecurityNative.FileAttributeDirectory)) != 0)
+        if (Kernel32.GetFileType(dstHandle) != Kernel32.FileTypeDisk
+            || !Kernel32.GetFileInformationByHandle(dstHandle, out BY_HANDLE_FILE_INFORMATION dstInfo)
+            || (dstInfo.dwFileAttributes & (Kernel32.FileAttributeReparsePoint | Kernel32.FileAttributeDirectory)) != 0)
         {
             throw new UnauthorizedAccessException(
                 $"GPU driver cache destination '{destinationFilePath}' is not a regular non-reparse file.");
@@ -876,13 +871,13 @@ public sealed partial class GpuDriverCacheManager
 
     private static void WriteAllBytesCreateNewNoReparse(string destinationFilePath, byte[] bytes)
     {
-        using SafeFileHandle dstHandle = PipeSecurityNative.CreateFileW(
+        using SafeFileHandle dstHandle = Kernel32.CreateFileW(
             destinationFilePath,
-            GenericWrite,
+            Kernel32.GenericWrite,
             dwShareMode: 0u,
             nint.Zero,
-            PipeSecurityNative.CreateNew,
-            PipeSecurityNative.FileAttributeNormal | PipeSecurityNative.FileFlagOpenReparsePoint,
+            Kernel32.CreateNew,
+            Kernel32.FileAttributeNormal | Kernel32.FileFlagOpenReparsePoint,
             nint.Zero);
 
         if (dstHandle.IsInvalid)
@@ -893,9 +888,9 @@ public sealed partial class GpuDriverCacheManager
                 $"CreateFileW(CREATE_NEW) failed for '{destinationFilePath}' (Win32 error {error}).");
         }
 
-        if (PipeSecurityNative.GetFileType(dstHandle) != PipeSecurityNative.FileTypeDisk
-            || !PipeSecurityNative.GetFileInformationByHandle(dstHandle, out BY_HANDLE_FILE_INFORMATION dstInfo)
-            || (dstInfo.dwFileAttributes & (PipeSecurityNative.FileAttributeReparsePoint | PipeSecurityNative.FileAttributeDirectory)) != 0)
+        if (Kernel32.GetFileType(dstHandle) != Kernel32.FileTypeDisk
+            || !Kernel32.GetFileInformationByHandle(dstHandle, out BY_HANDLE_FILE_INFORMATION dstInfo)
+            || (dstInfo.dwFileAttributes & (Kernel32.FileAttributeReparsePoint | Kernel32.FileAttributeDirectory)) != 0)
         {
             throw new UnauthorizedAccessException(
                 $"GPU driver cache destination '{destinationFilePath}' is not a regular non-reparse file.");
@@ -1179,12 +1174,12 @@ public sealed partial class GpuDriverCacheManager
     private unsafe void FlushAndDismountVolume(string volumeGuidPath, CancellationToken cancellationToken)
     {
         string devicePath = volumeGuidPath.TrimEnd('\\');
-        using SafeKernelHandle volumeHandle = CreateFileW(
+        using SafeKernelHandle volumeHandle = Kernel32.CreateDeviceHandleW(
             devicePath,
-            GenericRead | GenericWrite,
-            FileShareRead | FileShareWrite,
+            Kernel32.GenericRead | Kernel32.GenericWrite,
+            Kernel32.FileShareRead | Kernel32.FileShareWrite,
             nint.Zero,
-            OpenExisting,
+            Kernel32.OpenExisting,
             0u,
             nint.Zero);
 
@@ -1194,7 +1189,7 @@ public sealed partial class GpuDriverCacheManager
             throw new Win32Exception(err, $"Unable to open GPU driver cache volume '{devicePath}' for clean dismount (Win32 error {err}).");
         }
 
-        if (!FlushFileBuffers(volumeHandle))
+        if (!Kernel32.FlushFileBuffers(volumeHandle))
         {
             int flushErr = Marshal.GetLastPInvokeError();
             throw new Win32Exception(flushErr, $"FlushFileBuffers failed on GPU driver cache volume '{devicePath}' (Win32 error {flushErr}).");
@@ -1205,7 +1200,7 @@ public sealed partial class GpuDriverCacheManager
         for (int attempt = 0; attempt < VolumeLockMaxAttempts; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (DeviceIoControl(volumeHandle, FsctlLockVolume, null, 0, null, 0, out _, nint.Zero))
+            if (Kernel32.DeviceIoControl(volumeHandle, FsctlLockVolume, null, 0, null, 0, out _, nint.Zero))
             {
                 locked = true;
                 break;
@@ -1227,75 +1222,13 @@ public sealed partial class GpuDriverCacheManager
                     $"FSCTL_LOCK_VOLUME did not acquire an exclusive lock on '{devicePath}' after {VolumeLockMaxAttempts} attempts (last Win32 error {lastLockErr}); proceeding with forced FSCTL_DISMOUNT_VOLUME."));
         }
 
-        if (!DeviceIoControl(volumeHandle, FsctlDismountVolume, null, 0, null, 0, out _, nint.Zero))
+        if (!Kernel32.DeviceIoControl(volumeHandle, FsctlDismountVolume, null, 0, null, 0, out _, nint.Zero))
         {
             int dismountErr = Marshal.GetLastPInvokeError();
             throw new Win32Exception(
                 dismountErr,
                 $"FSCTL_DISMOUNT_VOLUME failed on GPU driver cache volume '{devicePath}' (Win32 error {dismountErr}).");
         }
-    }
-
-    private static async Task<string> RunDiskpartAsync(string scriptPath, CancellationToken cancellationToken)
-    {
-        string diskpartExe = Path.Combine(Environment.SystemDirectory, "diskpart.exe");
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = diskpartExe,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
-        startInfo.ArgumentList.Add("/s");
-        startInfo.ArgumentList.Add(scriptPath);
-
-        using var process = new Process { StartInfo = startInfo };
-        if (!process.Start())
-        {
-            throw new InvalidOperationException($"Failed to launch '{diskpartExe}'.");
-        }
-
-        Task<string> stdOutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        Task<string> stdErrTask = process.StandardError.ReadToEndAsync(cancellationToken);
-
-        try
-        {
-            await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-            await Task.WhenAll(stdOutTask, stdErrTask).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            try
-            {
-                if (!process.HasExited)
-                {
-                    process.Kill(entireProcessTree: true);
-                    _ = process.WaitForExit(5000);
-                }
-            }
-            catch (InvalidOperationException)
-            {
-                // Process already exited.
-            }
-            catch (Win32Exception)
-            {
-                // Process is terminating.
-            }
-
-            throw;
-        }
-
-        string stdOut = await stdOutTask.ConfigureAwait(false);
-        string stdErr = await stdErrTask.ConfigureAwait(false);
-
-        if (process.ExitCode != 0)
-        {
-            throw new InvalidOperationException(
-                $"diskpart.exe failed with exit code {process.ExitCode} while building GPU driver cache VHDX. Output: {stdOut.Trim()} {stdErr.Trim()}");
-        }
-
-        return stdOut;
     }
 
     private static int ParsePhysicalDriveNumber(string physicalPath)
@@ -1332,33 +1265,4 @@ public sealed partial class GpuDriverCacheManager
 
     [GeneratedRegex(@"PhysicalDrive(\d+)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex PhysicalDriveRegex();
-
-    [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial SafeKernelHandle CreateFileW(
-        string lpFileName,
-        uint dwDesiredAccess,
-        uint dwShareMode,
-        nint lpSecurityAttributes,
-        uint dwCreationDisposition,
-        uint dwFlagsAndAttributes,
-        nint hTemplateFile);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool FlushFileBuffers(SafeKernelHandle hFile);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static unsafe partial bool DeviceIoControl(
-        SafeKernelHandle hDevice,
-        uint dwIoControlCode,
-        void* lpInBuffer,
-        uint nInBufferSize,
-        void* lpOutBuffer,
-        uint nOutBufferSize,
-        out uint lpBytesReturned,
-        nint lpOverlapped);
 }

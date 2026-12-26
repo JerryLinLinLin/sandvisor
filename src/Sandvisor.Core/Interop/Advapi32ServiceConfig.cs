@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
@@ -52,13 +53,11 @@ public static partial class Advapi32ServiceConfig
     private const uint ServiceQueryStatus = 0x0004u;
     private const uint ServiceStart = 0x0010u;
     private const int ScStatusProcessInfo = 0;
+    private const int ErrorAccessDenied = 5;
     private const int ErrorInsufficientBuffer = 122;
     private const int ErrorServiceAlreadyRunning = 1056;
+    private const int ErrorServiceDoesNotExist = 1060;
 
-    private const uint TokenQuery = 0x0008u;
-    private const uint TokenAdjustPrivileges = 0x0020u;
-    private const uint SePrivilegeDisabled = 0x00000000u;
-    private const uint SePrivilegeEnabled = 0x00000002u;
     private const string SeShutdownPrivilegeName = "SeShutdownPrivilege";
 
     private const uint ShtdnReasonMajorOperatingSystem = 0x00020000u;
@@ -91,27 +90,6 @@ public static partial class Advapi32ServiceConfig
         public nint Dependencies;
         public nint ServiceStartName;
         public nint DisplayName;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Luid
-    {
-        public uint LowPart;
-        public int HighPart;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct LuidAndAttributes
-    {
-        public Luid Luid;
-        public uint Attributes;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct TokenPrivileges
-    {
-        public uint PrivilegeCount;
-        public LuidAndAttributes Privilege;
     }
 
     public static SafeScmHandle? TryOpenReadOnlyScManager()
@@ -160,6 +138,108 @@ public static partial class Advapi32ServiceConfig
 
         currentState = status.CurrentState;
         return true;
+    }
+
+    public static unsafe bool TryQueryWindowsServiceProcessId(
+        string serviceName,
+        out uint currentState,
+        out int processId)
+    {
+        currentState = 0;
+        processId = 0;
+        if (string.IsNullOrWhiteSpace(serviceName))
+        {
+            return false;
+        }
+
+        using SafeScmHandle? scm = TryOpenReadOnlyScManager();
+        if (scm is null)
+        {
+            return false;
+        }
+
+        nint rawService = OpenServiceW(scm.DangerousGetHandle(), serviceName, ServiceQueryStatus);
+        if (rawService == nint.Zero)
+        {
+            return false;
+        }
+
+        using var service = new SafeScmHandle(rawService);
+        ServiceStatusProcess status = default;
+        if (QueryServiceStatusEx(
+                service.DangerousGetHandle(),
+                ScStatusProcessInfo,
+                &status,
+                (uint)sizeof(ServiceStatusProcess),
+                out _) == 0)
+        {
+            return false;
+        }
+
+        currentState = status.CurrentState;
+        processId = checked((int)status.ProcessId);
+        return true;
+    }
+
+    public static unsafe string QueryWindowsServiceState(string serviceName)
+    {
+        if (string.IsNullOrWhiteSpace(serviceName))
+        {
+            return "Unknown";
+        }
+
+        nint rawScm = OpenSCManagerW(null, null, ScManagerConnect);
+        if (rawScm == nint.Zero)
+        {
+            int scmError = Marshal.GetLastPInvokeError();
+            return scmError == ErrorAccessDenied
+                ? "AccessDenied"
+                : string.Create(CultureInfo.InvariantCulture, $"ScmError({scmError})");
+        }
+
+        using var scm = new SafeScmHandle(rawScm);
+        nint rawService = OpenServiceW(scm.DangerousGetHandle(), serviceName, ServiceQueryStatus);
+        if (rawService == nint.Zero)
+        {
+            int openError = Marshal.GetLastPInvokeError();
+            return openError switch
+            {
+                ErrorServiceDoesNotExist => "NotInstalled",
+                ErrorAccessDenied => "AccessDenied",
+                _ => string.Create(CultureInfo.InvariantCulture, $"OpenError({openError})"),
+            };
+        }
+
+        using var service = new SafeScmHandle(rawService);
+        ServiceStatusProcess status = default;
+        if (QueryServiceStatusEx(
+                service.DangerousGetHandle(),
+                ScStatusProcessInfo,
+                &status,
+                (uint)sizeof(ServiceStatusProcess),
+                out _) == 0)
+        {
+            int queryError = Marshal.GetLastPInvokeError();
+            return string.Create(CultureInfo.InvariantCulture, $"QueryError({queryError})");
+        }
+
+        string stateName = status.CurrentState switch
+        {
+            1 => "Stopped",
+            2 => "StartPending",
+            3 => "StopPending",
+            4 => "Running",
+            5 => "ContinuePending",
+            6 => "PausePending",
+            7 => "Paused",
+            _ => string.Create(CultureInfo.InvariantCulture, $"State({status.CurrentState})"),
+        };
+
+        return status.ProcessId > 0
+            ? string.Create(CultureInfo.InvariantCulture, $"{stateName} (pid={status.ProcessId})")
+            : status.Win32ExitCode != 0
+                ? string.Create(CultureInfo.InvariantCulture, $"{stateName} (win32Exit={status.Win32ExitCode})")
+                : stateName;
     }
 
     public static bool TryQueryServiceStartType(string serviceName, out uint startType)
@@ -349,84 +429,87 @@ public static partial class Advapi32ServiceConfig
     /// </summary>
     public static unsafe void InitiatePlannedSystemRestart(string? message = null)
     {
-        if (OpenProcessToken(
-                GetCurrentProcess(),
-                TokenAdjustPrivileges | TokenQuery,
-                out nint rawToken) == 0
-            || rawToken == nint.Zero)
+        if (!Advapi32.OpenProcessTokenRaw(
+                Kernel32.GetCurrentProcess(),
+                Advapi32.TokenAdjustPrivileges | Advapi32.TokenQuery,
+                out SafeKernelHandle tokenHandle)
+            || tokenHandle.IsInvalid)
         {
             int error = Marshal.GetLastPInvokeError();
+            tokenHandle.Dispose();
             throw new Win32Exception(error, $"Failed to open current process token for restart privilege (Win32 error {error}).");
         }
 
-        using var tokenHandle = new SafeKernelHandle(rawToken, ownsHandle: true);
-        if (LookupPrivilegeValueW(null, SeShutdownPrivilegeName, out Luid shutdownLuid) == 0)
+        using (tokenHandle)
         {
-            int error = Marshal.GetLastPInvokeError();
-            throw new Win32Exception(error, $"Failed to look up SeShutdownPrivilege (Win32 error {error}).");
-        }
-
-        var enableState = new TokenPrivileges
-        {
-            PrivilegeCount = 1,
-            Privilege = new LuidAndAttributes
-            {
-                Luid = shutdownLuid,
-                Attributes = SePrivilegeEnabled,
-            },
-        };
-
-        int adjustOk = AdjustTokenPrivileges(
-            tokenHandle.DangerousGetHandle(),
-            disableAllPrivileges: 0,
-            &enableState,
-            bufferLength: 0,
-            previousState: null,
-            returnLength: null);
-        int adjustError = Marshal.GetLastPInvokeError();
-        if (adjustOk == 0 || adjustError != 0)
-        {
-            int effectiveError = adjustError != 0 ? adjustError : ErrorNotAllAssigned;
-            throw new Win32Exception(
-                effectiveError,
-                $"Failed to enable SeShutdownPrivilege (Win32 error {effectiveError}).");
-        }
-
-        try
-        {
-            uint reason = ShtdnReasonMajorOperatingSystem | ShtdnReasonMinorReconfig | ShtdnReasonFlagPlanned;
-            int shutdownOk = InitiateSystemShutdownExW(
-                lpMachineName: null,
-                lpMessage: message,
-                dwTimeout: 0,
-                bForceAppsClosed: 0,
-                bRebootAfterShutdown: 1,
-                dwReason: reason);
-            if (shutdownOk == 0)
+            if (!Advapi32.LookupPrivilegeValueW(null, SeShutdownPrivilegeName, out LUID shutdownLuid))
             {
                 int error = Marshal.GetLastPInvokeError();
-                throw new Win32Exception(error, $"Failed to initiate planned system restart (Win32 error {error}).");
+                throw new Win32Exception(error, $"Failed to look up SeShutdownPrivilege (Win32 error {error}).");
             }
-        }
-        finally
-        {
-            var disableState = new TokenPrivileges
+
+            var enableState = new TOKEN_PRIVILEGES
             {
                 PrivilegeCount = 1,
-                Privilege = new LuidAndAttributes
+                Privileges = new LUID_AND_ATTRIBUTES
                 {
                     Luid = shutdownLuid,
-                    Attributes = SePrivilegeDisabled,
+                    Attributes = Advapi32.SePrivilegeEnabled,
                 },
             };
 
-            _ = AdjustTokenPrivileges(
-                tokenHandle.DangerousGetHandle(),
-                disableAllPrivileges: 0,
-                &disableState,
+            bool adjustOk = Advapi32.AdjustTokenPrivileges(
+                tokenHandle,
+                disableAllPrivileges: false,
+                in enableState,
                 bufferLength: 0,
                 previousState: null,
                 returnLength: null);
+            int adjustError = Marshal.GetLastPInvokeError();
+            if (!adjustOk || adjustError != 0)
+            {
+                int effectiveError = adjustError != 0 ? adjustError : ErrorNotAllAssigned;
+                throw new Win32Exception(
+                    effectiveError,
+                    $"Failed to enable SeShutdownPrivilege (Win32 error {effectiveError}).");
+            }
+
+            try
+            {
+                uint reason = ShtdnReasonMajorOperatingSystem | ShtdnReasonMinorReconfig | ShtdnReasonFlagPlanned;
+                int shutdownOk = InitiateSystemShutdownExW(
+                    lpMachineName: null,
+                    lpMessage: message,
+                    dwTimeout: 0,
+                    bForceAppsClosed: 0,
+                    bRebootAfterShutdown: 1,
+                    dwReason: reason);
+                if (shutdownOk == 0)
+                {
+                    int error = Marshal.GetLastPInvokeError();
+                    throw new Win32Exception(error, $"Failed to initiate planned system restart (Win32 error {error}).");
+                }
+            }
+            finally
+            {
+                var disableState = new TOKEN_PRIVILEGES
+                {
+                    PrivilegeCount = 1,
+                    Privileges = new LUID_AND_ATTRIBUTES
+                    {
+                        Luid = shutdownLuid,
+                        Attributes = Advapi32.SePrivilegeDisabled,
+                    },
+                };
+
+                _ = Advapi32.AdjustTokenPrivileges(
+                    tokenHandle,
+                    disableAllPrivileges: false,
+                    in disableState,
+                    bufferLength: 0,
+                    previousState: null,
+                    returnLength: null);
+            }
         }
     }
 
@@ -489,30 +572,6 @@ public static partial class Advapi32ServiceConfig
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial int CloseServiceHandle(nint hSCObject);
 
-    [LibraryImport("advapi32.dll", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial int OpenProcessToken(
-        nint processHandle,
-        uint desiredAccess,
-        out nint tokenHandle);
-
-    [LibraryImport("advapi32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial int LookupPrivilegeValueW(
-        string? lpSystemName,
-        string lpName,
-        out Luid lpLuid);
-
-    [LibraryImport("advapi32.dll", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static unsafe partial int AdjustTokenPrivileges(
-        nint tokenHandle,
-        int disableAllPrivileges,
-        TokenPrivileges* newState,
-        uint bufferLength,
-        TokenPrivileges* previousState,
-        uint* returnLength);
-
     [LibraryImport("advapi32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial int InitiateSystemShutdownExW(
@@ -522,8 +581,4 @@ public static partial class Advapi32ServiceConfig
         int bForceAppsClosed,
         int bRebootAfterShutdown,
         uint dwReason);
-
-    [LibraryImport("kernel32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint GetCurrentProcess();
 }

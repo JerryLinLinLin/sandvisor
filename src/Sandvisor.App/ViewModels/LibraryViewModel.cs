@@ -43,19 +43,18 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         Func<Task> refreshStateAsync,
         Func<RunningSandboxInfo, DeviceRedirectionSettings, CancellationToken, Task<bool>> attachRailAsync,
         Func<RunningSandboxInfo, DeviceRedirectionSettings> resolveRedirection,
-        Action<string, string, ToastSeverity> showToast,
-        Action<string> showErrorDialog,
-        Action<ModalDialogViewModel> showDialog,
-        Action closeDialog)
+        ShellUiCallbacks ui)
     {
+        ArgumentNullException.ThrowIfNull(ui);
+
         _backend = backend;
         _refreshStateAsync = refreshStateAsync;
         _attachRailAsync = attachRailAsync;
         _resolveRedirection = resolveRedirection;
-        _showToast = showToast;
-        _showErrorDialog = showErrorDialog;
-        _showDialog = showDialog;
-        _closeDialog = closeDialog;
+        _showToast = ui.ShowToast;
+        _showErrorDialog = ui.ShowErrorDialog;
+        _showDialog = ui.ShowDialog;
+        _closeDialog = ui.CloseDialog;
 
         NewTemplateName = string.Empty;
         NewTemplateDescription = string.Empty;
@@ -700,53 +699,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             progress.StageArgs,
             progress.Stage);
         TemplateBuildProgressPercent = Math.Clamp(progress.PercentComplete, 0, 100);
-
-        List<(string? Key, IReadOnlyList<string>? Args, string Fallback, bool Completed)> desired = [];
-        HashSet<string> completedKeys = new(StringComparer.OrdinalIgnoreCase);
-
-        if (progress.CompletedSteps is { Count: > 0 } completedSteps)
-        {
-            for (int i = 0; i < completedSteps.Count; i++)
-            {
-                BuildStepProgress step = completedSteps[i];
-                if (!string.IsNullOrWhiteSpace(step.StepKey))
-                {
-                    completedKeys.Add(step.StepKey);
-                }
-
-                desired.Add((step.StepKey, step.Args, step.Label, true));
-            }
-        }
-
-        if (!progress.IsCompleted
-            && (!string.IsNullOrWhiteSpace(progress.StageKey) || !string.IsNullOrWhiteSpace(progress.Stage)))
-        {
-            bool alreadyCompleted = !string.IsNullOrWhiteSpace(progress.StageKey)
-                && completedKeys.Contains(progress.StageKey);
-            if (!alreadyCompleted)
-            {
-                desired.Add((progress.StageKey, progress.StageArgs, progress.Stage, false));
-            }
-        }
-
-        while (TemplateBuildSteps.Count > desired.Count)
-        {
-            TemplateBuildSteps.RemoveAt(TemplateBuildSteps.Count - 1);
-        }
-
-        for (int i = 0; i < desired.Count; i++)
-        {
-            (string? key, IReadOnlyList<string>? args, string fallback, bool completed) = desired[i];
-            if (i < TemplateBuildSteps.Count)
-            {
-                TemplateBuildSteps[i].Update(key, args, fallback, completed);
-            }
-            else
-            {
-                TemplateBuildSteps.Add(new OnboardingBuildStepItem(key, args, fallback, completed));
-            }
-        }
-
+        OnboardingBuildStepItem.SyncFromProgress(TemplateBuildSteps, progress);
         OnPropertyChanged(nameof(HasTemplateBuildSteps));
         OnPropertyChanged(nameof(TemplateBuildProgressTitle));
         ActivityStatusChanged?.Invoke();
@@ -1915,40 +1868,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             progress.StageArgs,
             progress.Stage);
         BuildProgressPercent = Math.Clamp(progress.PercentComplete, 0, 100);
-
-        List<(string? Key, IReadOnlyList<string>? Args, string Fallback, bool Completed)> desired = [];
-        if (progress.CompletedSteps is { Count: > 0 })
-        {
-            for (int i = 0; i < progress.CompletedSteps.Count; i++)
-            {
-                BuildStepProgress step = progress.CompletedSteps[i];
-                desired.Add((step.StepKey, step.Args, step.Label, true));
-            }
-        }
-
-        if (!progress.IsCompleted && (!string.IsNullOrWhiteSpace(progress.StageKey) || !string.IsNullOrWhiteSpace(progress.Stage)))
-        {
-            desired.Add((progress.StageKey, progress.StageArgs, progress.Stage, false));
-        }
-
-        while (BuildSteps.Count > desired.Count)
-        {
-            BuildSteps.RemoveAt(BuildSteps.Count - 1);
-        }
-
-        for (int i = 0; i < desired.Count; i++)
-        {
-            var entry = desired[i];
-            if (i < BuildSteps.Count)
-            {
-                BuildSteps[i].Update(entry.Key, entry.Args, entry.Fallback, entry.Completed);
-            }
-            else
-            {
-                BuildSteps.Add(new OnboardingBuildStepItem(entry.Key, entry.Args, entry.Fallback, entry.Completed));
-            }
-        }
-
+        OnboardingBuildStepItem.SyncFromProgress(BuildSteps, progress);
         OnPropertyChanged(nameof(HasBuildSteps));
         ActivityStatusChanged?.Invoke();
     }

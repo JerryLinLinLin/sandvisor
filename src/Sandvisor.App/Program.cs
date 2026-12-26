@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using Avalonia;
+using Sandvisor.App.Interop;
 using Sandvisor.App.Rail;
 using Sandvisor.App.Services;
 using Sandvisor.App.Tray;
@@ -69,7 +70,7 @@ public static partial class Program
                     $"Sandvisor tray host unexpectedly inherited package identity '{unexpectedPackageFullName}'. Re-enable the Windows 11 context menu in Settings to refresh ExternalLocation isolation.");
             }
 
-            string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
+            string currentUserSid = ProcessTokenHelper.GetCurrentUserSid();
             string pipeName = SingleInstanceActivationServer.BuildPerUserPipeName(currentUserSid);
 
             using var singleInstanceMutex = new Mutex(
@@ -135,24 +136,14 @@ public static partial class Program
         nint hwnd = FindWindowW(null, "Sandvisor");
         if (hwnd != nint.Zero)
         {
-            _ = ShowWindow(hwnd, SwRestore);
-            _ = SetForegroundWindow(hwnd);
+            _ = User32.ShowWindow(hwnd, SwRestore);
+            _ = User32.SetForegroundWindow(hwnd);
         }
     }
 
     [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial nint FindWindowW(string? lpClassName, string? lpWindowName);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool ShowWindow(nint hWnd, int nCmdShow);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool SetForegroundWindow(nint hWnd);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static int RunUiProcess(string[] args)

@@ -151,8 +151,8 @@ internal static class GuiCommand
     ];
 
     public static async Task<int> ExecuteAsync(
-        string[] args,
         CliContext ctx,
+        string[] args,
         CancellationToken cancellationToken,
         string commandName = "gui")
     {
@@ -1169,7 +1169,7 @@ internal static class GuiCommand
 
         CliPathHelper.EnsureNoReparsePointInPathChain(fullPath, cmdName);
 
-        if (!PipeSecurityHelper.TryInspectLocalPathNoReparse(
+        if (!SafeHostFileAccess.TryInspectLocalPathNoReparse(
             fullPath,
             out bool exists,
             out bool isDirectory,
@@ -1270,7 +1270,7 @@ internal static class GuiCommand
 
         try
         {
-            return PipeSecurityHelper.WriteLocalFileAtomicallyNoReparse(
+            return SafeHostFileAccess.WriteLocalFileAtomicallyNoReparse(
                 fullPath,
                 imageBytes,
                 overwrite,

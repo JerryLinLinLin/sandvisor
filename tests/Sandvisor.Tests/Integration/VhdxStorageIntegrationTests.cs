@@ -1,4 +1,5 @@
 using Sandvisor.Core.Storage;
+using Sandvisor.Tests.Helpers;
 using Xunit;
 
 namespace Sandvisor.Tests.Integration;
@@ -158,41 +159,11 @@ public sealed class VhdxStorageIntegrationTests : IDisposable
 
     public void Dispose()
     {
-        CleanupDirectory(_tempRoot);
+        TestFsHelpers.CleanupDirectory(_tempRoot);
     }
 
     private static bool IsReadOnly(string path)
     {
         return (File.GetAttributes(path) & FileAttributes.ReadOnly) != 0;
-    }
-
-    private static void CleanupDirectory(string directoryPath)
-    {
-        if (!Directory.Exists(directoryPath))
-        {
-            return;
-        }
-
-        try
-        {
-            foreach (string file in Directory.EnumerateFiles(directoryPath, "*", SearchOption.AllDirectories))
-            {
-                FileAttributes attributes = File.GetAttributes(file);
-                if ((attributes & FileAttributes.ReadOnly) != 0)
-                {
-                    File.SetAttributes(file, attributes & ~FileAttributes.ReadOnly);
-                }
-            }
-
-            Directory.Delete(directoryPath, recursive: true);
-        }
-        catch (IOException)
-        {
-            // Best-effort cleanup if OS virtual disk handle teardown is still draining.
-        }
-        catch (UnauthorizedAccessException)
-        {
-            // Best-effort cleanup.
-        }
     }
 }

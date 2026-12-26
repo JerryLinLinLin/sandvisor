@@ -1,14 +1,18 @@
 using System.ComponentModel;
 using System.Globalization;
 using System.IO.Compression;
+using System.IO.Pipes;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Avalonia.Headless.XUnit;
 using Microsoft.Extensions.Logging;
 using MSTSCLib;
+using Sandvisor.App.Interop;
 using Sandvisor.App.Localization;
 using Sandvisor.App.Rail;
 using Sandvisor.App.Services;
@@ -31,6 +35,8 @@ namespace Sandvisor.Tests.Integration;
 
 public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDisposable
 {
+    private const string ReviewSandboxId = "sbx-review-lab";
+
     private sealed record ClientSettingsSnapshot(
         string Server,
         string UserName,
@@ -1271,6 +1277,7 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
     }
 
     [Fact]
+    [Trait("Category", "Ui")]
     public async Task Win32TrayStatusFlyoutRendersSchemeAStatesAndManagesNativeLifecycle()
     {
         Assert.True(Win32GdiPlusVectorRenderer.VerifyAllIconsCompile());
@@ -2035,7 +2042,7 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
 
         // 2. Real Named Pipe TrayHostBridge test: ConnectAndLaunch synchronously returns WorkerProcessIdsBySandbox
         //    so per-sandbox focus isolation works immediately with zero push-event race.
-        var userSid = new System.Security.Principal.SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        var userSid = new System.Security.Principal.SecurityIdentifier(ProcessTokenHelper.GetCurrentUserSid());
         string pipeName = TrayHostBridgeServer.BuildRandomPipeName();
         Dictionary<string, int> serverWorkers = new(StringComparer.OrdinalIgnoreCase);
         long serverPidVersion = 0;
@@ -2833,4 +2840,410 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         uint dwAttribute,
         out int pvAttribute,
         int cbAttribute);
+
+    [Fact]
+    public void RailWindowFilteringAndVirtualDesktopSizingExcludeHelperWindowsAndClampToEvenBounds()
+    {
+        const uint WsExToolWindow = 0x00000080;
+        const uint WsExNoActivate = 0x08000000;
+
+        Assert.False(SandboxBorderManager.IsTrackableAppWindow(nint.Zero));
+
+        // Guest-controlled window titles can NEVER suppress borders (F-02 anti-spoofing invariant).
+        string[] spoofedTitles =
+        [
+            "Rdptray",
+            "Rdptray (Remote)",
+            "Program Manager",
+            "Program Manager (Remote)",
+            "RAIL_TRAYICON",
+            "Default IME",
+            "MSCTFIME UI",
+            "tzsync.exe",
+            @"C:\Windows\System32\OOBEFodSetup.exe (Remote)",
+            "rgnupdt.exe",
+        ];
+
+        for (int i = 0; i < spoofedTitles.Length; i++)
+        {
+            Assert.True(SandboxBorderManager.EvaluateTrackableAppWindow(
+                spoofedTitles[i],
+                exStyle: 0,
+                left: 100,
+                top: 100,
+                right: 900,
+                bottom: 700));
+        }
+
+        // Zero-size, micro-slivers (< 24x24 DIP), fully offscreen, and tiny WS_EX_NOACTIVATE tooltips (<= 48x48 DIP) are rejected.
+        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow("App (Remote)", 0, 0, 0, 0, 0));
+        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow("App (Remote)", 0, 0, 0, 1, 1));
+        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow("App (Remote)", 0, 0, 0, 20, 20));
+        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow("App (Remote)", 0, -32000, -32000, -31000, -31000));
+        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow("Tooltip", WsExToolWindow | WsExNoActivate, 100, 100, 148, 148));
+
+        // Oversized offscreen-origin window overlapping visible desktop MUST be bordered and clamped (F-02).
+        Assert.True(SandboxBorderManager.EvaluateBorderPolicy(
+            exStyle: 0,
+            left: -31000,
+            top: 100,
+            right: 800,
+            bottom: 600,
+            virtualLeft: 0,
+            virtualTop: 0,
+            virtualRight: 1920,
+            virtualBottom: 1080,
+            dpi: 96,
+            out Win32Rect clamped,
+            out bool showBadgeOversized,
+            out _));
+        Assert.Equal(0, clamped.Left);
+        Assert.Equal(100, clamped.Top);
+        Assert.Equal(800, clamped.Right);
+        Assert.Equal(600, clamped.Bottom);
+        Assert.True(showBadgeOversized);
+
+        // Wide thin spoofed phishing bar (1920x40) gets BOTH border AND badge (closes || loophole).
+        Assert.True(SandboxBorderManager.EvaluateBorderPolicy(
+            exStyle: WsExToolWindow,
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 40,
+            virtualLeft: 0,
+            virtualTop: 0,
+            virtualRight: 1920,
+            virtualBottom: 1080,
+            dpi: 96,
+            out _,
+            out bool showBadgeStrip,
+            out _));
+        Assert.True(showBadgeStrip);
+
+        // Narrow WS_EX_NOACTIVATE context menu (180x100) gets perimeter border WITHOUT covering menu text or tripping app-window count.
+        Assert.True(SandboxBorderManager.EvaluateBorderPolicy(
+            exStyle: WsExToolWindow | WsExNoActivate,
+            left: 100,
+            top: 100,
+            right: 280,
+            bottom: 200,
+            virtualLeft: 0,
+            virtualTop: 0,
+            virtualRight: 1920,
+            virtualBottom: 1080,
+            dpi: 96,
+            out _,
+            out bool showBadgeMenu,
+            out _));
+        Assert.False(showBadgeMenu);
+
+        // Untitled credential-prompt-sized tool window (240x150) gets BOTH border AND badge.
+        Assert.True(SandboxBorderManager.EvaluateBorderPolicy(
+            exStyle: WsExToolWindow,
+            left: 100,
+            top: 100,
+            right: 340,
+            bottom: 250,
+            virtualLeft: 0,
+            virtualTop: 0,
+            virtualRight: 1920,
+            virtualBottom: 1080,
+            dpi: 96,
+            out _,
+            out bool showBadgeDialog,
+            out _));
+        Assert.True(showBadgeDialog);
+
+        // Normal application windows are accepted.
+        Assert.True(SandboxBorderManager.EvaluateTrackableAppWindow(
+            "Find and Replace (Remote)",
+            WsExToolWindow,
+            200,
+            200,
+            560,
+            380));
+        Assert.True(SandboxBorderManager.EvaluateTrackableAppWindow(
+            "Sublime Text Setup (Remote)",
+            0,
+            100,
+            100,
+            740,
+            580));
+
+        // Virtual desktop normalization clamps to [1024..8192] and forces even RDP dimensions.
+        Assert.Equal(new VirtualDesktopSize(3070, 1648), RailSessionManager.NormalizeVirtualDesktopSize(3070, 1648));
+        Assert.Equal(new VirtualDesktopSize(3070, 1648), RailSessionManager.NormalizeVirtualDesktopSize(3071, 1649));
+        Assert.Equal(new VirtualDesktopSize(1024, 1024), RailSessionManager.NormalizeVirtualDesktopSize(800, 600));
+        Assert.Equal(new VirtualDesktopSize(8192, 8192), RailSessionManager.NormalizeVirtualDesktopSize(10000, 9000));
+
+        VirtualDesktopSize liveSize = RailSessionManager.QueryVirtualDesktopSize();
+        Assert.InRange(liveSize.Width, 1024, 8192);
+        Assert.InRange(liveSize.Height, 1024, 8192);
+        Assert.Equal(0, liveSize.Width % 2);
+        Assert.Equal(0, liveSize.Height % 2);
+    }
+
+    [Fact]
+    public async Task OutOfProcessRailWireProtocolAndWorkerCommandLineRoundTripOverAuthenticatedPipe()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // Worker AUMID isolates taskbar grouping from Sandvisor.DesktopApp.
+        string workerAumid = ProcessAppUserModelId.BuildWorkerAppUserModelId("sbx review/lab");
+        Assert.Equal("Sandvisor.RailWorker.sbx_review_lab", workerAumid);
+        Assert.NotEqual(ProcessAppUserModelId.DesktopAppId, workerAumid);
+        Assert.DoesNotContain(' ', workerAumid);
+
+        string pipeName = OutOfProcessRailController.BuildWorkerPipeName();
+        string[] workerArgs =
+        [
+            RailWorkerHost.WorkerFlag,
+            RailWorkerHost.SandboxIdFlag,
+            ReviewSandboxId,
+            RailWorkerHost.PipeFlag,
+            pipeName,
+            RailWorkerHost.ParentPidFlag,
+            "4242",
+        ];
+
+        Assert.True(RailWorkerHost.IsWorkerCommandLine(workerArgs));
+        Assert.True(RailWorkerHost.TryParseCommandLine(workerArgs, out RailWorkerOptions parsed));
+        Assert.Equal(ReviewSandboxId, parsed.SandboxId);
+        Assert.Equal(pipeName, parsed.PipeName);
+        Assert.Equal(4242, parsed.ParentProcessId);
+        Assert.False(RailWorkerHost.IsWorkerCommandLine(["--attach", ReviewSandboxId]));
+        Assert.False(RailWorkerHost.TryParseCommandLine([RailWorkerHost.WorkerFlag], out _));
+
+        // Full-duplex SID-authenticated Named Pipe round-trip using source-generated RailWorkerJsonContext.
+        var currentUserSid = new SecurityIdentifier(ProcessTokenHelper.GetCurrentUserSid());
+        using NamedPipeServerStream serverPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
+            pipeName,
+            currentUserSid,
+            maxNumberOfServerInstances: 1);
+
+        using var clientPipe = new NamedPipeClientStream(
+            ".",
+            pipeName,
+            PipeDirection.InOut,
+            PipeOptions.Asynchronous,
+            TokenImpersonationLevel.Identification);
+
+        Task waitConnection = serverPipe.WaitForConnectionAsync(ct);
+        await clientPipe.ConnectAsync(5000, ct);
+        await waitConnection;
+
+        CallerIdentityInfo caller = PipeSecurityHelper.VerifyClientCaller(serverPipe, currentUserSid);
+        Assert.Equal(Environment.ProcessId, caller.ProcessId);
+
+        var sandbox = new RunningSandboxInfo(
+            SandboxId: ReviewSandboxId,
+            ComputeSystemId: "vm-rail-proto",
+            Name: "7-Zip Review Lab",
+            LifecycleMode: LifecycleMode.Persistent,
+            State: SandboxInstanceState.Running,
+            ActiveWindowCount: 0,
+            ActiveProcessCount: 1,
+            LocalRdpTunnelPort: 54321,
+            BorderAccentHex: "#0066CC",
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: "ZW5jcnlwdGVkLXNlY3JldA==",
+            StartedAtUtc: DateTimeOffset.UtcNow);
+
+        var initCmd = new RailWorkerCommand(
+            CommandId: "cmd-init",
+            Kind: RailWorkerCommandKinds.Init,
+            Sandbox: sandbox,
+            Redirection: new DeviceRedirectionSettings(Clipboard: ClipboardMode.HostToGuestOnly),
+            Launch: new GuestLaunchDescriptor(ExecutablePath: @"C:\Setup\sublime_setup.exe"));
+
+        var launchCmd = new RailWorkerCommand(
+            CommandId: "cmd-launch",
+            Kind: RailWorkerCommandKinds.Launch,
+            Launch: new GuestLaunchDescriptor(FilePath: @"C:\Shared\readme.txt"));
+
+        var borderCmd = new RailWorkerCommand(
+            CommandId: "cmd-border",
+            Kind: RailWorkerCommandKinds.UpdateBorder,
+            BorderAccentHex: "#0F766E",
+            SandboxLabel: "Updated Lab");
+
+        var disconnectCmd = new RailWorkerCommand(
+            CommandId: "cmd-disconnect",
+            Kind: RailWorkerCommandKinds.Disconnect);
+
+        await IpcFraming.SendAsync(serverPipe, initCmd, RailWorkerJsonContext.Default.RailWorkerCommand, ct);
+        RailWorkerCommand? receivedInit = await IpcFraming.ReceiveAsync(clientPipe, RailWorkerJsonContext.Default.RailWorkerCommand, ct);
+        Assert.NotNull(receivedInit);
+        Assert.Equal(RailWorkerCommandKinds.Init, receivedInit.Kind);
+        Assert.Equal(sandbox.ProtectedPasswordBase64, receivedInit.Sandbox?.ProtectedPasswordBase64);
+        Assert.Equal(@"C:\Setup\sublime_setup.exe", receivedInit.Launch?.ExecutablePath);
+
+        await IpcFraming.SendAsync(
+            clientPipe,
+            new RailWorkerEvent(RailWorkerEventKinds.CommandResult, ReviewSandboxId, CommandId: "cmd-init", Success: true),
+            RailWorkerJsonContext.Default.RailWorkerEvent,
+            ct);
+        await IpcFraming.SendAsync(
+            clientPipe,
+            new RailWorkerEvent(RailWorkerEventKinds.WindowCountChanged, ReviewSandboxId, WindowCount: 2),
+            RailWorkerJsonContext.Default.RailWorkerEvent,
+            ct);
+
+        RailWorkerEvent? initAck = await IpcFraming.ReceiveAsync(serverPipe, RailWorkerJsonContext.Default.RailWorkerEvent, ct);
+        RailWorkerEvent? countEvt = await IpcFraming.ReceiveAsync(serverPipe, RailWorkerJsonContext.Default.RailWorkerEvent, ct);
+        Assert.NotNull(initAck);
+        Assert.True(initAck.Success);
+        Assert.Equal("cmd-init", initAck.CommandId);
+        Assert.NotNull(countEvt);
+        Assert.Equal(RailWorkerEventKinds.WindowCountChanged, countEvt.Kind);
+        Assert.Equal(2, countEvt.WindowCount);
+
+        await IpcFraming.SendAsync(serverPipe, launchCmd, RailWorkerJsonContext.Default.RailWorkerCommand, ct);
+        await IpcFraming.SendAsync(serverPipe, borderCmd, RailWorkerJsonContext.Default.RailWorkerCommand, ct);
+        await IpcFraming.SendAsync(serverPipe, disconnectCmd, RailWorkerJsonContext.Default.RailWorkerCommand, ct);
+
+        RailWorkerCommand? receivedLaunch = await IpcFraming.ReceiveAsync(clientPipe, RailWorkerJsonContext.Default.RailWorkerCommand, ct);
+        RailWorkerCommand? receivedBorder = await IpcFraming.ReceiveAsync(clientPipe, RailWorkerJsonContext.Default.RailWorkerCommand, ct);
+        RailWorkerCommand? receivedDisconnect = await IpcFraming.ReceiveAsync(clientPipe, RailWorkerJsonContext.Default.RailWorkerCommand, ct);
+
+        Assert.Equal(@"C:\Shared\readme.txt", receivedLaunch?.Launch?.FilePath);
+        Assert.Equal("#0F766E", receivedBorder?.BorderAccentHex);
+        Assert.Equal("Updated Lab", receivedBorder?.SandboxLabel);
+        Assert.Equal(RailWorkerCommandKinds.Disconnect, receivedDisconnect?.Kind);
+    }
+
+    [AvaloniaFact]
+    public void SandboxBorderManagerIgnoresFirstLogonHelperConsolesWithoutBlockingUserApps()
+    {
+        // Guest-controlled titles can NEVER bypass isolation borders (F-02): logon helper consoles
+        // are suppressed inside the guest baseline (GuestBackgroundOptimizationPolicy rev 3) rather
+        // than via host title exemptions.
+        Assert.True(GuestBackgroundOptimizationPolicy.CurrentBaselineRevision >= 3);
+        Assert.True(GuestBackgroundOptimizationPolicy.IsBlockedRunEntry("rgnupdt", @"C:\Windows\System32\rgnupdt.exe"));
+        Assert.True(GuestBackgroundOptimizationPolicy.IsBlockedRunEntry("tzsync", @"C:\Windows\System32\tzsync.exe"));
+
+        Assert.Equal("Microsoft YaHei UI", SandboxBorderManager.ResolveFontFaceForLocale("zh-CN"));
+        Assert.Equal("Microsoft JhengHei UI", SandboxBorderManager.ResolveFontFaceForLocale("zh-TW"));
+        Assert.Equal("Yu Gothic UI", SandboxBorderManager.ResolveFontFaceForLocale("ja-JP"));
+        Assert.Equal("Segoe UI", SandboxBorderManager.ResolveFontFaceForLocale("en-US"));
+
+        Assert.True(SandboxBorderManager.EvaluateTrackableAppWindow(
+            @"C:\Windows\System32\tzsync.exe",
+            exStyle: 0,
+            left: 100,
+            top: 100,
+            right: 900,
+            bottom: 600));
+        Assert.True(SandboxBorderManager.EvaluateTrackableAppWindow(
+            "OOBEFodSetup.exe (Remote)",
+            exStyle: 0,
+            left: 100,
+            top: 100,
+            right: 900,
+            bottom: 600));
+        Assert.True(SandboxBorderManager.EvaluateTrackableAppWindow(
+            "rufus-4.15.exe",
+            exStyle: 0,
+            left: 100,
+            top: 100,
+            right: 760,
+            bottom: 580));
+        Assert.True(SandboxBorderManager.EvaluateTrackableAppWindow(
+            "Fake Bank - tzsync.exe",
+            exStyle: 0,
+            left: 100,
+            top: 100,
+            right: 760,
+            bottom: 580));
+
+        // Credential-prompt and tool windows are ALWAYS bordered regardless of title or size >= 24x24 DIP.
+        const uint WsExToolWindow = 0x00000080u;
+        const uint WsExNoActivate = 0x08000000u;
+        Assert.True(SandboxBorderManager.EvaluateTrackableAppWindow(
+            string.Empty,
+            exStyle: 0,
+            left: 100,
+            top: 100,
+            right: 280,
+            bottom: 200));
+        Assert.True(SandboxBorderManager.EvaluateTrackableAppWindow(
+            string.Empty,
+            exStyle: WsExToolWindow,
+            left: 100,
+            top: 100,
+            right: 460,
+            bottom: 320));
+        Assert.True(SandboxBorderManager.EvaluateTrackableAppWindow(
+            string.Empty,
+            exStyle: WsExToolWindow,
+            left: 100,
+            top: 100,
+            right: 320,
+            bottom: 240));
+        Assert.False(SandboxBorderManager.EvaluateTrackableAppWindow(
+            string.Empty,
+            exStyle: WsExToolWindow | WsExNoActivate,
+            left: 100,
+            top: 100,
+            right: 140,
+            bottom: 140));
+
+        // D4: ProcessIconCache rejects forged pixel-bomb PNG headers before decoding while keeping valid icons.
+        const string valid1x1PngBase64 =
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        byte[] forgedBomb =
+        [
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x80, 0x00,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        using var iconCache = new ProcessIconCache();
+        iconCache.IngestIcons(new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            [@"C:\Apps\bomb.exe"] = Convert.ToBase64String(forgedBomb),
+            [@"C:\Apps\valid.exe"] = valid1x1PngBase64,
+        });
+        Assert.Null(iconCache.TryGet(@"C:\Apps\bomb.exe"));
+        Assert.NotNull(iconCache.TryGet(@"C:\Apps\valid.exe"));
+        Assert.Equal(1, iconCache.Count);
+    }
+
+    [Fact]
+    public async Task SingleInstanceActivationServerBuffersColdStartActivationsUntilHandlerAttaches()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string sid = ProcessTokenHelper.GetCurrentUserSid();
+        string pipeName = $"SandvisorColdStartTest_{Guid.NewGuid():N}";
+
+        using var server = new SingleInstanceActivationServer(pipeName, new SecurityIdentifier(sid));
+
+        // Forward two activation payloads BEFORE any handler is attached (simulating cold start).
+        Assert.True(SingleInstanceActivationServer.TryForwardToExistingInstance(pipeName, ["--run-ephemeral", @"C:\temp\a.txt"]));
+        Assert.True(SingleInstanceActivationServer.TryForwardToExistingInstance(pipeName, ["--run-ephemeral", @"C:\temp\b.txt"]));
+
+        // Give the background listener loop a moment to receive and enqueue both frames.
+        await Task.Delay(120, ct);
+
+        List<IReadOnlyList<string>> received = [];
+        var allDrained = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        server.AttachHandler(args =>
+        {
+            lock (received)
+            {
+                received.Add(args);
+                if (received.Count >= 2)
+                {
+                    allDrained.TrySetResult(true);
+                }
+            }
+        });
+
+        await allDrained.Task.WaitAsync(TimeSpan.FromSeconds(3), ct);
+
+        Assert.Equal(2, received.Count);
+        Assert.Equal(@"C:\temp\a.txt", received[0][1]);
+        Assert.Equal(@"C:\temp\b.txt", received[1][1]);
+    }
 }

@@ -627,12 +627,6 @@ internal static class SettingsCommand
         return CliException.Usage($"Unknown setting key '{key}'.", hint: hint, command: commandContext);
     }
 
-    private static CliException UnknownSubcommand(string sub)
-    {
-        string? suggestion = CliArgumentParser.SuggestClosest(sub, s_subcommands);
-        string hint = suggestion is not null
-            ? $"Did you mean 'sandvisor settings {suggestion}'? Valid subcommands: {string.Join(", ", s_subcommands)}."
-            : $"Valid subcommands: {string.Join(", ", s_subcommands)}.";
-        return CliException.Usage($"Unknown 'settings' subcommand '{sub}'.", hint: hint, command: "settings");
-    }
+    private static CliException UnknownSubcommand(string sub) =>
+        CliArgumentParser.UnknownSubcommand("settings", sub, s_subcommands);
 }

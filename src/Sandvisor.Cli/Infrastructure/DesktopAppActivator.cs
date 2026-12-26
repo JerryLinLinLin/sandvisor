@@ -158,7 +158,7 @@ internal static class DesktopAppActivator
         string currentUserSid;
         try
         {
-            currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
+            currentUserSid = ProcessTokenHelper.GetCurrentUserSid();
         }
         catch (Win32Exception ex)
         {

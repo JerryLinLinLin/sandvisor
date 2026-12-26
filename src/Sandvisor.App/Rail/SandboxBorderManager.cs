@@ -2,8 +2,12 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using Sandvisor.App.Interop;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Localization;
+using static Sandvisor.App.Interop.DwmAndShellNative;
+using static Sandvisor.App.Interop.Gdi32;
+using static Sandvisor.App.Interop.User32;
 
 namespace Sandvisor.App.Rail;
 
@@ -274,7 +278,7 @@ public sealed partial class SandboxBorderManager : IDisposable
             return false;
         }
 
-        if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || !TryGetVisibleWindowBounds(hwnd, out Rect rect))
+        if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || !TryGetVisibleWindowBounds(hwnd, out Win32Rect rect))
         {
             return true;
         }
@@ -318,7 +322,7 @@ public sealed partial class SandboxBorderManager : IDisposable
 
     private static bool TryGetTrackableAppWindowBounds(
         nint hwnd,
-        out Rect overlayRect,
+        out Win32Rect overlayRect,
         out bool showBadgeAndCount,
         out uint dpi,
         out string rejectionReason,
@@ -365,7 +369,7 @@ public sealed partial class SandboxBorderManager : IDisposable
             return false;
         }
 
-        if (!TryGetVisibleWindowBounds(hwnd, out Rect rawRect))
+        if (!TryGetVisibleWindowBounds(hwnd, out Win32Rect rawRect))
         {
             rejectionReason = "NoVisibleBounds";
             return false;
@@ -439,7 +443,7 @@ public sealed partial class SandboxBorderManager : IDisposable
         int virtualRight,
         int virtualBottom,
         uint dpi,
-        out Rect clippedOverlayRect,
+        out Win32Rect clippedOverlayRect,
         out bool showBadgeAndCount,
         out string rejectionReason)
     {
@@ -488,7 +492,7 @@ public sealed partial class SandboxBorderManager : IDisposable
             return false;
         }
 
-        clippedOverlayRect = new Rect
+        clippedOverlayRect = new Win32Rect
         {
             Left = clippedLeft,
             Top = clippedTop,
@@ -836,14 +840,14 @@ public sealed partial class SandboxBorderManager : IDisposable
         string sandboxId,
         string reason,
         nint overlayHwnd = 0,
-        Rect? overrideRect = null,
+        Win32Rect? overrideRect = null,
         string? overrideTitle = null,
         uint? overrideExStyle = null)
     {
         string className = IsWindow(hwnd) ? ReadWindowClassName(hwnd) : "<not-window>";
         string title = overrideTitle ?? (IsWindow(hwnd) ? ReadWindowTitle(hwnd) : string.Empty);
         uint exStyle = overrideExStyle ?? (IsWindow(hwnd) ? unchecked((uint)GetWindowLongW(hwnd, GwlExStyle)) : 0u);
-        Rect rect = default;
+        Win32Rect rect = default;
         if (overrideRect.HasValue)
         {
             rect = overrideRect.Value;
@@ -885,13 +889,13 @@ public sealed partial class SandboxBorderManager : IDisposable
         return "Segoe UI";
     }
 
-    private static bool TryGetVisibleWindowBounds(nint targetHwnd, out Rect rect)
+    private static bool TryGetVisibleWindowBounds(nint targetHwnd, out Win32Rect rect)
     {
         int hr = DwmGetWindowAttribute(
             targetHwnd,
             DwmwaExtendedFrameBounds,
             out rect,
-            (uint)Marshal.SizeOf<Rect>());
+            (uint)Marshal.SizeOf<Win32Rect>());
 
         if (hr == 0 && rect.Right > rect.Left && rect.Bottom > rect.Top)
         {
@@ -991,7 +995,7 @@ public sealed partial class SandboxBorderManager : IDisposable
         }
     }
 
-    private static Rect ResolveNearestMonitorIntersection(Rect overlayRect)
+    private static Win32Rect ResolveNearestMonitorIntersection(Win32Rect overlayRect)
     {
         nint hMonitor = MonitorFromRect(in overlayRect, MonitorDefaultToNearest);
         if (hMonitor != nint.Zero)
@@ -1005,7 +1009,7 @@ public sealed partial class SandboxBorderManager : IDisposable
                 int bottom = Math.Min(overlayRect.Bottom, info.Monitor.Bottom);
                 if (right > left && bottom > top)
                 {
-                    return new Rect
+                    return new Win32Rect
                     {
                         Left = left,
                         Top = top,
@@ -1030,7 +1034,7 @@ public sealed partial class SandboxBorderManager : IDisposable
 
         if (!TryGetTrackableAppWindowBounds(
                 state.TargetHwnd,
-                out Rect overlayRect,
+                out Win32Rect overlayRect,
                 out bool showBadgeAndCount,
                 out uint dpi,
                 out string rejectionReason,
@@ -1133,7 +1137,7 @@ public sealed partial class SandboxBorderManager : IDisposable
 
         double scale = dpi / 96.0;
         int borderWidth = Math.Max(2, (int)Math.Round(BaseBorderWidth * scale));
-        Rect badgeAnchorRect = ResolveNearestMonitorIntersection(overlayRect);
+        Win32Rect badgeAnchorRect = ResolveNearestMonitorIntersection(overlayRect);
         int badgeClientX = Math.Clamp(
             (badgeAnchorRect.Left - overlayRect.Left) + borderWidth,
             borderWidth,
@@ -1369,7 +1373,7 @@ public sealed partial class SandboxBorderManager : IDisposable
         nint hdc = BeginPaint(overlayHwnd, out PaintStruct ps);
         try
         {
-            if (!GetClientRect(overlayHwnd, out Rect client))
+            if (!GetClientRect(overlayHwnd, out Win32Rect client))
             {
                 return;
             }
@@ -1422,10 +1426,10 @@ public sealed partial class SandboxBorderManager : IDisposable
 
             try
             {
-                var top = new Rect { Left = 0, Top = 0, Right = client.Right, Bottom = borderWidth };
-                var bottom = new Rect { Left = 0, Top = Math.Max(0, client.Bottom - borderWidth), Right = client.Right, Bottom = client.Bottom };
-                var left = new Rect { Left = 0, Top = 0, Right = borderWidth, Bottom = client.Bottom };
-                var right = new Rect { Left = Math.Max(0, client.Right - borderWidth), Top = 0, Right = client.Right, Bottom = client.Bottom };
+                var top = new Win32Rect { Left = 0, Top = 0, Right = client.Right, Bottom = borderWidth };
+                var bottom = new Win32Rect { Left = 0, Top = Math.Max(0, client.Bottom - borderWidth), Right = client.Right, Bottom = client.Bottom };
+                var left = new Win32Rect { Left = 0, Top = 0, Right = borderWidth, Bottom = client.Bottom };
+                var right = new Win32Rect { Left = Math.Max(0, client.Right - borderWidth), Top = 0, Right = client.Right, Bottom = client.Bottom };
                 FillRect(hdc, in top, accentBrush);
                 FillRect(hdc, in bottom, accentBrush);
                 FillRect(hdc, in left, accentBrush);
@@ -1434,8 +1438,8 @@ public sealed partial class SandboxBorderManager : IDisposable
                 if (state.ShowBadge)
                 {
                     string badgeText = $" {state.Label} ";
-                    int measuredWidth = GetTextExtentPoint32W(hdc, badgeText, badgeText.Length, out Size textSize)
-                        ? textSize.Cx + badgePaddingX
+                    int measuredWidth = GetTextExtentPoint32W(hdc, badgeText, badgeText.Length, out Win32Size textSize)
+                        ? textSize.Width + badgePaddingX
                         : Math.Max(100, badgeText.Length * 10 + badgePaddingX);
 
                     int badgeLeft = Math.Clamp(state.BadgeClientX, borderWidth, Math.Max(borderWidth, client.Right - borderWidth));
@@ -1445,7 +1449,7 @@ public sealed partial class SandboxBorderManager : IDisposable
                     int badgeBottom = Math.Min(client.Bottom - borderWidth, badgeTop + badgeHeight);
                     if (badgeWidth > 0 && badgeBottom > badgeTop)
                     {
-                        var badgeRect = new Rect
+                        var badgeRect = new Win32Rect
                         {
                             Left = badgeLeft,
                             Top = badgeTop,
@@ -1513,7 +1517,7 @@ public sealed partial class SandboxBorderManager : IDisposable
         public bool ShowBadge { get; set; }
         public bool HasGeometry { get; set; }
         public bool LastIsTopmost { get; set; }
-        public Rect LastRect { get; set; }
+        public Win32Rect LastRect { get; set; }
         public nint LastInsertAfter { get; set; }
         public int BadgeClientX { get; set; }
         public int BadgeClientY { get; set; }
@@ -1526,65 +1530,12 @@ public sealed partial class SandboxBorderManager : IDisposable
         public int LastPaintedBadgeY { get; set; }
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct Rect
-    {
-        public int Left;
-        public int Top;
-        public int Right;
-        public int Bottom;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MonitorInfo
-    {
-        public uint Size;
-        public Rect Monitor;
-        public Rect Work;
-        public uint Flags;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Size
-    {
-        public int Cx;
-        public int Cy;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private unsafe struct PaintStruct
-    {
-        public nint Hdc;
-        public int Erase;
-        public Rect PaintRect;
-        public int Restore;
-        public int IncUpdate;
-        public fixed byte Reserved[32];
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private unsafe struct WndClassExW
-    {
-        public uint Size;
-        public uint Style;
-        public delegate* unmanaged[Stdcall]<nint, uint, nuint, nint, nint> WndProc;
-        public int ClassExtra;
-        public int WindowExtra;
-        public nint Instance;
-        public nint Icon;
-        public nint Cursor;
-        public nint Background;
-        public char* MenuName;
-        public char* ClassName;
-        public nint IconSmall;
-    }
-
     [LibraryImport("dwmapi.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial int DwmGetWindowAttribute(
         nint hwnd,
         uint dwAttribute,
-        out Rect pvAttribute,
+        out Win32Rect pvAttribute,
         uint cbAttribute);
 
     [LibraryImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]
@@ -1599,10 +1550,6 @@ public sealed partial class SandboxBorderManager : IDisposable
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial nint GetDesktopWindow();
 
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial int GetSystemMetrics(int nIndex);
-
     [LibraryImport("user32.dll", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial int GetWindowLongW(nint hWnd, int nIndex);
@@ -1613,68 +1560,10 @@ public sealed partial class SandboxBorderManager : IDisposable
 
     [LibraryImport("user32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static unsafe partial int GetClassNameW(nint hWnd, char* lpClassName, int nMaxCount);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial uint GetWindowThreadProcessId(nint hWnd, out uint lpdwProcessId);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static unsafe partial bool EnumWindows(
         delegate* unmanaged[Stdcall]<nint, nint, int> lpEnumFunc,
         nint lParam);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static unsafe partial nint SetWinEventHook(
-        uint eventMin,
-        uint eventMax,
-        nint hmodWinEventProc,
-        delegate* unmanaged[Stdcall]<nint, uint, nint, int, int, uint, uint, void> lpfnWinEventProc,
-        uint idProcess,
-        uint idThread,
-        uint dwFlags);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool UnhookWinEvent(nint hWinEventHook);
-
-    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint CreateWindowExW(
-        uint dwExStyle,
-        string lpClassName,
-        string lpWindowName,
-        uint dwStyle,
-        int x,
-        int y,
-        int nWidth,
-        int nHeight,
-        nint hWndParent,
-        nint hMenu,
-        nint hInstance,
-        nint lpParam);
-
-    [LibraryImport("user32.dll", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial ushort RegisterClassExW(in WndClassExW lpwcx);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint DefWindowProcW(nint hWnd, uint msg, nuint wParam, nint lParam);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool DestroyWindow(nint hWnd);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool IsWindow(nint hWnd);
 
     [LibraryImport("user32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -1692,27 +1581,13 @@ public sealed partial class SandboxBorderManager : IDisposable
 
     [LibraryImport("user32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial uint GetDpiForWindow(nint hwnd);
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetWindowRect(nint hWnd, out Win32Rect lpRect);
 
     [LibraryImport("user32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool GetWindowRect(nint hWnd, out Rect lpRect);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool GetClientRect(nint hWnd, out Rect lpRect);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool SetWindowPos(nint hWnd, nint hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool ShowWindow(nint hWnd, int nCmdShow);
+    private static partial bool GetClientRect(nint hWnd, out Win32Rect lpRect);
 
     [LibraryImport("user32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -1721,80 +1596,5 @@ public sealed partial class SandboxBorderManager : IDisposable
 
     [LibraryImport("user32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool InvalidateRect(nint hWnd, nint lpRect, [MarshalAs(UnmanagedType.Bool)] bool bErase);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint BeginPaint(nint hWnd, out PaintStruct lpPaint);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool EndPaint(nint hWnd, in PaintStruct lpPaint);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial int FillRect(nint hDC, in Rect lprc, nint hbr);
-
-    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial int DrawTextW(nint hdc, string lpchText, int cchText, ref Rect lprc, uint format);
-
-    [LibraryImport("gdi32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint CreateSolidBrush(uint color);
-
-    [LibraryImport("gdi32.dll", StringMarshalling = StringMarshalling.Utf16)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint CreateFontW(
-        int cHeight,
-        int cWidth,
-        int cEscapement,
-        int cOrientation,
-        int cWeight,
-        uint bItalic,
-        uint bUnderline,
-        uint bStrikeOut,
-        uint iCharSet,
-        uint iOutPrecision,
-        uint iClipPrecision,
-        uint iQuality,
-        uint iPitchAndFamily,
-        string pszFaceName);
-
-    [LibraryImport("gdi32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint SelectObject(nint hdc, nint h);
-
-    [LibraryImport("gdi32.dll", StringMarshalling = StringMarshalling.Utf16)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool GetTextExtentPoint32W(nint hdc, string lpString, int c, out Size psizl);
-
-    [LibraryImport("gdi32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool DeleteObject(nint ho);
-
-    [LibraryImport("gdi32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial int SetBkMode(nint hdc, int mode);
-
-    [LibraryImport("gdi32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial uint SetTextColor(nint hdc, uint color);
-
-    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint GetModuleHandleW(string? lpModuleName);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint MonitorFromRect(in Rect lprc, uint dwFlags);
-
-    [LibraryImport("user32.dll", EntryPoint = "GetMonitorInfoW")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool GetMonitorInfoW(nint hMonitor, ref MonitorInfo lpmi);
+    private static partial nint MonitorFromRect(in Win32Rect lprc, uint dwFlags);
 }

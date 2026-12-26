@@ -192,10 +192,10 @@ public sealed partial class ActivityLogStore : IDisposable
 
                     break;
                 }
-                catch (SqliteException ex) when (attempt == 0 && ActivityLogDatabase.IsCorruptionError(ex))
+                catch (SqliteException ex) when (attempt == 0 && SqliteDatabaseSupport.IsCorruptionError(ex))
                 {
                     opened.Dispose();
-                    string quarantined = ActivityLogDatabase.QuarantineDatabaseFiles(dbPath);
+                    string quarantined = SqliteDatabaseSupport.QuarantineDatabaseFiles(dbPath);
                     LogDatabaseQuarantined(_logger, dbPath, quarantined, ex);
                     try
                     {
@@ -491,7 +491,7 @@ public sealed partial class ActivityLogStore : IDisposable
                 {
                     return _database.Query(parameters);
                 }
-                catch (SqliteException ex) when (ActivityLogDatabase.IsCorruptionError(ex))
+                catch (SqliteException ex) when (SqliteDatabaseSupport.IsCorruptionError(ex))
                 {
                     RecoverCorruptedDatabaseLocked(ex);
                     if (_database is not null)
@@ -599,7 +599,7 @@ public sealed partial class ActivityLogStore : IDisposable
                     latestRevision = _latestRevision;
                     return latestRevision;
                 }
-                catch (SqliteException ex) when (ActivityLogDatabase.IsCorruptionError(ex))
+                catch (SqliteException ex) when (SqliteDatabaseSupport.IsCorruptionError(ex))
                 {
                     RecoverCorruptedDatabaseLocked(ex);
                     latestRevision = _latestRevision;
@@ -961,7 +961,7 @@ public sealed partial class ActivityLogStore : IDisposable
                 (assignedId, assignedRevision) = _database.Insert(template, isPublicSystemEvent);
                 return true;
             }
-            catch (SqliteException ex) when (attempt == 0 && ActivityLogDatabase.IsCorruptionError(ex))
+            catch (SqliteException ex) when (attempt == 0 && SqliteDatabaseSupport.IsCorruptionError(ex))
             {
                 RecoverCorruptedDatabaseLocked(ex);
             }
@@ -1017,7 +1017,7 @@ public sealed partial class ActivityLogStore : IDisposable
                     diagnosticTrace,
                     out assignedRevision);
             }
-            catch (SqliteException ex) when (attempt == 0 && ActivityLogDatabase.IsCorruptionError(ex))
+            catch (SqliteException ex) when (attempt == 0 && SqliteDatabaseSupport.IsCorruptionError(ex))
             {
                 RecoverCorruptedDatabaseLocked(ex);
             }
@@ -1042,9 +1042,9 @@ public sealed partial class ActivityLogStore : IDisposable
             LogFutureSchemaPreserved(_logger, ex.DbPath, ex.StoredVersion, ex.MaxSupportedVersion, ex);
             return null;
         }
-        catch (SqliteException ex) when (ActivityLogDatabase.IsCorruptionError(ex))
+        catch (SqliteException ex) when (SqliteDatabaseSupport.IsCorruptionError(ex))
         {
-            string quarantined = ActivityLogDatabase.QuarantineDatabaseFiles(dbPath);
+            string quarantined = SqliteDatabaseSupport.QuarantineDatabaseFiles(dbPath);
             LogDatabaseQuarantined(_logger, dbPath, quarantined, ex);
             try
             {
@@ -1074,7 +1074,7 @@ public sealed partial class ActivityLogStore : IDisposable
             return;
         }
 
-        string quarantined = ActivityLogDatabase.QuarantineDatabaseFiles(dbPath);
+        string quarantined = SqliteDatabaseSupport.QuarantineDatabaseFiles(dbPath);
         LogMidRunCorruptionRecovered(_logger, dbPath, quarantined, corruptionException);
 
         try
@@ -1641,7 +1641,7 @@ public sealed partial class ActivityLogStore : IDisposable
                         needsDelete = afterBytes >= triggerBytes;
                     }
                 }
-                catch (SqliteException ex) when (ActivityLogDatabase.IsCorruptionError(ex))
+                catch (SqliteException ex) when (SqliteDatabaseSupport.IsCorruptionError(ex))
                 {
                     RecoverCorruptedDatabaseLocked(ex);
                     return;
@@ -1676,7 +1676,7 @@ public sealed partial class ActivityLogStore : IDisposable
                     long triggerBytes = (long)(maxBytes * ActivityLogDatabase.QuotaTriggerRatio);
                     needsDelete = _database.GetTrackedDatabaseBytes() >= triggerBytes;
                 }
-                catch (SqliteException ex) when (ActivityLogDatabase.IsCorruptionError(ex))
+                catch (SqliteException ex) when (SqliteDatabaseSupport.IsCorruptionError(ex))
                 {
                     RecoverCorruptedDatabaseLocked(ex);
                     return;
@@ -1712,7 +1712,7 @@ public sealed partial class ActivityLogStore : IDisposable
                 {
                     continuePruning = _database.PruneQuotaSlice(maxBytes, out _);
                 }
-                catch (SqliteException ex) when (ActivityLogDatabase.IsCorruptionError(ex))
+                catch (SqliteException ex) when (SqliteDatabaseSupport.IsCorruptionError(ex))
                 {
                     RecoverCorruptedDatabaseLocked(ex);
                     return;

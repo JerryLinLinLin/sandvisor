@@ -354,7 +354,7 @@ internal static class NetworkCommand
             throw CliException.Usage("Option '--protocol' is required (tcp, udp, both, icmp, any).", command: "network acl add");
         }
 
-        if (!WfpIsolationManager.TryValidateWhitelistRule(address, protocol, ports, out string? validationError))
+        if (!NetworkProfilePolicyValidator.TryValidateWhitelistRule(address, protocol, ports, out string? validationError))
         {
             throw CliException.Usage(
                 validationError ?? "Invalid NAT ACL whitelist rule.",
@@ -537,12 +537,6 @@ internal static class NetworkCommand
         return CliExitCodes.Success;
     }
 
-    private static CliException UnknownSubcommand(string sub)
-    {
-        string? suggestion = CliArgumentParser.SuggestClosest(sub, s_subcommands);
-        string hint = suggestion is not null
-            ? $"Did you mean 'sandvisor network {suggestion}'? Valid subcommands: {string.Join(", ", s_subcommands)}."
-            : $"Valid subcommands: {string.Join(", ", s_subcommands)}.";
-        return CliException.Usage($"Unknown 'network' subcommand '{sub}'.", hint: hint, command: "network");
-    }
+    private static CliException UnknownSubcommand(string sub) =>
+        CliArgumentParser.UnknownSubcommand("network", sub, s_subcommands);
 }

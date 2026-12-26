@@ -83,7 +83,7 @@ public static class PathsFileHelper
             ? GetAllowedTempDirectory()
             : Path.GetFullPath(allowedTempRootOverride)).TrimEnd('\\');
         string allowedRoot = ResolveAndValidateTempDirectory(allowedTempRootOverride, createIfMissing: false);
-        string fullPath = PipeSecurityHelper.ValidateCallerHostPathSyntax(filePath);
+        string fullPath = SafeHostFileAccess.ValidateCallerHostPathSyntax(filePath);
 
         if (!IsStrictChildFile(fullPath, allowedRoot) && !IsStrictChildFile(fullPath, logicalRoot))
         {
@@ -93,13 +93,13 @@ public static class PathsFileHelper
 
         // Open WITHOUT FileFlagDeleteOnClose so an unvalidated file is never deleted before
         // final-path + owner-SID + reparse verification succeeds.
-        SafeFileHandle handle = PipeSecurityNative.CreateFileW(
+        SafeFileHandle handle = Kernel32.CreateFileW(
             fullPath,
-            PipeSecurityNative.GenericRead | PipeSecurityNative.DeleteAccess,
-            PipeSecurityNative.FileShareRead,
+            Kernel32.GenericRead | Kernel32.DeleteAccess,
+            Kernel32.FileShareRead,
             nint.Zero,
-            PipeSecurityNative.OpenExisting,
-            PipeSecurityNative.FileAttributeNormal | PipeSecurityNative.FileFlagOpenReparsePoint,
+            Kernel32.OpenExisting,
+            Kernel32.FileAttributeNormal | Kernel32.FileFlagOpenReparsePoint,
             nint.Zero);
 
         if (handle.IsInvalid)
@@ -111,37 +111,37 @@ public static class PathsFileHelper
 
         using (handle)
         {
-            uint fileType = PipeSecurityNative.GetFileType(handle);
-            if (fileType != PipeSecurityNative.FileTypeDisk)
+            uint fileType = Kernel32.GetFileType(handle);
+            if (fileType != Kernel32.FileTypeDisk)
             {
                 throw new UnauthorizedAccessException($"Paths file '{fullPath}' is not a regular disk file.");
             }
 
-            if (!PipeSecurityNative.GetFileInformationByHandle(handle, out BY_HANDLE_FILE_INFORMATION fileInfo))
+            if (!Kernel32.GetFileInformationByHandle(handle, out BY_HANDLE_FILE_INFORMATION fileInfo))
             {
                 int error = Marshal.GetLastPInvokeError();
                 throw MapWin32OpenError(fullPath, error);
             }
 
-            if ((fileInfo.dwFileAttributes & PipeSecurityNative.FileAttributeDirectory) != 0)
+            if ((fileInfo.dwFileAttributes & Kernel32.FileAttributeDirectory) != 0)
             {
                 throw new UnauthorizedAccessException($"Paths file '{fullPath}' is a directory.");
             }
 
-            if ((fileInfo.dwFileAttributes & PipeSecurityNative.FileAttributeReparsePoint) != 0)
+            if ((fileInfo.dwFileAttributes & Kernel32.FileAttributeReparsePoint) != 0)
             {
                 throw new UnauthorizedAccessException($"Paths file '{fullPath}' is a reparse point, which is not permitted.");
             }
 
-            string finalPath = PipeSecurityHelper.ResolveFinalPathByHandle(handle);
+            string finalPath = SafeHostFileAccess.ResolveFinalPathByHandle(handle);
             if (!IsStrictChildFile(finalPath, allowedRoot))
             {
                 throw new UnauthorizedAccessException(
                     $"Paths file resolved outside the allowed temporary directory ('{finalPath}').");
             }
 
-            string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
-            string ownerSid = PipeSecurityHelper.GetHandleOwnerSid(handle);
+            string currentUserSid = ProcessTokenHelper.GetCurrentUserSid();
+            string ownerSid = SafeHostFileAccess.GetHandleOwnerSid(handle);
             if (!IsTrustedPathsFileOwnerSid(ownerSid, currentUserSid))
             {
                 throw new UnauthorizedAccessException(
@@ -201,7 +201,7 @@ public static class PathsFileHelper
     {
         const int FileDispositionInfo = 4;
         byte deleteFile = 1;
-        _ = PipeSecurityNative.SetFileInformationByHandle(handle, FileDispositionInfo, &deleteFile, sizeof(byte));
+        _ = Kernel32.SetFileInformationByHandle(handle, FileDispositionInfo, &deleteFile, sizeof(byte));
     }
 
     private static Exception MapWin32OpenError(string filePath, int win32Error)
@@ -225,13 +225,13 @@ public static class PathsFileHelper
             Directory.CreateDirectory(rawRoot);
         }
 
-        SafeFileHandle dirHandle = PipeSecurityNative.CreateFileW(
+        SafeFileHandle dirHandle = Kernel32.CreateFileW(
             rawRoot,
-            PipeSecurityNative.FileReadAttributes,
-            PipeSecurityNative.FileShareRead | PipeSecurityNative.FileShareWrite | PipeSecurityNative.FileShareDelete,
+            Kernel32.FileReadAttributes,
+            Kernel32.FileShareRead | Kernel32.FileShareWrite | Kernel32.FileShareDelete,
             nint.Zero,
-            PipeSecurityNative.OpenExisting,
-            PipeSecurityNative.FileFlagBackupSemantics | PipeSecurityNative.FileFlagOpenReparsePoint,
+            Kernel32.OpenExisting,
+            Kernel32.FileFlagBackupSemantics | Kernel32.FileFlagOpenReparsePoint,
             nint.Zero);
 
         if (dirHandle.IsInvalid)
@@ -243,23 +243,23 @@ public static class PathsFileHelper
 
         using (dirHandle)
         {
-            if (!PipeSecurityNative.GetFileInformationByHandle(dirHandle, out BY_HANDLE_FILE_INFORMATION dirInfo))
+            if (!Kernel32.GetFileInformationByHandle(dirHandle, out BY_HANDLE_FILE_INFORMATION dirInfo))
             {
                 int error = Marshal.GetLastPInvokeError();
                 throw MapWin32OpenError(rawRoot, error);
             }
 
-            if ((dirInfo.dwFileAttributes & PipeSecurityNative.FileAttributeDirectory) == 0)
+            if ((dirInfo.dwFileAttributes & Kernel32.FileAttributeDirectory) == 0)
             {
                 throw new UnauthorizedAccessException($"Allowed temp path '{rawRoot}' is not a directory.");
             }
 
-            if ((dirInfo.dwFileAttributes & PipeSecurityNative.FileAttributeReparsePoint) != 0)
+            if ((dirInfo.dwFileAttributes & Kernel32.FileAttributeReparsePoint) != 0)
             {
                 throw new UnauthorizedAccessException($"Allowed temp directory '{rawRoot}' must not be a reparse point.");
             }
 
-            return PipeSecurityHelper.ResolveFinalPathByHandle(dirHandle).TrimEnd('\\');
+            return SafeHostFileAccess.ResolveFinalPathByHandle(dirHandle).TrimEnd('\\');
         }
     }
 

@@ -390,72 +390,31 @@ internal static class HostCommand
         return CliExitCodes.Success;
     }
 
-    private static async Task<HostRemediationProgress> WaitForRemediationAsync(
+    private static Task<HostRemediationProgress> WaitForRemediationAsync(
         CliContext ctx,
         HostRemediationProgress initial,
         CancellationToken cancellationToken)
     {
-        TimeSpan waitLimit = ctx.Globals.TimeoutOverride ?? TimeSpan.FromMinutes(15);
-        DateTimeOffset deadline = DateTimeOffset.UtcNow + waitLimit;
-        string pinnedOpId = initial.OperationId;
-        int lastPercent = -1;
-        string? lastStage = null;
-
-        while (true)
-        {
-            if (DateTimeOffset.UtcNow >= deadline)
-            {
-                throw CliException.Timeout(
-                    $"Timed out waiting for host remediation operation '{pinnedOpId}' after {(int)waitLimit.TotalSeconds}s.",
-                    command: "host remediate");
-            }
-
-            try
-            {
-                await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                throw CliException.Canceled("Wait cancelled by user (remediation continues in service).", command: "host remediate");
-            }
-
-            IpcResponse poll = await ctx.Ipc.SendAsync(
-                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetHostRemediationProgress),
-                "host remediate",
-                cancellationToken,
-                allowUacRetry: false).ConfigureAwait(false);
-
-            if (!poll.Success)
-            {
-                throw CliException.FromIpcResponse(poll, "Failed to poll host remediation status.", "host remediate");
-            }
-
-            HostRemediationProgress? current = poll.HostRemediationProgress;
-            if (current is null)
-            {
-                throw CliException.ServiceUnavailable(
-                    "Host remediation progress disappeared (SandvisorService may have restarted).",
-                    command: "host remediate");
-            }
-
-            if (!string.Equals(current.OperationId, pinnedOpId, StringComparison.OrdinalIgnoreCase))
-            {
-                throw CliException.PreconditionFailed(
-                    IpcErrorCodes.Conflict,
-                    $"Host remediation operation changed from '{pinnedOpId}' to '{current.OperationId}'.",
-                    command: "host remediate");
-            }
-
-            if (current.PercentComplete != lastPercent || !string.Equals(current.Stage, lastStage, StringComparison.Ordinal))
-            {
-                lastPercent = current.PercentComplete;
-                lastStage = current.Stage;
-                ctx.Output.WriteProgress(string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"[{current.PercentComplete}%] {current.Stage}"));
-            }
-
-            if (current.IsCompleted)
+        return CliOperationPoller.WaitForOperationAsync(
+            ipc: ctx.Ipc,
+            output: ctx.Output,
+            timeoutOverride: ctx.Globals.TimeoutOverride,
+            commandName: "host remediate",
+            pinnedOperationId: initial.OperationId,
+            pollIpcCommand: IpcCommandNames.GetHostRemediationProgress,
+            defaultTimeout: TimeSpan.FromMinutes(15),
+            formatTimeoutMessage: waitLimit => $"Timed out waiting for host remediation operation '{initial.OperationId}' after {(int)waitLimit.TotalSeconds}s.",
+            timeoutHint: null,
+            canceledMessage: "Wait cancelled by user (remediation continues in service).",
+            pollFailedMessage: "Failed to poll host remediation status.",
+            disappearedMessage: "Host remediation progress disappeared (SandvisorService may have restarted).",
+            formatOperationChangedMessage: static (expectedId, actualId) => $"Host remediation operation changed from '{expectedId}' to '{actualId}'.",
+            extractProgress: static poll => poll.HostRemediationProgress,
+            getOperationId: static current => current.OperationId,
+            getPercentComplete: static current => current.PercentComplete,
+            getStage: static current => current.Stage,
+            isCompleted: static current => current.IsCompleted,
+            throwIfFailed: static current =>
             {
                 if (!current.Succeeded)
                 {
@@ -464,10 +423,8 @@ internal static class HostCommand
                         current.ErrorMessage ?? "Host prerequisite remediation failed.",
                         command: "host remediate");
                 }
-
-                return current;
-            }
-        }
+            },
+            cancellationToken: cancellationToken);
     }
 
     private static HostRemediationActions ParseRemediationActions(string csv)
@@ -583,12 +540,6 @@ internal static class HostCommand
         }
     }
 
-    private static CliException UnknownSubcommand(string sub)
-    {
-        string? suggestion = CliArgumentParser.SuggestClosest(sub, s_subcommands);
-        string hint = suggestion is not null
-            ? $"Did you mean 'sandvisor host {suggestion}'? Valid subcommands: {string.Join(", ", s_subcommands)}."
-            : $"Valid subcommands: {string.Join(", ", s_subcommands)}.";
-        return CliException.Usage($"Unknown 'host' subcommand '{sub}'.", hint: hint, command: "host");
-    }
+    private static CliException UnknownSubcommand(string sub) =>
+        CliArgumentParser.UnknownSubcommand("host", sub, s_subcommands);
 }

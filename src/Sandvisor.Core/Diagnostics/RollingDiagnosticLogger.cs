@@ -401,7 +401,7 @@ public sealed class RollingDiagnosticLogger : IDiagnosticSink, IDisposable
         SafeFileHandle? fileHandle = OpenVerifiedLogFileHandle(
             ActiveLogPath,
             resolvedLogDir,
-            desiredAccess: FileAppendData | PipeSecurityNative.FileReadAttributes | PipeSecurityNative.Synchronize,
+            desiredAccess: FileAppendData | Kernel32.FileReadAttributes | Kernel32.Synchronize,
             creationDisposition: OpenAlways,
             out long fileLength);
         if (fileHandle is null)
@@ -460,8 +460,8 @@ public sealed class RollingDiagnosticLogger : IDiagnosticSink, IDisposable
                     SafeFileHandle? truncateHandle = OpenVerifiedLogFileHandle(
                         ActiveLogPath,
                         resolvedLogDir,
-                        desiredAccess: FileWriteData | PipeSecurityNative.FileReadAttributes | PipeSecurityNative.Synchronize,
-                        creationDisposition: PipeSecurityNative.OpenExisting,
+                        desiredAccess: FileWriteData | Kernel32.FileReadAttributes | Kernel32.Synchronize,
+                        creationDisposition: Kernel32.OpenExisting,
                         out _);
                     if (truncateHandle is not null)
                     {
@@ -522,13 +522,13 @@ public sealed class RollingDiagnosticLogger : IDiagnosticSink, IDisposable
 
     internal static string? TryResolveVerifiedLogDirectory(string logDirectory)
     {
-        using SafeFileHandle dirHandle = PipeSecurityNative.CreateFileW(
+        using SafeFileHandle dirHandle = Kernel32.CreateFileW(
             logDirectory,
-            PipeSecurityNative.FileReadAttributes,
-            PipeSecurityNative.FileShareRead | PipeSecurityNative.FileShareWrite | PipeSecurityNative.FileShareDelete,
+            Kernel32.FileReadAttributes,
+            Kernel32.FileShareRead | Kernel32.FileShareWrite | Kernel32.FileShareDelete,
             nint.Zero,
-            PipeSecurityNative.OpenExisting,
-            PipeSecurityNative.FileFlagBackupSemantics | PipeSecurityNative.FileFlagOpenReparsePoint,
+            Kernel32.OpenExisting,
+            Kernel32.FileFlagBackupSemantics | Kernel32.FileFlagOpenReparsePoint,
             nint.Zero);
 
         if (dirHandle.IsInvalid)
@@ -536,20 +536,20 @@ public sealed class RollingDiagnosticLogger : IDiagnosticSink, IDisposable
             return null;
         }
 
-        if (!PipeSecurityNative.GetFileInformationByHandle(dirHandle, out BY_HANDLE_FILE_INFORMATION dirInfo))
+        if (!Kernel32.GetFileInformationByHandle(dirHandle, out BY_HANDLE_FILE_INFORMATION dirInfo))
         {
             return null;
         }
 
-        if ((dirInfo.dwFileAttributes & PipeSecurityNative.FileAttributeReparsePoint) != 0
-            || (dirInfo.dwFileAttributes & PipeSecurityNative.FileAttributeDirectory) == 0)
+        if ((dirInfo.dwFileAttributes & Kernel32.FileAttributeReparsePoint) != 0
+            || (dirInfo.dwFileAttributes & Kernel32.FileAttributeDirectory) == 0)
         {
             return null;
         }
 
         try
         {
-            return PipeSecurityHelper.ResolveFinalPathByHandle(dirHandle)
+            return SafeHostFileAccess.ResolveFinalPathByHandle(dirHandle)
                 .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception)
@@ -566,13 +566,13 @@ public sealed class RollingDiagnosticLogger : IDiagnosticSink, IDisposable
         out long fileLength)
     {
         fileLength = 0;
-        SafeFileHandle handle = PipeSecurityNative.CreateFileW(
+        SafeFileHandle handle = Kernel32.CreateFileW(
             filePath,
             desiredAccess,
-            PipeSecurityNative.FileShareRead | PipeSecurityNative.FileShareWrite | PipeSecurityNative.FileShareDelete,
+            Kernel32.FileShareRead | Kernel32.FileShareWrite | Kernel32.FileShareDelete,
             nint.Zero,
             creationDisposition,
-            PipeSecurityNative.FileAttributeNormal | PipeSecurityNative.FileFlagOpenReparsePoint,
+            Kernel32.FileAttributeNormal | Kernel32.FileFlagOpenReparsePoint,
             nint.Zero);
 
         if (handle.IsInvalid)
@@ -583,25 +583,25 @@ public sealed class RollingDiagnosticLogger : IDiagnosticSink, IDisposable
 
         try
         {
-            if (PipeSecurityNative.GetFileType(handle) != PipeSecurityNative.FileTypeDisk)
+            if (Kernel32.GetFileType(handle) != Kernel32.FileTypeDisk)
             {
                 handle.Dispose();
                 return null;
             }
 
-            if (!PipeSecurityNative.GetFileInformationByHandle(handle, out BY_HANDLE_FILE_INFORMATION fileInfo))
+            if (!Kernel32.GetFileInformationByHandle(handle, out BY_HANDLE_FILE_INFORMATION fileInfo))
             {
                 handle.Dispose();
                 return null;
             }
 
-            if ((fileInfo.dwFileAttributes & (PipeSecurityNative.FileAttributeReparsePoint | PipeSecurityNative.FileAttributeDirectory)) != 0)
+            if ((fileInfo.dwFileAttributes & (Kernel32.FileAttributeReparsePoint | Kernel32.FileAttributeDirectory)) != 0)
             {
                 handle.Dispose();
                 return null;
             }
 
-            string resolvedFile = PipeSecurityHelper.ResolveFinalPathByHandle(handle);
+            string resolvedFile = SafeHostFileAccess.ResolveFinalPathByHandle(handle);
             string? resolvedParent = Path.GetDirectoryName(resolvedFile)
                 ?.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
             if (string.IsNullOrEmpty(resolvedParent)

@@ -723,7 +723,7 @@ internal sealed class GuestGuiBroker : IAsyncDisposable
         }
 
         using SafeKernelHandle rawUserToken = QuerySessionUserToken(activeSession.SessionId);
-        string userSid = ExtractTokenUserSid(rawUserToken);
+        string userSid = GuestTokenHelpers.ExtractTokenUserSid(rawUserToken);
 
         SafeKernelHandle? elevatedToken = GuestUserLogonCache.TryResolveElevatedPrimaryToken(rawUserToken);
         bool isElevated = elevatedToken is not null;
@@ -1426,7 +1426,7 @@ internal sealed class GuestGuiBroker : IAsyncDisposable
             }
 
             using SafeKernelHandle rawUserToken = QuerySessionUserToken(activeSession.SessionId);
-            string userSid = ExtractTokenUserSid(rawUserToken);
+            string userSid = GuestTokenHelpers.ExtractTokenUserSid(rawUserToken);
 
             SafeKernelHandle? launchToken;
             if (command.Elevated)
@@ -2038,44 +2038,6 @@ internal sealed class GuestGuiBroker : IAsyncDisposable
         }
 
         return new SafeKernelHandle((nint)rawToken.Value, ownsHandle: true);
-    }
-
-    internal static unsafe string ExtractTokenUserSid(SafeKernelHandle tokenHandle)
-    {
-        _ = GuestSystemNative.GetTokenInformation(tokenHandle, TokenUserClass, null, 0, out uint needed);
-        if (needed == 0 || needed > 4096)
-        {
-            int err = Marshal.GetLastPInvokeError();
-            throw new Win32Exception(err, $"GetTokenInformation(TokenUser) size query failed (Win32 error {err}).");
-        }
-
-        byte[] buffer = new byte[needed];
-        fixed (byte* bufPtr = buffer)
-        {
-            if (!GuestSystemNative.GetTokenInformation(tokenHandle, TokenUserClass, bufPtr, needed, out _))
-            {
-                int err = Marshal.GetLastPInvokeError();
-                throw new Win32Exception(err, $"GetTokenInformation(TokenUser) failed (Win32 error {err}).");
-            }
-
-            // TOKEN_USER layout starts with PSID (nint).
-            void* sidPtr = *(void**)bufPtr;
-            if (!GuestSystemNative.ConvertSidToStringSidW(sidPtr, out nint stringSidPtr) || stringSidPtr == nint.Zero)
-            {
-                int err = Marshal.GetLastPInvokeError();
-                throw new Win32Exception(err, $"ConvertSidToStringSidW failed (Win32 error {err}).");
-            }
-
-            try
-            {
-                return Marshal.PtrToStringUni(stringSidPtr)
-                    ?? throw new InvalidOperationException("ConvertSidToStringSidW returned an empty SID string.");
-            }
-            finally
-            {
-                _ = GuestSystemNative.LocalFree(stringSidPtr);
-            }
-        }
     }
 
     private static NamedPipeServerStream CreateStrictSingleInstancePipe(string pipeName, string allowedUserSid)

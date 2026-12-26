@@ -76,7 +76,7 @@ internal sealed class AdminSessionLeaseManager
         bool useExplicitSignerThumbprint = false,
         Func<string, string?>? signerThumbprintResolver = null)
     {
-        _processInspector = processInspector ?? PipeSecurityHelper.TryInspectProcessIdentity;
+        _processInspector = processInspector ?? ProcessTokenHelper.TryInspectProcessIdentity;
         _utcNowProvider = utcNowProvider ?? (() => DateTimeOffset.UtcNow);
         _serviceImagePath = string.IsNullOrWhiteSpace(serviceImagePath)
             ? Environment.ProcessPath
@@ -87,27 +87,10 @@ internal sealed class AdminSessionLeaseManager
         {
             _serviceSignerThumbprint = serviceSignerThumbprint;
         }
-        else if (!string.IsNullOrWhiteSpace(_serviceImagePath)
-            && IsSandvisorServiceBinary(_serviceImagePath))
+        else
         {
-            if (signerThumbprintResolver is not null)
-            {
-                _serviceSignerThumbprint = signerThumbprintResolver(_serviceImagePath);
-            }
-            else
-            {
-                BinarySignatureState selfState = AuthenticodeVerifier.GetBinarySignatureState(
-                    _serviceImagePath,
-                    out string? selfThumbprint);
-                if (selfState == BinarySignatureState.VerifiedSigned)
-                {
-                    _serviceSignerThumbprint = selfThumbprint;
-                }
-                else if (selfState == BinarySignatureState.VerificationError)
-                {
-                    _selfSignatureVerificationFailed = true;
-                }
-            }
+            (_serviceSignerThumbprint, _selfSignatureVerificationFailed) =
+                ServiceSelfIdentity.ResolveServiceSigner(_serviceImagePath, signerThumbprintResolver);
         }
     }
 

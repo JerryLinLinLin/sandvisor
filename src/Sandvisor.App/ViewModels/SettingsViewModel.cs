@@ -37,9 +37,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private readonly IShellLanguagePreferenceService _shellLanguageService;
     private IAutoStartService _autoStartService;
     private readonly string _installDirectory;
-    private readonly SemaphoreSlim _saveLock = new(1, 1);
+    private readonly CoalescedAutoSaver _autoSaver;
     private readonly SemaphoreSlim _contextMenuLock = new(1, 1);
-    private readonly object _autoSaveSync = new();
+    private readonly Lock _adminFieldsSync = new();
     private readonly Lock _contextMenuSync = new();
     private readonly HashSet<string> _userEditedAdminFields = new(StringComparer.Ordinal);
 
@@ -48,9 +48,6 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private string? _homeSelectedSandboxId;
     private FileDeliveryMode _homeFileDeliveryMode = FileDeliveryMode.Auto;
     private Application? _subscribedApp;
-    private CancellationTokenSource? _debounceCts;
-    private Task _debounceTask = Task.CompletedTask;
-    private Task _saveLoopTask = Task.CompletedTask;
     private Task _contextMenuOperationTask = Task.CompletedTask;
     private int _contextMenuOpActiveCount;
     private bool _contextMenuLockDisposed;
@@ -61,28 +58,35 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private bool _suppressAutoSave;
     private bool _suppressContextMenuSideEffects;
     private bool _suppressAutoStartSideEffects;
-    private bool _saveLoopRunning;
-    private bool _resaveRequested;
     private volatile bool _disposed;
 
     public SettingsViewModel(
         ISandvisorBackendClient backend,
         Func<Task> refreshStateAsync,
-        Action<string, string> showToast,
-        Action<string> showErrorDialog,
+        ShellUiCallbacks ui,
         IModernContextMenuService? contextMenuService = null,
         IAutoStartService? autoStartService = null,
         IShellLanguagePreferenceService? shellLanguageService = null,
         Func<AgentSkillEnvironment>? agentSkillEnvironmentFactory = null)
     {
+        ArgumentNullException.ThrowIfNull(ui);
+
         _backend = backend;
         _refreshStateAsync = refreshStateAsync;
-        _showToast = showToast;
-        _showErrorDialog = showErrorDialog;
+        _showToast = ui.ShowInfoToast;
+        _showErrorDialog = ui.ShowErrorDialog;
         _contextMenuService = contextMenuService ?? new ModernContextMenuService();
         _autoStartService = autoStartService ?? new AutoStartService();
         _shellLanguageService = shellLanguageService ?? ShellLanguagePreferenceService.NoOp;
         _installDirectory = AppContext.BaseDirectory;
+        _autoSaver = new CoalescedAutoSaver(
+            persistAsync: _ => PersistSettingsSnapshotAsync(),
+            onError: ex =>
+            {
+                AppDiagnostics.Error("Settings", "Failed while saving global settings.", ex);
+                _showErrorDialog(ex.Message);
+            },
+            getDebounceDelayMs: () => SliderDebounceDelayMs);
         SetAgentSkillEnvironmentFactory(agentSkillEnvironmentFactory);
 
         var languageOptions = new List<LanguageOptionItem>(SandvisorLocalizer.SupportedLanguages.Count + 1)
@@ -529,16 +533,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     internal bool HasPendingSave => HasPendingAutoSave || HasPendingContextMenuOperation;
 
-    private bool HasPendingAutoSave
-    {
-        get
-        {
-            lock (_autoSaveSync)
-            {
-                return _debounceCts is not null || _saveLoopRunning || _resaveRequested;
-            }
-        }
-    }
+    private bool HasPendingAutoSave => _autoSaver.HasPending;
 
     private bool HasPendingContextMenuOperation
     {
@@ -629,10 +624,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             SandvisorGlobalSettings effectiveSettings = baseSettings with
             {
                 UiTheme = !string.IsNullOrWhiteSpace(uiTheme)
-                    ? SandvisorConfigStore.NormalizeUiTheme(uiTheme)
+                    ? SandvisorStateNormalizer.NormalizeUiTheme(uiTheme)
                     : baseSettings.UiTheme,
                 UiLanguage = !string.IsNullOrWhiteSpace(uiLanguage)
-                    ? SandvisorConfigStore.NormalizeUiLanguage(uiLanguage)
+                    ? SandvisorStateNormalizer.NormalizeUiLanguage(uiLanguage)
                     : baseSettings.UiLanguage,
                 EnableSidebarMica = enableSidebarMica ?? baseSettings.EnableSidebarMica,
                 EnableAnimations = enableAnimations ?? baseSettings.EnableAnimations,
@@ -856,26 +851,13 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             _subscribedApp = null;
         }
 
-        bool disposeSaveLockNow;
-        lock (_autoSaveSync)
+        if (_disposed)
         {
-            if (_disposed)
-            {
-                return;
-            }
-
-            _disposed = true;
-            _debounceCts?.Cancel();
-            _debounceCts?.Dispose();
-            _debounceCts = null;
-            _resaveRequested = false;
-            disposeSaveLockNow = !_saveLoopRunning;
+            return;
         }
 
-        if (disposeSaveLockNow)
-        {
-            _saveLock.Dispose();
-        }
+        _disposed = true;
+        _autoSaver.Dispose();
 
         bool disposeContextMenuLockNow = false;
         lock (_contextMenuSync)
@@ -897,6 +879,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     {
         while (true)
         {
+            await _autoSaver.WaitForPendingSaveAsync();
+
             Task contextMenuTask;
             bool contextMenuActive;
             lock (_contextMenuSync)
@@ -905,38 +889,17 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
                 contextMenuActive = _contextMenuOpActiveCount > 0;
             }
 
-            Task debounceTask;
-            Task saveTask;
-            bool saveIdle;
-            lock (_autoSaveSync)
-            {
-                debounceTask = _debounceTask;
-                saveTask = _saveLoopTask;
-                saveIdle = debounceTask.IsCompleted
-                    && saveTask.IsCompleted
-                    && !_saveLoopRunning
-                    && !_resaveRequested
-                    && _debounceCts is null;
-            }
-
-            if (contextMenuTask.IsCompleted && !contextMenuActive && saveIdle)
+            if (contextMenuTask.IsCompleted && !contextMenuActive && !_autoSaver.HasPending)
             {
                 return;
             }
 
-            bool awaitedIncomplete = !contextMenuTask.IsCompleted
-                || !debounceTask.IsCompleted
-                || !saveTask.IsCompleted;
-
-            if (!contextMenuTask.IsCompleted)
+            bool awaitedIncomplete = !contextMenuTask.IsCompleted;
+            if (awaitedIncomplete)
             {
                 await contextMenuTask;
             }
-
-            await debounceTask;
-            await saveTask;
-
-            if (!awaitedIncomplete)
+            else if (!_autoSaver.HasPending)
             {
                 await Task.Yield();
             }
@@ -1831,110 +1794,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             return;
         }
 
-        lock (_autoSaveSync)
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            if (debounce)
-            {
-                _debounceCts?.Cancel();
-                _debounceCts?.Dispose();
-                var cts = new CancellationTokenSource();
-                _debounceCts = cts;
-                _debounceTask = RunDebounceAsync(cts);
-                return;
-            }
-
-            if (_debounceCts is not null)
-            {
-                _debounceCts.Cancel();
-                _debounceCts.Dispose();
-                _debounceCts = null;
-            }
-
-            EnqueueSaveLoopLocked();
-        }
-    }
-
-    private void EnqueueSaveLoopLocked()
-    {
-        _resaveRequested = true;
-        if (!_saveLoopRunning)
-        {
-            _saveLoopRunning = true;
-            _saveLoopTask = RunCoalescedSaveLoopAsync();
-        }
-    }
-
-    private async Task RunDebounceAsync(CancellationTokenSource cts)
-    {
-        try
-        {
-            await Task.Delay(SliderDebounceDelayMs, cts.Token);
-        }
-        catch (OperationCanceledException)
-        {
-            return;
-        }
-
-        lock (_autoSaveSync)
-        {
-            if (!ReferenceEquals(_debounceCts, cts) || _disposed)
-            {
-                return;
-            }
-
-            _debounceCts = null;
-            cts.Dispose();
-            EnqueueSaveLoopLocked();
-        }
-    }
-
-    private async Task RunCoalescedSaveLoopAsync()
-    {
-        await _saveLock.WaitAsync();
-        bool shouldDisposeLock = false;
-        try
-        {
-            while (true)
-            {
-                lock (_autoSaveSync)
-                {
-                    if (!_resaveRequested || _disposed)
-                    {
-                        _saveLoopRunning = false;
-                        shouldDisposeLock = _disposed;
-                        return;
-                    }
-
-                    _resaveRequested = false;
-                }
-
-                await PersistSettingsSnapshotAsync();
-            }
-        }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
-        {
-            AppDiagnostics.Error("Settings", "Failed while saving global settings.", ex);
-            lock (_autoSaveSync)
-            {
-                _saveLoopRunning = false;
-                shouldDisposeLock = _disposed;
-            }
-
-            _showErrorDialog(ex.Message);
-        }
-        finally
-        {
-            _saveLock.Release();
-            if (shouldDisposeLock)
-            {
-                _saveLock.Dispose();
-            }
-        }
+        _autoSaver.Trigger(debounce);
     }
 
     private async Task PersistSettingsSnapshotAsync()
@@ -1942,14 +1802,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         SandvisorGlobalSettings snapshot = BuildSettingsSnapshot();
         if (AreSettingsEquivalent(snapshot, _loadedSettings))
         {
-            lock (_autoSaveSync)
-            {
-                if (!_resaveRequested && _debounceCts is null)
-                {
-                    _userEditedAdminFields.Clear();
-                }
-            }
-
+            _autoSaver.TryRunIfIdle(ClearUserEditedAdminFields);
             return;
         }
 
@@ -1978,17 +1831,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         SettingsPersisted?.Invoke(snapshot);
 
         // Refresh only when no newer user edit is already queued, keeping warm standby status fresh.
-        bool morePending;
-        lock (_autoSaveSync)
-        {
-            morePending = _resaveRequested || _debounceCts is not null || _disposed;
-            if (!morePending)
-            {
-                _userEditedAdminFields.Clear();
-            }
-        }
-
-        if (!morePending)
+        if (_autoSaver.TryRunIfIdle(ClearUserEditedAdminFields))
         {
             await _refreshStateAsync();
         }
@@ -2101,7 +1944,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     private void MarkAdminFieldEdited(string fieldName)
     {
-        lock (_autoSaveSync)
+        lock (_adminFieldsSync)
         {
             _userEditedAdminFields.Add(fieldName);
         }
@@ -2109,7 +1952,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     private void ClearUserEditedAdminFields()
     {
-        lock (_autoSaveSync)
+        lock (_adminFieldsSync)
         {
             _userEditedAdminFields.Clear();
         }
@@ -2118,7 +1961,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private SandvisorGlobalSettings BuildSettingsSnapshot()
     {
         HashSet<string> editedFields;
-        lock (_autoSaveSync)
+        lock (_adminFieldsSync)
         {
             editedFields = new HashSet<string>(_userEditedAdminFields, StringComparer.Ordinal);
         }
@@ -2154,8 +1997,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             ProcessExitGracePeriodSeconds = Math.Clamp((int)Math.Round(ProcessExitGracePeriodSeconds), 10, 300),
             UiLanguage = uiLanguage,
             UiTheme = uiTheme,
-            DefaultProcessorCount = Math.Clamp(cpuCores, 1, Environment.ProcessorCount),
-            DefaultMemoryLimitMb = Math.Clamp(memoryGb, 2, 64) * 1024,
+            DefaultProcessorCount = Math.Clamp(cpuCores, SandvisorSettingsBounds.MinProcessorCount, Environment.ProcessorCount),
+            DefaultMemoryLimitMb = Math.Clamp(memoryGb, 2, SandvisorSettingsBounds.MaxMemoryLimitMb / 1024) * 1024,
             DefaultGpuMode = DefaultGpuEnabled ? GpuMode.Default : GpuMode.Disabled,
             DefaultClipboardMode = SelectedDefaultClipboard?.Value ?? ClipboardMode.Disabled,
             DefaultDropLocation = NormalizeDropLocation(DefaultDropLocation),
@@ -2166,10 +2009,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
                 : _loadedSettings.LogLevel,
             EnableAnimations = EnableAnimations,
             TemplateProcessorCount = editedFields.Contains(nameof(SandvisorGlobalSettings.TemplateProcessorCount))
-                ? Math.Clamp(templateCpuCores, 1, Environment.ProcessorCount)
+                ? Math.Clamp(templateCpuCores, SandvisorSettingsBounds.MinProcessorCount, Environment.ProcessorCount)
                 : _loadedSettings.TemplateProcessorCount,
             TemplateMemoryLimitMb = editedFields.Contains(nameof(SandvisorGlobalSettings.TemplateMemoryLimitMb))
-                ? Math.Clamp(templateMemoryGb, 2, 64) * 1024
+                ? Math.Clamp(templateMemoryGb, 2, SandvisorSettingsBounds.MaxMemoryLimitMb / 1024) * 1024
                 : _loadedSettings.TemplateMemoryLimitMb,
             TemplateNetworkMode = editedFields.Contains(nameof(SandvisorGlobalSettings.TemplateNetworkMode))
                 ? TemplateNetworkMode

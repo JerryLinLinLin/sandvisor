@@ -20,7 +20,7 @@ public sealed class SafeVirtualDiskHandle : SafeHandleZeroOrMinusOneIsInvalid
 
     protected override bool ReleaseHandle()
     {
-        return VirtDisk.CloseHandle(handle) != 0;
+        return Kernel32.CloseHandle(handle);
     }
 }
 
@@ -512,10 +512,6 @@ internal static unsafe partial class VirtDisk
         SafeVirtualDiskHandle virtualDiskHandle,
         ref uint diskPathSizeInBytes,
         char* diskPath);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    internal static partial int CloseHandle(nint hObject);
 
     [LibraryImport("kernel32.dll", EntryPoint = "QueryDosDeviceW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

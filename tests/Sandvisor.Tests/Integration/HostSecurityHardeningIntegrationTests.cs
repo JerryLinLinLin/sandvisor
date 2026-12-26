@@ -5,9 +5,12 @@ using System.IO.Pipes;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using Microsoft.Extensions.Logging.Abstractions;
+using Sandvisor.App.Localization;
+using Sandvisor.App.Services;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
@@ -143,7 +146,7 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
         //    (a) Signed-service server rejects connecting test host with UnauthorizedClient without invoking handler.
         string signedPipeName = $"Sandvisor.Gate1Signed.{Guid.NewGuid():N}";
         int signedHandlerInvocations = 0;
-        var currentUserSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        var currentUserSid = new SecurityIdentifier(ProcessTokenHelper.GetCurrentUserSid());
 
         await using (var signedServer = new NamedPipeIpcServer(
             requestHandler: (req, _, _) =>
@@ -999,7 +1002,7 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
                 new GuestControlClient(),
                 NullLogger.Instance),
             new VhdxOfflineDiffer(),
-            openOfflineVolumeAsync: (_, _) => Task.FromResult<IOfflineVolumeMount>(new TestDirectoryVolumeMount(offlineVolumeRoot)),
+            openOfflineVolumeAsync: (_, _) => Task.FromResult<IOfflineVolumeMount>(new DirectoryVolumeMount(offlineVolumeRoot)),
             isEffectiveAdmin: c => harness.Orchestrator.AdminLeases.IsEffectiveAdmin(c, touchLease: false));
 
         IpcResponse uncExtractResp = await telemetryCoordinator.HandleExtractArtifactsAsync(
@@ -1223,7 +1226,7 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
         string realTargetDir = Path.Combine(_tempRoot, "real-target-dir");
         string junctionDir = Path.Combine(_tempRoot, "junction-dir");
         Directory.CreateDirectory(realTargetDir);
-        CreateNtfsJunction(junctionDir, realTargetDir);
+        TestFsHelpers.CreateNtfsJunction(junctionDir, realTargetDir);
         _junctionsToCleanup.Add(junctionDir);
 
         Assert.False(DirectoryAclHelper.IsDirectoryReparsePoint(realTargetDir));
@@ -1477,13 +1480,13 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
         {
             for (int i = _junctionsToCleanup.Count - 1; i >= 0; i--)
             {
-                TryDeleteJunction(_junctionsToCleanup[i]);
+                TestFsHelpers.TryDeleteJunction(_junctionsToCleanup[i]);
             }
         }
         finally
         {
             SandvisorLocalizer.SetLanguage(_originalLanguage);
-            CleanupDirectory(_tempRoot);
+            TestFsHelpers.CleanupDirectory(_tempRoot);
         }
 
         return ValueTask.CompletedTask;
@@ -1653,71 +1656,6 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
         return new TestOrchestratorHarness(configStore, vhdxManager, hcsComputeManager, hcnNetworkManager, warmStandbyPool, orchestrator);
     }
 
-    private static void CreateNtfsJunction(string junctionPath, string targetDirectory)
-    {
-        using Process? process = Process.Start(new ProcessStartInfo
-        {
-            FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe"),
-            Arguments = $"/c mklink /J \"{junctionPath}\" \"{targetDirectory}\"",
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        });
-        Assert.NotNull(process);
-        process.WaitForExit(10_000);
-        Assert.Equal(0, process.ExitCode);
-    }
-
-    private static void TryDeleteJunction(string junctionPath)
-    {
-        try
-        {
-            if (Directory.Exists(junctionPath))
-            {
-                Directory.Delete(junctionPath, recursive: false);
-            }
-        }
-        catch (IOException)
-        {
-            // Best-effort cleanup.
-        }
-        catch (UnauthorizedAccessException)
-        {
-            // Best-effort cleanup.
-        }
-    }
-
-    private static void CleanupDirectory(string directoryPath)
-    {
-        if (!Directory.Exists(directoryPath))
-        {
-            return;
-        }
-
-        try
-        {
-            foreach (string file in Directory.EnumerateFiles(directoryPath, "*", SearchOption.AllDirectories))
-            {
-                FileAttributes attributes = File.GetAttributes(file);
-                if ((attributes & FileAttributes.ReadOnly) != 0)
-                {
-                    File.SetAttributes(file, attributes & ~FileAttributes.ReadOnly);
-                }
-            }
-
-            Directory.Delete(directoryPath, recursive: true);
-        }
-        catch (IOException)
-        {
-            // Best-effort cleanup.
-        }
-        catch (UnauthorizedAccessException)
-        {
-            // Best-effort cleanup.
-        }
-    }
-
     [Fact]
     public void HostPathMappingPolicyPathsFileAndNoReparseHandlesEnforceSecurityBoundaries()
     {
@@ -1835,7 +1773,7 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
         Assert.Throws<UnauthorizedAccessException>(
             () => PathsFileHelper.ReadAndConsumePathsFile(outsideFile, allowedPathsTemp));
 
-        string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
+        string currentUserSid = ProcessTokenHelper.GetCurrentUserSid();
         Assert.True(PathsFileHelper.IsTrustedPathsFileOwnerSid(currentUserSid, currentUserSid));
         Assert.True(PathsFileHelper.IsTrustedPathsFileOwnerSid("S-1-5-32-544", currentUserSid));
         Assert.False(PathsFileHelper.IsTrustedPathsFileOwnerSid("S-1-5-21-1-2-3-1001", currentUserSid));
@@ -1845,18 +1783,18 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
 
         // 5. No-reparse caller handle pinning rejects NTFS junctions while opening valid local targets cleanly.
         string junctionDir = Path.Combine(_tempRoot, "junction-escape");
-        CreateNtfsJunction(junctionDir, safeWorkDir);
+        TestFsHelpers.CreateNtfsJunction(junctionDir, safeWorkDir);
         _junctionsToCleanup.Add(junctionDir);
 
         CallerIdentityInfo currentCaller = new(
             ProcessId: Environment.ProcessId,
-            Sid: PipeSecurityHelper.GetCurrentUserSid(),
+            Sid: ProcessTokenHelper.GetCurrentUserSid(),
             IsElevatedAdmin: false);
 
         Assert.ThrowsAny<Exception>(
-            () => PipeSecurityHelper.OpenDirectoryHandleLockedNoReparseAsCaller(currentCaller, junctionDir, requireWriteAccess: false));
+            () => SafeHostFileAccess.OpenDirectoryHandleLockedNoReparseAsCaller(currentCaller, junctionDir, requireWriteAccess: false));
 
-        var (dirHandle, dirFinalPath) = PipeSecurityHelper.OpenDirectoryHandleLockedNoReparseAsCaller(
+        var (dirHandle, dirFinalPath) = SafeHostFileAccess.OpenDirectoryHandleLockedNoReparseAsCaller(
             currentCaller,
             safeWorkDir,
             requireWriteAccess: false);
@@ -1866,22 +1804,13 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
             Assert.False(string.IsNullOrWhiteSpace(dirFinalPath));
         }
 
-        var pinnedFile = PipeSecurityHelper.OpenPinnedReadOnlyFileHandleNoReparseAsCaller(currentCaller, safeFile);
+        var pinnedFile = SafeHostFileAccess.OpenPinnedReadOnlyFileHandleNoReparseAsCaller(currentCaller, safeFile);
         using (pinnedFile.Handle)
         {
             Assert.False(pinnedFile.Handle.IsInvalid);
             byte[] buf = new byte[14];
             int n = RandomAccess.Read(pinnedFile.Handle, buf.AsSpan(), 0);
             Assert.Equal("pinned-content", Encoding.UTF8.GetString(buf, 0, n));
-        }
-    }
-
-    private sealed class TestDirectoryVolumeMount(string volumeRootPath) : IOfflineVolumeMount
-    {
-        public string VolumeRootPath { get; } = volumeRootPath;
-
-        public void Dispose()
-        {
         }
     }
 
@@ -1994,24 +1923,24 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
                 new NetworkWhitelistRule("r2", "DNS", "10.10.0.53", "UDP", "53,853"),
             ],
             PortMappings: [new PortMappingRule("TCP", 8080, 18080)]);
-        Assert.True(WfpIsolationManager.TryValidateNetworkProfile(validNat, out string? validErr), validErr);
+        Assert.True(NetworkProfilePolicyValidator.TryValidateNetworkProfile(validNat, out string? validErr), validErr);
 
         foreach (string badPrefix in new[] { "0.0.0.0/0", "10.0.0.0/0", "::/0", "fe80::1/128", "not-an-ip", "10.0.0.0/99", "" })
         {
             var invalid = new NetworkProfileConfig(
                 NetworkIsolationMode.StandardNat,
                 WhitelistRules: [new NetworkWhitelistRule("bad", "Bad", badPrefix, "TCP", "443")]);
-            Assert.False(WfpIsolationManager.TryValidateNetworkProfile(invalid, out _), $"Expected '{badPrefix}' to be rejected.");
+            Assert.False(NetworkProfilePolicyValidator.TryValidateNetworkProfile(invalid, out _), $"Expected '{badPrefix}' to be rejected.");
         }
 
         // ICMP with explicit ports, comma-only port specs, and unknown/numeric protocols must be rejected;
         // ICMP with '*' stays valid for CLI compatibility.
-        Assert.False(WfpIsolationManager.TryValidateWhitelistRule("10.10.0.5", "ICMP", "80", out _));
-        Assert.True(WfpIsolationManager.TryValidateWhitelistRule("10.10.0.5", "ICMP", "*", out _));
-        Assert.False(WfpIsolationManager.TryValidateWhitelistRule("10.10.0.5", "TCP", ",", out _));
-        Assert.False(WfpIsolationManager.TryValidateWhitelistRule("10.10.0.5", "TCP", " , , ", out _));
-        Assert.False(WfpIsolationManager.TryValidateWhitelistRule("10.10.0.5", "47", "*", out _));
-        Assert.False(WfpIsolationManager.TryValidateWhitelistRule("10.10.0.5", "GRE", "*", out _));
+        Assert.False(NetworkProfilePolicyValidator.TryValidateWhitelistRule("10.10.0.5", "ICMP", "80", out _));
+        Assert.True(NetworkProfilePolicyValidator.TryValidateWhitelistRule("10.10.0.5", "ICMP", "*", out _));
+        Assert.False(NetworkProfilePolicyValidator.TryValidateWhitelistRule("10.10.0.5", "TCP", ",", out _));
+        Assert.False(NetworkProfilePolicyValidator.TryValidateWhitelistRule("10.10.0.5", "TCP", " , , ", out _));
+        Assert.False(NetworkProfilePolicyValidator.TryValidateWhitelistRule("10.10.0.5", "47", "*", out _));
+        Assert.False(NetworkProfilePolicyValidator.TryValidateWhitelistRule("10.10.0.5", "GRE", "*", out _));
 
         // Verify FWPM_CONDITION_VSWITCH_ID encodes exact 72-byte uppercase UTF-16LE GUID (no trailing NUL).
         Guid testSwitchGuid = new("790e58b4-7939-4434-9358-89ae7ddbe87e");
@@ -2044,14 +1973,14 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
         Assert.Equal("6,17", wlPolicy.Settings.Protocols);
         Assert.Equal("80,443,8000-8080", wlPolicy.Settings.RemotePorts);
 
-        Assert.False(WfpIsolationManager.TryValidateNetworkProfile(
+        Assert.False(NetworkProfilePolicyValidator.TryValidateNetworkProfile(
             new NetworkProfileConfig(NetworkIsolationMode.StandardNat, PortMappings: [new PortMappingRule("TCP", 0, 8080)]),
             out _));
-        Assert.False(WfpIsolationManager.TryValidateNetworkProfile(
+        Assert.False(NetworkProfilePolicyValidator.TryValidateNetworkProfile(
             new NetworkProfileConfig(NetworkIsolationMode.StandardNat, PortMappings: [new PortMappingRule("ICMP", 80, 8080)]),
             out _));
 
-        NetworkProfileConfig sanitizedNat = WfpIsolationManager.SanitizeNetworkProfileForLoad(
+        NetworkProfileConfig sanitizedNat = NetworkProfilePolicyValidator.SanitizeNetworkProfileForLoad(
             new NetworkProfileConfig(
                 NetworkIsolationMode.StandardNat,
                 WhitelistRules:
@@ -2091,7 +2020,7 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
 
         // 3. F-08: Exclusive PreBindInitialPipe (FILE_FLAG_FIRST_PIPE_INSTANCE) + VerifyServerPipeIdentity + PayloadTooLarge.
         string pipeName = $"Sandvisor.SecAudit.Pipe.{Guid.NewGuid():N}";
-        var currentUserSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        var currentUserSid = new SecurityIdentifier(ProcessTokenHelper.GetCurrentUserSid());
         using (NamedPipeServerStream occupiedPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
             pipeName,
             allowedUserSid: currentUserSid,
@@ -2112,7 +2041,7 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
             await acceptTask;
 
             PipeSecurityHelper.VerifyServerPipeIdentity(clientPipe, pipeName);
-            if (!PipeSecurityHelper.IsCurrentProcessElevatedAdmin())
+            if (!ProcessTokenHelper.IsCurrentProcessElevatedAdmin())
             {
                 Assert.Throws<UnauthorizedAccessException>(() =>
                     PipeSecurityHelper.VerifyServerPipeIdentity(clientPipe, SandvisorConstants.PipeName));
@@ -2198,7 +2127,7 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
         string realAncestor = Path.Combine(_tempRoot, "real-ancestor");
         string junctionAncestor = Path.Combine(_tempRoot, "junc-ancestor");
         Directory.CreateDirectory(realAncestor);
-        CreateNtfsJunction(junctionAncestor, realAncestor);
+        TestFsHelpers.CreateNtfsJunction(junctionAncestor, realAncestor);
         _junctionsToCleanup.Add(junctionAncestor);
         Assert.Throws<UnauthorizedAccessException>(() =>
             DirectoryAclHelper.VerifyAdminOnlyDirectoryRoot(Path.Combine(junctionAncestor, "sub", "leaf")));
@@ -2414,17 +2343,17 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
             Mode: NetworkIsolationMode.StandardNat,
             WhitelistRules: [overflowRule]);
 
-        Assert.False(WfpIsolationManager.TryValidateNetworkProfile(overflowProfile, out string? overflowErr));
+        Assert.False(NetworkProfilePolicyValidator.TryValidateNetworkProfile(overflowProfile, out string? overflowErr));
         Assert.NotNull(overflowErr);
 
-        NetworkProfileConfig sanitizedProfile = WfpIsolationManager.SanitizeNetworkProfileForLoad(overflowProfile);
+        NetworkProfileConfig sanitizedProfile = NetworkProfilePolicyValidator.SanitizeNetworkProfileForLoad(overflowProfile);
         Assert.True(sanitizedProfile.WhitelistRules is null or { Count: 0 });
 
         // Duplicate tokens within valid length/count caps deduplicate cleanly and stay allowed.
         var dedupProfile = new NetworkProfileConfig(
             Mode: NetworkIsolationMode.StandardNat,
             WhitelistRules: [new NetworkWhitelistRule("r-dedup", "Dedup", "192.168.1.10, 192.168.1.10", "TCP", "443, 443")]);
-        Assert.True(WfpIsolationManager.TryValidateNetworkProfile(dedupProfile, out _));
+        Assert.True(NetworkProfilePolicyValidator.TryValidateNetworkProfile(dedupProfile, out _));
 
         // 2. F-03: GuestControlClient rejects JSON collection amplification (thousands of `{}`) BEFORE deserialization.
         string amplificationJson = "{\"requestId\":\"r1\",\"success\":true,\"telemetry\":{\"processes\":["
@@ -2556,7 +2485,7 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
         Assert.True(exceededDirCap);
 
         // 6. F-16: Per-user activation pipe verifies server owner SID before sending activation payloads.
-        string currentSid = PipeSecurityHelper.GetCurrentUserSid();
+        string currentSid = ProcessTokenHelper.GetCurrentUserSid();
         string testActivationPipe = $"Sandvisor.Test.Activate.{Guid.NewGuid():N}";
         using var activationServer = new Sandvisor.App.Services.SingleInstanceActivationServer(
             testActivationPipe,
@@ -2580,7 +2509,7 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
         Assert.True(Sandvisor.App.Services.SingleInstanceActivationServer.TryForwardToExistingInstance(testActivationPipe, ["--attach", "b"]));
         Assert.True(await gotTwo.Task.WaitAsync(TimeSpan.FromSeconds(5), ct));
 
-        if (!PipeSecurityHelper.IsCurrentProcessElevatedAdmin())
+        if (!ProcessTokenHelper.IsCurrentProcessElevatedAdmin())
         {
             using var clientPipe = new NamedPipeClientStream(".", testActivationPipe, PipeDirection.InOut, PipeOptions.None, TokenImpersonationLevel.Identification);
             clientPipe.Connect(2000);
@@ -2602,7 +2531,7 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
         // 1. R3-05b: FilePipeLocalInformation detects killed Named Pipe client EVEN while unread bytes sit in NPFS
         //    AND wakes RelayClientToGuestAsync while blocked on a full stdin channel against a non-reading guest stream.
         string pipeName = $"Sandvisor.R305b.Exec.{Guid.NewGuid():N}";
-        var currentSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        var currentSid = new SecurityIdentifier(ProcessTokenHelper.GetCurrentUserSid());
         await using (NamedPipeServerStream serverPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
             pipeName,
             allowedUserSid: currentSid,
@@ -2787,52 +2716,52 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
         Assert.Contains("203.0.113.77/32", deterministicCidrs, StringComparer.Ordinal);
 
         // R3-08 residual: NetworkProfileConfig adapter strings and NetworkWhitelistRule metadata enforce length bounds.
-        string oversized257 = new('a', WfpIsolationManager.MaxNetworkAdapterNameChars + 1);
-        string oversizedId = new('i', WfpIsolationManager.MaxWhitelistRuleIdChars + 1);
-        string oversizedDesc = new('d', WfpIsolationManager.MaxWhitelistRuleDescriptionChars + 1);
+        string oversized257 = new('a', NetworkProfilePolicyValidator.MaxNetworkAdapterNameChars + 1);
+        string oversizedId = new('i', NetworkProfilePolicyValidator.MaxWhitelistRuleIdChars + 1);
+        string oversizedDesc = new('d', NetworkProfilePolicyValidator.MaxWhitelistRuleDescriptionChars + 1);
 
-        Assert.False(WfpIsolationManager.TryValidateNetworkProfile(
+        Assert.False(NetworkProfilePolicyValidator.TryValidateNetworkProfile(
             new NetworkProfileConfig(NetworkIsolationMode.InternetOnly, ExternalAdapterName: oversized257),
             out _));
-        Assert.False(WfpIsolationManager.TryValidateNetworkProfile(
+        Assert.False(NetworkProfilePolicyValidator.TryValidateNetworkProfile(
             new NetworkProfileConfig(NetworkIsolationMode.VpnTunnel, VpnAdapterId: oversized257),
             out _));
-        Assert.False(WfpIsolationManager.TryValidateNetworkProfile(
+        Assert.False(NetworkProfilePolicyValidator.TryValidateNetworkProfile(
             new NetworkProfileConfig(NetworkIsolationMode.VpnTunnel, VpnAdapterName: oversized257),
             out _));
-        Assert.False(WfpIsolationManager.TryValidateNetworkProfile(
+        Assert.False(NetworkProfilePolicyValidator.TryValidateNetworkProfile(
             new NetworkProfileConfig(
                 NetworkIsolationMode.InternetOnly,
                 WhitelistRules: [new NetworkWhitelistRule(oversizedId, "ok", "203.0.113.10/32", "TCP", "443")]),
             out _));
-        Assert.False(WfpIsolationManager.TryValidateNetworkProfile(
+        Assert.False(NetworkProfilePolicyValidator.TryValidateNetworkProfile(
             new NetworkProfileConfig(
                 NetworkIsolationMode.InternetOnly,
                 WhitelistRules: [new NetworkWhitelistRule("r1", oversizedDesc, "203.0.113.10/32", "TCP", "443")]),
             out _));
 
-        NetworkProfileConfig sanitizedNetwork = WfpIsolationManager.SanitizeNetworkProfileForLoad(
+        NetworkProfileConfig sanitizedNetwork = NetworkProfilePolicyValidator.SanitizeNetworkProfileForLoad(
             new NetworkProfileConfig(
                 NetworkIsolationMode.VpnTunnel,
                 ExternalAdapterName: oversized257,
                 WhitelistRules: [new NetworkWhitelistRule(oversizedId, oversizedDesc, "203.0.113.10/32", "TCP", "443")],
                 VpnAdapterId: oversized257,
                 VpnAdapterName: oversized257));
-        Assert.Equal(WfpIsolationManager.MaxNetworkAdapterNameChars, sanitizedNetwork.ExternalAdapterName?.Length);
-        Assert.Equal(WfpIsolationManager.MaxNetworkAdapterNameChars, sanitizedNetwork.VpnAdapterId?.Length);
-        Assert.Equal(WfpIsolationManager.MaxNetworkAdapterNameChars, sanitizedNetwork.VpnAdapterName?.Length);
+        Assert.Equal(NetworkProfilePolicyValidator.MaxNetworkAdapterNameChars, sanitizedNetwork.ExternalAdapterName?.Length);
+        Assert.Equal(NetworkProfilePolicyValidator.MaxNetworkAdapterNameChars, sanitizedNetwork.VpnAdapterId?.Length);
+        Assert.Equal(NetworkProfilePolicyValidator.MaxNetworkAdapterNameChars, sanitizedNetwork.VpnAdapterName?.Length);
         NetworkWhitelistRule sanitizedRule = Assert.Single(sanitizedNetwork.WhitelistRules!);
-        Assert.Equal(WfpIsolationManager.MaxWhitelistRuleIdChars, sanitizedRule.Id.Length);
-        Assert.Equal(WfpIsolationManager.MaxWhitelistRuleDescriptionChars, sanitizedRule.Description.Length);
-        Assert.True(WfpIsolationManager.TryValidateNetworkProfile(sanitizedNetwork, out _));
+        Assert.Equal(NetworkProfilePolicyValidator.MaxWhitelistRuleIdChars, sanitizedRule.Id.Length);
+        Assert.Equal(NetworkProfilePolicyValidator.MaxWhitelistRuleDescriptionChars, sanitizedRule.Description.Length);
+        Assert.True(NetworkProfilePolicyValidator.TryValidateNetworkProfile(sanitizedNetwork, out _));
 
         // WFP BuildBlockedForwardCidrs applies identical on-link filtering & overlap protection.
-        Assert.True(WfpIsolationManager.TryParseIpv4Cidr(TestSandboxSubnet, out WfpIsolationManager.Ipv4Cidr sandboxCidr));
-        Assert.True(WfpIsolationManager.TryParseIpv4Cidr($"{TestGateway}/32", out WfpIsolationManager.Ipv4Cidr gatewayCidr));
-        Assert.True(WfpIsolationManager.TryParseIpv4Cidr("198.51.100.0/24", out WfpIsolationManager.Ipv4Cidr expectedOnLinkCidr));
-        Assert.True(WfpIsolationManager.TryParseIpv4Cidr("198.18.0.0/15", out WfpIsolationManager.Ipv4Cidr fakeIpCidr));
+        Assert.True(NetworkProfilePolicyValidator.TryParseIpv4Cidr(TestSandboxSubnet, out Ipv4Cidr sandboxCidr));
+        Assert.True(NetworkProfilePolicyValidator.TryParseIpv4Cidr($"{TestGateway}/32", out Ipv4Cidr gatewayCidr));
+        Assert.True(NetworkProfilePolicyValidator.TryParseIpv4Cidr("198.51.100.0/24", out Ipv4Cidr expectedOnLinkCidr));
+        Assert.True(NetworkProfilePolicyValidator.TryParseIpv4Cidr("198.18.0.0/15", out Ipv4Cidr fakeIpCidr));
 
-        List<WfpIsolationManager.Ipv4Cidr> wfpBlocked = WfpIsolationManager.BuildBlockedForwardCidrs(
+        List<Ipv4Cidr> wfpBlocked = WfpIsolationManager.BuildBlockedForwardCidrs(
             hostIpv4Override: hostIps,
             hostOnLinkIpv4SubnetsOverride: onLinkSubnets,
             sandboxSubnet: sandboxCidr,
@@ -2869,4 +2798,181 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
         string lpFileName,
         string lpExistingFileName,
         nint lpSecurityAttributes);
+
+    [Fact]
+    public async Task AuthenticodeVerifierAndPeStripperVerifyNativeHashStripRealWindowsSignedPeAndHandleVpnSignedAndUnsignedPaths()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string realSignedPePath = PeTestHelper.ResolveEmbeddedSignedWindowsPePath();
+
+        string workDir = Path.Combine(_tempRoot, "pe-strip-verify");
+        Directory.CreateDirectory(workDir);
+        string signedCopyPath = Path.Combine(workDir, "signed-sample.exe");
+        File.Copy(realSignedPePath, signedCopyPath, overwrite: true);
+
+        // 1. Real Windows signed PE verifies as signed and yields a 64-char lowercase Authenticode SHA-256 hash.
+        string? originalSignerThumbprint = AuthenticodeVerifier.TryGetSignerThumbprint(signedCopyPath);
+        Assert.False(string.IsNullOrWhiteSpace(originalSignerThumbprint));
+
+        string? signedAuthenticodeSha = AuthenticodeVerifier.TryComputeAuthenticodeSha256Hex(signedCopyPath);
+        Assert.NotNull(signedAuthenticodeSha);
+        Assert.Equal(64, signedAuthenticodeSha.Length);
+        Assert.All(signedAuthenticodeSha, ch => Assert.True(char.IsAsciiHexDigitLower(ch)));
+
+        byte[] signedBytes = await File.ReadAllBytesAsync(signedCopyPath, ct);
+        (uint origCertOffset, uint origCertSize) = PeTestHelper.ReadSecurityDirectory(signedBytes);
+        Assert.True(origCertOffset > 0 && origCertSize > 0);
+        Assert.Equal((long)signedBytes.Length, (long)origCertOffset + origCertSize);
+
+        // 2. PeAuthenticodeStripper strips WIN_CERTIFICATE in memory, zeroes DataDirectory[4],
+        //    recomputes the exact Windows CheckSumMappedFile checksum, and leaves the PE strictly NotSigned.
+        byte[] strippedBytes = PeAuthenticodeStripper.StripToBytes(signedBytes);
+        Assert.Equal((int)origCertOffset, strippedBytes.Length);
+        (uint strippedCertOffset, uint strippedCertSize) = PeTestHelper.ReadSecurityDirectory(strippedBytes);
+        Assert.Equal(0u, strippedCertOffset);
+        Assert.Equal(0u, strippedCertSize);
+
+        uint headerCheckSum = PeTestHelper.ReadOptionalHeaderCheckSum(strippedBytes);
+        uint expectedWinCheckSum = PeTestHelper.ComputeWindowsImageHlpCheckSum(strippedBytes);
+        Assert.Equal(expectedWinCheckSum, headerCheckSum);
+
+        string strippedCopyPath = Path.Combine(workDir, "stripped-sample.exe");
+        await PeAuthenticodeStripper.CopyStrippedToFileAsync(signedCopyPath, strippedCopyPath, ct);
+        Assert.Equal(strippedBytes, await File.ReadAllBytesAsync(strippedCopyPath, ct));
+        Assert.Null(AuthenticodeVerifier.TryGetSignerThumbprint(strippedCopyPath));
+        Assert.Null(AuthenticodeVerifier.TryGetVerifiedSignerIdentity(strippedCopyPath));
+
+        // Native Windows Authenticode SHA-256 matches identically between the signed and stripped PE.
+        string? strippedAuthenticodeSha = AuthenticodeVerifier.TryComputeAuthenticodeSha256Hex(strippedCopyPath);
+        Assert.Equal(signedAuthenticodeSha, strippedAuthenticodeSha, StringComparer.OrdinalIgnoreCase);
+
+        // 3. Flipping a single code/body byte changes the Authenticode SHA-256 immediately.
+        byte[] tamperedBytes = (byte[])strippedBytes.Clone();
+        tamperedBytes[^1] ^= 0xFF;
+        string tamperedPath = Path.Combine(workDir, "tampered-sample.exe");
+        await File.WriteAllBytesAsync(tamperedPath, tamperedBytes, ct);
+        string? tamperedAuthenticodeSha = AuthenticodeVerifier.TryComputeAuthenticodeSha256Hex(tamperedPath);
+        Assert.NotNull(tamperedAuthenticodeSha);
+        Assert.NotEqual(signedAuthenticodeSha, tamperedAuthenticodeSha, StringComparer.OrdinalIgnoreCase);
+
+        // 4. Unsigned PE input passes through unchanged; invalid/non-PE input throws InvalidDataException.
+        Assert.Equal(strippedBytes, PeAuthenticodeStripper.StripToBytes(strippedBytes));
+        using (MemoryStream strippedStream = PeAuthenticodeStripper.StripToStream(signedBytes))
+        {
+            Assert.Equal(strippedBytes, strippedStream.ToArray());
+        }
+
+        Assert.Throws<InvalidDataException>(() => PeAuthenticodeStripper.StripToBytes("not-a-pe-file"u8));
+
+        // 5. GuestControlClient VPN runtime verification:
+        //    - IsSandvisorServiceBinary guard keeps ServiceSignerThumbprint null under dotnet test.
+        var defaultClient = new GuestControlClient(NullLogger.Instance);
+        Assert.Null(defaultClient.ServiceSignerThumbprint);
+
+        Assert.Equal(64, SandvisorConstants.HevSocks5TunnelExpectedPeAuthenticodeSha256.Length);
+        Assert.All(SandvisorConstants.HevSocks5TunnelExpectedPeAuthenticodeSha256, ch => Assert.True(char.IsAsciiHexDigitLower(ch)));
+
+        string signedVpnDir = Path.Combine(workDir, "vpn-host");
+        Directory.CreateDirectory(signedVpnDir);
+        string hevPath = Path.Combine(signedVpnDir, SandvisorConstants.HevSocks5TunnelFileName);
+        File.Copy(signedCopyPath, hevPath, overwrite: true);
+
+        const string PublisherThumbprint = "1111111111111111111111111111111111111111111111111111111111111111";
+        var signedVpnClient = new GuestControlClient(
+            logger: NullLogger.Instance,
+            hostBinaryDirectory: signedVpnDir,
+            serviceImagePath: @"C:\Program Files\Sandvisor\Sandvisor.Service.exe",
+            serviceSignerThumbprint: PublisherThumbprint,
+            useExplicitSignerThumbprint: true,
+            signerThumbprintResolver: _ => PublisherThumbprint,
+            authenticodeSha256Resolver: _ => SandvisorConstants.HevSocks5TunnelExpectedPeAuthenticodeSha256);
+
+        (byte[] deployedHevBytes, string deployedHevSha) = await signedVpnClient.PrepareVerifiedVpnTunnelPayloadAsync(ct);
+        Assert.Equal(strippedBytes, deployedHevBytes);
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(strippedBytes)), deployedHevSha, StringComparer.OrdinalIgnoreCase);
+
+        // Wrong publisher thumbprint or wrong Authenticode SHA-256 must fail closed.
+        var badPublisherVpnClient = new GuestControlClient(
+            logger: NullLogger.Instance,
+            hostBinaryDirectory: signedVpnDir,
+            serviceImagePath: @"C:\Program Files\Sandvisor\Sandvisor.Service.exe",
+            serviceSignerThumbprint: PublisherThumbprint,
+            useExplicitSignerThumbprint: true,
+            signerThumbprintResolver: _ => "2222222222222222222222222222222222222222222222222222222222222222",
+            authenticodeSha256Resolver: _ => SandvisorConstants.HevSocks5TunnelExpectedPeAuthenticodeSha256);
+        await Assert.ThrowsAsync<InvalidDataException>(() => badPublisherVpnClient.PrepareVerifiedVpnTunnelPayloadAsync(ct));
+
+        var badHashVpnClient = new GuestControlClient(
+            logger: NullLogger.Instance,
+            hostBinaryDirectory: signedVpnDir,
+            serviceImagePath: @"C:\Program Files\Sandvisor\Sandvisor.Service.exe",
+            serviceSignerThumbprint: PublisherThumbprint,
+            useExplicitSignerThumbprint: true,
+            signerThumbprintResolver: _ => PublisherThumbprint,
+            authenticodeSha256Resolver: _ => new string('0', 64));
+        await Assert.ThrowsAsync<InvalidDataException>(() => badHashVpnClient.PrepareVerifiedVpnTunnelPayloadAsync(ct));
+
+        // Unsigned service path rejects a mismatched raw SHA-256 hev-socks5-tunnel.exe.
+        var unsignedVpnClient = new GuestControlClient(
+            logger: NullLogger.Instance,
+            hostBinaryDirectory: signedVpnDir,
+            serviceImagePath: @"C:\Dev\Sandvisor.Service.exe",
+            serviceSignerThumbprint: null,
+            useExplicitSignerThumbprint: true);
+        await Assert.ThrowsAsync<InvalidDataException>(() => unsignedVpnClient.PrepareVerifiedVpnTunnelPayloadAsync(ct));
+    }
+
+    [Fact]
+    public async Task NamedPipeBackendClientRejectsSaveAndDeleteSandboxWhenServiceIsOffline()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        using var client = new NamedPipeBackendClient(
+            pipeName: $"SandvisorNonExistentPipe_{Guid.NewGuid():N}");
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var profile = new SandboxProfile(
+            Id: "sbx-offline-test",
+            Name: "Offline Test",
+            TemplateId: string.Empty,
+            LifecycleMode: LifecycleMode.Persistent,
+            ActiveVhdxPath: string.Empty,
+            SavedStateFilePath: null,
+            Resources: new ResourceQuotaSettings(),
+            Gpu: new GpuSettings(GpuMode.Disabled),
+            Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            Redirection: new DeviceRedirectionSettings(),
+            SharedFolders: [],
+            Snapshots: [],
+            BorderAccentHex: "#0066CC",
+            PinnedOnHome: false,
+            CreatedAtUtc: now,
+            LastUsedAtUtc: now);
+
+        IpcResponse statusResp = await client.SendAsync(
+            new IpcRequest("req-status", IpcCommands.GetStatus),
+            ct);
+        Assert.False(statusResp.Success);
+        Assert.False(client.IsServiceConnected);
+        Assert.Equal(Loc.Instance.ServiceOfflineOperationBlocked, statusResp.ErrorMessage);
+
+        IpcResponse settingsResp = await client.SendAsync(
+            new IpcRequest("req-settings", IpcCommands.UpdateSettings, Settings: new SandvisorGlobalSettings(SandvisorConstants.DefaultDataRoot)),
+            ct);
+        Assert.False(settingsResp.Success);
+        Assert.Equal(Loc.Instance.ServiceOfflineOperationBlocked, settingsResp.ErrorMessage);
+
+        IpcResponse saveResp = await client.SendAsync(
+            new IpcRequest("req-save", IpcCommands.SaveSandbox, Profile: profile),
+            ct);
+        Assert.False(saveResp.Success);
+        Assert.Equal(Loc.Instance.ServiceOfflineOperationBlocked, saveResp.ErrorMessage);
+
+        IpcResponse deleteResp = await client.SendAsync(
+            new IpcRequest("req-del", IpcCommands.DeleteSandbox, SandboxId: profile.Id),
+            ct);
+        Assert.False(deleteResp.Success);
+        Assert.Equal(Loc.Instance.ServiceOfflineOperationBlocked, deleteResp.ErrorMessage);
+    }
 }

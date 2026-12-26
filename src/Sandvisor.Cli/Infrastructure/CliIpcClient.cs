@@ -119,30 +119,14 @@ internal sealed class CliIpcClient : IAsyncDisposable
             && !string.Equals(englishRequest.Command, IpcCommandNames.RevokeAdminSession, StringComparison.Ordinal)
             && _globals.ShouldRequestUacOnElevationRequired(_env))
         {
-            ElevationRequestResult elevation = await RequestElevationAsync(cancellationToken).ConfigureAwait(false);
-            if (elevation.Status == ElevationRequestStatus.Granted)
-            {
-                _acquiredAdminLease = true;
-                response = await SendCoreAsync(
-                        englishRequest,
-                        effectiveTimeout,
-                        commandContext,
-                        cancellationToken)
-                    .ConfigureAwait(false);
-            }
-            else if (elevation.Status == ElevationRequestStatus.Cancelled)
-            {
-                throw CliException.ElevationRequired(
-                    detail: elevation.ErrorMessage,
-                    cancelledByUser: true,
-                    command: commandContext);
-            }
-            else
-            {
-                throw CliException.ElevationRequired(
-                    detail: elevation.ErrorMessage ?? response.ErrorMessage,
-                    command: commandContext);
-            }
+            await AcquireElevationLeaseOrThrowAsync(commandContext, response.ErrorMessage, cancellationToken)
+                .ConfigureAwait(false);
+            response = await SendCoreAsync(
+                    englishRequest,
+                    effectiveTimeout,
+                    commandContext,
+                    cancellationToken)
+                .ConfigureAwait(false);
         }
 
         return response;
@@ -171,31 +155,15 @@ internal sealed class CliIpcClient : IAsyncDisposable
         if (string.Equals(handshake.ErrorCode, IpcErrorCodes.ElevationRequired, StringComparison.OrdinalIgnoreCase)
             && _globals.ShouldRequestUacOnElevationRequired(_env))
         {
-            ElevationRequestResult elevation = await RequestElevationAsync(cancellationToken).ConfigureAwait(false);
-            if (elevation.Status == ElevationRequestStatus.Granted)
+            await AcquireElevationLeaseOrThrowAsync(commandContext, handshake.ErrorMessage, cancellationToken)
+                .ConfigureAwait(false);
+            (connection, handshake) = await OpenExecStreamCoreAsync(
+                englishRequest,
+                commandContext,
+                cancellationToken).ConfigureAwait(false);
+            if (connection is not null)
             {
-                _acquiredAdminLease = true;
-                (connection, handshake) = await OpenExecStreamCoreAsync(
-                    englishRequest,
-                    commandContext,
-                    cancellationToken).ConfigureAwait(false);
-                if (connection is not null)
-                {
-                    return connection;
-                }
-            }
-            else if (elevation.Status == ElevationRequestStatus.Cancelled)
-            {
-                throw CliException.ElevationRequired(
-                    detail: elevation.ErrorMessage,
-                    cancelledByUser: true,
-                    command: commandContext);
-            }
-            else
-            {
-                throw CliException.ElevationRequired(
-                    detail: elevation.ErrorMessage ?? handshake.ErrorMessage,
-                    command: commandContext);
+                return connection;
             }
         }
 
@@ -310,11 +278,21 @@ internal sealed class CliIpcClient : IAsyncDisposable
             return false;
         }
 
+        await AcquireElevationLeaseOrThrowAsync(commandContext, fallbackDetail: null, cancellationToken)
+            .ConfigureAwait(false);
+        return true;
+    }
+
+    private async Task AcquireElevationLeaseOrThrowAsync(
+        string commandContext,
+        string? fallbackDetail,
+        CancellationToken cancellationToken)
+    {
         ElevationRequestResult elevation = await RequestElevationAsync(cancellationToken).ConfigureAwait(false);
         if (elevation.Status == ElevationRequestStatus.Granted)
         {
             _acquiredAdminLease = true;
-            return true;
+            return;
         }
 
         if (elevation.Status == ElevationRequestStatus.Cancelled)
@@ -326,7 +304,7 @@ internal sealed class CliIpcClient : IAsyncDisposable
         }
 
         throw CliException.ElevationRequired(
-            detail: elevation.ErrorMessage,
+            detail: elevation.ErrorMessage ?? fallbackDetail,
             command: commandContext);
     }
 
@@ -340,25 +318,14 @@ internal sealed class CliIpcClient : IAsyncDisposable
         _acquiredAdminLease = false;
         try
         {
-            using var revokeCts = new CancellationTokenSource(s_revokeTimeout);
             var revokeRequest = new IpcRequest(
                 Guid.NewGuid().ToString("N"),
                 IpcCommandNames.RevokeAdminSession,
                 ClientLanguage: SandvisorLocalizer.EnglishLanguageCode);
-
-            await using var pipe = new NamedPipeClientStream(
-                ".",
-                _env.PipeName,
-                PipeDirection.InOut,
-                PipeOptions.Asynchronous,
-                TokenImpersonationLevel.Identification);
-
-            await pipe.ConnectAsync((int)s_revokeTimeout.TotalMilliseconds, revokeCts.Token).ConfigureAwait(false);
-            PipeSecurityHelper.VerifyServerPipeIdentity(pipe, _env.PipeName);
-            await IpcFraming.SendAsync(pipe, revokeRequest, SandvisorIpcJsonContext.Default.IpcRequest, revokeCts.Token)
-                .ConfigureAwait(false);
-            _ = await IpcFraming.ReceiveAsync(pipe, SandvisorIpcJsonContext.Default.IpcResponse, revokeCts.Token)
-                .ConfigureAwait(false);
+            await SendBestEffortIdentificationControlAsync(
+                revokeRequest,
+                s_revokeTimeout,
+                (int)s_revokeTimeout.TotalMilliseconds).ConfigureAwait(false);
             _logger?.Debug(CliLogCategory, "Revoked CLI admin session lease.");
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
@@ -376,31 +343,41 @@ internal sealed class CliIpcClient : IAsyncDisposable
 
         try
         {
-            using var cancelCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
             var request = new IpcRequest(
                 Guid.NewGuid().ToString("N"),
                 IpcCommandNames.CancelLaunchOperation,
                 OperationId: operationId,
                 ClientLanguage: SandvisorLocalizer.EnglishLanguageCode);
-
-            await using var pipe = new NamedPipeClientStream(
-                ".",
-                _env.PipeName,
-                PipeDirection.InOut,
-                PipeOptions.Asynchronous,
-                TokenImpersonationLevel.Identification);
-
-            await pipe.ConnectAsync(2000, cancelCts.Token).ConfigureAwait(false);
-            PipeSecurityHelper.VerifyServerPipeIdentity(pipe, _env.PipeName);
-            await IpcFraming.SendAsync(pipe, request, SandvisorIpcJsonContext.Default.IpcRequest, cancelCts.Token)
-                .ConfigureAwait(false);
-            _ = await IpcFraming.ReceiveAsync(pipe, SandvisorIpcJsonContext.Default.IpcResponse, cancelCts.Token)
-                .ConfigureAwait(false);
+            await SendBestEffortIdentificationControlAsync(
+                request,
+                TimeSpan.FromSeconds(3),
+                connectTimeoutMs: 2000).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             _logger?.Debug(CliLogCategory, $"Best-effort CancelLaunchOperation('{operationId}') failed: {ex.Message}");
         }
+    }
+
+    private async Task SendBestEffortIdentificationControlAsync(
+        IpcRequest request,
+        TimeSpan timeout,
+        int connectTimeoutMs)
+    {
+        using var cts = new CancellationTokenSource(timeout);
+        await using var pipe = new NamedPipeClientStream(
+            ".",
+            _env.PipeName,
+            PipeDirection.InOut,
+            PipeOptions.Asynchronous,
+            TokenImpersonationLevel.Identification);
+
+        await pipe.ConnectAsync(connectTimeoutMs, cts.Token).ConfigureAwait(false);
+        PipeSecurityHelper.VerifyServerPipeIdentity(pipe, _env.PipeName);
+        await IpcFraming.SendAsync(pipe, request, SandvisorIpcJsonContext.Default.IpcRequest, cts.Token)
+            .ConfigureAwait(false);
+        _ = await IpcFraming.ReceiveAsync(pipe, SandvisorIpcJsonContext.Default.IpcResponse, cts.Token)
+            .ConfigureAwait(false);
     }
 
     public async ValueTask DisposeAsync()

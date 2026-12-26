@@ -353,34 +353,40 @@ public static partial class ComputeCore
     private static unsafe partial class NativeMethods
     {
         private const string ComputeCoreDll = "computecore.dll";
-        private const string Kernel32Dll = "kernel32.dll";
 
         [LibraryImport(ComputeCoreDll)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial nint HcsCreateOperation(
             nint context,
             delegate* unmanaged[Stdcall]<nint, nint, void> callback);
 
         [LibraryImport(ComputeCoreDll)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial void HcsCloseOperation(nint operation);
 
         [LibraryImport(ComputeCoreDll)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcsGetOperationResult(
             nint operation,
             out nint resultDocument);
 
         [LibraryImport(ComputeCoreDll)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcsWaitForOperationResult(
             SafeHcsOperationHandle operation,
             uint timeoutMs,
             out nint resultDocument);
 
         [LibraryImport(ComputeCoreDll)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcsCancelOperation(SafeHcsOperationHandle operation);
 
         [LibraryImport(ComputeCoreDll, EntryPoint = "HcsCancelOperation")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcsCancelOperationRaw(nint operation);
 
         [LibraryImport(ComputeCoreDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcsCreateComputeSystem(
             string id,
             string configuration,
@@ -389,57 +395,67 @@ public static partial class ComputeCore
             out nint computeSystem);
 
         [LibraryImport(ComputeCoreDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcsOpenComputeSystem(
             string id,
             uint requestedAccess,
             out nint computeSystem);
 
         [LibraryImport(ComputeCoreDll)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial void HcsCloseComputeSystem(nint computeSystem);
 
         [LibraryImport(ComputeCoreDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcsStartComputeSystem(
             SafeHcsSystemHandle computeSystem,
             nint operation,
             string? options);
 
         [LibraryImport(ComputeCoreDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcsShutDownComputeSystem(
             SafeHcsSystemHandle computeSystem,
             nint operation,
             string? options);
 
         [LibraryImport(ComputeCoreDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcsTerminateComputeSystem(
             SafeHcsSystemHandle computeSystem,
             nint operation,
             string? options);
 
         [LibraryImport(ComputeCoreDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcsPauseComputeSystem(
             SafeHcsSystemHandle computeSystem,
             nint operation,
             string? options);
 
         [LibraryImport(ComputeCoreDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcsResumeComputeSystem(
             SafeHcsSystemHandle computeSystem,
             nint operation,
             string? options);
 
         [LibraryImport(ComputeCoreDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcsSaveComputeSystem(
             SafeHcsSystemHandle computeSystem,
             nint operation,
             string? options);
 
         [LibraryImport(ComputeCoreDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcsGetComputeSystemProperties(
             SafeHcsSystemHandle computeSystem,
             nint operation,
             string? propertyQuery);
 
         [LibraryImport(ComputeCoreDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcsModifyComputeSystem(
             SafeHcsSystemHandle computeSystem,
             nint operation,
@@ -447,17 +463,20 @@ public static partial class ComputeCore
             nint identity);
 
         [LibraryImport(ComputeCoreDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcsEnumerateComputeSystems(
             string? query,
             nint operation);
 
         [LibraryImport(ComputeCoreDll)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcsWaitForComputeSystemExit(
             SafeHcsSystemHandle computeSystem,
             uint timeoutMs,
             out nint result);
 
         [LibraryImport(ComputeCoreDll)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcsSetComputeSystemCallback(
             nint computeSystem,
             HcsEventOptions callbackOptions,
@@ -465,22 +484,24 @@ public static partial class ComputeCore
             delegate* unmanaged[Stdcall]<HcsEventNative*, nint, void> callback);
 
         [LibraryImport(ComputeCoreDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcsCreateEmptyGuestStateFile(string guestStateFilePath);
 
         [LibraryImport(ComputeCoreDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcsCreateEmptyRuntimeStateFile(string runtimeStateFilePath);
 
         [LibraryImport(ComputeCoreDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcsGrantVmAccess(string vmId, string filePath);
 
         [LibraryImport(ComputeCoreDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcsRevokeVmAccess(string vmId, string filePath);
 
         [LibraryImport(ComputeCoreDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcsGrantVmGroupAccess(string filePath);
-
-        [LibraryImport(Kernel32Dll)]
-        internal static partial nint LocalFree(nint hMem);
     }
 
     public const uint GenericAllAccess = 0x10000000;
@@ -1079,7 +1100,7 @@ public static partial class ComputeCore
         }
         finally
         {
-            _ = NativeMethods.LocalFree(nativePtr);
+            _ = Kernel32.LocalFree(nativePtr);
         }
     }
 

@@ -1,10 +1,10 @@
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
-using System.Runtime.InteropServices;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Text.Json;
+using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Versioning;
 
@@ -272,7 +272,7 @@ public sealed partial class UpdateFeedClient
                 return -1;
             }
 
-            return GetDiskFreeSpaceExW(target, out ulong freeBytesAvailable, out _, out _)
+            return Kernel32.GetDiskFreeSpaceExW(target, out ulong freeBytesAvailable, out _, out _)
                 ? (long)Math.Min(freeBytesAvailable, long.MaxValue)
                 : -1;
         }
@@ -534,13 +534,4 @@ public sealed partial class UpdateFeedClient
         {
         }
     }
-
-    [LibraryImport("kernel32.dll", EntryPoint = "GetDiskFreeSpaceExW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool GetDiskFreeSpaceExW(
-        string lpDirectoryName,
-        out ulong lpFreeBytesAvailableToCaller,
-        out ulong lpTotalNumberOfBytes,
-        out ulong lpTotalNumberOfFreeBytes);
 }

@@ -23,6 +23,8 @@ using Sandvisor.Core.Models;
 using Sandvisor.Core.Skills;
 using Sandvisor.Core.Updates;
 using Sandvisor.Core.Versioning;
+using Sandvisor.Tests.Helpers;
+using Sandvisor.Tests.Helpers.Ui;
 using Sandvisor.Service.Orchestration;
 using Xunit;
 
@@ -118,7 +120,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
 
         CallerIdentityInfo caller = new(
             ProcessId: Environment.ProcessId,
-            Sid: PipeSecurityHelper.GetCurrentUserSid(),
+            Sid: ProcessTokenHelper.GetCurrentUserSid(),
             IsElevatedAdmin: false,
             SessionId: 1,
             ProcessCreationTimeUtcTicks: DateTimeOffset.UtcNow.UtcTicks,
@@ -479,7 +481,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
         // Using dotnet.exe as both reference and candidate exercises the full signed WinVerifyTrust +
         // WTHelperProvDataFromStateData + RFC 3161 timestamp + publisher match path with zero ObjectDisposedException,
         // then rejects cleanly at PE ProductName/OriginalFilename check because dotnet.exe is not Sandvisor Setup.
-        UpdatePackageVerificationResult result = AuthenticodeVerifier.VerifyUpdatePackageFile(
+        UpdatePackageVerificationResult result = UpdatePackageVerifier.VerifyUpdatePackageFile(
             stagedFilePath: dotnetExe,
             referenceSignedBinaryPath: dotnetExe,
             expectedSha256: sha,
@@ -496,15 +498,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
     [Fact]
     public void SetupOptionsAndToastActionParsingHandleUpdateModeFlags()
     {
-        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
-        string setupDll = Path.Combine(repoRoot, "src", "Sandvisor.Setup", "bin", "Release", "net10.0-windows", "Sandvisor.Setup.dll");
-        if (!File.Exists(setupDll))
-        {
-            setupDll = Path.Combine(repoRoot, "src", "Sandvisor.Setup", "bin", "Debug", "net10.0-windows", "Sandvisor.Setup.dll");
-        }
-
-        Assert.True(File.Exists(setupDll), $"Expected built Sandvisor.Setup.dll at '{setupDll}'.");
-        Assembly setupAsm = Assembly.LoadFrom(setupDll);
+        Assembly setupAsm = SetupAssemblyLoader.LoadSetupAssembly();
         Type setupOptionsType = setupAsm.GetType("Sandvisor.Setup.Engine.SetupOptions", throwOnError: true)!;
         MethodInfo parseMethod = setupOptionsType.GetMethod("Parse", BindingFlags.Public | BindingFlags.Static)!;
 
@@ -529,6 +523,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
     }
 
     [AvaloniaFact]
+    [Trait("Category", "Ui")]
     public async Task AvaloniaUiTopBarTriggerPriorityPopoverSettingsAndSafetyModalRenderAndBehaveCorrectly()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -611,7 +606,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
         };
 
         var backend = new FakeUpdateBackendClient(seed, running);
-        using var rail = new FakeUpdateRailController();
+        using var rail = new RecordingRailSessionController();
         using var fakeUpdater = new FakeUpdateClientService(new UpdateStateSnapshot(
             Phase: UpdatePhase.UpToDate,
             Channel: UpdateChannel.Stable,
@@ -829,7 +824,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
     public async Task TrayBridgeUpdateClientApplyUpdateCompletesForegroundHandoffOverRealPipe()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string sid = PipeSecurityHelper.GetCurrentUserSid();
+        string sid = ProcessTokenHelper.GetCurrentUserSid();
         string pipeName = $"SandvisorUpdateBridgeFg_{Guid.NewGuid():N}";
         TrayBridgeRequest? receivedRequest = null;
 
@@ -932,7 +927,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
 
         CallerIdentityInfo caller = new(
             ProcessId: Environment.ProcessId,
-            Sid: PipeSecurityHelper.GetCurrentUserSid(),
+            Sid: ProcessTokenHelper.GetCurrentUserSid(),
             IsElevatedAdmin: false,
             SessionId: 1,
             ProcessCreationTimeUtcTicks: DateTimeOffset.UtcNow.UtcTicks,
@@ -1071,7 +1066,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
             await File.WriteAllBytesAsync(unsignedCopy, strippedBytes, ct);
             string unsignedSha = Convert.ToHexStringLower(SHA256.HashData(strippedBytes));
 
-            UpdatePackageVerificationResult unsignedResult = AuthenticodeVerifier.VerifyUpdatePackageFile(
+            UpdatePackageVerificationResult unsignedResult = UpdatePackageVerifier.VerifyUpdatePackageFile(
                 stagedFilePath: unsignedCopy,
                 referenceSignedBinaryPath: realSignedPe,
                 expectedSha256: unsignedSha,
@@ -1089,7 +1084,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
             File.Copy(realSignedPe, wrongPeCopy, overwrite: true);
             string wrongPeSha = Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(wrongPeCopy, ct)));
 
-            UpdatePackageVerificationResult wrongPeResult = AuthenticodeVerifier.VerifyUpdatePackageFile(
+            UpdatePackageVerificationResult wrongPeResult = UpdatePackageVerifier.VerifyUpdatePackageFile(
                 stagedFilePath: wrongPeCopy,
                 referenceSignedBinaryPath: realSignedPe,
                 expectedSha256: wrongPeSha,
@@ -1365,30 +1360,5 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
         public Task<bool> RequestAdminSessionAsync(CancellationToken cancellationToken = default) => Task.FromResult(false);
 
         public Task RevokeAdminSessionAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
-    }
-
-    private sealed class FakeUpdateRailController : IRailSessionController
-    {
-#pragma warning disable CS0067
-        public event Action<string, int>? WindowCountChanged;
-        public event Action<string, string>? SessionError;
-        public event Action<string, int, int>? SessionDisconnected;
-#pragma warning restore CS0067
-
-        public Task ConnectAndLaunchAsync(
-            RunningSandboxInfo sandbox,
-            DeviceRedirectionSettings redirection,
-            string? guestExecutablePath,
-            string? guestFilePath,
-            string? guestWorkingDirectory,
-            string? arguments,
-            CancellationToken cancellationToken = default) => Task.CompletedTask;
-
-        public Task DisconnectSandboxAsync(string sandboxId) => Task.CompletedTask;
-        public void UpdateBorderColor(string sandboxId, string accentColorHex, string? sandboxLabel = null) { }
-        public int GetTrackedWindowCount(string sandboxId) => 0;
-        public Task ReconcileRunningSandboxesAsync(IReadOnlySet<string> activeSandboxIds, bool includeMaintenance = false) => Task.CompletedTask;
-        public void SetDebugLoggingEnabled(bool enabled) { }
-        public void Dispose() { }
     }
 }

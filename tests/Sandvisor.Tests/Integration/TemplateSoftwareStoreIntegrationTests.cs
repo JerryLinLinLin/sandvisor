@@ -758,7 +758,7 @@ public sealed partial class TemplateSoftwareStoreIntegrationTests : IAsyncDispos
 
         await orchestrator.InitializeAsync(ct);
 
-        var currentUserSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        var currentUserSid = new SecurityIdentifier(ProcessTokenHelper.GetCurrentUserSid());
         await using var ipcServer = new NamedPipeIpcServer(orchestrator, pipeName, allowedUserSid: currentUserSid);
         ipcServer.Start();
 
@@ -1104,7 +1104,7 @@ public sealed partial class TemplateSoftwareStoreIntegrationTests : IAsyncDispos
         CancellationToken ct = TestContext.Current.CancellationToken;
         string dataRoot = Path.Combine(_tempRoot, "service-data-prime");
         Directory.CreateDirectory(dataRoot);
-        var currentUserSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        var currentUserSid = new SecurityIdentifier(ProcessTokenHelper.GetCurrentUserSid());
 
         var driver = new RecordingSoftwareExecutionDriver();
         var configStore = new SandvisorConfigStore(dataRoot);
@@ -1375,7 +1375,7 @@ public sealed partial class TemplateSoftwareStoreIntegrationTests : IAsyncDispos
             selfSignatureVerificationFailed: true));
 
         // 4. PipeSecurityHelper.VerifyServerPipeIdentity enforces explicit expectedServerProcessId over a real Named Pipe.
-        var currentSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        var currentSid = new SecurityIdentifier(ProcessTokenHelper.GetCurrentUserSid());
         string verifyPipeName = $"{GuestSessionPrimeHost.PipeNamePrefix}{Guid.NewGuid():N}";
         using NamedPipeServerStream serverPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
             verifyPipeName,
@@ -1758,136 +1758,6 @@ public sealed partial class TemplateSoftwareStoreIntegrationTests : IAsyncDispos
         {
             StepLog.Add("FinalizeAndSeal");
             return Task.FromResult<SoftwareTemplateRecord?>(template with { IsSealedReadOnly = true });
-        }
-    }
-
-    internal sealed class LoopbackHttpFileServer : IAsyncDisposable
-    {
-        private readonly ConcurrentDictionary<string, (byte[] Body, string ContentType, string? ETag)> _routes;
-        private readonly TcpListener _listener;
-        private readonly CancellationTokenSource _cts = new();
-        private Task? _acceptLoop;
-
-        public LoopbackHttpFileServer(Dictionary<string, (byte[] Body, string ContentType, string? ETag)> routes)
-        {
-            _routes = new ConcurrentDictionary<string, (byte[] Body, string ContentType, string? ETag)>(routes, StringComparer.OrdinalIgnoreCase);
-            _listener = new TcpListener(IPAddress.Loopback, 0);
-        }
-
-        public void SetRoute(string path, (byte[] Body, string ContentType, string? ETag) route) => _routes[path] = route;
-
-        public string BaseUrl { get; private set; } = string.Empty;
-
-        public void Start()
-        {
-            _listener.Start();
-            int port = ((IPEndPoint)_listener.LocalEndpoint).Port;
-            BaseUrl = $"http://127.0.0.1:{port}/";
-            _acceptLoop = Task.Run(AcceptLoopAsync);
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            await _cts.CancelAsync();
-            _listener.Stop();
-            if (_acceptLoop is not null)
-            {
-                try
-                {
-                    await _acceptLoop;
-                }
-                catch (Exception)
-                {
-                }
-            }
-
-            _cts.Dispose();
-        }
-
-        private async Task AcceptLoopAsync()
-        {
-            while (!_cts.IsCancellationRequested)
-            {
-                TcpClient client;
-                try
-                {
-                    client = await _listener.AcceptTcpClientAsync(_cts.Token);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-                catch (SocketException)
-                {
-                    break;
-                }
-                catch (ObjectDisposedException)
-                {
-                    break;
-                }
-
-                _ = HandleClientAsync(client);
-            }
-        }
-
-        private async Task HandleClientAsync(TcpClient client)
-        {
-            using (client)
-            using (NetworkStream stream = client.GetStream())
-            using (var reader = new StreamReader(stream, Encoding.ASCII, leaveOpen: true))
-            {
-                string? requestLine = await reader.ReadLineAsync();
-                if (string.IsNullOrWhiteSpace(requestLine))
-                {
-                    return;
-                }
-
-                string[] parts = requestLine.Split(' ');
-                string path = parts.Length >= 2 ? parts[1] : "/";
-                string? ifNoneMatch = null;
-                while (true)
-                {
-                    string? header = await reader.ReadLineAsync();
-                    if (string.IsNullOrEmpty(header))
-                    {
-                        break;
-                    }
-
-                    if (header.StartsWith("If-None-Match:", StringComparison.OrdinalIgnoreCase))
-                    {
-                        ifNoneMatch = header["If-None-Match:".Length..].Trim();
-                    }
-                }
-
-                if (!_routes.TryGetValue(path, out (byte[] Body, string ContentType, string? ETag) route))
-                {
-                    byte[] notFound = Encoding.ASCII.GetBytes("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                    await stream.WriteAsync(notFound);
-                    return;
-                }
-
-                if (!string.IsNullOrEmpty(route.ETag)
-                    && !string.IsNullOrEmpty(ifNoneMatch)
-                    && string.Equals(ifNoneMatch, route.ETag, StringComparison.Ordinal))
-                {
-                    string headerText = $"HTTP/1.1 304 Not Modified\r\nETag: {route.ETag}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                    await stream.WriteAsync(Encoding.ASCII.GetBytes(headerText));
-                    return;
-                }
-
-                var sb = new StringBuilder();
-                sb.Append("HTTP/1.1 200 OK\r\n");
-                sb.Append(CultureInfo.InvariantCulture, $"Content-Type: {route.ContentType}\r\n");
-                if (!string.IsNullOrEmpty(route.ETag))
-                {
-                    sb.Append(CultureInfo.InvariantCulture, $"ETag: {route.ETag}\r\n");
-                }
-
-                sb.Append(CultureInfo.InvariantCulture, $"Content-Length: {route.Body.Length}\r\n");
-                sb.Append("Connection: close\r\n\r\n");
-                await stream.WriteAsync(Encoding.ASCII.GetBytes(sb.ToString()));
-                await stream.WriteAsync(route.Body);
-            }
         }
     }
 }

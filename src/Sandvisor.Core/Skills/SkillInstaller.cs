@@ -136,7 +136,7 @@ public static class SkillInstaller
         EmbeddedSkillPackage skill)
     {
         string normalizedTargetDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(targetDirectory));
-        if (!PipeSecurityHelper.TryInspectLocalPathNoReparse(
+        if (!SafeHostFileAccess.TryInspectLocalPathNoReparse(
             normalizedTargetDir,
             out bool exists,
             out bool isDirectory,
@@ -173,7 +173,7 @@ public static class SkillInstaller
         foreach (KeyValuePair<string, string> kvp in manifest.Files)
         {
             string filePath = Path.GetFullPath(Path.Combine(normalizedTargetDir, kvp.Key.Replace('/', Path.DirectorySeparatorChar)));
-            if (!PipeSecurityHelper.TryInspectLocalPathNoReparse(
+            if (!SafeHostFileAccess.TryInspectLocalPathNoReparse(
                 filePath,
                 out bool fileExists,
                 out bool fileIsDir,
@@ -365,7 +365,7 @@ public static class SkillInstaller
     {
         SkillPathSecurity.EnsureNoReparsePointInPathChain(target.TargetDirectory);
 
-        if (!PipeSecurityHelper.TryInspectLocalPathNoReparse(
+        if (!SafeHostFileAccess.TryInspectLocalPathNoReparse(
             target.TargetDirectory,
             out bool exists,
             out bool isDirectory,
@@ -467,7 +467,7 @@ public static class SkillInstaller
     public static SkillInstallManifest? TryReadValidatedManifest(string skillRoot, string? expectedSkillName = null)
     {
         string manifestPath = Path.Combine(skillRoot, ManifestFileName);
-        if (!PipeSecurityHelper.TryInspectLocalPathNoReparse(
+        if (!SafeHostFileAccess.TryInspectLocalPathNoReparse(
             manifestPath,
             out bool exists,
             out bool isDirectory,
@@ -636,7 +636,7 @@ public static class SkillInstaller
 
     private static void TryDeleteDirectoryIfEmptyNoReparse(string directoryPath)
     {
-        if (!PipeSecurityHelper.TryInspectLocalPathNoReparse(
+        if (!SafeHostFileAccess.TryInspectLocalPathNoReparse(
             directoryPath,
             out bool exists,
             out bool isDirectory,

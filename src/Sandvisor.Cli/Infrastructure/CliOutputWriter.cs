@@ -64,6 +64,32 @@ internal sealed class CliOutputWriter
         _env.Stdout.WriteLine(Encoding.UTF8.GetString(buffer.WrittenSpan));
     }
 
+    public int WriteResult<TData>(
+        string command,
+        TData data,
+        JsonTypeInfo<TData> dataTypeInfo,
+        Action writeHuman,
+        Action? writeQuiet = null,
+        IReadOnlyList<string>? warnings = null,
+        int exitCode = CliExitCodes.Success)
+    {
+        if (_globals.IsJson)
+        {
+            WriteJsonSuccess(command, data, dataTypeInfo, warnings);
+            return exitCode;
+        }
+
+        WriteWarnings(warnings);
+        if (_globals.IsQuiet)
+        {
+            writeQuiet?.Invoke();
+            return exitCode;
+        }
+
+        writeHuman();
+        return exitCode;
+    }
+
     public void WriteError(CliErrorPayload error)
     {
         if (_globals.IsJson)
