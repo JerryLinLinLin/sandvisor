@@ -1396,7 +1396,8 @@ internal sealed class GuestCommandExecutor : IAsyncDisposable
                     pid,
                     applicationPath,
                     commandDisplay,
-                    isHeadlessExec: true);
+                    isHeadlessExec: true,
+                    suppressLateAttach: true);
             }
 
             TryInjectApiHooksFailOpen(pid, processHandle, threadHandle);

@@ -18,9 +18,14 @@ extern "C" {
 
 void SvReentrancyInit(void);
 
-// Arms one-shot release of the APC bootstrap shellcode page on the next hook entry
-// by `init_tid` (strictly after `init_tid` has returned out of the stub).
-void SvArmPendingFreeStub(_In_opt_ PVOID stub_base, _In_ uint32_t init_tid);
+// Arms one-shot release of the bootstrap shellcode page on a subsequent hook entry:
+// - Early-Bird APC (`late_boot_thread == NULL`): released on the next hook entry by `init_tid`
+//   (strictly after `init_tid` has returned out of the stub).
+// - Late-Attach (`late_boot_thread != NULL`): takes ownership of a duplicated SYNCHRONIZE handle
+//   to the ephemeral bootstrap thread so any hooked thread can release the stub page once the
+//   bootstrap thread has signaled exit (zero-blocking poll, immune to TID reuse).
+void SvArmPendingFreeStub(_In_opt_ PVOID stub_base, _In_ uint32_t init_tid,
+                          _In_opt_ HANDLE late_boot_thread);
 
 // Attempts to enter a hook scope for the current thread.
 // Returns true and writes the claimed slot index to *out_slot if the thread

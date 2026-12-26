@@ -206,7 +206,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             GetMaxGuestNetworkSequence,
             CountGuestNetworkEventsAfterSequence,
             TryGetCopiedInBaselineFiles,
-            CountUnreportedOfflineFiles);
+            CountUnreportedOfflineFiles,
+            TryGetPersistentWatchlistSeed);
     }
 
     internal TimeSpan IdleDatabaseTimeout
@@ -541,7 +542,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                         session.Name,
                         session.RuntimeVmId,
                         effectiveAgentIdForCursor,
-                        session.OwnerSid),
+                        session.OwnerSid,
+                        session.IsResumingSavedState),
                     out long persistedSequence,
                     ownerSid: session.OwnerSid);
 
@@ -675,7 +677,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                         effectiveBatch,
                         session.RuntimeVmId,
                         Volatile.Read(ref _maxStorageBytes),
-                        session.OwnerSid);
+                        session.OwnerSid,
+                        session.IsResumingSavedState);
                     return true;
                 },
                 out _,
@@ -746,13 +749,19 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         try
         {
             SessionPollCursor cursor = _pollCursors.GetOrAdd(trimmedId, static _ => new SessionPollCursor());
+            bool isResumingSavedState = runningSession?.IsResumingSavedState ?? false;
             long initialGuestSeq = 0;
             if (TryExecuteWithDatabase(
                 trimmedId,
                 effectiveName,
                 createIfMissing: false,
                 preOpenGuard: IsStreamStillActive,
-                db => db.PreparePollCursor(effectiveName, runtimeVmId, runningSession?.LastKnownAgentInstanceId, effectiveOwnerSid),
+                db => db.PreparePollCursor(
+                    effectiveName,
+                    runtimeVmId,
+                    runningSession?.LastKnownAgentInstanceId,
+                    effectiveOwnerSid,
+                    isResumingSavedState),
                 out long restoredSeq,
                 ownerSid: effectiveOwnerSid))
             {
@@ -764,7 +773,13 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 return;
             }
 
+            bool streamBootChanged = cursor.RuntimeVmId != runtimeVmId;
             cursor.RuntimeVmId = runtimeVmId;
+            if (streamBootChanged)
+            {
+                cursor.AgentInstanceId = runningSession?.LastKnownAgentInstanceId?.Trim() ?? string.Empty;
+            }
+
             cursor.LastGuestSequence = initialGuestSeq;
             cursor.LastProcessRevision = null;
             cursor.DbInitializedForBoot = true;
@@ -853,7 +868,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                                     effectiveBatch,
                                     runtimeVmId,
                                     Volatile.Read(ref _maxStorageBytes),
-                                    effectiveOwnerSid);
+                                    effectiveOwnerSid,
+                                    isResumingSavedState);
                                 return db.LastGuestSequence;
                             },
                             out long dbSeq,
@@ -901,6 +917,40 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             && active is not null
             && active.RuntimeVmId == runtimeVmId
             && active.IsTelemetryEnabled;
+    }
+
+    public PersistentTelemetryWatchSeed? TryGetPersistentWatchlistSeed(string sandboxId)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId) || Volatile.Read(ref _disposed) != 0)
+        {
+            return null;
+        }
+
+        string trimmedId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return null;
+        }
+
+        try
+        {
+            if (TryExecuteWithDatabase(
+                trimmedId,
+                fallbackName: null,
+                createIfMissing: false,
+                preOpenGuard: null,
+                static db => db.GetPersistentWatchlistSeed(),
+                out PersistentTelemetryWatchSeed seed))
+            {
+                return seed;
+            }
+        }
+        catch (Exception ex) when (ex is SqliteException or IOException or UnauthorizedAccessException or ObjectDisposedException)
+        {
+            // Best-effort read for persistent sandbox cross-reboot watchlist seeding.
+        }
+
+        return null;
     }
 
     public Dictionary<string, CopiedInBaselineEntry>? TryGetCopiedInBaselineFiles(string sandboxId)
@@ -1616,7 +1666,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         string sandboxName,
         GuestTelemetryBatch batch,
         Guid? runtimeVmId = null,
-        string? ownerSid = null)
+        string? ownerSid = null,
+        bool isResumingSavedState = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sandboxId);
         ArgumentNullException.ThrowIfNull(batch);
@@ -1634,7 +1685,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     batch,
                     runtimeVmId,
                     Volatile.Read(ref _maxStorageBytes),
-                    ownerSid);
+                    ownerSid,
+                    isResumingSavedState);
                 return true;
             },
             out _,

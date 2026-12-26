@@ -152,7 +152,13 @@ public sealed partial class KernelTelemetryCollector
         }
     }
 
-    public void AddWatchedLaunchPaths(IEnumerable<string>? paths)
+    public void AddWatchedLaunchPaths(IEnumerable<string>? paths) =>
+        AddWatchedLaunchPathsCore(paths, resolveFileActivations: true);
+
+    public void AddWatchedPersistentPaths(IEnumerable<string>? paths) =>
+        AddWatchedLaunchPathsCore(paths, resolveFileActivations: false);
+
+    private void AddWatchedLaunchPathsCore(IEnumerable<string>? paths, bool resolveFileActivations)
     {
         if (paths is null || Volatile.Read(ref _disposed) != 0)
         {
@@ -176,7 +182,7 @@ public sealed partial class KernelTelemetryCollector
 
             bool isDirectory = IsDirectoryWatchPath(trimmed, normalized);
             string? resolvedHandlerExe = null;
-            if (!isDirectory)
+            if (resolveFileActivations && !isDirectory)
             {
                 string filePath = normalized.TrimEnd('\\');
                 string extension = Path.GetExtension(filePath);
@@ -227,6 +233,11 @@ public sealed partial class KernelTelemetryCollector
                         _watchedExecutablePaths.Add(filePath);
                     }
 
+                    if (!resolveFileActivations)
+                    {
+                        continue;
+                    }
+
                     string extension = Path.GetExtension(filePath);
                     if (!string.IsNullOrEmpty(extension) && !s_autoWatchExecutableExtensions.Contains(extension))
                     {
@@ -265,6 +276,261 @@ public sealed partial class KernelTelemetryCollector
         }
     }
 
+    public void AddWatchedPersistenceTargets(
+        IEnumerable<string>? serviceNames,
+        IEnumerable<string>? scheduledTaskNames)
+    {
+        if ((serviceNames is null && scheduledTaskNames is null) || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        lock (_stateLock)
+        {
+            if (serviceNames is not null)
+            {
+                foreach (string rawService in serviceNames)
+                {
+                    if (_seededWatchedServiceNames.Count >= MaxSeededPersistenceTargets)
+                    {
+                        break;
+                    }
+
+                    if (string.IsNullOrWhiteSpace(rawService))
+                    {
+                        continue;
+                    }
+
+                    string trimmed = rawService.Trim();
+                    if (trimmed.Length > 0)
+                    {
+                        _ = _seededWatchedServiceNames.Add(trimmed);
+                    }
+                }
+            }
+
+            if (scheduledTaskNames is not null)
+            {
+                foreach (string rawTask in scheduledTaskNames)
+                {
+                    if (_seededWatchedScheduledTaskNames.Count >= MaxSeededPersistenceTargets)
+                    {
+                        break;
+                    }
+
+                    if (string.IsNullOrWhiteSpace(rawTask))
+                    {
+                        continue;
+                    }
+
+                    string normalizedTask = NormalizeScheduledTaskName(rawTask);
+                    if (!string.IsNullOrEmpty(normalizedTask)
+                        && !normalizedTask.StartsWith(@"Microsoft\Windows\", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _ = _seededWatchedScheduledTaskNames.Add(normalizedTask);
+                    }
+                }
+            }
+        }
+    }
+
+    public void RetroactivelyAdoptMatchingBootProcesses()
+    {
+        if (Volatile.Read(ref _disposed) != 0 || !IsTelemetryEnabled)
+        {
+            return;
+        }
+
+        bool trackInteractiveShell = Volatile.Read(ref _trackInteractiveShellChildren) != 0;
+        List<EarlyBootServiceStart>? matchedServices = null;
+        List<EarlyBootScheduledTaskStart>? matchedTasks = null;
+        List<(int Pid, UntrackedProcessSnapshot Snapshot)>? matchedProcesses = null;
+
+        lock (_stateLock)
+        {
+            if (_seededWatchedServiceNames.Count > 0 && _untrackedStartedServices.Count > 0)
+            {
+                for (int i = _untrackedStartedServices.Count - 1; i >= 0; i--)
+                {
+                    EarlyBootServiceStart entry = _untrackedStartedServices[i];
+                    if (Stopwatch.GetElapsedTime(entry.Timestamp) > s_breakawayAttributionWindow)
+                    {
+                        _untrackedStartedServices.RemoveAt(i);
+                        continue;
+                    }
+
+                    if (!_seededWatchedServiceNames.Contains(entry.ServiceName))
+                    {
+                        continue;
+                    }
+
+                    _untrackedStartedServices.RemoveAt(i);
+                    if (entry.ProcessId > 4
+                        && !IsExcludedProcessId(entry.ProcessId)
+                        && !_trackedPids.Contains(entry.ProcessId))
+                    {
+                        matchedServices ??= [];
+                        matchedServices.Add(entry);
+                    }
+                }
+            }
+
+            if (_seededWatchedScheduledTaskNames.Count > 0 && _untrackedStartedTasks.Count > 0)
+            {
+                for (int i = _untrackedStartedTasks.Count - 1; i >= 0; i--)
+                {
+                    EarlyBootScheduledTaskStart entry = _untrackedStartedTasks[i];
+                    if (Stopwatch.GetElapsedTime(entry.Timestamp) > s_breakawayAttributionWindow)
+                    {
+                        _untrackedStartedTasks.RemoveAt(i);
+                        continue;
+                    }
+
+                    if (!_seededWatchedScheduledTaskNames.Contains(entry.NormalizedTaskName))
+                    {
+                        continue;
+                    }
+
+                    _untrackedStartedTasks.RemoveAt(i);
+                    if (entry.ProcessId > 4
+                        && !IsExcludedProcessId(entry.ProcessId)
+                        && !_trackedPids.Contains(entry.ProcessId))
+                    {
+                        matchedTasks ??= [];
+                        matchedTasks.Add(entry);
+                    }
+                }
+            }
+
+            if (_knownUntrackedMetadata.Count > 0
+                && (_watchedExecutablePaths.Count > 0
+                    || _watchedDirectories.Count > 0
+                    || _pendingFileActivations.Count > 0
+                    || trackInteractiveShell))
+            {
+                foreach (KeyValuePair<int, UntrackedProcessSnapshot> pair in _knownUntrackedMetadata)
+                {
+                    int pid = pair.Key;
+                    if (pid <= 4 || IsExcludedProcessId(pid) || _trackedPids.Contains(pid))
+                    {
+                        continue;
+                    }
+
+                    UntrackedProcessSnapshot snap = pair.Value;
+                    _ = _packageByPid.TryGetValue(pid, out string? pkg);
+                    bool matched = MatchesWatchedLaunchTargetLocked(
+                        snap.ImagePath ?? string.Empty,
+                        snap.ImageName,
+                        snap.CommandLine,
+                        pkg);
+
+                    if (!matched
+                        && trackInteractiveShell
+                        && !IsNoisyOrInfraProcess(snap.ImageName)
+                        && snap.ParentProcessId > 4
+                        && _explorerPids.Contains(snap.ParentProcessId))
+                    {
+                        matched = true;
+                    }
+
+                    if (matched)
+                    {
+                        matchedProcesses ??= [];
+                        matchedProcesses.Add((pid, snap));
+                    }
+                }
+            }
+        }
+
+        if (matchedServices is not null)
+        {
+            for (int i = 0; i < matchedServices.Count; i++)
+            {
+                EarlyBootServiceStart svc = matchedServices[i];
+                string exeFileName = !string.IsNullOrWhiteSpace(svc.ImageName)
+                    ? Path.GetFileName(svc.ImageName.Trim().Trim('"'))
+                    : (ResolveProcessName(svc.ProcessId) ?? string.Empty);
+
+                if (IsExcludedInfraProcessName(exeFileName))
+                {
+                    continue;
+                }
+
+                DateTimeOffset? processStart = GuestSystemNative.TryGetProcessCreationTimeUtc(svc.ProcessId);
+                if (processStart.HasValue && processStart.Value > svc.ObservedAtUtc.AddSeconds(1))
+                {
+                    // PID was reused by a newer unrelated process after the early-boot service started.
+                    continue;
+                }
+
+                if (string.Equals(exeFileName, "svchost.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (processStart is null
+                        || (svc.ObservedAtUtc - processStart.Value) > TimeSpan.FromSeconds(5))
+                    {
+                        continue;
+                    }
+                }
+
+                PromotePidToTracked(
+                    svc.ProcessId,
+                    imagePath: string.IsNullOrWhiteSpace(svc.ImageName) ? null : svc.ImageName.Trim().Trim('"'),
+                    commandLine: null,
+                    isTrackedRoot: true,
+                    overrideParentPid: 0,
+                    creatorProcessId: 0,
+                    creationMethod: "PersistenceService");
+            }
+        }
+
+        if (matchedTasks is not null)
+        {
+            for (int i = 0; i < matchedTasks.Count; i++)
+            {
+                EarlyBootScheduledTaskStart task = matchedTasks[i];
+                string taskExeName = !string.IsNullOrWhiteSpace(task.ActionPath)
+                    ? Path.GetFileName(task.ActionPath.Trim().Trim('"'))
+                    : (ResolveProcessName(task.ProcessId) ?? string.Empty);
+                if (IsExcludedInfraProcessName(taskExeName))
+                {
+                    continue;
+                }
+
+                DateTimeOffset? processStart = GuestSystemNative.TryGetProcessCreationTimeUtc(task.ProcessId);
+                if (processStart.HasValue && processStart.Value > task.ObservedAtUtc.AddSeconds(1))
+                {
+                    // PID was reused by a newer unrelated process after the early-boot task started.
+                    continue;
+                }
+
+                PromotePidToTracked(
+                    task.ProcessId,
+                    imagePath: string.IsNullOrWhiteSpace(task.ActionPath) ? null : task.ActionPath.Trim().Trim('"'),
+                    commandLine: null,
+                    isTrackedRoot: true,
+                    overrideParentPid: 0,
+                    creatorProcessId: 0,
+                    creationMethod: "PersistenceScheduledTask");
+            }
+        }
+
+        if (matchedProcesses is not null)
+        {
+            for (int i = 0; i < matchedProcesses.Count; i++)
+            {
+                (int pid, UntrackedProcessSnapshot snap) = matchedProcesses[i];
+                PromotePidToTracked(
+                    pid,
+                    imagePath: snap.ImagePath,
+                    commandLine: snap.CommandLine,
+                    isTrackedRoot: true,
+                    overrideParentPid: snap.ParentProcessId,
+                    creatorProcessId: snap.CreatorProcessId,
+                    creationMethod: snap.CreationMethod);
+            }
+        }
+    }
+
     public bool IsPidTracked(int processId) =>
         processId > 0 && _trackedPidSet.ContainsKey(processId);
 
@@ -291,7 +557,8 @@ public sealed partial class KernelTelemetryCollector
         int pid,
         string? imagePath = null,
         string? commandLine = null,
-        bool isHeadlessExec = false)
+        bool isHeadlessExec = false,
+        bool suppressLateAttach = false)
     {
         PromotePidToTracked(
             pid,
@@ -302,7 +569,28 @@ public sealed partial class KernelTelemetryCollector
             creatorProcessId: 0,
             creationMethod: null,
             packageFullName: null,
-            isHeadlessExec: isHeadlessExec);
+            isHeadlessExec: isHeadlessExec,
+            suppressLateAttach: suppressLateAttach);
+    }
+
+    internal void UnregisterUnstartedSuspendedRoot(int processId)
+    {
+        if (processId <= 4 || IsExcludedProcessId(processId) || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        lock (_stateLock)
+        {
+            if (_activeInstanceKeyByPid.TryGetValue(processId, out ulong activeKey))
+            {
+                RemovePidInstanceTrackingStateLocked(activeKey, processId);
+            }
+            else
+            {
+                RemoveSyntheticPidStateLocked(processId);
+            }
+        }
     }
 
     public void RegisterJobTrackedProcess(int pid, bool isHeadlessExec = false)
@@ -433,7 +721,8 @@ public sealed partial class KernelTelemetryCollector
         int creatorProcessId,
         string? creationMethod,
         string? packageFullName = null,
-        bool isHeadlessExec = false)
+        bool isHeadlessExec = false,
+        bool suppressLateAttach = false)
     {
         if (processId <= 0 || IsExcludedProcessId(processId) || Volatile.Read(ref _disposed) != 0)
         {
@@ -467,9 +756,13 @@ public sealed partial class KernelTelemetryCollector
         string? inspectImageName = null;
         ulong inspectStartKey = 0ul;
         DateTimeOffset inspectTimestamp = DateTimeOffset.UtcNow;
+        bool shouldNotifySelfPromoted = false;
+        ulong notifySelfStartKey = 0ul;
+        List<(int Pid, ulong StartKey)>? promotedAliveDescendants = null;
 
         lock (_stateLock)
         {
+            bool wasAlreadyTracked = _trackedPids.Contains(processId);
             ulong syntheticKey = GetSyntheticInstanceKey(processId);
             bool hasActiveInstance = _activeInstanceKeyByPid.TryGetValue(processId, out ulong existingInstanceKey);
 
@@ -672,6 +965,11 @@ public sealed partial class KernelTelemetryCollector
                 _activeStartKeyByPid[processId] = effectiveStartKey;
                 _ = _recentlyExitedTrackedPids.Remove(processId);
                 _ = _recentlyExitedHeadlessExecPids.Remove(processId);
+                if (!suppressLateAttach && !wasAlreadyTracked && !IsNoisyOrInfraProcess(effectiveImageName))
+                {
+                    shouldNotifySelfPromoted = true;
+                    notifySelfStartKey = effectiveStartKey;
+                }
             }
             else
             {
@@ -704,7 +1002,20 @@ public sealed partial class KernelTelemetryCollector
             }
 
             // Retroactively adopt any children (including already-exited fast children) that ETW delivered first.
-            AdoptRetroactiveDescendantsLocked(processId);
+            AdoptRetroactiveDescendantsLocked(processId, ref promotedAliveDescendants);
+        }
+
+        if (shouldNotifySelfPromoted)
+        {
+            NotifyTrackedProcessPromoted(processId, notifySelfStartKey);
+        }
+
+        if (promotedAliveDescendants is not null)
+        {
+            for (int i = 0; i < promotedAliveDescendants.Count; i++)
+            {
+                NotifyTrackedProcessPromoted(promotedAliveDescendants[i].Pid, promotedAliveDescendants[i].StartKey);
+            }
         }
 
         if (!string.IsNullOrWhiteSpace(inspectCommandLine))
@@ -1070,6 +1381,8 @@ public sealed partial class KernelTelemetryCollector
 
         DateTimeOffset timestamp = startedAtUtc ?? DateTimeOffset.UtcNow;
         long startStamp = Stopwatch.GetTimestamp();
+        bool shouldNotifyPromoted = false;
+        List<(int Pid, ulong StartKey)>? promotedAliveDescendants = null;
 
         lock (_stateLock)
         {
@@ -1297,9 +1610,14 @@ public sealed partial class KernelTelemetryCollector
                 return false;
             }
 
+            bool wasAlreadyTracked = _trackedPids.Contains(processId);
             _trackedPids.Add(processId);
             AddTrackedPid(processId);
             _aliveTrackedPids.Add(processId);
+            if (!wasAlreadyTracked && !isNoisyImage)
+            {
+                shouldNotifyPromoted = true;
+            }
             if ((parentProcessId > 4 && (_headlessExecTrackedPids.Contains(parentProcessId) || _recentlyExitedHeadlessExecPids.Contains(parentProcessId)))
                 || (effectiveCreatorPid > 4 && (_headlessExecTrackedPids.Contains(effectiveCreatorPid) || _recentlyExitedHeadlessExecPids.Contains(effectiveCreatorPid))))
             {
@@ -1369,8 +1687,26 @@ public sealed partial class KernelTelemetryCollector
 
             _processesDirty = true;
             trackedInstanceKey = instanceKey;
-            return true;
+            if (!wasAlreadyTracked)
+            {
+                AdoptRetroactiveDescendantsLocked(processId, ref promotedAliveDescendants);
+            }
         }
+
+        if (shouldNotifyPromoted)
+        {
+            NotifyTrackedProcessPromoted(processId, processStartKey);
+        }
+
+        if (promotedAliveDescendants is not null)
+        {
+            for (int i = 0; i < promotedAliveDescendants.Count; i++)
+            {
+                NotifyTrackedProcessPromoted(promotedAliveDescendants[i].Pid, promotedAliveDescendants[i].StartKey);
+            }
+        }
+
+        return true;
     }
 
     private void HandleRemoteThreadStart(int headerPid, int targetPid)
@@ -1489,7 +1825,7 @@ public sealed partial class KernelTelemetryCollector
         }
     }
 
-    private void HandleServiceStarted(int servicePid, string serviceName, string? imageName)
+    internal void HandleServiceStarted(int servicePid, string serviceName, string? imageName)
     {
         if (servicePid <= 4
             || IsExcludedProcessId(servicePid)
@@ -1500,23 +1836,52 @@ public sealed partial class KernelTelemetryCollector
         }
 
         int clientPid = 0;
+        bool isSeededPersistenceService = false;
         DateTimeOffset? cachedStartTime = null;
         string trimmedService = serviceName.Trim();
 
         lock (_stateLock)
         {
-            if (!_trackedServiceClients.TryGetValue(trimmedService, out ServiceClientAttribution attribution))
+            if (_trackedServiceClients.TryGetValue(trimmedService, out ServiceClientAttribution attribution))
             {
-                return;
+                if (Stopwatch.GetElapsedTime(attribution.Timestamp) > s_breakawayAttributionWindow)
+                {
+                    _ = _trackedServiceClients.Remove(trimmedService);
+                }
+                else
+                {
+                    clientPid = attribution.ClientProcessId;
+                }
             }
 
-            if (Stopwatch.GetElapsedTime(attribution.Timestamp) > s_breakawayAttributionWindow)
+            if (clientPid <= 0)
             {
-                _ = _trackedServiceClients.Remove(trimmedService);
-                return;
-            }
+                if (_seededWatchedServiceNames.Contains(trimmedService))
+                {
+                    isSeededPersistenceService = true;
+                }
+                else
+                {
+                    // Stash early-boot service starts so RetroactivelyAdoptMatchingBootProcesses
+                    // can adopt seeded persistent services if ConfigureTelemetry arrives shortly after boot.
+                    if (_untrackedStartedServices.Count >= MaxEarlyBootBreakawayRecords)
+                    {
+                        _untrackedStartedServices.RemoveAt(0);
+                    }
 
-            clientPid = attribution.ClientProcessId;
+                    ulong observedStartKey = _knownUntrackedMetadata.TryGetValue(servicePid, out UntrackedProcessSnapshot? svcSnap)
+                        ? svcSnap.ProcessStartKey
+                        : 0ul;
+                    _untrackedStartedServices.Add(new EarlyBootServiceStart(
+                        servicePid,
+                        trimmedService,
+                        string.IsNullOrWhiteSpace(imageName) ? null : imageName.Trim().Trim('"'),
+                        Stopwatch.GetTimestamp(),
+                        DateTimeOffset.UtcNow,
+                        observedStartKey));
+                    return;
+                }
+            }
 
             if (_activeInstanceKeyByPid.TryGetValue(servicePid, out ulong instKey)
                 && _processesByInstanceKey.TryGetValue(instKey, out TelemetryProcessRecord? activeRec))
@@ -1548,19 +1913,20 @@ public sealed partial class KernelTelemetryCollector
             return;
         }
 
+        string creationMethod = isSeededPersistenceService ? "PersistenceService" : "Service";
         lock (_stateLock)
         {
-            RecordBreakawayHintLocked(servicePid, clientPid, "Service", commandLine: null);
+            RecordBreakawayHintLocked(servicePid, clientPid, creationMethod, commandLine: null);
         }
 
         PromotePidToTracked(
             servicePid,
             imagePath: string.IsNullOrWhiteSpace(imageName) ? null : imageName.Trim().Trim('"'),
             commandLine: null,
-            isTrackedRoot: false,
+            isTrackedRoot: isSeededPersistenceService,
             overrideParentPid: 0,
             creatorProcessId: clientPid,
-            creationMethod: "Service");
+            creationMethod: creationMethod);
     }
 
     private void RecordScheduledTaskRegisteredOrUpdated(string taskName, int headerPid)
@@ -1601,7 +1967,7 @@ public sealed partial class KernelTelemetryCollector
         }
     }
 
-    private void HandleScheduledTaskProcessStarted(string taskName, string? actionPath, int targetPid)
+    internal void HandleScheduledTaskProcessStarted(string taskName, string? actionPath, int targetPid)
     {
         if (targetPid <= 4
             || IsExcludedProcessId(targetPid)
@@ -1617,26 +1983,54 @@ public sealed partial class KernelTelemetryCollector
             return;
         }
 
-        int creatorPid;
+        int creatorPid = 0;
+        bool isSeededPersistenceTask = false;
         lock (_stateLock)
         {
-            if (!_trackedScheduledTasks.TryGetValue(normalizedTask, out ScheduledTaskAttribution attribution))
+            if (_trackedScheduledTasks.TryGetValue(normalizedTask, out ScheduledTaskAttribution attribution))
             {
+                creatorPid = attribution.CreatorProcessId;
+            }
+            else if (_seededWatchedScheduledTaskNames.Contains(normalizedTask))
+            {
+                isSeededPersistenceTask = true;
+            }
+            else
+            {
+                if (!normalizedTask.StartsWith(@"Microsoft\Windows\", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (_untrackedStartedTasks.Count >= MaxEarlyBootBreakawayRecords)
+                    {
+                        _untrackedStartedTasks.RemoveAt(0);
+                    }
+
+                    ulong observedStartKey = _knownUntrackedMetadata.TryGetValue(targetPid, out UntrackedProcessSnapshot? taskSnap)
+                        ? taskSnap.ProcessStartKey
+                        : 0ul;
+                    _untrackedStartedTasks.Add(new EarlyBootScheduledTaskStart(
+                        targetPid,
+                        normalizedTask,
+                        string.IsNullOrWhiteSpace(actionPath) ? null : actionPath.Trim().Trim('"'),
+                        Stopwatch.GetTimestamp(),
+                        DateTimeOffset.UtcNow,
+                        observedStartKey));
+                }
+
                 return;
             }
 
-            creatorPid = attribution.CreatorProcessId;
-            RecordBreakawayHintLocked(targetPid, creatorPid, "ScheduledTask", commandLine: null);
+            string creationMethod = isSeededPersistenceTask ? "PersistenceScheduledTask" : "ScheduledTask";
+            RecordBreakawayHintLocked(targetPid, creatorPid, creationMethod, commandLine: null);
         }
 
         PromotePidToTracked(
             targetPid,
             imagePath: string.IsNullOrWhiteSpace(actionPath) ? null : actionPath.Trim().Trim('"'),
             commandLine: null,
-            isTrackedRoot: false,
+            isTrackedRoot: isSeededPersistenceTask,
             overrideParentPid: 0,
             creatorProcessId: creatorPid,
-            creationMethod: "ScheduledTask");
+            creationMethod: isSeededPersistenceTask ? "PersistenceScheduledTask" : "ScheduledTask");
     }
 
     private void HandleShellCoreCommand(int headerPid, int targetPid, string command)
@@ -1987,7 +2381,9 @@ public sealed partial class KernelTelemetryCollector
         }
     }
 
-    private void AdoptRetroactiveDescendantsLocked(int seedPid)
+    private void AdoptRetroactiveDescendantsLocked(
+        int seedPid,
+        ref List<(int Pid, ulong StartKey)>? promotedAliveDescendants)
     {
         var pendingParents = new Queue<int>();
         if (seedPid > 0)
@@ -2111,6 +2507,11 @@ public sealed partial class KernelTelemetryCollector
 
                     _activeInstanceKeyByPid[childPid] = childInstKey;
                     _activeStartKeyByPid[childPid] = childStartKey;
+                    if (!IsNoisyOrInfraProcess(childName))
+                    {
+                        promotedAliveDescendants ??= [];
+                        promotedAliveDescendants.Add((childPid, childStartKey));
+                    }
                 }
                 else
                 {

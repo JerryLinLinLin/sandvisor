@@ -89,8 +89,20 @@ static SvPendingPatch g_pending[kSvMaxPendingBatch];
 static uint32_t g_pending_count = 0u;
 static bool g_in_batch = false;
 static volatile uint32_t g_engine_lock = 0u;
+static volatile uint32_t g_late_attach_mode = 0u;
 static ZydisDecoder g_decoder;
 static bool g_decoder_ready = false;
+
+_Use_decl_annotations_ void SvTrampolineSetLateAttachMode(bool late_attach) {
+  SvAtomicStoreU32(&g_late_attach_mode, late_attach ? 1u : 0u);
+}
+
+static LONG PatchMemoryExceptionFilter(_In_ DWORD exception_code) {
+  return (exception_code == EXCEPTION_ACCESS_VIOLATION ||
+          exception_code == EXCEPTION_IN_PAGE_ERROR)
+             ? EXCEPTION_EXECUTE_HANDLER
+             : EXCEPTION_CONTINUE_SEARCH;
+}
 
 static void LockEngine(void) {
   while (SvAtomicCompareExchangeU32(&g_engine_lock, 1u, 0u) != 0u) {
@@ -699,6 +711,14 @@ static NTSTATUS ApplyPatchInWritablePage(_In_ const SvPendingPatch* p) {
   return STATUS_NOT_SUPPORTED;
 }
 
+static NTSTATUS ApplyPatchInWritablePageSafe(_In_ const SvPendingPatch* p) {
+  __try {
+    return ApplyPatchInWritablePage(p);
+  } __except (PatchMemoryExceptionFilter(GetExceptionCode())) {
+    return STATUS_ACCESS_VIOLATION;
+  }
+}
+
 static NTSTATUS ApplyCrossPagePatch(_In_ const SvPendingPatch* p) {
   const uintptr_t page1_va = (uintptr_t)p->patch_addr & ~(uintptr_t)0xFFFu;
   const uintptr_t page2_va = page1_va + 0x1000u;
@@ -729,7 +749,7 @@ static NTSTATUS ApplyCrossPagePatch(_In_ const SvPendingPatch* p) {
     return st;
   }
 
-  st = ApplyPatchInWritablePage(p);
+  st = ApplyPatchInWritablePageSafe(p);
 
   ULONG ignored_prot = 0u;
   prot_base2 = (PVOID)page2_va;
@@ -898,7 +918,7 @@ static NTSTATUS CommitPendingPatchesLocked(void) {
     NTSTATUS run_results[kSvMaxPendingBatch];
     const uint32_t run_len = run_end - cursor;
     for (uint32_t r = 0u; r < run_len; ++r) {
-      run_results[r] = ApplyPatchInWritablePage(&g_pending[order[cursor + r]]);
+      run_results[r] = ApplyPatchInWritablePageSafe(&g_pending[order[cursor + r]]);
     }
 
     ULONG ignored_prot = 0u;
@@ -1269,6 +1289,21 @@ _Use_decl_annotations_ NTSTATUS SvTrampolineInstall(const char* name, void* modu
     }
 
     const uint32_t required_stolen_len = use_hotpatch_new ? 2u : patch_len;
+
+    // Under Late-Attach (NtCreateThreadEx without thread suspension), require the entire
+    // overwritten patch window to fit within a single instruction so peer threads concurrently
+    // executing in already-loaded modules can never resume mid-instruction.
+    if (SvAtomicLoadU32(&g_late_attach_mode) != 0u) {
+      ZydisDecodedInstruction first_insn;
+      const size_t avail = sizeof(prologue) - (size_t)ssn_prefix_len;
+      if (!ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(
+              &g_decoder, NULL, prologue + ssn_prefix_len, avail, &first_insn)) ||
+          first_insn.length < required_stolen_len) {
+        UnlockEngine();
+        return STATUS_NOT_SUPPORTED;
+      }
+    }
+
     const NTSTATUS dec_st = DecodeAndRelocatePrologue(
         prologue, ssn_prefix_len, (uint64_t)(uintptr_t)patch_addr, required_stolen_len, tramp_ptr,
         tramp_cap, &tramp_len, &stolen_len, &has_relocated_call);

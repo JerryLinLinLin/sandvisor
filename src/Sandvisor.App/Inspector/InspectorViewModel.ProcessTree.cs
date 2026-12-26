@@ -369,14 +369,33 @@ public sealed partial class InspectorViewModel
         }
     }
 
+    internal static string GetProcessLocateKey(TelemetryProcessRecord proc)
+    {
+        int bootSeq = Math.Max(1, proc.BootSeq);
+        if (proc.ProcessStartKey != 0)
+        {
+            return string.Create(CultureInfo.InvariantCulture, $"proc:b{bootSeq}:k:{proc.ProcessStartKey}");
+        }
+
+        return string.Create(CultureInfo.InvariantCulture, $"proc:b{bootSeq}:{proc.ProcessId}:{proc.StartedAtUtc.UtcTicks}");
+    }
+
     internal static string GetProcessItemKey(TelemetryProcessRecord proc)
     {
-        return proc.ProcessStartKey != 0
-            ? $"proc:k:{proc.ProcessStartKey.ToString(CultureInfo.InvariantCulture)}"
+        int bootSeq = Math.Max(1, proc.BootSeq);
+        if (proc.ProcessStartKey != 0)
+        {
+            return bootSeq > 1
+                ? $"proc:b{bootSeq.ToString(CultureInfo.InvariantCulture)}:k:{proc.ProcessStartKey.ToString(CultureInfo.InvariantCulture)}"
+                : $"proc:k:{proc.ProcessStartKey.ToString(CultureInfo.InvariantCulture)}";
+        }
+
+        return bootSeq > 1
+            ? $"proc:b{bootSeq.ToString(CultureInfo.InvariantCulture)}:{proc.ProcessId.ToString(CultureInfo.InvariantCulture)}:{proc.StartedAtUtc.UtcTicks.ToString(CultureInfo.InvariantCulture)}"
             : $"proc:{proc.ProcessId.ToString(CultureInfo.InvariantCulture)}:{proc.StartedAtUtc.UtcTicks.ToString(CultureInfo.InvariantCulture)}";
     }
 
-    private readonly record struct ProcessLocateKey(ulong? ProcessStartKey, int? ProcessId, long? StartedAtTicks);
+    private readonly record struct ProcessLocateKey(int? BootSeq, ulong? ProcessStartKey, int? ProcessId, long? StartedAtTicks);
 
     private static ProcessLocateKey? TryParseProcessLocateKey(string? locateKey)
     {
@@ -393,10 +412,27 @@ public sealed partial class InspectorViewModel
             return null;
         }
 
+        int? bootSeq = null;
+        if (payload.Length > 2 && (payload[0] == 'b' || payload[0] == 'B'))
+        {
+            int bootColon = payload.IndexOf(':');
+            if (bootColon > 1
+                && int.TryParse(payload[1..bootColon], NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedBoot)
+                && parsedBoot > 0)
+            {
+                bootSeq = parsedBoot;
+                payload = payload[(bootColon + 1)..];
+                if (payload.IsEmpty)
+                {
+                    return null;
+                }
+            }
+        }
+
         if (payload.StartsWith("k:", StringComparison.OrdinalIgnoreCase)
             && ulong.TryParse(payload[2..], NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong startKey))
         {
-            return new ProcessLocateKey(ProcessStartKey: startKey, ProcessId: null, StartedAtTicks: null);
+            return new ProcessLocateKey(BootSeq: bootSeq, ProcessStartKey: startKey, ProcessId: null, StartedAtTicks: null);
         }
 
         int colonIdx = payload.IndexOf(':');
@@ -404,12 +440,12 @@ public sealed partial class InspectorViewModel
             && int.TryParse(payload[..colonIdx], NumberStyles.Integer, CultureInfo.InvariantCulture, out int pidWithTicks)
             && long.TryParse(payload[(colonIdx + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out long ticks))
         {
-            return new ProcessLocateKey(ProcessStartKey: null, ProcessId: pidWithTicks, StartedAtTicks: ticks);
+            return new ProcessLocateKey(BootSeq: bootSeq, ProcessStartKey: null, ProcessId: pidWithTicks, StartedAtTicks: ticks);
         }
 
         if (int.TryParse(payload, NumberStyles.Integer, CultureInfo.InvariantCulture, out int pid))
         {
-            return new ProcessLocateKey(ProcessStartKey: null, ProcessId: pid, StartedAtTicks: null);
+            return new ProcessLocateKey(BootSeq: bootSeq, ProcessStartKey: null, ProcessId: pid, StartedAtTicks: null);
         }
 
         return null;
@@ -417,6 +453,11 @@ public sealed partial class InspectorViewModel
 
     private static bool MatchesProcessLocateKey(TelemetryProcessRecord process, ProcessLocateKey locateKey)
     {
+        if (locateKey.BootSeq.HasValue && Math.Max(1, process.BootSeq) != locateKey.BootSeq.Value)
+        {
+            return false;
+        }
+
         if (locateKey.ProcessStartKey.HasValue)
         {
             return process.ProcessStartKey == locateKey.ProcessStartKey.Value;
@@ -431,34 +472,37 @@ public sealed partial class InspectorViewModel
         return locateKey.ProcessId.HasValue && process.ProcessId == locateKey.ProcessId.Value;
     }
 
-    private static void BuildProcessLookup(
+    internal static void BuildProcessLookup(
         List<TelemetryProcessRecord> items,
         out Dictionary<string, TelemetryProcessRecord> byKey,
         out Dictionary<string, string?> parentKeyByNodeKey,
         out Dictionary<string, List<string>> childrenByParentKey)
     {
         byKey = new Dictionary<string, TelemetryProcessRecord>(items.Count, StringComparer.Ordinal);
-        Dictionary<ulong, string> keyByStartKey = new(items.Count);
-        Dictionary<int, string> keyByPid = new(items.Count);
-        Dictionary<int, TelemetryProcessRecord> preferredByPid = new(items.Count);
+        Dictionary<(int BootSeq, ulong StartKey), string> keyByStartKey = new(items.Count);
+        Dictionary<(int BootSeq, int Pid), List<(string Key, TelemetryProcessRecord Record)>> candidatesByPid = new(items.Count);
 
         for (int i = 0; i < items.Count; i++)
         {
             TelemetryProcessRecord proc = items[i];
+            int bootSeq = Math.Max(1, proc.BootSeq);
             string key = GetProcessItemKey(proc);
             byKey[key] = proc;
             if (proc.ProcessStartKey != 0)
             {
-                keyByStartKey[proc.ProcessStartKey] = key;
+                keyByStartKey[(bootSeq, proc.ProcessStartKey)] = key;
             }
 
-            if (proc.ProcessId > 0
-                && (!preferredByPid.TryGetValue(proc.ProcessId, out TelemetryProcessRecord? existing)
-                    || (proc.IsAlive && !existing.IsAlive)
-                    || (proc.IsAlive == existing.IsAlive && proc.StartedAtUtc >= existing.StartedAtUtc)))
+            if (proc.ProcessId > 0)
             {
-                preferredByPid[proc.ProcessId] = proc;
-                keyByPid[proc.ProcessId] = key;
+                var pidSlot = (bootSeq, proc.ProcessId);
+                if (!candidatesByPid.TryGetValue(pidSlot, out List<(string Key, TelemetryProcessRecord Record)>? pidList))
+                {
+                    pidList = [];
+                    candidatesByPid[pidSlot] = pidList;
+                }
+
+                pidList.Add((key, proc));
             }
         }
 
@@ -468,20 +512,21 @@ public sealed partial class InspectorViewModel
         for (int i = 0; i < items.Count; i++)
         {
             TelemetryProcessRecord proc = items[i];
+            int bootSeq = Math.Max(1, proc.BootSeq);
             string key = GetProcessItemKey(proc);
             string? parentKey = null;
 
             if (proc.ParentProcessStartKey != 0
                 && proc.ParentProcessStartKey != proc.ProcessStartKey
-                && keyByStartKey.TryGetValue(proc.ParentProcessStartKey, out string? pskParent))
+                && keyByStartKey.TryGetValue((bootSeq, proc.ParentProcessStartKey), out string? pskParent))
             {
                 parentKey = pskParent;
             }
             else if (proc.ParentProcessId > 0
                 && proc.ParentProcessId != proc.ProcessId
-                && keyByPid.TryGetValue(proc.ParentProcessId, out string? pidParent))
+                && candidatesByPid.TryGetValue((bootSeq, proc.ParentProcessId), out List<(string Key, TelemetryProcessRecord Record)>? pidCandidates))
             {
-                parentKey = pidParent;
+                parentKey = SelectBestSameBootParentKey(pidCandidates, key, proc.StartedAtUtc);
             }
 
             if (string.Equals(parentKey, key, StringComparison.Ordinal))
@@ -501,6 +546,44 @@ public sealed partial class InspectorViewModel
                 kids.Add(key);
             }
         }
+    }
+
+    private static string? SelectBestSameBootParentKey(
+        List<(string Key, TelemetryProcessRecord Record)> candidates,
+        string childKey,
+        DateTimeOffset childStartedAtUtc)
+    {
+        string? bestLiveAtSpawn = null;
+        DateTimeOffset bestLiveStart = DateTimeOffset.MinValue;
+        string? bestEarlierAny = null;
+        DateTimeOffset bestEarlierStart = DateTimeOffset.MinValue;
+
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            (string candidateKey, TelemetryProcessRecord candidate) = candidates[i];
+            if (string.Equals(candidateKey, childKey, StringComparison.Ordinal)
+                || candidate.StartedAtUtc > childStartedAtUtc)
+            {
+                continue;
+            }
+
+            if (candidate.StartedAtUtc >= bestEarlierStart)
+            {
+                bestEarlierStart = candidate.StartedAtUtc;
+                bestEarlierAny = candidateKey;
+            }
+
+            bool aliveAtSpawn = candidate.IsAlive
+                || !candidate.ExitedAtUtc.HasValue
+                || candidate.ExitedAtUtc.Value >= childStartedAtUtc;
+            if (aliveAtSpawn && candidate.StartedAtUtc >= bestLiveStart)
+            {
+                bestLiveStart = candidate.StartedAtUtc;
+                bestLiveAtSpawn = candidateKey;
+            }
+        }
+
+        return bestLiveAtSpawn ?? bestEarlierAny;
     }
 
     private void NotifyProcessTreeControlsChanged()

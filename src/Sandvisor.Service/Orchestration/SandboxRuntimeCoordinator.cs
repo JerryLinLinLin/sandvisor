@@ -299,6 +299,7 @@ internal sealed partial class SandboxRuntimeCoordinator
     private Func<string, long, long>? _countGuestNetworkEventsAfterSequence;
     private Func<string, Dictionary<string, CopiedInBaselineEntry>?>? _tryGetCopiedInBaselineFiles;
     private Func<string, IReadOnlyList<TelemetryFileEvent>, int>? _countUnreportedOfflineFiles;
+    private Func<string, PersistentTelemetryWatchSeed?>? _tryGetPersistentWatchlistSeed;
     private Action<string>? _onSandboxTelemetryCleanup;
     private Action<string>? _onSandboxStopped;
     private Action<string, string?>? _onAgentRestarted;
@@ -436,7 +437,8 @@ internal sealed partial class SandboxRuntimeCoordinator
         Func<string, long> getMaxGuestNetworkSequence,
         Func<string, long, long> countGuestNetworkEventsAfterSequence,
         Func<string, Dictionary<string, CopiedInBaselineEntry>?> tryGetCopiedInBaselineFiles,
-        Func<string, IReadOnlyList<TelemetryFileEvent>, int> countUnreportedOfflineFiles)
+        Func<string, IReadOnlyList<TelemetryFileEvent>, int> countUnreportedOfflineFiles,
+        Func<string, PersistentTelemetryWatchSeed?>? tryGetPersistentWatchlistSeed = null)
     {
         ArgumentNullException.ThrowIfNull(getMaxGuestNetworkSequence);
         ArgumentNullException.ThrowIfNull(countGuestNetworkEventsAfterSequence);
@@ -446,6 +448,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         _countGuestNetworkEventsAfterSequence = countGuestNetworkEventsAfterSequence;
         _tryGetCopiedInBaselineFiles = tryGetCopiedInBaselineFiles;
         _countUnreportedOfflineFiles = countUnreportedOfflineFiles;
+        _tryGetPersistentWatchlistSeed = tryGetPersistentWatchlistSeed;
     }
 
     internal void AttachTelemetryCleanup(Action<string> cleanupSandboxTelemetry)
@@ -5327,7 +5330,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                 && initialTelemetryEnabled
                 && (profile.EnableApiHooking ?? fallbackApiHooking);
             bool trackInteractiveShellChildren = !isTemplateMaintenance
-                && ShouldTrackInteractiveShellChildren(targetPaths, launchDescriptor);
+                && (profile.LifecycleMode == LifecycleMode.Persistent
+                    || ShouldTrackInteractiveShellChildren(targetPaths, launchDescriptor));
             List<string>? watchPaths = isTemplateMaintenance
                 ? null
                 : BuildWatchLaunchPaths(
@@ -5341,6 +5345,31 @@ internal sealed partial class SandboxRuntimeCoordinator
             string? hookStagingDirectory = string.IsNullOrWhiteSpace(profile.HookStagingDirectory)
                 ? null
                 : profile.HookStagingDirectory.Trim();
+
+            IReadOnlyList<string>? watchPersistentPaths = null;
+            IReadOnlyList<string>? watchServiceNames = null;
+            IReadOnlyList<string>? watchScheduledTaskNames = null;
+            if (!isTemplateMaintenance && profile.LifecycleMode == LifecycleMode.Persistent)
+            {
+                PersistentTelemetryWatchSeed? seed = _tryGetPersistentWatchlistSeed?.Invoke(profile.Id);
+                if (seed is not null)
+                {
+                    if (seed.WatchLaunchPaths.Count > 0)
+                    {
+                        watchPersistentPaths = seed.WatchLaunchPaths;
+                    }
+
+                    if (seed.WatchServiceNames.Count > 0)
+                    {
+                        watchServiceNames = seed.WatchServiceNames;
+                    }
+
+                    if (seed.WatchScheduledTaskNames.Count > 0)
+                    {
+                        watchScheduledTaskNames = seed.WatchScheduledTaskNames;
+                    }
+                }
+            }
             if (initialApiHookingEnabled)
             {
                 if (!guestAgentUpToDate)
@@ -5376,6 +5405,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                 watchLaunchPaths: watchPaths is { Count: > 0 } ? watchPaths : null,
                 debugLoggingEnabled: IsDebugLoggingEnabled,
                 enableApiHooking: initialApiHookingEnabled,
+                watchServiceNames: watchServiceNames,
+                watchScheduledTaskNames: watchScheduledTaskNames,
+                watchPersistentPaths: watchPersistentPaths,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             // Enforce guest-side native Windows 11 SCClipLevel policy for HostToGuestOnly clipboard isolation.
@@ -5594,7 +5626,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                 launchTargetPath: sessionLaunchTargetPath,
                 launchTargetIsDirectory: sessionLaunchTargetIsDirectory,
                 initialApiHookingEnabled: initialApiHookingEnabled,
-                supportsTelemetryStream: supportsTelemetryStream);
+                supportsTelemetryStream: supportsTelemetryStream,
+                isResumingSavedState: restoringSavedState);
 
             session.LastKnownAgentInstanceId = initialAgentInstanceId;
             session.TrackInteractiveShellChildren = trackInteractiveShellChildren;
@@ -5618,6 +5651,13 @@ internal sealed partial class SandboxRuntimeCoordinator
             if (watchPaths is { Count: > 0 })
             {
                 session.RecordWatchLaunchPaths(watchPaths);
+            }
+
+            if (watchServiceNames is { Count: > 0 }
+                || watchScheduledTaskNames is { Count: > 0 }
+                || watchPersistentPaths is { Count: > 0 })
+            {
+                session.RecordWatchPersistenceTargets(watchServiceNames, watchScheduledTaskNames, watchPersistentPaths);
             }
 
             if (!_runningSessions.TryAdd(profile.Id, session))
@@ -8651,6 +8691,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                 }
 
                 IReadOnlyList<string> watchPaths = session.GetWatchLaunchPathsSnapshot();
+                IReadOnlyList<string> watchPersistentPaths = session.GetWatchPersistentPathsSnapshot();
+                IReadOnlyList<string> watchServiceNames = session.GetWatchServiceNamesSnapshot();
+                IReadOnlyList<string> watchScheduledTaskNames = session.GetWatchScheduledTaskNamesSnapshot();
                 _ = await _guestControlClient.ConfigureTelemetryAsync(
                     session.RuntimeVmId,
                     telemetryEnabled: session.IsTelemetryEnabled,
@@ -8658,6 +8701,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                     watchLaunchPaths: watchPaths.Count > 0 ? watchPaths : null,
                     debugLoggingEnabled: IsDebugLoggingEnabled,
                     enableApiHooking: effectiveApiHooking,
+                    watchServiceNames: watchServiceNames.Count > 0 ? watchServiceNames : null,
+                    watchScheduledTaskNames: watchScheduledTaskNames.Count > 0 ? watchScheduledTaskNames : null,
+                    watchPersistentPaths: watchPersistentPaths.Count > 0 ? watchPersistentPaths : null,
                     cancellationToken: cancellationToken).ConfigureAwait(false);
             }
 

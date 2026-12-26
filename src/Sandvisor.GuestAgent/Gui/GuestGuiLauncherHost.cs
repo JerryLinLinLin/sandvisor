@@ -68,7 +68,8 @@ internal static class GuestGuiLauncherHost
                             attachedWhileSuspended = TryNotifyRailTrackerAttachPidSync(
                                 options.RailTrackerPipeName,
                                 pid,
-                                resolvedTarget);
+                                resolvedTarget,
+                                processIsSuspended: true);
                         }
                         : null,
                     spoofExplorerParent: !options.Elevated,
@@ -84,6 +85,7 @@ internal static class GuestGuiLauncherHost
                         options.RailTrackerPipeName,
                         launchedPid,
                         resolvedTarget,
+                        processIsSuspended: false,
                         cancellationToken).ConfigureAwait(false);
                 }
 
@@ -145,12 +147,18 @@ internal static class GuestGuiLauncherHost
     private static bool TryNotifyRailTrackerAttachPidSync(
         string pipeName,
         int launchedPid,
-        string targetPath)
+        string targetPath,
+        bool processIsSuspended)
     {
         try
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1500));
-            return TryNotifyRailTrackerAttachPidAsync(pipeName, launchedPid, targetPath, cts.Token)
+            return TryNotifyRailTrackerAttachPidAsync(
+                    pipeName,
+                    launchedPid,
+                    targetPath,
+                    processIsSuspended,
+                    cts.Token)
                 .GetAwaiter()
                 .GetResult();
         }
@@ -164,6 +172,7 @@ internal static class GuestGuiLauncherHost
         string pipeName,
         int launchedPid,
         string targetPath,
+        bool processIsSuspended,
         CancellationToken cancellationToken)
     {
         try
@@ -183,7 +192,8 @@ internal static class GuestGuiLauncherHost
                     ProcessId: launchedPid,
                     ActiveProcessCount: 1,
                     GracePeriodSeconds: 30,
-                    TargetPath: targetPath),
+                    TargetPath: targetPath,
+                    ProcessIsSuspended: processIsSuspended),
                 RailTrackerJsonContext.Default.RailTrackerMessage,
                 cancellationToken).ConfigureAwait(false);
             RailTrackerAck? ack = await IpcFraming.ReceiveAsync(

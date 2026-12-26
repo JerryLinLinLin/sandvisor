@@ -2629,7 +2629,11 @@ public sealed class GuestControlServer : IAsyncDisposable
                 }
                 else if (ShouldTrackRailProcessAsRoot(targetPath, pid))
                 {
-                    _telemetryCollector.RegisterTrackedRootProcess(pid, telemetryImagePath, telemetryCommandLine);
+                    _telemetryCollector.RegisterTrackedRootProcess(
+                        pid,
+                        telemetryImagePath,
+                        telemetryCommandLine,
+                        suppressLateAttach: true);
                 }
             }
             : (isExplorerOrDirTarget ? pid => _telemetryCollector.RegisterExplorerProcess(pid) : null);
@@ -3004,6 +3008,18 @@ public sealed class GuestControlServer : IAsyncDisposable
             _telemetryCollector.AddWatchedLaunchPaths(request.WatchLaunchPaths);
         }
 
+        if (request.WatchPersistentPaths is { Count: > 0 })
+        {
+            _telemetryCollector.AddWatchedPersistentPaths(request.WatchPersistentPaths);
+        }
+
+        if (request.WatchServiceNames is { Count: > 0 } || request.WatchScheduledTaskNames is { Count: > 0 })
+        {
+            _telemetryCollector.AddWatchedPersistenceTargets(
+                request.WatchServiceNames,
+                request.WatchScheduledTaskNames);
+        }
+
         if (request.TrackInteractiveShellChildren.HasValue)
         {
             _telemetryCollector.SetTrackInteractiveShellChildren(request.TrackInteractiveShellChildren.Value);
@@ -3017,6 +3033,15 @@ public sealed class GuestControlServer : IAsyncDisposable
         if (request.EnableApiHooking.HasValue)
         {
             _apiHookManager.SetEnabled(request.EnableApiHooking.Value);
+        }
+
+        bool hasPersistenceSeeds = request.WatchPersistentPaths is { Count: > 0 }
+            || request.WatchServiceNames is { Count: > 0 }
+            || request.WatchScheduledTaskNames is { Count: > 0 };
+        if (_telemetryCollector.IsTelemetryEnabled
+            && (request.TelemetryEnabled == true || hasPersistenceSeeds))
+        {
+            _telemetryCollector.RetroactivelyAdoptMatchingBootProcesses();
         }
 
         if (request.DebugLoggingEnabled is bool debugLoggingEnabled)
@@ -4936,7 +4961,8 @@ public sealed class GuestControlServer : IAsyncDisposable
                 caller,
                 sessionId,
                 gracePeriod,
-                message.TargetPath);
+                message.TargetPath,
+                message.ProcessIsSuspended);
             if (attachAck.Success)
             {
                 lock (_processLock)
@@ -4998,10 +5024,14 @@ public sealed class GuestControlServer : IAsyncDisposable
                                 rawArguments: null,
                                 out string? rootImagePath,
                                 out string? rootCommandLine);
+                            bool isRegisterSuspended = action.Equals(
+                                RailTrackerActions.RegisterSuspended,
+                                StringComparison.OrdinalIgnoreCase);
                             _telemetryCollector.RegisterTrackedRootProcess(
                                 message.ProcessId,
                                 rootImagePath,
-                                rootCommandLine);
+                                rootCommandLine,
+                                suppressLateAttach: isRegisterSuspended);
                         }
 
                         if (action.Equals(RailTrackerActions.RegisterSuspended, StringComparison.OrdinalIgnoreCase))
@@ -5122,7 +5152,8 @@ public sealed class GuestControlServer : IAsyncDisposable
         CallerIdentityInfo caller,
         string sessionId,
         TimeSpan gracePeriod,
-        string? targetPath)
+        string? targetPath,
+        bool processIsSuspended = false)
     {
         if (processId <= 4 || processId == Environment.ProcessId)
         {
@@ -5169,6 +5200,7 @@ public sealed class GuestControlServer : IAsyncDisposable
         ProcessTreeJobTracker? retiredTracker = null;
         CancellationTokenSource? previousMonitorCts = null;
         CancellationTokenSource? previousGraceCts = null;
+        bool shouldInjectSuspended = false;
         int totalActive;
         int session0Active;
 
@@ -5185,17 +5217,59 @@ public sealed class GuestControlServer : IAsyncDisposable
                 _jobTracker ??= CreateAndWireJobTrackerLocked();
                 ProcessTreeJobTracker tracker = _jobTracker;
 
-                try
+                // When the target is still suspended for Early-Bird injection, register it with
+                // suppressLateAttach BEFORE AssignProcess so the Job Object's JOB_OBJECT_MSG_NEW_PROCESS
+                // callback does not race and enqueue the suspended PID for Late-Attach.
+                bool registeredSuspendedRoot = false;
+                bool wasTrackedBeforeAttach = _telemetryCollector.IsPidTracked(processId);
+                if (processIsSuspended && processId != Environment.ProcessId)
                 {
-                    tracker.AssignProcess(processId);
-                }
-                catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorAccessDenied
-                    && TryEnablePrivilege(SeDebugPrivilegeName))
-                {
-                    tracker.AssignProcess(processId);
+                    if (IsExplorerOrDirectoryTarget(targetPath, processId))
+                    {
+                        _telemetryCollector.RegisterExplorerProcess(processId);
+                        registeredSuspendedRoot = true;
+                    }
+                    else if (ShouldTrackRailProcessAsRoot(targetPath, processId))
+                    {
+                        ResolveTelemetryLaunchMetadata(
+                            explicitExecutablePath: null,
+                            targetPath,
+                            rawArguments: null,
+                            out string? rootImagePath,
+                            out string? rootCommandLine);
+                        _telemetryCollector.RegisterTrackedRootProcess(
+                            processId,
+                            rootImagePath,
+                            rootCommandLine,
+                            suppressLateAttach: true);
+                        shouldInjectSuspended = true;
+                        registeredSuspendedRoot = true;
+                    }
                 }
 
-                if (processId != Environment.ProcessId)
+                try
+                {
+                    try
+                    {
+                        tracker.AssignProcess(processId);
+                    }
+                    catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorAccessDenied
+                        && TryEnablePrivilege(SeDebugPrivilegeName))
+                    {
+                        tracker.AssignProcess(processId);
+                    }
+                }
+                catch (Exception ex) when (ex is Win32Exception or ObjectDisposedException)
+                {
+                    if (registeredSuspendedRoot && shouldInjectSuspended && !wasTrackedBeforeAttach)
+                    {
+                        _telemetryCollector.UnregisterUnstartedSuspendedRoot(processId);
+                    }
+
+                    throw;
+                }
+
+                if (!registeredSuspendedRoot && processId != Environment.ProcessId)
                 {
                     if (IsExplorerOrDirectoryTarget(targetPath, processId))
                     {
@@ -5209,7 +5283,11 @@ public sealed class GuestControlServer : IAsyncDisposable
                             rawArguments: null,
                             out string? rootImagePath,
                             out string? rootCommandLine);
-                        _telemetryCollector.RegisterTrackedRootProcess(processId, rootImagePath, rootCommandLine);
+                        _telemetryCollector.RegisterTrackedRootProcess(
+                            processId,
+                            rootImagePath,
+                            rootCommandLine,
+                            suppressLateAttach: false);
                     }
                 }
 
@@ -5242,6 +5320,11 @@ public sealed class GuestControlServer : IAsyncDisposable
                 retiredTracker.ProcessAdded -= OnJobTrackerProcessAdded;
                 retiredTracker.Dispose();
             }
+        }
+
+        if (shouldInjectSuspended)
+        {
+            _ = _apiHookManager.TryInjectSuspendedProcessByPid(processId);
         }
 
         if (_logger is not null)

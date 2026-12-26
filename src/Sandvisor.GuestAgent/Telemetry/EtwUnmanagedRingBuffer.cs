@@ -53,10 +53,12 @@ internal sealed unsafe class EtwUnmanagedRingBuffer : IDisposable
 
     // Producer-owned cursors isolated on their own 64-byte cache lines to eliminate false sharing.
     private CacheLinePaddedLong _writePos;
+    private CacheLinePaddedLong _cachedReadPos;
     private CacheLinePaddedLong _droppedCount;
 
-    // Consumer-owned cursor isolated on its own 64-byte cache line.
+    // Consumer-owned cursors isolated on their own 64-byte cache lines.
     private CacheLinePaddedLong _readPos;
+    private CacheLinePaddedLong _cachedWritePos;
 
     static EtwUnmanagedRingBuffer()
     {
@@ -141,39 +143,43 @@ internal sealed unsafe class EtwUnmanagedRingBuffer : IDisposable
         int alignedPayloadLen = (payloadLen + 7) & ~7;
         int recordSize = EtwRingRecordHeader.ExpectedByteSize + alignedPayloadLen;
 
-        long writePos = Volatile.Read(ref _writePos.Value);
-        long readPos = Volatile.Read(ref _readPos.Value);
-        long freeBytes = _capacity - (writePos - readPos);
-
+        long writePos = _writePos.Value;
         int writeIndex = (int)(writePos & _mask);
         int tailSpace = _capacity - writeIndex;
 
         int destOffset;
         long totalAdvance;
-        if (tailSpace >= recordSize)
+        bool needsWrap = tailSpace < recordSize;
+        if (!needsWrap)
         {
-            if (freeBytes < recordSize)
-            {
-                _ = Interlocked.Increment(ref _droppedCount.Value);
-                return false;
-            }
-
             destOffset = writeIndex;
             totalAdvance = recordSize;
         }
         else
         {
-            long required = tailSpace + (long)recordSize;
-            if (freeBytes < required)
+            destOffset = 0;
+            totalAdvance = tailSpace + (long)recordSize;
+        }
+
+        // Fast-path check against producer-local shadow of _readPos to avoid cross-core cache-line
+        // bouncing; refresh authoritative _readPos only when shadow indicates insufficient space.
+        long freeBytes = _capacity - (writePos - _cachedReadPos.Value);
+        if (freeBytes < totalAdvance)
+        {
+            long freshReadPos = Volatile.Read(ref _readPos.Value);
+            _cachedReadPos.Value = freshReadPos;
+            freeBytes = _capacity - (writePos - freshReadPos);
+            if (freeBytes < totalAdvance)
             {
                 _ = Interlocked.Increment(ref _droppedCount.Value);
                 return false;
             }
+        }
 
+        if (needsWrap)
+        {
             // Write wrap sentinel at the tail slot (guaranteed >= 8 bytes because all records are 8-byte aligned).
             *(uint*)(buffer + writeIndex) = EtwRingRecordHeader.WrapSentinel;
-            destOffset = 0;
-            totalAdvance = required;
         }
 
         EtwRingRecordHeader* headerPtr = (EtwRingRecordHeader*)(buffer + destOffset);
@@ -223,14 +229,19 @@ internal sealed unsafe class EtwUnmanagedRingBuffer : IDisposable
             return false;
         }
 
-        long readPos = Volatile.Read(ref _readPos.Value);
-        long writePos = Volatile.Read(ref _writePos.Value);
+        long readPos = _readPos.Value;
+        long writePos = _cachedWritePos.Value;
         if (readPos == writePos)
         {
-            header = default;
-            payload = ReadOnlySpan<byte>.Empty;
-            advanceBytes = 0;
-            return false;
+            writePos = Volatile.Read(ref _writePos.Value);
+            _cachedWritePos.Value = writePos;
+            if (readPos == writePos)
+            {
+                header = default;
+                payload = ReadOnlySpan<byte>.Empty;
+                advanceBytes = 0;
+                return false;
+            }
         }
 
         int readIndex = (int)(readPos & _mask);
@@ -242,11 +253,16 @@ internal sealed unsafe class EtwUnmanagedRingBuffer : IDisposable
             readPos += skippedWrap;
             if (readPos >= writePos)
             {
-                Volatile.Write(ref _readPos.Value, readPos);
-                header = default;
-                payload = ReadOnlySpan<byte>.Empty;
-                advanceBytes = 0;
-                return false;
+                writePos = Volatile.Read(ref _writePos.Value);
+                _cachedWritePos.Value = writePos;
+                if (readPos >= writePos)
+                {
+                    Volatile.Write(ref _readPos.Value, readPos);
+                    header = default;
+                    payload = ReadOnlySpan<byte>.Empty;
+                    advanceBytes = 0;
+                    return false;
+                }
             }
 
             readIndex = 0;
@@ -279,7 +295,7 @@ internal sealed unsafe class EtwUnmanagedRingBuffer : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Advance(int advanceBytes)
     {
-        Volatile.Write(ref _readPos.Value, Volatile.Read(ref _readPos.Value) + advanceBytes);
+        Volatile.Write(ref _readPos.Value, _readPos.Value + advanceBytes);
     }
 
     /// <summary>
@@ -289,7 +305,9 @@ internal sealed unsafe class EtwUnmanagedRingBuffer : IDisposable
     public void Reset()
     {
         Volatile.Write(ref _writePos.Value, 0L);
+        Volatile.Write(ref _cachedReadPos.Value, 0L);
         Volatile.Write(ref _readPos.Value, 0L);
+        Volatile.Write(ref _cachedWritePos.Value, 0L);
         Volatile.Write(ref _droppedCount.Value, 0L);
     }
 

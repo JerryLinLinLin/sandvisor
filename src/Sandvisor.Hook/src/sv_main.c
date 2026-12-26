@@ -81,6 +81,7 @@ NTSTATUS NTAPI SvHookInit(_Inout_ SvBootstrapBlock* block) {
 
   PVOID const saved_stub_base = (PVOID)(uintptr_t)block->self_stub_base;
   const bool should_free_block = (saved_stub_base != NULL && (((uintptr_t)block & 0xFFFu) == 0u));
+  const bool is_late_attach = (block->init_flags & kSvBootstrapFlagLateAttach) != 0u;
 
   SvReentrancyInit();
 
@@ -108,6 +109,9 @@ NTSTATUS NTAPI SvHookInit(_Inout_ SvBootstrapBlock* block) {
   // while inline detours are active.
   PinSelfModuleOutsideLoaderLock();
 
+  SvTrampolineSetLateAttachMode(is_late_attach);
+  SvSyscallIcSetLateAttachMode(is_late_attach);
+
   status = SvTrampolineEngineInit();
   if (!NT_SUCCESS(status)) {
     if (should_free_block) {
@@ -116,14 +120,32 @@ NTSTATUS NTAPI SvHookInit(_Inout_ SvBootstrapBlock* block) {
       (void)NtFreeVirtualMemory(SV_NT_CURRENT_PROCESS, &blk, &zero_sz, MEM_RELEASE);
     }
     SvRingSetInitResult(status, 0u);
-    SvArmPendingFreeStub(saved_stub_base, SvGetCurrentThreadId());
+    SvArmPendingFreeStub(saved_stub_base, SvGetCurrentThreadId(), NULL);
     return status;
+  }
+
+  // Under Late-Attach, duplicate a SYNCHRONIZE handle to this ephemeral bootstrap thread BEFORE
+  // installing hooks so SvReentrancyEnter can safely release the bootstrap stub page from any
+  // hooked thread once this thread has exited.
+  HANDLE late_boot_thread = NULL;
+  if (is_late_attach && saved_stub_base != NULL) {
+    if (!NT_SUCCESS(NtDuplicateObject(SV_NT_CURRENT_PROCESS, SV_NT_CURRENT_THREAD,
+                                      SV_NT_CURRENT_PROCESS, &late_boot_thread, SYNCHRONIZE, 0u,
+                                      0u))) {
+      late_boot_thread = NULL;
+    }
   }
 
   uint32_t installed_count = 0u;
   status = SvHooksInstallAll(&installed_count);
   if (NT_SUCCESS(status)) {
     (void)SvSyscallIcInit();
+  }
+  if (!NT_SUCCESS(status) || installed_count == 0u) {
+    if (late_boot_thread != NULL) {
+      (void)NtClose(late_boot_thread);
+      late_boot_thread = NULL;
+    }
   }
   SvRingSetInitResult(status, installed_count);
 
@@ -145,6 +167,6 @@ NTSTATUS NTAPI SvHookInit(_Inout_ SvBootstrapBlock* block) {
                                    arch_and_hooks, tlv.buf, tlv.len, NULL, 0u);
   }
 
-  SvArmPendingFreeStub(saved_stub_base, SvGetCurrentThreadId());
+  SvArmPendingFreeStub(saved_stub_base, SvGetCurrentThreadId(), late_boot_thread);
   return status;
 }

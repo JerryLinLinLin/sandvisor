@@ -169,8 +169,11 @@ public sealed partial class KernelTelemetryCollector
     private string _agentServiceName = SandvisorConstants.GuestAgentServiceName;
     private string _railTrackerPipeName = SandvisorConstants.GuestRailTrackerPipeName;
     private string? _agentDirectory;
+    private string? _agentDirectoryTail;
     private string? _guestVpnDirectory;
+    private string? _guestVpnDirectoryTail;
     private string? _winFspInstallDirectory;
+    private string? _winFspInstallDirectoryTail;
 
     private Thread? _correlatorThread;
     private int _correlatorStopRequested;
@@ -228,30 +231,50 @@ public sealed partial class KernelTelemetryCollector
 
         if (!string.IsNullOrWhiteSpace(agentDirectory))
         {
-            string normalizedAgentDir = NormalizeWatchPath(agentDirectory).TrimEnd('\\');
-            if (normalizedAgentDir.Length > 3)
-            {
-                Volatile.Write(ref _agentDirectory, normalizedAgentDir);
-            }
+            SetAgentDirectory(agentDirectory);
         }
 
         if (!string.IsNullOrWhiteSpace(guestVpnDirectory))
         {
-            string normalizedVpnDir = NormalizeWatchPath(guestVpnDirectory).TrimEnd('\\');
-            if (normalizedVpnDir.Length > 3)
-            {
-                Volatile.Write(ref _guestVpnDirectory, normalizedVpnDir);
-            }
+            SetMonitoredDirectory(guestVpnDirectory, ref _guestVpnDirectory, ref _guestVpnDirectoryTail);
         }
 
         if (!string.IsNullOrWhiteSpace(winFspInstallDirectory))
         {
-            string normalizedWinFspDir = NormalizeWatchPath(winFspInstallDirectory).TrimEnd('\\');
-            if (normalizedWinFspDir.Length > 3)
-            {
-                Volatile.Write(ref _winFspInstallDirectory, normalizedWinFspDir);
-            }
+            SetMonitoredDirectory(winFspInstallDirectory, ref _winFspInstallDirectory, ref _winFspInstallDirectoryTail);
         }
+    }
+
+    private void SetAgentDirectory(string rawDirectory) =>
+        SetMonitoredDirectory(rawDirectory, ref _agentDirectory, ref _agentDirectoryTail);
+
+    private static void SetMonitoredDirectory(string rawDirectory, ref string? targetDir, ref string? targetTail)
+    {
+        string normalized = NormalizeWatchPath(rawDirectory).TrimEnd('\\');
+        if (normalized.Length <= 3)
+        {
+            return;
+        }
+
+        string? tail = normalized.Length > 2 && normalized[1] == ':'
+            ? normalized[2..]
+            : normalized;
+        Volatile.Write(ref targetTail, string.IsNullOrEmpty(tail) ? null : tail);
+        Volatile.Write(ref targetDir, normalized);
+    }
+
+    private static bool MayMatchMonitoredDirectoryTail(
+        ReadOnlySpan<char> rawSpan,
+        string? configuredDir,
+        string? dirTail)
+    {
+        if (string.IsNullOrEmpty(configuredDir))
+        {
+            return false;
+        }
+
+        return string.IsNullOrEmpty(dirTail)
+            || rawSpan.Contains(dirTail.AsSpan(), StringComparison.OrdinalIgnoreCase);
     }
 
     public void SetProtectedInfraPid(int pid)
@@ -1691,56 +1714,65 @@ public sealed partial class KernelTelemetryCollector
             || !string.IsNullOrEmpty(guestVpnDir)
             || !string.IsNullOrEmpty(winFspDir))
         {
-            string normalizedCandidate = NormalizeDevicePath(rawFileName);
-            if (!string.IsNullOrEmpty(agentDir) && IsSameOrUnderDirectory(normalizedCandidate, agentDir))
+            // Zero-allocation fast-path guard: skip NormalizeDevicePath for the >99.9% of file
+            // events whose NT/DOS path does not contain any monitored infrastructure directory tail.
+            bool mayMatchMonitoredDir = rawSpan.IndexOf('/') >= 0
+                || MayMatchMonitoredDirectoryTail(rawSpan, agentDir, Volatile.Read(ref _agentDirectoryTail))
+                || MayMatchMonitoredDirectoryTail(rawSpan, guestVpnDir, Volatile.Read(ref _guestVpnDirectoryTail))
+                || MayMatchMonitoredDirectoryTail(rawSpan, winFspDir, Volatile.Read(ref _winFspInstallDirectoryTail));
+            if (mayMatchMonitoredDir)
             {
-                EmitTierASignal(
-                    processId,
-                    processStartKey,
-                    processName,
-                    signalCode: "AgentPipeOrPathProbed",
-                    category: "AgentTamper",
-                    severity: TelemetrySignalSeverity.Critical,
-                    score: 95,
-                    summary: "Tracked process probed GuestAgent installation directory.",
-                    detail: normalizedCandidate,
-                    timestamp,
-                    isUrgent: true);
-                return;
-            }
+                string normalizedCandidate = NormalizeDevicePath(rawFileName);
+                if (!string.IsNullOrEmpty(agentDir) && IsSameOrUnderDirectory(normalizedCandidate, agentDir))
+                {
+                    EmitTierASignal(
+                        processId,
+                        processStartKey,
+                        processName,
+                        signalCode: "AgentPipeOrPathProbed",
+                        category: "AgentTamper",
+                        severity: TelemetrySignalSeverity.Critical,
+                        score: 95,
+                        summary: "Tracked process probed GuestAgent installation directory.",
+                        detail: normalizedCandidate,
+                        timestamp,
+                        isUrgent: true);
+                    return;
+                }
 
-            if (!string.IsNullOrEmpty(guestVpnDir) && IsSameOrUnderDirectory(normalizedCandidate, guestVpnDir))
-            {
-                EmitTierASignal(
-                    processId,
-                    processStartKey,
-                    processName,
-                    signalCode: "AgentPipeOrPathProbed",
-                    category: "AgentTamper",
-                    severity: TelemetrySignalSeverity.Critical,
-                    score: 95,
-                    summary: "Tracked process probed guest VPN tunnel runtime directory.",
-                    detail: normalizedCandidate,
-                    timestamp,
-                    isUrgent: true);
-                return;
-            }
+                if (!string.IsNullOrEmpty(guestVpnDir) && IsSameOrUnderDirectory(normalizedCandidate, guestVpnDir))
+                {
+                    EmitTierASignal(
+                        processId,
+                        processStartKey,
+                        processName,
+                        signalCode: "AgentPipeOrPathProbed",
+                        category: "AgentTamper",
+                        severity: TelemetrySignalSeverity.Critical,
+                        score: 95,
+                        summary: "Tracked process probed guest VPN tunnel runtime directory.",
+                        detail: normalizedCandidate,
+                        timestamp,
+                        isUrgent: true);
+                    return;
+                }
 
-            if (!string.IsNullOrEmpty(winFspDir) && IsSameOrUnderDirectory(normalizedCandidate, winFspDir))
-            {
-                EmitTierASignal(
-                    processId,
-                    processStartKey,
-                    processName,
-                    signalCode: "AgentPipeOrPathProbed",
-                    category: "AgentTamper",
-                    severity: TelemetrySignalSeverity.High,
-                    score: 85,
-                    summary: "Tracked process probed WinFsp runtime installation directory.",
-                    detail: normalizedCandidate,
-                    timestamp,
-                    isUrgent: true);
-                return;
+                if (!string.IsNullOrEmpty(winFspDir) && IsSameOrUnderDirectory(normalizedCandidate, winFspDir))
+                {
+                    EmitTierASignal(
+                        processId,
+                        processStartKey,
+                        processName,
+                        signalCode: "AgentPipeOrPathProbed",
+                        category: "AgentTamper",
+                        severity: TelemetrySignalSeverity.High,
+                        score: 85,
+                        summary: "Tracked process probed WinFsp runtime installation directory.",
+                        detail: normalizedCandidate,
+                        timestamp,
+                        isUrgent: true);
+                    return;
+                }
             }
         }
 

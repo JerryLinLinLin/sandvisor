@@ -1505,9 +1505,14 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             return;
         }
 
-        string locateKey = detail.TargetProcessStartKey != 0
-            ? $"proc:k:{detail.TargetProcessStartKey.ToString(CultureInfo.InvariantCulture)}"
-            : $"proc:{pid.ToString(CultureInfo.InvariantCulture)}";
+        string locateKey = _selectedDetailSourceRecord is TelemetryProcessRecord selectedProc
+            ? GetProcessLocateKey(selectedProc)
+            : (detail.TargetProcessStartKey != 0
+                ? $"proc:k:{detail.TargetProcessStartKey.ToString(CultureInfo.InvariantCulture)}"
+                : $"proc:{pid.ToString(CultureInfo.InvariantCulture)}");
+        string highlightKey = _selectedDetailSourceRecord is TelemetryProcessRecord selectedProcForHighlight
+            ? GetProcessItemKey(selectedProcForHighlight)
+            : locateKey;
 
         CancelPendingSearchDebounce();
         _suppressTableQuery = true;
@@ -1526,7 +1531,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         Interlocked.Increment(ref _inFlightLocateQueries);
         try
         {
-            _highlightedRowKey = locateKey;
+            _highlightedRowKey = highlightKey;
             _preserveHighlightOnTabChange = true;
             _suppressTabSwitchQuery = true;
             try
@@ -1571,12 +1576,20 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             return;
         }
 
+        int? expectedBootSeq = _selectedDetailSourceRecord is TelemetryProcessRecord srcProc
+            ? Math.Max(1, srcProc.BootSeq)
+            : null;
         TelemetryProcessRecord? targetProc = null;
         if (_summary?.GraphProcesses is { Count: > 0 } graphProcs)
         {
             for (int i = 0; i < graphProcs.Count; i++)
             {
                 TelemetryProcessRecord candidate = graphProcs[i];
+                if (expectedBootSeq.HasValue && Math.Max(1, candidate.BootSeq) != expectedBootSeq.Value)
+                {
+                    continue;
+                }
+
                 bool matches = detail.TargetProcessStartKey != 0 && candidate.ProcessStartKey != 0
                     ? candidate.ProcessStartKey == detail.TargetProcessStartKey
                     : candidate.ProcessId == pid;
@@ -1727,6 +1740,9 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         }
 
         string itemKey = detail.ItemKey;
+        string locateKey = _selectedDetailSourceRecord is TelemetryProcessRecord selectedProc
+            ? GetProcessLocateKey(selectedProc)
+            : itemKey;
         CancelPendingSearchDebounce();
 
         _suppressTableQuery = true;
@@ -1792,7 +1808,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 sandboxId,
                 targetTab.Value,
                 pageOverride: 1,
-                locateItemKey: itemKey,
+                locateItemKey: locateKey,
                 isBackgroundRefresh: false,
                 CancellationToken.None);
             _activePageQueryTask = queryTask;
@@ -2991,8 +3007,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         {
             "REMOTETHREAD" => Loc.Instance.InspectorProvRemoteThread,
             "WMI" => Loc.Instance.InspectorProvWmi,
-            "SERVICE" => Loc.Instance.InspectorProvService,
-            "SCHEDULEDTASK" => Loc.Instance.InspectorProvScheduledTask,
+            "SERVICE" or "PERSISTENCESERVICE" => Loc.Instance.InspectorProvService,
+            "SCHEDULEDTASK" or "PERSISTENCESCHEDULEDTASK" => Loc.Instance.InspectorProvScheduledTask,
             "PPIDSPOOFED" => Loc.Instance.InspectorProvPpidSpoofed,
             _ => string.Empty,
         };
