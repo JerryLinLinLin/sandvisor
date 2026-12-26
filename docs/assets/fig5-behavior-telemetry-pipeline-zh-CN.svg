@@ -1,19 +1,24 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 540" width="1080" height="540">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 568" width="1080" height="568">
   <defs>
     <style>
       .f { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif; }
       .h1 { font-size: 17px; font-weight: 600; fill: #1D1D1F; }
       .zone { font-size: 11px; font-weight: 600; fill: #6E6E73; letter-spacing: 0.4px; }
       .node { font-size: 13px; font-weight: 600; fill: #1D1D1F; }
+      .node-md { font-size: 12px; font-weight: 600; fill: #1D1D1F; }
       .node-sm { font-size: 11.5px; font-weight: 600; fill: #1D1D1F; }
+      .node-xs { font-size: 10.5px; font-weight: 600; fill: #1D1D1F; }
       .node-inv { font-size: 13px; font-weight: 600; fill: #FFFFFF; }
+      .node-inv-md { font-size: 12px; font-weight: 600; fill: #FFFFFF; }
       .node-inv-sm { font-size: 11.5px; font-weight: 600; fill: #FFFFFF; }
+      .node-inv-xs { font-size: 10.5px; font-weight: 600; fill: #FFFFFF; }
       .meta { font-size: 11px; fill: #6E6E73; }
       .meta-sm { font-size: 10px; fill: #6E6E73; }
       .meta-inv { font-size: 11px; fill: #A1A1A6; }
       .meta-inv-sm { font-size: 10px; fill: #A1A1A6; }
       .edge { font-size: 10.5px; font-weight: 500; fill: #6E6E73; text-anchor: middle; }
       .num { font-size: 10.5px; font-weight: 700; fill: #FFFFFF; text-anchor: middle; dominant-baseline: central; }
+      .num-sm { font-size: 9.5px; font-weight: 700; fill: #FFFFFF; text-anchor: middle; dominant-baseline: central; }
       .ic { fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
     </style>
     <marker id="a-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
@@ -31,119 +36,136 @@
     <symbol id="i-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></symbol>
     <symbol id="i-drive" viewBox="0 0 24 24"><path d="M10 16h.01"/><path d="M2.212 11.577a2 2 0 0 0-.212.896V18a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-5.527a2 2 0 0 0-.212-.896L18.55 5.11A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><path d="M21.946 12.013H2.054"/><path d="M6 16h.01"/></symbol>
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></symbol>
-    <symbol id="i-filter" viewBox="0 0 24 24"><path d="M22 3H2l8 9.46V19l4 2v-8.54z"/></symbol>
   </defs>
 
-  <rect width="1080" height="540" fill="#FFFFFF"/>
-  <text x="40" y="38" class="f h1">图 8  沙盒操作系统层行为监控、防滥用边界与离线核验管线</text>
+  <rect width="1080" height="568" fill="#FFFFFF"/>
+  <text x="40" y="38" class="f h1">零信任行为遥测、四会话内核 ETW 与离线取证管线</text>
 
-  <!-- Left Zone: Isolated Sandbox VM -->
-  <rect x="40" y="58" width="452" height="446" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
-  <text x="58" y="80" class="f zone">隔离虚拟机内部（WINDOWS 11 PRO）</text>
+  <!-- Left Zone: Isolated Guest VM -->
+  <rect x="40" y="58" width="416" height="478" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="54" y="80" class="f zone">硬件隔离虚拟机（启动后视为不可信）</text>
 
-  <!-- Node 1: Kernel-Side ETW Filtering -->
-  <rect x="58" y="96" width="416" height="142" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
-  <circle cx="80" cy="122" r="10" fill="#1D1D1F"/><text x="80" y="122" class="f num">1</text>
-  <use href="#i-activity" x="100" y="113" width="17" height="17" class="ic" stroke="#6E6E73"/>
-  <text x="125" y="126" class="f node">内核态事件过滤采集（ETW）</text>
-  <text x="125" y="143" class="f meta">在沙盒操作系统层级按事件类别订阅</text>
+  <!-- Node 1: 4-Session Kernel ETW Engine -->
+  <rect x="54" y="96" width="388" height="154" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <circle cx="76" cy="122" r="10" fill="#1D1D1F"/><text x="76" y="122" class="f num">1</text>
+  <use href="#i-activity" x="94" y="113" width="17" height="17" class="ic" stroke="#6E6E73"/>
+  <text x="119" y="126" class="f node">四会话内核 ETW 引擎</text>
+  <text x="119" y="143" class="f meta">Critical、SysProc、Bulk 与 Watchdog 分轨订阅</text>
 
-  <rect x="74" y="158" width="186" height="64" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
-  <text x="86" y="180" class="f node-sm">核心活动事件源</text>
-  <text x="86" y="198" class="f meta-sm">进程、文件与注册表</text>
-  <text x="86" y="212" class="f meta-sm">网络连接与域名解析</text>
+  <rect x="68" y="160" width="174" height="76" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="78" y="180" class="f node-sm">Critical 与 SysProc</text>
+  <text x="78" y="198" class="f meta-sm">进程命令行与网络连接</text>
+  <text x="78" y="214" class="f meta-sm">DNS、WMI 与系统服务</text>
 
-  <rect x="272" y="158" width="186" height="64" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
-  <text x="284" y="180" class="f node-sm">跨进程与外壳事件源</text>
-  <text x="284" y="198" class="f meta-sm">WMI、系统服务与计划任务</text>
-  <text x="284" y="212" class="f meta-sm">系统外壳与现代应用</text>
+  <rect x="254" y="160" width="174" height="76" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="264" y="180" class="f node-sm">Bulk 与 Watchdog</text>
+  <text x="264" y="198" class="f meta-sm">文件与注册表高频事件</text>
+  <text x="264" y="214" class="f meta-sm">会话健康与防篡改探针</text>
 
   <!-- Arrow 1 -> 2 -->
-  <line x1="266" y1="238" x2="266" y2="274" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
-  <text x="348" y="260" class="f edge">实时过滤事件流</text>
+  <line x1="248" y1="250" x2="248" y2="290" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
+  <text x="320" y="275" class="f edge">四轨内核事件流</text>
 
-  <!-- Node 2: Process Correlation & Scoping -->
-  <rect x="58" y="278" width="416" height="206" rx="8" fill="#1D1D1F"/>
-  <circle cx="80" cy="304" r="10" fill="#0071E3"/><text x="80" y="304" class="f num">2</text>
-  <use href="#i-shield" x="100" y="295" width="17" height="17" class="ic" stroke="#0071E3"/>
-  <text x="125" y="308" class="f node-inv">进程父子关系与跨进程关联引擎</text>
-  <text x="125" y="325" class="f meta-inv">沙盒代理内置行为分析模块</text>
+  <!-- Node 2: Zero-GC Ring & Process Correlator -->
+  <rect x="54" y="294" width="388" height="226" rx="8" fill="#1D1D1F"/>
+  <circle cx="76" cy="320" r="10" fill="#0071E3"/><text x="76" y="320" class="f num">2</text>
+  <use href="#i-shield" x="94" y="311" width="17" height="17" class="ic" stroke="#0071E3"/>
+  <text x="119" y="324" class="f node-inv">零 GC 环形缓冲与进程关联器</text>
+  <text x="119" y="341" class="f meta-inv">沙盒代理无锁遥测采集引擎</text>
 
-  <rect x="74" y="340" width="384" height="38" rx="6" fill="#2C2C2E" stroke="#48484A"/>
-  <use href="#i-cpu" x="88" y="351" width="16" height="16" class="ic" stroke="#A1A1A6"/>
-  <text x="112" y="363" class="f node-inv-sm">作业对象与 64 位进程启动键</text>
-  <text x="446" y="363" class="f meta-inv-sm" text-anchor="end">避免进程号复用混淆</text>
+  <rect x="68" y="358" width="360" height="44" rx="6" fill="#2C2C2E" stroke="#48484A"/>
+  <use href="#i-cpu" x="80" y="372" width="16" height="16" class="ic" stroke="#A1A1A6"/>
+  <text x="104" y="378" class="f node-inv-sm">64 KiB 原子位图与 SPSC 无锁环形队列</text>
+  <text x="104" y="394" class="f meta-inv-sm">内核热回调路径全程零堆内存分配</text>
 
-  <rect x="74" y="386" width="384" height="38" rx="6" fill="#2C2C2E" stroke="#48484A"/>
-  <use href="#i-cable" x="88" y="397" width="16" height="16" class="ic" stroke="#0071E3"/>
-  <text x="112" y="409" class="f node-inv-sm">跨进程启动与来源标记</text>
-  <text x="446" y="409" class="f meta-inv-sm" text-anchor="end">远线程、WMI 与计划任务</text>
+  <rect x="68" y="410" width="360" height="44" rx="6" fill="#2C2C2E" stroke="#48484A"/>
+  <use href="#i-cable" x="80" y="424" width="16" height="16" class="ic" stroke="#0071E3"/>
+  <text x="104" y="430" class="f node-inv-sm">64 位进程启动键与脱离谱系追踪</text>
+  <text x="104" y="446" class="f meta-inv-sm">抵御进程号复用、远线程注入与 WMI 派生</text>
 
-  <rect x="74" y="432" width="384" height="38" rx="6" fill="#2C2C2E" stroke="#48484A"/>
-  <use href="#i-box" x="88" y="443" width="16" height="16" class="ic" stroke="#A1A1A6"/>
-  <text x="112" y="455" class="f node-inv-sm">有界缓冲与辅助取证采集</text>
-  <text x="446" y="455" class="f meta-inv-sm" text-anchor="end">原生图标与进程内存转储</text>
+  <rect x="68" y="462" width="360" height="44" rx="6" fill="#2C2C2E" stroke="#48484A"/>
+  <use href="#i-box" x="80" y="476" width="16" height="16" class="ic" stroke="#A1A1A6"/>
+  <text x="104" y="482" class="f node-inv-sm">SVA1 主动推送流与保留信用通道</text>
+  <text x="104" y="498" class="f meta-inv-sm">背压信用额度与终止前紧急刷出</text>
 
-  <!-- Right Zone: Host Control Plane & Inspector -->
-  <rect x="564" y="58" width="476" height="446" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
-  <text x="582" y="80" class="f zone">本机控制层与行为检查器</text>
+  <!-- Right Zone: Host Zero-Trust Control Plane -->
+  <rect x="552" y="58" width="488" height="478" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="568" y="80" class="f zone">宿主机零信任控制平面</text>
 
-  <!-- Node 6: Multi-Condition Filter & Forensics Drawer -->
-  <rect x="582" y="96" width="440" height="74" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
-  <circle cx="606" cy="133" r="10" fill="#1D1D1F"/><text x="606" y="133" class="f num">6</text>
-  <use href="#i-filter" x="628" y="124" width="17" height="17" class="ic" stroke="#6E6E73"/>
-  <text x="655" y="129" class="f node">多条件筛选器与侧边详情抽屉</text>
-  <text x="655" y="147" class="f meta">单列筛选、全局 AND/OR 条件与限额衍生物导出</text>
+  <!-- Node 6: Behavior Inspector & ATT&CK Signals -->
+  <rect x="568" y="96" width="456" height="82" rx="8" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.6"/>
+  <circle cx="592" cy="137" r="10" fill="#0071E3"/><text x="592" y="137" class="f num">6</text>
+  <use href="#i-search" x="612" y="128" width="18" height="18" class="ic" stroke="#0071E3"/>
+  <text x="638" y="126" class="f node">行为检查器与 ATT&amp;CK 威胁信号</text>
+  <text x="638" y="145" class="f meta">行为图谱、进程树、衍生物、网络与 API 追踪</text>
+  <text x="638" y="162" class="f meta">篡改健康状态徽章与有界 ZIP/转储导出</text>
 
-  <!-- Arrow 5 -> 6 -->
-  <line x1="802" y1="204" x2="802" y2="174" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
-  <text x="876" y="193" class="f edge">选中联动与内存转储</text>
+  <!-- Arrow 4 -> 6 -->
+  <line x1="796" y1="214" x2="796" y2="182" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
+  <text x="866" y="202" class="f edge">白名单参数化查询</text>
 
-  <!-- Node 5: Behavior Inspector Workbench -->
-  <rect x="582" y="206" width="440" height="76" rx="8" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.5"/>
-  <circle cx="606" cy="244" r="10" fill="#0071E3"/><text x="606" y="244" class="f num">5</text>
-  <use href="#i-search" x="628" y="235" width="17" height="17" class="ic" stroke="#0071E3"/>
-  <text x="655" y="240" class="f node">行为检查器工作台</text>
-  <text x="655" y="258" class="f meta">交互式行为图谱、进程树、衍生物与网络视图</text>
+  <!-- Node 4: Per-Sandbox SQLite WAL -->
+  <rect x="568" y="214" width="456" height="116" rx="8" fill="#1D1D1F"/>
+  <circle cx="592" cy="240" r="10" fill="#0071E3"/><text x="592" y="240" class="f num">4</text>
+  <use href="#i-server" x="612" y="231" width="17" height="17" class="ic" stroke="#0071E3"/>
+  <text x="638" y="242" class="f node-inv">单沙盒 SQLite WAL 存储</text>
+  <text x="638" y="259" class="f meta-inv">读写双连接、mmap=0 与 O(1) 尾部定位</text>
 
-  <!-- Arrow 3 -> 5 -->
-  <line x1="688" y1="334" x2="688" y2="286" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
-  <text x="764" y="314" class="f edge">参数化分页查询</text>
+  <rect x="582" y="272" width="208" height="46" rx="6" fill="#2C2C2E" stroke="#48484A"/>
+  <text x="594" y="291" class="f node-inv-sm">分区威胁信号配额上限</text>
+  <text x="594" y="307" class="f meta-inv-sm">按事件类别实施防洪限额守卫</text>
 
-  <!-- Node 3: Per-Sandbox SQLite WAL -->
-  <rect x="582" y="336" width="212" height="148" rx="8" fill="#1D1D1F"/>
-  <circle cx="604" cy="362" r="10" fill="#0071E3"/><text x="604" y="362" class="f num">3</text>
-  <use href="#i-server" x="622" y="353" width="16" height="16" class="ic" stroke="#0071E3"/>
-  <text x="646" y="366" class="f node-inv">SQLite WAL 存储</text>
-  <text x="646" y="383" class="f meta-inv">2 MB 缓存与空闲释放</text>
+  <rect x="802" y="272" width="208" height="46" rx="6" fill="#2C2C2E" stroke="#48484A"/>
+  <text x="814" y="291" class="f node-inv-sm">字段白名单 SQL 引擎</text>
+  <text x="814" y="307" class="f meta-inv-sm">16/8 MiB 缓存与 90 秒空闲回收</text>
 
-  <rect x="596" y="398" width="184" height="72" rx="6" fill="#2C2C2E" stroke="#48484A"/>
-  <text x="608" y="420" class="f node-inv-sm">配额与防滥用守卫</text>
-  <text x="608" y="438" class="f meta-inv-sm">PNG 头部核验与 512 上限</text>
-  <text x="608" y="454" class="f meta-inv-sm">字段白名单与参数绑定</text>
+  <!-- Arrows 3 -> 4 and 5 -> 4 -->
+  <line x1="678" y1="366" x2="678" y2="334" stroke="#0071E3" stroke-width="1.5" marker-end="url(#a-blue)"/>
+  <text x="724" y="354" class="f edge">审计判定</text>
 
-  <!-- Arrow 4 -> 3 -->
-  <line x1="816" y1="410" x2="796" y2="410" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
+  <line x1="913" y1="366" x2="913" y2="334" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
+  <text x="850" y="354" class="f edge">磁盘与注册表差分</text>
 
-  <!-- Node 4: Offline VHDX Diff -->
-  <rect x="818" y="336" width="204" height="148" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
-  <circle cx="840" cy="362" r="10" fill="#1D1D1F"/><text x="840" y="362" class="f num">4</text>
-  <use href="#i-drive" x="858" y="353" width="16" height="16" class="ic" stroke="#6E6E73"/>
-  <text x="882" y="366" class="f node">离线磁盘差分核验</text>
-  <text x="882" y="383" class="f meta">有界只读 VHDX 扫描</text>
+  <!-- Node 3: Zero-Trust Host Auditor -->
+  <rect x="568" y="366" width="221" height="154" rx="8" fill="#1D1D1F"/>
+  <circle cx="586" cy="388" r="9.5" fill="#0071E3"/><text x="586" y="388" class="f num">3</text>
+  <use href="#i-shield" x="601" y="380" width="15" height="15" class="ic" stroke="#0071E3"/>
+  <text x="621" y="392" class="f node-inv-md">宿主机零信任审计器</text>
 
-  <rect x="832" y="398" width="176" height="72" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
-  <text x="844" y="420" class="f node-sm">顺序只读挂载比对</text>
-  <text x="844" y="438" class="f meta-sm">阻断符号链接与稀疏文件</text>
-  <text x="844" y="454" class="f meta-sm">512 MiB 哈希与 20/30 秒上限</text>
+  <rect x="580" y="408" width="197" height="48" rx="6" fill="#2C2C2E" stroke="#48484A"/>
+  <text x="590" y="427" class="f node-inv-xs">WFP、HCN 与 VPN 交叉核验</text>
+  <text x="590" y="444" class="f meta-inv-sm">宿主机丢包审计与流量统计比对</text>
 
-  <!-- Center Isolation Wall & Cross-boundary HvSocket Pipe -->
-  <line x1="528" y1="58" x2="528" y2="504" stroke="#1D1D1F" stroke-width="1.2" stroke-dasharray="6 5"/>
-  <rect x="484" y="148" width="88" height="42" rx="8" fill="#FFFFFF" stroke="#1D1D1F"/>
-  <text x="528" y="166" class="f edge" fill="#1D1D1F">VMBus</text>
-  <text x="528" y="181" class="f edge">HvSocket</text>
+  <rect x="580" y="462" width="197" height="48" rx="6" fill="#2C2C2E" stroke="#48484A"/>
+  <text x="590" y="481" class="f node-inv-xs">篡改健康度与取证保留判定</text>
+  <text x="590" y="498" class="f meta-inv-sm">正常 / 无响应 / 已篡改分级</text>
 
-  <line x1="474" y1="410" x2="578" y2="410" stroke="#0071E3" stroke-width="2" marker-end="url(#a-blue)"/>
-  <rect x="478" y="376" width="100" height="22" rx="11" fill="#0071E3"/>
-  <text x="528" y="387" class="f num">SVA1 认证批次</text>
+  <!-- Node 5: Host Offline Forensics -->
+  <rect x="803" y="366" width="221" height="154" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <circle cx="821" cy="388" r="9.5" fill="#1D1D1F"/><text x="821" y="388" class="f num">5</text>
+  <use href="#i-drive" x="836" y="380" width="15" height="15" class="ic" stroke="#6E6E73"/>
+  <text x="856" y="392" class="f node-md">宿主机离线取证引擎</text>
+
+  <rect x="815" y="408" width="197" height="48" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="825" y="427" class="f node-xs">顺序只读 VHDX 差分（SHA-256）</text>
+  <text x="825" y="444" class="f meta-sm">阻断符号链接与稀疏文件攻击</text>
+
+  <rect x="815" y="462" width="197" height="48" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="825" y="481" class="f node-xs">纯用户态注册表配置单元差分</text>
+  <text x="825" y="498" class="f meta-sm">重放 Marvin32 事务日志核验</text>
+
+  <!-- Center Hardware Isolation Wall & Cross-Boundary SVA1 Stream -->
+  <line x1="504" y1="58" x2="504" y2="536" stroke="#1D1D1F" stroke-width="1.2" stroke-dasharray="6 5"/>
+  <rect x="460" y="130" width="88" height="42" rx="8" fill="#FFFFFF" stroke="#1D1D1F"/>
+  <text x="504" y="148" class="f edge" fill="#1D1D1F">VMBus</text>
+  <text x="504" y="163" class="f edge">HvSocket</text>
+
+  <!-- Blue bus: Node 2 -> wall -> Node 3 & Node 4 -->
+  <line x1="442" y1="443" x2="564" y2="443" stroke="#0071E3" stroke-width="2" marker-end="url(#a-blue)"/>
+  <path d="M 538 443 L 538 272 L 564 272" fill="none" stroke="#0071E3" stroke-width="2" marker-end="url(#a-blue)"/>
+  <circle cx="538" cy="443" r="3.2" fill="#0071E3"/>
+
+  <rect x="447" y="456" width="114" height="34" rx="8" fill="#0071E3"/>
+  <text x="504" y="467" class="f num-sm">SVA1 压缩推送流</text>
+  <text x="504" y="480" class="f num-sm">认证流与紧急刷出</text>
 </svg>
