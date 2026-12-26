@@ -27,6 +27,11 @@ public sealed class SoftwareCatalogService : IDisposable
 
     private sealed record CachedStoreBitmap(Bitmap Bitmap, string Sha256);
 
+    private sealed record CatalogIndexSnapshot(
+        SoftwareCatalogManifest Manifest,
+        Dictionary<string, SoftwareCatalogEntry> ByWingetId,
+        Dictionary<string, SoftwareCatalogEntry> ByIconKey);
+
     private sealed record LearnedBitmapEntry(
         Bitmap Bitmap,
         bool NeedsLightBackdrop,
@@ -49,7 +54,7 @@ public sealed class SoftwareCatalogService : IDisposable
     private readonly ConcurrentDictionary<string, byte> _inFlightTemplateFetches = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _inFlightStoreIconDownloads = new(StringComparer.OrdinalIgnoreCase);
 
-    private SoftwareCatalogManifest? _manifest;
+    private CatalogIndexSnapshot _snapshot;
     private string? _manifestETag;
     private CancellationTokenSource? _storeIconBatchCts;
     private int _manifestRefreshInFlight;
@@ -66,8 +71,8 @@ public sealed class SoftwareCatalogService : IDisposable
         _feedClient = feedClient ?? new CatalogFeedClient();
         _indexReader = indexReader ?? new WingetIndexReader();
         _disableNetworkForTesting = disableNetworkForTesting;
-        _manifest = _feedClient.LoadCachedOrDefaultManifest(out _manifestETag);
-        PreloadCachedStoreIcons();
+        SoftwareCatalogManifest initialManifest = _feedClient.LoadCachedOrDefaultManifest(out _manifestETag);
+        _snapshot = BuildSnapshot(initialManifest);
         LoadLearnedCommunityIconsFromDisk();
     }
 
@@ -75,8 +80,7 @@ public sealed class SoftwareCatalogService : IDisposable
 
     public event Action? IconsUpdated;
 
-    public SoftwareCatalogManifest CurrentManifest =>
-        Volatile.Read(ref _manifest) ?? CuratedSoftwareCatalogDefaults.CreateFallbackManifest();
+    public SoftwareCatalogManifest CurrentManifest => Volatile.Read(ref _snapshot).Manifest;
 
     public async Task RefreshCatalogAsync(bool forceRefresh = false, CancellationToken cancellationToken = default)
     {
@@ -100,14 +104,14 @@ public sealed class SoftwareCatalogService : IDisposable
                 .ConfigureAwait(false);
             if (result.NotModified)
             {
-                _ = EnsureStoreIconsDownloadedAsync(CurrentManifest.Entries, GetCurrentStoreIconBatchToken());
+                _ = EnsureStoreIconsLoadedAsync(CurrentManifest.Entries, priorityCategory: null, GetCurrentStoreIconBatchToken());
             }
             else if (result.Manifest.Entries.Count > 0)
             {
-                Volatile.Write(ref _manifest, result.Manifest);
+                Volatile.Write(ref _snapshot, BuildSnapshot(result.Manifest));
                 Volatile.Write(ref _manifestETag, result.ETag);
                 RaiseOnUiThread(CatalogUpdated);
-                _ = EnsureStoreIconsDownloadedAsync(result.Manifest.Entries, ResetStoreIconBatchToken(cancellationToken));
+                _ = EnsureStoreIconsLoadedAsync(result.Manifest.Entries, priorityCategory: null, ResetStoreIconBatchToken());
             }
         }
         catch (OperationCanceledException)
@@ -121,6 +125,38 @@ public sealed class SoftwareCatalogService : IDisposable
         {
             Interlocked.Exchange(ref _manifestRefreshInFlight, 0);
         }
+    }
+
+    /// <summary>
+    /// Memory-only O(1) lookup for already-decoded store icon bitmaps (zero disk I/O on UI thread).
+    /// </summary>
+    public Bitmap? TryGetLoadedStoreIcon(string? iconKey)
+    {
+        if (Volatile.Read(ref _disposed) || string.IsNullOrWhiteSpace(iconKey))
+        {
+            return null;
+        }
+
+        string normalized = WingetIdValidator.SanitizeIconKey(iconKey);
+        if (string.IsNullOrEmpty(normalized))
+        {
+            return null;
+        }
+
+        SoftwareCatalogEntry? catalogEntry = FindCatalogEntryByIconKeyOrId(normalized, wingetId: null);
+        if (catalogEntry is null || !CatalogFeedClient.IsValidSha256Hex(catalogEntry.IconSha256))
+        {
+            return null;
+        }
+
+        string expectedSha = catalogEntry.IconSha256!.Trim().ToLowerInvariant();
+        if (_storeBitmaps.TryGetValue(normalized, out CachedStoreBitmap? cached)
+            && string.Equals(cached.Sha256, expectedSha, StringComparison.OrdinalIgnoreCase))
+        {
+            return cached.Bitmap;
+        }
+
+        return null;
     }
 
     public Bitmap? TryGetStoreIcon(string? iconKey)
@@ -240,16 +276,9 @@ public sealed class SoftwareCatalogService : IDisposable
             return null;
         }
 
-        IReadOnlyList<SoftwareCatalogEntry> entries = CurrentManifest.Entries;
-        for (int i = 0; i < entries.Count; i++)
-        {
-            if (string.Equals(entries[i].WingetId, wingetId, StringComparison.OrdinalIgnoreCase))
-            {
-                return entries[i];
-            }
-        }
-
-        return null;
+        return Volatile.Read(ref _snapshot).ByWingetId.TryGetValue(wingetId.Trim(), out SoftwareCatalogEntry? entry)
+            ? entry
+            : null;
     }
 
     public void EnsureTemplateIconsLoaded(SoftwareTemplateRecord template)
@@ -307,9 +336,9 @@ public sealed class SoftwareCatalogService : IDisposable
             }
         }
 
-        if (curatedEntriesToFetch.Count > 0 && !_disableNetworkForTesting)
+        if (curatedEntriesToFetch.Count > 0)
         {
-            _ = EnsureStoreIconsDownloadedAsync(curatedEntriesToFetch, GetCurrentStoreIconBatchToken());
+            _ = EnsureStoreIconsLoadedAsync(curatedEntriesToFetch, priorityCategory: null, GetCurrentStoreIconBatchToken());
         }
 
         if (!needsTemplateIconFetch)
@@ -331,14 +360,31 @@ public sealed class SoftwareCatalogService : IDisposable
         _ = FetchTemplateIconsAsync(template.Id, template.SoftwareInventoryScannedAtUtc, learnableByIconKey);
     }
 
-    public void EnsureAllStoreIconsDownloaded()
+    public void EnsureAllStoreIconsDownloaded(string? priorityCategory = null)
     {
-        if (Volatile.Read(ref _disposed) || _disableNetworkForTesting)
+        if (Volatile.Read(ref _disposed))
         {
             return;
         }
 
-        _ = EnsureStoreIconsDownloadedAsync(CurrentManifest.Entries, GetCurrentStoreIconBatchToken());
+        _ = EnsureStoreIconsLoadedAsync(CurrentManifest.Entries, priorityCategory, GetCurrentStoreIconBatchToken());
+    }
+
+    public Task<WingetPackageDetails?> GetPackageDetailsAsync(
+        string wingetId,
+        string preferredLanguage,
+        CancellationToken cancellationToken = default)
+    {
+        if (Volatile.Read(ref _disposed))
+        {
+            return Task.FromResult<WingetPackageDetails?>(null);
+        }
+
+        return _indexReader.FetchPackageDetailsAsync(
+            wingetId,
+            preferredLanguage,
+            allowNetwork: !_disableNetworkForTesting,
+            cancellationToken);
     }
 
     public Task<IReadOnlyList<WingetCommunityPackage>> SearchCommunityPackagesAsync(
@@ -493,147 +539,235 @@ public sealed class SoftwareCatalogService : IDisposable
         _indexReader.Dispose();
     }
 
-    private void PreloadCachedStoreIcons()
+    private static CatalogIndexSnapshot BuildSnapshot(SoftwareCatalogManifest manifest)
     {
-        IReadOnlyList<SoftwareCatalogEntry> entries = CurrentManifest.Entries;
-        for (int i = 0; i < entries.Count; i++)
+        var byWingetId = new Dictionary<string, SoftwareCatalogEntry>(manifest.Entries.Count, StringComparer.OrdinalIgnoreCase);
+        var byIconKey = new Dictionary<string, SoftwareCatalogEntry>(manifest.Entries.Count, StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < manifest.Entries.Count; i++)
         {
-            SoftwareCatalogEntry entry = entries[i];
-            string key = WingetIdValidator.SanitizeIconKey(entry.IconKey);
-            if (string.IsNullOrEmpty(key) || !CatalogFeedClient.IsValidSha256Hex(entry.IconSha256))
+            SoftwareCatalogEntry entry = manifest.Entries[i];
+            byWingetId[entry.WingetId] = entry;
+            string iconKey = WingetIdValidator.SanitizeIconKey(entry.IconKey);
+            if (!string.IsNullOrEmpty(iconKey))
             {
-                continue;
-            }
-
-            string expectedSha = entry.IconSha256!.Trim().ToLowerInvariant();
-            if (_storeBitmaps.TryGetValue(key, out CachedStoreBitmap? existing)
-                && string.Equals(existing.Sha256, expectedSha, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            string? path = _feedClient.TryGetCachedIconPath(key, expectedSha);
-            if (path is not null
-                && TryDecodeFile(path, (int)CatalogFeedClient.MaxIconBytes, CatalogFeedClient.MaxStoreIconDimension, expectedSha) is Bitmap bmp)
-            {
-                StoreOrReplaceStoreBitmap(key, bmp, expectedSha);
+                byIconKey[iconKey] = entry;
             }
         }
+
+        return new CatalogIndexSnapshot(manifest, byWingetId, byIconKey);
     }
 
-    private async Task EnsureStoreIconsDownloadedAsync(
+    private async Task EnsureStoreIconsLoadedAsync(
         IReadOnlyList<SoftwareCatalogEntry> entries,
+        string? priorityCategory,
         CancellationToken cancellationToken)
     {
-        bool anyLoaded = false;
-        using var throttle = new SemaphoreSlim(6, 6);
-        var tasks = new List<Task>(entries.Count);
-
-        for (int i = 0; i < entries.Count; i++)
-        {
-            SoftwareCatalogEntry entry = entries[i];
-            string key = WingetIdValidator.SanitizeIconKey(entry.IconKey);
-            if (string.IsNullOrEmpty(key)
-                || string.IsNullOrWhiteSpace(entry.IconRelativePath)
-                || !CatalogFeedClient.IsValidSha256Hex(entry.IconSha256))
-            {
-                continue;
-            }
-
-            string expectedSha = entry.IconSha256!.Trim().ToLowerInvariant();
-            if (_storeBitmaps.TryGetValue(key, out CachedStoreBitmap? existing)
-                && string.Equals(existing.Sha256, expectedSha, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            string dedupKey = $"{key}:{expectedSha}";
-            if (!_inFlightStoreIconDownloads.TryAdd(dedupKey, 0))
-            {
-                continue;
-            }
-
-            tasks.Add(Task.Run(async () =>
-            {
-                bool acquired = false;
-                try
-                {
-                    await throttle.WaitAsync(cancellationToken).ConfigureAwait(false);
-                    acquired = true;
-
-                    if (!IsExpectedStoreIconShaCurrent(key, entry.WingetId, expectedSha))
-                    {
-                        return;
-                    }
-
-                    string? localPath = await _feedClient
-                        .EnsureIconCachedAsync(entry, cancellationToken)
-                        .ConfigureAwait(false);
-                    if (localPath is null || !IsExpectedStoreIconShaCurrent(key, entry.WingetId, expectedSha))
-                    {
-                        return;
-                    }
-
-                    Bitmap? bmp = TryDecodeFile(
-                        localPath,
-                        (int)CatalogFeedClient.MaxIconBytes,
-                        CatalogFeedClient.MaxStoreIconDimension,
-                        expectedSha);
-                    if (bmp is null && IsExpectedStoreIconShaCurrent(key, entry.WingetId, expectedSha))
-                    {
-                        // Retry once if an older concurrent batch briefly overwrote store-icons/{key}.png before cancelling.
-                        localPath = await _feedClient
-                            .EnsureIconCachedAsync(entry, cancellationToken)
-                            .ConfigureAwait(false);
-                        if (localPath is not null && IsExpectedStoreIconShaCurrent(key, entry.WingetId, expectedSha))
-                        {
-                            bmp = TryDecodeFile(
-                                localPath,
-                                (int)CatalogFeedClient.MaxIconBytes,
-                                CatalogFeedClient.MaxStoreIconDimension,
-                                expectedSha);
-                        }
-                    }
-
-                    if (bmp is not null)
-                    {
-                        if (!IsExpectedStoreIconShaCurrent(key, entry.WingetId, expectedSha))
-                        {
-                            bmp.Dispose();
-                            return;
-                        }
-
-                        if (StoreOrReplaceStoreBitmap(key, bmp, expectedSha) is not null)
-                        {
-                            Volatile.Write(ref anyLoaded, true);
-                        }
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                }
-                catch (Exception ex) when (ex is not OutOfMemoryException)
-                {
-                    AppDiagnostics.Debug("SoftwareStore", $"Icon download skipped for '{entry.IconKey}': {ex.Message}");
-                }
-                finally
-                {
-                    _inFlightStoreIconDownloads.TryRemove(dedupKey, out _);
-                    if (acquired)
-                    {
-                        throttle.Release();
-                    }
-                }
-            }, CancellationToken.None));
-        }
-
-        if (tasks.Count == 0)
+        if (entries.Count == 0 || Volatile.Read(ref _disposed))
         {
             return;
         }
 
-        await Task.WhenAll(tasks).ConfigureAwait(false);
-        if (Volatile.Read(ref anyLoaded) && !Volatile.Read(ref _disposed))
+        // Order entries so the active visible category loads first.
+        List<SoftwareCatalogEntry> ordered = new(entries.Count);
+        bool hasPriority = !string.IsNullOrWhiteSpace(priorityCategory)
+            && !string.Equals(priorityCategory, CuratedSoftwareCatalogDefaults.CategoryIds.All, StringComparison.OrdinalIgnoreCase);
+        if (hasPriority)
+        {
+            for (int i = 0; i < entries.Count; i++)
+            {
+                if (string.Equals(entries[i].Category, priorityCategory, StringComparison.OrdinalIgnoreCase))
+                {
+                    ordered.Add(entries[i]);
+                }
+            }
+
+            for (int i = 0; i < entries.Count; i++)
+            {
+                if (!string.Equals(entries[i].Category, priorityCategory, StringComparison.OrdinalIgnoreCase))
+                {
+                    ordered.Add(entries[i]);
+                }
+            }
+        }
+        else
+        {
+            for (int i = 0; i < entries.Count; i++)
+            {
+                ordered.Add(entries[i]);
+            }
+        }
+
+        int pendingNotifyCount = 0;
+        long lastNotifyTick = Environment.TickCount64;
+        var notifyLock = new Lock();
+
+        void SignalIconDecoded()
+        {
+            bool shouldEmit = false;
+            lock (notifyLock)
+            {
+                pendingNotifyCount++;
+                long now = Environment.TickCount64;
+                if (pendingNotifyCount >= 12 || (now - lastNotifyTick) >= 250)
+                {
+                    pendingNotifyCount = 0;
+                    lastNotifyTick = now;
+                    shouldEmit = true;
+                }
+            }
+
+            if (shouldEmit && !Volatile.Read(ref _disposed))
+            {
+                RaiseOnUiThread(IconsUpdated);
+            }
+        }
+
+        // Shared ephemeral HTTP/2 batch client (allocated lazily only if >=1 icon misses local cache).
+        HttpClient? sharedBatchClient = null;
+        var clientLock = new Lock();
+        HttpClient GetOrCreateBatchClient()
+        {
+            lock (clientLock)
+            {
+                return sharedBatchClient ??= _feedClient.CreateBatchHttpClient();
+            }
+        }
+
+        using var throttle = new SemaphoreSlim(8, 8);
+        var tasks = new List<Task>(ordered.Count);
+
+        try
+        {
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                SoftwareCatalogEntry entry = ordered[i];
+                string key = WingetIdValidator.SanitizeIconKey(entry.IconKey);
+                if (string.IsNullOrEmpty(key)
+                    || string.IsNullOrWhiteSpace(entry.IconRelativePath)
+                    || !CatalogFeedClient.IsValidSha256Hex(entry.IconSha256))
+                {
+                    continue;
+                }
+
+                string expectedSha = entry.IconSha256!.Trim().ToLowerInvariant();
+                if (_storeBitmaps.TryGetValue(key, out CachedStoreBitmap? existing)
+                    && string.Equals(existing.Sha256, expectedSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string dedupKey = $"{key}:{expectedSha}";
+                if (!_inFlightStoreIconDownloads.TryAdd(dedupKey, 0))
+                {
+                    continue;
+                }
+
+                tasks.Add(Task.Run(async () =>
+                {
+                    bool acquired = false;
+                    try
+                    {
+                        await throttle.WaitAsync(cancellationToken).ConfigureAwait(false);
+                        acquired = true;
+
+                        if (!IsExpectedStoreIconShaCurrent(key, entry.WingetId, expectedSha))
+                        {
+                            return;
+                        }
+
+                        // Fast path: decode already-cached local PNG off the UI thread without touching network.
+                        string? localPath = _feedClient.TryGetCachedIconPath(key, expectedSha);
+                        if (localPath is null)
+                        {
+                            if (_disableNetworkForTesting)
+                            {
+                                return;
+                            }
+
+                            localPath = await _feedClient
+                                .EnsureIconCachedAsync(entry, GetOrCreateBatchClient(), cancellationToken)
+                                .ConfigureAwait(false);
+                        }
+
+                        if (localPath is null || !IsExpectedStoreIconShaCurrent(key, entry.WingetId, expectedSha))
+                        {
+                            return;
+                        }
+
+                        Bitmap? bmp = TryDecodeFile(
+                            localPath,
+                            (int)CatalogFeedClient.MaxIconBytes,
+                            CatalogFeedClient.MaxStoreIconDimension,
+                            expectedSha);
+                        if (bmp is null && !_disableNetworkForTesting && IsExpectedStoreIconShaCurrent(key, entry.WingetId, expectedSha))
+                        {
+                            localPath = await _feedClient
+                                .EnsureIconCachedAsync(entry, GetOrCreateBatchClient(), cancellationToken)
+                                .ConfigureAwait(false);
+                            if (localPath is not null && IsExpectedStoreIconShaCurrent(key, entry.WingetId, expectedSha))
+                            {
+                                bmp = TryDecodeFile(
+                                    localPath,
+                                    (int)CatalogFeedClient.MaxIconBytes,
+                                    CatalogFeedClient.MaxStoreIconDimension,
+                                    expectedSha);
+                            }
+                        }
+
+                        if (bmp is not null)
+                        {
+                            if (!IsExpectedStoreIconShaCurrent(key, entry.WingetId, expectedSha))
+                            {
+                                bmp.Dispose();
+                                return;
+                            }
+
+                            if (StoreOrReplaceStoreBitmap(key, bmp, expectedSha) is not null)
+                            {
+                                SignalIconDecoded();
+                            }
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    {
+                        AppDiagnostics.Debug("SoftwareStore", $"Icon load skipped for '{entry.IconKey}': {ex.Message}");
+                    }
+                    finally
+                    {
+                        _inFlightStoreIconDownloads.TryRemove(dedupKey, out _);
+                        if (acquired)
+                        {
+                            throttle.Release();
+                        }
+                    }
+                }, CancellationToken.None));
+            }
+
+            if (tasks.Count > 0)
+            {
+                await Task.WhenAll(tasks).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            lock (clientLock)
+            {
+                sharedBatchClient?.Dispose();
+                sharedBatchClient = null;
+            }
+        }
+
+        bool emitFinal;
+        lock (notifyLock)
+        {
+            emitFinal = pendingNotifyCount > 0;
+            pendingNotifyCount = 0;
+        }
+
+        if (emitFinal && !Volatile.Read(ref _disposed))
         {
             RaiseOnUiThread(IconsUpdated);
         }
@@ -978,25 +1112,16 @@ public sealed class SoftwareCatalogService : IDisposable
 
     private SoftwareCatalogEntry? FindCatalogEntryByIconKeyOrId(string iconKey, string? wingetId)
     {
-        if (!string.IsNullOrWhiteSpace(wingetId))
+        CatalogIndexSnapshot snapshot = Volatile.Read(ref _snapshot);
+        if (!string.IsNullOrWhiteSpace(wingetId)
+            && snapshot.ByWingetId.TryGetValue(wingetId.Trim(), out SoftwareCatalogEntry? byId))
         {
-            SoftwareCatalogEntry? byId = FindCatalogEntry(wingetId);
-            if (byId is not null)
-            {
-                return byId;
-            }
+            return byId;
         }
 
-        IReadOnlyList<SoftwareCatalogEntry> entries = CurrentManifest.Entries;
-        for (int i = 0; i < entries.Count; i++)
-        {
-            if (string.Equals(entries[i].IconKey, iconKey, StringComparison.OrdinalIgnoreCase))
-            {
-                return entries[i];
-            }
-        }
-
-        return null;
+        return snapshot.ByIconKey.TryGetValue(iconKey, out SoftwareCatalogEntry? byKey)
+            ? byKey
+            : null;
     }
 
     private Bitmap? StoreOrReplaceStoreBitmap(string key, Bitmap bitmap, string sha256) =>
@@ -1115,7 +1240,7 @@ public sealed class SoftwareCatalogService : IDisposable
         }
     }
 
-    private CancellationToken ResetStoreIconBatchToken(CancellationToken callerToken)
+    private CancellationToken ResetStoreIconBatchToken()
     {
         CancellationTokenSource? oldCts;
         CancellationToken token;
@@ -1127,9 +1252,7 @@ public sealed class SoftwareCatalogService : IDisposable
             }
 
             oldCts = _storeIconBatchCts;
-            _storeIconBatchCts = callerToken.CanBeCanceled
-                ? CancellationTokenSource.CreateLinkedTokenSource(callerToken)
-                : new CancellationTokenSource();
+            _storeIconBatchCts = new CancellationTokenSource();
             token = _storeIconBatchCts.Token;
         }
 

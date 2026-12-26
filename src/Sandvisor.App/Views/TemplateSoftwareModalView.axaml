@@ -10,25 +10,98 @@
 
   <UserControl.Styles>
     <!-- Strictly view-scoped styles (never mutates shared Sandvisor.UI themes) -->
-    <Style Selector="Button.StoreCategoryTab">
-      <Setter Property="Background" Value="Transparent" />
+    <!-- Left Category Rail Navigation Button: theme-matched ClearRailBgBrush eliminates dark-mode BrushTransition white flash -->
+    <Style Selector="Border.StoreCategoryRail">
+      <Setter Property="Background" Value="{DynamicResource RailBgBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+      <Setter Property="BorderThickness" Value="0,0,1,0" />
+      <Setter Property="CornerRadius" Value="0,0,0,11" />
+    </Style>
+    <Style Selector="Border.StoreCategoryRail.HasFooter">
+      <Setter Property="CornerRadius" Value="0" />
+    </Style>
+
+    <Style Selector="Button.StoreCategoryNav">
+      <Setter Property="Height" Value="31" />
+      <Setter Property="Padding" Value="10,0,9,0" />
+      <Setter Property="CornerRadius" Value="7" />
+      <Setter Property="Background" Value="{DynamicResource ClearRailBgBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource ClearRailBgBrush}" />
       <Setter Property="BorderThickness" Value="0" />
-      <Setter Property="CornerRadius" Value="6" />
-      <Setter Property="Height" Value="26" />
-      <Setter Property="Padding" Value="10,0" />
       <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
       <Setter Property="FontSize" Value="12.5" />
       <Setter Property="FontWeight" Value="Medium" />
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="HorizontalContentAlignment" Value="Stretch" />
       <Setter Property="Cursor" Value="Hand" />
+      <Setter Property="Template">
+        <ControlTemplate>
+          <Border Name="PART_Border"
+                  Background="{TemplateBinding Background}"
+                  BorderBrush="{TemplateBinding BorderBrush}"
+                  BorderThickness="{TemplateBinding BorderThickness}"
+                  CornerRadius="{TemplateBinding CornerRadius}">
+            <Panel>
+              <Border Name="PART_CategoryPill"
+                      Width="3"
+                      Height="15"
+                      CornerRadius="1.5"
+                      Background="{DynamicResource AccentTextBrush}"
+                      HorizontalAlignment="Left"
+                      VerticalAlignment="Center"
+                      IsHitTestVisible="False"
+                      Opacity="0" />
+              <ContentPresenter Name="PART_ContentPresenter"
+                                Background="Transparent"
+                                Margin="{TemplateBinding Padding}"
+                                Content="{TemplateBinding Content}"
+                                ContentTemplate="{TemplateBinding ContentTemplate}"
+                                HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                                RecognizesAccessKey="True" />
+            </Panel>
+          </Border>
+        </ControlTemplate>
+      </Setter>
     </Style>
-    <Style Selector="Button.StoreCategoryTab:pointerover">
-      <Setter Property="Background" Value="{DynamicResource HoverBgBrush}" />
+    <Style Selector="Button.StoreCategoryNav TextBlock.CatLabel">
+      <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+      <Setter Property="FontWeight" Value="Medium" />
+    </Style>
+    <Style Selector="Button.StoreCategoryNav TextBlock.CatCount">
+      <Setter Property="Foreground" Value="{DynamicResource InkMutedBrush}" />
+    </Style>
+    <Style Selector="Button.StoreCategoryNav:pointerover">
+      <Setter Property="Background" Value="{DynamicResource RailHoverBgBrush}" />
       <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
     </Style>
-    <Style Selector="Button.StoreCategoryTab.Selected">
-      <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
-      <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
-      <Setter Property="FontWeight" Value="SemiBold" />
+    <Style Selector="Button.StoreCategoryNav:pointerover TextBlock.CatLabel">
+      <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+    </Style>
+    <Style Selector="Button.StoreCategoryNav:pressed">
+      <Setter Property="Background" Value="{DynamicResource RailPressedBgBrush}" />
+      <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+    </Style>
+    <Style Selector="Button.StoreCategoryNav:pressed TextBlock.CatLabel">
+      <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+    </Style>
+    <Style Selector="Button.StoreCategoryNav.Selected">
+      <Setter Property="Background" Value="{DynamicResource RailSelectedBgBrush}" />
+      <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+    </Style>
+    <Style Selector="Button.StoreCategoryNav.Selected /template/ Border#PART_CategoryPill">
+      <Setter Property="Opacity" Value="1" />
+    </Style>
+    <Style Selector="Button.StoreCategoryNav.Selected TextBlock.CatLabel">
+      <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+    </Style>
+    <Style Selector="Button.StoreCategoryNav.Selected:pointerover">
+      <Setter Property="Background" Value="{DynamicResource RailSelectedHoverBgBrush}" />
+      <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+    </Style>
+    <Style Selector="Button.StoreCategoryNav.Selected:pressed">
+      <Setter Property="Background" Value="{DynamicResource RailSelectedPressedBgBrush}" />
+      <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
     </Style>
 
     <Style Selector="Border.StoreAppCard">
@@ -36,8 +109,9 @@
       <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
       <Setter Property="BorderThickness" Value="1" />
       <Setter Property="CornerRadius" Value="9" />
-      <Setter Property="Padding" Value="12,11" />
-      <Setter Property="Margin" Value="0,0,10,10" />
+      <Setter Property="Padding" Value="12,10" />
+      <Setter Property="MinHeight" Value="62" />
+      <Setter Property="Cursor" Value="Hand" />
     </Style>
     <Style Selector="Border.StoreAppCard:pointerover">
       <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
@@ -69,7 +143,52 @@
     <Style Selector="Button.StoreCardUpdateBtn:pointerover">
       <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
     </Style>
+    <Style Selector="Button.StoreCardUpdateBtn:pressed">
+      <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
+    </Style>
     <Style Selector="Button.StoreCardUpdateBtn TextBlock">
+      <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+    </Style>
+
+    <!-- Slide-Over Detail Drawer & Backdrop CornerRadius (Respects Modal Rounded Corners When Footer Is Hidden) -->
+    <Style Selector="Border.StoreDetailScrim">
+      <Setter Property="CornerRadius" Value="0,0,11,11" />
+    </Style>
+    <Style Selector="Border.StoreDetailScrim.HasFooter">
+      <Setter Property="CornerRadius" Value="0" />
+    </Style>
+    <Style Selector="Border.StoreDetailDrawer">
+      <Setter Property="CornerRadius" Value="0,0,11,0" />
+    </Style>
+    <Style Selector="Border.StoreDetailDrawer.HasFooter">
+      <Setter Property="CornerRadius" Value="0" />
+    </Style>
+
+    <Style Selector="Border.DetailMetaRow">
+      <Setter Property="Padding" Value="12,8" />
+      <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+      <Setter Property="BorderThickness" Value="0,0,0,1" />
+    </Style>
+
+    <Style Selector="Button.DetailLinkBtn">
+      <Setter Property="Height" Value="22" />
+      <Setter Property="Padding" Value="4,0" />
+      <Setter Property="CornerRadius" Value="5" />
+      <Setter Property="Background" Value="{DynamicResource ClearBgBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource ClearBgBrush}" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="FontWeight" Value="Medium" />
+      <Setter Property="Cursor" Value="Hand" />
+    </Style>
+    <Style Selector="Button.DetailLinkBtn:pointerover">
+      <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+    </Style>
+    <Style Selector="Button.DetailLinkBtn:pressed">
+      <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
+    </Style>
+    <Style Selector="Button.DetailLinkBtn TextBlock">
       <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
     </Style>
   </UserControl.Styles>
@@ -309,20 +428,66 @@
       <!-- ROW 2: FLEXIBLE FIXED-FRAME BODY -->
       <Panel Grid.Row="2" ClipToBounds="True">
 
-        <!-- MODE 1: SOFTWARE STORE (VARIANT C: 3-ELEMENT MINIMAL CARDS + FLOATING STAGING DOCK) -->
+        <!-- MODE 1: SOFTWARE STORE (PROPOSAL A: LEFT CATEGORY RAIL + VIRTUALIZED CARDS + FLOATING DOCK) -->
         <Grid x:Name="StoreModeContainer"
-              RowDefinitions="Auto,*"
+              ColumnDefinitions="172,*"
               IsVisible="{Binding IsStoreMode}">
 
-          <!-- Full-Width Search + Pure-Text Category Strip -->
-          <Border Grid.Row="0"
-                  Padding="18,12,18,10"
-                  BorderBrush="{DynamicResource LineBrush}"
-                  BorderThickness="0,0,0,1">
-            <StackPanel Spacing="9">
-              <!-- Full-Width Canonical Search Box -->
+          <!-- Left 172px Vertical Category Rail (Scrollable on Compact 820x560 Viewports) -->
+          <Border x:Name="StoreCategoryRailBorder"
+                  Grid.Column="0"
+                  Classes="StoreCategoryRail"
+                  Classes.HasFooter="{Binding ShowModalFooter}">
+            <ScrollViewer HorizontalScrollBarVisibility="Disabled"
+                          VerticalScrollBarVisibility="Auto">
+              <ItemsControl x:Name="StoreCategoryList"
+                            Margin="8,10,8,10"
+                            ItemsSource="{Binding CategoryTabs}">
+                <ItemsControl.ItemsPanel>
+                  <ItemsPanelTemplate>
+                    <StackPanel Spacing="2" />
+                  </ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="vm:StoreCategoryTabItem">
+                    <Button Classes="StoreCategoryNav"
+                            Classes.Selected="{Binding IsSelected}"
+                            Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).SelectCategoryCommand}"
+                            CommandParameter="{Binding}">
+                      <Grid ColumnDefinitions="Auto,8,*,6,Auto" VerticalAlignment="Center">
+                        <controls:SvgIcon Grid.Column="0"
+                                          Kind="{Binding IconKind}"
+                                          IconSize="14.5"
+                                          VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="2"
+                                   Classes="CatLabel"
+                                   Text="{Binding Label}"
+                                   FontSize="12.5"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="4"
+                                   Classes="CatCount"
+                                   Text="{Binding ItemCountText}"
+                                   FontFamily="{StaticResource MonoFontFamily}"
+                                   FontSize="11"
+                                   VerticalAlignment="Center" />
+                      </Grid>
+                    </Button>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </ScrollViewer>
+          </Border>
+
+          <!-- Right Main Content: Search Bar + Single Virtualized ListBox + Floating Selection Dock -->
+          <Grid Grid.Column="1" RowDefinitions="Auto,*">
+            <!-- Full-Width Canonical Search Box -->
+            <Border Grid.Row="0"
+                    Padding="14,10"
+                    BorderBrush="{DynamicResource LineBrush}"
+                    BorderThickness="0,0,0,1">
               <Border Classes="SearchBoxShell"
-                      Height="33"
+                      Height="32"
                       Background="{DynamicResource MainBgBrush}">
                 <Grid ColumnDefinitions="Auto,*,Auto">
                   <controls:SvgIcon Grid.Column="0"
@@ -334,8 +499,8 @@
                   <TextBox x:Name="StoreSearchTextBox"
                            Grid.Column="1"
                            Classes="SearchInnerInput"
-                           Height="31"
-                           MinHeight="31"
+                           Height="30"
+                           MinHeight="30"
                            PlaceholderText="{Binding SoftwareStoreSearchPlaceholder, Source={x:Static loc:Loc.Instance}}"
                            Text="{Binding SearchQuery}" />
                   <Button Grid.Column="2"
@@ -347,410 +512,379 @@
                   </Button>
                 </Grid>
               </Border>
+            </Border>
 
-              <!-- Quiet Pure-Text Category Tabs (Zero Icons, Zero Oval Borders) -->
-              <ScrollViewer HorizontalScrollBarVisibility="Hidden"
-                            VerticalScrollBarVisibility="Disabled">
-                <ItemsControl x:Name="StoreCategoryList"
-                              ItemsSource="{Binding CategoryTabs}">
-                  <ItemsControl.ItemsPanel>
-                    <ItemsPanelTemplate>
-                      <StackPanel Orientation="Horizontal" Spacing="4" />
-                    </ItemsPanelTemplate>
-                  </ItemsControl.ItemsPanel>
-                  <ItemsControl.ItemTemplate>
-                    <DataTemplate x:DataType="vm:StoreCategoryTabItem">
-                      <Button Classes="StoreCategoryTab"
-                              Classes.Selected="{Binding IsSelected}"
-                              Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).SelectCategoryCommand}"
-                              CommandParameter="{Binding}"
-                              Content="{Binding Label}" />
-                    </DataTemplate>
-                  </ItemsControl.ItemTemplate>
-                </ItemsControl>
-              </ScrollViewer>
-            </StackPanel>
-          </Border>
-
-          <!-- Scrollable Content + Overlaid Floating Selection Dock -->
-          <Panel Grid.Row="1">
-            <ScrollViewer HorizontalScrollBarVisibility="Disabled"
-                          VerticalScrollBarVisibility="Auto">
-              <StackPanel Margin="18,14,8,16" Spacing="12">
-
-                <!-- 2-Column 3-Element Minimal Cards -->
-                <ItemsControl x:Name="CuratedAppsList"
-                              ItemsSource="{Binding FilteredCuratedApps}">
-                  <ItemsControl.ItemsPanel>
-                    <ItemsPanelTemplate>
-                      <UniformGrid Columns="2" />
-                    </ItemsPanelTemplate>
-                  </ItemsControl.ItemsPanel>
-                  <ItemsControl.ItemTemplate>
-                    <DataTemplate x:DataType="vm:StoreAppCardViewModel">
-                      <Border Classes="StoreAppCard"
-                              Classes.Selected="{Binding ShowSelectedAction}"
-                              Classes.Installed="{Binding IsInstalledUpToDate}">
-                        <Grid ColumnDefinitions="Auto,12,*,10,Auto" VerticalAlignment="Center">
-                          <!-- Element 1: Real App Icon -->
-                          <controls:AppIcon Grid.Column="0"
-                                            Source="{Binding IconBitmap}"
-                                            FallbackGlyph="{Binding FallbackGlyph}"
-                                            NeedsLightBackdrop="{Binding NeedsLightBackdrop}"
-                                            BoxSize="38"
-                                            IconSize="26"
-                                            BoxCornerRadius="9"
-                                            VerticalAlignment="Center" />
-
-                          <!-- Element 2: Name + Inline Bare Version + Summary -->
-                          <StackPanel Grid.Column="2" Spacing="2" VerticalAlignment="Center">
-                            <Grid HorizontalAlignment="Left"
-                                  ColumnDefinitions="*,Auto"
-                                  ColumnSpacing="7"
-                                  VerticalAlignment="Center">
-                              <TextBlock Grid.Column="0"
-                                         Text="{Binding DisplayName}"
-                                         FontSize="13"
-                                         FontWeight="SemiBold"
-                                         TextTrimming="CharacterEllipsis"
-                                         VerticalAlignment="Center" />
-                              <TextBlock Grid.Column="1"
-                                         Text="{Binding VersionText}"
-                                         IsVisible="{Binding HasVersionText}"
-                                         FontFamily="{StaticResource MonoFontFamily}"
-                                         FontSize="11"
-                                         Foreground="{DynamicResource InkMutedBrush}"
-                                         VerticalAlignment="Center" />
-                            </Grid>
-                            <TextBlock Text="{Binding Summary}"
-                                       FontSize="11.5"
-                                       Foreground="{DynamicResource InkSecondaryBrush}"
-                                       TextTrimming="CharacterEllipsis" />
-                          </StackPanel>
-
-                          <!-- Element 3: Strictly One Right Status/Action Slot -->
-                          <Panel Grid.Column="4" VerticalAlignment="Center">
-                            <!-- Installed & Up-to-Date: Bare Green Check Icon Only -->
-                            <Border Width="26"
-                                    Height="26"
-                                    Background="Transparent"
-                                    IsVisible="{Binding ShowInstalledCheck}"
-                                    ToolTip.Tip="{Binding InstalledTooltip}">
-                              <controls:SvgIcon Kind="Check"
-                                                IconSize="16"
-                                                StrokeThickness="2.2"
-                                                Foreground="{DynamicResource DotOnBrush}"
-                                                HorizontalAlignment="Center"
-                                                VerticalAlignment="Center" />
-                            </Border>
-
-                            <!-- Installed & Updatable: Direct Update Button -->
-                            <Button Classes="StoreCardUpdateBtn"
-                                    IsVisible="{Binding ShowUpdateAction}"
-                                    Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).UpdateCuratedAppCommand}"
-                                    CommandParameter="{Binding}"
-                                    ToolTip.Tip="{Binding UpdateTooltip}"
-                                    Content="{Binding SoftwareStoreUpdateSingleAction, Source={x:Static loc:Loc.Instance}}" />
-
-                            <!-- Active in Running Queue: Compact Spinner -->
-                            <Panel Width="26"
-                                   Height="26"
-                                   Background="Transparent"
-                                   IsVisible="{Binding ShowQueuedSpinner}"
-                                   ToolTip.Tip="{Binding SoftwareStoreInstallingStatus, Source={x:Static loc:Loc.Instance}}">
-                              <Ellipse Width="14"
-                                       Height="14"
-                                       Stroke="{DynamicResource LineStrongBrush}"
-                                       StrokeThickness="1.8"
-                                       HorizontalAlignment="Center"
-                                       VerticalAlignment="Center" />
-                              <Arc Classes="OnboardingSpinner"
-                                   Width="14"
-                                   Height="14"
-                                   StartAngle="0"
-                                   SweepAngle="100"
-                                   Stroke="{DynamicResource AccentTextBrush}"
-                                   StrokeThickness="1.8"
-                                   StrokeLineCap="Round"
-                                   HorizontalAlignment="Center"
-                                   VerticalAlignment="Center" />
-                            </Panel>
-
-                            <!-- Available: Single Install Toggle Button -->
-                            <Button Classes="BtnSecondary Compact"
-                                    Height="26"
-                                    Padding="11,0"
-                                    FontSize="11.5"
-                                    IsVisible="{Binding ShowInstallAction}"
-                                    Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).ToggleStoreCardSelectionCommand}"
-                                    CommandParameter="{Binding}"
-                                    Content="{Binding SoftwareStoreOpInstall, Source={x:Static loc:Loc.Instance}}" />
-
-                            <!-- Selected: Solid Accent Button (Click Again to Deselect) -->
-                            <Button Classes="BtnPrimary Compact"
-                                    Height="26"
-                                    Padding="11,0"
-                                    FontSize="11.5"
-                                    IsVisible="{Binding ShowSelectedAction}"
-                                    Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).ToggleStoreCardSelectionCommand}"
-                                    CommandParameter="{Binding}"
-                                    Content="{Binding SoftwareStoreSelectedBadge, Source={x:Static loc:Loc.Instance}}" />
+            <!-- Bounded Panel Hosting True Virtualized ListBox + Empty State + Floating Staging Dock -->
+            <Panel Grid.Row="1">
+              <ListBox x:Name="CuratedAppsList"
+                       Classes="VirtualizedFlatList"
+                       ItemsSource="{Binding StoreFeedRows}"
+                       Padding="14,12,14,12"
+                       ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                       ScrollViewer.VerticalScrollBarVisibility="Auto">
+                <ListBox.ItemsPanel>
+                  <ItemsPanelTemplate>
+                    <VirtualizingStackPanel />
+                  </ItemsPanelTemplate>
+                </ListBox.ItemsPanel>
+                <ListBox.DataTemplates>
+                  <!-- Reusable Single Curated App Card Template (Zero Duplication, Strict Compiled Bindings) -->
+                  <DataTemplate DataType="vm:StoreAppCardViewModel">
+                    <Border Classes="StoreAppCard"
+                            Classes.Selected="{Binding ShowSelectedAction}"
+                            Classes.Installed="{Binding IsInstalledUpToDate}"
+                            PointerPressed="OnStoreAppCardPointerPressed">
+                      <Grid ColumnDefinitions="Auto,11,*,8,Auto" VerticalAlignment="Center">
+                        <controls:AppIcon Grid.Column="0"
+                                          Source="{Binding IconBitmap}"
+                                          FallbackGlyph="{Binding FallbackGlyph}"
+                                          NeedsLightBackdrop="{Binding NeedsLightBackdrop}"
+                                          BoxSize="36"
+                                          IconSize="24"
+                                          BoxCornerRadius="8"
+                                          VerticalAlignment="Center" />
+                        <StackPanel Grid.Column="2" Spacing="2" VerticalAlignment="Center">
+                          <TextBlock Text="{Binding DisplayName}"
+                                     FontSize="13"
+                                     FontWeight="SemiBold"
+                                     TextTrimming="CharacterEllipsis" />
+                          <TextBlock Text="{Binding CardSubtitle}"
+                                     FontSize="11.5"
+                                     Foreground="{DynamicResource InkSecondaryBrush}"
+                                     TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                        <Panel Grid.Column="4" VerticalAlignment="Center">
+                          <Border Width="26"
+                                  Height="26"
+                                  Background="Transparent"
+                                  IsVisible="{Binding ShowInstalledCheck}"
+                                  ToolTip.Tip="{Binding InstalledTooltip}">
+                            <controls:SvgIcon Kind="Check"
+                                              IconSize="16"
+                                              StrokeThickness="2.2"
+                                              Foreground="{DynamicResource DotOnBrush}"
+                                              HorizontalAlignment="Center"
+                                              VerticalAlignment="Center" />
+                          </Border>
+                          <Button Classes="StoreCardUpdateBtn"
+                                  IsVisible="{Binding ShowUpdateAction}"
+                                  Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).UpdateCuratedAppCommand}"
+                                  CommandParameter="{Binding}"
+                                  ToolTip.Tip="{Binding UpdateTooltip}"
+                                  Content="{Binding SoftwareStoreUpdateSingleAction, Source={x:Static loc:Loc.Instance}}" />
+                          <Panel Width="26"
+                                 Height="26"
+                                 Background="Transparent"
+                                 IsVisible="{Binding ShowQueuedSpinner}"
+                                 ToolTip.Tip="{Binding SoftwareStoreInstallingStatus, Source={x:Static loc:Loc.Instance}}">
+                            <Ellipse Width="14"
+                                     Height="14"
+                                     Stroke="{DynamicResource LineStrongBrush}"
+                                     StrokeThickness="1.8"
+                                     HorizontalAlignment="Center"
+                                     VerticalAlignment="Center" />
+                            <Arc Classes="OnboardingSpinner"
+                                 Width="14"
+                                 Height="14"
+                                 StartAngle="0"
+                                 SweepAngle="100"
+                                 Stroke="{DynamicResource AccentTextBrush}"
+                                 StrokeThickness="1.8"
+                                 StrokeLineCap="Round"
+                                 HorizontalAlignment="Center"
+                                 VerticalAlignment="Center" />
                           </Panel>
-                        </Grid>
-                      </Border>
-                    </DataTemplate>
-                  </ItemsControl.ItemTemplate>
-                </ItemsControl>
+                          <Button Classes="BtnSecondary Compact"
+                                  Height="26"
+                                  Padding="10,0"
+                                  FontSize="11.5"
+                                  IsVisible="{Binding ShowInstallAction}"
+                                  Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).ToggleStoreCardSelectionCommand}"
+                                  CommandParameter="{Binding}"
+                                  Content="{Binding SoftwareStoreOpInstall, Source={x:Static loc:Loc.Instance}}" />
+                          <Button Classes="BtnPrimary Compact"
+                                  Height="26"
+                                  Padding="10,0"
+                                  FontSize="11.5"
+                                  IsVisible="{Binding ShowSelectedAction}"
+                                  Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).ToggleStoreCardSelectionCommand}"
+                                  CommandParameter="{Binding}"
+                                  Content="{Binding SoftwareStoreSelectedBadge, Source={x:Static loc:Loc.Instance}}" />
+                        </Panel>
+                      </Grid>
+                    </Border>
+                  </DataTemplate>
 
-                <!-- Direct WinGet Package ID Install Card -->
-                <Border x:Name="DirectWingetIdCard"
-                        IsVisible="{Binding CanDirectInstallWingetId}"
-                        Margin="0,0,10,0"
-                        Background="{DynamicResource SubtleBgBrush}"
-                        BorderBrush="{DynamicResource LineStrongBrush}"
-                        BorderThickness="1"
-                        CornerRadius="9"
-                        Padding="14,10">
-                  <Grid ColumnDefinitions="Auto,12,*,Auto" VerticalAlignment="Center">
-                    <controls:SvgIcon Grid.Column="0"
-                                      Kind="Package"
-                                      IconSize="18"
-                                      Foreground="{DynamicResource AccentTextBrush}"
-                                      VerticalAlignment="Center" />
-                    <StackPanel Grid.Column="2" Spacing="2" VerticalAlignment="Center">
-                      <TextBlock Text="{Binding DirectWingetIdText}"
-                                 FontFamily="{StaticResource MonoFontFamily}"
-                                 FontSize="12.5"
-                                 FontWeight="SemiBold" />
-                      <TextBlock Text="{Binding SoftwareStoreDirectIdHint, Source={x:Static loc:Loc.Instance}}"
-                                 FontSize="11.5"
-                                 Foreground="{DynamicResource InkSecondaryBrush}" />
-                    </StackPanel>
-                    <Panel Grid.Column="3" VerticalAlignment="Center">
-                      <Button Classes="BtnSecondary Compact"
-                              Height="26"
-                              Padding="11,0"
-                              FontSize="11.5"
-                              IsVisible="{Binding ShowDirectWingetInstallAction}"
-                              Command="{Binding ToggleDirectWingetIdCommand}"
-                              Content="{Binding SoftwareStoreOpInstall, Source={x:Static loc:Loc.Instance}}" />
-                      <Button Classes="BtnPrimary Compact"
-                              Height="26"
-                              Padding="11,0"
-                              FontSize="11.5"
-                              IsVisible="{Binding ShowDirectWingetSelectedAction}"
-                              Command="{Binding ToggleDirectWingetIdCommand}"
-                              Content="{Binding SoftwareStoreSelectedBadge, Source={x:Static loc:Loc.Instance}}" />
-                    </Panel>
-                  </Grid>
-                </Border>
+                  <!-- 1-Column or 2-Column Curated App Card Row -->
+                  <DataTemplate DataType="vm:StoreAppPairRow">
+                    <Grid Margin="0,0,0,9">
+                      <Grid IsVisible="{Binding IsTwoColumn}"
+                            ColumnDefinitions="*,10,*">
+                        <ContentControl Grid.Column="0"
+                                        Content="{Binding Left}"
+                                        HorizontalContentAlignment="Stretch" />
+                        <ContentControl Grid.Column="2"
+                                        IsVisible="{Binding HasRight}"
+                                        Content="{Binding Right}"
+                                        HorizontalContentAlignment="Stretch" />
+                      </Grid>
 
-                <!-- Live Community Catalog (WinGet) Search Section -->
-                <StackPanel IsVisible="{Binding ShowCommunitySection}"
-                            Margin="0,4,10,0"
-                            Spacing="8">
-                  <Grid ColumnDefinitions="Auto,8,*">
-                    <TextBlock Grid.Column="0"
-                               Text="{Binding SoftwareStoreCommunityHeader, Source={x:Static loc:Loc.Instance}}"
-                               FontSize="12"
-                               FontWeight="SemiBold"
-                               Foreground="{DynamicResource InkSecondaryBrush}"
-                               VerticalAlignment="Center" />
-                    <Panel Grid.Column="2"
-                           Width="13"
-                           Height="13"
-                           HorizontalAlignment="Left"
-                           VerticalAlignment="Center"
-                           IsVisible="{Binding IsSearchingCommunity}">
-                      <Ellipse Width="13" Height="13" Stroke="{DynamicResource LineStrongBrush}" StrokeThickness="1.6" />
-                      <Arc Classes="OnboardingSpinner"
-                           Width="13" Height="13"
-                           StartAngle="0" SweepAngle="100"
-                           Stroke="{DynamicResource AccentTextBrush}" StrokeThickness="1.6" StrokeLineCap="Round" />
-                    </Panel>
-                  </Grid>
+                      <ContentControl IsVisible="{Binding IsSingleColumn}"
+                                      Content="{Binding Left}"
+                                      HorizontalContentAlignment="Stretch" />
+                    </Grid>
+                  </DataTemplate>
 
-                  <ItemsControl ItemsSource="{Binding CommunityResults}">
-                    <ItemsControl.ItemTemplate>
-                      <DataTemplate x:DataType="vm:CommunityPackageItemViewModel">
-                        <Border Classes="FlatRow Compact">
-                          <Grid ColumnDefinitions="Auto,10,*,Auto" VerticalAlignment="Center">
-                            <Panel Grid.Column="0"
-                                   Width="28"
-                                   Height="28"
-                                   VerticalAlignment="Center">
-                              <controls:AppIcon IsVisible="{Binding HasIconBitmap}"
-                                                Source="{Binding IconBitmap}"
-                                                NeedsLightBackdrop="{Binding NeedsLightBackdrop}"
-                                                FallbackGlyph="{Binding FallbackGlyph}"
-                                                BoxSize="28"
-                                                IconSize="20"
-                                                BoxCornerRadius="6" />
-                              <Border IsVisible="{Binding ShowPackagePlaceholder}"
-                                      Width="28"
-                                      Height="28"
-                                      CornerRadius="6"
-                                      Background="{DynamicResource SubtleBgBrush}"
-                                      BorderBrush="{DynamicResource LineBrush}"
-                                      BorderThickness="1">
-                                <controls:SvgIcon Kind="Package"
-                                                  IconSize="15"
-                                                  Foreground="{DynamicResource InkMutedBrush}"
-                                                  HorizontalAlignment="Center"
-                                                  VerticalAlignment="Center" />
-                              </Border>
-                            </Panel>
-                            <StackPanel Grid.Column="2" Spacing="1" VerticalAlignment="Center">
-                              <TextBlock Text="{Binding DisplayName}"
-                                         FontSize="12.5"
-                                         FontWeight="Medium"
-                                         TextTrimming="CharacterEllipsis" />
-                              <TextBlock Text="{Binding MetaText}"
-                                         FontFamily="{StaticResource MonoFontFamily}"
-                                         FontSize="11"
-                                         Foreground="{DynamicResource InkMutedBrush}"
-                                         TextTrimming="CharacterEllipsis" />
-                            </StackPanel>
-                            <Panel Grid.Column="3" VerticalAlignment="Center">
-                              <Border Width="26"
-                                      Height="26"
-                                      Background="Transparent"
-                                      IsVisible="{Binding ShowInstalledCheck}"
-                                      ToolTip.Tip="{Binding SoftwareStoreInstalledBadge, Source={x:Static loc:Loc.Instance}}">
-                                <controls:SvgIcon Kind="Check"
-                                                  IconSize="15"
-                                                  StrokeThickness="2.2"
-                                                  Foreground="{DynamicResource DotOnBrush}"
-                                                  HorizontalAlignment="Center"
-                                                  VerticalAlignment="Center" />
-                              </Border>
-                              <Button Classes="BtnSecondary Compact"
-                                      Height="26"
-                                      Padding="11,0"
-                                      FontSize="11.5"
-                                      IsVisible="{Binding ShowInstallAction}"
-                                      Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).ToggleCommunityPackageCommand}"
-                                      CommandParameter="{Binding}"
-                                      Content="{Binding SoftwareStoreOpInstall, Source={x:Static loc:Loc.Instance}}" />
-                              <Button Classes="BtnPrimary Compact"
-                                      Height="26"
-                                      Padding="11,0"
-                                      FontSize="11.5"
-                                      IsVisible="{Binding ShowSelectedAction}"
-                                      Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).ToggleCommunityPackageCommand}"
-                                      CommandParameter="{Binding}"
-                                      Content="{Binding SoftwareStoreSelectedBadge, Source={x:Static loc:Loc.Instance}}" />
-                            </Panel>
-                          </Grid>
-                        </Border>
-                      </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                  </ItemsControl>
-                </StackPanel>
+                  <!-- Direct WinGet Package ID Install Card Row -->
+                  <DataTemplate DataType="vm:StoreDirectWingetRow">
+                    <Border x:Name="DirectWingetIdCard"
+                            IsVisible="{Binding Owner.CanDirectInstallWingetId}"
+                            Margin="0,2,0,10"
+                            Background="{DynamicResource SubtleBgBrush}"
+                            BorderBrush="{DynamicResource LineStrongBrush}"
+                            BorderThickness="1"
+                            CornerRadius="9"
+                            Padding="14,10">
+                      <Grid ColumnDefinitions="Auto,12,*,Auto" VerticalAlignment="Center">
+                        <controls:SvgIcon Grid.Column="0"
+                                          Kind="Package"
+                                          IconSize="18"
+                                          Foreground="{DynamicResource AccentTextBrush}"
+                                          VerticalAlignment="Center" />
+                        <StackPanel Grid.Column="2" Spacing="2" VerticalAlignment="Center">
+                          <TextBlock Text="{Binding Owner.DirectWingetIdText}"
+                                     FontFamily="{StaticResource MonoFontFamily}"
+                                     FontSize="12.5"
+                                     FontWeight="SemiBold" />
+                          <TextBlock Text="{Binding SoftwareStoreDirectIdHint, Source={x:Static loc:Loc.Instance}}"
+                                     FontSize="11.5"
+                                     Foreground="{DynamicResource InkSecondaryBrush}" />
+                        </StackPanel>
+                        <Panel Grid.Column="3" VerticalAlignment="Center">
+                          <Button Classes="BtnSecondary Compact"
+                                  Height="26"
+                                  Padding="11,0"
+                                  FontSize="11.5"
+                                  IsVisible="{Binding Owner.ShowDirectWingetInstallAction}"
+                                  Command="{Binding Owner.ToggleDirectWingetIdCommand}"
+                                  Content="{Binding SoftwareStoreOpInstall, Source={x:Static loc:Loc.Instance}}" />
+                          <Button Classes="BtnPrimary Compact"
+                                  Height="26"
+                                  Padding="11,0"
+                                  FontSize="11.5"
+                                  IsVisible="{Binding Owner.ShowDirectWingetSelectedAction}"
+                                  Command="{Binding Owner.ToggleDirectWingetIdCommand}"
+                                  Content="{Binding SoftwareStoreSelectedBadge, Source={x:Static loc:Loc.Instance}}" />
+                        </Panel>
+                      </Grid>
+                    </Border>
+                  </DataTemplate>
 
-                <!-- Empty Search State -->
-                <StackPanel IsVisible="{Binding ShowStoreEmptyState}"
-                            HorizontalAlignment="Center"
-                            VerticalAlignment="Center"
-                            Margin="0,54,10,0"
-                            Spacing="8">
-                  <controls:SvgIcon Kind="Search"
-                                    IconSize="24"
-                                    Foreground="{DynamicResource InkMutedBrush}"
-                                    HorizontalAlignment="Center" />
-                  <TextBlock Text="{Binding SoftwareStoreEmptySearch, Source={x:Static loc:Loc.Instance}}"
-                             FontSize="13"
-                             Foreground="{DynamicResource InkSecondaryBrush}"
-                             HorizontalAlignment="Center" />
-                </StackPanel>
+                  <!-- Community Catalog Header Row -->
+                  <DataTemplate DataType="vm:StoreCommunityHeaderRow">
+                    <Grid ColumnDefinitions="Auto,8,*"
+                          Margin="0,8,0,6">
+                      <TextBlock Grid.Column="0"
+                                 Text="{Binding SoftwareStoreCommunityHeader, Source={x:Static loc:Loc.Instance}}"
+                                 FontSize="12"
+                                 FontWeight="SemiBold"
+                                 Foreground="{DynamicResource InkSecondaryBrush}"
+                                 VerticalAlignment="Center" />
+                      <Panel Grid.Column="2"
+                             Width="13"
+                             Height="13"
+                             HorizontalAlignment="Left"
+                             VerticalAlignment="Center"
+                             IsVisible="{Binding Owner.IsSearchingCommunity}">
+                        <Ellipse Width="13" Height="13" Stroke="{DynamicResource LineStrongBrush}" StrokeThickness="1.6" />
+                        <Arc Classes="OnboardingSpinner"
+                             Width="13" Height="13"
+                             StartAngle="0" SweepAngle="100"
+                             Stroke="{DynamicResource AccentTextBrush}" StrokeThickness="1.6" StrokeLineCap="Round" />
+                      </Panel>
+                    </Grid>
+                  </DataTemplate>
 
-                <!-- Bottom Clearance Spacer When Floating Selection Dock Is Active -->
-                <Border Height="60" IsVisible="{Binding ShowSelectionDock}" />
+                  <!-- Community Catalog Package Row (Clickable for WinGet Details) -->
+                  <DataTemplate DataType="vm:StoreCommunityPackageRow">
+                    <Border Classes="FlatRow Compact Clickable"
+                            PointerPressed="OnCommunityPackageRowPointerPressed">
+                      <Grid ColumnDefinitions="Auto,10,*,Auto" VerticalAlignment="Center">
+                        <Panel Grid.Column="0"
+                               Width="28"
+                               Height="28"
+                               VerticalAlignment="Center">
+                          <controls:AppIcon IsVisible="{Binding Package.HasIconBitmap}"
+                                            Source="{Binding Package.IconBitmap}"
+                                            NeedsLightBackdrop="{Binding Package.NeedsLightBackdrop}"
+                                            FallbackGlyph="{Binding Package.FallbackGlyph}"
+                                            BoxSize="28"
+                                            IconSize="20"
+                                            BoxCornerRadius="6" />
+                          <Border IsVisible="{Binding Package.ShowPackagePlaceholder}"
+                                  Width="28"
+                                  Height="28"
+                                  CornerRadius="6"
+                                  Background="{DynamicResource SubtleBgBrush}"
+                                  BorderBrush="{DynamicResource LineBrush}"
+                                  BorderThickness="1">
+                            <controls:SvgIcon Kind="Package"
+                                              IconSize="15"
+                                              Foreground="{DynamicResource InkMutedBrush}"
+                                              HorizontalAlignment="Center"
+                                              VerticalAlignment="Center" />
+                          </Border>
+                        </Panel>
+                        <StackPanel Grid.Column="2" Spacing="1" VerticalAlignment="Center">
+                          <TextBlock Text="{Binding Package.DisplayName}"
+                                     FontSize="12.5"
+                                     FontWeight="Medium"
+                                     TextTrimming="CharacterEllipsis" />
+                          <TextBlock Text="{Binding Package.MetaText}"
+                                     FontFamily="{StaticResource MonoFontFamily}"
+                                     FontSize="11"
+                                     Foreground="{DynamicResource InkMutedBrush}"
+                                     TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                        <Panel Grid.Column="3" VerticalAlignment="Center">
+                          <Border Width="26"
+                                  Height="26"
+                                  Background="Transparent"
+                                  IsVisible="{Binding Package.ShowInstalledCheck}"
+                                  ToolTip.Tip="{Binding SoftwareStoreInstalledBadge, Source={x:Static loc:Loc.Instance}}">
+                            <controls:SvgIcon Kind="Check"
+                                              IconSize="15"
+                                              StrokeThickness="2.2"
+                                              Foreground="{DynamicResource DotOnBrush}"
+                                              HorizontalAlignment="Center"
+                                              VerticalAlignment="Center" />
+                          </Border>
+                          <Button Classes="BtnSecondary Compact"
+                                  Height="26"
+                                  Padding="11,0"
+                                  FontSize="11.5"
+                                  IsVisible="{Binding Package.ShowInstallAction}"
+                                  Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).ToggleCommunityPackageCommand}"
+                                  CommandParameter="{Binding Package}"
+                                  Content="{Binding SoftwareStoreOpInstall, Source={x:Static loc:Loc.Instance}}" />
+                          <Button Classes="BtnPrimary Compact"
+                                  Height="26"
+                                  Padding="11,0"
+                                  FontSize="11.5"
+                                  IsVisible="{Binding Package.ShowSelectedAction}"
+                                  Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).ToggleCommunityPackageCommand}"
+                                  CommandParameter="{Binding Package}"
+                                  Content="{Binding SoftwareStoreSelectedBadge, Source={x:Static loc:Loc.Instance}}" />
+                        </Panel>
+                      </Grid>
+                    </Border>
+                  </DataTemplate>
+
+                  <!-- Bottom Clearance Spacer When Floating Selection Dock Is Active -->
+                  <DataTemplate DataType="vm:StoreDockSpacerRow">
+                    <Border Height="64" Background="Transparent" />
+                  </DataTemplate>
+                </ListBox.DataTemplates>
+              </ListBox>
+
+              <!-- Empty Search State -->
+              <StackPanel IsVisible="{Binding ShowStoreEmptyState}"
+                          HorizontalAlignment="Center"
+                          VerticalAlignment="Center"
+                          Spacing="8">
+                <controls:SvgIcon Kind="Search"
+                                  IconSize="24"
+                                  Foreground="{DynamicResource InkMutedBrush}"
+                                  HorizontalAlignment="Center" />
+                <TextBlock Text="{Binding SoftwareStoreEmptySearch, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="13"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           HorizontalAlignment="Center" />
               </StackPanel>
-            </ScrollViewer>
 
-            <!-- Adaptive Floating Staging Dock (Visible ONLY When >=1 App Is Selected) -->
-            <Border x:Name="StoreSelectionDock"
-                    IsVisible="{Binding ShowSelectionDock}"
-                    VerticalAlignment="Bottom"
-                    HorizontalAlignment="Stretch"
-                    Height="50"
-                    Margin="18,0,18,14"
-                    Padding="14,0,12,0"
-                    CornerRadius="10"
-                    Background="{DynamicResource ToastBgBrush}"
-                    BorderBrush="{DynamicResource LineStrongBrush}"
-                    BorderThickness="1"
-                    BoxShadow="{DynamicResource ToastShadow}">
-              <Grid ColumnDefinitions="*,Auto" VerticalAlignment="Center">
-                <StackPanel Grid.Column="0"
-                            Orientation="Horizontal"
-                            Spacing="10"
-                            VerticalAlignment="Center">
-                  <!-- Selected App Preview Micro-Icons -->
-                  <StackPanel Orientation="Horizontal"
-                              Spacing="4"
+              <!-- Adaptive Floating Staging Dock (Visible ONLY When >=1 App Is Selected) -->
+              <Border x:Name="StoreSelectionDock"
+                      IsVisible="{Binding ShowSelectionDock}"
+                      VerticalAlignment="Bottom"
+                      HorizontalAlignment="Stretch"
+                      Height="50"
+                      Margin="14,0,14,12"
+                      Padding="14,0,12,0"
+                      CornerRadius="10"
+                      Background="{DynamicResource ToastBgBrush}"
+                      BorderBrush="{DynamicResource LineStrongBrush}"
+                      BorderThickness="1"
+                      BoxShadow="{DynamicResource ToastShadow}">
+                <Grid ColumnDefinitions="*,Auto" VerticalAlignment="Center">
+                  <StackPanel Grid.Column="0"
+                              Orientation="Horizontal"
+                              Spacing="10"
+                              VerticalAlignment="Center">
+                    <!-- Selected App Preview Micro-Icons -->
+                    <StackPanel Orientation="Horizontal"
+                                Spacing="4"
+                                VerticalAlignment="Center"
+                                Background="Transparent"
+                                ToolTip.Tip="{Binding SelectedAppsTooltip}">
+                      <ItemsControl ItemsSource="{Binding SelectedPreviewIcons}">
+                        <ItemsControl.ItemsPanel>
+                          <ItemsPanelTemplate>
+                            <StackPanel Orientation="Horizontal" Spacing="4" />
+                          </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                          <DataTemplate x:DataType="vm:SelectedAppPreviewItem">
+                            <controls:AppIcon Source="{Binding IconBitmap}"
+                                              FallbackGlyph="{Binding FallbackGlyph}"
+                                              NeedsLightBackdrop="{Binding NeedsLightBackdrop}"
+                                              BoxSize="22"
+                                              IconSize="15"
+                                              BoxCornerRadius="5" />
+                          </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                      </ItemsControl>
+                      <TextBlock Text="{Binding SelectedOverflowText}"
+                                 IsVisible="{Binding HasSelectedOverflow}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="11"
+                                 Foreground="{DynamicResource InkMutedBrush}"
+                                 Margin="2,0,0,0"
+                                 VerticalAlignment="Center" />
+                    </StackPanel>
+
+                    <Border Width="1"
+                            Height="16"
+                            Background="{DynamicResource LineBrush}"
+                            IsVisible="{Binding ShowAutoSealOption}"
+                            VerticalAlignment="Center" />
+
+                    <CheckBox IsVisible="{Binding ShowAutoSealOption}"
+                              IsChecked="{Binding AutoSealAfterInstall}"
                               VerticalAlignment="Center"
-                              Background="Transparent"
-                              ToolTip.Tip="{Binding SelectedAppsTooltip}">
-                    <ItemsControl ItemsSource="{Binding SelectedPreviewIcons}">
-                      <ItemsControl.ItemsPanel>
-                        <ItemsPanelTemplate>
-                          <StackPanel Orientation="Horizontal" Spacing="4" />
-                        </ItemsPanelTemplate>
-                      </ItemsControl.ItemsPanel>
-                      <ItemsControl.ItemTemplate>
-                        <DataTemplate x:DataType="vm:SelectedAppPreviewItem">
-                          <controls:AppIcon Source="{Binding IconBitmap}"
-                                            FallbackGlyph="{Binding FallbackGlyph}"
-                                            NeedsLightBackdrop="{Binding NeedsLightBackdrop}"
-                                            BoxSize="22"
-                                            IconSize="15"
-                                            BoxCornerRadius="5" />
-                        </DataTemplate>
-                      </ItemsControl.ItemTemplate>
-                    </ItemsControl>
-                    <TextBlock Text="{Binding SelectedOverflowText}"
-                               IsVisible="{Binding HasSelectedOverflow}"
-                               FontFamily="{StaticResource MonoFontFamily}"
-                               FontSize="11"
-                               Foreground="{DynamicResource InkMutedBrush}"
-                               Margin="2,0,0,0"
-                               VerticalAlignment="Center" />
+                              FontSize="12"
+                              Content="{Binding SoftwareStoreAutoSealLabel, Source={x:Static loc:Loc.Instance}}" />
                   </StackPanel>
 
-                  <Border Width="1"
-                          Height="16"
-                          Background="{DynamicResource LineBrush}"
-                          IsVisible="{Binding ShowAutoSealOption}"
-                          VerticalAlignment="Center" />
-
-                  <CheckBox IsVisible="{Binding ShowAutoSealOption}"
-                            IsChecked="{Binding AutoSealAfterInstall}"
-                            VerticalAlignment="Center"
+                  <StackPanel Grid.Column="1"
+                              Orientation="Horizontal"
+                              Spacing="6"
+                              VerticalAlignment="Center">
+                    <Button Classes="BtnQuiet Compact"
+                            Height="28"
                             FontSize="12"
-                            Content="{Binding SoftwareStoreAutoSealLabel, Source={x:Static loc:Loc.Instance}}" />
-                </StackPanel>
-
-                <StackPanel Grid.Column="1"
-                            Orientation="Horizontal"
-                            Spacing="6"
-                            VerticalAlignment="Center">
-                  <Button Classes="BtnQuiet Compact"
-                          Height="28"
-                          FontSize="12"
-                          Command="{Binding ClearSelectionCommand}"
-                          Content="{Binding SoftwareStoreClearSelection, Source={x:Static loc:Loc.Instance}}" />
-                  <Button x:Name="InstallSelectedButton"
-                          Classes="BtnPrimary Compact"
-                          Height="30"
-                          Padding="13,0"
-                          Command="{Binding InstallSelectedCommand}"
-                          Content="{Binding StorePrimaryActionText}" />
-                </StackPanel>
-              </Grid>
-            </Border>
-          </Panel>
+                            Command="{Binding ClearSelectionCommand}"
+                            Content="{Binding SoftwareStoreClearSelection, Source={x:Static loc:Loc.Instance}}" />
+                    <Button x:Name="InstallSelectedButton"
+                            Classes="BtnPrimary Compact"
+                            Height="30"
+                            Padding="13,0"
+                            Command="{Binding InstallSelectedCommand}"
+                            Content="{Binding StorePrimaryActionText}" />
+                  </StackPanel>
+                </Grid>
+              </Border>
+            </Panel>
+          </Grid>
         </Grid>
 
         <!-- MODE 2: INSTALLED SOFTWARE INVENTORY -->
@@ -847,7 +981,8 @@
                             IsVisible="{Binding HasFilteredInventoryApps}">
                 <ItemsControl.ItemTemplate>
                   <DataTemplate x:DataType="vm:InventoryAppItemViewModel">
-                    <Border Classes="FlatRow Compact">
+                    <Border Classes="FlatRow Compact Clickable"
+                            PointerPressed="OnInventoryItemRowPointerPressed">
                       <Grid ColumnDefinitions="Auto,10,*,12,Auto,12,Auto" VerticalAlignment="Center">
                         <controls:AppIcon Grid.Column="0"
                                           Source="{Binding IconBitmap}"
@@ -978,7 +1113,9 @@
                               IsVisible="{Binding IsBuiltInSectionExpanded}">
                   <ItemsControl.ItemTemplate>
                     <DataTemplate x:DataType="vm:InventoryAppItemViewModel">
-                      <Border Classes="FlatRow Compact" Opacity="0.72">
+                      <Border Classes="FlatRow Compact Clickable"
+                              Opacity="0.78"
+                              PointerPressed="OnInventoryItemRowPointerPressed">
                         <Grid ColumnDefinitions="Auto,10,*,Auto" VerticalAlignment="Center">
                           <controls:AppIcon Grid.Column="0"
                                             Source="{Binding IconBitmap}"
@@ -1068,7 +1205,6 @@
                 <DataTemplate x:DataType="vm:SoftwareQueueItemViewModel">
                   <Border Classes="FlatRow Compact">
                     <Grid ColumnDefinitions="Auto,10,Auto,10,*,10,Auto" VerticalAlignment="Center">
-                      <!-- Per-Item Status Icon -->
                       <Panel Grid.Column="0" Width="16" Height="16" VerticalAlignment="Center">
                         <Ellipse Width="7" Height="7"
                                  Fill="{DynamicResource DotOffBrush}"
@@ -1095,7 +1231,6 @@
                                           IsVisible="{Binding IsCanceled}" />
                       </Panel>
 
-                      <!-- Real App Icon -->
                       <controls:AppIcon Grid.Column="2"
                                         Source="{Binding IconBitmap}"
                                         FallbackGlyph="{Binding FallbackGlyph}"
@@ -1105,7 +1240,6 @@
                                         BoxCornerRadius="6"
                                         VerticalAlignment="Center" />
 
-                      <!-- Name + Non-Default Operation + Non-Redundant Detail -->
                       <StackPanel Grid.Column="4" Spacing="1" VerticalAlignment="Center">
                         <Grid HorizontalAlignment="Left" ColumnDefinitions="*,Auto" ColumnSpacing="6">
                           <TextBlock Grid.Column="0"
@@ -1145,7 +1279,6 @@
                         </Panel>
                       </StackPanel>
 
-                      <!-- Per-Item Single Icon Action -->
                       <StackPanel Grid.Column="6" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
                         <Button Classes="IconBtn"
                                 Width="26"
@@ -1268,7 +1401,6 @@
                        TextAlignment="Center"
                        TextWrapping="Wrap" />
 
-            <!-- Failed Items Summary Box (If Any) -->
             <Border IsVisible="{Binding HasFailedSummaryItems}"
                     Background="{DynamicResource SubtleBgBrush}"
                     BorderBrush="{DynamicResource LineBrush}"
@@ -1307,6 +1439,569 @@
             </Border>
           </StackPanel>
         </ScrollViewer>
+
+        <!-- UNIGETUI-INSPIRED RIGHT SLIDE-OVER WINGET PACKAGE DETAIL DRAWER -->
+        <Panel x:Name="PackageDetailOverlay"
+               IsVisible="{Binding IsDetailDrawerOpen}"
+               ZIndex="40">
+          <!-- Click-Outside Dim Scrim -->
+          <Border x:Name="PackageDetailScrim"
+                  Classes="StoreDetailScrim"
+                  Classes.HasFooter="{Binding ShowModalFooter}"
+                  Background="{DynamicResource MaskBgBrush}"
+                  Opacity="0.48"
+                  PointerPressed="OnDetailDrawerScrimPointerPressed" />
+
+          <!-- Right Slide-Over Drawer Card -->
+          <Border x:Name="PackageDetailDrawer"
+                  IsVisible="{Binding IsDetailDrawerOpen}"
+                  Classes="ActivityDrawer StoreDetailDrawer"
+                  Classes.HasFooter="{Binding ShowModalFooter}"
+                  HorizontalAlignment="Right"
+                  VerticalAlignment="Stretch"
+                  Width="404"
+                  Background="{DynamicResource MainBgBrush}"
+                  BorderBrush="{DynamicResource LineStrongBrush}"
+                  BorderThickness="1,0,0,0"
+                  BoxShadow="{DynamicResource DrawerShadow}">
+            <Panel DataContext="{Binding DetailDrawer}">
+              <Grid x:DataType="vm:StoreDetailDrawerViewModel"
+                    RowDefinitions="Auto,*">
+              <!-- Drawer Header -->
+              <Border Grid.Row="0"
+                      Padding="18,14,14,14"
+                      BorderBrush="{DynamicResource LineBrush}"
+                      BorderThickness="0,0,0,1">
+                <Grid ColumnDefinitions="Auto,12,*,Auto" VerticalAlignment="Center">
+                  <controls:AppIcon Grid.Column="0"
+                                    Source="{Binding IconBitmap}"
+                                    FallbackGlyph="{Binding FallbackGlyph}"
+                                    NeedsLightBackdrop="{Binding NeedsLightBackdrop}"
+                                    BoxSize="44"
+                                    IconSize="30"
+                                    BoxCornerRadius="10"
+                                    VerticalAlignment="Center" />
+
+                  <StackPanel Grid.Column="2" Spacing="2" VerticalAlignment="Center">
+                    <TextBlock x:Name="DetailDrawerTitleText"
+                               Text="{Binding DisplayName}"
+                               FontSize="15"
+                               FontWeight="SemiBold"
+                               TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{Binding Publisher}"
+                               IsVisible="{Binding HasPublisher}"
+                               FontSize="12"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               TextTrimming="CharacterEllipsis" />
+                  </StackPanel>
+
+                  <Button x:Name="CloseDetailDrawerButton"
+                          Grid.Column="3"
+                          Classes="IconBtn"
+                          Width="28"
+                          Height="28"
+                          VerticalAlignment="Top"
+                          Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).CloseDetailDrawerCommand}"
+                          ToolTip.Tip="{Binding CommonClose, Source={x:Static loc:Loc.Instance}}">
+                    <controls:SvgIcon Kind="Close" IconSize="14" />
+                  </Button>
+                </Grid>
+              </Border>
+
+              <!-- Drawer Scrollable Body -->
+              <ScrollViewer x:Name="DetailDrawerScrollViewer"
+                            Grid.Row="1"
+                            HorizontalScrollBarVisibility="Disabled"
+                            VerticalScrollBarVisibility="Auto">
+                <StackPanel Margin="18,14,18,18" Spacing="14">
+                  <!-- Status & Action Bar -->
+                  <Grid ColumnDefinitions="*,Auto" VerticalAlignment="Center">
+                    <Grid Grid.Column="0"
+                          ColumnDefinitions="Auto,*"
+                          ColumnSpacing="6"
+                          Margin="0,0,8,0"
+                          VerticalAlignment="Center">
+                      <Border Grid.Column="0"
+                              Background="{DynamicResource SubtleBgBrush}"
+                              BorderBrush="{DynamicResource LineBrush}"
+                              BorderThickness="1"
+                              CornerRadius="5"
+                              Padding="7,2">
+                        <TextBlock Text="{Binding SourceLabel}"
+                                   FontSize="11.5"
+                                   Foreground="{DynamicResource InkSecondaryBrush}" />
+                      </Border>
+                      <Border Grid.Column="1"
+                              HorizontalAlignment="Left"
+                              IsVisible="{Binding HasVersionDisplay}"
+                              Background="{DynamicResource SubtleBgBrush}"
+                              BorderBrush="{DynamicResource LineBrush}"
+                              BorderThickness="1"
+                              CornerRadius="5"
+                              Padding="7,2"
+                              ToolTip.Tip="{Binding VersionDisplay}">
+                        <TextBlock Text="{Binding VersionDisplay}"
+                                   FontFamily="{StaticResource MonoFontFamily}"
+                                   FontSize="11"
+                                   TextTrimming="CharacterEllipsis"
+                                   Foreground="{DynamicResource InkSecondaryBrush}" />
+                      </Border>
+                    </Grid>
+
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <Border Width="26"
+                              Height="26"
+                              Background="Transparent"
+                              IsVisible="{Binding ShowInstalledCheck}"
+                              ToolTip.Tip="{Binding InstalledTooltip}">
+                        <controls:SvgIcon Kind="Check"
+                                          IconSize="16"
+                                          StrokeThickness="2.2"
+                                          Foreground="{DynamicResource DotOnBrush}"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center" />
+                      </Border>
+
+                      <Panel Width="26"
+                             Height="26"
+                             Background="Transparent"
+                             IsVisible="{Binding ShowQueuedSpinner}"
+                             ToolTip.Tip="{Binding SoftwareStoreInstallingStatus, Source={x:Static loc:Loc.Instance}}">
+                        <Ellipse Width="14" Height="14" Stroke="{DynamicResource LineStrongBrush}" StrokeThickness="1.8" />
+                        <Arc Classes="OnboardingSpinner"
+                             Width="14" Height="14"
+                             StartAngle="0" SweepAngle="100"
+                             Stroke="{DynamicResource AccentTextBrush}" StrokeThickness="1.8" StrokeLineCap="Round" />
+                      </Panel>
+
+                      <Button Classes="StoreCardUpdateBtn"
+                              IsVisible="{Binding ShowUpdateAction}"
+                              Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).UpdateDetailPackageCommand}"
+                              ToolTip.Tip="{Binding UpdateTooltip}"
+                              Content="{Binding SoftwareStoreUpdateSingleAction, Source={x:Static loc:Loc.Instance}}" />
+
+                      <Button x:Name="DetailInstallButton"
+                              Classes="BtnPrimary Compact"
+                              Height="28"
+                              Padding="12,0"
+                              FontSize="12"
+                              IsVisible="{Binding ShowInstallAction}"
+                              Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).ToggleDetailInstallSelectionCommand}"
+                              Content="{Binding SoftwareStoreOpInstall, Source={x:Static loc:Loc.Instance}}" />
+
+                      <Button x:Name="DetailSelectedButton"
+                              Classes="BtnSecondary Compact"
+                              Height="28"
+                              Padding="12,0"
+                              FontSize="12"
+                              IsVisible="{Binding ShowSelectedAction}"
+                              Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).ToggleDetailInstallSelectionCommand}"
+                              Content="{Binding SoftwareStoreSelectedBadge, Source={x:Static loc:Loc.Instance}}" />
+
+                      <Button Classes="IconBtn Danger"
+                              Width="28"
+                              Height="28"
+                              IsVisible="{Binding ShowUninstallAction}"
+                              Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).UninstallDetailPackageCommand}"
+                              ToolTip.Tip="{Binding SoftwareStoreUninstallTooltip, Source={x:Static loc:Loc.Instance}}">
+                        <controls:SvgIcon Kind="Trash" IconSize="13.5" />
+                      </Button>
+
+                      <Button Classes="BtnSecondary Compact"
+                              Height="28"
+                              Padding="10,0"
+                              FontSize="12"
+                              IsVisible="{Binding ShowManageInDesktopAction}"
+                              Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).OpenEditorDesktopCommand}"
+                              Content="{Binding SoftwareStoreManageInDesktopAction, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                  </Grid>
+
+                  <!-- Contextual Sandbox NoteTip (e.g., Wireshark Npcap, WeChat QR login) -->
+                  <Border IsVisible="{Binding HasNoteTip}"
+                          Background="{DynamicResource WarnSoftBrush}"
+                          BorderBrush="{DynamicResource LineBrush}"
+                          BorderThickness="1"
+                          CornerRadius="8"
+                          Padding="10,8">
+                    <Grid ColumnDefinitions="Auto,8,*">
+                      <controls:SvgIcon Grid.Column="0"
+                                        Kind="AlertTriangle"
+                                        IconSize="13.5"
+                                        Foreground="{DynamicResource DotWarnBrush}"
+                                        Margin="0,1,0,0"
+                                        VerticalAlignment="Top" />
+                      <TextBlock Grid.Column="2"
+                                 Text="{Binding NoteTipText}"
+                                 FontSize="12"
+                                 TextWrapping="Wrap"
+                                 Foreground="{DynamicResource InkBrush}" />
+                    </Grid>
+                  </Border>
+
+                  <!-- Async Manifest Loading Indicator -->
+                  <StackPanel IsVisible="{Binding IsLoading}"
+                              Orientation="Horizontal"
+                              Spacing="8"
+                              VerticalAlignment="Center">
+                    <Panel Width="13" Height="13">
+                      <Ellipse Width="13" Height="13" Stroke="{DynamicResource LineStrongBrush}" StrokeThickness="1.7" />
+                      <Arc Classes="OnboardingSpinner"
+                           Width="13" Height="13"
+                           StartAngle="0" SweepAngle="100"
+                           Stroke="{DynamicResource AccentTextBrush}" StrokeThickness="1.7" StrokeLineCap="Round" />
+                    </Panel>
+                    <TextBlock Text="{Binding SoftwareStoreDetailLoading, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="12"
+                               Foreground="{DynamicResource InkMutedBrush}" />
+                  </StackPanel>
+
+                  <!-- Official WinGet Description -->
+                  <StackPanel IsVisible="{Binding HasAnyDescription}" Spacing="5">
+                    <TextBlock Text="{Binding SoftwareStoreDetailDescriptionHeading, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="11.5"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource InkMutedBrush}" />
+                    <SelectableTextBlock IsVisible="{Binding HasShortDescription}"
+                                         Text="{Binding ShortDescription}"
+                                         FontSize="12.5"
+                                         TextWrapping="Wrap"
+                                         Foreground="{DynamicResource InkBrush}" />
+                    <SelectableTextBlock IsVisible="{Binding HasDistinctDescription}"
+                                         Text="{Binding Description}"
+                                         FontSize="12"
+                                         TextWrapping="Wrap"
+                                         Foreground="{DynamicResource InkSecondaryBrush}" />
+                  </StackPanel>
+
+                  <!-- Structured UniGetUI-Style WinGet Metadata Table -->
+                  <StackPanel IsVisible="{Binding HasAnyMetadata}" Spacing="6">
+                    <TextBlock Text="{Binding SoftwareStoreDetailMetadataHeading, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="11.5"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource InkMutedBrush}" />
+                    <Border Background="{DynamicResource SubtleBgBrush}"
+                            BorderBrush="{DynamicResource LineBrush}"
+                            BorderThickness="1"
+                            CornerRadius="9"
+                            ClipToBounds="True">
+                      <StackPanel Spacing="0" Margin="0,0,0,-1">
+                        <!-- Package ID + Copy -->
+                        <Border Classes="DetailMetaRow" IsVisible="{Binding HasWingetId}">
+                          <Grid ColumnDefinitions="Auto,10,*,Auto" VerticalAlignment="Center">
+                            <TextBlock Grid.Column="0"
+                                       Text="{Binding SoftwareStoreDetailPackageId, Source={x:Static loc:Loc.Instance}}"
+                                       FontSize="12"
+                                       Foreground="{DynamicResource InkMutedBrush}" />
+                            <SelectableTextBlock Grid.Column="2"
+                                                 Text="{Binding WingetId}"
+                                                 FontFamily="{StaticResource MonoFontFamily}"
+                                                 FontSize="11.5"
+                                                 HorizontalAlignment="Right"
+                                                 TextTrimming="CharacterEllipsis" />
+                            <Button Grid.Column="3"
+                                    Classes="IconBtn"
+                                    Width="22"
+                                    Height="22"
+                                    Margin="4,0,0,0"
+                                    Click="OnCopyDetailPackageIdClick"
+                                    ToolTip.Tip="{Binding SoftwareStoreDetailCopyTooltip, Source={x:Static loc:Loc.Instance}}">
+                              <Panel HorizontalAlignment="Center" VerticalAlignment="Center">
+                                <controls:SvgIcon Kind="Copy" IconSize="12" IsVisible="{Binding !IsPackageIdCopied}" />
+                                <controls:SvgIcon Kind="Check" IconSize="12" Foreground="{DynamicResource DotOnBrush}" IsVisible="{Binding IsPackageIdCopied}" />
+                              </Panel>
+                            </Button>
+                          </Grid>
+                        </Border>
+
+                        <!-- Publisher -->
+                        <Border Classes="DetailMetaRow" IsVisible="{Binding HasPublisher}">
+                          <Grid ColumnDefinitions="Auto,12,*">
+                            <TextBlock Grid.Column="0"
+                                       Text="{Binding SoftwareStoreDetailPublisher, Source={x:Static loc:Loc.Instance}}"
+                                       FontSize="12"
+                                       Foreground="{DynamicResource InkMutedBrush}" />
+                            <TextBlock Grid.Column="2"
+                                       Text="{Binding Publisher}"
+                                       FontSize="12"
+                                       HorizontalAlignment="Right"
+                                       TextTrimming="CharacterEllipsis" />
+                          </Grid>
+                        </Border>
+
+                        <!-- Author (only if distinct from Publisher) -->
+                        <Border Classes="DetailMetaRow" IsVisible="{Binding HasAuthor}">
+                          <Grid ColumnDefinitions="Auto,12,*">
+                            <TextBlock Grid.Column="0"
+                                       Text="{Binding SoftwareStoreDetailAuthor, Source={x:Static loc:Loc.Instance}}"
+                                       FontSize="12"
+                                       Foreground="{DynamicResource InkMutedBrush}" />
+                            <TextBlock Grid.Column="2"
+                                       Text="{Binding Author}"
+                                       FontSize="12"
+                                       HorizontalAlignment="Right"
+                                       TextTrimming="CharacterEllipsis" />
+                          </Grid>
+                        </Border>
+
+                        <!-- License -->
+                        <Border Classes="DetailMetaRow" IsVisible="{Binding HasLicense}">
+                          <Grid ColumnDefinitions="Auto,12,*">
+                            <TextBlock Grid.Column="0"
+                                       Text="{Binding SoftwareStoreDetailLicense, Source={x:Static loc:Loc.Instance}}"
+                                       FontSize="12"
+                                       Foreground="{DynamicResource InkMutedBrush}"
+                                       VerticalAlignment="Center" />
+                            <Panel Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center">
+                              <Button Classes="DetailLinkBtn"
+                                      IsVisible="{Binding HasLicenseUrl}"
+                                      Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).OpenExternalUrlCommand}"
+                                      CommandParameter="{Binding LicenseUrl}">
+                                <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                  <TextBlock Text="{Binding License}" TextTrimming="CharacterEllipsis" MaxWidth="190" />
+                                  <controls:SvgIcon Kind="ExternalLink" IconSize="11" VerticalAlignment="Center" />
+                                </StackPanel>
+                              </Button>
+                              <TextBlock Text="{Binding License}"
+                                         IsVisible="{Binding !HasLicenseUrl}"
+                                         FontSize="12"
+                                         TextTrimming="CharacterEllipsis" />
+                            </Panel>
+                          </Grid>
+                        </Border>
+
+                        <!-- Homepage -->
+                        <Border Classes="DetailMetaRow" IsVisible="{Binding HasHomepageUrl}">
+                          <Grid ColumnDefinitions="Auto,12,*">
+                            <TextBlock Grid.Column="0"
+                                       Text="{Binding SoftwareStoreDetailHomepage, Source={x:Static loc:Loc.Instance}}"
+                                       FontSize="12"
+                                       Foreground="{DynamicResource InkMutedBrush}"
+                                       VerticalAlignment="Center" />
+                            <Button Grid.Column="2"
+                                    Classes="DetailLinkBtn"
+                                    HorizontalAlignment="Right"
+                                    Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).OpenExternalUrlCommand}"
+                                    CommandParameter="{Binding HomepageUrl}"
+                                    ToolTip.Tip="{Binding HomepageUrl}">
+                              <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding HomepageDisplayText}" TextTrimming="CharacterEllipsis" MaxWidth="195" />
+                                <controls:SvgIcon Kind="ExternalLink" IconSize="11" VerticalAlignment="Center" />
+                              </StackPanel>
+                            </Button>
+                          </Grid>
+                        </Border>
+
+                        <!-- Installer Type -->
+                        <Border Classes="DetailMetaRow" IsVisible="{Binding HasInstallerType}">
+                          <Grid ColumnDefinitions="Auto,12,*">
+                            <TextBlock Grid.Column="0"
+                                       Text="{Binding SoftwareStoreDetailInstallerType, Source={x:Static loc:Loc.Instance}}"
+                                       FontSize="12"
+                                       Foreground="{DynamicResource InkMutedBrush}" />
+                            <TextBlock Grid.Column="2"
+                                       Text="{Binding InstallerType}"
+                                       FontFamily="{StaticResource MonoFontFamily}"
+                                       FontSize="11.5"
+                                       HorizontalAlignment="Right" />
+                          </Grid>
+                        </Border>
+
+                        <!-- Architecture -->
+                        <Border Classes="DetailMetaRow" IsVisible="{Binding HasArchitecture}">
+                          <Grid ColumnDefinitions="Auto,12,*">
+                            <TextBlock Grid.Column="0"
+                                       Text="{Binding SoftwareStoreDetailArchitecture, Source={x:Static loc:Loc.Instance}}"
+                                       FontSize="12"
+                                       Foreground="{DynamicResource InkMutedBrush}" />
+                            <TextBlock Grid.Column="2"
+                                       Text="{Binding Architecture}"
+                                       FontFamily="{StaticResource MonoFontFamily}"
+                                       FontSize="11.5"
+                                       HorizontalAlignment="Right" />
+                          </Grid>
+                        </Border>
+
+                        <!-- Install Scope -->
+                        <Border Classes="DetailMetaRow" IsVisible="{Binding HasScope}">
+                          <Grid ColumnDefinitions="Auto,12,*">
+                            <TextBlock Grid.Column="0"
+                                       Text="{Binding SoftwareStoreDetailScope, Source={x:Static loc:Loc.Instance}}"
+                                       FontSize="12"
+                                       Foreground="{DynamicResource InkMutedBrush}" />
+                            <TextBlock Grid.Column="2"
+                                       Text="{Binding Scope}"
+                                       FontFamily="{StaticResource MonoFontFamily}"
+                                       FontSize="11.5"
+                                       HorizontalAlignment="Right" />
+                          </Grid>
+                        </Border>
+
+                        <!-- Release Date -->
+                        <Border Classes="DetailMetaRow" IsVisible="{Binding HasReleaseDate}">
+                          <Grid ColumnDefinitions="Auto,12,*">
+                            <TextBlock Grid.Column="0"
+                                       Text="{Binding SoftwareStoreDetailReleaseDate, Source={x:Static loc:Loc.Instance}}"
+                                       FontSize="12"
+                                       Foreground="{DynamicResource InkMutedBrush}" />
+                            <TextBlock Grid.Column="2"
+                                       Text="{Binding ReleaseDate}"
+                                       FontFamily="{StaticResource MonoFontFamily}"
+                                       FontSize="11.5"
+                                       HorizontalAlignment="Right" />
+                          </Grid>
+                        </Border>
+
+                        <!-- Installer SHA-256 + Copy -->
+                        <Border Classes="DetailMetaRow" IsVisible="{Binding HasInstallerSha256}">
+                          <Grid ColumnDefinitions="Auto,10,*,Auto" VerticalAlignment="Center">
+                            <TextBlock Grid.Column="0"
+                                       Text="{Binding SoftwareStoreDetailInstallerSha256, Source={x:Static loc:Loc.Instance}}"
+                                       FontSize="12"
+                                       Foreground="{DynamicResource InkMutedBrush}" />
+                            <TextBlock Grid.Column="2"
+                                       Text="{Binding InstallerSha256Short}"
+                                       ToolTip.Tip="{Binding InstallerSha256}"
+                                       FontFamily="{StaticResource MonoFontFamily}"
+                                       FontSize="11.5"
+                                       HorizontalAlignment="Right" />
+                            <Button Grid.Column="3"
+                                    Classes="IconBtn"
+                                    Width="22"
+                                    Height="22"
+                                    Margin="4,0,0,0"
+                                    Click="OnCopyDetailSha256Click"
+                                    ToolTip.Tip="{Binding SoftwareStoreDetailCopyTooltip, Source={x:Static loc:Loc.Instance}}">
+                              <Panel HorizontalAlignment="Center" VerticalAlignment="Center">
+                                <controls:SvgIcon Kind="Copy" IconSize="12" IsVisible="{Binding !IsSha256Copied}" />
+                                <controls:SvgIcon Kind="Check" IconSize="12" Foreground="{DynamicResource DotOnBrush}" IsVisible="{Binding IsSha256Copied}" />
+                              </Panel>
+                            </Button>
+                          </Grid>
+                        </Border>
+
+                        <!-- Download Source URL -->
+                        <Border Classes="DetailMetaRow" IsVisible="{Binding HasInstallerUrl}">
+                          <Grid ColumnDefinitions="Auto,12,*">
+                            <TextBlock Grid.Column="0"
+                                       Text="{Binding SoftwareStoreDetailInstallerUrl, Source={x:Static loc:Loc.Instance}}"
+                                       FontSize="12"
+                                       Foreground="{DynamicResource InkMutedBrush}"
+                                       VerticalAlignment="Center" />
+                            <Button Grid.Column="2"
+                                    Classes="DetailLinkBtn"
+                                    HorizontalAlignment="Right"
+                                    Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).OpenExternalUrlCommand}"
+                                    CommandParameter="{Binding InstallerUrl}"
+                                    ToolTip.Tip="{Binding InstallerUrl}">
+                              <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding SoftwareStoreDetailOpenLinkAction, Source={x:Static loc:Loc.Instance}}" />
+                                <controls:SvgIcon Kind="ExternalLink" IconSize="11" VerticalAlignment="Center" />
+                              </StackPanel>
+                            </Button>
+                          </Grid>
+                        </Border>
+
+                        <!-- Manifest Source -->
+                        <Border Classes="DetailMetaRow" IsVisible="{Binding HasManifestWebUrl}">
+                          <Grid ColumnDefinitions="Auto,12,*">
+                            <TextBlock Grid.Column="0"
+                                       Text="{Binding SoftwareStoreDetailManifestSource, Source={x:Static loc:Loc.Instance}}"
+                                       FontSize="12"
+                                       Foreground="{DynamicResource InkMutedBrush}"
+                                       VerticalAlignment="Center" />
+                            <Button Grid.Column="2"
+                                    Classes="DetailLinkBtn"
+                                    HorizontalAlignment="Right"
+                                    Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).OpenExternalUrlCommand}"
+                                    CommandParameter="{Binding ManifestWebUrl}">
+                              <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding SoftwareStoreDetailViewWingetManifest, Source={x:Static loc:Loc.Instance}}" />
+                                <controls:SvgIcon Kind="ExternalLink" IconSize="11" VerticalAlignment="Center" />
+                              </StackPanel>
+                            </Button>
+                          </Grid>
+                        </Border>
+                      </StackPanel>
+                    </Border>
+                  </StackPanel>
+
+                  <!-- Graceful Notice When Manifest Could Not Be Loaded Offline -->
+                  <TextBlock IsVisible="{Binding LoadFailed}"
+                             Text="{Binding SoftwareStoreDetailUnavailable, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="12"
+                             Foreground="{DynamicResource InkMutedBrush}"
+                             TextWrapping="Wrap" />
+
+                  <!-- Release Notes -->
+                  <StackPanel IsVisible="{Binding HasReleaseNotes}" Spacing="6">
+                    <Grid ColumnDefinitions="*,Auto" VerticalAlignment="Center">
+                      <TextBlock Grid.Column="0"
+                                 Text="{Binding SoftwareStoreDetailReleaseNotesHeading, Source={x:Static loc:Loc.Instance}}"
+                                 FontSize="11.5"
+                                 FontWeight="SemiBold"
+                                 Foreground="{DynamicResource InkMutedBrush}" />
+                      <Button Grid.Column="1"
+                              Classes="DetailLinkBtn"
+                              IsVisible="{Binding HasReleaseNotesUrl}"
+                              Command="{Binding $parent[UserControl].((vm:TemplateSoftwareModalViewModel)DataContext).OpenExternalUrlCommand}"
+                              CommandParameter="{Binding ReleaseNotesUrl}">
+                        <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                          <TextBlock Text="{Binding SoftwareStoreDetailOpenLinkAction, Source={x:Static loc:Loc.Instance}}" />
+                          <controls:SvgIcon Kind="ExternalLink" IconSize="11" VerticalAlignment="Center" />
+                        </StackPanel>
+                      </Button>
+                    </Grid>
+                    <Border Background="{DynamicResource SubtleBgBrush}"
+                            BorderBrush="{DynamicResource LineBrush}"
+                            BorderThickness="1"
+                            CornerRadius="8"
+                            Padding="11,9"
+                            MaxHeight="156">
+                      <ScrollViewer HorizontalScrollBarVisibility="Disabled"
+                                    VerticalScrollBarVisibility="Auto">
+                        <SelectableTextBlock Text="{Binding ReleaseNotes}"
+                                             FontSize="11.5"
+                                             Foreground="{DynamicResource InkSecondaryBrush}"
+                                             TextWrapping="Wrap" />
+                      </ScrollViewer>
+                    </Border>
+                  </StackPanel>
+
+                  <!-- Tags -->
+                  <StackPanel IsVisible="{Binding HasTags}" Spacing="6">
+                    <TextBlock Text="{Binding SoftwareStoreDetailTagsHeading, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="11.5"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource InkMutedBrush}" />
+                    <ItemsControl ItemsSource="{Binding Tags}">
+                      <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate>
+                          <WrapPanel Orientation="Horizontal" />
+                        </ItemsPanelTemplate>
+                      </ItemsControl.ItemsPanel>
+                      <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="x:String">
+                          <Border Background="{DynamicResource SubtleBgBrush}"
+                                  BorderBrush="{DynamicResource LineBrush}"
+                                  BorderThickness="1"
+                                  CornerRadius="5"
+                                  Padding="7,2"
+                                  Margin="0,0,5,5">
+                            <TextBlock Text="{Binding}"
+                                       FontSize="11"
+                                       Foreground="{DynamicResource InkSecondaryBrush}" />
+                          </Border>
+                        </DataTemplate>
+                      </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                  </StackPanel>
+                </StackPanel>
+              </ScrollViewer>
+              </Grid>
+            </Panel>
+          </Border>
+        </Panel>
       </Panel>
 
       <!-- ROW 3: CONDITIONAL 56px FOOTER (ONLY WHEN ACTIONABLE — HIDDEN IN NORMAL STORE & SEALED INVENTORY) -->

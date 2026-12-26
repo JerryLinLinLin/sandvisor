@@ -228,7 +228,7 @@ public sealed record SoftwareCatalogEntry(
     string WingetId,
     string DisplayName,
     string Category,
-    SoftwareCatalogLocalizedText Summary,
+    SoftwareCatalogLocalizedText? Summary,
     string IconKey,
     string? IconRelativePath = null,
     string? IconSha256 = null,
@@ -236,7 +236,11 @@ public sealed record SoftwareCatalogEntry(
     string? LatestVersion = null,
     int EstimatedSizeMb = 0,
     SoftwareCatalogLocalizedText? NoteTip = null,
-    IReadOnlyList<string>? SearchKeywords = null);
+    IReadOnlyList<string>? SearchKeywords = null,
+    string? Publisher = null,
+    string? HomepageUrl = null,
+    string? License = null,
+    string? LicenseUrl = null);
 
 public sealed record SoftwareCatalogCombo(
     string Id,
@@ -256,6 +260,39 @@ public sealed record WingetCommunityPackage(
     string? LatestVersion = null,
     string? Moniker = null,
     string? Publisher = null);
+
+public sealed record WingetIndexPackageRecord(
+    string WingetId,
+    string Name,
+    string? LatestVersion = null,
+    string? Moniker = null,
+    string? Publisher = null,
+    string? PackageHashHex = null);
+
+public sealed record WingetPackageDetails(
+    string WingetId,
+    string PackageName,
+    string? PackageVersion = null,
+    string? Publisher = null,
+    string? Author = null,
+    string? Copyright = null,
+    string? ShortDescription = null,
+    string? Description = null,
+    string? PackageUrl = null,
+    string? PublisherUrl = null,
+    string? PublisherSupportUrl = null,
+    string? License = null,
+    string? LicenseUrl = null,
+    string? ReleaseDate = null,
+    string? ReleaseNotes = null,
+    string? ReleaseNotesUrl = null,
+    string? InstallerType = null,
+    string? Architecture = null,
+    string? Scope = null,
+    string? InstallerUrl = null,
+    string? InstallerSha256 = null,
+    string? ManifestWebUrl = null,
+    IReadOnlyList<string>? Tags = null);
 
 public sealed record LearnedCommunityIconRecord(
     string WingetId,

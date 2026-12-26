@@ -23,9 +23,12 @@ public sealed record CatalogFetchResult(
 /// </summary>
 public sealed class CatalogFeedClient
 {
-    public const string DefaultCatalogBaseUrl = "https://jerrylinlinlin.github.io/sandvisor/catalog/v1/";
+    public const string DefaultCatalogBaseUrl = "https://jerrylinlinlin.github.io/sandvisor/catalog/v2/";
     public const string ManifestFileName = "manifest.json";
-    public const long MaxManifestBytes = 512 * 1024;
+    public const string CachedManifestFileName = "manifest-v2.json";
+    public const string CachedEtagFileName = "manifest-v2.etag";
+    public const int CurrentSchemaVersion = CuratedSoftwareCatalogDefaults.CurrentSchemaVersion;
+    public const long MaxManifestBytes = 2L * 1024 * 1024;
     public const long MaxIconBytes = 64 * 1024;
     public const int MaxStoreIconDimension = 128;
     public const long MaxBootstrapPackageBytes = 128L * 1024 * 1024;
@@ -127,8 +130,8 @@ public sealed class CatalogFeedClient
             return CuratedSoftwareCatalogDefaults.CreateFallbackManifest();
         }
 
-        string manifestPath = Path.Combine(_cacheDirectory, ManifestFileName);
-        string etagPath = Path.Combine(_cacheDirectory, "manifest.etag");
+        string manifestPath = Path.Combine(_cacheDirectory, CachedManifestFileName);
+        string etagPath = Path.Combine(_cacheDirectory, CachedEtagFileName);
 
         try
         {
@@ -183,7 +186,7 @@ public sealed class CatalogFeedClient
 
         Uri manifestUri = BuildCatalogUri(ManifestFileName);
         using HttpClient client = CreateEphemeralHttpClient(TimeSpan.FromSeconds(20));
-        using var request = new HttpRequestMessage(HttpMethod.Get, manifestUri);
+        using var request = CreateGetRequest(manifestUri);
         if (!string.IsNullOrWhiteSpace(effectiveETag)
             && EntityTagHeaderValue.TryParse(effectiveETag.Trim(), out EntityTagHeaderValue? parsedTag))
         {
@@ -250,8 +253,16 @@ public sealed class CatalogFeedClient
         return iconPath;
     }
 
+    public HttpClient CreateBatchHttpClient() => CreateEphemeralHttpClient(TimeSpan.FromSeconds(15));
+
+    public Task<string?> EnsureIconCachedAsync(
+        SoftwareCatalogEntry entry,
+        CancellationToken cancellationToken = default)
+        => EnsureIconCachedAsync(entry, sharedClient: null, cancellationToken);
+
     public async Task<string?> EnsureIconCachedAsync(
         SoftwareCatalogEntry entry,
+        HttpClient? sharedClient,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(entry);
@@ -280,70 +291,78 @@ public sealed class CatalogFeedClient
         }
 
         Uri iconUri = BuildCatalogUri(relativePath);
-        using HttpClient client = CreateEphemeralHttpClient(TimeSpan.FromSeconds(15));
-        using var request = new HttpRequestMessage(HttpMethod.Get, iconUri);
-        using HttpResponseMessage response = await SendWithValidatedRedirectsAsync(
-            client,
-            request,
-            allowBootstrapHosts: false,
-            cancellationToken).ConfigureAwait(false);
-
-        if (!response.IsSuccessStatusCode)
-        {
-            return null;
-        }
-
-        if (response.Content.Headers.ContentLength is long declaredLength && declaredLength > MaxIconBytes)
-        {
-            return null;
-        }
-
-        byte[] iconBytes = await ReadBoundedBytesAsync(response.Content, MaxIconBytes, cancellationToken)
-            .ConfigureAwait(false);
-
-        if (!PngHeaderValidator.IsValidPng(iconBytes, maxBytes: (int)MaxIconBytes, maxDimension: MaxStoreIconDimension))
-        {
-            return null;
-        }
-
-        string actualSha = Convert.ToHexStringLower(SHA256.HashData(iconBytes));
-        if (!string.Equals(actualSha, normalizedSha, StringComparison.OrdinalIgnoreCase))
-        {
-            return null;
-        }
-
-        if (IsReparsePoint(_cacheDirectory))
-        {
-            return null;
-        }
-
-        Directory.CreateDirectory(IconsCacheDirectory);
-        if (IsReparsePoint(IconsCacheDirectory))
-        {
-            return null;
-        }
-
-        string finalPath = Path.Combine(IconsCacheDirectory, $"{safeKey}.png");
-        if (IsReparsePoint(finalPath))
-        {
-            return null;
-        }
-
-        string tempPath = finalPath + $".{Guid.NewGuid():N}.tmp";
+        HttpClient? ownedClient = sharedClient is null ? CreateEphemeralHttpClient(TimeSpan.FromSeconds(15)) : null;
+        HttpClient client = sharedClient ?? ownedClient!;
         try
         {
-            await File.WriteAllBytesAsync(tempPath, iconBytes, cancellationToken).ConfigureAwait(false);
-            if (IsReparsePoint(IconsCacheDirectory) || IsReparsePoint(finalPath))
+            using var request = CreateGetRequest(iconUri);
+            using HttpResponseMessage response = await SendWithValidatedRedirectsAsync(
+                client,
+                request,
+                allowBootstrapHosts: false,
+                cancellationToken).ConfigureAwait(false);
+
+            if (!response.IsSuccessStatusCode)
             {
                 return null;
             }
 
-            File.Move(tempPath, finalPath, overwrite: true);
-            return finalPath;
+            if (response.Content.Headers.ContentLength is long declaredLength && declaredLength > MaxIconBytes)
+            {
+                return null;
+            }
+
+            byte[] iconBytes = await ReadBoundedBytesAsync(response.Content, MaxIconBytes, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (!PngHeaderValidator.IsValidPng(iconBytes, maxBytes: (int)MaxIconBytes, maxDimension: MaxStoreIconDimension))
+            {
+                return null;
+            }
+
+            string actualSha = Convert.ToHexStringLower(SHA256.HashData(iconBytes));
+            if (!string.Equals(actualSha, normalizedSha, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            if (IsReparsePoint(_cacheDirectory))
+            {
+                return null;
+            }
+
+            Directory.CreateDirectory(IconsCacheDirectory);
+            if (IsReparsePoint(IconsCacheDirectory))
+            {
+                return null;
+            }
+
+            string finalPath = Path.Combine(IconsCacheDirectory, $"{safeKey}.png");
+            if (IsReparsePoint(finalPath))
+            {
+                return null;
+            }
+
+            string tempPath = finalPath + $".{Guid.NewGuid():N}.tmp";
+            try
+            {
+                await File.WriteAllBytesAsync(tempPath, iconBytes, cancellationToken).ConfigureAwait(false);
+                if (IsReparsePoint(IconsCacheDirectory) || IsReparsePoint(finalPath))
+                {
+                    return null;
+                }
+
+                File.Move(tempPath, finalPath, overwrite: true);
+                return finalPath;
+            }
+            finally
+            {
+                TryDeleteBestEffort(tempPath);
+            }
         }
         finally
         {
-            TryDeleteBestEffort(tempPath);
+            ownedClient?.Dispose();
         }
     }
 
@@ -579,11 +598,17 @@ public sealed class CatalogFeedClient
 
             Uri nextUri = location.IsAbsoluteUri ? location : new Uri(baseUri, location);
             ValidateUriAllowed(nextUri, allowBootstrapHosts);
-            currentRequest = new HttpRequestMessage(HttpMethod.Get, nextUri);
+            currentRequest = CreateGetRequest(nextUri);
         }
 
         throw new HttpRequestException("Exceeded maximum redirect hops while fetching catalog resource.");
     }
+
+    private static HttpRequestMessage CreateGetRequest(Uri uri) => new(HttpMethod.Get, uri)
+    {
+        Version = HttpVersion.Version20,
+        VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
+    };
 
     private static HttpClient CreateEphemeralHttpClient(TimeSpan timeout)
     {
@@ -636,9 +661,10 @@ public sealed class CatalogFeedClient
 
     private static void ValidateManifest(SoftwareCatalogManifest manifest)
     {
-        if (manifest.SchemaVersion < 1 || manifest.Entries is null || manifest.Entries.Count == 0)
+        if (manifest.SchemaVersion < CurrentSchemaVersion || manifest.Entries is null || manifest.Entries.Count == 0)
         {
-            throw new InvalidDataException("Catalog manifest is missing required schema version or entries.");
+            throw new InvalidDataException(
+                $"Catalog manifest schema version ({manifest.SchemaVersion}) is older than required v{CurrentSchemaVersion} or contains no entries.");
         }
 
         for (int i = 0; i < manifest.Entries.Count; i++)
@@ -668,8 +694,8 @@ public sealed class CatalogFeedClient
                 return;
             }
 
-            string manifestPath = Path.Combine(_cacheDirectory, ManifestFileName);
-            string etagPath = Path.Combine(_cacheDirectory, "manifest.etag");
+            string manifestPath = Path.Combine(_cacheDirectory, CachedManifestFileName);
+            string etagPath = Path.Combine(_cacheDirectory, CachedEtagFileName);
             if (IsReparsePoint(manifestPath) || IsReparsePoint(etagPath))
             {
                 return;
