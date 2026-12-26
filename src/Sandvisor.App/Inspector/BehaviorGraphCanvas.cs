@@ -32,6 +32,8 @@ public sealed class BehaviorGraphNode
 
     public bool IsDanger { get; init; }
 
+    public int SignalCount { get; init; }
+
     public object? Payload { get; init; }
 
     public Point BasePosition { get; set; }
@@ -64,6 +66,8 @@ public sealed class BehaviorGraphEdge
     public bool IsWarning { get; init; }
 
     public bool IsDanger { get; init; }
+
+    public bool IsDashed { get; init; }
 }
 
 public sealed class BehaviorGraphModel
@@ -628,6 +632,9 @@ public sealed class BehaviorGraphCanvas : Control
         var activeEdgePen = new Pen(accentText, 1.5, lineCap: PenLineCap.Round);
         var warnEdgePen = new Pen(warnBrush, 1.4, lineCap: PenLineCap.Round);
         var dangerEdgePen = new Pen(dangerBrush, 1.4, lineCap: PenLineCap.Round);
+        var dashedDash = new DashStyle([4.0, 3.0], 0.0);
+        var dangerDashedEdgePen = new Pen(dangerBrush, 1.55, dashStyle: dashedDash, lineCap: PenLineCap.Round);
+        var warnDashedEdgePen = new Pen(warnBrush, 1.5, dashStyle: dashedDash, lineCap: PenLineCap.Round);
 
         Matrix cameraMatrix = Matrix.CreateScale(_zoomScale, _zoomScale)
             * Matrix.CreateTranslation(_panOffset.X, _panOffset.Y);
@@ -651,12 +658,12 @@ public sealed class BehaviorGraphCanvas : Control
             IBrush arrowBrush;
             if (edge.IsDanger)
             {
-                edgePen = dangerEdgePen;
+                edgePen = edge.IsDashed ? dangerDashedEdgePen : dangerEdgePen;
                 arrowBrush = dangerBrush;
             }
             else if (edge.IsWarning)
             {
-                edgePen = warnEdgePen;
+                edgePen = edge.IsDashed ? warnDashedEdgePen : warnEdgePen;
                 arrowBrush = warnBrush;
             }
             else if (isSelectedEdge)
@@ -686,8 +693,21 @@ public sealed class BehaviorGraphCanvas : Control
             IBrush glyphBrush;
             if (node.Kind == BehaviorGraphNodeKind.Process)
             {
-                strokeBrush = accentText;
-                glyphBrush = accentText;
+                if (node.IsDanger)
+                {
+                    strokeBrush = dangerBrush;
+                    glyphBrush = dangerBrush;
+                }
+                else if (node.IsWarning)
+                {
+                    strokeBrush = warnBrush;
+                    glyphBrush = warnBrush;
+                }
+                else
+                {
+                    strokeBrush = accentText;
+                    glyphBrush = accentText;
+                }
             }
             else if (node.IsDanger)
             {
@@ -713,7 +733,7 @@ public sealed class BehaviorGraphCanvas : Control
 
             if (isSelected)
             {
-                var haloPen = new Pen(accentText, 1.5);
+                var haloPen = new Pen(strokeBrush, 1.5);
                 using (context.PushOpacity(0.32))
                 {
                     context.DrawEllipse(null, haloPen, center, radius + 4.5, radius + 4.5);
@@ -730,6 +750,30 @@ public sealed class BehaviorGraphCanvas : Control
             context.DrawEllipse(fillBrush, nodePen, center, radius, radius);
 
             DrawNodeGlyph(context, node.Kind, center, radius, glyphBrush);
+
+            // Compact top-right numeric badge for processes with security signals (Scheme 1).
+            if (node.SignalCount > 0)
+            {
+                IBrush badgeBg = node.IsDanger ? dangerBrush : warnBrush;
+                var badgeCenter = new Point(center.X + (radius * 0.72), center.Y - (radius * 0.72));
+                const double BadgeRadius = 8.2;
+                var badgeBorderPen = new Pen(mainBg, 1.8);
+                context.DrawEllipse(badgeBg, badgeBorderPen, badgeCenter, BadgeRadius, BadgeRadius);
+
+                string countLabel = node.SignalCount > 9
+                    ? "9+"
+                    : node.SignalCount.ToString(CultureInfo.InvariantCulture);
+                var countText = new FormattedText(
+                    countLabel,
+                    CultureInfo.CurrentCulture,
+                    FlowDirection.LeftToRight,
+                    ResolveAppTypeface(FontWeight.SemiBold),
+                    9.5,
+                    Brushes.White);
+                context.DrawText(
+                    countText,
+                    new Point(badgeCenter.X - (countText.Width / 2.0), badgeCenter.Y - (countText.Height / 2.0)));
+            }
         }
 
         Typeface labelTypeface = ResolveAppTypeface(FontWeight.Medium);

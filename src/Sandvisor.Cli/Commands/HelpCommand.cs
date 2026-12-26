@@ -32,6 +32,7 @@ internal static class HelpCommand
                 stdout.WriteLine("  --bridge-adapter <name>                       Physical adapter (requires transparent)");
                 stdout.WriteLine("  --clipboard <disabled|host-to-guest|bidirectional>");
                 stdout.WriteLine("  --monitoring | --no-monitoring                Override kernel ETW behavior monitoring");
+                stdout.WriteLine("  --api-hook | --no-api-hook                    Override opt-in user-mode deep API tracing");
                 stdout.WriteLine("  --gpu <disabled|default|specific>             Override opt-in GPU-PV mode");
                 stdout.WriteLine("  --gpu-device <interface-path>                 Required when --gpu specific");
                 stdout.WriteLine("  --args <string>                               Arguments passed to target executable");
@@ -76,6 +77,7 @@ internal static class HelpCommand
                 stdout.WriteLine("  --network <mode>                              Network mode for --ephemeral sandbox");
                 stdout.WriteLine("  --target <mode>:<host-path>                   Stage host file/folder into --ephemeral sandbox (repeatable)");
                 stdout.WriteLine("  --monitoring | --no-monitoring                Override ETW behavior monitoring for --ephemeral sandbox");
+                stdout.WriteLine("  --api-hook | --no-api-hook                    Override deep API tracing for --ephemeral sandbox");
                 stdout.WriteLine("  --keep                                        Keep --ephemeral sandbox running after command finishes");
                 stdout.WriteLine();
                 stdout.WriteLine("Examples:");
@@ -161,7 +163,8 @@ internal static class HelpCommand
                 stdout.WriteLine("  create --name <name> [--template <id-or-name>] [config flags]");
                 stdout.WriteLine("  update <id-or-name> [config flags] [--remove-share <id-or-path>]");
                 stdout.WriteLine("  delete <id-or-name> [--yes]");
-                stdout.WriteLine("  start <id-or-name> [--no-attach] [--network ...] [--vpn-adapter ...] [--bridge-adapter ...]");
+                stdout.WriteLine("  start <id-or-name> [--no-attach] [--network ...] [--vpn-adapter ...] [--bridge-adapter ...] [--api-hook|--no-api-hook]");
+                stdout.WriteLine("  launch [--template <id-or-name>] [--network ...] [--monitoring|--no-monitoring] [--api-hook|--no-api-hook] [--no-attach] [path...]");
                 stdout.WriteLine("  stop <id-or-name>                             (alias: sandvisor stop)");
                 stdout.WriteLine("  restart <id-or-name> [--no-attach]            (alias: sandvisor restart)");
                 stdout.WriteLine("  save-state <id-or-name>                       (alias: sandvisor save-state)");
@@ -178,7 +181,7 @@ internal static class HelpCommand
                 stdout.WriteLine("  --gpu <disabled|default|specific>  --gpu-device <path>");
                 stdout.WriteLine("  --network <mode>  --vpn-adapter <name-or-id>  --bridge-adapter <name>");
                 stdout.WriteLine("  --clipboard <mode>  --audio|--no-audio  --mic|--no-mic  --printers|--no-printers  --com-ports|--no-com-ports");
-                stdout.WriteLine("  --monitoring|--no-monitoring  --border-color <#RRGGBB>  --pin|--no-pin");
+                stdout.WriteLine("  --monitoring|--no-monitoring  --api-hook|--no-api-hook  --border-color <#RRGGBB>  --pin|--no-pin");
                 stdout.WriteLine("  --add-share <ro|rw|copy>:<host-path> (repeatable)  --confirm-drive-root-rw");
                 return 0;
 
@@ -208,12 +211,14 @@ internal static class HelpCommand
                 return 0;
 
             case "telemetry":
-                stdout.WriteLine("Usage: sandvisor telemetry <summary|query|events|scan|extract|dump-memory> ...");
+                stdout.WriteLine("Usage: sandvisor telemetry <summary|query|api|signals|events|scan|extract|dump-memory> ...");
                 stdout.WriteLine("Privilege: [Owner or Admin]");
                 stdout.WriteLine();
                 stdout.WriteLine("Subcommands:");
                 stdout.WriteLine("  summary <sandbox-id-or-name> [--include-graph] [--include-icons]");
-                stdout.WriteLine("  query <sandbox-id-or-name> --tab <processes|artifacts|files|registry|network> [--page N] [--page-size N] [--search text] [--filter field:op:value] [--logic and|or] [--sort col] [--desc] [--include-icons]");
+                stdout.WriteLine("  query <sandbox-id-or-name> --tab <processes|artifacts|files|registry|network|api> [--page N] [--page-size N] [--search text] [--filter field:op:value] [--logic and|or] [--sort col] [--desc] [--include-icons]");
+                stdout.WriteLine("  api <sandbox-id-or-name> [--category <cat>] [--flagged] [--pid N] [--search text] [--page N] [--page-size N]");
+                stdout.WriteLine("  signals <sandbox-id-or-name> [--severity <sev>] [--pid N]");
                 stdout.WriteLine("  events <sandbox-id-or-name> [--after-seq N] [--include-icons]");
                 stdout.WriteLine("  scan <sandbox-id-or-name>");
                 stdout.WriteLine("  extract <sandbox-id-or-name> [--path <guest-path>...] [-o|--output <zip-path>]");

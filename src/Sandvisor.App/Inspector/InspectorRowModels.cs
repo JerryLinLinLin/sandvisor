@@ -112,8 +112,51 @@ public sealed partial class InspectorSandboxOption : ObservableObject
     }
 }
 
+public sealed record InspectorSignalBadge(
+    string Label,
+    string Tooltip,
+    bool IsDanger,
+    bool IsWarn);
+
+public sealed record InspectorDetailSignalItem(
+    TelemetrySecuritySignal Signal,
+    string Label,
+    string AttackId,
+    string Summary,
+    bool IsDanger,
+    bool IsWarn)
+{
+    public bool HasAttackId => !string.IsNullOrWhiteSpace(AttackId);
+}
+
+public sealed partial class InspectorApiCategoryChip : ObservableObject
+{
+    private readonly Func<string> _labelFactory;
+
+    public InspectorApiCategoryChip(string key, Func<string> labelFactory, bool isActive = false)
+    {
+        Key = key;
+        _labelFactory = labelFactory;
+        IsActive = isActive;
+    }
+
+    public string Key { get; }
+
+    public string Label => _labelFactory();
+
+    [ObservableProperty]
+    public partial bool IsActive { get; set; }
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(Label));
+    }
+}
+
 public sealed partial class InspectorProcessRow : ObservableObject
 {
+    private readonly IReadOnlyList<TelemetrySecuritySignal> _signals;
+
     public InspectorProcessRow(
         TelemetryProcessRecord record,
         int depth,
@@ -124,7 +167,8 @@ public sealed partial class InspectorProcessRow : ObservableObject
         bool hasChildren = false,
         bool isCollapsed = false,
         int hiddenDescendantCount = 0,
-        bool showTreeToggleSlot = false)
+        bool showTreeToggleSlot = false,
+        IReadOnlyList<TelemetrySecuritySignal>? signals = null)
     {
         Record = record;
         Depth = depth;
@@ -138,9 +182,116 @@ public sealed partial class InspectorProcessRow : ObservableObject
         IsCollapsed = isCollapsed;
         HiddenDescendantCount = hiddenDescendantCount;
         ShowTreeToggleSlot = showTreeToggleSlot;
+        _signals = signals ?? [];
+        RebuildSignalBadges();
     }
 
     public TelemetryProcessRecord Record { get; }
+
+    public InspectorSignalBadge? SignalBadge1 { get; private set; }
+
+    public bool HasSignalBadge1 => SignalBadge1 is not null;
+
+    public InspectorSignalBadge? SignalBadge2 { get; private set; }
+
+    public bool HasSignalBadge2 => SignalBadge2 is not null;
+
+    public int OverflowSignalCount { get; private set; }
+
+    public bool HasOverflowSignals => OverflowSignalCount > 0;
+
+    public string OverflowSignalCountText => $"+{OverflowSignalCount}";
+
+    public string OverflowSignalTooltip { get; private set; } = string.Empty;
+
+    public int TotalSignalCount { get; private set; }
+
+    public bool HasAnySignals => TotalSignalCount > 0;
+
+    public bool HasCriticalSignal { get; private set; }
+
+    public bool HasWarnSignal { get; private set; }
+
+    private void RebuildSignalBadges()
+    {
+        SignalBadge1 = null;
+        SignalBadge2 = null;
+        OverflowSignalCount = 0;
+        OverflowSignalTooltip = string.Empty;
+        TotalSignalCount = 0;
+        HasCriticalSignal = false;
+        HasWarnSignal = false;
+
+        if (_signals.Count == 0)
+        {
+            return;
+        }
+
+        List<InspectorSignalBadge> grouped = [];
+        HashSet<string> seenGroups = new(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < _signals.Count; i++)
+        {
+            TelemetrySecuritySignal sig = _signals[i];
+            InspectorSignalTaxonomy.SignalPresentation pres = InspectorSignalTaxonomy.ClassifySignal(sig);
+            if (pres.IsInformational || string.IsNullOrWhiteSpace(pres.Label))
+            {
+                continue;
+            }
+
+            TotalSignalCount++;
+            if (pres.IsDanger)
+            {
+                HasCriticalSignal = true;
+            }
+            else if (pres.IsWarn)
+            {
+                HasWarnSignal = true;
+            }
+
+            if (seenGroups.Add(pres.GroupKey))
+            {
+                string tip = string.IsNullOrWhiteSpace(pres.AttackId)
+                    ? sig.Summary
+                    : $"{pres.Label} ({pres.AttackId}) — {sig.Summary}";
+                grouped.Add(new InspectorSignalBadge(pres.Label, tip, pres.IsDanger, pres.IsWarn));
+            }
+        }
+
+        if (grouped.Count == 0)
+        {
+            return;
+        }
+
+        // Order danger badges ahead of warning badges for immediate visual priority.
+        grouped.Sort(static (a, b) => b.IsDanger.CompareTo(a.IsDanger));
+
+        SignalBadge1 = grouped[0];
+        if (grouped.Count > 1)
+        {
+            SignalBadge2 = grouped[1];
+        }
+
+        if (grouped.Count > 2)
+        {
+            OverflowSignalCount = grouped.Count - 2;
+            string[] extraLabels = new string[OverflowSignalCount];
+            for (int i = 0; i < OverflowSignalCount; i++)
+            {
+                extraLabels[i] = grouped[i + 2].Label;
+            }
+
+            OverflowSignalTooltip = Loc.FormatApp(
+                "Inspector.ProcessSignalsOverflowTooltipFormat",
+                OverflowSignalCount,
+                string.Join(", ", extraLabels));
+        }
+
+        if (HasCriticalSignal)
+        {
+            HasWarnSignal = false;
+        }
+    }
 
     public string NodeKey { get; }
 
@@ -234,6 +385,15 @@ public sealed partial class InspectorProcessRow : ObservableObject
 
     public void RefreshLocalizedText()
     {
+        RebuildSignalBadges();
+        OnPropertyChanged(nameof(SignalBadge1));
+        OnPropertyChanged(nameof(HasSignalBadge1));
+        OnPropertyChanged(nameof(SignalBadge2));
+        OnPropertyChanged(nameof(HasSignalBadge2));
+        OnPropertyChanged(nameof(OverflowSignalCount));
+        OnPropertyChanged(nameof(HasOverflowSignals));
+        OnPropertyChanged(nameof(OverflowSignalCountText));
+        OnPropertyChanged(nameof(OverflowSignalTooltip));
         OnPropertyChanged(nameof(StatusText));
         OnPropertyChanged(nameof(TreeToggleTooltip));
         OnPropertyChanged(nameof(CollapsedDescendantsTooltip));
@@ -280,6 +440,8 @@ public sealed partial class InspectorArtifactRow : ObservableObject
     public TelemetrySource Source => Item.Source;
 
     public bool IsFromDiskScan => Item.IsFromDiskScan;
+
+    public bool IsMemoryCapture => Item.Source == TelemetrySource.UserApiHook;
 
     [ObservableProperty]
     public partial bool IsSelected { get; set; }
@@ -451,7 +613,7 @@ public sealed partial class InspectorApiRow : ObservableObject
 
     public string RawCategory => Record.Category;
 
-    public string CategoryDisplay => InspectorViewModel.FormatApiCategory(Record.Category);
+    public string CategoryDisplay => InspectorSignalTaxonomy.FormatCategoryLabel(Record.Category, Record.ModuleName);
 
     public string ApiName => Record.ApiName;
 
@@ -467,9 +629,19 @@ public sealed partial class InspectorApiRow : ObservableObject
 
     public bool IsFailedResult => InspectorViewModel.IsApiFailedReturnStatus(Record.ReturnStatus);
 
-    public bool IsWarnResult => IsSuspiciousCaller || IsFailedResult;
+    public bool IsCriticalRow => InspectorSignalTaxonomy.IsCriticalApiEvent(Record);
+
+    public bool IsWarnRow => !IsCriticalRow && (IsSuspiciousCaller || InspectorSignalTaxonomy.IsFlaggedApiEvent(Record));
+
+    public bool IsWarnResult => IsSuspiciousCaller || IsFailedResult || IsCriticalRow;
 
     public bool IsNormalResult => !IsWarnResult;
+
+    public bool ShowResultDot => IsSuspiciousCaller || IsCriticalRow || IsFailedResult;
+
+    public bool IsDangerResultDot => IsCriticalRow;
+
+    public bool IsWarnResultDot => ShowResultDot && !IsCriticalRow;
 
     public string? ResultTooltip => IsSuspiciousCaller
         ? Loc.Instance.InspectorApiCallerTierUnbacked
@@ -505,6 +677,20 @@ public sealed class InspectorDetailViewModel
 
     public required IReadOnlyList<InspectorDetailField> Metadata { get; init; }
 
+    public IReadOnlyList<InspectorDetailSignalItem> Signals { get; init; } = [];
+
+    public bool HasSignals => Signals.Count > 0;
+
+    public IReadOnlyList<InspectorDetailField> ParsedArguments { get; init; } = [];
+
+    public bool HasParsedArguments => ParsedArguments.Count > 0;
+
+    public string? PreviewLabel { get; init; }
+
+    public string? PreviewText { get; init; }
+
+    public bool HasPreviewBlock => !string.IsNullOrWhiteSpace(PreviewText);
+
     public string? MonospaceLabel { get; init; }
 
     public string? MonospaceText { get; init; }
@@ -513,7 +699,19 @@ public sealed class InspectorDetailViewModel
 
     public bool CanDumpMemory { get; init; }
 
+    public bool CanViewProcessApiCalls { get; init; }
+
+    public bool CanLocateProcessInTree { get; init; }
+
+    public bool CanLocateProcessInGraph { get; init; }
+
+    public bool CanLocateProcessInGraphOnly => CanLocateProcessInGraph && !CanLocateProcessInTree;
+
+    public bool CanLocateTriggeringApi { get; init; }
+
     public int? TargetProcessId { get; init; }
+
+    public ulong TargetProcessStartKey { get; init; }
 
     public string? TargetProcessName { get; init; }
 
@@ -528,6 +726,49 @@ public sealed class InspectorDetailViewModel
         for (int i = 0; i < Metadata.Count; i++)
         {
             sb.Append(Metadata[i].Label).Append(": ").AppendLine(Metadata[i].Value);
+        }
+
+        if (HasSignals)
+        {
+            sb.AppendLine();
+            sb.AppendLine(Loc.Instance.InspectorDetailSignalsSection);
+            for (int i = 0; i < Signals.Count; i++)
+            {
+                InspectorDetailSignalItem s = Signals[i];
+                sb.Append("- ").Append(s.Label);
+                if (s.HasAttackId)
+                {
+                    sb.Append(" (").Append(s.AttackId).Append(')');
+                }
+
+                if (!string.IsNullOrWhiteSpace(s.Summary))
+                {
+                    sb.Append(": ").Append(s.Summary);
+                }
+
+                sb.AppendLine();
+            }
+        }
+
+        if (HasParsedArguments)
+        {
+            sb.AppendLine();
+            sb.AppendLine(Loc.Instance.InspectorDetailParsedArgsSection);
+            for (int i = 0; i < ParsedArguments.Count; i++)
+            {
+                sb.Append(ParsedArguments[i].Label).Append(": ").AppendLine(ParsedArguments[i].Value);
+            }
+        }
+
+        if (HasPreviewBlock)
+        {
+            sb.AppendLine();
+            if (!string.IsNullOrWhiteSpace(PreviewLabel))
+            {
+                sb.AppendLine(PreviewLabel);
+            }
+
+            sb.AppendLine(PreviewText);
         }
 
         if (HasMonospaceBlock)

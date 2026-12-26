@@ -20,13 +20,15 @@ internal static class TelemetryFilterSqlBuilder
         BooleanEnum = 3,
         NetworkDestination = 4,
         TelemetrySource = 5,
+        ApiCategory = 6,
+        ApiFlagged = 7,
+        ArtifactSource = 8,
     }
 
     private enum BoolDomain
     {
         None = 0,
         ProcessStatus = 1,
-        ArtifactSource = 2,
         BooleanFlag = 3,
         PersistenceFlag = 4,
         NetworkStatus = 5,
@@ -60,7 +62,7 @@ internal static class TelemetryFilterSqlBuilder
         ["pid"] = new("process_id", FieldKind.Integer),
         ["size"] = new("size_bytes", FieldKind.ByteSize),
         ["action"] = new("initial_action", FieldKind.Text),
-        ["source"] = new("is_from_disk_scan", FieldKind.BooleanEnum, BoolDomain.ArtifactSource),
+        ["source"] = new("source", FieldKind.ArtifactSource),
         ["extractable"] = new("can_extract", FieldKind.BooleanEnum, BoolDomain.BooleanFlag),
     };
 
@@ -112,7 +114,7 @@ internal static class TelemetryFilterSqlBuilder
         ["process"] = new("process_name", FieldKind.Text),
         ["pid"] = new("process_id", FieldKind.Integer),
         ["tid"] = new("thread_id", FieldKind.Integer),
-        ["category"] = new("category", FieldKind.Text),
+        ["category"] = new("category", FieldKind.ApiCategory),
         ["api"] = new("api_name", FieldKind.Text),
         ["apiname"] = new("api_name", FieldKind.Text),
         ["module"] = new("module_name", FieldKind.Text),
@@ -125,6 +127,7 @@ internal static class TelemetryFilterSqlBuilder
         ["trusttier"] = new("caller_trust_tier", FieldKind.Integer),
         ["callertier"] = new("caller_trust_tier", FieldKind.Integer),
         ["callertrusttier"] = new("caller_trust_tier", FieldKind.Integer),
+        ["flagged"] = new("caller_trust_tier", FieldKind.ApiFlagged),
         ["source"] = new("source", FieldKind.TelemetrySource),
     };
 
@@ -307,6 +310,9 @@ internal static class TelemetryFilterSqlBuilder
             FieldKind.BooleanEnum => BuildBooleanEnumClause(spec.ColumnExpression, spec.BoolDomain, op, value, paramName, parameters),
             FieldKind.NetworkDestination => BuildNetworkDestinationClause(spec.ColumnExpression, op, value, paramName, parameters),
             FieldKind.TelemetrySource => BuildTelemetrySourceClause(spec.ColumnExpression, op, value, paramName, parameters),
+            FieldKind.ApiCategory => BuildApiCategoryClause(op, value, paramName, parameters),
+            FieldKind.ApiFlagged => BuildApiFlaggedClause(op, value),
+            FieldKind.ArtifactSource => BuildArtifactSourceClause(op, value),
             _ => "1 = 0",
         };
     }
@@ -491,21 +497,6 @@ internal static class TelemetryFilterSqlBuilder
 
                 return false;
 
-            case BoolDomain.ArtifactSource:
-                if (normalized is "diskdiff" or "diskscan" or "disk scan" or "offline" or "true" or "1")
-                {
-                    intValue = 1;
-                    return true;
-                }
-
-                if (normalized is "live" or "livekernel" or "realtime" or "false" or "0")
-                {
-                    intValue = 0;
-                    return true;
-                }
-
-                return false;
-
             case BoolDomain.BooleanFlag:
                 if (normalized is "true" or "1" or "yes" or "extractable")
                 {
@@ -582,6 +573,130 @@ internal static class TelemetryFilterSqlBuilder
             TelemetryFilterOperator.LessThan => $"{column} < {paramName}",
             _ => "1 = 0",
         };
+    }
+
+    private const string NormalizedCategoryExpr =
+        "REPLACE(REPLACE(REPLACE(REPLACE(LOWER(COALESCE(category, '')), '-', ''), '_', ''), '/', ''), ' ', '')";
+
+    private const string NormalizedModuleExpr =
+        "TRIM(LOWER(COALESCE(module_name, '')))";
+
+    private const string ProcessCanonicalPredicate =
+        $"({NormalizedCategoryExpr} IN ('process', 'processthread', 'lifecycle') OR ({NormalizedCategoryExpr} = 'goruntime' AND {NormalizedModuleExpr} = 'go:os/exec'))";
+
+    private const string MemoryCanonicalPredicate =
+        $"({NormalizedCategoryExpr} IN ('memory', 'memoryloader'))";
+
+    private const string FileCanonicalPredicate =
+        $"({NormalizedCategoryExpr} IN ('file', 'filesystem'))";
+
+    private const string RegistryCanonicalPredicate =
+        $"({NormalizedCategoryExpr} = 'registry')";
+
+    private const string NetworkCanonicalPredicate =
+        $"({NormalizedCategoryExpr} = 'network' OR ({NormalizedCategoryExpr} = 'goruntime' AND {NormalizedModuleExpr} IN ('go:net', 'go:net/http')))";
+
+    private const string CryptoCanonicalPredicate =
+        $"({NormalizedCategoryExpr} IN ('crypto', 'cryptotls') OR ({NormalizedCategoryExpr} = 'goruntime' AND {NormalizedModuleExpr} = 'go:crypto/tls'))";
+
+    private const string ScriptCanonicalPredicate =
+        $"({NormalizedCategoryExpr} IN ('script', 'scriptdecompression'))";
+
+    internal const string ApiFlaggedSqlPredicate =
+        $"(caller_trust_tier >= 2 OR {NormalizedCategoryExpr} IN ('antievasion', 'evasion', 'integrity', 'unhook', 'tamper', 'syscallmonitor') OR UPPER(COALESCE(return_status, '')) LIKE '%TAMPER%')";
+
+    internal static bool TryBuildCanonicalApiCategoryPredicate(string rawValue, out string predicate)
+    {
+        switch (rawValue.Trim().ToLowerInvariant())
+        {
+            case "process":
+                predicate = ProcessCanonicalPredicate;
+                return true;
+            case "memory":
+                predicate = MemoryCanonicalPredicate;
+                return true;
+            case "file":
+                predicate = FileCanonicalPredicate;
+                return true;
+            case "registry":
+                predicate = RegistryCanonicalPredicate;
+                return true;
+            case "network":
+                predicate = NetworkCanonicalPredicate;
+                return true;
+            case "crypto":
+                predicate = CryptoCanonicalPredicate;
+                return true;
+            case "script":
+                predicate = ScriptCanonicalPredicate;
+                return true;
+            case "system":
+                // Exact complement of the 7 specific canonical categories so every non-matching
+                // or future category displayed as "System" in the UI matches "System" in SQLite.
+                predicate = $"(NOT ({ProcessCanonicalPredicate} OR {MemoryCanonicalPredicate} OR {FileCanonicalPredicate} OR {RegistryCanonicalPredicate} OR {NetworkCanonicalPredicate} OR {CryptoCanonicalPredicate} OR {ScriptCanonicalPredicate}))";
+                return true;
+            default:
+                predicate = string.Empty;
+                return false;
+        }
+    }
+
+    private static string BuildApiCategoryClause(
+        TelemetryFilterOperator op,
+        string value,
+        string paramName,
+        List<SqliteParameter> parameters)
+    {
+        if ((op is TelemetryFilterOperator.Equals or TelemetryFilterOperator.NotEquals)
+            && TryBuildCanonicalApiCategoryPredicate(value, out string canonicalPredicate))
+        {
+            return op == TelemetryFilterOperator.NotEquals
+                ? $"NOT {canonicalPredicate}"
+                : canonicalPredicate;
+        }
+
+        return BuildTextClause("category", op, value, paramName, parameters);
+    }
+
+    private static string BuildApiFlaggedClause(TelemetryFilterOperator op, string value)
+    {
+        if (!TryParseBoolDomainValue(BoolDomain.BooleanFlag, value, out int intValue))
+        {
+            return op is TelemetryFilterOperator.NotEquals or TelemetryFilterOperator.NotContains
+                ? "1 = 1"
+                : "1 = 0";
+        }
+
+        bool wantFlagged = intValue == 1;
+        if (op is TelemetryFilterOperator.NotEquals or TelemetryFilterOperator.NotContains)
+        {
+            wantFlagged = !wantFlagged;
+        }
+
+        return wantFlagged ? ApiFlaggedSqlPredicate : $"NOT {ApiFlaggedSqlPredicate}";
+    }
+
+    private static string BuildArtifactSourceClause(TelemetryFilterOperator op, string value)
+    {
+        string normalized = value.Trim().ToLowerInvariant();
+        string? predicate = normalized switch
+        {
+            "diskdiff" or "diskscan" or "disk scan" or "offline" or "true" or "1" => "is_from_disk_scan = 1",
+            "userapihook" or "memorycapture" or "memory" or "apihook" => $"source = {(int)TelemetrySource.UserApiHook}",
+            "live" or "livekernel" or "realtime" or "false" or "0" => $"(is_from_disk_scan = 0 AND source <> {(int)TelemetrySource.UserApiHook})",
+            _ => null,
+        };
+
+        if (predicate is null)
+        {
+            return op is TelemetryFilterOperator.NotEquals or TelemetryFilterOperator.NotContains
+                ? "1 = 1"
+                : "1 = 0";
+        }
+
+        return op is TelemetryFilterOperator.NotEquals or TelemetryFilterOperator.NotContains
+            ? $"NOT ({predicate})"
+            : predicate;
     }
 
     private static bool TryParseTelemetrySourceValue(string rawValue, out int sourceValue)

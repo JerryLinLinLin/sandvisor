@@ -729,6 +729,29 @@
                   </Grid>
                 </Border>
 
+                <!-- Default Deep API Tracing -->
+                <Border Classes="PropRow"
+                        IsVisible="{Binding Search.ShowApiHooking}"
+                        Background="Transparent"
+                        ToolTip.Tip="{Binding ApiHookingToggleTooltip}"
+                        ToolTip.ShowOnDisabled="True">
+                  <Grid ColumnDefinitions="*,Auto" Opacity="{Binding ApiHookingRowOpacity}">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding SettingsEnableApiHookingLabel, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <controls:InfoTip Tip="{Binding TipSettingsApiHooking, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                    <ToggleButton x:Name="EnableApiHookingToggle"
+                                  Grid.Column="1"
+                                  Classes="FlatToggle"
+                                  IsEnabled="{Binding CanToggleApiHooking}"
+                                  ToolTip.Tip="{Binding ApiHookingToggleTooltip}"
+                                  ToolTip.ShowOnDisabled="True"
+                                  IsChecked="{Binding EnableApiHooking}" />
+                  </Grid>
+                </Border>
+
                 <!-- Max Trace Storage per Sandbox -->
                 <Border Classes="PropRow" IsVisible="{Binding Search.ShowMaxTelemetryStorage}">
                   <Grid ColumnDefinitions="*,Auto">

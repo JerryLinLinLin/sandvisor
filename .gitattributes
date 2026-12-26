@@ -1,0 +1,6 @@
+# Enforce LF line endings for HookGen specs and generated outputs so `--check`
+# stays consistent across Windows (core.autocrlf=true) and Unix checkouts.
+specs/hooks/** text eol=lf
+src/Sandvisor.Hook/include/sv_hook_ids_gen.h text eol=lf
+src/Sandvisor.GuestAgent/Hooks/HookMetadata.Generated.cs text eol=lf
+tests/Sandvisor.Tests/Integration/HookCoverageManifest.Generated.cs text eol=lf

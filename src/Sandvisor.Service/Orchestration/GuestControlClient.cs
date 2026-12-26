@@ -1300,7 +1300,7 @@ internal sealed partial class GuestControlClient
         {
             await using Stream stream = await ConnectControlStreamAsync(
                 runtimeVmId,
-                requireAuthentication: HasVmSessionKey(runtimeVmId),
+                requireAuthentication: true,
                 cancellationToken).ConfigureAwait(false);
 
             int totalBytes = strippedDllBytes.Length;

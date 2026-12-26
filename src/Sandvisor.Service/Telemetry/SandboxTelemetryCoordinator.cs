@@ -269,22 +269,31 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
             lock (slot.SyncRoot)
             {
+                WaitForClosingClearedLocked(slot);
                 if (slot.IsRetired)
                 {
                     continue;
                 }
 
                 slot.IsClosing = true;
-                WaitForActiveUsersDrainedLocked(slot);
+                try
+                {
+                    WaitForActiveUsersDrainedLocked(slot);
 
-                slot.Database?.Dispose();
-                slot.Database = null;
+                    slot.Database?.Dispose();
+                    slot.Database = null;
 
-                string dbPath = SandboxTelemetryDatabase.GetDatabasePath(_configStore.DataRootPath, trimmedId);
-                SandboxTelemetryDatabase.DeleteDatabaseFiles(dbPath);
+                    string dbPath = SandboxTelemetryDatabase.GetDatabasePath(_configStore.DataRootPath, trimmedId);
+                    SandboxTelemetryDatabase.DeleteDatabaseFiles(dbPath);
 
-                slot.IsRetired = true;
-                Monitor.PulseAll(slot.SyncRoot);
+                    slot.IsRetired = true;
+                }
+                finally
+                {
+                    slot.IsClosing = false;
+                    Monitor.PulseAll(slot.SyncRoot);
+                }
+
                 lock (_dbMapLock)
                 {
                     if (_dbSlots.TryGetValue(trimmedId, out SandboxDbSlot? current)
@@ -348,6 +357,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
             lock (slot!.SyncRoot)
             {
+                WaitForClosingClearedLocked(slot);
                 if (slot.IsRetired)
                 {
                     continue;
@@ -359,49 +369,56 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 }
 
                 slot.IsClosing = true;
-                WaitForActiveUsersDrainedLocked(slot);
-
-                if (slot.Database is null)
-                {
-                    string dbPath = SandboxTelemetryDatabase.GetDatabasePath(_configStore.DataRootPath, trimmedId);
-                    if (!File.Exists(dbPath))
-                    {
-                        RetireEmptySlotLocked(trimmedId, slot);
-                        Monitor.PulseAll(slot.SyncRoot);
-                        _pollGates.TryRemove(trimmedId, out _);
-                        _pollCursors.TryRemove(trimmedId, out _);
-                        ClearMemoryArtifactState(trimmedId);
-                        return;
-                    }
-
-                    slot.Database = OpenOrRecoverDatabaseLocked(trimmedId, trimmedId, dbPath, ownerSid: null);
-                }
-
                 try
                 {
-                    _ = slot.Database.MarkRunningProcessesExited();
+                    WaitForActiveUsersDrainedLocked(slot);
+
+                    if (slot.Database is null)
+                    {
+                        string dbPath = SandboxTelemetryDatabase.GetDatabasePath(_configStore.DataRootPath, trimmedId);
+                        if (!File.Exists(dbPath))
+                        {
+                            RetireEmptySlotLocked(trimmedId, slot);
+                            _pollGates.TryRemove(trimmedId, out _);
+                            _pollCursors.TryRemove(trimmedId, out _);
+                            ClearMemoryArtifactState(trimmedId);
+                            return;
+                        }
+
+                        slot.Database = OpenOrRecoverDatabaseLocked(trimmedId, trimmedId, dbPath, ownerSid: null);
+                    }
+
+                    try
+                    {
+                        _ = slot.Database.MarkRunningProcessesExited();
+                    }
+                    catch (SqliteException ex)
+                    {
+                        string dbPath = slot.Database.DbPath;
+                        string? knownOwnerSid = slot.Database.OwnerSid;
+                        slot.Database.Dispose();
+                        slot.Database = null;
+
+                        string quarantinedPath = SandboxTelemetryDatabase.QuarantineDatabaseFiles(dbPath);
+                        RecordTelemetryDatabaseQuarantined(trimmedId, trimmedId, dbPath, quarantinedPath, ex, knownOwnerSid);
+                    }
+
+                    // Release SQLite page cache, WAL/SHM handles, and native memory promptly once the sandbox stops.
+                    if (slot.Database is not null)
+                    {
+                        slot.Database.CheckpointAndShrinkMemory();
+                        slot.Database.Dispose();
+                        slot.Database = null;
+                    }
+
+                    RetireEmptySlotLocked(trimmedId, slot);
                 }
-                catch (SqliteException ex)
+                finally
                 {
-                    string dbPath = slot.Database.DbPath;
-                    string? knownOwnerSid = slot.Database.OwnerSid;
-                    slot.Database.Dispose();
-                    slot.Database = null;
-
-                    string quarantinedPath = SandboxTelemetryDatabase.QuarantineDatabaseFiles(dbPath);
-                    RecordTelemetryDatabaseQuarantined(trimmedId, trimmedId, dbPath, quarantinedPath, ex, knownOwnerSid);
+                    slot.IsClosing = false;
+                    Monitor.PulseAll(slot.SyncRoot);
                 }
 
-                // Release SQLite page cache, WAL/SHM handles, and native memory promptly once the sandbox stops.
-                if (slot.Database is not null)
-                {
-                    slot.Database.CheckpointAndShrinkMemory();
-                    slot.Database.Dispose();
-                    slot.Database = null;
-                }
-
-                RetireEmptySlotLocked(trimmedId, slot);
-                Monitor.PulseAll(slot.SyncRoot);
                 _pollGates.TryRemove(trimmedId, out _);
                 _pollCursors.TryRemove(trimmedId, out _);
                 ClearMemoryArtifactState(trimmedId);
@@ -1187,7 +1204,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
         SandboxMemoryArtifactState state = _memoryArtifactStates.GetOrAdd(
             sandboxId,
-            static _ => new SandboxMemoryArtifactState());
+            CreateMemoryArtifactState);
 
         long nowTimestamp = Stopwatch.GetTimestamp();
         InFlightMemoryArtifact? completed = null;
@@ -1484,6 +1501,42 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         {
             removedArtifactState.ClearInFlight();
         }
+    }
+
+    private SandboxMemoryArtifactState CreateMemoryArtifactState(string sandboxId)
+    {
+        var state = new SandboxMemoryArtifactState();
+        try
+        {
+            string dir = GetSandboxMemoryCapturesDirectoryPath(sandboxId);
+            if (!Directory.Exists(dir) || HasReparsePointAttribute(dir))
+            {
+                return state;
+            }
+
+            foreach (string filePath in Directory.EnumerateFiles(dir, "*", SearchOption.TopDirectoryOnly))
+            {
+                try
+                {
+                    var info = new FileInfo(filePath);
+                    if (!info.Exists || (info.Attributes & FileAttributes.ReparsePoint) != 0)
+                    {
+                        continue;
+                    }
+
+                    state.CompletedCount++;
+                    state.CompletedBytes += info.Length;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+
+        return state;
     }
 
     private void TryDeleteSandboxMemoryCapturesDirectory(string sandboxId)
@@ -2867,12 +2920,25 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             SandboxDbSlot slot = snapshot[i];
             lock (slot.SyncRoot)
             {
+                WaitForClosingClearedLocked(slot);
+                if (slot.IsRetired)
+                {
+                    continue;
+                }
+
                 slot.IsClosing = true;
-                WaitForActiveUsersDrainedLocked(slot);
-                slot.Database?.Dispose();
-                slot.Database = null;
-                slot.IsRetired = true;
-                Monitor.PulseAll(slot.SyncRoot);
+                try
+                {
+                    WaitForActiveUsersDrainedLocked(slot);
+                    slot.Database?.Dispose();
+                    slot.Database = null;
+                    slot.IsRetired = true;
+                }
+                finally
+                {
+                    slot.IsClosing = false;
+                    Monitor.PulseAll(slot.SyncRoot);
+                }
             }
         }
 
@@ -2963,6 +3029,14 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
             return false;
+        }
+    }
+
+    private static void WaitForClosingClearedLocked(SandboxDbSlot slot)
+    {
+        while (slot.IsClosing && !slot.IsRetired)
+        {
+            _ = Monitor.Wait(slot.SyncRoot, 50);
         }
     }
 
@@ -3098,13 +3172,20 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                             db.Dispose();
                             slot.Database = null;
 
-                            string quarantinedPath = SandboxTelemetryDatabase.QuarantineDatabaseFiles(dbPath);
-                            RecordTelemetryDatabaseQuarantined(trimmedId, fallbackName ?? trimmedId, dbPath, quarantinedPath, ex, knownOwnerSid);
+                            if (slot.IsRetired || Volatile.Read(ref _disposed) != 0)
+                            {
+                                shouldRetryLoop = true;
+                            }
+                            else
+                            {
+                                string quarantinedPath = SandboxTelemetryDatabase.QuarantineDatabaseFiles(dbPath);
+                                RecordTelemetryDatabaseQuarantined(trimmedId, fallbackName ?? trimmedId, dbPath, quarantinedPath, ex, knownOwnerSid);
 
-                            recoveredDb = new SandboxTelemetryDatabase(trimmedId, fallbackName ?? trimmedId, dbPath, _logger);
-                            slot.Database = recoveredDb;
-                            slot.ActiveUsers++;
-                            activeUserReleased = false;
+                                recoveredDb = new SandboxTelemetryDatabase(trimmedId, fallbackName ?? trimmedId, dbPath, _logger);
+                                slot.Database = recoveredDb;
+                                slot.ActiveUsers++;
+                                activeUserReleased = false;
+                            }
                         }
                         finally
                         {

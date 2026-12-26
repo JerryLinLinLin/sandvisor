@@ -762,6 +762,18 @@ internal sealed partial class SandboxTelemetryDatabase
         {
             conditions.Add("is_alive = 0");
         }
+        else if (string.Equals(filterKey, "WithSignals", StringComparison.OrdinalIgnoreCase))
+        {
+            conditions.Add("""
+                EXISTS (
+                    SELECT 1 FROM security_signals s
+                    WHERE s.severity > 0
+                      AND UPPER(COALESCE(s.signal_code, '')) <> 'GOTLSCAPTURED'
+                      AND ((processes.process_start_key > 0 AND s.process_start_key = processes.process_start_key)
+                           OR ((processes.process_start_key = 0 OR s.process_start_key = 0) AND s.process_id = processes.process_id))
+                )
+                """);
+        }
 
         if (!string.IsNullOrEmpty(searchText))
         {
@@ -1378,6 +1390,32 @@ internal sealed partial class SandboxTelemetryDatabase
             if (string.Equals(filterKey, "UntrustedCaller", StringComparison.OrdinalIgnoreCase))
             {
                 conditions.Add("caller_trust_tier >= 2");
+            }
+            else if (string.Equals(filterKey, "Flagged", StringComparison.OrdinalIgnoreCase))
+            {
+                conditions.Add(TelemetryFilterSqlBuilder.ApiFlaggedSqlPredicate);
+            }
+            else if (filterKey.StartsWith("Flagged:", StringComparison.OrdinalIgnoreCase))
+            {
+                conditions.Add(TelemetryFilterSqlBuilder.ApiFlaggedSqlPredicate);
+                string categoryPart = filterKey["Flagged:".Length..].Trim();
+                if (!string.IsNullOrEmpty(categoryPart)
+                    && !string.Equals(categoryPart, "All", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (TelemetryFilterSqlBuilder.TryBuildCanonicalApiCategoryPredicate(categoryPart, out string combinedCat))
+                    {
+                        conditions.Add(combinedCat);
+                    }
+                    else
+                    {
+                        conditions.Add("category = @filterCat COLLATE NOCASE");
+                        parameters.Add(new SqliteParameter("@filterCat", categoryPart));
+                    }
+                }
+            }
+            else if (TelemetryFilterSqlBuilder.TryBuildCanonicalApiCategoryPredicate(filterKey, out string canonicalPredicate))
+            {
+                conditions.Add(canonicalPredicate);
             }
             else
             {

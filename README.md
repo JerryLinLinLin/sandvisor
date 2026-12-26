@@ -61,7 +61,7 @@
         <img src="docs/images/feature-behavior-monitor-light.png" alt="Sandvisor real-time behavior monitor showing process tree, activity tables, and interactive relationship graph">
       </picture>
       <p><strong>Real-Time Behavior Monitoring &amp; Artifact Extraction</strong></p>
-      <p>Watch what untrusted software does as it runs. Inspect live process hierarchies, file changes, registry edits, and network connections in searchable tables or an interactive relationship graph. After shutdown, review disk changes and safely extract generated artifacts back to your PC.</p>
+      <p>Watch what untrusted software does as it runs. Inspect live process hierarchies, file changes, registry edits, network connections, and optional deep API traces with decrypted previews, in-memory payload captures, and security signals across searchable tables and an interactive relationship graph. After shutdown, review disk changes and safely extract generated artifacts back to your PC.</p>
     </td>
   </tr>
   <tr>

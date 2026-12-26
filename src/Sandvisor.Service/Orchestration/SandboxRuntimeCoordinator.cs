@@ -942,6 +942,11 @@ internal sealed partial class SandboxRuntimeCoordinator
         }
 
         session.IsTelemetryEnabled = enabled;
+        bool? nextApiHooking = enabled ? null : false;
+        if (!enabled)
+        {
+            session.IsApiHookingEnabled = false;
+        }
 
         if (session.IsTemplateMaintenance || session.RuntimeVmId == Guid.Empty)
         {
@@ -953,10 +958,11 @@ internal sealed partial class SandboxRuntimeCoordinator
             telemetryEnabled: enabled,
             trackInteractiveShellChildren: null,
             watchLaunchPaths: null,
+            enableApiHooking: nextApiHooking,
             cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task SetRunningSessionApiHookingEnabledAsync(
+    public async Task<bool> SetRunningSessionApiHookingEnabledAsync(
         ActiveSandboxSession session,
         bool enabled,
         CancellationToken cancellationToken = default)
@@ -969,27 +975,39 @@ internal sealed partial class SandboxRuntimeCoordinator
                 SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", session.Name));
         }
 
-        if (session.IsTemplateMaintenance || session.RuntimeVmId == Guid.Empty)
+        if (session.IsTemplateMaintenance)
         {
-            session.IsApiHookingEnabled = enabled;
-            return;
+            session.IsApiHookingEnabled = false;
+            return false;
         }
 
-        if (enabled)
+        bool effectiveEnabled = enabled && session.IsTelemetryEnabled;
+        if (session.RuntimeVmId == Guid.Empty)
+        {
+            session.IsApiHookingEnabled = effectiveEnabled;
+            return true;
+        }
+
+        if (effectiveEnabled)
         {
             await DeployHookBinariesBestEffortAsync(session.RuntimeVmId, session.SandboxId, cancellationToken)
                 .ConfigureAwait(false);
         }
 
-        _ = await _guestControlClient.ConfigureTelemetryAsync(
+        bool configured = await _guestControlClient.ConfigureTelemetryAsync(
             session.RuntimeVmId,
             telemetryEnabled: null,
             trackInteractiveShellChildren: null,
             watchLaunchPaths: null,
-            enableApiHooking: enabled,
+            enableApiHooking: effectiveEnabled,
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
-        session.IsApiHookingEnabled = enabled;
+        if (configured)
+        {
+            session.IsApiHookingEnabled = effectiveEnabled;
+        }
+
+        return configured;
     }
 
     public Task<IDisposable> AcquireSandboxLockAsync(string sandboxId, CancellationToken cancellationToken = default)
@@ -3766,7 +3784,12 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                     if (launchRequest.ApiHookingOverride.HasValue)
                     {
-                        effectiveProfile = effectiveProfile with { EnableApiHooking = launchRequest.ApiHookingOverride.Value };
+                        bool effectiveMonitoring = effectiveProfile.EnableBehaviorMonitoring
+                            ?? state.Settings.EnableBehaviorMonitoring;
+                        effectiveProfile = effectiveProfile with
+                        {
+                            EnableApiHooking = effectiveMonitoring && launchRequest.ApiHookingOverride.Value,
+                        };
                     }
 
                     bool allowSavedStateRestore = SandboxStorageCoordinator.AreNetworkConfigsEqual(
@@ -3824,7 +3847,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         caller: caller,
                         claimedStandby: null,
                         defaultBehaviorMonitoring: state.Settings.EnableBehaviorMonitoring,
-                        defaultApiHooking: state.Settings.EnableApiHooking,
+                        defaultApiHooking: state.Settings.EnableBehaviorMonitoring && state.Settings.EnableApiHooking,
                         allowSavedStateRestore: allowSavedStateRestore,
                         cancellationToken: cancellationToken).ConfigureAwait(false);
                 }
@@ -3944,8 +3967,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                     bool effectiveBehaviorMonitoring = launchRequest.BehaviorMonitoringOverride
                         ?? state.Settings.EnableBehaviorMonitoring;
                     defaultBehaviorMonitoring = effectiveBehaviorMonitoring;
-                    bool effectiveApiHooking = launchRequest.ApiHookingOverride
-                        ?? state.Settings.EnableApiHooking;
+                    bool effectiveApiHooking = effectiveBehaviorMonitoring
+                        && (launchRequest.ApiHookingOverride ?? state.Settings.EnableApiHooking);
                     defaultApiHooking = effectiveApiHooking;
                     ClipboardMode effectiveClipboard = launchRequest.ClipboardOverride
                         ?? callerSettings.DefaultClipboardMode;
@@ -5255,7 +5278,9 @@ internal sealed partial class SandboxRuntimeCoordinator
             bool fallbackMonitoring = defaultBehaviorMonitoring ?? Volatile.Read(ref _defaultBehaviorMonitoringEnabled);
             bool initialTelemetryEnabled = !isTemplateMaintenance && (profile.EnableBehaviorMonitoring ?? fallbackMonitoring);
             bool fallbackApiHooking = defaultApiHooking ?? Volatile.Read(ref _defaultApiHookingEnabled);
-            bool initialApiHookingEnabled = !isTemplateMaintenance && (profile.EnableApiHooking ?? fallbackApiHooking);
+            bool initialApiHookingEnabled = !isTemplateMaintenance
+                && initialTelemetryEnabled
+                && (profile.EnableApiHooking ?? fallbackApiHooking);
             bool trackInteractiveShellChildren = !isTemplateMaintenance
                 && ShouldTrackInteractiveShellChildren(targetPaths, launchDescriptor);
             List<string>? watchPaths = isTemplateMaintenance
@@ -8471,7 +8496,8 @@ internal sealed partial class SandboxRuntimeCoordinator
             // 2. Re-apply hook deployment, telemetry configuration, and watched launch paths.
             if (!session.IsTemplateMaintenance)
             {
-                if (session.IsApiHookingEnabled)
+                bool effectiveApiHooking = session.IsTelemetryEnabled && session.IsApiHookingEnabled;
+                if (effectiveApiHooking)
                 {
                     await DeployHookBinariesBestEffortAsync(session.RuntimeVmId, session.SandboxId, cancellationToken)
                         .ConfigureAwait(false);
@@ -8484,7 +8510,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                     trackInteractiveShellChildren: session.TrackInteractiveShellChildren,
                     watchLaunchPaths: watchPaths.Count > 0 ? watchPaths : null,
                     debugLoggingEnabled: IsDebugLoggingEnabled,
-                    enableApiHooking: session.IsApiHookingEnabled,
+                    enableApiHooking: effectiveApiHooking,
                     cancellationToken: cancellationToken).ConfigureAwait(false);
             }
 

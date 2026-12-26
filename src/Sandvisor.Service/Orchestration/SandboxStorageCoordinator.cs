@@ -1652,6 +1652,14 @@ internal sealed partial class SandboxStorageCoordinator
                     }
 
                     SandvisorGlobalSettings callerSettings = state.GetEffectiveSettingsForUser(caller.Sid);
+                    bool resolvedMonitoring = incomingProfile.EnableBehaviorMonitoring
+                        ?? existing?.EnableBehaviorMonitoring
+                        ?? state.Settings.EnableBehaviorMonitoring;
+                    bool resolvedApiHooking = resolvedMonitoring
+                        && (incomingProfile.EnableApiHooking
+                            ?? existing?.EnableApiHooking
+                            ?? state.Settings.EnableApiHooking);
+
                     SandboxProfile normalized = incomingProfile with
                     {
                         Id = sandboxId,
@@ -1664,12 +1672,8 @@ internal sealed partial class SandboxStorageCoordinator
                         BorderAccentHex = validatedBorderAccentHex ?? callerSettings.DefaultBorderAccentHex,
                         CreatedAtUtc = existing?.CreatedAtUtc ?? now,
                         LastUsedAtUtc = existing?.LastUsedAtUtc ?? now,
-                        EnableBehaviorMonitoring = incomingProfile.EnableBehaviorMonitoring
-                            ?? existing?.EnableBehaviorMonitoring
-                            ?? state.Settings.EnableBehaviorMonitoring,
-                        EnableApiHooking = incomingProfile.EnableApiHooking
-                            ?? existing?.EnableApiHooking
-                            ?? state.Settings.EnableApiHooking,
+                        EnableBehaviorMonitoring = resolvedMonitoring,
+                        EnableApiHooking = resolvedApiHooking,
                         OwnerSid = existing is not null
                             ? (string.IsNullOrWhiteSpace(existing.OwnerSid) && IsEffectiveAdmin(caller)
                                 ? caller.Sid
@@ -2637,6 +2641,11 @@ internal sealed partial class SandboxStorageCoordinator
             ? normalizedTransientName
             : runningSession.Name;
 
+        bool targetMonitoring = incomingProfile.EnableBehaviorMonitoring
+            ?? runningSession.IsTelemetryEnabled;
+        bool targetApiHooking = targetMonitoring
+            && (incomingProfile.EnableApiHooking ?? runningSession.IsApiHookingEnabled);
+
         SandboxProfile targetProfile = incomingProfile with
         {
             Id = runningSession.SandboxId,
@@ -2646,10 +2655,8 @@ internal sealed partial class SandboxStorageCoordinator
             BorderAccentHex = string.IsNullOrWhiteSpace(incomingProfile.BorderAccentHex)
                 ? runningSession.BorderAccentHex
                 : SandvisorConfigStore.NormalizeBorderAccentHex(incomingProfile.BorderAccentHex),
-            EnableBehaviorMonitoring = incomingProfile.EnableBehaviorMonitoring
-                ?? runningSession.IsTelemetryEnabled,
-            EnableApiHooking = incomingProfile.EnableApiHooking
-                ?? runningSession.IsApiHookingEnabled,
+            EnableBehaviorMonitoring = targetMonitoring,
+            EnableApiHooking = targetApiHooking,
             Network = incomingProfile.Network ?? runningSession.EffectiveNetwork,
             Redirection = incomingProfile.Redirection ?? runningSession.EffectiveRedirection,
             SharedFolders = incomingProfile.SharedFolders ?? [],
@@ -2823,22 +2830,30 @@ internal sealed partial class SandboxStorageCoordinator
 
             // 4. BehaviorMonitoring -> live-apply per-sandbox ETW telemetry toggle on running session.
             bool desiredMonitoring = updatedProfile.EnableBehaviorMonitoring ?? true;
+            bool wasApiHookingEnabled = session.IsApiHookingEnabled;
             if (session.IsTelemetryEnabled != desiredMonitoring)
             {
                 await _runtime
                     .SetRunningSessionTelemetryEnabledAsync(session, desiredMonitoring, cancellationToken)
                     .ConfigureAwait(false);
                 liveApplied.Add("BehaviorMonitoring");
+                if (!desiredMonitoring && wasApiHookingEnabled && !session.IsApiHookingEnabled)
+                {
+                    liveApplied.Add("ApiHooking");
+                }
             }
 
-            // 4b. ApiHooking -> live-apply opt-in user-mode API hooking toggle on running session.
-            bool desiredApiHooking = updatedProfile.EnableApiHooking ?? false;
+            // 4b. ApiHooking -> live-apply opt-in user-mode API hooking toggle on running session (gated behind monitoring).
+            bool desiredApiHooking = desiredMonitoring && (updatedProfile.EnableApiHooking ?? false);
             if (session.IsApiHookingEnabled != desiredApiHooking)
             {
-                await _runtime
+                bool appliedApiHooking = await _runtime
                     .SetRunningSessionApiHookingEnabledAsync(session, desiredApiHooking, cancellationToken)
                     .ConfigureAwait(false);
-                liveApplied.Add("ApiHooking");
+                if (appliedApiHooking)
+                {
+                    liveApplied.Add("ApiHooking");
+                }
             }
 
             // 5. Hardware/VM-boot fields that require restart to take effect.
@@ -3476,7 +3491,7 @@ internal sealed partial class SandboxStorageCoordinator
             return true;
         }
 
-        bool desiredApiHooking = nextProfile.EnableApiHooking ?? false;
+        bool desiredApiHooking = desiredMonitoring && (nextProfile.EnableApiHooking ?? false);
         if (session.IsApiHookingEnabled != desiredApiHooking)
         {
             return true;

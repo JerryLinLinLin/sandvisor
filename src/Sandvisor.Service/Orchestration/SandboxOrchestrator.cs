@@ -338,7 +338,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         _onDebugLogLevelChanged?.Invoke(isDebug);
         _runtimeCoordinator.SetDebugLoggingEnabled(isDebug);
         _runtimeCoordinator.SetDefaultBehaviorMonitoringEnabled(state.Settings.EnableBehaviorMonitoring);
-        _runtimeCoordinator.SetDefaultApiHookingEnabled(state.Settings.EnableApiHooking);
+        _runtimeCoordinator.SetDefaultApiHookingEnabled(
+            state.Settings.EnableBehaviorMonitoring && state.Settings.EnableApiHooking);
         _telemetryCoordinator.SetMaxTelemetryStorageMb(state.Settings.MaxTelemetryStorageMb);
 
         // Expire any stale boot-session reboot marker left over from a previous OS boot before evaluating prerequisites.
@@ -553,7 +554,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                     ? await _softwareJobCoordinator.HandleRefreshTemplateInventoryAsync(requestId, request.TemplateId, caller, cancellationToken).ConfigureAwait(false)
                     : ElevationRequiredResponse(requestId),
                 "UPSERTSANDBOX" =>
-                    await HandleUpsertSandboxWithDefaultsAsync(requestId, request.Profile, caller, cancellationToken).ConfigureAwait(false),
+                    await _storageCoordinator.HandleUpsertSandboxAsync(requestId, request.Profile, caller, cancellationToken).ConfigureAwait(false),
                 "RENAMESANDBOX" =>
                     await _storageCoordinator.HandleRenameSandboxAsync(requestId, request.SandboxId, request.Name, caller, cancellationToken).ConfigureAwait(false),
                 "DELETESANDBOX" =>
@@ -1405,7 +1406,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         _onDebugLogLevelChanged?.Invoke(isDebug);
         _runtimeCoordinator.SetDebugLoggingEnabled(isDebug);
         _runtimeCoordinator.SetDefaultBehaviorMonitoringEnabled(updated.EnableBehaviorMonitoring);
-        _runtimeCoordinator.SetDefaultApiHookingEnabled(updated.EnableApiHooking);
+        _runtimeCoordinator.SetDefaultApiHookingEnabled(
+            updated.EnableBehaviorMonitoring && updated.EnableApiHooking);
         _telemetryCoordinator.SetMaxTelemetryStorageMb(updated.MaxTelemetryStorageMb);
         _activityLog.SetMaxStorageMb(updated.MaxActivityStorageMb);
         await _runtimeCoordinator.SyncRunningSessionsDebugLoggingAsync(isDebug, cancellationToken).ConfigureAwait(false);
@@ -2298,38 +2300,6 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         {
             return trimmed;
         }
-    }
-
-    private async Task<IpcResponse> HandleUpsertSandboxWithDefaultsAsync(
-        string requestId,
-        SandboxProfile? profile,
-        CallerIdentityInfo caller,
-        CancellationToken cancellationToken)
-    {
-        if (profile is not null && !profile.EnableApiHooking.HasValue)
-        {
-            SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-            SandboxProfile? existing = null;
-            if (!string.IsNullOrWhiteSpace(profile.Id))
-            {
-                string trimmedId = profile.Id.Trim();
-                for (int i = 0; i < state.Sandboxes.Count; i++)
-                {
-                    if (string.Equals(state.Sandboxes[i].Id, trimmedId, StringComparison.OrdinalIgnoreCase))
-                    {
-                        existing = state.Sandboxes[i];
-                        break;
-                    }
-                }
-            }
-
-            bool resolvedApiHooking = existing?.EnableApiHooking ?? state.Settings.EnableApiHooking;
-            profile = profile with { EnableApiHooking = resolvedApiHooking };
-        }
-
-        return await _storageCoordinator
-            .HandleUpsertSandboxAsync(requestId, profile, caller, cancellationToken)
-            .ConfigureAwait(false);
     }
 
     private static IpcResponse ElevationRequiredResponse(string requestId)

@@ -92,6 +92,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     private string _defaultBorderAccentHex = "#0066CC";
     private string? _dataRootPath;
     private bool _defaultBehaviorMonitoring = true;
+    private bool _defaultApiHooking;
     private bool _loadingSelection;
     private bool _suppressAutoSave;
     private bool _adaptersLoaded;
@@ -150,6 +151,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             SelectedDetailTab = SandboxDetailTab.Status;
             EditBorderAccentHex = "#0066CC";
             EditEnableBehaviorMonitoring = true;
+            EditEnableApiHooking = false;
             EditProcessorCount = 4;
             EditMemoryLimitMb = 4096;
             EditAllowMemoryOvercommit = true;
@@ -369,6 +371,9 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(CanToggleBehaviorMonitoring))]
     [NotifyPropertyChangedFor(nameof(BehaviorMonitoringOpacity))]
     [NotifyPropertyChangedFor(nameof(BehaviorMonitoringTooltip))]
+    [NotifyPropertyChangedFor(nameof(CanToggleApiHooking))]
+    [NotifyPropertyChangedFor(nameof(ApiHookingOpacity))]
+    [NotifyPropertyChangedFor(nameof(ApiHookingTooltip))]
     [NotifyPropertyChangedFor(nameof(CanEditLiveShares))]
     [NotifyPropertyChangedFor(nameof(SharedFoldersOpacity))]
     [NotifyPropertyChangedFor(nameof(SharedFoldersTooltip))]
@@ -469,6 +474,16 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     public string? BehaviorMonitoringTooltip => IsSelectedSandboxAgentUnresponsive
         ? Loc.Instance.AgentUnavailableControlTooltip
         : null;
+
+    public bool CanToggleApiHooking => CanToggleBehaviorMonitoring && EditEnableBehaviorMonitoring;
+
+    public double ApiHookingOpacity => CanToggleApiHooking ? 1.0 : 0.46;
+
+    public string? ApiHookingTooltip => IsSelectedSandboxAgentUnresponsive
+        ? Loc.Instance.AgentUnavailableControlTooltip
+        : !EditEnableBehaviorMonitoring
+            ? Loc.Instance.SandboxesApiHookingRequiresMonitoringTooltip
+            : null;
 
     public bool CanUseSingleCopyShare => !IsSelectedSandboxTemporary;
 
@@ -758,7 +773,13 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     public partial bool EditPinnedOnHome { get; set; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanToggleApiHooking))]
+    [NotifyPropertyChangedFor(nameof(ApiHookingOpacity))]
+    [NotifyPropertyChangedFor(nameof(ApiHookingTooltip))]
     public partial bool EditEnableBehaviorMonitoring { get; set; }
+
+    [ObservableProperty]
+    public partial bool EditEnableApiHooking { get; set; }
 
     // ---------- Folders & Devices Tab Fields ----------
 
@@ -856,6 +877,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             : state.Settings.DefaultBorderAccentHex;
         _dataRootPath = state.Settings.DataRootPath;
         _defaultBehaviorMonitoring = state.Settings.EnableBehaviorMonitoring;
+        _defaultApiHooking = state.Settings.EnableBehaviorMonitoring && state.Settings.EnableApiHooking;
 
         _runningById.Clear();
         for (int i = 0; i < runningSandboxes.Count; i++)
@@ -1057,7 +1079,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             PinnedOnHome: false,
             CreatedAtUtc: running.StartedAtUtc,
             LastUsedAtUtc: running.StartedAtUtc,
-            EnableBehaviorMonitoring: running.IsTelemetryEnabled);
+            EnableBehaviorMonitoring: running.IsTelemetryEnabled,
+            EnableApiHooking: running.IsApiHookingEnabled);
     }
 
     public void SelectSandboxById(string sandboxId)
@@ -1141,6 +1164,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(SelectedStatusText));
         OnPropertyChanged(nameof(SelectedAgentUnresponsiveBannerDesc));
         OnPropertyChanged(nameof(BehaviorMonitoringTooltip));
+        OnPropertyChanged(nameof(ApiHookingTooltip));
         OnPropertyChanged(nameof(SharedFoldersTooltip));
         OnPropertyChanged(nameof(NewSandboxButtonTooltip));
         OnPropertyChanged(nameof(NewSandboxButtonDisabledTooltip));
@@ -1328,6 +1352,41 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
     partial void OnEditEnableBehaviorMonitoringChanged(bool value)
     {
+        if (!value && EditEnableApiHooking && !_loadingSelection)
+        {
+            bool prevSuppress = _suppressAutoSave;
+            _suppressAutoSave = true;
+            try
+            {
+                EditEnableApiHooking = false;
+            }
+            finally
+            {
+                _suppressAutoSave = prevSuppress;
+            }
+        }
+
+        TriggerAutoSave(debounce: false, Loc.Instance.SandboxesApplyingSettings);
+    }
+
+    partial void OnEditEnableApiHookingChanged(bool value)
+    {
+        if (value && !EditEnableBehaviorMonitoring && !_loadingSelection)
+        {
+            bool prevSuppress = _suppressAutoSave;
+            _suppressAutoSave = true;
+            try
+            {
+                EditEnableApiHooking = false;
+            }
+            finally
+            {
+                _suppressAutoSave = prevSuppress;
+            }
+
+            return;
+        }
+
         TriggerAutoSave(debounce: false, Loc.Instance.SandboxesApplyingSettings);
     }
 
@@ -2795,6 +2854,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 Name = resolvedTempName,
                 BorderAccentHex = borderHex,
                 EnableBehaviorMonitoring = EditEnableBehaviorMonitoring,
+                EnableApiHooking = EditEnableBehaviorMonitoring && EditEnableApiHooking,
                 Network = nextNet,
                 SharedFolders = nextShares,
             };
@@ -2855,6 +2915,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             BorderAccentHex = borderHex,
             PinnedOnHome = EditPinnedOnHome,
             EnableBehaviorMonitoring = EditEnableBehaviorMonitoring,
+            EnableApiHooking = EditEnableBehaviorMonitoring && EditEnableApiHooking,
         };
     }
 
@@ -3114,6 +3175,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 "VpnTunnel" => Loc.Instance.SandboxesLiveChangeVpnTunnel,
                 "SharedFolders" => Loc.Instance.SandboxesLiveChangeSharedFolders,
                 "BehaviorMonitoring" => Loc.Instance.SandboxesLiveChangeBehaviorMonitoring,
+                "ApiHooking" => Loc.Instance.SandboxesLiveChangeApiHooking,
                 string other => other,
             };
         }
@@ -3138,6 +3200,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 EditBorderAccentHex = _defaultBorderAccentHex;
                 EditPinnedOnHome = false;
                 EditEnableBehaviorMonitoring = _defaultBehaviorMonitoring;
+                EditEnableApiHooking = _defaultBehaviorMonitoring && _defaultApiHooking;
                 EditProcessorCount = 4;
                 EditMemoryLimitMb = 4096;
                 EditAllowMemoryOvercommit = true;
@@ -3167,6 +3230,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                     : profile.BorderAccentHex;
                 EditPinnedOnHome = profile.PinnedOnHome;
                 EditEnableBehaviorMonitoring = profile.EnableBehaviorMonitoring ?? _defaultBehaviorMonitoring;
+                EditEnableApiHooking = EditEnableBehaviorMonitoring && (profile.EnableApiHooking ?? _defaultApiHooking);
                 EditProcessorCount = resources.ProcessorCount;
                 EditMemoryLimitMb = resources.MemoryLimitMb;
                 EditAllowMemoryOvercommit = resources.AllowMemoryOvercommit;
@@ -3293,6 +3357,9 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(CanToggleBehaviorMonitoring));
         OnPropertyChanged(nameof(BehaviorMonitoringOpacity));
         OnPropertyChanged(nameof(BehaviorMonitoringTooltip));
+        OnPropertyChanged(nameof(CanToggleApiHooking));
+        OnPropertyChanged(nameof(ApiHookingOpacity));
+        OnPropertyChanged(nameof(ApiHookingTooltip));
         OnPropertyChanged(nameof(CanEditLiveShares));
         OnPropertyChanged(nameof(SharedFoldersOpacity));
         OnPropertyChanged(nameof(SharedFoldersTooltip));
@@ -3555,6 +3622,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             && string.Equals(left.BorderAccentHex, right.BorderAccentHex, StringComparison.OrdinalIgnoreCase)
             && left.PinnedOnHome == right.PinnedOnHome
             && left.EnableBehaviorMonitoring == right.EnableBehaviorMonitoring
+            && left.EnableApiHooking == right.EnableApiHooking
             && AreNetworksEquivalent(left.Network, right.Network)
             && SequenceEqualsSafe(left.SharedFolders, right.SharedFolders)
             && SequenceEqualsSafe(left.Snapshots, right.Snapshots);

@@ -22,6 +22,8 @@ internal static class RunCommand
         new("clipboard", ExpectsValue: true),
         new("monitoring"),
         new("no-monitoring"),
+        new("api-hook"),
+        new("no-api-hook"),
         new("gpu", ExpectsValue: true),
         new("gpu-device", ExpectsValue: true),
         new("args", ExpectsValue: true),
@@ -68,6 +70,7 @@ internal static class RunCommand
             ? CliValueParsers.ParseClipboardMode(parsed.GetValue("clipboard")!, "run")
             : null;
         bool? monitoringOverride = parsed.GetMutuallyExclusiveBool("monitoring", "no-monitoring", "run");
+        bool? apiHookOverride = parsed.GetMutuallyExclusiveBool("api-hook", "no-api-hook", "run");
         GpuMode? gpuModeOverride = parsed.HasOption("gpu")
             ? CliValueParsers.ParseGpuMode(parsed.GetValue("gpu")!, "run", allowSpecific: true)
             : null;
@@ -297,6 +300,7 @@ internal static class RunCommand
             AdditionalTargetPaths: additionalTargets,
             ClipboardOverride: clipboardOverride,
             BehaviorMonitoringOverride: monitoringOverride,
+            ApiHookingOverride: apiHookOverride,
             GpuModeOverride: gpuModeOverride,
             DeliveryMode: deliveryMode,
             TargetEntries: useTargetEntries ? mergedTargets : null,

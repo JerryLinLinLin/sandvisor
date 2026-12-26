@@ -17,7 +17,7 @@ All commands use `sandvisor` (legacy compatibility alias: `sandvisor-cli`) and s
   - `--network air-gapped|internet-only|standard-nat|transparent|vpn-tunnel` (aliases: `offline`, `vpn`)
   - `--vpn-adapter <name-or-id>`, `--bridge-adapter <name>`
   - `--clipboard disabled|host-to-guest|bidirectional`
-  - `--monitoring` / `--no-monitoring`
+  - `--monitoring` / `--no-monitoring`, `--api-hook` / `--no-api-hook`
   - `--gpu disabled|default|specific`, `--gpu-device <device-interface-path>` (required iff `--gpu specific`)
   - `--args <string>`, `--force`, `--confirm-drive-root-rw`, `--restart-for-plan9`, `--paths-file <file>`, `--operation-id <id>`, `--no-attach`, `--open-ui-on-warning`
 - `sandvisor exec [options] <sandbox-id-or-name> -- <command> [args...]` *(alias: `sandbox exec`)* `[Owner or Admin | maint-* Admin]`
@@ -34,7 +34,7 @@ All commands use `sandvisor` (legacy compatibility alias: `sandvisor-cli`) and s
     - `--output-encoding utf8|base64` (`--json`-only; default `utf8`)
     - `--start` (headlessly start a stopped or saved persistent sandbox before running; incompatible with `--ephemeral`)
     - `--detach` (start as an in-memory background job and return `executionId` immediately; incompatible with `--ephemeral` without `--keep`, `--stdin`, `--output-encoding`)
-  - One-shot `--ephemeral` launch options: `--template <id-or-name>`, `--network <mode>`, `--target <auto|copy|map-ro|map-rw>:<host-path>` (repeatable), `--monitoring` / `--no-monitoring`, `--keep` (keep the ephemeral sandbox running after command completion instead of auto-stopping). For advanced launch options (GPU, VPN adapter, clipboard), use `run --mode ephemeral --no-attach ...` followed by `exec <id> -- <command>`.
+  - One-shot `--ephemeral` launch options: `--template <id-or-name>`, `--network <mode>`, `--target <auto|copy|map-ro|map-rw>:<host-path>` (repeatable), `--monitoring` / `--no-monitoring`, `--api-hook` / `--no-api-hook`, `--keep` (keep the ephemeral sandbox running after command completion instead of auto-stopping). For advanced launch options (GPU, VPN adapter, clipboard), use `run --mode ephemeral --no-attach ...` followed by `exec <id> -- <command>`.
   - Exit behavior: With `--json`, exits `0` on completion (`data.exitCode` carries the guest exit code) or `7` on timeout (with `ok: true`, `status: "timed-out"`, `timedOut: true`, and partial `stdout`/`stderr` on `stdout`). Without `--json`, streams live `stdout`/`stderr` and passes through the guest exit code (`7` on timeout).
 - `sandvisor cp [options] <host-path> <sandbox-id-or-name>:<guest-path>` *(alias: `sandbox cp`)* `[Owner or Admin | maint-* Admin]`
 - `sandvisor cp [options] <sandbox-id-or-name>:<guest-path> <host-path>` *(alias: `sandbox cp`)* `[Owner or Admin | maint-* Admin]`
@@ -65,11 +65,12 @@ All commands use `sandvisor` (legacy compatibility alias: `sandvisor-cli`) and s
 - `sandvisor sandbox list [--running] [--lifecycle ephemeral|persistent]` `[Standard User]`
 - `sandvisor sandbox get <id-or-name>` `[Owner or Admin]`
 - `sandvisor sandbox create --name <name> [--template <id-or-name>] [config flags]` `[Standard User]`
-  - Config flags: `--cpu <n>`, `--memory-mb <mb>`, `--overcommit`/`--no-overcommit`, `--cold-discard`/`--no-cold-discard`, `--gpu disabled|default|specific`, `--gpu-device <path>`, `--network ...`, `--vpn-adapter ...`, `--bridge-adapter ...`, `--clipboard ...`, `--audio`/`--no-audio`, `--mic`/`--no-mic`, `--printers`/`--no-printers`, `--com-ports`/`--no-com-ports`, `--monitoring`/`--no-monitoring`, `--border-color <#RRGGBB>`, `--pin`/`--no-pin`, `--add-share <ro|rw|copy>:<host-path>` (repeatable), `--confirm-drive-root-rw`
+  - Config flags: `--cpu <n>`, `--memory-mb <mb>`, `--overcommit`/`--no-overcommit`, `--cold-discard`/`--no-cold-discard`, `--gpu disabled|default|specific`, `--gpu-device <path>`, `--network ...`, `--vpn-adapter ...`, `--bridge-adapter ...`, `--clipboard ...`, `--audio`/`--no-audio`, `--mic`/`--no-mic`, `--printers`/`--no-printers`, `--com-ports`/`--no-com-ports`, `--monitoring`/`--no-monitoring`, `--api-hook`/`--no-api-hook`, `--border-color <#RRGGBB>`, `--pin`/`--no-pin`, `--add-share <ro|rw|copy>:<host-path>` (repeatable), `--confirm-drive-root-rw`
 - `sandvisor sandbox update <id-or-name> [config flags + --remove-share <id-or-path>]` `[Owner or Admin]`
   - Live-only subset applies to running ephemeral (`eph-*`) sandboxes; non-live changes exit `6`.
 - `sandvisor sandbox delete <id-or-name> [--yes]` `[Owner or Admin]`
-- `sandvisor sandbox start <id-or-name> [--no-attach] [--network ...] [--vpn-adapter ...] [--bridge-adapter ...]` `[Owner or Admin]`
+- `sandvisor sandbox start <id-or-name> [--no-attach] [--network ...] [--vpn-adapter ...] [--bridge-adapter ...] [--api-hook|--no-api-hook]` `[Owner or Admin]`
+- `sandvisor sandbox launch [--template <id-or-name>] [--network ...] [--monitoring|--no-monitoring] [--api-hook|--no-api-hook] [--no-attach] [path...]` `[Owner or Admin]`
 - `sandvisor sandbox stop <id-or-name>` *(alias: `stop`)* `[Owner or Admin]`
 - `sandvisor sandbox restart <id-or-name> [--no-attach]` *(alias: `restart`)* `[Owner or Admin]`
 - `sandvisor sandbox save-state <id-or-name>` *(alias: `save-state`)* `[Owner or Admin]`
@@ -107,7 +108,9 @@ All commands use `sandvisor` (legacy compatibility alias: `sandvisor-cli`) and s
 ## Behavior Telemetry & Forensics (`telemetry`)
 
 - `sandvisor telemetry summary <sandbox-id-or-name> [--include-graph] [--include-icons]` `[Owner or Admin]`
-- `sandvisor telemetry query <sandbox-id-or-name> --tab processes|artifacts|files|registry|network [--page N] [--page-size N] [--search text] [--filter field:op:value] [--logic and|or] [--sort col] [--desc] [--include-icons]` `[Owner or Admin]`
+- `sandvisor telemetry query <sandbox-id-or-name> --tab processes|artifacts|files|registry|network|api [--page N] [--page-size N] [--search text] [--filter field:op:value] [--logic and|or] [--sort col] [--desc] [--include-icons]` `[Owner or Admin]`
+- `sandvisor telemetry api <sandbox-id-or-name> [--category <cat>] [--flagged] [--pid N] [--search text] [--page N] [--page-size N]` `[Owner or Admin]`
+- `sandvisor telemetry signals <sandbox-id-or-name> [--severity <sev>] [--pid N]` `[Owner or Admin]`
 - `sandvisor telemetry events <sandbox-id-or-name> [--after-seq N] [--include-icons]` `[Owner or Admin]`
 - `sandvisor telemetry scan <sandbox-id-or-name>` `[Owner or Admin]`
 - `sandvisor telemetry extract <sandbox-id-or-name> [--path <guest-path>...] [-o|--output <zip-path>]` `[Owner or Admin]`

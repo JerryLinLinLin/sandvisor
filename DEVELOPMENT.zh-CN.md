@@ -8,7 +8,7 @@
 
 - Windows 11 x64（22H2 及以上）
 - [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)
-- Visual Studio 2022 或 Build Tools 的「使用 C++ 的桌面开发」工作负载（仅在 Native AOT 发布与打包安装器时需要）
+- Visual Studio 2022 或 Build Tools 的「使用 C++ 的桌面开发」工作负载（构建原生 C17 API 钩子 DLL 及测试程序、Native AOT 发布与打包安装器时需要）
 - 开启虚拟机平台（Virtual Machine Platform）或 Hyper-V（仅运行真机虚拟化集成测试时需要）
 
 ## 从源码构建
@@ -29,7 +29,13 @@ dotnet build Sandvisor.slnx -c Release -p:TreatWarningsAsErrors=true
 
 ### 常规回归测试套件（无需管理员权限或 Hyper-V）
 
-涵盖磁盘差分、IPC 通信、沙盒控制、命令行接口、无头命令执行与双向文件复制、图形界面自动化、模板软件商店、SQLite 行为存储、自动更新校验、本机安全加固、多语言目录一致性校验以及 Avalonia 无头界面交互测试：
+先编译原生 C17 用户态钩子 DLL 与测试程序，以便运行完整的实时注入集成测试：
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\src\Sandvisor.Hook\scripts\Build-Hook.ps1 -Configuration Release -BuildTests
+```
+
+随后运行常规测试套件，涵盖磁盘差分、IPC 通信、沙盒控制、命令行接口、无头命令执行与双向文件复制、图形界面自动化、模板软件商店、SQLite 行为存储、用户态深度 API 追踪、自动更新校验、本机安全加固、多语言目录一致性校验以及 Avalonia 无头界面交互测试：
 
 ```powershell
 dotnet test tests/Sandvisor.Tests/Sandvisor.Tests.csproj -c Release --filter "Category!=PrivilegedHyperV"
@@ -76,7 +82,7 @@ Pull Request 规范、测试要求、文档同步原则以及必填的 AI 辅助
 ## 发布版本、代码签名与多渠道分发
 
 - **本地构建保持未签名**：`Build-Installer.ps1` 仅用于本地构建未签名开发安装包（其 `-StageOnly` 与 `-PackOnly` 开关供 CI 将编译与签名步骤隔离）。
-- **预发布版本（Pre-release）**：推送带连字符后缀的 SemVer 标签（如 `v1.6.0-rc.1`）会触发 `.github/workflows/release.yml`，通过受保护的 `release-signing` GitHub Environment 对全部暂存 PE 二进制进行签名（`Sandvisor.App.exe`、`Sandvisor.Service.exe`、`sandvisor.exe`、`ShellExt\Sandvisor.ShellExt.dll`、`e_sqlite3.dll`，以及对 `Sandvisor.GuestAgent.exe` 与 `hev-socks5-tunnel.exe` 施加不含产品标识的中性元数据签名，二者在主机端验签后于注入虚拟机时经 `PeAuthenticodeStripper` 在内存中剥离签名），通过 `hev-socks5-tunnel.exe` 签后 Authenticode SHA-256 校验门禁，动态打包并签名 `ShellExt\Sandvisor.ShellExt.msix`，再对最终安装器进行签名（保持第三方原有签名不变），随后自动发布为 GitHub **Pre-release**，不会覆盖 `Latest` 稳定版。
+- **预发布版本（Pre-release）**：推送带连字符后缀的 SemVer 标签（如 `v1.6.0-rc.1`）会触发 `.github/workflows/release.yml`，通过受保护的 `release-signing` GitHub Environment 对全部暂存 PE 二进制进行签名（`Sandvisor.App.exe`、`Sandvisor.Service.exe`、`sandvisor.exe`、`ShellExt\Sandvisor.ShellExt.dll`、`e_sqlite3.dll`，以及对 `Sandvisor.GuestAgent.exe`、`hev-socks5-tunnel.exe`、`Sandvisor.Hook.x64.dll` 与 `Sandvisor.Hook.x86.dll` 施加不含产品标识的中性元数据签名，四者在主机端验签后于注入虚拟机时经 `PeAuthenticodeStripper` 在内存中剥离签名），通过 `hev-socks5-tunnel.exe` 签后 Authenticode SHA-256 校验门禁，动态打包并签名 `ShellExt\Sandvisor.ShellExt.msix`，再对最终安装器进行签名（保持第三方原有签名不变），随后自动发布为 GitHub **Pre-release**，不会覆盖 `Latest` 稳定版。
 - **正式版本**：推送不带后缀的正式标签（如 `v1.6.0`）会执行相同的校验与签名流程，并自动更新为 `Latest` 正式版。
 - **自动更新清单发布**：签名正式版或预发布版推送到 GitHub Releases 后，串行执行的 `publish-update-manifest` 任务会按 SemVer 2.0.0 单调递增校验同步更新 `gh-pages` 分支上的 `updates/prerelease.json`（正式版同时更新 `updates/stable.json`）。
 - **Cloudflare R2 正式版镜像（Microsoft Store 直链 CDN）**：仅针对已发布的正式稳定版，`release.yml` 会通过受保护的 `release-cdn` GitHub Environment 调用 `.github/workflows/sync-r2-release.yml`，本地通过 `SHA256SUMS.txt` 复验安装包 SHA-256、仅以不可变保护上传 `v<version>/Sandvisor-Setup-<version>-win-x64.exe` 至 Cloudflare R2（`https://dl.sandvisor.app`；`SHA256SUMS.txt` 保留在 GitHub Releases），并自动验证公网返回无跳转 `200 OK`。该工作流也支持通过 `workflow_dispatch` 手动补同步已发布的正式版标签（无需重新签名）。

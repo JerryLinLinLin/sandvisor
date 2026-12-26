@@ -3610,4 +3610,99 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
 
         return hive;
     }
+
+    [Fact]
+    public void TelemetryDatabaseCanonicalApiCategoriesFlaggedAndMemoryArtifactSourceFiltersMatchExpectedRows()
+    {
+        string dbPath = Path.Combine(Path.GetTempPath(), $"sandvisor-canonical-filter-{Guid.NewGuid():N}.db");
+        _tempDbPaths.Add(dbPath);
+        using var db = new SandboxTelemetryDatabase("sb-filter-canonical", "Canonical Filter Lab", dbPath, NullLogger.Instance);
+
+        DateTimeOffset t0 = DateTimeOffset.UtcNow;
+        var batch = new GuestTelemetryBatch(
+            LastSequence: 10,
+            Processes:
+            [
+                new(4100, 1000, "probe.exe", @"C:\probe.exe", "probe.exe", t0, IsAlive: true, ProcessStartKey: 9001ul),
+                new(4200, 1000, "benign.exe", @"C:\benign.exe", "benign.exe", t0.AddSeconds(1), IsAlive: true, ProcessStartKey: 9002ul),
+            ],
+            Files:
+            [
+                new(1, t0, "Created", @"C:\Users\test\dropped.txt", "probe.exe", 4100, 128, "aa", CanExtract: true, Source: TelemetrySource.LiveKernel),
+                new(2, t0.AddSeconds(1), "Created", @"C:\ProgramData\Sandvisor\Telemetry\sb\memcaptures\unpacked.pe.bin", "probe.exe", 4100, 4096, "bb", CanExtract: true, Source: TelemetrySource.UserApiHook),
+            ],
+            Registry: [],
+            Network: [],
+            ApiEvents:
+            [
+                new(10, t0, 0x0501u, "Crypto/TLS", "EncryptMessage", "sspicli.dll", "len=128", "0x00000000", "probe.exe", 4100, 1, 9001ul, 1u, "probe.exe", 0u, null, TelemetrySource.UserApiHook),
+                new(11, t0.AddSeconds(1), 0x0D01u, "GoRuntime", "GoTlsConnWrite", "go:crypto/tls", "len=64", "0x00000040", "probe.exe", 4100, 1, 9001ul, 1u, "go:net/http", 0u, null, TelemetrySource.UserApiHook),
+                new(12, t0.AddSeconds(2), 0x0D05u, "GoRuntime", "GoNetDial", "go:net", "address=1.1.1.1:443", "0x00000000", "probe.exe", 4100, 1, 9001ul, 1u, "go:net", 0u, null, TelemetrySource.UserApiHook),
+                new(13, t0.AddSeconds(3), 0x0D04u, "GoRuntime", "GoExecCmdStart", "go:os/exec", "path=cmd.exe", "0x00000000", "probe.exe", 4100, 1, 9001ul, 1u, "go:os/exec", 0u, null, TelemetrySource.UserApiHook),
+                new(14, t0.AddSeconds(4), 0x0E01u, "Syscall_Monitor", "DirectSyscall", "syscall", "ssn=0x18", "0x00000000", "probe.exe", 4100, 1, 9001ul, 2u, "<unbacked>", 0u, null, TelemetrySource.UserApiHook),
+                new(15, t0.AddSeconds(5), 0x0902u, "Anti-Evasion", "EtwEventWrite", "ntdll.dll", "target=EtwEventWrite", "TAMPERED", "probe.exe", 4100, 1, 9001ul, 1u, "probe.exe", 0u, null, TelemetrySource.UserApiHook),
+                new(16, t0.AddSeconds(6), 0x0401u, "Memory", "NtAllocateVirtualMemory", "ntdll.dll", "size=4096", "0x00000000", "probe.exe", 4100, 1, 9001ul, 1u, "probe.exe", 0u, null, TelemetrySource.UserApiHook),
+                new(17, t0.AddSeconds(7), 0x0999u, "FutureCustomCat", "CustomProbeApi", "custom.dll", "arg=1", "0x00000000", "probe.exe", 4100, 1, 9001ul, 0u, "custom.dll", 0u, null, TelemetrySource.UserApiHook),
+            ],
+            SecuritySignals:
+            [
+                new(1, t0.AddSeconds(4), "DirectSyscallDetected", "SyscallMonitor", TelemetrySignalSeverity.Critical, TelemetryTrustLevel.GuestReported, 98, "Direct syscall", null, "probe.exe", 4100, 9001ul, TelemetrySource.UserApiHook),
+                new(2, t0.AddSeconds(5), "GoTlsCaptured", "GoRuntime", TelemetrySignalSeverity.Medium, TelemetryTrustLevel.GuestReported, 55, "Go TLS", null, "benign.exe", 4200, 9002ul, TelemetrySource.UserApiHook),
+            ]);
+
+        db.MergeGuestBatch("Canonical Filter Lab", batch);
+
+        // 1. Canonical "Crypto" groups separator-normalized "Crypto/TLS" + GoRuntime(go:crypto/tls)
+        TelemetryPageResponse cryptoPage = db.QueryPage(new TelemetryPageQueryRequest("sb-filter-canonical", TelemetryPageTab.Api, FilterKey: "Crypto"));
+        Assert.Equal(2, cryptoPage.TotalCount);
+        Assert.Contains(cryptoPage.ApiEvents!, e => e.ApiName == "EncryptMessage");
+        Assert.Contains(cryptoPage.ApiEvents!, e => e.ApiName == "GoTlsConnWrite");
+
+        // 2. Canonical "Network" includes GoRuntime(go:net)
+        TelemetryPageResponse netPage = db.QueryPage(new TelemetryPageQueryRequest("sb-filter-canonical", TelemetryPageTab.Api, FilterKey: "Network"));
+        Assert.Single(netPage.ApiEvents!);
+        Assert.Equal("GoNetDial", netPage.ApiEvents![0].ApiName);
+
+        // 3. Canonical "Process" includes GoRuntime(go:os/exec)
+        TelemetryPageResponse procPage = db.QueryPage(new TelemetryPageQueryRequest("sb-filter-canonical", TelemetryPageTab.Api, FilterKey: "Process"));
+        Assert.Single(procPage.ApiEvents!);
+        Assert.Equal("GoExecCmdStart", procPage.ApiEvents![0].ApiName);
+
+        // 4. Canonical "System" is the exact complement of the other 7 categories (includes FutureCustomCat + Syscall_Monitor + Anti-Evasion)
+        TelemetryPageResponse sysPage = db.QueryPage(new TelemetryPageQueryRequest("sb-filter-canonical", TelemetryPageTab.Api, FilterKey: "System"));
+        Assert.Equal(3, sysPage.TotalCount);
+        Assert.Contains(sysPage.ApiEvents!, e => e.ApiName == "CustomProbeApi");
+
+        // 5. Combined "Flagged:System" matches separator-normalized Syscall_Monitor + Anti-Evasion without touching CustomProbeApi or Memory/Crypto rows
+        TelemetryPageResponse flaggedSys = db.QueryPage(new TelemetryPageQueryRequest("sb-filter-canonical", TelemetryPageTab.Api, FilterKey: "Flagged:System"));
+        Assert.Equal(2, flaggedSys.TotalCount);
+        Assert.Contains(flaggedSys.ApiEvents!, e => e.ApiName == "DirectSyscall");
+        Assert.Contains(flaggedSys.ApiEvents!, e => e.ApiName == "EtwEventWrite");
+
+        // 6. Server-side ProcessTree "WithSignals" filter matches probe.exe and excludes benign.exe (GoTlsCaptured is observational)
+        TelemetryPageResponse sigProcPage = db.QueryPage(new TelemetryPageQueryRequest("sb-filter-canonical", TelemetryPageTab.ProcessTree, FilterKey: "WithSignals"));
+        TelemetryProcessRecord sigProc = Assert.Single(sigProcPage.Processes!);
+        Assert.Equal(4100, sigProc.ProcessId);
+        Assert.Equal(1, sigProcPage.TotalCount);
+
+        // 7. Artifacts Source=UserApiHook matches Host memory capture strictly
+        TelemetryPageResponse memArtPage = db.QueryPage(new TelemetryPageQueryRequest(
+            "sb-filter-canonical",
+            TelemetryPageTab.Artifacts,
+            FilterGroup: new TelemetryFilterGroup(
+                TelemetryFilterLogic.And,
+                [new TelemetryFilterCondition("Source", TelemetryFilterOperator.Equals, "UserApiHook")])));
+        TelemetryArtifactRecord memArt = Assert.Single(memArtPage.Artifacts!);
+        Assert.Equal("unpacked.pe.bin", memArt.FileName);
+        Assert.Equal(TelemetrySource.UserApiHook, memArt.Source);
+
+        // 8. SandvisorConfigStore clamps EnableApiHooking=false when EnableBehaviorMonitoring=false
+        var rawSettings = new SandvisorGlobalSettings(SandvisorConstants.DefaultDataRoot)
+        {
+            EnableBehaviorMonitoring = false,
+            EnableApiHooking = true,
+        };
+        Assert.True(SandvisorConfigStore.TryValidateSettings(rawSettings, out SandvisorGlobalSettings validatedSettings, out _));
+        Assert.False(validatedSettings.EnableApiHooking);
+    }
 }

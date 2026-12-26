@@ -87,14 +87,14 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         _openSelectedSandboxGeneral = openSelectedSandboxGeneral;
 
         ProcessColumns = new InspectorTableColumnWidths(
-            new InspectorColumnSpec(96, 78, 0),
-            new InspectorColumnSpec(280, 180, 2.2),
-            new InspectorColumnSpec(114, 86, 0),
-            new InspectorColumnSpec(136, 98, 0),
-            new InspectorColumnSpec(92, 68, 0));
+            new InspectorColumnSpec(84, 68, 0),
+            new InspectorColumnSpec(400, 340, 2.8),
+            new InspectorColumnSpec(96, 76, 0),
+            new InspectorColumnSpec(132, 96, 0),
+            new InspectorColumnSpec(90, 68, 0));
 
         ArtifactColumns = new InspectorTableColumnWidths(
-            new InspectorColumnSpec(185, 120, 1.5),
+            new InspectorColumnSpec(195, 145, 1.6),
             new InspectorColumnSpec(250, 140, 1.8),
             new InspectorColumnSpec(155, 110, 1.1),
             new InspectorColumnSpec(98, 78, 0),
@@ -158,6 +158,16 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
         ColumnFilterTitle = string.Empty;
         ColumnFilterValueText = string.Empty;
+        ActiveApiCategoryKey = InspectorSignalTaxonomy.CategoryAll;
+        for (int i = 0; i < InspectorSignalTaxonomy.StandardCategoryKeys.Count; i++)
+        {
+            string catKey = InspectorSignalTaxonomy.StandardCategoryKeys[i];
+            ApiCategoryChips.Add(new InspectorApiCategoryChip(
+                catKey,
+                () => InspectorSignalTaxonomy.FormatStandardCategoryKeyLabel(catKey),
+                isActive: string.Equals(catKey, InspectorSignalTaxonomy.CategoryAll, StringComparison.Ordinal)));
+        }
+
         InitializeFilteringMetadata();
     }
 
@@ -193,17 +203,31 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
     public ObservableCollection<InspectorApiRow> PagedApiEvents { get; } = [];
 
+    public ObservableCollection<InspectorApiCategoryChip> ApiCategoryChips { get; } = [];
+
+    [ObservableProperty]
+    public partial string ActiveApiCategoryKey { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsApiFlaggedOnly { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsProcessSignalsOnly { get; set; }
+
     public Task WaitForPendingPageQueryAsync() => _activePageQueryTask;
 
     // ---------- Top Bar & Sandbox Selection ----------
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasSelectedSandbox))]
+    [NotifyPropertyChangedFor(nameof(ShowAgentTamperedBanner))]
     [NotifyPropertyChangedFor(nameof(ShowAgentUnresponsiveBanner))]
     [NotifyPropertyChangedFor(nameof(ShowMonitoringDisabledBanner))]
     [NotifyPropertyChangedFor(nameof(IsSelectedRunning))]
     [NotifyPropertyChangedFor(nameof(IsSelectedRunningHealthy))]
     [NotifyPropertyChangedFor(nameof(IsSelectedAgentUnresponsive))]
+    [NotifyPropertyChangedFor(nameof(IsSelectedAgentTampered))]
+    [NotifyPropertyChangedFor(nameof(IsSelectedAgentDegraded))]
     [NotifyPropertyChangedFor(nameof(IsSelectedStopped))]
     [NotifyPropertyChangedFor(nameof(SelectedStatusLabel))]
     [NotifyPropertyChangedFor(nameof(CanOfflineScan))]
@@ -226,19 +250,43 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
     public bool IsSelectedRunning => _summary?.IsRunning ?? SelectedSandbox?.IsRunning ?? false;
 
-    public bool IsSelectedAgentUnresponsive => IsSelectedRunning
-        && ((SelectedSandbox is not null && SelectedSandbox.AgentHealth != GuestAgentHealth.Healthy)
-            || (_summary is not null && _summary.AgentHealth != GuestAgentHealth.Healthy));
+    private GuestAgentHealth EffectiveAgentHealth
+    {
+        get
+        {
+            GuestAgentHealth summaryHealth = _summary?.AgentHealth ?? GuestAgentHealth.Healthy;
+            GuestAgentHealth sandboxHealth = SelectedSandbox?.AgentHealth ?? GuestAgentHealth.Healthy;
+            if (summaryHealth == GuestAgentHealth.Tampered || sandboxHealth == GuestAgentHealth.Tampered)
+            {
+                return GuestAgentHealth.Tampered;
+            }
 
-    public bool IsSelectedRunningHealthy => IsSelectedRunning && !IsSelectedAgentUnresponsive;
+            if (summaryHealth == GuestAgentHealth.Unresponsive || sandboxHealth == GuestAgentHealth.Unresponsive)
+            {
+                return GuestAgentHealth.Unresponsive;
+            }
+
+            return GuestAgentHealth.Healthy;
+        }
+    }
+
+    public bool IsSelectedAgentTampered => IsSelectedRunning && EffectiveAgentHealth == GuestAgentHealth.Tampered;
+
+    public bool IsSelectedAgentUnresponsive => IsSelectedRunning && EffectiveAgentHealth == GuestAgentHealth.Unresponsive;
+
+    public bool IsSelectedAgentDegraded => IsSelectedAgentUnresponsive || IsSelectedAgentTampered;
+
+    public bool IsSelectedRunningHealthy => IsSelectedRunning && !IsSelectedAgentDegraded;
 
     public bool IsSelectedStopped => HasSelectedSandbox && !IsSelectedRunning;
 
-    public string SelectedStatusLabel => IsSelectedAgentUnresponsive
-        ? Loc.Instance.AgentUnresponsiveShort
-        : IsSelectedRunning
-            ? Loc.Instance.SandboxesStatusRunning
-            : Loc.Instance.SandboxesStatusSaved;
+    public string SelectedStatusLabel => IsSelectedAgentTampered
+        ? Loc.Instance.AgentTamperedShort
+        : IsSelectedAgentUnresponsive
+            ? Loc.Instance.AgentUnresponsiveShort
+            : IsSelectedRunning
+                ? Loc.Instance.SandboxesStatusRunning
+                : Loc.Instance.SandboxesStatusSaved;
 
     public bool CanOfflineScan => _summary?.CanOfflineScan ?? SelectedSandbox?.CanOfflineScan ?? false;
 
@@ -276,9 +324,9 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     public bool CanExtractAllArtifacts => SelectedSandbox is not null
         && HasExtractableFiles
         && !IsExtracting
-        && !IsSelectedAgentUnresponsive;
+        && !IsSelectedAgentDegraded;
 
-    public string ExportAllTooltip => IsSelectedAgentUnresponsive
+    public string ExportAllTooltip => IsSelectedAgentDegraded
         ? Loc.Instance.AgentUnavailableControlTooltip
         : HasExtractableFiles
             ? Loc.Instance.InspectorExportAllTooltip
@@ -295,10 +343,13 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
     public bool IsMonitoringDisabled => !IsMonitoringEnabled;
 
+    public bool ShowAgentTamperedBanner => HasSelectedSandbox && IsSelectedAgentTampered;
+
     public bool ShowAgentUnresponsiveBanner => HasSelectedSandbox && IsSelectedAgentUnresponsive;
 
     public bool ShowMonitoringDisabledBanner => HasSelectedSandbox
         && !IsMonitoringEnabled
+        && !ShowAgentTamperedBanner
         && !ShowAgentUnresponsiveBanner;
 
     // ---------- 7 Tabs (EXACT Order: Graph, Process Tree, Artifacts, Files, Registry, Network, API) ----------
@@ -313,6 +364,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsTabApi))]
     [NotifyPropertyChangedFor(nameof(IsTableTabActive))]
     [NotifyPropertyChangedFor(nameof(CanJumpToSelectedDetailTable))]
+    [NotifyPropertyChangedFor(nameof(CanJumpToNonProcessDetailTable))]
     [NotifyPropertyChangedFor(nameof(ActivePage))]
     [NotifyPropertyChangedFor(nameof(ActiveTotalPages))]
     [NotifyPropertyChangedFor(nameof(ActiveTotalCount))]
@@ -757,6 +809,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasDetailDrawer))]
     [NotifyPropertyChangedFor(nameof(CanJumpToSelectedDetailTable))]
+    [NotifyPropertyChangedFor(nameof(CanJumpToNonProcessDetailTable))]
     [NotifyPropertyChangedFor(nameof(CanDumpSelectedProcess))]
     [NotifyPropertyChangedFor(nameof(CanExtractSelectedArtifact))]
     public partial InspectorDetailViewModel? SelectedDetail { get; set; }
@@ -769,20 +822,23 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             or BehaviorGraphNodeKind.Registry
             or BehaviorGraphNodeKind.Network };
 
+    public bool CanJumpToNonProcessDetailTable => CanJumpToSelectedDetailTable
+        && !(SelectedDetail?.CanViewProcessApiCalls ?? false);
+
     public bool CanDumpSelectedProcess => SelectedDetail is { CanDumpMemory: true }
         && IsSelectedRunning
         && !IsDumpingMemory
-        && !IsSelectedAgentUnresponsive;
+        && !IsSelectedAgentDegraded;
 
-    public string? DumpMemoryTooltip => IsSelectedAgentUnresponsive
+    public string? DumpMemoryTooltip => IsSelectedAgentDegraded
         ? Loc.Instance.AgentUnavailableControlTooltip
         : null;
 
     public bool CanExtractSelectedArtifact => SelectedDetail is { CanExtractArtifact: true }
         && !IsExtracting
-        && !IsSelectedAgentUnresponsive;
+        && !IsSelectedAgentDegraded;
 
-    public string? ExtractSingleArtifactTooltip => IsSelectedAgentUnresponsive
+    public string? ExtractSingleArtifactTooltip => IsSelectedAgentDegraded
         ? Loc.Instance.AgentUnavailableControlTooltip
         : null;
 
@@ -999,6 +1055,11 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             PagedApiEvents[i].RefreshLocalizedText();
         }
 
+        for (int i = 0; i < ApiCategoryChips.Count; i++)
+        {
+            ApiCategoryChips[i].RefreshLocalizedText();
+        }
+
         NotifySelectedSandboxRuntimeProperties();
         NotifyAllSortHeaders();
         NotifyPaginationChanged();
@@ -1070,6 +1131,9 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             SelectedDetail = null;
             SelectedGraphNodeId = null;
             IsMonitoringEnabled = true;
+            IsProcessSignalsOnly = false;
+            IsApiFlaggedOnly = false;
+            SetActiveApiCategorySilent(InspectorSignalTaxonomy.CategoryAll);
             GraphZoomScale = 1.0;
             GraphLayoutResetVersion++;
             ResetProcessTreeCollapseState();
@@ -1212,6 +1276,277 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     private void SelectTabApi() => SelectedTab = InspectorTab.Api;
 
     [RelayCommand]
+    private void SelectApiCategoryChip(InspectorApiCategoryChip? chip)
+    {
+        if (chip is null)
+        {
+            return;
+        }
+
+        // Remove any Category conditions from FilterGroup so toolbar chip and FilterGroup
+        // never combine into contradictory AND predicates (preserving Pid/Api/Caller filters).
+        if (_tabFilterStates.TryGetValue(InspectorTab.Api, out TabFilterState? apiFilterState)
+            && apiFilterState.Conditions.RemoveAll(
+                static c => string.Equals(c.Field, "Category", StringComparison.OrdinalIgnoreCase)) > 0)
+        {
+            SyncActiveTabFilterState();
+        }
+
+        SetActiveApiCategorySilent(chip.Key);
+        _apiPage = 1;
+        if (SelectedTab == InspectorTab.Api)
+        {
+            _activePageQueryTask = LoadTabPageAsync(InspectorTab.Api);
+        }
+    }
+
+    [RelayCommand]
+    private void ToggleApiFlaggedOnly()
+    {
+        IsApiFlaggedOnly = !IsApiFlaggedOnly;
+        _apiPage = 1;
+        if (SelectedTab == InspectorTab.Api)
+        {
+            _activePageQueryTask = LoadTabPageAsync(InspectorTab.Api);
+        }
+    }
+
+    [RelayCommand]
+    private void ToggleProcessSignalsOnly()
+    {
+        IsProcessSignalsOnly = !IsProcessSignalsOnly;
+        _processPage = 1;
+        NotifyProcessTreeControlsChanged();
+        if (SelectedTab == InspectorTab.ProcessTree)
+        {
+            _activePageQueryTask = LoadTabPageAsync(InspectorTab.ProcessTree);
+        }
+    }
+
+    [RelayCommand]
+    private void ViewTamperEventsFromBanner()
+    {
+        CancelPendingSearchDebounce();
+        _suppressTableQuery = true;
+        try
+        {
+            ClearTabFilterStateSilent(InspectorTab.Api);
+            ApiSearchText = string.Empty;
+            SetActiveApiCategorySilent(InspectorSignalTaxonomy.CategorySystem);
+            IsApiFlaggedOnly = true;
+            _apiPage = 1;
+        }
+        finally
+        {
+            _suppressTableQuery = false;
+        }
+
+        if (SelectedTab == InspectorTab.Api)
+        {
+            SyncActiveTabFilterState();
+            _activePageQueryTask = LoadTabPageAsync(InspectorTab.Api);
+        }
+        else
+        {
+            SelectedTab = InspectorTab.Api;
+        }
+    }
+
+    [RelayCommand]
+    private void ViewSelectedProcessApiCalls()
+    {
+        if (SelectedDetail?.TargetProcessId is not int pid || pid <= 0)
+        {
+            return;
+        }
+
+        NavigateToApiTabForProcess(pid, searchText: null);
+    }
+
+    [RelayCommand]
+    private void JumpToSignalApi(InspectorDetailSignalItem? item)
+    {
+        if (item is null)
+        {
+            return;
+        }
+
+        int pid = item.Signal.ProcessId > 0
+            ? item.Signal.ProcessId
+            : (SelectedDetail?.TargetProcessId ?? 0);
+        string? searchHint = InspectorSignalTaxonomy.ResolvePreferredApiSearchForSignal(item.Signal);
+        NavigateToApiTabForProcess(pid, searchHint);
+    }
+
+    [RelayCommand]
+    private void LocateArtifactTriggeringApi()
+    {
+        if (SelectedDetail?.TargetProcessId is not int pid || pid <= 0)
+        {
+            return;
+        }
+
+        NavigateToApiTabForProcess(pid, searchText: null);
+    }
+
+    [RelayCommand]
+    private async Task LocateSelectedProcessInTreeAsync()
+    {
+        string? sandboxId = SelectedSandbox?.SandboxId;
+        InspectorDetailViewModel? detail = SelectedDetail;
+        if (detail is null || string.IsNullOrWhiteSpace(sandboxId) || detail.TargetProcessId is not int pid || pid <= 0)
+        {
+            return;
+        }
+
+        string locateKey = detail.TargetProcessStartKey != 0
+            ? $"proc:k:{detail.TargetProcessStartKey.ToString(CultureInfo.InvariantCulture)}"
+            : $"proc:{pid.ToString(CultureInfo.InvariantCulture)}";
+
+        CancelPendingSearchDebounce();
+        _suppressTableQuery = true;
+        try
+        {
+            ClearTabFilterStateSilent(InspectorTab.ProcessTree);
+            ProcessSearchText = string.Empty;
+            IsProcessSignalsOnly = false;
+            _processPage = 1;
+        }
+        finally
+        {
+            _suppressTableQuery = false;
+        }
+
+        Interlocked.Increment(ref _inFlightLocateQueries);
+        try
+        {
+            _highlightedRowKey = locateKey;
+            _preserveHighlightOnTabChange = true;
+            _suppressTabSwitchQuery = true;
+            try
+            {
+                if (SelectedTab == InspectorTab.ProcessTree)
+                {
+                    SyncActiveTabFilterState();
+                }
+                else
+                {
+                    SelectedTab = InspectorTab.ProcessTree;
+                }
+            }
+            finally
+            {
+                _preserveHighlightOnTabChange = false;
+                _suppressTabSwitchQuery = false;
+            }
+
+            Task queryTask = QueryPageCoreAsync(
+                sandboxId,
+                InspectorTab.ProcessTree,
+                pageOverride: 1,
+                locateItemKey: locateKey,
+                isBackgroundRefresh: false,
+                CancellationToken.None);
+            _activePageQueryTask = queryTask;
+            await queryTask;
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _inFlightLocateQueries);
+        }
+    }
+
+    [RelayCommand]
+    private void LocateSelectedProcessInGraph()
+    {
+        InspectorDetailViewModel? detail = SelectedDetail;
+        if (detail is null || detail.TargetProcessId is not int pid || pid <= 0)
+        {
+            return;
+        }
+
+        TelemetryProcessRecord? targetProc = null;
+        if (_summary?.GraphProcesses is { Count: > 0 } graphProcs)
+        {
+            for (int i = 0; i < graphProcs.Count; i++)
+            {
+                TelemetryProcessRecord candidate = graphProcs[i];
+                bool matches = detail.TargetProcessStartKey != 0 && candidate.ProcessStartKey != 0
+                    ? candidate.ProcessStartKey == detail.TargetProcessStartKey
+                    : candidate.ProcessId == pid;
+                if (matches)
+                {
+                    targetProc = candidate;
+                    break;
+                }
+            }
+        }
+
+        if (!ShowGraphProcesses)
+        {
+            ShowGraphProcesses = true;
+        }
+
+        SelectedTab = InspectorTab.Graph;
+        if (targetProc is not null)
+        {
+            OpenProcessDetail(targetProc, setGraphSelection: true);
+        }
+    }
+
+    private void NavigateToApiTabForProcess(int pid, string? searchText)
+    {
+        CancelPendingSearchDebounce();
+        _suppressTableQuery = true;
+        try
+        {
+            SetActiveApiCategorySilent(InspectorSignalTaxonomy.CategoryAll);
+            IsApiFlaggedOnly = false;
+            ApiSearchText = searchText ?? string.Empty;
+            _apiPage = 1;
+
+            if (pid > 0)
+            {
+                SetTabFilterGroupSilent(
+                    InspectorTab.Api,
+                    new TelemetryFilterGroup(
+                        TelemetryFilterLogic.And,
+                        [new TelemetryFilterCondition("Pid", TelemetryFilterOperator.Equals, pid.ToString(CultureInfo.InvariantCulture))]));
+            }
+            else
+            {
+                ClearTabFilterStateSilent(InspectorTab.Api);
+            }
+        }
+        finally
+        {
+            _suppressTableQuery = false;
+        }
+
+        if (SelectedTab == InspectorTab.Api)
+        {
+            SyncActiveTabFilterState();
+            _activePageQueryTask = LoadTabPageAsync(InspectorTab.Api);
+        }
+        else
+        {
+            SelectedTab = InspectorTab.Api;
+        }
+    }
+
+    private void SetActiveApiCategorySilent(string categoryKey)
+    {
+        string normalized = string.IsNullOrWhiteSpace(categoryKey)
+            ? InspectorSignalTaxonomy.CategoryAll
+            : categoryKey;
+        ActiveApiCategoryKey = normalized;
+        for (int i = 0; i < ApiCategoryChips.Count; i++)
+        {
+            ApiCategoryChips[i].IsActive = string.Equals(ApiCategoryChips[i].Key, normalized, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [RelayCommand]
     private void OpenSettings() => _openSettings?.Invoke();
 
     [RelayCommand]
@@ -1296,6 +1631,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             {
                 case InspectorTab.ProcessTree:
                     ProcessSearchText = string.Empty;
+                    IsProcessSignalsOnly = false;
                     _processPage = 1;
                     break;
 
@@ -1813,7 +2149,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             || !SelectedDetail.CanExtractArtifact
             || string.IsNullOrWhiteSpace(SelectedDetail.TargetGuestPath)
             || IsExtracting
-            || IsSelectedAgentUnresponsive)
+            || IsSelectedAgentDegraded)
         {
             return;
         }
@@ -1826,7 +2162,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         return row is { CanExtract: true }
             && !string.IsNullOrWhiteSpace(row.Path)
             && !IsExtracting
-            && !IsSelectedAgentUnresponsive
+            && !IsSelectedAgentDegraded
             && SelectedSandbox is not null;
     }
 
@@ -1901,7 +2237,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             || !SelectedDetail.TargetProcessId.HasValue
             || !IsSelectedRunning
             || IsDumpingMemory
-            || IsSelectedAgentUnresponsive)
+            || IsSelectedAgentDegraded)
         {
             return;
         }
@@ -2265,7 +2601,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 Page: Math.Max(1, pageOverride ?? _processPage),
                 PageSize: ProcessTreePageSize,
                 SearchText: ProcessSearchText.Trim(),
-                FilterKey: "All",
+                FilterKey: IsProcessSignalsOnly ? "WithSignals" : "All",
                 SortColumn: _processExplicitSort ? ProcessSortColumn.ToString() : null,
                 SortDescending: ProcessSortDescending,
                 LocateItemKey: locateItemKey,
@@ -2330,13 +2666,26 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 Page: Math.Max(1, pageOverride ?? _apiPage),
                 PageSize: PageSize,
                 SearchText: ApiSearchText.Trim(),
-                FilterKey: "All",
+                FilterKey: BuildApiFilterKey(),
                 SortColumn: ApiSortColumn.ToString(),
                 SortDescending: ApiSortDescending,
                 LocateItemKey: locateItemKey,
                 IncludeIcons: true,
                 FilterGroup: filterGroup),
         };
+    }
+
+    private string BuildApiFilterKey()
+    {
+        bool hasCategory = !string.IsNullOrWhiteSpace(ActiveApiCategoryKey)
+            && !string.Equals(ActiveApiCategoryKey, InspectorSignalTaxonomy.CategoryAll, StringComparison.OrdinalIgnoreCase);
+
+        if (IsApiFlaggedOnly)
+        {
+            return hasCategory ? $"Flagged:{ActiveApiCategoryKey}" : "Flagged";
+        }
+
+        return hasCategory ? ActiveApiCategoryKey : "All";
     }
 
     private int? ApplyPageResponseOnUiThread(
@@ -2358,6 +2707,12 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 _processPage = safePage;
                 locatedRowIndex = ApplyProcessTreePage(page.Processes ?? [], activeSelectionKey, locateItemKey)
                     ?? locatedRowIndex;
+                if (locatedRowIndex is int resolvedIdx && resolvedIdx >= 0 && resolvedIdx < PagedProcesses.Count)
+                {
+                    _highlightedRowKey = PagedProcesses[resolvedIdx].NodeKey;
+                    PagedProcesses[resolvedIdx].IsSelected = true;
+                }
+
                 break;
             }
 
@@ -2602,42 +2957,6 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         return net.RemotePort > 0 ? $"{host}:{net.RemotePort}" : host;
     }
 
-    internal static string FormatApiCategory(string? category)
-    {
-        if (string.IsNullOrWhiteSpace(category))
-        {
-            return "—";
-        }
-
-        var normalized = new StringBuilder(category.Length);
-        for (int i = 0; i < category.Length; i++)
-        {
-            char c = category[i];
-            if (char.IsLetterOrDigit(c))
-            {
-                normalized.Append(char.ToUpperInvariant(c));
-            }
-        }
-
-        return normalized.ToString() switch
-        {
-            "PROCESS" or "PROCESSTHREAD" => Loc.Instance.InspectorApiCatProcess,
-            "FILE" or "FILESYSTEM" => Loc.Instance.InspectorApiCatFile,
-            "REGISTRY" => Loc.Instance.InspectorApiCatRegistry,
-            "MEMORY" or "MEMORYLOADER" => Loc.Instance.InspectorApiCatMemory,
-            "CRYPTO" or "CRYPTOTLS" => Loc.Instance.InspectorApiCatCryptoTls,
-            "NETWORK" => Loc.Instance.InspectorApiCatNetwork,
-            "SCRIPT" or "SCRIPTDECOMPRESSION" => Loc.Instance.InspectorApiCatScript,
-            "ANTIEVASION" or "EVASION" => Loc.Instance.InspectorApiCatAntiEvasion,
-            "INTEGRITY" or "UNHOOK" or "TAMPER" => Loc.Instance.InspectorApiCatIntegrity,
-            "COMWMI" or "COM" or "WMI" => Loc.Instance.InspectorApiCatComWmi,
-            "INPUT" or "INPUTCLIPBOARD" => Loc.Instance.InspectorApiCatInput,
-            "SERVICE" => Loc.Instance.InspectorApiCatService,
-            "LIFECYCLE" => Loc.Instance.InspectorApiCatLifecycle,
-            _ => category.Trim(),
-        };
-    }
-
     internal static string FormatApiReturnStatus(string? returnStatus)
     {
         return string.IsNullOrWhiteSpace(returnStatus) ? "—" : returnStatus.Trim();
@@ -2825,11 +3144,14 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HasSandboxes));
         OnPropertyChanged(nameof(HasNoSandboxes));
         OnPropertyChanged(nameof(HasSelectedSandbox));
+        OnPropertyChanged(nameof(ShowAgentTamperedBanner));
         OnPropertyChanged(nameof(ShowAgentUnresponsiveBanner));
         OnPropertyChanged(nameof(ShowMonitoringDisabledBanner));
         OnPropertyChanged(nameof(IsSelectedRunning));
         OnPropertyChanged(nameof(IsSelectedRunningHealthy));
         OnPropertyChanged(nameof(IsSelectedAgentUnresponsive));
+        OnPropertyChanged(nameof(IsSelectedAgentTampered));
+        OnPropertyChanged(nameof(IsSelectedAgentDegraded));
         OnPropertyChanged(nameof(IsSelectedStopped));
         OnPropertyChanged(nameof(SelectedStatusLabel));
         OnPropertyChanged(nameof(CanOfflineScan));
@@ -2843,6 +3165,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(CanExtractSelectedArtifact));
         OnPropertyChanged(nameof(ExtractSingleArtifactTooltip));
         OnPropertyChanged(nameof(CanJumpToSelectedDetailTable));
+        OnPropertyChanged(nameof(CanJumpToNonProcessDetailTable));
         ExtractSingleArtifactRowCommand.NotifyCanExecuteChanged();
     }
 

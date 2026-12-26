@@ -8,7 +8,7 @@ This guide covers setting up a local development environment, building Sandvisor
 
 - Windows 11 x64 (22H2 or later)
 - [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)
-- Visual Studio 2022 or Build Tools with the **Desktop development with C++** workload (required only for Native AOT publishing and installer packaging)
+- Visual Studio 2022 or Build Tools with the **Desktop development with C++** workload (required for building the native C17 hook DLLs and their tests, Native AOT publishing, and installer packaging)
 - Virtual Machine Platform or Hyper-V enabled (required only for privileged end-to-end VM tests)
 
 ## Building from Source
@@ -29,7 +29,13 @@ dotnet build Sandvisor.slnx -c Release -p:TreatWarningsAsErrors=true
 
 ### Standard Regression Suite (No Admin or Hyper-V Required)
 
-Runs integration tests across storage, IPC, guest control, CLI, headless `exec` and `cp`, GUI automation, template Software Store, SQLite behavior storage, auto-update verification, host security hardening, localization catalogs, and headless Avalonia UI workflows:
+Build the native C17 user-mode hook DLLs and test probes first so the live hook injection integration tests can run:
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\src\Sandvisor.Hook\scripts\Build-Hook.ps1 -Configuration Release -BuildTests
+```
+
+Then run integration tests across storage, IPC, guest control, CLI, headless `exec` and `cp`, GUI automation, template Software Store, SQLite behavior storage, user-mode API tracing, auto-update verification, host security hardening, localization catalogs, and headless Avalonia UI workflows:
 
 ```powershell
 dotnet test tests/Sandvisor.Tests/Sandvisor.Tests.csproj -c Release --filter "Category!=PrivilegedHyperV"
@@ -76,7 +82,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for pull request rules, testing expectati
 ## Release Tagging, Code Signing & Distribution
 
 - **Local builds stay unsigned**: `Build-Installer.ps1` only produces unsigned local installers for development and testing (its `-StageOnly` and `-PackOnly` switches are used by CI to separate build steps from signing).
-- **Pre-release builds**: Pushing a SemVer pre-release tag such as `v1.6.0-rc.1` triggers `.github/workflows/release.yml`, signs all staged payload PE binaries (`Sandvisor.App.exe`, `Sandvisor.Service.exe`, `sandvisor.exe`, `ShellExt\Sandvisor.ShellExt.dll`, `e_sqlite3.dll`, plus neutral-metadata signatures on `Sandvisor.GuestAgent.exe` and `hev-socks5-tunnel.exe`, which are verified on the host and stripped in memory via `PeAuthenticodeStripper` when injected into Guest VMs), verifies the post-sign `hev-socks5-tunnel.exe` Authenticode SHA-256 gate, dynamically packs and signs `ShellExt\Sandvisor.ShellExt.msix`, and signs the final installer via the protected `release-signing` GitHub Environment (keeping third-party vendor signatures intact), then publishes a GitHub **Pre-release** without replacing `Latest`.
+- **Pre-release builds**: Pushing a SemVer pre-release tag such as `v1.6.0-rc.1` triggers `.github/workflows/release.yml`, signs all staged payload PE binaries (`Sandvisor.App.exe`, `Sandvisor.Service.exe`, `sandvisor.exe`, `ShellExt\Sandvisor.ShellExt.dll`, `e_sqlite3.dll`, plus neutral-metadata signatures on `Sandvisor.GuestAgent.exe`, `hev-socks5-tunnel.exe`, `Sandvisor.Hook.x64.dll`, and `Sandvisor.Hook.x86.dll`, which are verified on the host and stripped in memory via `PeAuthenticodeStripper` when injected into Guest VMs), verifies the post-sign `hev-socks5-tunnel.exe` Authenticode SHA-256 gate, dynamically packs and signs `ShellExt\Sandvisor.ShellExt.msix`, and signs the final installer via the protected `release-signing` GitHub Environment (keeping third-party vendor signatures intact), then publishes a GitHub **Pre-release** without replacing `Latest`.
 - **Stable releases**: Pushing a stable tag such as `v1.6.0` runs the same verified signing pipeline and publishes the release as `Latest`.
 - **Automatic update feeds**: After a signed GitHub Release is published, the serialized `publish-update-manifest` job updates `updates/prerelease.json` (and `updates/stable.json` for stable tags) on `gh-pages` using SemVer 2.0.0 monotonic version guards.
 - **Cloudflare R2 stable mirror (Microsoft Store CDN)**: For published stable releases only, `release.yml` calls `.github/workflows/sync-r2-release.yml` under the protected `release-cdn` GitHub Environment to verify SHA-256 locally against `SHA256SUMS.txt`, upload only the immutable versioned installer (`v<version>/Sandvisor-Setup-<version>-win-x64.exe`) to Cloudflare R2 (`https://dl.sandvisor.app`, leaving `SHA256SUMS.txt` on GitHub Releases), and verify a direct HTTP `200 OK` response without redirects. The workflow also supports `workflow_dispatch` to backfill an already-published stable tag without re-signing.

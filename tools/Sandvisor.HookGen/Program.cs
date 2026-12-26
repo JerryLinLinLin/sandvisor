@@ -59,10 +59,10 @@ internal static class Program
             if (check)
             {
                 int drifted = 0;
+                var strictUtf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
                 foreach ((string relPath, string expected) in outputs)
                 {
                     string fullPath = Path.Combine(repoRoot, relPath);
-                    byte[] expectedBytes = s_utf8NoBom.GetBytes(expected);
                     if (!File.Exists(fullPath))
                     {
                         Console.Error.WriteLine($"[HookGen CHECK FAIL] Missing generated file: {relPath}");
@@ -71,7 +71,30 @@ internal static class Program
                     }
 
                     byte[] actualBytes = File.ReadAllBytes(fullPath);
-                    if (!actualBytes.AsSpan().SequenceEqual(expectedBytes))
+                    if (actualBytes.Length >= 3
+                        && actualBytes[0] == 0xEF
+                        && actualBytes[1] == 0xBB
+                        && actualBytes[2] == 0xBF)
+                    {
+                        Console.Error.WriteLine($"[HookGen CHECK FAIL] Generated file must not contain UTF-8 BOM: {relPath}");
+                        drifted++;
+                        continue;
+                    }
+
+                    string actualText;
+                    try
+                    {
+                        actualText = strictUtf8NoBom.GetString(actualBytes).Replace("\r\n", "\n", StringComparison.Ordinal);
+                    }
+                    catch (DecoderFallbackException)
+                    {
+                        Console.Error.WriteLine($"[HookGen CHECK FAIL] Invalid UTF-8 encoding in generated file: {relPath}");
+                        drifted++;
+                        continue;
+                    }
+
+                    string expectedNormalized = expected.Replace("\r\n", "\n", StringComparison.Ordinal);
+                    if (!string.Equals(actualText, expectedNormalized, StringComparison.Ordinal))
                     {
                         Console.Error.WriteLine($"[HookGen CHECK FAIL] Out-of-date generated file: {relPath}");
                         drifted++;

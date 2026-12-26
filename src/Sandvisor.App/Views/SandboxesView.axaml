@@ -858,6 +858,27 @@
                             IsChecked="{Binding EditEnableBehaviorMonitoring}" />
             </Grid>
           </Border>
+
+          <Border Classes="PropRow"
+                  Background="Transparent"
+                  ToolTip.Tip="{Binding ApiHookingTooltip}"
+                  ToolTip.ShowOnDisabled="True">
+            <Grid ColumnDefinitions="*,Auto" Opacity="{Binding ApiHookingOpacity}">
+              <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <TextBlock Classes="PropKey"
+                           Text="{Binding SandboxesApiHookingLabel, Source={x:Static loc:Loc.Instance}}"
+                           VerticalAlignment="Center" />
+                <controls:InfoTip Tip="{Binding TipSandboxesApiHooking, Source={x:Static loc:Loc.Instance}}" />
+              </StackPanel>
+              <ToggleButton x:Name="SandboxApiHookingToggle"
+                            Grid.Column="1"
+                            Classes="FlatToggle"
+                            IsEnabled="{Binding CanToggleApiHooking}"
+                            ToolTip.Tip="{Binding ApiHookingTooltip}"
+                            ToolTip.ShowOnDisabled="True"
+                            IsChecked="{Binding EditEnableApiHooking}" />
+            </Grid>
+          </Border>
         </StackPanel>
 
         <!-- TAB 2: INTEGRATED NETWORK TAB -->

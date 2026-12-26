@@ -16,6 +16,7 @@ internal static class SettingsCommand
         "warm-standby",
         "log-level",
         "behavior-monitoring",
+        "api-hooking",
         "max-telemetry-mb",
         "max-activity-mb",
         "template-cpu",
@@ -256,8 +257,31 @@ internal static class SettingsCommand
             }
 
             case "behavior-monitoring":
+            {
                 scope = "admin";
-                return current with { EnableBehaviorMonitoring = CliValueParsers.ParseBool(rawValue, key, "settings set") };
+                bool enabled = CliValueParsers.ParseBool(rawValue, key, "settings set");
+                return current with
+                {
+                    EnableBehaviorMonitoring = enabled,
+                    EnableApiHooking = enabled && current.EnableApiHooking,
+                };
+            }
+
+            case "api-hooking":
+            {
+                scope = "admin";
+                bool enabled = CliValueParsers.ParseBool(rawValue, key, "settings set");
+                if (enabled && !current.EnableBehaviorMonitoring)
+                {
+                    throw CliException.PreconditionFailed(
+                        IpcErrorCodes.PreconditionFailed,
+                        "Cannot enable 'api-hooking' while 'behavior-monitoring' is disabled.",
+                        hint: "Enable 'behavior-monitoring' first: sandvisor settings set behavior-monitoring true",
+                        command: "settings set");
+                }
+
+                return current with { EnableApiHooking = enabled };
+            }
 
             case "max-telemetry-mb":
                 scope = "admin";
@@ -496,6 +520,7 @@ internal static class SettingsCommand
         new("warm-standby", s.EnableWarmStandby ? "true" : "false", "admin", true),
         new("log-level", s.LogLevel, "admin", true),
         new("behavior-monitoring", s.EnableBehaviorMonitoring ? "true" : "false", "admin", true),
+        new("api-hooking", s.EnableApiHooking ? "true" : "false", "admin", true),
         new("max-telemetry-mb", s.MaxTelemetryStorageMb.ToString(CultureInfo.InvariantCulture), "admin", true),
         new("max-activity-mb", s.MaxActivityStorageMb.ToString(CultureInfo.InvariantCulture), "admin", true),
         new("template-cpu", s.TemplateProcessorCount.ToString(CultureInfo.InvariantCulture), "admin", true),
