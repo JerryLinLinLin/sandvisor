@@ -161,7 +161,7 @@
   "Tip.SettingsBorderColor": "绘制在沙盒窗口四周的高亮边框颜色，方便与本机软件区分。",
   "Tip.SettingsDataRoot": "存放系统镜像、软件模板与沙盒磁盘文件的本地目录。",
   "Tip.SettingsGracePeriod": "沙盒内所有程序退出后，等待多久再执行自动清理，方便你查看行为记录或等待软件切换进程。",
-  "Tip.SettingsContextMenu": "在文件资源管理器右键菜单中添加“使用 Sandvisor 打开”快捷入口。",
+  "Tip.SettingsContextMenu": "在文件资源管理器中右键点击文件或文件夹时，显示 Sandvisor 快捷菜单。",
   "Tip.SettingsService": "Sandvisor 后台服务负责管理隔离沙盒、网络策略与本地存储。",
   "Tip.SettingsServiceDisconnected": "Sandvisor 后台服务未运行，请先启动服务后再运行沙盒。",
   "Enum.Lifecycle.Ephemeral": "自动清理",

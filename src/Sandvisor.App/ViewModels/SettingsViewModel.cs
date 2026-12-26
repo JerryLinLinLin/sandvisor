@@ -480,7 +480,6 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     }
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(ContextMenuSubtitle))]
     public partial bool IsContextMenuInstalled { get; set; }
 
     public bool IsContextMenuAvailable
@@ -491,7 +490,6 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             if (SetProperty(ref _isContextMenuAvailable, value))
             {
                 OnPropertyChanged(nameof(CanToggleContextMenu));
-                OnPropertyChanged(nameof(ContextMenuSubtitle));
                 OnPropertyChanged(nameof(ContextMenuDisabledTooltip));
             }
         }
@@ -522,14 +520,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         ? Loc.Instance.SettingsServiceConnected
         : Loc.Instance.SettingsServiceDisconnected;
 
-    public string ContextMenuSubtitle => !IsContextMenuAvailable
-        ? Loc.Instance.SettingsContextMenuUnavailableSub
-        : IsContextMenuInstalled
-            ? Loc.Instance.SettingsContextMenuEnabledSub
-            : Loc.Instance.SettingsContextMenuDisabledSub;
-
     public string? ContextMenuDisabledTooltip => !IsContextMenuAvailable
-        ? Loc.Instance.SettingsContextMenuUnavailableSub
+        ? Loc.Instance.SettingsContextMenuUnavailable
         : null;
 
     internal bool HasSyncedSettings => _hasSyncedSettings;
@@ -791,7 +783,6 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             TemplateOptions[i].RefreshLocalizedText();
         }
 
-        OnPropertyChanged(nameof(ContextMenuSubtitle));
         OnPropertyChanged(nameof(ContextMenuDisabledTooltip));
         OnPropertyChanged(nameof(GracePeriodDisplay));
         OnPropertyChanged(nameof(ServiceStatusText));
@@ -1418,7 +1409,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         if (!IsContextMenuAvailable)
         {
             SetIsContextMenuInstalledWithoutSideEffects(!value);
-            _showErrorDialog(Loc.Instance.SettingsContextMenuUnavailableSub);
+            _showErrorDialog(Loc.Instance.SettingsContextMenuUnavailable);
             return;
         }
 
@@ -1687,7 +1678,6 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     {
         Search.Apply(
             SearchQuery,
-            ContextMenuSubtitle,
             DataRootPath,
             AppVersionDisplay,
             SettingsUpdatePrimaryTitle);
@@ -2604,7 +2594,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
         if (string.Equals(errorMessage, UnsignedLocalBuildErrorCode, StringComparison.OrdinalIgnoreCase))
         {
-            return Loc.Instance.SettingsContextMenuUnavailableSub;
+            return Loc.Instance.SettingsContextMenuUnavailable;
         }
 
         return errorMessage;
