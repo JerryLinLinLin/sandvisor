@@ -1690,8 +1690,24 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
     public async Task SettingsAndActivitySingleLineMaxActivityCapDayGroupingScrollLazyLoadAndAccessChangeScrub()
     {
         DateTimeOffset now = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-        DateTimeOffset yesterday = now.AddDays(-1);
-        DateTimeOffset olderDay = now.AddDays(-3);
+        DateTime localTodayDate = now.ToLocalTime().Date;
+        DateTimeOffset localTodayStartUtc = new DateTimeOffset(
+            localTodayDate,
+            TimeZoneInfo.Local.GetUtcOffset(localTodayDate)).ToUniversalTime();
+        DateTimeOffset todayEntry1Utc = now.AddMinutes(-12) >= localTodayStartUtc
+            ? now.AddMinutes(-12)
+            : localTodayStartUtc;
+        DateTimeOffset todayEntry2Utc = now.AddMinutes(-35) >= localTodayStartUtc
+            ? now.AddMinutes(-35)
+            : localTodayStartUtc;
+        DateTime localYesterdayAfternoon = localTodayDate.AddDays(-1).AddHours(14);
+        DateTimeOffset yesterday = new DateTimeOffset(
+            localYesterdayAfternoon,
+            TimeZoneInfo.Local.GetUtcOffset(localYesterdayAfternoon)).ToUniversalTime();
+        DateTime localOlderDayAfternoon = localTodayDate.AddDays(-3).AddHours(14);
+        DateTimeOffset olderDay = new DateTimeOffset(
+            localOlderDayAfternoon,
+            TimeZoneInfo.Local.GetUtcOffset(localOlderDayAfternoon)).ToUniversalTime();
 
         // Seed 24 paginated historical entries across Today, Yesterday, and 3 days ago + 1 pinned active op.
         var allServerEntries = new List<ActivityLogEntry>
@@ -1708,7 +1724,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
                 DiagnosticTrace: "vmId=8f2a91c0\nnetwork=InternetOnly"),
             new(
                 Id: 199,
-                TimestampUtc: now.AddMinutes(-12),
+                TimestampUtc: todayEntry1Utc,
                 Category: ActivityCategory.Standby,
                 Severity: ActivitySeverity.Success,
                 Title: "后台快速启动环境已就绪",
@@ -1716,7 +1732,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
                 TargetId: "tpl-win11-default"),
             new(
                 Id: 198,
-                TimestampUtc: now.AddMinutes(-35),
+                TimestampUtc: todayEntry2Utc,
                 Category: ActivityCategory.Network,
                 Severity: ActivitySeverity.Warning,
                 Title: "VPN 隧道适配器状态变更，已自动重连",

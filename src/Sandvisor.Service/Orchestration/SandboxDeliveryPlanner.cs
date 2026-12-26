@@ -434,20 +434,6 @@ internal static class SandboxDeliveryPlanner
         return CreateFolderExplorerLaunchDescriptor(effectiveDropFolder);
     }
 
-    internal static string SanitizeShortId(string raw)
-    {
-        var sb = new StringBuilder(Math.Min(16, raw.Length));
-        for (int i = 0; i < raw.Length && sb.Length < 12; i++)
-        {
-            if (char.IsAsciiLetterOrDigit(raw[i]))
-            {
-                sb.Append(char.ToLowerInvariant(raw[i]));
-            }
-        }
-
-        return sb.Length > 0 ? sb.ToString() : Guid.NewGuid().ToString("N")[..8];
-    }
-
     internal static bool ShouldTrackInteractiveShellChildren(
         IReadOnlyList<string> targetPaths,
         GuestLaunchDescriptor launchDescriptor)

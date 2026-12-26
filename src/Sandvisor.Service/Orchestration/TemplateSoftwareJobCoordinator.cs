@@ -445,7 +445,7 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
         TrackedSoftwareJob job;
         {
             SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-            SoftwareTemplateRecord? template = FindTemplate(state, templateId);
+            SoftwareTemplateRecord? template = ServiceRequestHelpers.FindTemplate(state, templateId);
             if (template is null)
             {
                 return new IpcResponse(
@@ -760,7 +760,7 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
             .ConfigureAwait(false);
         {
             SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-            SoftwareTemplateRecord? template = FindTemplate(state, trimmedId);
+            SoftwareTemplateRecord? template = ServiceRequestHelpers.FindTemplate(state, trimmedId);
             if (template is null)
             {
                 return new IpcResponse(
@@ -1417,9 +1417,6 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
 
         return value.Length <= maxChars ? value : value[..maxChars];
     }
-
-    private static SoftwareTemplateRecord? FindTemplate(SandvisorStateDocument state, string templateId) =>
-        ServiceRequestHelpers.FindTemplate(state, templateId);
 
     private sealed class LiveTemplateSoftwareExecutionDriver : ITemplateSoftwareExecutionDriver
     {

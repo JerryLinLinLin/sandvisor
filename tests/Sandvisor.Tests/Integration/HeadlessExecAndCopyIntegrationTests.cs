@@ -49,7 +49,7 @@ public sealed class HeadlessExecAndCopyIntegrationTests : IAsyncDisposable
 
         for (int i = _junctionsToCleanup.Count - 1; i >= 0; i--)
         {
-            TryDeleteJunction(_junctionsToCleanup[i]);
+            TestFsHelpers.TryDeleteJunction(_junctionsToCleanup[i]);
         }
 
         try
@@ -605,7 +605,7 @@ public sealed class HeadlessExecAndCopyIntegrationTests : IAsyncDisposable
 
         // 6a. Host source junction rejected (to-sandbox).
         string hostSrcJunction = Path.Combine(hostWork, "src-junction");
-        CreateNtfsJunction(hostSrcJunction, outsideSecretDir);
+        TestFsHelpers.CreateNtfsJunction(hostSrcJunction, outsideSecretDir);
         _junctionsToCleanup.Add(hostSrcJunction);
         (int hostSrcJuncExit, _, _) = await fixture.InvokeCliAsync(
             ["cp", hostSrcJunction, $"{fixture.SandboxId}:{Path.Combine(guestWork, "from-junc")}", "--json"]);
@@ -614,7 +614,7 @@ public sealed class HeadlessExecAndCopyIntegrationTests : IAsyncDisposable
 
         // 6b. Host destination junction rejected (from-sandbox) and outside dir untouched.
         string hostDstJunction = Path.Combine(hostWork, "dst-junction");
-        CreateNtfsJunction(hostDstJunction, outsideSecretDir);
+        TestFsHelpers.CreateNtfsJunction(hostDstJunction, outsideSecretDir);
         _junctionsToCleanup.Add(hostDstJunction);
         (int hostDstJuncExit, _, _) = await fixture.InvokeCliAsync(
             ["cp", $"{fixture.SandboxId}:{Path.Combine(guestSubDir, "note.txt")}", Path.Combine(hostDstJunction, "pwn.txt"), "--json"]);
@@ -623,7 +623,7 @@ public sealed class HeadlessExecAndCopyIntegrationTests : IAsyncDisposable
 
         // 6c. Guest destination junction rejected (to-sandbox) and outside dir untouched.
         string guestDstJunction = Path.Combine(guestWork, "guest-dst-junction");
-        CreateNtfsJunction(guestDstJunction, outsideSecretDir);
+        TestFsHelpers.CreateNtfsJunction(guestDstJunction, outsideSecretDir);
         _junctionsToCleanup.Add(guestDstJunction);
         (int guestDstJuncExit, _, _) = await fixture.InvokeCliAsync(
             ["cp", smallHostFile, $"{fixture.SandboxId}:{Path.Combine(guestDstJunction, "escape.txt")}", "--json"]);
@@ -635,7 +635,7 @@ public sealed class HeadlessExecAndCopyIntegrationTests : IAsyncDisposable
         Directory.CreateDirectory(guestTreeWithJunc);
         await File.WriteAllTextAsync(Path.Combine(guestTreeWithJunc, "safe.txt"), "safe", ct);
         string guestNestedJunc = Path.Combine(guestTreeWithJunc, "escape-link");
-        CreateNtfsJunction(guestNestedJunc, outsideSecretDir);
+        TestFsHelpers.CreateNtfsJunction(guestNestedJunc, outsideSecretDir);
         _junctionsToCleanup.Add(guestNestedJunc);
 
         string hostCopyFromJuncTree = Path.Combine(hostWork, "out-from-junc-tree");
@@ -1031,12 +1031,6 @@ public sealed class HeadlessExecAndCopyIntegrationTests : IAsyncDisposable
         int exitCode = await CliProgram.RunAsync(args, env, TestContext.Current.CancellationToken);
         return (exitCode, stdout.ToString(), stderr.ToString());
     }
-
-    private static void CreateNtfsJunction(string junctionPath, string targetDirectory) =>
-        TestFsHelpers.CreateNtfsJunction(junctionPath, targetDirectory);
-
-    private static void TryDeleteJunction(string junctionPath) =>
-        TestFsHelpers.TryDeleteJunction(junctionPath);
 
     private async Task<FullExecStackFixture> CreateFullExecStackFixtureAsync(string prefix, CancellationToken ct)
     {

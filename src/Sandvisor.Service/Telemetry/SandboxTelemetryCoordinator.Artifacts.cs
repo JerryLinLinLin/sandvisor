@@ -52,7 +52,7 @@ internal sealed partial class SandboxTelemetryCoordinator
         string trimmedId = sandboxId.Trim();
         if (!ResourceIdValidator.IsValidId(trimmedId))
         {
-            return InvalidResourceIdResponse(requestId, trimmedId);
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedId);
         }
 
         using IDisposable sandboxLock = await _runtime.AcquireSandboxLockAsync(trimmedId, cancellationToken)
@@ -63,7 +63,7 @@ internal sealed partial class SandboxTelemetryCoordinator
             {
                 if (caller is not null && !IsAuthorizedForSession(caller, runningSession))
                 {
-                    return ElevationRequiredResponse(requestId);
+                    return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
                 }
 
                 return new IpcResponse(
@@ -74,7 +74,7 @@ internal sealed partial class SandboxTelemetryCoordinator
             }
 
             SandvisorStateDocument stateDoc = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-            SandboxProfile? profile = FindSandbox(stateDoc, trimmedId);
+            SandboxProfile? profile = ServiceRequestHelpers.FindSandbox(stateDoc, trimmedId);
             if (profile is null)
             {
                 return new IpcResponse(
@@ -86,7 +86,7 @@ internal sealed partial class SandboxTelemetryCoordinator
 
             if (caller is not null && !IsAuthorizedForSandbox(caller, profile.OwnerSid))
             {
-                return ElevationRequiredResponse(requestId);
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
             }
 
             if (string.IsNullOrWhiteSpace(profile.ActiveVhdxPath)
@@ -99,7 +99,7 @@ internal sealed partial class SandboxTelemetryCoordinator
                     ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateDiskMissing", profile.ActiveVhdxPath ?? string.Empty));
             }
 
-            SoftwareTemplateRecord? template = FindTemplate(stateDoc, profile.TemplateId);
+            SoftwareTemplateRecord? template = ServiceRequestHelpers.FindTemplate(stateDoc, profile.TemplateId);
             if (template is not null
                 && !string.IsNullOrWhiteSpace(template.VhdxPath)
                 && !ResourceIdValidator.IsPathWithinDirectory(template.VhdxPath, _configStore.DataRootPath))
@@ -111,7 +111,7 @@ internal sealed partial class SandboxTelemetryCoordinator
             }
 
             BaseImageRecord? baseImage = template is not null
-                ? FindBaseImage(stateDoc, template.BaseImageId)
+                ? ServiceRequestHelpers.FindBaseImage(stateDoc, template.BaseImageId)
                 : null;
             IReadOnlyList<string> exclusionPrefixes =
                 GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(template, baseImage);
@@ -244,7 +244,7 @@ internal sealed partial class SandboxTelemetryCoordinator
         string trimmedId = extractRequest.SandboxId.Trim();
         if (!ResourceIdValidator.IsValidId(trimmedId))
         {
-            return InvalidResourceIdResponse(requestId, trimmedId);
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedId);
         }
 
         using IDisposable sandboxLock = await _runtime.AcquireSandboxLockAsync(trimmedId, cancellationToken)
@@ -258,7 +258,7 @@ internal sealed partial class SandboxTelemetryCoordinator
             {
                 if (!IsAuthorizedForSession(caller, runningSession))
                 {
-                    return ElevationRequiredResponse(requestId);
+                    return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
                 }
 
                 if (runningSession.AgentHealth != GuestAgentHealth.Healthy)
@@ -274,14 +274,14 @@ internal sealed partial class SandboxTelemetryCoordinator
             {
                 if (!IsAuthorizedForSandbox(caller, profile.OwnerSid))
                 {
-                    return ElevationRequiredResponse(requestId);
+                    return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
                 }
             }
             else if (TryGetDatabaseOwnerSid(trimmedId, out string? dbOwnerSid))
             {
                 if (!IsAuthorizedForSandbox(caller, dbOwnerSid))
                 {
-                    return ElevationRequiredResponse(requestId);
+                    return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
                 }
             }
 
@@ -737,7 +737,7 @@ internal sealed partial class SandboxTelemetryCoordinator
         string trimmedId = dumpRequest.SandboxId.Trim();
         if (!ResourceIdValidator.IsValidId(trimmedId))
         {
-            return InvalidResourceIdResponse(requestId, trimmedId);
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedId);
         }
 
         if (!_runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? runningSession)
@@ -752,7 +752,7 @@ internal sealed partial class SandboxTelemetryCoordinator
 
         if (!IsAuthorizedForSession(caller, runningSession))
         {
-            return ElevationRequiredResponse(requestId);
+            return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
         }
 
         if (runningSession.AgentHealth != GuestAgentHealth.Healthy)

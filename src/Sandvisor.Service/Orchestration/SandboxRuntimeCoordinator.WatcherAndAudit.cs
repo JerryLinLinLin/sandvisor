@@ -407,31 +407,16 @@ internal sealed partial class SandboxRuntimeCoordinator
         using IDisposable sandboxLock = await AcquireSandboxLockAsync(session.SandboxId, watcherToken)
             .ConfigureAwait(false);
         {
-            bool removed = false;
-            bool shouldReconcileWarmStandby = false;
-            await session.SessionLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-            try
-            {
-                (removed, shouldReconcileWarmStandby) = await TeardownRunningSessionLockedCoreAsync(
-                    session,
-                    calledFromWatcher: true,
-                    collectDiagnosticsOnTeardown: false,
-                    captureEmergencyVmrs: false,
-                    vmAlreadyExited: true,
-                    reconcileWarmStandby: true,
-                    sealMaintenanceTemplate: true,
-                    notifyBackgroundDiskMutation: true).ConfigureAwait(false);
-            }
-            finally
-            {
-                session.SessionLock.Release();
-                if (removed)
-                {
-                    session.CancelExecLifetime();
-                    session.WatcherCts.Dispose();
-                    session.SessionLock.Dispose();
-                }
-            }
+            bool shouldReconcileWarmStandby = await TeardownRunningSessionLockedCoreAsync(
+                session,
+                calledFromWatcher: true,
+                collectDiagnosticsOnTeardown: false,
+                captureEmergencyVmrs: false,
+                vmAlreadyExited: true,
+                reconcileWarmStandby: true,
+                sealMaintenanceTemplate: true,
+                notifyBackgroundDiskMutation: true,
+                lockWaitToken: CancellationToken.None).ConfigureAwait(false);
 
             if (shouldReconcileWarmStandby)
             {

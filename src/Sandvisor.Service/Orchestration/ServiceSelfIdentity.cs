@@ -33,10 +33,6 @@ internal sealed class ServiceSelfIdentity
 
     public bool VerificationFailed => SignatureState == BinarySignatureState.VerificationError;
 
-    public bool IsConfirmedUnsigned =>
-        string.IsNullOrWhiteSpace(ServiceImagePath)
-        || SignatureState == BinarySignatureState.ConfirmedUnsigned;
-
     public static (string? SignerThumbprint, bool VerificationFailed) ResolveServiceSigner(
         string? serviceImagePath,
         Func<string, string?>? signerResolver = null)

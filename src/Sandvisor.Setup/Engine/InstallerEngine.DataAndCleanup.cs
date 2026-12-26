@@ -666,7 +666,7 @@ internal sealed partial class InstallerEngine
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                if (!IsFileReparsePoint(file))
+                if (TryConfirmNonReparseFile(file))
                 {
                     scheduleRebootDelete(file);
                     usedRebootFallback = true;
@@ -741,11 +741,11 @@ internal sealed partial class InstallerEngine
     private static void ScheduleMoveFileExRebootDelete(string target) =>
         _ = Kernel32.MoveFileExW(target, null, Kernel32.MOVEFILE_DELAY_UNTIL_REBOOT);
 
-    private static bool IsFileReparsePoint(string path)
+    private static bool TryConfirmNonReparseFile(string path)
     {
         try
         {
-            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

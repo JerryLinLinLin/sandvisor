@@ -23,9 +23,6 @@ namespace Sandvisor.Tests.Helpers.Ui;
 /// </summary>
 internal static class UiScreenshotHelper
 {
-    public static string? GetCaptureDirectory() =>
-        Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
-
     public static void CaptureIfRequested(
         Window window,
         string? outputDir,

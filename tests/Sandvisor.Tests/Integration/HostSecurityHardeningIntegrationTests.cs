@@ -1226,7 +1226,7 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
         string realTargetDir = Path.Combine(_tempRoot, "real-target-dir");
         string junctionDir = Path.Combine(_tempRoot, "junction-dir");
         Directory.CreateDirectory(realTargetDir);
-        CreateNtfsJunction(junctionDir, realTargetDir);
+        TestFsHelpers.CreateNtfsJunction(junctionDir, realTargetDir);
         _junctionsToCleanup.Add(junctionDir);
 
         Assert.False(DirectoryAclHelper.IsDirectoryReparsePoint(realTargetDir));
@@ -1480,13 +1480,13 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
         {
             for (int i = _junctionsToCleanup.Count - 1; i >= 0; i--)
             {
-                TryDeleteJunction(_junctionsToCleanup[i]);
+                TestFsHelpers.TryDeleteJunction(_junctionsToCleanup[i]);
             }
         }
         finally
         {
             SandvisorLocalizer.SetLanguage(_originalLanguage);
-            CleanupDirectory(_tempRoot);
+            TestFsHelpers.CleanupDirectory(_tempRoot);
         }
 
         return ValueTask.CompletedTask;
@@ -1656,15 +1656,6 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
         return new TestOrchestratorHarness(configStore, vhdxManager, hcsComputeManager, hcnNetworkManager, warmStandbyPool, orchestrator);
     }
 
-    private static void CreateNtfsJunction(string junctionPath, string targetDirectory) =>
-        TestFsHelpers.CreateNtfsJunction(junctionPath, targetDirectory);
-
-    private static void TryDeleteJunction(string junctionPath) =>
-        TestFsHelpers.TryDeleteJunction(junctionPath);
-
-    private static void CleanupDirectory(string directoryPath) =>
-        TestFsHelpers.CleanupDirectory(directoryPath);
-
     [Fact]
     public void HostPathMappingPolicyPathsFileAndNoReparseHandlesEnforceSecurityBoundaries()
     {
@@ -1792,7 +1783,7 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
 
         // 5. No-reparse caller handle pinning rejects NTFS junctions while opening valid local targets cleanly.
         string junctionDir = Path.Combine(_tempRoot, "junction-escape");
-        CreateNtfsJunction(junctionDir, safeWorkDir);
+        TestFsHelpers.CreateNtfsJunction(junctionDir, safeWorkDir);
         _junctionsToCleanup.Add(junctionDir);
 
         CallerIdentityInfo currentCaller = new(
@@ -2136,7 +2127,7 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
         string realAncestor = Path.Combine(_tempRoot, "real-ancestor");
         string junctionAncestor = Path.Combine(_tempRoot, "junc-ancestor");
         Directory.CreateDirectory(realAncestor);
-        CreateNtfsJunction(junctionAncestor, realAncestor);
+        TestFsHelpers.CreateNtfsJunction(junctionAncestor, realAncestor);
         _junctionsToCleanup.Add(junctionAncestor);
         Assert.Throws<UnauthorizedAccessException>(() =>
             DirectoryAclHelper.VerifyAdminOnlyDirectoryRoot(Path.Combine(junctionAncestor, "sub", "leaf")));

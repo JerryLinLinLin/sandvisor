@@ -1071,14 +1071,14 @@ public sealed partial class BaseImageBuilder
         }
         catch (OperationCanceledException)
         {
-            TryKillProcessTree(process);
+            DiskpartRunner.TryKillProcessTree(process);
             throw;
         }
 
         string stdErr = await stdErrTask.ConfigureAwait(false);
         if (process.ExitCode != 0)
         {
-            string trimmedTail = TrimDiagnosticOutput(outputLog.ToString(), stdErr);
+            string trimmedTail = DiskpartRunner.TrimDiagnosticOutput(outputLog.ToString(), stdErr);
             _diagnosticSink?.LogWarning(
                 "BaseImageBuilder",
                 string.Create(
@@ -1095,7 +1095,7 @@ public sealed partial class BaseImageBuilder
                 "BaseImageBuilder",
                 string.Create(
                     CultureInfo.InvariantCulture,
-                    $"dism.exe /Apply-Image succeeded exitCode=0 tail={DiagnosticExceptionFormatter.TruncateSingleLine(TrimDiagnosticOutput(outputLog.ToString(), stdErr), 512)}"));
+                    $"dism.exe /Apply-Image succeeded exitCode=0 tail={DiagnosticExceptionFormatter.TruncateSingleLine(DiskpartRunner.TrimDiagnosticOutput(outputLog.ToString(), stdErr), 512)}"));
         }
     }
 
@@ -1162,7 +1162,7 @@ public sealed partial class BaseImageBuilder
         string tempBcdPath = Path.Combine(tempBcdDir, "BCD");
         try
         {
-            await RunSystemToolAsync("bcdedit.exe", ["/createstore", tempBcdPath], cancellationToken).ConfigureAwait(false);
+            await DiskpartRunner.RunSystemToolAsync("bcdedit.exe", ["/createstore", tempBcdPath], cancellationToken).ConfigureAwait(false);
 
             // bcdedit /createstore creates a non-system store (Description\System=0), which causes
             // Windows Setup's Sysprep_Online_Specialize_Bcd (spbcd.dll) to fail with 0xC0000098 on first boot.
@@ -1170,13 +1170,13 @@ public sealed partial class BaseImageBuilder
             // bcdedit /store commands harden the hive root DACL); bcdedit preserves Description\System=1.
             MarkBcdStoreAsSystemStore(tempBcdPath);
 
-            await RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/create", "{bootmgr}", "/d", "Windows Boot Manager"], cancellationToken).ConfigureAwait(false);
-            await RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", "{bootmgr}", "device", "boot"], cancellationToken).ConfigureAwait(false);
-            await RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", "{bootmgr}", "path", @"\EFI\Microsoft\Boot\bootmgfw.efi"], cancellationToken).ConfigureAwait(false);
-            await RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", "{bootmgr}", "locale", bootLocale], cancellationToken).ConfigureAwait(false);
-            await RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", "{bootmgr}", "timeout", "0"], cancellationToken).ConfigureAwait(false);
+            await DiskpartRunner.RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/create", "{bootmgr}", "/d", "Windows Boot Manager"], cancellationToken).ConfigureAwait(false);
+            await DiskpartRunner.RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", "{bootmgr}", "device", "boot"], cancellationToken).ConfigureAwait(false);
+            await DiskpartRunner.RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", "{bootmgr}", "path", @"\EFI\Microsoft\Boot\bootmgfw.efi"], cancellationToken).ConfigureAwait(false);
+            await DiskpartRunner.RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", "{bootmgr}", "locale", bootLocale], cancellationToken).ConfigureAwait(false);
+            await DiskpartRunner.RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", "{bootmgr}", "timeout", "0"], cancellationToken).ConfigureAwait(false);
 
-            string createLoaderOutput = await RunSystemToolAsync(
+            string createLoaderOutput = await DiskpartRunner.RunSystemToolAsync(
                 "bcdedit.exe",
                 ["/store", tempBcdPath, "/create", "/d", "Windows 11", "/application", "osloader"],
                 cancellationToken).ConfigureAwait(false);
@@ -1190,17 +1190,17 @@ public sealed partial class BaseImageBuilder
             }
 
             string loaderGuid = createLoaderOutput[openBrace..(closeBrace + 1)];
-            await RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", loaderGuid, "device", @"locate=\Windows\system32\winload.efi"], cancellationToken).ConfigureAwait(false);
-            await RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", loaderGuid, "osdevice", @"locate=\Windows"], cancellationToken).ConfigureAwait(false);
-            await RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", loaderGuid, "path", @"\Windows\system32\winload.efi"], cancellationToken).ConfigureAwait(false);
-            await RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", loaderGuid, "systemroot", @"\Windows"], cancellationToken).ConfigureAwait(false);
-            await RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", loaderGuid, "locale", bootLocale], cancellationToken).ConfigureAwait(false);
-            await RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", loaderGuid, "nx", "OptIn"], cancellationToken).ConfigureAwait(false);
-            await RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", loaderGuid, "detecthal", "Yes"], cancellationToken).ConfigureAwait(false);
-            await RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", loaderGuid, "recoveryenabled", "No"], cancellationToken).ConfigureAwait(false);
-            await RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", loaderGuid, "bootstatuspolicy", "IgnoreAllFailures"], cancellationToken).ConfigureAwait(false);
-            await RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", "{bootmgr}", "default", loaderGuid], cancellationToken).ConfigureAwait(false);
-            await RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/displayorder", loaderGuid, "/addlast"], cancellationToken).ConfigureAwait(false);
+            await DiskpartRunner.RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", loaderGuid, "device", @"locate=\Windows\system32\winload.efi"], cancellationToken).ConfigureAwait(false);
+            await DiskpartRunner.RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", loaderGuid, "osdevice", @"locate=\Windows"], cancellationToken).ConfigureAwait(false);
+            await DiskpartRunner.RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", loaderGuid, "path", @"\Windows\system32\winload.efi"], cancellationToken).ConfigureAwait(false);
+            await DiskpartRunner.RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", loaderGuid, "systemroot", @"\Windows"], cancellationToken).ConfigureAwait(false);
+            await DiskpartRunner.RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", loaderGuid, "locale", bootLocale], cancellationToken).ConfigureAwait(false);
+            await DiskpartRunner.RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", loaderGuid, "nx", "OptIn"], cancellationToken).ConfigureAwait(false);
+            await DiskpartRunner.RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", loaderGuid, "detecthal", "Yes"], cancellationToken).ConfigureAwait(false);
+            await DiskpartRunner.RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", loaderGuid, "recoveryenabled", "No"], cancellationToken).ConfigureAwait(false);
+            await DiskpartRunner.RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", loaderGuid, "bootstatuspolicy", "IgnoreAllFailures"], cancellationToken).ConfigureAwait(false);
+            await DiskpartRunner.RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/set", "{bootmgr}", "default", loaderGuid], cancellationToken).ConfigureAwait(false);
+            await DiskpartRunner.RunSystemToolAsync("bcdedit.exe", ["/store", tempBcdPath, "/displayorder", loaderGuid, "/addlast"], cancellationToken).ConfigureAwait(false);
 
             File.Copy(tempBcdPath, bcdPath, overwrite: true);
         }
@@ -1537,18 +1537,6 @@ public sealed partial class BaseImageBuilder
         await File.WriteAllTextAsync(setupCompletePath, setupCompleteContent, s_utf8NoBom, cancellationToken)
             .ConfigureAwait(false);
     }
-
-    private static Task<string> RunSystemToolAsync(
-        string toolFileName,
-        IReadOnlyList<string> arguments,
-        CancellationToken cancellationToken) =>
-        DiskpartRunner.RunSystemToolAsync(toolFileName, arguments, cancellationToken);
-
-    private static string TrimDiagnosticOutput(string stdOut, string stdErr) =>
-        DiskpartRunner.TrimDiagnosticOutput(stdOut, stdErr);
-
-    private static void TryKillProcessTree(Process process) =>
-        DiskpartRunner.TryKillProcessTree(process);
 
     private static void DetachAndDispose(SafeVirtualDiskHandle? handle)
     {

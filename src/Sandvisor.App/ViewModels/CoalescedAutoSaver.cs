@@ -83,10 +83,7 @@ internal sealed class CoalescedAutoSaver : IDisposable
                 return;
             }
 
-            if (context is not null)
-            {
-                _pendingContext = context;
-            }
+            _pendingContext = context;
 
             int delayMs = _getDebounceDelayMs();
             if (debounce && delayMs > 0)
@@ -275,6 +272,8 @@ internal sealed class CoalescedAutoSaver : IDisposable
             lock (_sync)
             {
                 _saveLoopRunning = false;
+                _resaveRequested = false;
+                _pendingContext = null;
             }
 
             _onError(ex);

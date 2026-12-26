@@ -1443,31 +1443,16 @@ internal sealed partial class SandboxRuntimeCoordinator
             HostEnvironmentService.EnforceCallerAuthorizedForSession(caller, session, IsEffectiveAdmin(caller));
         }
 
-        bool removed = false;
-        bool shouldReconcileWarmStandby = false;
-        await session.SessionLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            (removed, shouldReconcileWarmStandby) = await TeardownRunningSessionLockedCoreAsync(
-                session,
-                calledFromWatcher: calledFromWatcher,
-                collectDiagnosticsOnTeardown: true,
-                captureEmergencyVmrs: true,
-                vmAlreadyExited: false,
-                reconcileWarmStandby: reconcileWarmStandby,
-                sealMaintenanceTemplate: sealMaintenanceTemplate,
-                notifyBackgroundDiskMutation: false).ConfigureAwait(false);
-        }
-        finally
-        {
-            session.SessionLock.Release();
-            if (removed)
-            {
-                session.CancelExecLifetime();
-                session.WatcherCts.Dispose();
-                session.SessionLock.Dispose();
-            }
-        }
+        bool shouldReconcileWarmStandby = await TeardownRunningSessionLockedCoreAsync(
+            session,
+            calledFromWatcher: calledFromWatcher,
+            collectDiagnosticsOnTeardown: true,
+            captureEmergencyVmrs: true,
+            vmAlreadyExited: false,
+            reconcileWarmStandby: reconcileWarmStandby,
+            sealMaintenanceTemplate: sealMaintenanceTemplate,
+            notifyBackgroundDiskMutation: false,
+            lockWaitToken: cancellationToken).ConfigureAwait(false);
 
         if (shouldReconcileWarmStandby)
         {
@@ -1483,7 +1468,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         }
     }
 
-    private async Task<(bool Removed, bool ShouldReconcileWarmStandby)> TeardownRunningSessionLockedCoreAsync(
+    private async Task<bool> TeardownRunningSessionLockedCoreAsync(
         ActiveSandboxSession session,
         bool calledFromWatcher,
         bool collectDiagnosticsOnTeardown,
@@ -1491,160 +1476,177 @@ internal sealed partial class SandboxRuntimeCoordinator
         bool vmAlreadyExited,
         bool reconcileWarmStandby,
         bool sealMaintenanceTemplate,
-        bool notifyBackgroundDiskMutation)
+        bool notifyBackgroundDiskMutation,
+        CancellationToken lockWaitToken)
     {
-        if (!_runningSessions.TryRemove(session.SandboxId, out _))
-        {
-            return (false, false);
-        }
-
-        session.State = SandboxInstanceState.Draining;
-        session.CancelExecLifetime();
-        await StopWatcherBestEffortAsync(session, calledFromWatcher).ConfigureAwait(false);
-        await DisposeVirtualPlan9ServerBestEffortAsync(session).ConfigureAwait(false);
-        await SessionVpnManager.DisposeBridgeBestEffortAsync(session).ConfigureAwait(false);
-        await DisposeRdpTunnelBestEffortAsync(session).ConfigureAwait(false);
-
-        if (collectDiagnosticsOnTeardown
-            && session.RuntimeVmId != Guid.Empty
-            && session.AgentHealth == GuestAgentHealth.Healthy)
-        {
-            try
-            {
-                await TryCollectAndPersistGuestDiagnosticsAsync(
-                    session.SandboxId,
-                    session.RuntimeVmId,
-                    forcePersist: false,
-                    reason: "teardown",
-                    CancellationToken.None).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
-            {
-                LogShutdownCleanupError(_logger, session.SandboxId, ex);
-            }
-        }
-
-        string? forensicHoldDir = null;
-        string? emergencyVmrsPath = null;
-        if (captureEmergencyVmrs && session.IsForensicHoldActive && !session.IsTemplateMaintenance)
-        {
-            (forensicHoldDir, emergencyVmrsPath) = await TryCaptureEmergencyForensicVmrsBestEffortAsync(session)
-                .ConfigureAwait(false);
-        }
-
+        bool removed = false;
+        await session.SessionLock.WaitAsync(lockWaitToken).ConfigureAwait(false);
         try
         {
-            if (vmAlreadyExited)
+            if (!_runningSessions.TryRemove(session.SandboxId, out _))
+            {
+                return false;
+            }
+
+            removed = true;
+            session.State = SandboxInstanceState.Draining;
+            session.CancelExecLifetime();
+            await StopWatcherBestEffortAsync(session, calledFromWatcher).ConfigureAwait(false);
+            await DisposeVirtualPlan9ServerBestEffortAsync(session).ConfigureAwait(false);
+            await SessionVpnManager.DisposeBridgeBestEffortAsync(session).ConfigureAwait(false);
+            await DisposeRdpTunnelBestEffortAsync(session).ConfigureAwait(false);
+
+            if (collectDiagnosticsOnTeardown
+                && session.RuntimeVmId != Guid.Empty
+                && session.AgentHealth == GuestAgentHealth.Healthy)
             {
                 try
                 {
-                    if (!session.SystemHandle.IsClosed && !session.SystemHandle.IsInvalid)
+                    await TryCollectAndPersistGuestDiagnosticsAsync(
+                        session.SandboxId,
+                        session.RuntimeVmId,
+                        forcePersist: false,
+                        reason: "teardown",
+                        CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    LogShutdownCleanupError(_logger, session.SandboxId, ex);
+                }
+            }
+
+            string? forensicHoldDir = null;
+            string? emergencyVmrsPath = null;
+            if (captureEmergencyVmrs && session.IsForensicHoldActive && !session.IsTemplateMaintenance)
+            {
+                (forensicHoldDir, emergencyVmrsPath) = await TryCaptureEmergencyForensicVmrsBestEffortAsync(session)
+                    .ConfigureAwait(false);
+            }
+
+            try
+            {
+                if (vmAlreadyExited)
+                {
+                    try
                     {
-                        await _hcsComputeManager
-                            .TerminateVmAsync(session.SystemHandle, session.ComputeSystemId, CancellationToken.None)
-                            .ConfigureAwait(false);
+                        if (!session.SystemHandle.IsClosed && !session.SystemHandle.IsInvalid)
+                        {
+                            await _hcsComputeManager
+                                .TerminateVmAsync(session.SystemHandle, session.ComputeSystemId, CancellationToken.None)
+                                .ConfigureAwait(false);
+                        }
+                    }
+                    catch (HcsOperationException)
+                    {
+                        // VM already exited.
                     }
                 }
-                catch (HcsOperationException)
+                else
                 {
-                    // VM already exited.
+                    bool gracefulGuestShutdown = session.LifecycleMode != LifecycleMode.Ephemeral
+                        && session.AgentHealth == GuestAgentHealth.Healthy
+                        && !session.IsForensicHoldActive;
+                    await ShutdownOrTerminateVmAsync(
+                        session.SystemHandle,
+                        session.ComputeSystemId,
+                        session.RuntimeVmId,
+                        gracefulGuestShutdown: gracefulGuestShutdown).ConfigureAwait(false);
                 }
+            }
+            finally
+            {
+                ReleaseVmAdmission(session.SandboxId);
+                _guestControlClient.UnregisterVmSessionKey(session.RuntimeVmId);
+                session.SystemHandle.Dispose();
+
+                if (!string.IsNullOrWhiteSpace(session.GpuDriverDiffVhdxPath))
+                {
+                    HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, session.GpuDriverDiffVhdxPath, _logger);
+                }
+
+                if (session.NetworkEndpoint is not null)
+                {
+                    await DeleteEndpointBestEffortAsync(session.NetworkEndpoint.EndpointId).ConfigureAwait(false);
+                }
+            }
+
+            bool shouldReconcileWarmStandby = false;
+            if (session.LifecycleMode == LifecycleMode.Ephemeral)
+            {
+                if (session.IsForensicHoldActive)
+                {
+                    await CompleteForensicHoldTeardownBestEffortAsync(
+                        session,
+                        preserveEphemeralArtifacts: true,
+                        existingHoldDir: forensicHoldDir,
+                        emergencyVmrsPath: emergencyVmrsPath).ConfigureAwait(false);
+                }
+                else
+                {
+                    HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, session.VhdxPath);
+                    HostEnvironmentService.TryDeleteFileBestEffort(session.VmgsPath);
+                    InvokeTelemetryCleanupBestEffort(session.SandboxId);
+                }
+            }
+            else if (session.IsTemplateMaintenance)
+            {
+                bool blockedBySoftwareJob = !string.IsNullOrWhiteSpace(session.MaintenanceTemplateId)
+                    && _hasActiveSoftwareJobForTemplate?.Invoke(session.MaintenanceTemplateId) == true;
+                if (sealMaintenanceTemplate && !blockedBySoftwareJob)
+                {
+                    await SealMaintenanceTemplateBestEffortAsync(session).ConfigureAwait(false);
+                }
+
+                shouldReconcileWarmStandby = !blockedBySoftwareJob
+                    && reconcileWarmStandby
+                    && HostEnvironmentService.IsRunningElevated();
             }
             else
             {
-                bool gracefulGuestShutdown = session.LifecycleMode != LifecycleMode.Ephemeral
-                    && session.AgentHealth == GuestAgentHealth.Healthy
-                    && !session.IsForensicHoldActive;
-                await ShutdownOrTerminateVmAsync(
-                    session.SystemHandle,
-                    session.ComputeSystemId,
-                    session.RuntimeVmId,
-                    gracefulGuestShutdown: gracefulGuestShutdown).ConfigureAwait(false);
+                if (session.IsForensicHoldActive)
+                {
+                    await CompleteForensicHoldTeardownBestEffortAsync(
+                        session,
+                        preserveEphemeralArtifacts: false,
+                        existingHoldDir: forensicHoldDir,
+                        emergencyVmrsPath: emergencyVmrsPath).ConfigureAwait(false);
+                }
+                else
+                {
+                    InvokeTelemetrySandboxStoppedBestEffort(session.SandboxId);
+                }
+
+                await TryTouchSandboxLastUsedAsync(session.SandboxId).ConfigureAwait(false);
             }
+
+            if (!shouldReconcileWarmStandby
+                && reconcileWarmStandby
+                && HostEnvironmentService.IsRunningElevated()
+                && _warmStandbyPool.NeedsRecovery())
+            {
+                shouldReconcileWarmStandby = true;
+            }
+
+            session.State = SandboxInstanceState.Stopped;
+            if (notifyBackgroundDiskMutation)
+            {
+                _onBackgroundDiskMutation?.Invoke();
+            }
+
+            LogSandboxStopped(_logger, session.SandboxId, session.LifecycleMode);
+            RecordSandboxStoppedActivity(session);
+            return shouldReconcileWarmStandby;
         }
         finally
         {
-            ReleaseVmAdmission(session.SandboxId);
-            _guestControlClient.UnregisterVmSessionKey(session.RuntimeVmId);
-            session.SystemHandle.Dispose();
-
-            if (!string.IsNullOrWhiteSpace(session.GpuDriverDiffVhdxPath))
+            session.SessionLock.Release();
+            if (removed)
             {
-                HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, session.GpuDriverDiffVhdxPath, _logger);
-            }
-
-            if (session.NetworkEndpoint is not null)
-            {
-                await DeleteEndpointBestEffortAsync(session.NetworkEndpoint.EndpointId).ConfigureAwait(false);
+                session.CancelExecLifetime();
+                session.WatcherCts.Dispose();
+                session.SessionLock.Dispose();
             }
         }
-
-        bool shouldReconcileWarmStandby = false;
-        if (session.LifecycleMode == LifecycleMode.Ephemeral)
-        {
-            if (session.IsForensicHoldActive)
-            {
-                await CompleteForensicHoldTeardownBestEffortAsync(
-                    session,
-                    preserveEphemeralArtifacts: true,
-                    existingHoldDir: forensicHoldDir,
-                    emergencyVmrsPath: emergencyVmrsPath).ConfigureAwait(false);
-            }
-            else
-            {
-                HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, session.VhdxPath);
-                HostEnvironmentService.TryDeleteFileBestEffort(session.VmgsPath);
-                InvokeTelemetryCleanupBestEffort(session.SandboxId);
-            }
-        }
-        else if (session.IsTemplateMaintenance)
-        {
-            bool blockedBySoftwareJob = !string.IsNullOrWhiteSpace(session.MaintenanceTemplateId)
-                && _hasActiveSoftwareJobForTemplate?.Invoke(session.MaintenanceTemplateId) == true;
-            if (sealMaintenanceTemplate && !blockedBySoftwareJob)
-            {
-                await SealMaintenanceTemplateBestEffortAsync(session).ConfigureAwait(false);
-            }
-
-            shouldReconcileWarmStandby = !blockedBySoftwareJob
-                && reconcileWarmStandby
-                && HostEnvironmentService.IsRunningElevated();
-        }
-        else
-        {
-            if (session.IsForensicHoldActive)
-            {
-                await CompleteForensicHoldTeardownBestEffortAsync(
-                    session,
-                    preserveEphemeralArtifacts: false,
-                    existingHoldDir: forensicHoldDir,
-                    emergencyVmrsPath: emergencyVmrsPath).ConfigureAwait(false);
-            }
-            else
-            {
-                InvokeTelemetrySandboxStoppedBestEffort(session.SandboxId);
-            }
-
-            await TryTouchSandboxLastUsedAsync(session.SandboxId).ConfigureAwait(false);
-        }
-
-        if (!shouldReconcileWarmStandby
-            && reconcileWarmStandby
-            && HostEnvironmentService.IsRunningElevated()
-            && _warmStandbyPool.NeedsRecovery())
-        {
-            shouldReconcileWarmStandby = true;
-        }
-
-        session.State = SandboxInstanceState.Stopped;
-        if (notifyBackgroundDiskMutation)
-        {
-            _onBackgroundDiskMutation?.Invoke();
-        }
-
-        LogSandboxStopped(_logger, session.SandboxId, session.LifecycleMode);
-        RecordSandboxStoppedActivity(session);
-        return (true, shouldReconcileWarmStandby);
     }
 
     public async Task StopAllSessionsBestEffortAsync()

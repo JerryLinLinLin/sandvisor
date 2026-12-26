@@ -1229,7 +1229,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         string trimmedId = sandboxId.Trim();
         if (!ResourceIdValidator.IsValidId(trimmedId))
         {
-            return InvalidResourceIdResponse(requestId, trimmedId);
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedId);
         }
 
         bool isRunning = _runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? runningSession)
@@ -1240,21 +1240,21 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         {
             if (!IsAuthorizedForSession(caller, runningSession!))
             {
-                return ElevationRequiredResponse(requestId);
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
             }
         }
         else if (profile is not null)
         {
             if (!IsAuthorizedForSandbox(caller, profile.OwnerSid))
             {
-                return ElevationRequiredResponse(requestId);
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
             }
         }
         else if (TryGetDatabaseOwnerSid(trimmedId, out string? dbOwnerSid))
         {
             if (!IsAuthorizedForSandbox(caller, dbOwnerSid))
             {
-                return ElevationRequiredResponse(requestId);
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
             }
         }
 
@@ -1343,7 +1343,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         string trimmedId = sandboxId.Trim();
         if (!ResourceIdValidator.IsValidId(trimmedId))
         {
-            return InvalidResourceIdResponse(requestId, trimmedId);
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedId);
         }
 
         bool isRunning = _runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? runningSession)
@@ -1354,21 +1354,21 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         {
             if (!IsAuthorizedForSession(caller, runningSession!))
             {
-                return ElevationRequiredResponse(requestId);
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
             }
         }
         else if (profile is not null)
         {
             if (!IsAuthorizedForSandbox(caller, profile.OwnerSid))
             {
-                return ElevationRequiredResponse(requestId);
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
             }
         }
         else if (TryGetDatabaseOwnerSid(trimmedId, out string? dbOwnerSid))
         {
             if (!IsAuthorizedForSandbox(caller, dbOwnerSid))
             {
-                return ElevationRequiredResponse(requestId);
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
             }
         }
 
@@ -1553,7 +1553,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         string trimmedId = queryRequest.SandboxId.Trim();
         if (!ResourceIdValidator.IsValidId(trimmedId))
         {
-            return InvalidResourceIdResponse(requestId, trimmedId);
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedId);
         }
 
         bool isRunning = _runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? runningSession)
@@ -1564,21 +1564,21 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         {
             if (!IsAuthorizedForSession(caller, runningSession!))
             {
-                return ElevationRequiredResponse(requestId);
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
             }
         }
         else if (profile is not null)
         {
             if (!IsAuthorizedForSandbox(caller, profile.OwnerSid))
             {
-                return ElevationRequiredResponse(requestId);
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
             }
         }
         else if (TryGetDatabaseOwnerSid(trimmedId, out string? dbOwnerSid))
         {
             if (!IsAuthorizedForSandbox(caller, dbOwnerSid))
             {
-                return ElevationRequiredResponse(requestId);
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
             }
         }
 
@@ -2148,63 +2148,6 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             preOpenGuard: null,
             db => db.OwnerSid,
             out ownerSid);
-    }
-
-    private static IpcResponse ElevationRequiredResponse(string requestId)
-    {
-        return new IpcResponse(
-            RequestId: requestId,
-            Success: false,
-            ErrorMessage: SandvisorLocalizer.Get("ServiceErr.ElevationRequired"),
-            ErrorCode: IpcErrorCodes.ElevationRequired);
-    }
-
-    private static IpcResponse InvalidResourceIdResponse(string requestId, string id)
-    {
-        return new IpcResponse(
-            RequestId: requestId,
-            Success: false,
-            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.InvalidResourceId", id),
-            ErrorCode: IpcErrorCodes.AccessDenied);
-    }
-
-    private static SandboxProfile? FindSandbox(SandvisorStateDocument state, string sandboxId)
-    {
-        for (int i = 0; i < state.Sandboxes.Count; i++)
-        {
-            if (string.Equals(state.Sandboxes[i].Id, sandboxId, StringComparison.OrdinalIgnoreCase))
-            {
-                return state.Sandboxes[i];
-            }
-        }
-
-        return null;
-    }
-
-    private static SoftwareTemplateRecord? FindTemplate(SandvisorStateDocument state, string templateId)
-    {
-        for (int i = 0; i < state.Templates.Count; i++)
-        {
-            if (string.Equals(state.Templates[i].Id, templateId, StringComparison.OrdinalIgnoreCase))
-            {
-                return state.Templates[i];
-            }
-        }
-
-        return null;
-    }
-
-    private static BaseImageRecord? FindBaseImage(SandvisorStateDocument state, string baseImageId)
-    {
-        for (int i = 0; i < state.BaseImages.Count; i++)
-        {
-            if (string.Equals(state.BaseImages[i].Id, baseImageId, StringComparison.OrdinalIgnoreCase))
-            {
-                return state.BaseImages[i];
-            }
-        }
-
-        return null;
     }
 
     [LoggerMessage(

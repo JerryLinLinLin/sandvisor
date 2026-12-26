@@ -49,7 +49,7 @@ public sealed class CliIntegrationTests : IAsyncDisposable
 
         for (int i = _junctionsToCleanup.Count - 1; i >= 0; i--)
         {
-            TryDeleteJunction(_junctionsToCleanup[i]);
+            TestFsHelpers.TryDeleteJunction(_junctionsToCleanup[i]);
         }
 
         try
@@ -1276,7 +1276,7 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         string junctionParent = Path.Combine(_tempRoot, "junction-parent");
         Directory.CreateDirectory(junctionParent);
         string junctionSkillDir = Path.Combine(junctionParent, "sandvisor");
-        CreateNtfsJunction(junctionSkillDir, outsideSecretDir);
+        TestFsHelpers.CreateNtfsJunction(junctionSkillDir, outsideSecretDir);
         _junctionsToCleanup.Add(junctionSkillDir);
 
         (int juncExit, _, string juncErr) = await InvokeCliAsync(
@@ -1292,7 +1292,7 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         Assert.Equal(0, (await InvokeCliAsync(["skill", "install", "--dir", subJuncParent], (o, e) => MakeEnv(o, e))).ExitCode);
         string subJuncRefs = Path.Combine(subJuncParent, "sandvisor", "references");
         Directory.Delete(subJuncRefs, recursive: true);
-        CreateNtfsJunction(subJuncRefs, outsideSecretDir);
+        TestFsHelpers.CreateNtfsJunction(subJuncRefs, outsideSecretDir);
         _junctionsToCleanup.Add(subJuncRefs);
 
         (int subJuncExit, _, string subJuncErr) = await InvokeCliAsync(
@@ -1780,12 +1780,6 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         listener.Start();
         return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
-
-    private static void CreateNtfsJunction(string junctionPath, string targetDirectory) =>
-        TestFsHelpers.CreateNtfsJunction(junctionPath, targetDirectory);
-
-    private static void TryDeleteJunction(string junctionPath) =>
-        TestFsHelpers.TryDeleteJunction(junctionPath);
 
     private static async Task<RealCliServiceFixture> CreateRealServiceFixtureAsync(
         string dataRoot,

@@ -103,12 +103,12 @@ internal sealed partial class SandboxStorageCoordinator
         string trimmedBaseImageId = baseImageId.Trim();
         if (!ResourceIdValidator.IsValidId(trimmedBaseImageId))
         {
-            return InvalidResourceIdResponse(requestId, trimmedBaseImageId);
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedBaseImageId);
         }
 
         if (!ResourceNameValidator.TryNormalize(rawName, out string normalizedName))
         {
-            return InvalidResourceNameResponse(requestId);
+            return ServiceRequestHelpers.InvalidResourceNameResponse(requestId);
         }
 
         BaseImageRecord? existing = await _configStore
@@ -197,12 +197,12 @@ internal sealed partial class SandboxStorageCoordinator
         string trimmedTemplateId = templateId.Trim();
         if (!ResourceIdValidator.IsValidId(trimmedTemplateId))
         {
-            return InvalidResourceIdResponse(requestId, trimmedTemplateId);
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedTemplateId);
         }
 
         if (!ResourceNameValidator.TryNormalize(rawName, out string normalizedName))
         {
-            return InvalidResourceNameResponse(requestId);
+            return ServiceRequestHelpers.InvalidResourceNameResponse(requestId);
         }
 
         string maintenanceSandboxId = SandboxRuntimeCoordinator.GetMaintenanceSandboxId(trimmedTemplateId);
@@ -214,7 +214,7 @@ internal sealed partial class SandboxStorageCoordinator
             .ConfigureAwait(false);
 
         SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-        SoftwareTemplateRecord? existing = FindTemplate(state, trimmedTemplateId);
+        SoftwareTemplateRecord? existing = ServiceRequestHelpers.FindTemplate(state, trimmedTemplateId);
         if (existing is null)
         {
             return new IpcResponse(
@@ -311,12 +311,12 @@ internal sealed partial class SandboxStorageCoordinator
         string trimmedSandboxId = sandboxId.Trim();
         if (!ResourceIdValidator.IsValidId(trimmedSandboxId) || IsReservedMaintenanceId(trimmedSandboxId))
         {
-            return InvalidResourceIdResponse(requestId, trimmedSandboxId);
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedSandboxId);
         }
 
         if (!ResourceNameValidator.TryNormalize(rawName, out string normalizedName))
         {
-            return InvalidResourceNameResponse(requestId);
+            return ServiceRequestHelpers.InvalidResourceNameResponse(requestId);
         }
 
         using IDisposable sandboxLock = await _runtime
@@ -324,13 +324,13 @@ internal sealed partial class SandboxStorageCoordinator
             .ConfigureAwait(false);
         {
             SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-            SandboxProfile? existing = FindSandbox(state, trimmedSandboxId);
+            SandboxProfile? existing = ServiceRequestHelpers.FindSandbox(state, trimmedSandboxId);
             bool isRunning = _runtime.TryGetRunningSession(trimmedSandboxId, out ActiveSandboxSession? runningSession)
                 && runningSession is not null;
 
             if (isRunning && runningSession!.IsTemplateMaintenance)
             {
-                return InvalidResourceIdResponse(requestId, trimmedSandboxId);
+                return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedSandboxId);
             }
 
             if (existing is null && !isRunning)
@@ -344,12 +344,12 @@ internal sealed partial class SandboxStorageCoordinator
 
             if (isRunning && !IsAuthorizedForSession(caller, runningSession!))
             {
-                return ElevationRequiredResponse(requestId);
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
             }
 
             if (existing is not null && !IsAuthorizedForSandbox(caller, existing.OwnerSid))
             {
-                return ElevationRequiredResponse(requestId);
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
             }
 
             if (existing is not null && GuestEnvironmentCompatibility.IsSandboxOutdated(state, existing))
@@ -455,7 +455,7 @@ internal sealed partial class SandboxStorageCoordinator
         string trimmedBaseImageId = baseImageId.Trim();
         if (!ResourceIdValidator.IsValidId(trimmedBaseImageId))
         {
-            return InvalidResourceIdResponse(requestId, trimmedBaseImageId);
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedBaseImageId);
         }
 
         using IDisposable? deletionGuard = _templateProvisioningService.TryAcquireBaseImageDeletionGuard(trimmedBaseImageId);
@@ -475,7 +475,7 @@ internal sealed partial class SandboxStorageCoordinator
         }
 
         SandvisorStateDocument initialState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-        BaseImageRecord? initialBaseImage = FindBaseImage(initialState, trimmedBaseImageId);
+        BaseImageRecord? initialBaseImage = ServiceRequestHelpers.FindBaseImage(initialState, trimmedBaseImageId);
         if (initialBaseImage is null)
         {
             return new IpcResponse(
@@ -555,7 +555,7 @@ internal sealed partial class SandboxStorageCoordinator
             .ConfigureAwait(false);
         {
             SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-            BaseImageRecord? baseImage = FindBaseImage(state, trimmedBaseImageId);
+            BaseImageRecord? baseImage = ServiceRequestHelpers.FindBaseImage(state, trimmedBaseImageId);
             if (baseImage is null)
             {
                 return new IpcResponse(
@@ -655,7 +655,7 @@ internal sealed partial class SandboxStorageCoordinator
         string trimmedSourceId = sourceTemplateId.Trim();
         if (!ResourceIdValidator.IsValidId(trimmedSourceId))
         {
-            return InvalidResourceIdResponse(requestId, trimmedSourceId);
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedSourceId);
         }
 
         string? normalizedRequestedName = null;
@@ -663,7 +663,7 @@ internal sealed partial class SandboxStorageCoordinator
         {
             if (!ResourceNameValidator.TryNormalize(requestedName, out string validatedName))
             {
-                return InvalidResourceNameResponse(requestId);
+                return ServiceRequestHelpers.InvalidResourceNameResponse(requestId);
             }
 
             normalizedRequestedName = validatedName;
@@ -674,7 +674,7 @@ internal sealed partial class SandboxStorageCoordinator
             .ConfigureAwait(false);
         {
             SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-            SoftwareTemplateRecord? sourceTemplate = FindTemplate(state, trimmedSourceId);
+            SoftwareTemplateRecord? sourceTemplate = ServiceRequestHelpers.FindTemplate(state, trimmedSourceId);
 
             if (sourceTemplate is null)
             {
@@ -821,7 +821,7 @@ internal sealed partial class SandboxStorageCoordinator
         string trimmedTemplateId = templateId.Trim();
         if (!ResourceIdValidator.IsValidId(trimmedTemplateId))
         {
-            return InvalidResourceIdResponse(requestId, trimmedTemplateId);
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedTemplateId);
         }
 
         string maintenanceSandboxId = SandboxRuntimeCoordinator.GetMaintenanceSandboxId(trimmedTemplateId);
@@ -834,7 +834,7 @@ internal sealed partial class SandboxStorageCoordinator
         {
             {
                 SandvisorStateDocument currentState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-                SoftwareTemplateRecord? template = FindTemplate(currentState, trimmedTemplateId);
+                SoftwareTemplateRecord? template = ServiceRequestHelpers.FindTemplate(currentState, trimmedTemplateId);
 
                 if (template is null)
                 {
@@ -901,7 +901,7 @@ internal sealed partial class SandboxStorageCoordinator
 
                 SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
                 SoftwareTemplateRecord? currentDefault = !string.IsNullOrWhiteSpace(state.Settings.DefaultTemplateId)
-                    ? FindTemplate(state, state.Settings.DefaultTemplateId)
+                    ? ServiceRequestHelpers.FindTemplate(state, state.Settings.DefaultTemplateId)
                     : null;
                 if (currentDefault is null || GuestEnvironmentCompatibility.IsTemplateOutdated(state, currentDefault))
                 {
@@ -955,7 +955,7 @@ internal sealed partial class SandboxStorageCoordinator
         string trimmedTemplateId = templateId.Trim();
         if (!ResourceIdValidator.IsValidId(trimmedTemplateId))
         {
-            return InvalidResourceIdResponse(requestId, trimmedTemplateId);
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedTemplateId);
         }
 
         string maintenanceSandboxId = SandboxRuntimeCoordinator.GetMaintenanceSandboxId(trimmedTemplateId);
@@ -968,7 +968,7 @@ internal sealed partial class SandboxStorageCoordinator
         {
             {
                 SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-                SoftwareTemplateRecord? template = FindTemplate(state, trimmedTemplateId);
+                SoftwareTemplateRecord? template = ServiceRequestHelpers.FindTemplate(state, trimmedTemplateId);
                 if (template is null)
                 {
                     return new IpcResponse(
@@ -1005,7 +1005,7 @@ internal sealed partial class SandboxStorageCoordinator
                         .ConfigureAwait(false);
                     {
                         state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-                        template = FindTemplate(state, trimmedTemplateId);
+                        template = ServiceRequestHelpers.FindTemplate(state, trimmedTemplateId);
                         if (template is null)
                         {
                             return new IpcResponse(
@@ -1137,7 +1137,7 @@ internal sealed partial class SandboxStorageCoordinator
 
         if (!ResourceNameValidator.TryNormalize(incomingProfile.Name, out string normalizedIncomingName))
         {
-            return InvalidResourceNameResponse(requestId);
+            return ServiceRequestHelpers.InvalidResourceNameResponse(requestId);
         }
 
         string sandboxId = string.IsNullOrWhiteSpace(incomingProfile.Id)
@@ -1146,13 +1146,13 @@ internal sealed partial class SandboxStorageCoordinator
 
         if (!ResourceIdValidator.IsValidId(sandboxId) || IsReservedMaintenanceId(sandboxId))
         {
-            return InvalidResourceIdResponse(requestId, sandboxId);
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, sandboxId);
         }
 
         if (!string.IsNullOrWhiteSpace(incomingProfile.TemplateId)
             && !ResourceIdValidator.IsValidId(incomingProfile.TemplateId.Trim()))
         {
-            return InvalidResourceIdResponse(requestId, incomingProfile.TemplateId.Trim());
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, incomingProfile.TemplateId.Trim());
         }
 
         if (incomingProfile.Network is not null
@@ -1352,7 +1352,7 @@ internal sealed partial class SandboxStorageCoordinator
                 .ConfigureAwait(false);
             {
                 SandvisorStateDocument currentState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-                if (FindSandbox(currentState, sandboxId) is null
+                if (ServiceRequestHelpers.FindSandbox(currentState, sandboxId) is null
                     && _runtime.TryGetRunningSession(sandboxId, out ActiveSandboxSession? liveEphemeral)
                     && liveEphemeral is not null
                     && !liveEphemeral.IsTemplateMaintenance
@@ -1360,7 +1360,7 @@ internal sealed partial class SandboxStorageCoordinator
                 {
                     if (!IsAuthorizedForSession(caller, liveEphemeral))
                     {
-                        return ElevationRequiredResponse(requestId);
+                        return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
                     }
 
                     return await _runtime.HandleLiveUpdateTransientSandboxLockedAsync(
@@ -1377,15 +1377,15 @@ internal sealed partial class SandboxStorageCoordinator
 
         if (IsReservedEphemeralId(sandboxId))
         {
-            return InvalidResourceIdResponse(requestId, sandboxId);
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, sandboxId);
         }
 
         // Maintain global lock order: templateLock BEFORE sandboxLock.
         for (int attempt = 0; attempt < 3; attempt++)
         {
             SandvisorStateDocument peekState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-            SandboxProfile? peekExisting = FindSandbox(peekState, sandboxId);
-            SoftwareTemplateRecord? peekTemplate = ResolveTemplate(peekState, incomingProfile.TemplateId, caller.Sid);
+            SandboxProfile? peekExisting = ServiceRequestHelpers.FindSandbox(peekState, sandboxId);
+            SoftwareTemplateRecord? peekTemplate = ServiceRequestHelpers.ResolveTemplate(peekState, incomingProfile.TemplateId, caller.Sid);
             string? lockedTemplateId = peekTemplate?.Id ?? peekExisting?.TemplateId;
 
             using IDisposable? templateLock = lockedTemplateId is not null
@@ -1397,18 +1397,18 @@ internal sealed partial class SandboxStorageCoordinator
             {
                 {
                     SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-                    SandboxProfile? existing = FindSandbox(state, sandboxId);
+                    SandboxProfile? existing = ServiceRequestHelpers.FindSandbox(state, sandboxId);
                     bool isRunning = _runtime.TryGetRunningSession(sandboxId, out ActiveSandboxSession? runningSession)
                         && runningSession is not null;
 
                     if (isRunning && !IsAuthorizedForSession(caller, runningSession!))
                     {
-                        return ElevationRequiredResponse(requestId);
+                        return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
                     }
 
                     if (existing is not null && !IsAuthorizedForSandbox(caller, existing.OwnerSid))
                     {
-                        return ElevationRequiredResponse(requestId);
+                        return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
                     }
 
                     if (existing is null
@@ -1458,7 +1458,7 @@ internal sealed partial class SandboxStorageCoordinator
                         }
                     }
 
-                    SoftwareTemplateRecord? template = ResolveTemplate(state, incomingProfile.TemplateId, caller.Sid);
+                    SoftwareTemplateRecord? template = ServiceRequestHelpers.ResolveTemplate(state, incomingProfile.TemplateId, caller.Sid);
                     if (template is null)
                     {
                         bool hasExplicitTemplate = !string.IsNullOrWhiteSpace(incomingProfile.TemplateId);
@@ -1765,7 +1765,7 @@ internal sealed partial class SandboxStorageCoordinator
         string trimmedId = sandboxId.Trim();
         if (!ResourceIdValidator.IsValidId(trimmedId))
         {
-            return InvalidResourceIdResponse(requestId, trimmedId);
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedId);
         }
 
         using IDisposable sandboxLock = await _runtime
@@ -1778,12 +1778,12 @@ internal sealed partial class SandboxStorageCoordinator
 
             if (wasRunning && !IsAuthorizedForSession(caller, runningSession!))
             {
-                return ElevationRequiredResponse(requestId);
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
             }
 
             if (profile is not null && !IsAuthorizedForSandbox(caller, profile.OwnerSid))
             {
-                return ElevationRequiredResponse(requestId);
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
             }
 
             if (wasRunning)
@@ -1828,7 +1828,7 @@ internal sealed partial class SandboxStorageCoordinator
         string trimmedId = sandboxId.Trim();
         if (!ResourceIdValidator.IsValidId(trimmedId))
         {
-            return InvalidResourceIdResponse(requestId, trimmedId);
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedId);
         }
 
         string? normalizedSnapshotName = null;
@@ -1836,7 +1836,7 @@ internal sealed partial class SandboxStorageCoordinator
         {
             if (!ResourceNameValidator.TryNormalize(snapshotName, out string validatedSnapshotName))
             {
-                return InvalidResourceNameResponse(requestId);
+                return ServiceRequestHelpers.InvalidResourceNameResponse(requestId);
             }
 
             normalizedSnapshotName = validatedSnapshotName;
@@ -1851,7 +1851,7 @@ internal sealed partial class SandboxStorageCoordinator
             {
                 if (!IsAuthorizedForSession(caller, runningSession))
                 {
-                    return ElevationRequiredResponse(requestId);
+                    return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
                 }
 
                 return new IpcResponse(
@@ -1862,7 +1862,7 @@ internal sealed partial class SandboxStorageCoordinator
             }
 
             SandvisorStateDocument currentState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-            SandboxProfile? profile = FindSandbox(currentState, trimmedId);
+            SandboxProfile? profile = ServiceRequestHelpers.FindSandbox(currentState, trimmedId);
             if (profile is null)
             {
                 return new IpcResponse(
@@ -1874,7 +1874,7 @@ internal sealed partial class SandboxStorageCoordinator
 
             if (!IsAuthorizedForSandbox(caller, profile.OwnerSid))
             {
-                return ElevationRequiredResponse(requestId);
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
             }
 
             if (GuestEnvironmentCompatibility.IsSandboxOutdated(currentState, profile))
@@ -2026,12 +2026,12 @@ internal sealed partial class SandboxStorageCoordinator
         string trimmedSnapshotId = snapshotId.Trim();
         if (!ResourceIdValidator.IsValidId(trimmedSandboxId))
         {
-            return InvalidResourceIdResponse(requestId, trimmedSandboxId);
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedSandboxId);
         }
 
         if (!ResourceIdValidator.IsValidId(trimmedSnapshotId))
         {
-            return InvalidResourceIdResponse(requestId, trimmedSnapshotId);
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedSnapshotId);
         }
 
         using IDisposable sandboxLock = await _runtime
@@ -2043,7 +2043,7 @@ internal sealed partial class SandboxStorageCoordinator
             {
                 if (!IsAuthorizedForSession(caller, runningSession))
                 {
-                    return ElevationRequiredResponse(requestId);
+                    return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
                 }
 
                 return new IpcResponse(
@@ -2054,7 +2054,7 @@ internal sealed partial class SandboxStorageCoordinator
             }
 
             SandvisorStateDocument currentState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-            SandboxProfile? profile = FindSandbox(currentState, trimmedSandboxId);
+            SandboxProfile? profile = ServiceRequestHelpers.FindSandbox(currentState, trimmedSandboxId);
             if (profile is null)
             {
                 return new IpcResponse(
@@ -2066,7 +2066,7 @@ internal sealed partial class SandboxStorageCoordinator
 
             if (!IsAuthorizedForSandbox(caller, profile.OwnerSid))
             {
-                return ElevationRequiredResponse(requestId);
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
             }
 
             if (GuestEnvironmentCompatibility.IsSandboxOutdated(currentState, profile))
@@ -2160,12 +2160,12 @@ internal sealed partial class SandboxStorageCoordinator
         string trimmedSnapshotId = snapshotId.Trim();
         if (!ResourceIdValidator.IsValidId(trimmedSandboxId))
         {
-            return InvalidResourceIdResponse(requestId, trimmedSandboxId);
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedSandboxId);
         }
 
         if (!ResourceIdValidator.IsValidId(trimmedSnapshotId))
         {
-            return InvalidResourceIdResponse(requestId, trimmedSnapshotId);
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedSnapshotId);
         }
 
         using IDisposable sandboxLock = await _runtime
@@ -2177,7 +2177,7 @@ internal sealed partial class SandboxStorageCoordinator
             {
                 if (!IsAuthorizedForSession(caller, runningSession))
                 {
-                    return ElevationRequiredResponse(requestId);
+                    return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
                 }
 
                 return new IpcResponse(
@@ -2188,7 +2188,7 @@ internal sealed partial class SandboxStorageCoordinator
             }
 
             SandvisorStateDocument currentState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-            SandboxProfile? profile = FindSandbox(currentState, trimmedSandboxId);
+            SandboxProfile? profile = ServiceRequestHelpers.FindSandbox(currentState, trimmedSandboxId);
             if (profile is null)
             {
                 return new IpcResponse(
@@ -2200,7 +2200,7 @@ internal sealed partial class SandboxStorageCoordinator
 
             if (!IsAuthorizedForSandbox(caller, profile.OwnerSid))
             {
-                return ElevationRequiredResponse(requestId);
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
             }
 
             if (GuestEnvironmentCompatibility.IsSandboxOutdated(currentState, profile))
@@ -2339,7 +2339,7 @@ internal sealed partial class SandboxStorageCoordinator
         string trimmedId = sandboxId.Trim();
         if (!ResourceIdValidator.IsValidId(trimmedId))
         {
-            return InvalidResourceIdResponse(requestId, trimmedId);
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedId);
         }
 
         using IDisposable sandboxLock = await _runtime
@@ -2351,7 +2351,7 @@ internal sealed partial class SandboxStorageCoordinator
             {
                 if (!IsAuthorizedForSession(caller, runningSession))
                 {
-                    return ElevationRequiredResponse(requestId);
+                    return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
                 }
 
                 return new IpcResponse(
@@ -2362,7 +2362,7 @@ internal sealed partial class SandboxStorageCoordinator
             }
 
             SandvisorStateDocument currentState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-            SandboxProfile? profile = FindSandbox(currentState, trimmedId);
+            SandboxProfile? profile = ServiceRequestHelpers.FindSandbox(currentState, trimmedId);
             if (profile is null)
             {
                 return new IpcResponse(
@@ -2374,7 +2374,7 @@ internal sealed partial class SandboxStorageCoordinator
 
             if (!IsAuthorizedForSandbox(caller, profile.OwnerSid))
             {
-                return ElevationRequiredResponse(requestId);
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
             }
 
             if (GuestEnvironmentCompatibility.IsSandboxOutdated(currentState, profile))
@@ -2546,12 +2546,6 @@ internal sealed partial class SandboxStorageCoordinator
         return -1;
     }
 
-    private static BaseImageRecord? FindBaseImage(SandvisorStateDocument state, string baseImageId) =>
-        ServiceRequestHelpers.FindBaseImage(state, baseImageId);
-
-    private static SoftwareTemplateRecord? FindTemplate(SandvisorStateDocument state, string templateId) =>
-        ServiceRequestHelpers.FindTemplate(state, templateId);
-
     private async Task DeleteStoppedSandboxResourcesAsync(
         SandboxProfile profile,
         bool waitForExclusiveAccess,
@@ -2636,15 +2630,6 @@ internal sealed partial class SandboxStorageCoordinator
             && ResourceIdValidator.IsPathWithinDirectory(path, _configStore.DataRootPath);
     }
 
-    private static IpcResponse InvalidResourceNameResponse(string requestId) =>
-        ServiceRequestHelpers.InvalidResourceNameResponse(requestId);
-
-    private static IpcResponse ElevationRequiredResponse(string requestId) =>
-        ServiceRequestHelpers.ElevationRequiredResponse(requestId);
-
-    private static IpcResponse InvalidResourceIdResponse(string requestId, string id) =>
-        ServiceRequestHelpers.InvalidResourceIdResponse(requestId, id);
-
     private List<string> CollectRunningDependentNames(
         IReadOnlyList<SoftwareTemplateRecord> dependentTemplates,
         IReadOnlyList<SandboxProfile> dependentSandboxes)
@@ -2687,15 +2672,6 @@ internal sealed partial class SandboxStorageCoordinator
 
         return runningNames;
     }
-
-    private static SoftwareTemplateRecord? ResolveTemplate(
-        SandvisorStateDocument state,
-        string? requestedTemplateId,
-        string? callerSid = null) =>
-        ServiceRequestHelpers.ResolveTemplate(state, requestedTemplateId, callerSid);
-
-    private static SandboxProfile? FindSandbox(SandvisorStateDocument state, string sandboxId) =>
-        ServiceRequestHelpers.FindSandbox(state, sandboxId);
 
     [LoggerMessage(
         EventId = 2202,

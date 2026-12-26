@@ -603,9 +603,13 @@ public sealed partial class MainViewModel
         bool IsStandbyDotWarn,
         bool IsStandbyDotOff,
         bool IsTopBarStatusIconOnly,
+        bool IsTopBarStatusUpdateReadyIcon,
         bool IsTopBarStatusBusyPill,
         bool IsTopBarStatusWarnPill,
         bool IsTopBarStatusOfflinePill,
+        bool IsTopBarStatusIconDotBlue,
+        bool IsTopBarStatusIconDotOn,
+        bool IsTopBarStatusIconDotOff,
         string StandbyStatusText,
         string StandbyTooltipText,
         string StatusPopoverQuickLaunchValue,
@@ -628,7 +632,8 @@ public sealed partial class MainViewModel
         string Language,
         UpdateStateSnapshot UpdateState,
         bool HasTierBImpact,
-        int RunningSandboxCount);
+        bool CanDownloadUpdateFromUi,
+        bool HasPopoverReadyRunningTip);
 
     private SidebarStatusSnapshot? _lastSidebarStatusSnapshot;
     private UpdateStatusSnapshot? _lastUpdateStatusSnapshot;
@@ -663,9 +668,13 @@ public sealed partial class MainViewModel
         IsStandbyDotWarn: IsStandbyDotWarn,
         IsStandbyDotOff: IsStandbyDotOff,
         IsTopBarStatusIconOnly: IsTopBarStatusIconOnly,
+        IsTopBarStatusUpdateReadyIcon: IsTopBarStatusUpdateReadyIcon,
         IsTopBarStatusBusyPill: IsTopBarStatusBusyPill,
         IsTopBarStatusWarnPill: IsTopBarStatusWarnPill,
         IsTopBarStatusOfflinePill: IsTopBarStatusOfflinePill,
+        IsTopBarStatusIconDotBlue: IsTopBarStatusIconDotBlue,
+        IsTopBarStatusIconDotOn: IsTopBarStatusIconDotOn,
+        IsTopBarStatusIconDotOff: IsTopBarStatusIconDotOff,
         StandbyStatusText: StandbyStatusText,
         StandbyTooltipText: StandbyTooltipText,
         StatusPopoverQuickLaunchValue: StatusPopoverQuickLaunchValue,
@@ -733,9 +742,13 @@ public sealed partial class MainViewModel
             NotifyIfChanged(prev.IsStandbyDotWarn, nextSidebar.IsStandbyDotWarn, nameof(IsStandbyDotWarn));
             NotifyIfChanged(prev.IsStandbyDotOff, nextSidebar.IsStandbyDotOff, nameof(IsStandbyDotOff));
             NotifyIfChanged(prev.IsTopBarStatusIconOnly, nextSidebar.IsTopBarStatusIconOnly, nameof(IsTopBarStatusIconOnly));
+            NotifyIfChanged(prev.IsTopBarStatusUpdateReadyIcon, nextSidebar.IsTopBarStatusUpdateReadyIcon, nameof(IsTopBarStatusUpdateReadyIcon));
             NotifyIfChanged(prev.IsTopBarStatusBusyPill, nextSidebar.IsTopBarStatusBusyPill, nameof(IsTopBarStatusBusyPill));
             NotifyIfChanged(prev.IsTopBarStatusWarnPill, nextSidebar.IsTopBarStatusWarnPill, nameof(IsTopBarStatusWarnPill));
             NotifyIfChanged(prev.IsTopBarStatusOfflinePill, nextSidebar.IsTopBarStatusOfflinePill, nameof(IsTopBarStatusOfflinePill));
+            NotifyIfChanged(prev.IsTopBarStatusIconDotBlue, nextSidebar.IsTopBarStatusIconDotBlue, nameof(IsTopBarStatusIconDotBlue));
+            NotifyIfChanged(prev.IsTopBarStatusIconDotOn, nextSidebar.IsTopBarStatusIconDotOn, nameof(IsTopBarStatusIconDotOn));
+            NotifyIfChanged(prev.IsTopBarStatusIconDotOff, nextSidebar.IsTopBarStatusIconDotOff, nameof(IsTopBarStatusIconDotOff));
             NotifyIfChanged(prev.StandbyStatusText, nextSidebar.StandbyStatusText, nameof(StandbyStatusText));
             NotifyIfChanged(prev.StandbyTooltipText, nextSidebar.StandbyTooltipText, nameof(StandbyTooltipText));
             NotifyIfChanged(prev.StatusPopoverQuickLaunchValue, nextSidebar.StatusPopoverQuickLaunchValue, nameof(StatusPopoverQuickLaunchValue));
@@ -759,7 +772,8 @@ public sealed partial class MainViewModel
             SandvisorLocalizer.EffectiveLanguage,
             _updateState,
             HasUpdateTierBImpact,
-            CountRunningUserSandboxes());
+            CanDownloadUpdateFromUi,
+            HasPopoverReadyRunningTip);
         if (forceNotify || _lastUpdateStatusSnapshot is null || nextUpdate != _lastUpdateStatusSnapshot)
         {
             _lastUpdateStatusSnapshot = nextUpdate;

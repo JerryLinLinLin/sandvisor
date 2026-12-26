@@ -426,17 +426,6 @@ public sealed partial class KernelTelemetryCollector
         return new string(pathBuffer, 0, (int)size);
     }
 
-    private static unsafe string ReadNullTerminatedChars(char* buffer, int maxChars)
-    {
-        int length = 0;
-        while (length < maxChars && buffer[length] != '\0')
-        {
-            length++;
-        }
-
-        return length > 0 ? new string(buffer, 0, length) : string.Empty;
-    }
-
     private static string? FormatRegistryValueData(uint valueType, ReadOnlySpan<byte> data)
     {
         if (data.IsEmpty)

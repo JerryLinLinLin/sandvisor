@@ -134,9 +134,6 @@ internal static class CliArgumentParser
         "--window-title", "--automation-id", "--lease-ttl",
     };
 
-    internal static bool IsValueExpectingCommandOption(string token) =>
-        s_valueExpectingCommandOptions.Contains(token);
-
     internal static HashSet<string> BuildValueExpectingOptionSet(ReadOnlySpan<CliOptionSpec> specs)
     {
         var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

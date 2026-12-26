@@ -479,7 +479,7 @@ internal sealed class DevicePathNormalizer
         return mountPointPath.Trim().Trim('"').Replace('/', '\\').TrimEnd('\\');
     }
 
-    private static unsafe string ReadNullTerminatedChars(char* buffer, int maxChars)
+    internal static unsafe string ReadNullTerminatedChars(char* buffer, int maxChars)
     {
         int length = 0;
         while (length < maxChars && buffer[length] != '\0')

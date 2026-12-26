@@ -8,6 +8,13 @@ namespace Sandvisor.App.Services;
 internal sealed class ActivationPathBatcher<TKey> : IDisposable
     where TKey : notnull
 {
+    private sealed class DelaySlot(CancellationTokenSource cts)
+    {
+        public CancellationTokenSource Cts { get; } = cts;
+
+        public bool Disposed { get; set; }
+    }
+
     private sealed class PendingBatch(TKey key)
     {
         public TKey Key { get; } = key;
@@ -16,7 +23,7 @@ internal sealed class ActivationPathBatcher<TKey> : IDisposable
 
         public HashSet<string> SeenPaths { get; } = new(StringComparer.OrdinalIgnoreCase);
 
-        public required CancellationTokenSource DelayCts { get; set; }
+        public required DelaySlot Delay { get; set; }
 
         public TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -62,7 +69,7 @@ internal sealed class ActivationPathBatcher<TKey> : IDisposable
         }
 
         PendingBatch batch;
-        CancellationTokenSource delayCts;
+        DelaySlot delaySlot;
         CancellationToken delayToken;
         PendingBatch? previousToFlush = null;
 
@@ -78,30 +85,32 @@ internal sealed class ActivationPathBatcher<TKey> : IDisposable
                 if (EqualityComparer<TKey>.Default.Equals(existing.Key, key))
                 {
                     batch = existing;
-                    CancellationTokenSource oldCts = batch.DelayCts;
-                    delayCts = new CancellationTokenSource();
-                    delayToken = delayCts.Token;
-                    batch.DelayCts = delayCts;
-                    oldCts.Cancel();
-                    oldCts.Dispose();
+                    DelaySlot oldDelay = batch.Delay;
+                    var newCts = new CancellationTokenSource();
+                    delayToken = newCts.Token;
+                    delaySlot = new DelaySlot(newCts);
+                    batch.Delay = delaySlot;
+                    CancelDelayLocked(oldDelay);
                 }
                 else
                 {
                     existing.Sealed = true;
-                    existing.DelayCts.Cancel();
+                    CancelDelayLocked(existing.Delay);
                     previousToFlush = existing;
 
-                    delayCts = new CancellationTokenSource();
-                    delayToken = delayCts.Token;
-                    batch = new PendingBatch(key) { DelayCts = delayCts };
+                    var newCts = new CancellationTokenSource();
+                    delayToken = newCts.Token;
+                    delaySlot = new DelaySlot(newCts);
+                    batch = new PendingBatch(key) { Delay = delaySlot };
                     _pendingBatch = batch;
                 }
             }
             else
             {
-                delayCts = new CancellationTokenSource();
-                delayToken = delayCts.Token;
-                batch = new PendingBatch(key) { DelayCts = delayCts };
+                var newCts = new CancellationTokenSource();
+                delayToken = newCts.Token;
+                delaySlot = new DelaySlot(newCts);
+                batch = new PendingBatch(key) { Delay = delaySlot };
                 _pendingBatch = batch;
             }
 
@@ -120,7 +129,7 @@ internal sealed class ActivationPathBatcher<TKey> : IDisposable
             _ = ExecuteSealedBatchAsync(previousToFlush);
         }
 
-        _ = FlushAfterDelayAsync(batch, delayCts, delayMs, delayToken);
+        _ = FlushAfterDelayAsync(batch, delaySlot, delayMs, delayToken);
         await batch.Completion.Task.WaitAsync(cancellationToken);
     }
 
@@ -147,8 +156,7 @@ internal sealed class ActivationPathBatcher<TKey> : IDisposable
             if (_pendingBatch is { Sealed: false } active)
             {
                 active.Sealed = true;
-                active.DelayCts.Cancel();
-                active.DelayCts.Dispose();
+                CancelDelayLocked(active.Delay);
                 _pendingBatch = null;
                 pending = active;
             }
@@ -157,22 +165,28 @@ internal sealed class ActivationPathBatcher<TKey> : IDisposable
         pending?.Completion.TrySetCanceled();
     }
 
+    private static void CancelDelayLocked(DelaySlot slot)
+    {
+        if (!slot.Disposed)
+        {
+            slot.Cts.Cancel();
+        }
+    }
+
     private async Task FlushAfterDelayAsync(
         PendingBatch batch,
-        CancellationTokenSource delayCts,
+        DelaySlot delaySlot,
         int delayMs,
         CancellationToken delayToken)
     {
         bool shouldExecute = false;
+        bool shouldCancelCompletion = false;
         try
         {
             await Task.Delay(delayMs, delayToken);
             lock (_sync)
             {
-                if (!_disposed
-                    && !(_shouldAbort?.Invoke() ?? false)
-                    && !batch.Sealed
-                    && ReferenceEquals(batch.DelayCts, delayCts))
+                if (!batch.Sealed && ReferenceEquals(batch.Delay, delaySlot))
                 {
                     batch.Sealed = true;
                     if (ReferenceEquals(_pendingBatch, batch))
@@ -180,7 +194,14 @@ internal sealed class ActivationPathBatcher<TKey> : IDisposable
                         _pendingBatch = null;
                     }
 
-                    shouldExecute = true;
+                    if (_disposed || (_shouldAbort?.Invoke() ?? false))
+                    {
+                        shouldCancelCompletion = true;
+                    }
+                    else
+                    {
+                        shouldExecute = true;
+                    }
                 }
             }
         }
@@ -191,14 +212,19 @@ internal sealed class ActivationPathBatcher<TKey> : IDisposable
         {
             lock (_sync)
             {
-                if (!_disposed && ReferenceEquals(batch.DelayCts, delayCts))
+                if (!delaySlot.Disposed)
                 {
-                    delayCts.Dispose();
+                    delaySlot.Disposed = true;
+                    delaySlot.Cts.Dispose();
                 }
             }
         }
 
-        if (shouldExecute)
+        if (shouldCancelCompletion)
+        {
+            batch.Completion.TrySetCanceled(CancellationToken.None);
+        }
+        else if (shouldExecute)
         {
             await ExecuteSealedBatchAsync(batch);
         }

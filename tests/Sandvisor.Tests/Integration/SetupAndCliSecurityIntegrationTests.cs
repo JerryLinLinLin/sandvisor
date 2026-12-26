@@ -242,7 +242,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
 
         // 4. Refuses to follow a reparse-point directory when reading state.json.
         string junctionRoot = Path.Combine(_tempRoot, "junction-data-root");
-        CreateNtfsJunction(junctionRoot, defaultRoot);
+        TestFsHelpers.CreateNtfsJunction(junctionRoot, defaultRoot);
         _junctionPaths.Add(junctionRoot);
 
         var fromJunction = (IReadOnlyList<string>)InvokeUnwrapping(resolveRootsMethod, [junctionRoot, null])!;
@@ -329,7 +329,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         File.WriteAllText(sentinelFile, "do-not-follow");
 
         string plantedJunctionPath = Path.Combine(_tempRoot, "data-root-junction");
-        CreateNtfsJunction(plantedJunctionPath, junctionTarget);
+        TestFsHelpers.CreateNtfsJunction(plantedJunctionPath, junctionTarget);
         _junctionPaths.Add(plantedJunctionPath);
 
         Assert.True(DirectoryAclHelper.IsDirectoryReparsePoint(plantedJunctionPath));
@@ -352,7 +352,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
 
         // 2. When quarantine is disabled, an untrusted pre-existing junction must throw UnauthorizedAccessException.
         string strictJunctionPath = Path.Combine(_tempRoot, "strict-data-root-junction");
-        CreateNtfsJunction(strictJunctionPath, junctionTarget);
+        TestFsHelpers.CreateNtfsJunction(strictJunctionPath, junctionTarget);
         _junctionPaths.Add(strictJunctionPath);
 
         Assert.Throws<UnauthorizedAccessException>(() =>
@@ -402,7 +402,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         Directory.CreateDirectory(parentWithChildJunction);
         File.WriteAllText(Path.Combine(parentWithChildJunction, "state.json"), "{\"poisoned\":true}");
         string plantedChildLogsJunction = Path.Combine(parentWithChildJunction, "logs");
-        CreateNtfsJunction(plantedChildLogsJunction, junctionTarget);
+        TestFsHelpers.CreateNtfsJunction(plantedChildLogsJunction, junctionTarget);
         _junctionPaths.Add(plantedChildLogsJunction);
 
         Assert.False(DirectoryAclHelper.IsDirectoryReparsePoint(parentWithChildJunction));
@@ -434,7 +434,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         string strictNested = Path.Combine(strictParent, "nested");
         Directory.CreateDirectory(strictNested);
         string nestedChildJunction = Path.Combine(strictNested, "cache");
-        CreateNtfsJunction(nestedChildJunction, junctionTarget);
+        TestFsHelpers.CreateNtfsJunction(nestedChildJunction, junctionTarget);
         _junctionPaths.Add(nestedChildJunction);
 
         Assert.Throws<UnauthorizedAccessException>(() =>
@@ -900,7 +900,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
             Directory.CreateDirectory(bangCleanupDir);
             Directory.CreateDirectory(invalidPrefixDir);
             Directory.CreateDirectory(junctionTarget);
-            CreateNtfsJunction(junctionCleanupDir, junctionTarget);
+            TestFsHelpers.CreateNtfsJunction(junctionCleanupDir, junctionTarget);
             _junctionPaths.Add(junctionCleanupDir);
 
             string[]? passedToDetached = null;
@@ -966,7 +966,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
             Assert.True(Directory.Exists(nonEmptyLockDir));
 
             string junctionLockDir = Path.Combine(_tempRoot, "lock-junction");
-            CreateNtfsJunction(junctionLockDir, junctionTarget);
+            TestFsHelpers.CreateNtfsJunction(junctionLockDir, junctionTarget);
             _junctionPaths.Add(junctionLockDir);
             Assert.False((bool)InvokeUnwrapping(deleteLockDirMethod, [junctionLockDir])!);
             Assert.True(Directory.Exists(junctionLockDir));
@@ -1123,7 +1123,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         Assert.True(HasUserData(customDataPathRoot, @"C:\ProgramData\Sandvisor", requireAdminOwner: false));
 
         string junctionDataRoot = Path.Combine(_tempRoot, "junction-clean-data-root");
-        CreateNtfsJunction(junctionDataRoot, cleanRoot);
+        TestFsHelpers.CreateNtfsJunction(junctionDataRoot, cleanRoot);
         _junctionPaths.Add(junctionDataRoot);
         Assert.True(HasUserData(junctionDataRoot, cleanRoot, requireAdminOwner: false));
 
@@ -1147,7 +1147,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         string localWithJunction = Path.Combine(_tempRoot, "local-appdata-junction", "Sandvisor");
         Directory.CreateDirectory(localWithJunction);
         string logsJunction = Path.Combine(localWithJunction, "logs");
-        CreateNtfsJunction(logsJunction, externalTarget);
+        TestFsHelpers.CreateNtfsJunction(logsJunction, externalTarget);
         _junctionPaths.Add(logsJunction);
         File.WriteAllText(Path.Combine(localWithJunction, "toast-icon.png"), "png");
 
@@ -1629,7 +1629,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         Assert.Equal("zh-CN", ShellLanguageRegistryHelper.TryReadConfiguredLanguage(Registry.CurrentUser, fakeShellLangKeyPath));
 
         string junctionStateDir = Path.Combine(_tempRoot, "shell-lang-junction");
-        CreateNtfsJunction(junctionStateDir, validStateDir);
+        TestFsHelpers.CreateNtfsJunction(junctionStateDir, validStateDir);
         _junctionPaths.Add(junctionStateDir);
         ShellLanguageRegistryHelper.Remove(Registry.CurrentUser, fakeShellLangKeyPath);
         Assert.False((bool)InvokeUnwrapping(syncShellLanguageMethod, [Registry.CurrentUser, junctionStateDir, fakeShellLangKeyPath, null])!);
@@ -1901,9 +1901,6 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
             cancellationToken).ConfigureAwait(false);
         await serverPipe.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
-
-    private static void CreateNtfsJunction(string junctionPath, string targetPath) =>
-        TestFsHelpers.CreateNtfsJunction(junctionPath, targetPath);
 
     private static string ResolveProbeNativeDllPath()
     {
@@ -2186,7 +2183,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         File.WriteAllText(Path.Combine(decoySecretDir, "service.log"), "TOP_SECRET_ADMIN_LOG_LINE");
 
         string junctionLogsDir = Path.Combine(_tempRoot, "f15-client-logs-junction");
-        CreateNtfsJunction(junctionLogsDir, decoySecretDir);
+        TestFsHelpers.CreateNtfsJunction(junctionLogsDir, decoySecretDir);
         _junctionPaths.Add(junctionLogsDir);
 
         string bundleZipPath = Path.Combine(_tempRoot, "f15-offline-diag.zip");

@@ -544,62 +544,62 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                     HandleGetHostRemediationProgress(requestId),
                 "REMEDIATEHOSTPREREQUISITES" => isAdmin
                     ? HandleRemediateHostPrerequisites(requestId, request.RemediationActions)
-                    : ElevationRequiredResponse(requestId),
+                    : ServiceRequestHelpers.ElevationRequiredResponse(requestId),
                 "REQUESTSYSTEMRESTART" => isAdmin
                     ? HandleRequestSystemRestart(requestId)
-                    : ElevationRequiredResponse(requestId),
+                    : ServiceRequestHelpers.ElevationRequiredResponse(requestId),
                 "UPDATESETTINGS" =>
                     await HandleUpdateSettingsAsync(requestId, request.Settings, caller, isAdmin, cancellationToken).ConfigureAwait(false),
                 "INSPECTISO" => isAdmin
                     ? await _provisioningService.HandleInspectIsoAsync(requestId, request.Path, caller, cancellationToken).ConfigureAwait(false)
-                    : ElevationRequiredResponse(requestId),
+                    : ServiceRequestHelpers.ElevationRequiredResponse(requestId),
                 "BUILDBASEIMAGE" => isAdmin
                     ? await _provisioningService.HandleBuildBaseImageAsync(requestId, request.BuildBaseImage, caller, cancellationToken).ConfigureAwait(false)
-                    : ElevationRequiredResponse(requestId),
+                    : ServiceRequestHelpers.ElevationRequiredResponse(requestId),
                 "GETBUILDPROGRESS" =>
                     await _provisioningService.HandleGetBuildProgressAsync(requestId, cancellationToken).ConfigureAwait(false),
                 "DELETEBASEIMAGE" => isAdmin
                     ? await _storageCoordinator.HandleDeleteBaseImageAsync(requestId, request.BaseImageId, cancellationToken).ConfigureAwait(false)
-                    : ElevationRequiredResponse(requestId),
+                    : ServiceRequestHelpers.ElevationRequiredResponse(requestId),
                 "RENAMEBASEIMAGE" => isAdmin
                     ? await _storageCoordinator.HandleRenameBaseImageAsync(requestId, request.BaseImageId, request.Name, cancellationToken).ConfigureAwait(false)
-                    : ElevationRequiredResponse(requestId),
+                    : ServiceRequestHelpers.ElevationRequiredResponse(requestId),
                 "CREATETEMPLATE" => isAdmin
                     ? await _templateProvisioningService.HandleCreateTemplateAsync(requestId, request.CreateTemplate, cancellationToken, caller).ConfigureAwait(false)
-                    : ElevationRequiredResponse(requestId),
+                    : ServiceRequestHelpers.ElevationRequiredResponse(requestId),
                 "GETTEMPLATEBUILDPROGRESS" =>
                     await _templateProvisioningService.HandleGetTemplateBuildProgressAsync(requestId, cancellationToken).ConfigureAwait(false),
                 "CANCELTEMPLATEBUILD" => isAdmin
                     ? await _templateProvisioningService.HandleCancelTemplateBuildAsync(requestId, cancellationToken).ConfigureAwait(false)
-                    : ElevationRequiredResponse(requestId),
+                    : ServiceRequestHelpers.ElevationRequiredResponse(requestId),
                 "CLONETEMPLATE" => isAdmin
                     ? await _storageCoordinator.HandleCloneTemplateAsync(requestId, request.TemplateId, request.Name, cancellationToken).ConfigureAwait(false)
-                    : ElevationRequiredResponse(requestId),
+                    : ServiceRequestHelpers.ElevationRequiredResponse(requestId),
                 "RENAMETEMPLATE" => isAdmin
                     ? await _storageCoordinator.HandleRenameTemplateAsync(requestId, request.TemplateId, request.Name, cancellationToken).ConfigureAwait(false)
-                    : ElevationRequiredResponse(requestId),
+                    : ServiceRequestHelpers.ElevationRequiredResponse(requestId),
                 "STARTTEMPLATEMAINTENANCE" => isAdmin
                     ? await _runtimeCoordinator.HandleStartTemplateMaintenanceAsync(requestId, request.TemplateId, request.Path, caller, cancellationToken).ConfigureAwait(false)
-                    : ElevationRequiredResponse(requestId),
+                    : ServiceRequestHelpers.ElevationRequiredResponse(requestId),
                 "SEALTEMPLATE" => isAdmin
                     ? await _storageCoordinator.HandleSealTemplateAsync(requestId, request.TemplateId, caller, cancellationToken).ConfigureAwait(false)
-                    : ElevationRequiredResponse(requestId),
+                    : ServiceRequestHelpers.ElevationRequiredResponse(requestId),
                 "DELETETEMPLATE" => isAdmin
                     ? await _storageCoordinator.HandleDeleteTemplateAsync(requestId, request.TemplateId, caller, cancellationToken).ConfigureAwait(false)
-                    : ElevationRequiredResponse(requestId),
+                    : ServiceRequestHelpers.ElevationRequiredResponse(requestId),
                 "STARTTEMPLATESOFTWAREJOB" => isAdmin
                     ? await _softwareJobCoordinator.HandleStartJobAsync(requestId, request.StartTemplateSoftwareJob, caller, cancellationToken).ConfigureAwait(false)
-                    : ElevationRequiredResponse(requestId),
+                    : ServiceRequestHelpers.ElevationRequiredResponse(requestId),
                 "GETTEMPLATESOFTWAREJOBPROGRESS" =>
                     _softwareJobCoordinator.HandleGetJobProgress(requestId, request.TemplateId, caller, isAdmin),
                 "MODIFYTEMPLATESOFTWAREJOB" => isAdmin
                     ? _softwareJobCoordinator.HandleModifyJob(requestId, request.ModifyTemplateSoftwareJob)
-                    : ElevationRequiredResponse(requestId),
+                    : ServiceRequestHelpers.ElevationRequiredResponse(requestId),
                 "GETTEMPLATESOFTWAREICONS" =>
                     _softwareJobCoordinator.HandleGetTemplateSoftwareIcons(requestId, request.TemplateId),
                 "REFRESHTEMPLATESOFTWAREINVENTORY" => isAdmin
                     ? await _softwareJobCoordinator.HandleRefreshTemplateInventoryAsync(requestId, request.TemplateId, caller, cancellationToken).ConfigureAwait(false)
-                    : ElevationRequiredResponse(requestId),
+                    : ServiceRequestHelpers.ElevationRequiredResponse(requestId),
                 "UPSERTSANDBOX" =>
                     await _storageCoordinator.HandleUpsertSandboxAsync(requestId, request.Profile, caller, cancellationToken).ConfigureAwait(false),
                 "RENAMESANDBOX" =>
@@ -632,12 +632,12 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                     HandleGetActivityLog(requestId, request, caller, isAdmin),
                 "CLEARACTIVITYLOG" => isAdmin
                     ? HandleClearActivityLog(requestId)
-                    : ElevationRequiredResponse(requestId),
+                    : ServiceRequestHelpers.ElevationRequiredResponse(requestId),
                 "RECORDCLIENTACTIVITY" =>
                     HandleRecordClientActivity(requestId, request.RecordClientActivity, caller),
                 "EXPORTDIAGNOSTICS" => isAdmin
                     ? await HandleExportDiagnosticsAsync(requestId, request.Path, caller, cancellationToken).ConfigureAwait(false)
-                    : ElevationRequiredResponse(requestId),
+                    : ServiceRequestHelpers.ElevationRequiredResponse(requestId),
                 "GETSANDBOXTELEMETRY" =>
                     await _telemetryCoordinator.HandleGetSandboxTelemetryAsync(requestId, request.SandboxId, request.AfterSequence, caller, cancellationToken).ConfigureAwait(false),
                 "GETSANDBOXTELEMETRYSUMMARY" =>
@@ -975,7 +975,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     {
         if (!_adminLeases.RevokeLease(caller, targetProcessId))
         {
-            return ElevationRequiredResponse(requestId);
+            return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
         }
 
         return new IpcResponse(
@@ -1372,12 +1372,12 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         {
             if (HasAdminSettingChanged(currentState.Settings, sanitizedSettings))
             {
-                return ElevationRequiredResponse(requestId);
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
             }
 
             if (string.IsNullOrWhiteSpace(caller.Sid))
             {
-                return ElevationRequiredResponse(requestId);
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
             }
 
             SandvisorGlobalSettings previousUserSettings = currentState.GetEffectiveSettingsForUser(caller.Sid);
@@ -1683,15 +1683,6 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         {
             return trimmed;
         }
-    }
-
-    private static IpcResponse ElevationRequiredResponse(string requestId)
-    {
-        return new IpcResponse(
-            RequestId: requestId,
-            Success: false,
-            ErrorMessage: SandvisorLocalizer.Get("ServiceErr.ElevationRequired"),
-            ErrorCode: IpcErrorCodes.ElevationRequired);
     }
 
     private IpcResponse SanitizeResponseForCaller(
