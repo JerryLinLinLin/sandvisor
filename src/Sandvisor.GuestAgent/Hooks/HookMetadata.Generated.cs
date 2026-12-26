@@ -229,6 +229,11 @@ internal enum SvApiId : uint
     JsRunScript = 0x0707u,
     JsParseScript = 0x0708u,
     JsRunSerializedScript = 0x0709u,
+    ClrCreateInstance = 0x070Au,
+    CorBindToRuntimeEx = 0x070Bu,
+    CoreClrInitialize = 0x070Cu,
+    HostFxrInitForRuntimeConfig = 0x070Du,
+    HostFxrInitForCommandLine = 0x070Eu,
     NtQuerySystemInformation = 0x0801u,
     NtQueryInformationProcess = 0x0802u,
     NtSetInformationThread = 0x0803u,
@@ -264,6 +269,7 @@ internal enum SvApiId : uint
     EnumWindows = 0x0821u,
     GetPhysicallyInstalledSystemMemory = 0x0822u,
     RtlGetVersion = 0x0823u,
+    RtlSetEnvironmentVar = 0x0824u,
     UnhookAttempt = 0x0901u,
     UnhookIntegrityViolation = 0x0902u,
     NtOpenSectionKnownDlls = 0x0903u,
@@ -413,9 +419,9 @@ internal static class HookMetadataGenerated
     private const int MaxTlvEntries = 32;
     private const byte MaxValidTlvSlotExclusive = 240;
 
-    public const ulong GeneratedAbiHash = 0x4E6460EFB074DBC7UL;
+    public const ulong GeneratedAbiHash = 0x76A3D0BBB4EB6208UL;
     public const int SpecCategoryCount = 15;
-    public const int SpecApiCount = 273;
+    public const int SpecApiCount = 279;
     public const int SpecSignalCount = 38;
 
     public static string FormatCategory(SvApiCategory category)
@@ -644,6 +650,11 @@ internal static class HookMetadataGenerated
             0x0707u => ("JsRunScript", "chakra.dll"),
             0x0708u => ("JsParseScript", "chakra.dll"),
             0x0709u => ("JsRunSerializedScript", "chakra.dll"),
+            0x070Au => ("CLRCreateInstance", "mscoree.dll"),
+            0x070Bu => ("CorBindToRuntimeEx", "mscoree.dll"),
+            0x070Cu => ("coreclr_initialize", "coreclr.dll"),
+            0x070Du => ("hostfxr_initialize_for_runtime_config", "hostfxr.dll"),
+            0x070Eu => ("hostfxr_initialize_for_dotnet_command_line", "hostfxr.dll"),
             0x0801u => ("NtQuerySystemInformation", "ntdll.dll"),
             0x0802u => ("NtQueryInformationProcess", "ntdll.dll"),
             0x0803u => ("NtSetInformationThread", "ntdll.dll"),
@@ -679,6 +690,7 @@ internal static class HookMetadataGenerated
             0x0821u => ("EnumWindows", "user32.dll"),
             0x0822u => ("GetPhysicallyInstalledSystemMemory", "kernel32.dll"),
             0x0823u => ("RtlGetVersion", "ntdll.dll"),
+            0x0824u => ("RtlSetEnvironmentVar", "ntdll.dll"),
             0x0901u => ("UnhookAttempt", "ntdll.dll"),
             0x0902u => ("UnhookIntegrityViolation", "ntdll.dll"),
             0x0903u => ("NtOpenSection", "ntdll.dll"),
@@ -3599,6 +3611,61 @@ internal static class HookMetadataGenerated
                 formatKind = TlvFormatKind.Default;
                 enumId = TlvEnumId.None;
                 return true;
+            case 0x70A00UL:
+                label = "clsid";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x70A01UL:
+                label = "riid";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x70B00UL:
+                label = "version";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x70B01UL:
+                label = "buildFlavor";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x70B02UL:
+                label = "startupFlags";
+                formatKind = TlvFormatKind.Hex;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x70C00UL:
+                label = "exePath";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x70C01UL:
+                label = "appDomain";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x70C02UL:
+                label = "propCount";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x70D00UL:
+                label = "configPath";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x70E00UL:
+                label = "argc";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x70E01UL:
+                label = "arg0";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
             case 0x80100UL:
                 label = "infoClass";
                 formatKind = TlvFormatKind.Enum;
@@ -3926,6 +3993,16 @@ internal static class HookMetadataGenerated
                 return true;
             case 0x82302UL:
                 label = "build";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x82400UL:
+                label = "name";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x82401UL:
+                label = "value";
                 formatKind = TlvFormatKind.Default;
                 enumId = TlvEnumId.None;
                 return true;

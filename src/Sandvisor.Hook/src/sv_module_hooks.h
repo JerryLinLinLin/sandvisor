@@ -60,19 +60,35 @@ typedef enum SvModuleId {
   kSvModJscript9 = 38,
   kSvModJscript = 39,
   kSvModVbscript = 40,
+  kSvModMscoree = 41,
+  kSvModCoreClr = 42,
+  kSvModHostFxr = 43,
 } SvModuleId;
+
+enum {
+  kSvMaxEtwGuardSlots = 5u,   // EtwEventWrite, Full, Ex, Transfer, NtTraceEvent
+  kSvMaxAmsiGuardSlots = 4u,  // AmsiScanBuffer, AmsiScanString, AmsiOpenSession, AmsiInitialize
+  kSvMaxGuardSnapBytes = 32u,
+};
 
 typedef struct SvIntegrityGuardSlot {
   const char* name;
   PVOID addr;
   uint32_t generation;
-  uint8_t orig_bytes[8];
+  uint8_t snap_len;    // Valid prefix length in orig_bytes (8 for ETW, 32 for AMSI)
+  uint8_t span_bytes;  // Function span in bytes for HWBP range matching
   bool valid;
+  uint8_t reserved;
+  uint8_t orig_bytes[kSvMaxGuardSnapBytes];
 } SvIntegrityGuardSlot;
 
-enum {
-  kSvMaxEtwGuardSlots = 5u,  // EtwEventWrite, Full, Ex, Transfer, NtTraceEvent
-};
+typedef struct SvAmsiGuardSnapshot {
+  uint32_t generation;
+  uint32_t slot_count;
+  uintptr_t amsi_base;
+  uintptr_t amsi_end;
+  SvIntegrityGuardSlot slots[kSvMaxAmsiGuardSlots];
+} SvAmsiGuardSnapshot;
 
 typedef struct SvHookSpec {
   const char* export_name;
@@ -115,6 +131,13 @@ _Success_(NT_SUCCESS(return)) NTSTATUS
                                      _In_ void* target_addr, _In_ void* detour_addr,
                                      _Outptr_ void** out_trampoline);
 
+// Same as SvModuleInstallSingleDynamicHook, but atomically verifies *guard_gen == expected_gen
+// after acquiring g_batch_lock (closing concurrent DLL-unload TOCTOU with OnLdrDllNotification).
+_Success_(NT_SUCCESS(return)) NTSTATUS SvModuleInstallSingleDynamicHookGuarded(
+    _In_z_ const char* name, _In_opt_ void* module_base, _In_ void* target_addr,
+    _In_ void* detour_addr, _Outptr_ void** out_trampoline,
+    _In_opt_ volatile const uint32_t* guard_gen, _In_ uint32_t expected_gen);
+
 // SEH-protected PE Export Directory helpers (safe under Loader Lock, detects forwarders).
 _Success_(return) bool SvPeGetExportInfo(_In_ PVOID module_base, _Out_ SvPeExportInfo* out_info);
 
@@ -139,8 +162,12 @@ void SvModuleGetEtwGuardSlots(_Outptr_result_buffer_(*out_count)
                                   const SvIntegrityGuardSlot** out_slots,
                               _Out_ uint32_t* out_count);
 
-// Retrieves captured amsi!AmsiScanBuffer initial 8-byte prologue snapshot (when amsi.dll loaded).
-bool SvModuleGetAmsiGuardSlot(_Out_ SvIntegrityGuardSlot* out_slot);
+// Retrieves all captured amsi.dll integrity guard slots (32-byte snapshots across
+// AmsiScanBuffer, AmsiScanString, AmsiOpenSession, AmsiInitialize) and loaded image range.
+bool SvModuleGetAmsiGuardSnapshot(_Out_ SvAmsiGuardSnapshot* out_snapshot);
+
+// Retrieves the loaded amsi.dll [start, end) image range (returns false if not loaded).
+bool SvModuleGetAmsiImageRange(_Out_ uintptr_t* start, _Out_ uintptr_t* end);
 
 // Shared bounded SEH string & preview helpers (keep all hook frames < 1024 bytes).
 uint16_t SvHookReadWideToUtf8(_In_opt_ const uint16_t* wide_ptr,
@@ -215,8 +242,22 @@ void SvHooksScriptComGetSpecs(_In_ SvModuleId mod_id,
                                   const SvHookSpec** out_specs,
                               _Out_ size_t* out_count);
 
-// Unhook & ETW integrity verifier implemented in sv_hooks_evasion_unhook.c.
+// Unhook, ETW, AMSI & HWBP integrity verifiers implemented in sv_hooks_evasion_unhook.c.
 void SvVerifyHookIntegrity(_In_ const SvCallerInfo* caller, _In_ bool force);
+
+void SvCheckContextHwbpTamper(_In_opt_ const CONTEXT* context, _In_ bool is_self_proc,
+                              _In_ const void* ret_addr);
+
+bool SvMarkAmsiProtectTamperOnce(void);
+
+// Multi-CLR JIT & .NET mapped-cache helpers implemented in sv_hooks_script_com.c.
+void SvHooksClrJitStageModuleLocked(_In_ PVOID module_base, _In_ const SvPeExportInfo* exp);
+void SvHooksClrJitAttachExistingSlots(void);
+void SvHooksClrJitNotifyModuleUnloaded(_In_ PVOID unloaded_base);
+bool SvHooksClrJitHasActiveHook(void);
+void SvHooksClrInvalidateCodeHeapCache(_In_opt_ const void* alloc_base);
+bool SvHooksDotNetHasMappedCache(void);
+void SvHooksDotNetInvalidateMappedCache(_In_opt_ const void* alloc_base);
 
 #ifdef __cplusplus
 }

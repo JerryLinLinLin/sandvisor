@@ -20,6 +20,8 @@ namespace Sandvisor.Service.Orchestration;
 
 internal sealed partial class SandboxTelemetryCoordinator
 {
+    private const int MaxMemoryCaptureDotNetTagLength = 32;
+
     internal sealed record MemoryArtifactIngestResult(
         string HostFilePath,
         string Sha256Hex,
@@ -28,7 +30,10 @@ internal sealed partial class SandboxTelemetryCoordinator
         bool Is64Bit,
         bool IsDotNet,
         bool WasUnmapped,
-        int SectionCount);
+        int SectionCount,
+        string? DotNetAssemblyName = null,
+        string? DotNetModuleName = null,
+        string? DotNetRuntimeVersion = null);
 
     private sealed class InFlightMemoryArtifact : IDisposable
     {
@@ -260,6 +265,8 @@ internal sealed partial class SandboxTelemetryCoordinator
         }
 
         string captureDir = GetSandboxMemoryCapturesDirectoryPath(sandboxId);
+        string? dotNetTag = SanitizeMemoryCaptureDotNetTag(
+            unmapped.DotNetAssemblyName ?? unmapped.DotNetModuleName);
         string? hostFilePath = TryWriteHostMemoryCaptureFile(
             captureDir,
             completed.ProcessId,
@@ -268,7 +275,8 @@ internal sealed partial class SandboxTelemetryCoordinator
             completed.ArtifactId,
             finalSha256,
             unmapped.IsPe,
-            finalBytes);
+            finalBytes,
+            dotNetTag);
         if (string.IsNullOrWhiteSpace(hostFilePath))
         {
             RollbackCompletedMemoryArtifactQuota(state, actualRawSha256, finalBytes.Length);
@@ -314,7 +322,10 @@ internal sealed partial class SandboxTelemetryCoordinator
             Is64Bit: unmapped.Is64Bit,
             IsDotNet: unmapped.IsDotNet,
             WasUnmapped: unmapped.WasUnmapped,
-            SectionCount: unmapped.SectionCount);
+            SectionCount: unmapped.SectionCount,
+            DotNetAssemblyName: unmapped.DotNetAssemblyName,
+            DotNetModuleName: unmapped.DotNetModuleName,
+            DotNetRuntimeVersion: unmapped.DotNetRuntimeVersion);
     }
 
     private static void PurgeExpiredInFlightLocked(SandboxMemoryArtifactState state, long nowTimestamp)
@@ -384,7 +395,8 @@ internal sealed partial class SandboxTelemetryCoordinator
         string safeArtifactId,
         string finalSha256,
         bool isPe,
-        byte[] content)
+        byte[] content,
+        string? dotNetTag)
     {
         try
         {
@@ -398,9 +410,13 @@ internal sealed partial class SandboxTelemetryCoordinator
             string shortId = safeArtifactId.Length > 12 ? safeArtifactId[..12] : safeArtifactId;
             string shortSha = finalSha256.Length > 8 ? finalSha256[..8] : finalSha256;
             string ext = isPe ? ".pe.bin" : ".bin";
-            string fileName = string.Create(
-                CultureInfo.InvariantCulture,
-                $"mem_pid{Math.Max(0, processId)}_{reasonTag}_0x{baseAddress:X}_{shortId}_{shortSha}{ext}");
+            string fileName = !string.IsNullOrEmpty(dotNetTag)
+                ? string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"mem_pid{Math.Max(0, processId)}_{reasonTag}_{dotNetTag}_0x{baseAddress:X}_{shortId}_{shortSha}{ext}")
+                : string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"mem_pid{Math.Max(0, processId)}_{reasonTag}_0x{baseAddress:X}_{shortId}_{shortSha}{ext}");
             string fullPath = Path.Combine(captureDir, fileName);
             if (!ResourceIdValidator.IsPathWithinDirectory(fullPath, captureDir))
             {
@@ -423,6 +439,57 @@ internal sealed partial class SandboxTelemetryCoordinator
         {
             return null;
         }
+    }
+
+    internal static string? SanitizeMemoryCaptureDotNetTag(string? rawName)
+    {
+        if (string.IsNullOrWhiteSpace(rawName))
+        {
+            return null;
+        }
+
+        ReadOnlySpan<char> span = rawName.AsSpan().Trim();
+        if (span.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
+            || span.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            span = span[..^4];
+        }
+
+        if (span.IsEmpty)
+        {
+            return null;
+        }
+
+        Span<char> buf = stackalloc char[MaxMemoryCaptureDotNetTagLength];
+        int len = 0;
+        bool prevSeparator = false;
+        for (int i = 0; i < span.Length && len < buf.Length; i++)
+        {
+            char c = span[i];
+            if (char.IsAsciiLetterOrDigit(c) || c == '-')
+            {
+                buf[len++] = c;
+                prevSeparator = false;
+            }
+            else if (len > 0 && !prevSeparator)
+            {
+                buf[len++] = '_';
+                prevSeparator = true;
+            }
+        }
+
+        while (len > 0 && (buf[len - 1] == '_' || buf[len - 1] == '-'))
+        {
+            len--;
+        }
+
+        int start = 0;
+        while (start < len && (buf[start] == '_' || buf[start] == '-'))
+        {
+            start++;
+        }
+
+        return start < len ? new string(buf[start..len]) : null;
     }
 
     private void ClearMemoryArtifactState(string sandboxId)

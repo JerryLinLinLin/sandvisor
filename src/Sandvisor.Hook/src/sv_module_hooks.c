@@ -57,8 +57,11 @@ static uint8_t g_etw_event_write_orig[8] = {0};
 static bool g_etw_snapshot_valid = false;
 static SvIntegrityGuardSlot g_etw_guard_slots[kSvMaxEtwGuardSlots];
 static volatile uint32_t g_etw_guard_slot_count = 0u;
-static SvIntegrityGuardSlot g_amsi_guard_slot = {0};
+static SvIntegrityGuardSlot g_amsi_guard_slots[kSvMaxAmsiGuardSlots];
+static uint32_t g_amsi_guard_slot_count = 0u;
+static uint32_t g_amsi_guard_generation = 0u;
 static PVOID g_amsi_module_base = NULL;
+static size_t g_amsi_module_size = 0u;
 static volatile uint32_t g_amsi_guard_lock = 0u;
 static PVOID g_dll_notify_cookie = NULL;
 
@@ -94,33 +97,85 @@ __declspec(noinline) static void SnapshotAmsiGuardSlotByBase(_In_opt_ PVOID amsi
     return;
   }
   SvPeExportInfo exp = {0};
-  if (!SvPeGetExportInfo(amsi_base, &exp)) {
+  if (!SvPeGetExportInfo(amsi_base, &exp) || exp.size_of_image < 0x1000u) {
     return;
   }
-  PVOID fn = SvPeResolveExport(amsi_base, &exp, "AmsiScanBuffer");
-  uint8_t bytes[8] = {0};
-  if (fn == NULL || !SvSafeCopyBytes(bytes, fn, sizeof(bytes))) {
-    return;
+
+  static const char* const kAmsiExportNames[kSvMaxAmsiGuardSlots] = {
+      "AmsiScanBuffer",
+      "AmsiScanString",
+      "AmsiOpenSession",
+      "AmsiInitialize",
+  };
+  static const char* const kAmsiDisplayNames[kSvMaxAmsiGuardSlots] = {
+      "amsi!AmsiScanBuffer",
+      "amsi!AmsiScanString",
+      "amsi!AmsiOpenSession",
+      "amsi!AmsiInitialize",
+  };
+
+  // Perform all PE export resolutions and SEH-guarded 32-byte reads strictly BEFORE
+  // acquiring LockAmsiGuard so the spinlock stays pure-leaf with zero syscalls/SEH inside.
+  SvIntegrityGuardSlot local_slots[kSvMaxAmsiGuardSlots];
+  memset(local_slots, 0, sizeof(local_slots));
+  uint32_t captured = 0u;
+  const uintptr_t img_base = (uintptr_t)amsi_base;
+  const uintptr_t img_end = img_base + (uintptr_t)exp.size_of_image;
+
+  for (uint32_t i = 0u; i < kSvMaxAmsiGuardSlots; ++i) {
+    PVOID fn = SvPeResolveExport(amsi_base, &exp, kAmsiExportNames[i]);
+    if (fn == NULL) {
+      continue;
+    }
+    const uintptr_t fn_va = (uintptr_t)fn;
+    if (fn_va < img_base || fn_va >= img_end) {
+      continue;
+    }
+    const uintptr_t remain = img_end - fn_va;
+    uint8_t snap_len = (remain >= (uintptr_t)kSvMaxGuardSnapBytes)
+                           ? (uint8_t)kSvMaxGuardSnapBytes
+                           : (uint8_t)remain;
+    if (snap_len < 8u) {
+      continue;
+    }
+    uint8_t bytes[kSvMaxGuardSnapBytes] = {0};
+    if (!SvSafeCopyBytes(bytes, fn, snap_len)) {
+      if (snap_len > 8u && SvSafeCopyBytes(bytes, fn, 8u)) {
+        snap_len = 8u;
+      } else {
+        continue;
+      }
+    }
+    local_slots[captured].name = kAmsiDisplayNames[i];
+    local_slots[captured].addr = fn;
+    local_slots[captured].snap_len = snap_len;
+    local_slots[captured].span_bytes = 64u;
+    local_slots[captured].valid = true;
+    memcpy(local_slots[captured].orig_bytes, bytes, snap_len);
+    ++captured;
   }
+
   LockAmsiGuard();
-  ++g_amsi_guard_slot.generation;
+  ++g_amsi_guard_generation;
   g_amsi_module_base = amsi_base;
-  g_amsi_guard_slot.name = "amsi!AmsiScanBuffer";
-  g_amsi_guard_slot.addr = fn;
-  memcpy(g_amsi_guard_slot.orig_bytes, bytes, sizeof(bytes));
-  g_amsi_guard_slot.valid = true;
+  g_amsi_module_size = (size_t)exp.size_of_image;
+  g_amsi_guard_slot_count = captured;
+  memset(g_amsi_guard_slots, 0, sizeof(g_amsi_guard_slots));
+  for (uint32_t i = 0u; i < captured; ++i) {
+    local_slots[i].generation = g_amsi_guard_generation;
+    g_amsi_guard_slots[i] = local_slots[i];
+  }
   UnlockAmsiGuard();
 }
 
 static void ClearAmsiGuardSlotIfMatch(_In_ PVOID unloaded_base) {
   LockAmsiGuard();
   if (g_amsi_module_base == unloaded_base) {
-    ++g_amsi_guard_slot.generation;
+    ++g_amsi_guard_generation;
     g_amsi_module_base = NULL;
-    g_amsi_guard_slot.name = NULL;
-    g_amsi_guard_slot.addr = NULL;
-    memset(g_amsi_guard_slot.orig_bytes, 0, sizeof(g_amsi_guard_slot.orig_bytes));
-    g_amsi_guard_slot.valid = false;
+    g_amsi_module_size = 0u;
+    g_amsi_guard_slot_count = 0u;
+    memset(g_amsi_guard_slots, 0, sizeof(g_amsi_guard_slots));
   }
   UnlockAmsiGuard();
 }
@@ -413,6 +468,11 @@ static const SvKnownModuleEntry kSvKnownModules[] = {
     {kSvModIphlpApi, "iphlpapi.dll", 12u},
     {kSvModAmsi, "amsi.dll", 8u},
     {kSvModClrJit, "clrjit.dll", 10u},
+    {kSvModClrJit, "mscorjit.dll", 12u},
+    {kSvModClrJit, "compatjit.dll", 13u},
+    {kSvModMscoree, "mscoree.dll", 11u},
+    {kSvModCoreClr, "coreclr.dll", 11u},
+    {kSvModHostFxr, "hostfxr.dll", 11u},
     {kSvModOle32, "ole32.dll", 9u},
     {kSvModCombase, "combase.dll", 11u},
     {kSvModDbghelp, "dbghelp.dll", 11u},
@@ -525,6 +585,9 @@ static void RecordCoreModuleIfRelevant(_In_ SvModuleId mod_id, _In_ PVOID module
       if (etw_fn != NULL && SvSafeCopyBytes(bytes, etw_fn, sizeof(bytes))) {
         g_etw_guard_slots[captured].name = kEtwDisplayNames[i];
         g_etw_guard_slots[captured].addr = etw_fn;
+        g_etw_guard_slots[captured].snap_len = 8u;
+        // NtTraceEvent is a 32-byte packed syscall stub; EtwEventWrite* bodies span >= 128 bytes.
+        g_etw_guard_slots[captured].span_bytes = (i == 4u) ? 32u : 128u;
         memcpy(g_etw_guard_slots[captured].orig_bytes, bytes, sizeof(bytes));
         g_etw_guard_slots[captured].valid = true;
         if (i == 0u) {
@@ -563,6 +626,11 @@ static void StageSpecsForModuleLocked(_In_ SvModuleId mod_id, _In_ PVOID module_
                                       _In_ const SvPeExportInfo* exp,
                                       _Inout_opt_ SvDeferredHookItem* deferred,
                                       _Inout_opt_ uint32_t* deferred_count) {
+  if (mod_id == kSvModClrJit) {
+    SvHooksClrJitStageModuleLocked(module_base, exp);
+    return;
+  }
+
   const bool is_critical = (mod_id == kSvModNtdll);
 
   for (size_t p = 0u; p < (sizeof(kSvCatalogProviders) / sizeof(kSvCatalogProviders[0])); ++p) {
@@ -635,6 +703,7 @@ static VOID CALLBACK OnLdrDllNotification(_In_ ULONG notification_reason,
         IncrementReloadCycleCountLocked(unload_basename, unload_name_len);
       }
       SvTrampolineMarkModuleUnloaded(unloaded_base);
+      SvHooksClrJitNotifyModuleUnloaded(unloaded_base);
       SvRingUpdateHooksInstalledCount(SvTrampolineGetInstalledCount());
       UnlockBatches();
     }
@@ -692,9 +761,18 @@ static VOID CALLBACK OnLdrDllNotification(_In_ ULONG notification_reason,
       if (!reload_capped && !IsModuleAlreadyProcessedLocked(dll_base)) {
         MarkModuleProcessedLocked(dll_base);
         RecordCoreModuleIfRelevant(mod_id, dll_base, &exp);
+        // Newly loaded DLLs inside LdrRegisterDllNotification have zero threads executing in
+        // them yet; scope off the Late-Attach single-instruction patch restriction while staging.
+        const bool was_late_attach = SvTrampolineGetLateAttachMode();
+        if (was_late_attach) {
+          SvTrampolineSetLateAttachMode(false);
+        }
         SvTrampolineBeginBatch();
         StageSpecsForModuleLocked(mod_id, dll_base, &exp, NULL, NULL);
         (void)SvTrampolineCommitBatch();
+        if (was_late_attach) {
+          SvTrampolineSetLateAttachMode(true);
+        }
         if (mod_id == kSvModAmsi) {
           SnapshotAmsiGuardSlotByBase(dll_base);
         }
@@ -904,6 +982,13 @@ _Use_decl_annotations_ NTSTATUS SvHooksInstallAll(uint32_t* out_installed_count)
     }
   }
 
+  // Strictly outside Loader Lock and g_batch_lock: for Late-Attach (or pre-loaded JIT DLLs),
+  // probe already-initialized clrjit/mscorjit/compatjit singletons via getJit() so
+  // ICorJitCompiler::compileMethod is hooked even when CLR initialized before attachment.
+  if (NT_SUCCESS(st)) {
+    SvHooksClrJitAttachExistingSlots();
+  }
+
   if (entered) {
     SvReentrancyLeave(slot);
   }
@@ -915,11 +1000,9 @@ _Use_decl_annotations_ NTSTATUS SvHooksInstallAll(uint32_t* out_installed_count)
   return (*out_installed_count > 0u) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }
 
-_Use_decl_annotations_ NTSTATUS SvModuleInstallSingleDynamicHook(const char* name,
-                                                                 void* module_base,
-                                                                 void* target_addr,
-                                                                 void* detour_addr,
-                                                                 void** out_trampoline) {
+_Use_decl_annotations_ NTSTATUS SvModuleInstallSingleDynamicHookGuarded(
+    const char* name, void* module_base, void* target_addr, void* detour_addr,
+    void** out_trampoline, volatile const uint32_t* guard_gen, uint32_t expected_gen) {
   if (out_trampoline == NULL) {
     return STATUS_INVALID_PARAMETER;
   }
@@ -929,6 +1012,14 @@ _Use_decl_annotations_ NTSTATUS SvModuleInstallSingleDynamicHook(const char* nam
   const bool entered = SvReentrancyEnter(&slot);
 
   LockBatches();
+  if (guard_gen != NULL && SvAtomicLoadU32(guard_gen) != expected_gen) {
+    UnlockBatches();
+    if (entered) {
+      SvReentrancyLeave(slot);
+    }
+    return STATUS_UNSUCCESSFUL;
+  }
+
   SvTrampolineBeginBatch();
   NTSTATUS st =
       SvTrampolineInstall(name, module_base, false, target_addr, detour_addr, out_trampoline);
@@ -948,6 +1039,15 @@ _Use_decl_annotations_ NTSTATUS SvModuleInstallSingleDynamicHook(const char* nam
     SvReentrancyLeave(slot);
   }
   return st;
+}
+
+_Use_decl_annotations_ NTSTATUS SvModuleInstallSingleDynamicHook(const char* name,
+                                                                 void* module_base,
+                                                                 void* target_addr,
+                                                                 void* detour_addr,
+                                                                 void** out_trampoline) {
+  return SvModuleInstallSingleDynamicHookGuarded(name, module_base, target_addr, detour_addr,
+                                                 out_trampoline, NULL, 0u);
 }
 
 // ---------------------------------------------------------------------------
@@ -1014,15 +1114,45 @@ _Use_decl_annotations_ void SvModuleGetEtwGuardSlots(const SvIntegrityGuardSlot*
   *out_count = count;
 }
 
-_Use_decl_annotations_ bool SvModuleGetAmsiGuardSlot(SvIntegrityGuardSlot* out_slot) {
-  memset(out_slot, 0, sizeof(*out_slot));
+_Use_decl_annotations_ bool SvModuleGetAmsiGuardSnapshot(SvAmsiGuardSnapshot* out_snapshot) {
+  memset(out_snapshot, 0, sizeof(*out_snapshot));
   LockAmsiGuard();
-  const bool valid = g_amsi_guard_slot.valid;
+  const bool valid = (g_amsi_module_base != NULL && g_amsi_module_size >= 0x1000u);
   if (valid) {
-    *out_slot = g_amsi_guard_slot;
+    out_snapshot->generation = g_amsi_guard_generation;
+    out_snapshot->slot_count = g_amsi_guard_slot_count;
+    const uintptr_t base = (uintptr_t)g_amsi_module_base;
+    const uintptr_t end = base + (uintptr_t)g_amsi_module_size;
+    if (end > base) {
+      out_snapshot->amsi_base = base;
+      out_snapshot->amsi_end = end;
+    }
+    for (uint32_t i = 0u; i < g_amsi_guard_slot_count && i < kSvMaxAmsiGuardSlots; ++i) {
+      out_snapshot->slots[i] = g_amsi_guard_slots[i];
+    }
   }
   UnlockAmsiGuard();
   return valid;
+}
+
+_Use_decl_annotations_ bool SvModuleGetAmsiImageRange(uintptr_t* start, uintptr_t* end) {
+  *start = 0u;
+  *end = 0u;
+  LockAmsiGuard();
+  const PVOID base_ptr = g_amsi_module_base;
+  const size_t img_size = g_amsi_module_size;
+  UnlockAmsiGuard();
+  if (base_ptr == NULL || img_size < 0x1000u) {
+    return false;
+  }
+  const uintptr_t base = (uintptr_t)base_ptr;
+  const uintptr_t limit = base + (uintptr_t)img_size;
+  if (limit <= base) {
+    return false;
+  }
+  *start = base;
+  *end = limit;
+  return true;
 }
 
 _Use_decl_annotations_ uint16_t SvHookReadWideToUtf8(const uint16_t* wide_ptr, char* out_buf,

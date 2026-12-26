@@ -465,7 +465,12 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
             }
 
             int hardCapBytes = Math.Min(remainingSandboxBytes, remainingPidBytes);
-            int captureSize = DetermineCaptureSize(targetProcHandle, baseAddress, req.RegionSize, hardCapBytes);
+            int captureSize = DetermineCaptureSize(
+                targetProcHandle,
+                baseAddress,
+                req.RegionSize,
+                req.Reason,
+                hardCapBytes);
             if (captureSize <= 0 || !HasAnyCommittedReadablePage(targetProcHandle, baseAddress, captureSize))
             {
                 return;
@@ -955,6 +960,7 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
         nint processHandle,
         ulong baseAddress,
         ulong requestedSize,
+        uint reason,
         int hardCapBytes)
     {
         byte[] probe = new byte[4096];
@@ -962,10 +968,22 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
         uint peSizeOfImage = 0u;
         if (probeRead >= 0x80)
         {
-            ParsedPeInfo pe = ParsePeHeader(probe.AsSpan(0, probeRead));
-            if (pe.IsValid && pe.SizeOfImage >= 0x200u && pe.SizeOfImage <= (uint)MaxSnapshotBytes)
+            ReadOnlySpan<byte> probeSpan = probe.AsSpan(0, probeRead);
+            ParsedPeInfo pe = ParsePeHeader(probeSpan);
+            if (pe.IsValid)
             {
-                peSizeOfImage = pe.SizeOfImage;
+                if (reason is (uint)SvMemoryPayloadReason.DotNetAssembly or (uint)SvMemoryPayloadReason.AmsiFullScript
+                    && TryMeasureFlatFileDotNetSize(probeSpan, pe, out ulong flatFileSize)
+                    && flatFileSize <= (ulong)MaxSnapshotBytes)
+                {
+                    ulong flatDesired = Math.Max(requestedSize, flatFileSize);
+                    return (int)Math.Min(flatDesired, (ulong)hardCapBytes);
+                }
+
+                if (pe.SizeOfImage >= 0x200u && pe.SizeOfImage <= (uint)MaxSnapshotBytes)
+                {
+                    peSizeOfImage = pe.SizeOfImage;
+                }
             }
         }
 
@@ -989,6 +1007,76 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
         }
 
         return (int)Math.Min(desired, (ulong)hardCapBytes);
+    }
+
+    private static bool TryMeasureFlatFileDotNetSize(
+        ReadOnlySpan<byte> headerProbe,
+        ParsedPeInfo pe,
+        out ulong flatFileSize)
+    {
+        flatFileSize = 0ul;
+        if (!pe.IsValid || pe.NumberOfSections == 0)
+        {
+            return false;
+        }
+
+        int secTableEnd = pe.SectionTableOffset + (pe.NumberOfSections * 40);
+        if (secTableEnd <= 0 || secTableEnd > headerProbe.Length)
+        {
+            return false;
+        }
+
+        uint firstSecVa = uint.MaxValue;
+        uint firstSecRawPtr = 0u;
+        ulong maxRawEnd = 0ul;
+        for (int i = 0; i < pe.NumberOfSections; i++)
+        {
+            int secOff = pe.SectionTableOffset + (i * 40);
+            uint virtualAddress = BinaryPrimitives.ReadUInt32LittleEndian(headerProbe.Slice(secOff + 12, 4));
+            uint rawSize = BinaryPrimitives.ReadUInt32LittleEndian(headerProbe.Slice(secOff + 16, 4));
+            uint rawPtr = BinaryPrimitives.ReadUInt32LittleEndian(headerProbe.Slice(secOff + 20, 4));
+
+            if (virtualAddress > 0u && virtualAddress < firstSecVa)
+            {
+                firstSecVa = virtualAddress;
+                firstSecRawPtr = rawPtr;
+            }
+
+            ulong rawEnd = (ulong)rawPtr + rawSize;
+            if (rawEnd > maxRawEnd)
+            {
+                maxRawEnd = rawEnd;
+            }
+        }
+
+        if (maxRawEnd == 0ul
+            || firstSecVa == uint.MaxValue
+            || firstSecRawPtr < (uint)secTableEnd
+            || firstSecRawPtr >= firstSecVa
+            || firstSecRawPtr >= (uint)headerProbe.Length)
+        {
+            return false;
+        }
+
+        int gapLen = (int)Math.Min(firstSecVa - firstSecRawPtr, (uint)headerProbe.Length - firstSecRawPtr);
+        ReadOnlySpan<byte> gap = headerProbe.Slice((int)firstSecRawPtr, gapLen);
+        bool hasNonZero = false;
+        for (int i = 0; i < gap.Length; i++)
+        {
+            if (gap[i] != 0)
+            {
+                hasNonZero = true;
+                break;
+            }
+        }
+
+        if (!hasNonZero)
+        {
+            return false;
+        }
+
+        flatFileSize = maxRawEnd;
+        return true;
     }
 
     private static ulong MeasureContiguousAllocationBytes(

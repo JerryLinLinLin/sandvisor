@@ -17,6 +17,7 @@
 #include "sv_reentrancy.h"
 #include "sv_ring.h"
 #include "sv_seh.h"
+#include "sv_syscall_ic.h"
 #include "sv_tlv_encoder.h"
 #include "sv_trampoline.h"
 
@@ -831,20 +832,46 @@ static NTSTATUS NTAPI HookNtAllocateVirtualMemory(_In_ HANDLE process_handle,
   const NTSTATUS status =
       orig(process_handle, base_address, zero_bits, region_size, allocation_type, protect);
 
-  const bool is_remote = (process_handle != SV_NT_CURRENT_PROCESS);
+  const bool is_self_proc = IsCurrentProcessHandle(process_handle);
+  const bool is_remote = !is_self_proc;
   const bool is_exec = IsExecProtection(protect);
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
 
+  PVOID out_base = NULL;
+  SIZE_T sz = 0u;
+  if (base_address != NULL) {
+    (void)SvSafeReadPtr(base_address, &out_base);
+  }
+  if (region_size != NULL) {
+    (void)SvSafeCopyBytes(&sz, region_size, sizeof(sz));
+  }
+
+  if (NT_SUCCESS(status) && is_self_proc && out_base != NULL) {
+    if ((allocation_type & MEM_RESERVE) != 0u) {
+      if (SvSyscallIcHasClrJitAllocBases()) {
+        SvSyscallIcRevokeClrJitAllocBase(out_base);
+      }
+      SvHooksClrInvalidateCodeHeapCache(out_base);
+    }
+    if (is_exec && caller.clr_engine_kind == (uint8_t)kSvClrEngineTrustedPath &&
+        SvSyscallIcIsEnabled()) {
+      PVOID alloc_base = out_base;
+      if ((allocation_type & MEM_RESERVE) == 0u) {
+        MEMORY_BASIC_INFORMATION mbi = {0};
+        SIZE_T mbi_len = 0u;
+        if (NT_SUCCESS(NtQueryVirtualMemory(SV_NT_CURRENT_PROCESS, out_base,
+                                            kSvMemoryBasicInformation, &mbi, sizeof(mbi),
+                                            &mbi_len)) &&
+            mbi.AllocationBase != NULL) {
+          alloc_base = mbi.AllocationBase;
+        }
+      }
+      SvSyscallIcRegisterClrJitAllocBase(alloc_base);
+    }
+  }
+
   if (is_remote || is_exec || caller.trust_tier >= kSvCallerTrustApp) {
-    PVOID out_base = NULL;
-    SIZE_T sz = 0u;
-    if (base_address != NULL) {
-      (void)SvSafeReadPtr(base_address, &out_base);
-    }
-    if (region_size != NULL) {
-      (void)SvSafeCopyBytes(&sz, region_size, sizeof(sz));
-    }
     const uint32_t target_pid = SvHookQueryPidFromProcessHandle(process_handle);
     const uint64_t aux = ((uint64_t)protect << 32) | (uint64_t)(sz & 0xFFFFFFFFu);
     SvTlvBuilder tlv;
@@ -878,20 +905,46 @@ static NTSTATUS NTAPI HookNtAllocateVirtualMemoryEx(
   const NTSTATUS status = orig(process_handle, base_address, region_size, allocation_type,
                                page_protection, extended_parameters, extended_parameter_count);
 
-  const bool is_remote = (process_handle != SV_NT_CURRENT_PROCESS);
+  const bool is_self_proc = IsCurrentProcessHandle(process_handle);
+  const bool is_remote = !is_self_proc;
   const bool is_exec = IsExecProtection(page_protection);
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
 
+  PVOID out_base = NULL;
+  SIZE_T sz = 0u;
+  if (base_address != NULL) {
+    (void)SvSafeReadPtr(base_address, &out_base);
+  }
+  if (region_size != NULL) {
+    (void)SvSafeCopyBytes(&sz, region_size, sizeof(sz));
+  }
+
+  if (NT_SUCCESS(status) && is_self_proc && out_base != NULL) {
+    if ((allocation_type & MEM_RESERVE) != 0u) {
+      if (SvSyscallIcHasClrJitAllocBases()) {
+        SvSyscallIcRevokeClrJitAllocBase(out_base);
+      }
+      SvHooksClrInvalidateCodeHeapCache(out_base);
+    }
+    if (is_exec && caller.clr_engine_kind == (uint8_t)kSvClrEngineTrustedPath &&
+        SvSyscallIcIsEnabled()) {
+      PVOID alloc_base = out_base;
+      if ((allocation_type & MEM_RESERVE) == 0u) {
+        MEMORY_BASIC_INFORMATION mbi = {0};
+        SIZE_T mbi_len = 0u;
+        if (NT_SUCCESS(NtQueryVirtualMemory(SV_NT_CURRENT_PROCESS, out_base,
+                                            kSvMemoryBasicInformation, &mbi, sizeof(mbi),
+                                            &mbi_len)) &&
+            mbi.AllocationBase != NULL) {
+          alloc_base = mbi.AllocationBase;
+        }
+      }
+      SvSyscallIcRegisterClrJitAllocBase(alloc_base);
+    }
+  }
+
   if (is_remote || is_exec || caller.trust_tier >= kSvCallerTrustApp) {
-    PVOID out_base = NULL;
-    SIZE_T sz = 0u;
-    if (base_address != NULL) {
-      (void)SvSafeReadPtr(base_address, &out_base);
-    }
-    if (region_size != NULL) {
-      (void)SvSafeCopyBytes(&sz, region_size, sizeof(sz));
-    }
     const uint32_t target_pid = SvHookQueryPidFromProcessHandle(process_handle);
     const uint64_t aux = ((uint64_t)page_protection << 32) | (uint64_t)(sz & 0xFFFFFFFFu);
     SvTlvBuilder tlv;
@@ -1141,8 +1194,9 @@ static NTSTATUS NTAPI HookNtProtectVirtualMemory(_In_opt_ HANDLE process_handle,
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
 
-  // 1. Detect write-enable on ntdll.dll / kernel32.dll / kernelbase.dll .text (unhooking prelude).
-  // Skip ntdll's own internal non-executable .mrdata toggles (LdrpProtectMrdata).
+  // 1. Detect write-enable on ntdll.dll / kernel32.dll / kernelbase.dll .text (unhooking prelude)
+  //    or amsi.dll .text (closes the 128-event short-lived-process AMSI patching race).
+  //    Skip ntdll's own internal non-executable .mrdata toggles (LdrpProtectMrdata).
   const bool is_code_page = have_pre_mbi && IsExecProtection(pre_mbi.Protect);
   if (is_self_proc && IsWriteProtection(new_protect) &&
       (is_code_page || caller.trust_tier >= kSvCallerTrustApp)) {
@@ -1158,16 +1212,44 @@ static NTSTATUS NTAPI HookNtProtectVirtualMemory(_In_opt_ HANDLE process_handle,
                                         caller.trust_tier, caller.caller_rva, (uint64_t)new_protect,
                                         core_dll, core_len);
     }
+
+    uintptr_t amsi_start = 0u;
+    uintptr_t amsi_end = 0u;
+    if (captured_base != NULL && SvModuleGetAmsiImageRange(&amsi_start, &amsi_end) &&
+        RangesOverlapPageRounded((uintptr_t)captured_base, (size_t)captured_size, amsi_start,
+                                 amsi_end)) {
+      event_flags |= (uint16_t)kSvEventFlagUnhookSuspicious;
+      if (SvMarkAmsiProtectTamperOnce()) {
+        SvRingIncrementUnhookDetected();
+        (void)SvRingPublishSecuritySignal(kSvSignalAmsiTampered, kSvSeverityCritical, 96u,
+                                          caller.trust_tier, caller.caller_rva,
+                                          (uint64_t)new_protect, "amsi.dll", 8u);
+      }
+    }
   }
 
-  // 2. Detect RW -> RX transition on MEM_PRIVATE memory (in-memory unpacker / shellcode!).
-  if (NT_SUCCESS(status) && is_self_proc && have_pre_mbi && pre_mbi.Type == MEM_PRIVATE &&
+  // 2. Detect RW -> RX transition on MEM_PRIVATE memory (in-memory unpacker / shellcode!),
+  //    and track verified CLR engine JIT W^X promotions for Syscall IC Layer 2.
+  if (NT_SUCCESS(status) && is_self_proc && have_pre_mbi &&
+      (pre_mbi.Type == MEM_PRIVATE || pre_mbi.Type == MEM_MAPPED) &&
       !IsExecProtection(pre_mbi.Protect) && IsExecProtection(new_protect) &&
       captured_base != NULL) {
     uint8_t probe[64] = {0};
     const SIZE_T eff_size = (captured_size > 0u) ? captured_size : pre_mbi.RegionSize;
-    if (eff_size >= 64u && SvSafeCopyBytes(probe, captured_base, sizeof(probe))) {
-      const bool is_mz = (probe[0] == 'M' && probe[1] == 'Z');
+    const bool have_probe =
+        (eff_size >= 64u && SvSafeCopyBytes(probe, captured_base, sizeof(probe)));
+    const bool is_mz = have_probe && (probe[0] == 'M' && probe[1] == 'Z');
+
+    const bool is_trusted_clr = (caller.clr_engine_kind == (uint8_t)kSvClrEngineTrustedPath);
+    const bool allow_ic_track =
+        is_trusted_clr || (pre_mbi.Type == MEM_MAPPED &&
+                           caller.clr_engine_kind != (uint8_t)kSvClrEngineNone);
+    if (!is_mz && allow_ic_track && pre_mbi.AllocationBase != NULL && SvSyscallIcIsEnabled()) {
+      SvSyscallIcRegisterClrJitAllocBase(pre_mbi.AllocationBase);
+    }
+
+    const bool suppress_clr_wx_fp = (!is_mz && is_trusted_clr && SvHooksClrJitHasActiveHook());
+    if (pre_mbi.Type == MEM_PRIVATE && have_probe && !suppress_clr_wx_fp) {
       if (is_mz || (caller.trust_tier >= kSvCallerTrustApp && eff_size >= 256u)) {
         if (eff_size <= kSvMaxMemoryPayloadChunkBytes) {
           if (SvRingPublishMemoryPayload(kSvMemReasonRwToRxUnpack,
@@ -1239,21 +1321,38 @@ static NTSTATUS NTAPI HookNtMapViewOfSection(_In_ HANDLE section_handle, _In_ HA
       orig(section_handle, process_handle, base_address, zero_bits, commit_size, section_offset,
            view_size, inherit_disposition, allocation_type, win32_protect);
 
+  const bool is_self_proc = IsCurrentProcessHandle(process_handle);
   const uint32_t target_pid = SvHookQueryPidFromProcessHandle(process_handle);
-  const bool is_remote = (target_pid != 0u && target_pid != SvGetCurrentProcessId());
+  const bool is_remote = (!is_self_proc && target_pid != 0u && target_pid != SvGetCurrentProcessId());
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
+
+  PVOID mapped_base = NULL;
+  SIZE_T mapped_size = 0u;
+  if (base_address != NULL) {
+    (void)SvSafeReadPtr(base_address, &mapped_base);
+  }
+  if (view_size != NULL) {
+    (void)SvSafeCopyBytes(&mapped_size, view_size, sizeof(mapped_size));
+  }
+
+  if (NT_SUCCESS(status) && is_self_proc && mapped_base != NULL) {
+    if (SvSyscallIcHasClrJitAllocBases()) {
+      SvSyscallIcRevokeClrJitAllocBase(mapped_base);
+    }
+    SvHooksClrInvalidateCodeHeapCache(mapped_base);
+    if (SvHooksDotNetHasMappedCache()) {
+      SvHooksDotNetInvalidateMappedCache(mapped_base);
+    }
+    if (IsExecProtection(win32_protect) && caller.clr_engine_kind != (uint8_t)kSvClrEngineNone &&
+        SvSyscallIcIsEnabled()) {
+      SvSyscallIcRegisterClrJitAllocBase(mapped_base);
+    }
+  }
+
   if (is_remote || IsExecProtection(win32_protect) || caller.trust_tier >= kSvCallerTrustApp) {
     if (is_remote) {
       RecordHollowSuspectPid(target_pid);
-    }
-    PVOID mapped_base = NULL;
-    SIZE_T mapped_size = 0u;
-    if (base_address != NULL) {
-      (void)SvSafeReadPtr(base_address, &mapped_base);
-    }
-    if (view_size != NULL) {
-      (void)SvSafeCopyBytes(&mapped_size, view_size, sizeof(mapped_size));
     }
     const uint64_t aux = ((uint64_t)target_pid << 32) | (uint64_t)win32_protect;
     SvTlvBuilder tlv;
@@ -1279,8 +1378,8 @@ static NTSTATUS NTAPI HookNtUnmapViewOfSection(_In_ HANDLE process_handle,
     return passthrough_status;
   }
   const void* ret_addr = _ReturnAddress();
-  if (IsCurrentProcessHandle(process_handle) && base_address != NULL &&
-      ShouldBlockSelfUnmap((uintptr_t)base_address)) {
+  const bool is_self_proc = IsCurrentProcessHandle(process_handle);
+  if (is_self_proc && base_address != NULL && ShouldBlockSelfUnmap((uintptr_t)base_address)) {
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
     SvRingIncrementUnhookDetected();
@@ -1291,9 +1390,29 @@ static NTSTATUS NTAPI HookNtUnmapViewOfSection(_In_ HANDLE process_handle,
     return STATUS_ACCESS_DENIED;
   }
 
+  PVOID unmap_alloc_base = NULL;
+  if (is_self_proc && base_address != NULL &&
+      (SvSyscallIcHasClrJitAllocBases() || SvHooksDotNetHasMappedCache())) {
+    MEMORY_BASIC_INFORMATION mbi = {0};
+    SIZE_T mbi_len = 0u;
+    if (NT_SUCCESS(NtQueryVirtualMemory(SV_NT_CURRENT_PROCESS, base_address,
+                                        kSvMemoryBasicInformation, &mbi, sizeof(mbi), &mbi_len)) &&
+        mbi.AllocationBase != NULL) {
+      unmap_alloc_base = mbi.AllocationBase;
+    } else {
+      unmap_alloc_base = base_address;
+    }
+  }
+
   const uint32_t target_pid = SvHookQueryPidFromProcessHandle(process_handle);
   const bool is_remote = (target_pid != 0u && target_pid != SvGetCurrentProcessId());
   volatile NTSTATUS status = orig(process_handle, base_address);
+
+  if (NT_SUCCESS(status) && unmap_alloc_base != NULL) {
+    SvSyscallIcRevokeClrJitAllocBase(unmap_alloc_base);
+    SvHooksClrInvalidateCodeHeapCache(unmap_alloc_base);
+    SvHooksDotNetInvalidateMappedCache(unmap_alloc_base);
+  }
 
   if (is_remote) {
     RecordHollowSuspectPid(target_pid);
@@ -1319,8 +1438,8 @@ static NTSTATUS NTAPI HookNtUnmapViewOfSectionEx(_In_ HANDLE process_handle,
     return passthrough_status;
   }
   const void* ret_addr = _ReturnAddress();
-  if (IsCurrentProcessHandle(process_handle) && base_address != NULL &&
-      ShouldBlockSelfUnmap((uintptr_t)base_address)) {
+  const bool is_self_proc = IsCurrentProcessHandle(process_handle);
+  if (is_self_proc && base_address != NULL && ShouldBlockSelfUnmap((uintptr_t)base_address)) {
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
     SvRingIncrementUnhookDetected();
@@ -1331,9 +1450,29 @@ static NTSTATUS NTAPI HookNtUnmapViewOfSectionEx(_In_ HANDLE process_handle,
     return STATUS_ACCESS_DENIED;
   }
 
+  PVOID unmap_alloc_base = NULL;
+  if (is_self_proc && base_address != NULL &&
+      (SvSyscallIcHasClrJitAllocBases() || SvHooksDotNetHasMappedCache())) {
+    MEMORY_BASIC_INFORMATION mbi = {0};
+    SIZE_T mbi_len = 0u;
+    if (NT_SUCCESS(NtQueryVirtualMemory(SV_NT_CURRENT_PROCESS, base_address,
+                                        kSvMemoryBasicInformation, &mbi, sizeof(mbi), &mbi_len)) &&
+        mbi.AllocationBase != NULL) {
+      unmap_alloc_base = mbi.AllocationBase;
+    } else {
+      unmap_alloc_base = base_address;
+    }
+  }
+
   const uint32_t target_pid = SvHookQueryPidFromProcessHandle(process_handle);
   const bool is_remote = (target_pid != 0u && target_pid != SvGetCurrentProcessId());
   volatile NTSTATUS status = orig(process_handle, base_address, flags);
+
+  if (NT_SUCCESS(status) && unmap_alloc_base != NULL) {
+    SvSyscallIcRevokeClrJitAllocBase(unmap_alloc_base);
+    SvHooksClrInvalidateCodeHeapCache(unmap_alloc_base);
+    SvHooksDotNetInvalidateMappedCache(unmap_alloc_base);
+  }
 
   if (is_remote) {
     RecordHollowSuspectPid(target_pid);
@@ -1443,6 +1582,8 @@ static NTSTATUS NTAPI HookNtSetContextThread(_In_ HANDLE thread_handle,
   uint32_t pid = 0u;
   uint32_t tid = 0u;
   SvHookQueryPidTidFromThreadHandle(thread_handle, &pid, &tid);
+  const bool is_self_proc = (pid == 0u || pid == SvGetCurrentProcessId());
+  SvCheckContextHwbpTamper(context, is_self_proc, ret_addr);
   PVOID pc = NULL;
   if (context != NULL) {
 #if defined(_M_AMD64)
@@ -3065,21 +3206,38 @@ static NTSTATUS NTAPI HookNtMapViewOfSectionEx(
       orig(section_handle, process_handle, base_address, section_offset, view_size, allocation_type,
            win32_protect, extended_parameters, extended_parameter_count);
 
+  const bool is_self_proc = IsCurrentProcessHandle(process_handle);
   const uint32_t target_pid = SvHookQueryPidFromProcessHandle(process_handle);
-  const bool is_remote = (target_pid != 0u && target_pid != SvGetCurrentProcessId());
+  const bool is_remote = (!is_self_proc && target_pid != 0u && target_pid != SvGetCurrentProcessId());
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
+
+  PVOID mapped_base = NULL;
+  SIZE_T mapped_size = 0u;
+  if (base_address != NULL) {
+    (void)SvSafeReadPtr(base_address, &mapped_base);
+  }
+  if (view_size != NULL) {
+    (void)SvSafeCopyBytes(&mapped_size, view_size, sizeof(mapped_size));
+  }
+
+  if (NT_SUCCESS(status) && is_self_proc && mapped_base != NULL) {
+    if (SvSyscallIcHasClrJitAllocBases()) {
+      SvSyscallIcRevokeClrJitAllocBase(mapped_base);
+    }
+    SvHooksClrInvalidateCodeHeapCache(mapped_base);
+    if (SvHooksDotNetHasMappedCache()) {
+      SvHooksDotNetInvalidateMappedCache(mapped_base);
+    }
+    if (IsExecProtection(win32_protect) && caller.clr_engine_kind != (uint8_t)kSvClrEngineNone &&
+        SvSyscallIcIsEnabled()) {
+      SvSyscallIcRegisterClrJitAllocBase(mapped_base);
+    }
+  }
+
   if (is_remote || IsExecProtection(win32_protect) || caller.trust_tier >= kSvCallerTrustApp) {
     if (is_remote) {
       RecordHollowSuspectPid(target_pid);
-    }
-    PVOID mapped_base = NULL;
-    SIZE_T mapped_size = 0u;
-    if (base_address != NULL) {
-      (void)SvSafeReadPtr(base_address, &mapped_base);
-    }
-    if (view_size != NULL) {
-      (void)SvSafeCopyBytes(&mapped_size, view_size, sizeof(mapped_size));
     }
     const uint64_t aux = ((uint64_t)target_pid << 32) | (uint64_t)win32_protect;
     SvTlvBuilder tlv;
@@ -3134,6 +3292,9 @@ static NTSTATUS NTAPI HookNtContinue(_In_ PCONTEXT context_record, _In_ BOOLEAN 
   const void* ret_addr = _ReturnAddress();
   uint32_t slot = 0u;
   if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    // Inspect HWBP debug registers unconditionally BEFORE orig() because VEH handlers resume via
+    // ntdll!KiUserExceptionDispatcher -> NtContinue (caller trust_tier == 0).
+    SvCheckContextHwbpTamper(context_record, true, ret_addr);
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
     PVOID pc = ReadContextPc(context_record);
@@ -3156,6 +3317,7 @@ static NTSTATUS NTAPI HookNtContinueEx(_In_ PCONTEXT context_record, _In_opt_ PV
   const void* ret_addr = _ReturnAddress();
   uint32_t slot = 0u;
   if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCheckContextHwbpTamper(context_record, true, ret_addr);
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
     PVOID pc = ReadContextPc(context_record);
