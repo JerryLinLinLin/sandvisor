@@ -1654,6 +1654,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             || current.TemplateMemoryLimitMb != incoming.TemplateMemoryLimitMb
             || current.TemplateNetworkMode != incoming.TemplateNetworkMode
             || current.TemplateClipboardMode != incoming.TemplateClipboardMode
+            || current.TemplateTrimBackgroundServices != incoming.TemplateTrimBackgroundServices
+            || current.TemplateDisableSmartAppControl != incoming.TemplateDisableSmartAppControl
             || !SandboxRuntimeCoordinator.AreNetworkConfigsEqual(
                 current.TemplateCustomNetworkProfile,
                 incoming.TemplateCustomNetworkProfile);

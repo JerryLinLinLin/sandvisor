@@ -466,8 +466,8 @@
   "Settings.SectionAbout": "關於",
   "Settings.AboutDescription": "硬體虛擬化 Windows 桌面沙盒",
   "Nav.Inspector": "行為監視",
-  "Settings.SectionTemplateDefaults": "範本編輯器預設設定",
-  "Tip.SettingsTemplateDefaults": "僅在開啟軟體範本安裝或更新軟體時套用。這些設定不會保存在範本內，也不會覆蓋沙盒本身的設定。",
+  "Settings.SectionTemplateDefaults": "軟體範本預設設定",
+  "Tip.SettingsTemplateDefaults": "CPU、記憶體、網路與剪貼簿僅在開啟範本編輯桌面時套用；下方的系統精簡項會寫入新建的軟體範本，並由後續沙盒繼承。",
   "Sandboxes.TabStatus": "狀態",
   "Sandboxes.StatusOverviewTitle": "活動概覽",
   "Sandboxes.OpenInInspector": "在行為監視中開啟 →",
@@ -1240,5 +1240,11 @@
   "Inspector.ProcessFilterWithSignals": "含安全訊號",
   "Agent.TamperedShort": "監控疑似遭竄改",
   "Agent.InspectorTamperedBanner": "偵測到沙盒內監控元件疑似遭到竄改，主機端已保存的記錄與網路隔離仍正常生效。",
-  "Agent.InspectorViewTamperEvents": "檢視竄改記錄"
+  "Agent.InspectorViewTamperEvents": "檢視竄改記錄",
+  "Settings.DefaultDisableWindowsSecurityLabel": "關閉 Windows 安全性防護",
+  "Tip.SettingsDefaultDisableWindowsSecurity": "在新沙盒內關閉 SmartScreen 篩選與 Microsoft Defender 即時保護，加快安裝檔與應用程式首次啟動速度並避免樣本分析時遭自動隔離。本機仍受 Hyper-V 硬體隔離保護。關閉 Defender 即時保護需使用新建的軟體範本。",
+  "Settings.TemplateTrimBackgroundServicesLabel": "精簡背景服務與自動更新",
+  "Tip.SettingsTemplateTrimBackgroundServices": "建立新範本時停用非必要系統服務、排程工作、系統遙測以及 Windows、市集與 Edge 背景自動更新，降低待機 CPU 與記憶體佔用。仍支援手動安裝軟體。",
+  "Settings.TemplateDisableSmartAppControlLabel": "關閉 Smart App Control",
+  "Tip.SettingsTemplateDisableSmartAppControl": "建立新範本時將 Windows 11 預設的 Smart App Control 從評估模式切換為關閉，消除應用程式啟動時的雲端信譽與程式碼完整性檢查延遲。"
 }

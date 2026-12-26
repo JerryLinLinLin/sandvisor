@@ -10,7 +10,7 @@ namespace Sandvisor.App.ViewModels;
 /// </summary>
 public sealed partial class SettingsSearchFilter : ObservableObject
 {
-    private const int TotalSettingsRowCount = 34;
+    private const int TotalSettingsRowCount = 37;
 
     // Section 1: General & Appearance
     [ObservableProperty] public partial bool ShowLanguage { get; set; } = true;
@@ -36,12 +36,15 @@ public sealed partial class SettingsSearchFilter : ObservableObject
     [ObservableProperty] public partial bool ShowDefaultClipboard { get; set; } = true;
     [ObservableProperty] public partial bool ShowDefaultBorderColor { get; set; } = true;
     [ObservableProperty] public partial bool ShowGracePeriod { get; set; } = true;
+    [ObservableProperty] public partial bool ShowDefaultDisableWindowsSecurity { get; set; } = true;
     [ObservableProperty] public partial bool ShowSectionSandboxDefaults { get; set; } = true;
 
-    // Section 3: Template Editor Defaults
+    // Section 3: Template Defaults
     [ObservableProperty] public partial bool ShowTemplateResources { get; set; } = true;
     [ObservableProperty] public partial bool ShowTemplateNetwork { get; set; } = true;
     [ObservableProperty] public partial bool ShowTemplateClipboard { get; set; } = true;
+    [ObservableProperty] public partial bool ShowTemplateTrimBackgroundServices { get; set; } = true;
+    [ObservableProperty] public partial bool ShowTemplateDisableSmartAppControl { get; set; } = true;
     [ObservableProperty] public partial bool ShowSectionTemplateDefaults { get; set; } = true;
 
     // Section 4: Behavior Analysis
@@ -134,14 +137,42 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         ShowDefaultClipboard = Matches(terms, secSandbox, loc.SettingsDefaultClipboardLabel, $"{loc.SandboxesClipboardDisabled} {loc.SandboxesClipboardHostToGuest} {loc.SandboxesClipboardBidirectional} clipboard copy paste 剪贴板");
         ShowDefaultBorderColor = Matches(terms, secSandbox, loc.SettingsDefaultBorderColorLabel, "border color accent window 窗口边框 颜色");
         ShowGracePeriod = Matches(terms, secSandbox, loc.SettingsGracePeriodLabel, $"{loc.TipSettingsGracePeriod} grace delay exit auto clean 延迟清理 关闭后");
-        ShowSectionSandboxDefaults = ShowDefaultLifecycle || ShowDefaultNetwork || ShowDefaultTemplate || ShowDefaultDropLocation || ShowDefaultResources || ShowDefaultGpu || ShowDefaultClipboard || ShowDefaultBorderColor || ShowGracePeriod;
+        ShowDefaultDisableWindowsSecurity = Matches(
+            terms,
+            secSandbox,
+            loc.SettingsDefaultDisableWindowsSecurityLabel,
+            $"{loc.TipSettingsDefaultDisableWindowsSecurity} windows security defender smartscreen smart screen antivirus realtime protection 安全 防护 杀毒 实时保护 筛选 安全性 セキュリティ");
+        ShowSectionSandboxDefaults = ShowDefaultLifecycle
+            || ShowDefaultNetwork
+            || ShowDefaultTemplate
+            || ShowDefaultDropLocation
+            || ShowDefaultResources
+            || ShowDefaultGpu
+            || ShowDefaultClipboard
+            || ShowDefaultBorderColor
+            || ShowGracePeriod
+            || ShowDefaultDisableWindowsSecurity;
 
-        // Section 3: Template Editor Defaults
-        string secTemplate = $"{loc.SettingsSectionTemplateDefaults} template editor defaults 模板编辑 模板";
+        // Section 3: Template Defaults
+        string secTemplate = $"{loc.SettingsSectionTemplateDefaults} template defaults editor 模板编辑 软件模板 模板 範本 テンプレート";
         ShowTemplateResources = Matches(terms, secTemplate, loc.SettingsDefaultResourcesLabel, "cpu memory ram cores resources 内存 核 资源");
         ShowTemplateNetwork = Matches(terms, secTemplate, loc.SettingsDefaultNetworkLabel, $"{loc.HomePrefOffline} {loc.HomePrefInternetOnly} network offline internet nat vpn 网络 断网 仅外网 自定义");
         ShowTemplateClipboard = Matches(terms, secTemplate, loc.SettingsDefaultClipboardLabel, "clipboard copy paste 剪贴板");
-        ShowSectionTemplateDefaults = ShowTemplateResources || ShowTemplateNetwork || ShowTemplateClipboard;
+        ShowTemplateTrimBackgroundServices = Matches(
+            terms,
+            secTemplate,
+            loc.SettingsTemplateTrimBackgroundServicesLabel,
+            $"{loc.TipSettingsTemplateTrimBackgroundServices} background services scheduled tasks telemetry edge windows update onedrive widgets optimization 后台 服务 计划任务 遥测 精简 优化 自動更新 バックグラウンド");
+        ShowTemplateDisableSmartAppControl = Matches(
+            terms,
+            secTemplate,
+            loc.SettingsTemplateDisableSmartAppControlLabel,
+            $"{loc.TipSettingsTemplateDisableSmartAppControl} smart app control sac evaluation code integrity performance 智能应用控制 评估 性能 スマート アプリ コントロール");
+        ShowSectionTemplateDefaults = ShowTemplateResources
+            || ShowTemplateNetwork
+            || ShowTemplateClipboard
+            || ShowTemplateTrimBackgroundServices
+            || ShowTemplateDisableSmartAppControl;
 
         // Section 4: Behavior Analysis
         string secBehavior = $"{loc.SettingsSectionBehaviorAnalysis} behavior analysis inspector telemetry 行为监视 行为分析";
@@ -214,9 +245,12 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         if (ShowDefaultClipboard) { matches++; }
         if (ShowDefaultBorderColor) { matches++; }
         if (ShowGracePeriod) { matches++; }
+        if (ShowDefaultDisableWindowsSecurity) { matches++; }
         if (ShowTemplateResources) { matches++; }
         if (ShowTemplateNetwork) { matches++; }
         if (ShowTemplateClipboard) { matches++; }
+        if (ShowTemplateTrimBackgroundServices) { matches++; }
+        if (ShowTemplateDisableSmartAppControl) { matches++; }
         if (ShowBehaviorMonitoring) { matches++; }
         if (ShowApiHooking) { matches++; }
         if (ShowMaxTelemetryStorage) { matches++; }
@@ -264,11 +298,14 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         ShowDefaultClipboard = true;
         ShowDefaultBorderColor = true;
         ShowGracePeriod = true;
+        ShowDefaultDisableWindowsSecurity = true;
         ShowSectionSandboxDefaults = true;
 
         ShowTemplateResources = true;
         ShowTemplateNetwork = true;
         ShowTemplateClipboard = true;
+        ShowTemplateTrimBackgroundServices = true;
+        ShowTemplateDisableSmartAppControl = true;
         ShowSectionTemplateDefaults = true;
 
         ShowBehaviorMonitoring = true;

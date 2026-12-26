@@ -2142,4 +2142,22 @@ internal sealed partial class SandboxRuntimeCoordinator
         ILogger logger,
         string sandboxId,
         string phase);
+
+    [LoggerMessage(
+        EventId = 2061,
+        Level = LogLevel.Warning,
+        Message = "Failed to apply guest Windows Security policy for sandbox {SandboxId} (vm={RuntimeVmId}).")]
+    private static partial void LogGuestWindowsSecurityPolicyWarning(
+        ILogger logger,
+        string sandboxId,
+        Guid runtimeVmId);
+
+    [LoggerMessage(
+        EventId = 2062,
+        Level = LogLevel.Warning,
+        Message = "Template for sandbox {SandboxId} (vm={RuntimeVmId}) still has Windows Defender Tamper Protection active; SmartScreen policy was applied, but disabling Defender real-time protection requires a template created with offline Tamper Protection unlock.")]
+    private static partial void LogGuestWindowsSecurityTamperProtectionWarning(
+        ILogger logger,
+        string sandboxId,
+        Guid runtimeVmId);
 }

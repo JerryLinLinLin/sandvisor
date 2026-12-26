@@ -435,7 +435,10 @@ public sealed record SandvisorGlobalSettings(
     bool EnableSidebarMica = true,
     FileDeliveryMode HomeFileDeliveryMode = FileDeliveryMode.Auto,
     int MaxActivityStorageMb = 1024,
-    bool EnableApiHooking = false);
+    bool EnableApiHooking = false,
+    bool DefaultDisableWindowsSecurity = true,
+    bool TemplateTrimBackgroundServices = true,
+    bool TemplateDisableSmartAppControl = true);
 
 public sealed record UserSettingsOverride(
     string? DefaultTemplateId = null,
@@ -460,7 +463,8 @@ public sealed record UserSettingsOverride(
     string? HomeTargetMode = null,
     string? HomeSelectedSandboxId = null,
     bool? EnableSidebarMica = null,
-    FileDeliveryMode? HomeFileDeliveryMode = null)
+    FileDeliveryMode? HomeFileDeliveryMode = null,
+    bool? DefaultDisableWindowsSecurity = null)
 {
     public bool IsEmpty() =>
         DefaultTemplateId is null
@@ -485,7 +489,8 @@ public sealed record UserSettingsOverride(
         && HomeTargetMode is null
         && HomeSelectedSandboxId is null
         && EnableSidebarMica is null
-        && HomeFileDeliveryMode is null;
+        && HomeFileDeliveryMode is null
+        && DefaultDisableWindowsSecurity is null;
 }
 
 public sealed record SandvisorStateDocument(
@@ -560,6 +565,7 @@ public sealed record SandvisorStateDocument(
             HomeSelectedSandboxId = ov.HomeSelectedSandboxId ?? Settings.HomeSelectedSandboxId,
             EnableSidebarMica = ov.EnableSidebarMica ?? Settings.EnableSidebarMica,
             HomeFileDeliveryMode = ov.HomeFileDeliveryMode ?? Settings.HomeFileDeliveryMode,
+            DefaultDisableWindowsSecurity = ov.DefaultDisableWindowsSecurity ?? Settings.DefaultDisableWindowsSecurity,
         };
     }
 }

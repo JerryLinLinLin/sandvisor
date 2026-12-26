@@ -175,10 +175,13 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             SelectedDefaultClipboard = ClipboardOptions[0];
             DefaultBorderAccentHex = "#0066CC";
             ProcessExitGracePeriodSeconds = 30;
+            DefaultDisableWindowsSecurity = true;
             TemplateCpuOption = CpuOptions[1];
             TemplateMemoryGbOption = MemoryGbOptions[1];
             TemplateNetworkMode = NetworkIsolationMode.InternetOnly;
             SelectedTemplateClipboard = ClipboardOptions[2];
+            TemplateTrimBackgroundServices = true;
+            TemplateDisableSmartAppControl = true;
             EnableBehaviorMonitoring = true;
             EnableApiHooking = false;
             SelectedMaxTelemetryStorage = TelemetryStorageQuotaOptions[2];
@@ -398,6 +401,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     public partial string DefaultBorderAccentHex { get; set; }
 
     [ObservableProperty]
+    public partial bool DefaultDisableWindowsSecurity { get; set; }
+
+    [ObservableProperty]
     public partial CpuOptionItem? TemplateCpuOption { get; set; }
 
     [ObservableProperty]
@@ -436,6 +442,12 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     public partial ClipboardOptionItem? SelectedTemplateClipboard { get; set; }
+
+    [ObservableProperty]
+    public partial bool TemplateTrimBackgroundServices { get; set; }
+
+    [ObservableProperty]
+    public partial bool TemplateDisableSmartAppControl { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanToggleApiHooking))]
@@ -1267,6 +1279,11 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         TriggerAutoSave(debounce: false);
     }
 
+    partial void OnDefaultDisableWindowsSecurityChanged(bool value)
+    {
+        TriggerAutoSave(debounce: false);
+    }
+
     partial void OnTemplateCpuOptionChanged(CpuOptionItem? value)
     {
         if (_suppressAutoSave || value is null)
@@ -1318,6 +1335,28 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
 
         MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.TemplateClipboardMode));
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnTemplateTrimBackgroundServicesChanged(bool value)
+    {
+        if (_suppressAutoSave)
+        {
+            return;
+        }
+
+        MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.TemplateTrimBackgroundServices));
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnTemplateDisableSmartAppControlChanged(bool value)
+    {
+        if (_suppressAutoSave)
+        {
+            return;
+        }
+
+        MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.TemplateDisableSmartAppControl));
         TriggerAutoSave(debounce: false);
     }
 
@@ -1888,12 +1927,15 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         SelectedDefaultClipboard = FindClipboardOption(settings.DefaultClipboardMode);
         ApplyBorderAccentSelection(string.IsNullOrWhiteSpace(settings.DefaultBorderAccentHex) ? "#0066CC" : settings.DefaultBorderAccentHex);
         ProcessExitGracePeriodSeconds = Math.Clamp(settings.ProcessExitGracePeriodSeconds, 10, 300);
+        DefaultDisableWindowsSecurity = settings.DefaultDisableWindowsSecurity;
 
         TemplateCpuOption = FindNearestCpuOption(settings.TemplateProcessorCount);
         TemplateMemoryGbOption = FindNearestMemoryOption(Math.Max(2, settings.TemplateMemoryLimitMb / 1024));
         TemplateCustomNetworkProfile = settings.TemplateCustomNetworkProfile;
         TemplateNetworkMode = settings.TemplateNetworkMode;
         SelectedTemplateClipboard = FindClipboardOption(settings.TemplateClipboardMode);
+        TemplateTrimBackgroundServices = settings.TemplateTrimBackgroundServices;
+        TemplateDisableSmartAppControl = settings.TemplateDisableSmartAppControl;
 
         AppThemeMode parsedTheme = ParseThemeMode(settings.UiTheme);
         SelectedThemeMode = parsedTheme;
@@ -2023,6 +2065,13 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             TemplateClipboardMode = editedFields.Contains(nameof(SandvisorGlobalSettings.TemplateClipboardMode))
                 ? (SelectedTemplateClipboard?.Value ?? ClipboardMode.Bidirectional)
                 : _loadedSettings.TemplateClipboardMode,
+            TemplateTrimBackgroundServices = editedFields.Contains(nameof(SandvisorGlobalSettings.TemplateTrimBackgroundServices))
+                ? TemplateTrimBackgroundServices
+                : _loadedSettings.TemplateTrimBackgroundServices,
+            TemplateDisableSmartAppControl = editedFields.Contains(nameof(SandvisorGlobalSettings.TemplateDisableSmartAppControl))
+                ? TemplateDisableSmartAppControl
+                : _loadedSettings.TemplateDisableSmartAppControl,
+            DefaultDisableWindowsSecurity = DefaultDisableWindowsSecurity,
             EnableBehaviorMonitoring = editedFields.Contains(nameof(SandvisorGlobalSettings.EnableBehaviorMonitoring))
                 ? EnableBehaviorMonitoring
                 : _loadedSettings.EnableBehaviorMonitoring,
@@ -2076,6 +2125,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             && left.TemplateNetworkMode == right.TemplateNetworkMode
             && SandboxesViewModel.AreNetworksEquivalent(left.TemplateCustomNetworkProfile, right.TemplateCustomNetworkProfile)
             && left.TemplateClipboardMode == right.TemplateClipboardMode
+            && left.TemplateTrimBackgroundServices == right.TemplateTrimBackgroundServices
+            && left.TemplateDisableSmartAppControl == right.TemplateDisableSmartAppControl
+            && left.DefaultDisableWindowsSecurity == right.DefaultDisableWindowsSecurity
             && left.EnableBehaviorMonitoring == right.EnableBehaviorMonitoring
             && left.EnableApiHooking == right.EnableApiHooking
             && left.MaxTelemetryStorageMb == right.MaxTelemetryStorageMb

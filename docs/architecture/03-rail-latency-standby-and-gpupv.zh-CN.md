@@ -92,7 +92,7 @@ Sandvisor 通过双环回桥接将宿主机与客机连接起来。在虚拟机�
 
 首次用户配置创建从日常启动前移到一次性模板构建。封存新第 1 层软件模板前，Sandvisor 会在模板虚拟机内执行一次尽力而为的隐藏完整桌面登录。Windows 11 借此生成 `UsrClass.dat` 并运行 Active Setup。同时完成 AppReadiness 与内置 AppX 应用注册。此后基于该只读模板派生的每台沙盒都能即刻使用就绪的用户配置。
 
-为在启动阶段为应用留出处理器与磁盘带宽，Sandvisor 启用了[第二章](02-storage-templates-and-software-store.zh-CN.md)详述的两阶段客机后台加固策略。该策略保留 Windows Defender，同时抑制 Windows 与 Edge 后台更新、计划任务及登录闪窗。
+为在启动阶段为应用留出处理器与磁盘带宽，Sandvisor 启用了[第二章](02-storage-templates-and-software-store.zh-CN.md)详述的两阶段客机后台加固与 Smart App Control 策略。默认情况下，模板抑制 Windows 与 Edge 后台更新、冗余计划任务、Smart App Control 评估检查与登录闪窗，新沙盒则默认动态关闭客机内 SmartScreen 与 Windows Defender 实时扫描，并可在新沙盒默认配置中随时重新开启。
 
 ### 第三层：隐藏桌面 `WTSDisconnected` RAIL 会话 1 预热
 

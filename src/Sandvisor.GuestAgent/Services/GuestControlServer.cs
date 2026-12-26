@@ -1068,6 +1068,8 @@ public sealed partial class GuestControlServer : IAsyncDisposable
                     HandleBootstrapSessionKey(request),
                 string c when c.Equals(GuestControlCommands.ConfigureClipboardPolicy, StringComparison.OrdinalIgnoreCase) =>
                     HandleConfigureClipboardPolicy(request),
+                string c when c.Equals(GuestControlCommands.ConfigureWindowsSecurityPolicy, StringComparison.OrdinalIgnoreCase) =>
+                    HandleConfigureWindowsSecurityPolicy(request, cancellationToken),
                 string c when c.Equals(GuestControlCommands.ShutdownGuest, StringComparison.OrdinalIgnoreCase) =>
                     await HandleShutdownGuestAsync(requestId, cancellationToken).ConfigureAwait(false),
                 string c when c.Equals(GuestControlCommands.ExecJobControl, StringComparison.OrdinalIgnoreCase) =>

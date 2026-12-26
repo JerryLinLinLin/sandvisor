@@ -467,7 +467,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             Assert.True(searchHeader.IsEffectivelyVisible);
             Assert.False(emptyState.IsEffectivelyVisible);
             Assert.False(viewModel.Settings.HasSearchQuery);
-            Assert.Equal(34, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(37, viewModel.Settings.Search.MatchCount);
 
             if (!string.IsNullOrWhiteSpace(captureDir))
             {
@@ -563,7 +563,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             Assert.True(viewModel.Settings.Search.ShowSectionAbout);
             Assert.True(viewModel.Settings.Search.IsAboutFirstVisible);
 
-            // Non-matching query displays empty state and ClearSearch restores all 31 rows.
+            // Non-matching query displays empty state and ClearSearch restores all 37 rows.
             viewModel.Settings.SearchQuery = "nonexistent-setting-xyz";
             PumpUi(window);
             Assert.True(viewModel.Settings.Search.HasNoMatches);
@@ -573,7 +573,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             PumpUi(window);
             Assert.False(viewModel.Settings.HasSearchQuery);
             Assert.False(emptyState.IsEffectivelyVisible);
-            Assert.Equal(34, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(37, viewModel.Settings.Search.MatchCount);
             Assert.True(viewModel.Settings.Search.IsGeneralFirstVisible);
 
             // Ctrl+F focuses the search input cleanly.
@@ -769,7 +769,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(34, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(37, viewModel.Settings.Search.MatchCount);
 
             // 3. Privacy Policy button opens exact Policy 10.5.1 repository PRIVACY.md URL.
             string? openedUrl = null;
@@ -1384,7 +1384,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(34, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(37, viewModel.Settings.Search.MatchCount);
 
             // 3. Direct "Update all (1)" updates outdated Antigravity in place and shows a properly formatted Status Toast.
             await viewModel.Settings.UpdateAllAgentSkillsCommand.ExecuteAsync(null);
@@ -1920,7 +1920,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(34, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(37, viewModel.Settings.Search.MatchCount);
 
             if (!string.IsNullOrWhiteSpace(captureDir))
             {
@@ -2073,6 +2073,204 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             PumpUi(window);
             Assert.Empty(viewModel.Activity.VisibleEntries);
             Assert.False(viewModel.Activity.HasSelectedEntry);
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task SettingsSandboxPerformanceAndSecurityTogglesSearchAndScreenshotsWorkEndToEnd()
+    {
+        string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+
+        SandvisorStateDocument seedState = CreateSeedState(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        var backend = new RecordingBackendClient(seedState)
+        {
+            HasAdminAccess = false,
+            AdminSessionRequestHandler = _ => Task.FromResult(false),
+        };
+        backend.CustomHandler = (req, _) =>
+        {
+            if (req.Command == IpcCommands.UpdateSettings && req.Settings is not null)
+            {
+                if (!backend.HasAdminAccess
+                    && (req.Settings.TemplateTrimBackgroundServices != seedState.Settings.TemplateTrimBackgroundServices
+                        || req.Settings.TemplateDisableSmartAppControl != seedState.Settings.TemplateDisableSmartAppControl))
+                {
+                    return Task.FromResult<IpcResponse?>(new IpcResponse(
+                        req.RequestId,
+                        Success: false,
+                        ErrorMessage: "Elevation required.",
+                        ErrorCode: IpcErrorCodes.ElevationRequired,
+                        HasAdminAccess: false));
+                }
+            }
+
+            return Task.FromResult<IpcResponse?>(null);
+        };
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            viewModel.NavigateSettingsCommand.Execute(null);
+            PumpUi(window);
+
+            SettingsView settingsView = FindSingleDescendant<SettingsView>(window);
+            ScrollViewer settingsScroll = Assert.IsType<ScrollViewer>(settingsView.FindControl<ScrollViewer>("SettingsScrollViewer"));
+            ToggleButton winSecToggle = Assert.IsType<ToggleButton>(settingsView.FindControl<ToggleButton>("DefaultDisableWindowsSecurityToggle"));
+            ToggleButton trimToggle = Assert.IsType<ToggleButton>(settingsView.FindControl<ToggleButton>("TemplateTrimBackgroundServicesToggle"));
+            ToggleButton sacToggle = Assert.IsType<ToggleButton>(settingsView.FindControl<ToggleButton>("TemplateDisableSmartAppControlToggle"));
+
+            // 1. Performance defaults: Disable Windows Security ON, template optimizations ON.
+            Assert.True(viewModel.Settings.DefaultDisableWindowsSecurity);
+            Assert.Equal(true, winSecToggle.IsChecked);
+            Assert.True(viewModel.Settings.TemplateTrimBackgroundServices);
+            Assert.Equal(true, trimToggle.IsChecked);
+            Assert.True(viewModel.Settings.TemplateDisableSmartAppControl);
+            Assert.Equal(true, sacToggle.IsChecked);
+
+            // Verify Template Defaults section header localization across all 4 locales with zero middot regressions.
+            foreach (string lang in new[]
+            {
+                SandvisorLocalizer.EnglishLanguageCode,
+                SandvisorLocalizer.SimplifiedChineseLanguageCode,
+                SandvisorLocalizer.TraditionalChineseLanguageCode,
+                SandvisorLocalizer.JapaneseLanguageCode,
+            })
+            {
+                SandvisorLocalizer.SetLanguage(lang);
+                Assert.False(string.IsNullOrWhiteSpace(Loc.Instance.SettingsSectionTemplateDefaults));
+                Assert.DoesNotContain('·', Loc.Instance.SettingsSectionTemplateDefaults);
+                Assert.False(string.IsNullOrWhiteSpace(Loc.Instance.SettingsDefaultDisableWindowsSecurityLabel));
+                Assert.False(string.IsNullOrWhiteSpace(Loc.Instance.SettingsTemplateTrimBackgroundServicesLabel));
+                Assert.False(string.IsNullOrWhiteSpace(Loc.Instance.SettingsTemplateDisableSmartAppControlLabel));
+            }
+
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            PumpUi(window);
+
+            // Scroll so both Default Sandbox Settings (bottom) and Template Defaults are visible together.
+            Border winSecRow = Assert.IsType<Border>(settingsView.FindControl<Border>("DefaultDisableWindowsSecurityRow"));
+            Point? winSecPos = winSecRow.TranslatePoint(new Point(0, 0), settingsView);
+            double targetOffset = Math.Max(0, (winSecPos?.Y ?? 460) - 240);
+            settingsScroll.Offset = new Vector(0, targetOffset);
+            PumpUi(window);
+
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                CaptureIfRequested(window, captureDir, "ui-perf-settings-default-zh-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "ui-perf-settings-default-zh-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+            }
+
+            // 2. Non-admin toggles Disable Windows Security OFF -> persists without elevation.
+            viewModel.Settings.DefaultDisableWindowsSecurity = false;
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            Assert.False(backend.CurrentState.Settings.DefaultDisableWindowsSecurity);
+            Assert.Equal(false, winSecToggle.IsChecked);
+
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                CaptureIfRequested(window, captureDir, "ui-perf-settings-winsec-off-zh-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "ui-perf-settings-winsec-off-zh-dark.png");
+
+                // Restore default ON and capture English Light + Dark and compact 820x560 width to verify zero text truncation.
+                viewModel.Settings.DefaultDisableWindowsSecurity = true;
+                await viewModel.Settings.WaitForPendingSaveAsync();
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "ui-perf-settings-default-en-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "ui-perf-settings-default-en-dark.png");
+
+                double origWidth = window.Width;
+                double origHeight = window.Height;
+                window.Width = 820;
+                window.Height = 560;
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "ui-perf-settings-default-en-compact-light.png", minWidth: 800, minHeight: 540);
+                window.Width = origWidth;
+                window.Height = origHeight;
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+                PumpUi(window);
+                viewModel.Settings.DefaultDisableWindowsSecurity = false;
+                await viewModel.Settings.WaitForPendingSaveAsync();
+                PumpUi(window);
+            }
+
+            // 3. Sticky search indexes all 3 new rows cleanly across languages.
+            viewModel.Settings.SearchQuery = "Smart App Control";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowSectionTemplateDefaults);
+            Assert.True(viewModel.Settings.Search.ShowTemplateDisableSmartAppControl);
+
+            viewModel.Settings.SearchQuery = "精简后台服务";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowTemplateTrimBackgroundServices);
+
+            viewModel.Settings.SearchQuery = "Defender";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowDefaultDisableWindowsSecurity);
+
+            viewModel.Settings.SearchQuery = "GPU";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.False(viewModel.Settings.Search.ShowDefaultDisableWindowsSecurity);
+
+            viewModel.Settings.ClearSearchCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(37, viewModel.Settings.Search.MatchCount);
+
+            // 4. Non-admin edits to Template Defaults optimization toggles hit ElevationRequired and revert cleanly,
+            //    while keeping the user's DefaultDisableWindowsSecurity preference intact.
+            viewModel.Settings.TemplateTrimBackgroundServices = false;
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.True(viewModel.Settings.TemplateTrimBackgroundServices);
+            Assert.True(backend.CurrentState.Settings.TemplateTrimBackgroundServices);
+            Assert.False(viewModel.Settings.DefaultDisableWindowsSecurity);
+
+            viewModel.Settings.TemplateDisableSmartAppControl = false;
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.True(viewModel.Settings.TemplateDisableSmartAppControl);
+            Assert.True(backend.CurrentState.Settings.TemplateDisableSmartAppControl);
+            Assert.False(viewModel.Settings.DefaultDisableWindowsSecurity);
+
+            // 5. Elevated admin can toggle both Template Defaults optimization switches and persist them.
+            backend.HasAdminAccess = true;
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            viewModel.Settings.TemplateTrimBackgroundServices = false;
+            viewModel.Settings.TemplateDisableSmartAppControl = false;
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            Assert.False(backend.CurrentState.Settings.TemplateTrimBackgroundServices);
+            Assert.False(backend.CurrentState.Settings.TemplateDisableSmartAppControl);
         }
         finally
         {

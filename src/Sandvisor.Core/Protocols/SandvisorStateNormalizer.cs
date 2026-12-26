@@ -717,6 +717,9 @@ public static class SandvisorStateNormalizer
                 : null,
             HomeFileDeliveryMode: incoming.HomeFileDeliveryMode != machineBase.HomeFileDeliveryMode
                 ? incoming.HomeFileDeliveryMode
+                : null,
+            DefaultDisableWindowsSecurity: incoming.DefaultDisableWindowsSecurity != machineBase.DefaultDisableWindowsSecurity
+                ? incoming.DefaultDisableWindowsSecurity
                 : null);
     }
 

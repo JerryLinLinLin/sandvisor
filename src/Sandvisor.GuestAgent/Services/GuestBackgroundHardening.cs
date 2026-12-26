@@ -20,7 +20,12 @@ namespace Sandvisor.GuestAgent.Services;
 /// </summary>
 internal static class GuestBackgroundHardening
 {
+    internal readonly record struct WindowsSecurityPolicyApplyResult(
+        bool Modified,
+        bool TamperProtectionActive);
+
     private const uint HelperProcessTimeoutMs = 5_000u;
+    private const uint DefenderPreferenceTimeoutMs = 15_000u;
     private const uint HelperProcessWaitSliceMs = 100u;
     private const int MaxScheduledTaskWorkers = 4;
     private const string ProfileListSubKey = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
@@ -50,9 +55,11 @@ internal static class GuestBackgroundHardening
         using RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
         using RegistryKey hku = RegistryKey.OpenBaseKey(RegistryHive.Users, RegistryView.Registry64);
 
+        bool trimBackgroundServices = ReadBackgroundTrimEnabled(hklm, effectiveServiceName);
+
         // Fast path (runs on every boot): check-before-write HKLM policies, existing service/AutoLogger
         // keys, HKLM/WOW6432Node autorun entries, and any currently loaded guest user hive.
-        _ = ApplyMachineHiveHardening(hklm);
+        _ = ApplyMachineHiveHardening(hklm, trimBackgroundServices);
 
         string? guestUserSid = GuestProfileInitializer.TryLookupLocalUserSid(
             effectiveUsername,
@@ -60,7 +67,7 @@ internal static class GuestBackgroundHardening
             out _)
             ? resolvedSid
             : null;
-        bool guestHiveWasLoaded = TryApplyLoadedUserHiveHardening(hku, guestUserSid);
+        bool guestHiveWasLoaded = TryApplyLoadedUserHiveHardening(hku, guestUserSid, trimBackgroundServices);
 
         if (ReadBaselineRevision(hklm, effectiveServiceName) >= GuestBackgroundOptimizationPolicy.CurrentBaselineRevision)
         {
@@ -68,11 +75,21 @@ internal static class GuestBackgroundHardening
         }
 
         // In-process zero-child-process baseline steps run synchronously before profile creation
-        // and ETW startup: immediately stop/disable noisy services via SCM and migrate offline user hives.
-        StopAndDisableStandardServicesBestEffort();
+        // and ETW startup: immediately stop/disable noisy services via SCM (when trimming is enabled)
+        // and migrate offline user hives.
+        if (trimBackgroundServices)
+        {
+            StopAndDisableStandardServicesBestEffort();
+        }
 
         string? guestProfileRoot = ResolveProfilePath(hklm, guestUserSid);
-        MigrateOfflineUserHivesBestEffort(hklm, hku, guestUserSid, guestProfileRoot, guestHiveWasLoaded);
+        MigrateOfflineUserHivesBestEffort(
+            hklm,
+            hku,
+            guestUserSid,
+            guestProfileRoot,
+            guestHiveWasLoaded,
+            trimBackgroundServices);
 
         return true;
     }
@@ -103,6 +120,8 @@ internal static class GuestBackgroundHardening
                 return;
             }
 
+            bool trimBackgroundServices = ReadBackgroundTrimEnabled(hklm, effectiveServiceName);
+
             string? guestUserSid = GuestProfileInitializer.TryLookupLocalUserSid(
                 effectiveUsername,
                 out string? resolvedSid,
@@ -111,13 +130,13 @@ internal static class GuestBackgroundHardening
                 : null;
             string? guestProfileRoot = ResolveProfilePath(hklm, guestUserSid);
 
-            // Prioritize EdgeUpdate outbound firewall rules first (~0.4s) so background browser
-            // updates are blocked immediately even while scheduled tasks are being disabled.
-            bool firewallCompleted = ApplyEdgeUpdateFirewallRulesBestEffort(
-                hklm,
-                guestProfileRoot,
-                telemetryCollector,
-                cancellationToken);
+            // Prioritize EdgeUpdate outbound firewall rules first (~0.4s) when background trimming is enabled.
+            bool firewallCompleted = !trimBackgroundServices
+                || ApplyEdgeUpdateFirewallRulesBestEffort(
+                    hklm,
+                    guestProfileRoot,
+                    telemetryCollector,
+                    cancellationToken);
             if (cancellationToken.IsCancellationRequested)
             {
                 return;
@@ -126,6 +145,7 @@ internal static class GuestBackgroundHardening
             bool tasksCompleted = DisablePresentScheduledTasksBestEffort(
                 hklm,
                 telemetryCollector,
+                trimBackgroundServices,
                 cancellationToken);
             if (cancellationToken.IsCancellationRequested)
             {
@@ -294,13 +314,47 @@ internal static class GuestBackgroundHardening
         return firstSpace > 0 ? trimmed[..firstSpace] : trimmed;
     }
 
-    internal static bool ApplyMachineHiveHardening(RegistryKey machineHive)
+    internal static bool ReadBackgroundTrimEnabled(RegistryKey machineHive, string? serviceName)
+    {
+        ArgumentNullException.ThrowIfNull(machineHive);
+
+        if (string.IsNullOrWhiteSpace(serviceName))
+        {
+            return true;
+        }
+
+        try
+        {
+            string parametersSubKey = $@"{GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix}{serviceName.Trim()}\Parameters";
+            using RegistryKey? key = machineHive.OpenSubKey(parametersSubKey, writable: false);
+            return key?.GetValue(GuestBackgroundOptimizationPolicy.BackgroundTrimEnabledValueName) is not int flag
+                || flag != 0;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return true;
+        }
+        catch (SecurityException)
+        {
+            return true;
+        }
+        catch (IOException)
+        {
+            return true;
+        }
+    }
+
+    internal static bool ApplyMachineHiveHardening(
+        RegistryKey machineHive,
+        bool trimBackgroundServices = true)
     {
         ArgumentNullException.ThrowIfNull(machineHive);
 
         bool modified = false;
 
-        IReadOnlyList<GuestRegistryDwordPolicy> machinePolicies = GuestBackgroundOptimizationPolicy.MachinePolicyDwords;
+        IReadOnlyList<GuestRegistryDwordPolicy> machinePolicies = trimBackgroundServices
+            ? GuestBackgroundOptimizationPolicy.MachinePolicyDwords
+            : GuestBackgroundOptimizationPolicy.CoreSessionMachinePolicyDwords;
         for (int i = 0; i < machinePolicies.Count; i++)
         {
             GuestRegistryDwordPolicy policy = machinePolicies[i];
@@ -310,13 +364,16 @@ internal static class GuestBackgroundHardening
             }
         }
 
-        IReadOnlyList<string> standardServices = GuestBackgroundOptimizationPolicy.DisabledStandardServices;
-        for (int i = 0; i < standardServices.Count; i++)
+        if (trimBackgroundServices)
         {
-            string serviceSubKey = GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix + standardServices[i];
-            if (UpdateExistingRegistryDwordBestEffort(machineHive, serviceSubKey, "Start", 4))
+            IReadOnlyList<string> standardServices = GuestBackgroundOptimizationPolicy.DisabledStandardServices;
+            for (int i = 0; i < standardServices.Count; i++)
             {
-                modified = true;
+                string serviceSubKey = GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix + standardServices[i];
+                if (UpdateExistingRegistryDwordBestEffort(machineHive, serviceSubKey, "Start", 4))
+                {
+                    modified = true;
+                }
             }
         }
 
@@ -330,47 +387,50 @@ internal static class GuestBackgroundHardening
             }
         }
 
-        IReadOnlyList<string> perUserServices = GuestBackgroundOptimizationPolicy.DisabledPerUserTemplateServices;
-        for (int i = 0; i < perUserServices.Count; i++)
+        if (trimBackgroundServices)
         {
-            string serviceSubKey = GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix + perUserServices[i];
-            if (UpdateExistingRegistryDwordBestEffort(machineHive, serviceSubKey, "Start", 4))
+            IReadOnlyList<string> perUserServices = GuestBackgroundOptimizationPolicy.DisabledPerUserTemplateServices;
+            for (int i = 0; i < perUserServices.Count; i++)
             {
-                modified = true;
+                string serviceSubKey = GuestBackgroundOptimizationPolicy.ServicesSubKeyPrefix + perUserServices[i];
+                if (UpdateExistingRegistryDwordBestEffort(machineHive, serviceSubKey, "Start", 4))
+                {
+                    modified = true;
+                }
+
+                if (UpdateExistingRegistryDwordBestEffort(machineHive, serviceSubKey, "UserServiceFlags", 0))
+                {
+                    modified = true;
+                }
             }
 
-            if (UpdateExistingRegistryDwordBestEffort(machineHive, serviceSubKey, "UserServiceFlags", 0))
+            IReadOnlyList<string> autoLoggers = GuestBackgroundOptimizationPolicy.DisabledAutoLoggers;
+            for (int i = 0; i < autoLoggers.Count; i++)
             {
-                modified = true;
+                string loggerSubKey = GuestBackgroundOptimizationPolicy.AutoLoggerSubKeyPrefix + autoLoggers[i];
+                if (UpdateExistingRegistryDwordBestEffort(machineHive, loggerSubKey, "Start", 0))
+                {
+                    modified = true;
+                }
             }
         }
 
-        IReadOnlyList<string> autoLoggers = GuestBackgroundOptimizationPolicy.DisabledAutoLoggers;
-        for (int i = 0; i < autoLoggers.Count; i++)
-        {
-            string loggerSubKey = GuestBackgroundOptimizationPolicy.AutoLoggerSubKeyPrefix + autoLoggers[i];
-            if (UpdateExistingRegistryDwordBestEffort(machineHive, loggerSubKey, "Start", 0))
-            {
-                modified = true;
-            }
-        }
-
-        if (RemoveBlockedRunValuesBestEffort(machineHive, GuestBackgroundOptimizationPolicy.RunSubKey))
+        if (RemoveBlockedRunValuesBestEffort(machineHive, GuestBackgroundOptimizationPolicy.RunSubKey, trimBackgroundServices))
         {
             modified = true;
         }
 
-        if (RemoveBlockedRunValuesBestEffort(machineHive, GuestBackgroundOptimizationPolicy.RunOnceSubKey))
+        if (RemoveBlockedRunValuesBestEffort(machineHive, GuestBackgroundOptimizationPolicy.RunOnceSubKey, trimBackgroundServices))
         {
             modified = true;
         }
 
-        if (RemoveBlockedRunValuesBestEffort(machineHive, GuestBackgroundOptimizationPolicy.Wow64RunSubKey))
+        if (RemoveBlockedRunValuesBestEffort(machineHive, GuestBackgroundOptimizationPolicy.Wow64RunSubKey, trimBackgroundServices))
         {
             modified = true;
         }
 
-        if (RemoveBlockedRunValuesBestEffort(machineHive, GuestBackgroundOptimizationPolicy.Wow64RunOnceSubKey))
+        if (RemoveBlockedRunValuesBestEffort(machineHive, GuestBackgroundOptimizationPolicy.Wow64RunOnceSubKey, trimBackgroundServices))
         {
             modified = true;
         }
@@ -378,13 +438,17 @@ internal static class GuestBackgroundHardening
         return modified;
     }
 
-    internal static bool ApplyUserHiveHardening(RegistryKey userHive)
+    internal static bool ApplyUserHiveHardening(
+        RegistryKey userHive,
+        bool trimBackgroundServices = true)
     {
         ArgumentNullException.ThrowIfNull(userHive);
 
         bool modified = false;
 
-        IReadOnlyList<GuestRegistryDwordPolicy> userPolicies = GuestBackgroundOptimizationPolicy.UserProfilePolicyDwords;
+        IReadOnlyList<GuestRegistryDwordPolicy> userPolicies = trimBackgroundServices
+            ? GuestBackgroundOptimizationPolicy.UserProfilePolicyDwords
+            : GuestBackgroundOptimizationPolicy.CoreSessionUserPolicyDwords;
         for (int i = 0; i < userPolicies.Count; i++)
         {
             GuestRegistryDwordPolicy policy = userPolicies[i];
@@ -394,12 +458,12 @@ internal static class GuestBackgroundHardening
             }
         }
 
-        if (RemoveBlockedRunValuesBestEffort(userHive, GuestBackgroundOptimizationPolicy.UserRunSubKey))
+        if (RemoveBlockedRunValuesBestEffort(userHive, GuestBackgroundOptimizationPolicy.UserRunSubKey, trimBackgroundServices))
         {
             modified = true;
         }
 
-        if (RemoveBlockedRunValuesBestEffort(userHive, GuestBackgroundOptimizationPolicy.UserRunOnceSubKey))
+        if (RemoveBlockedRunValuesBestEffort(userHive, GuestBackgroundOptimizationPolicy.UserRunOnceSubKey, trimBackgroundServices))
         {
             modified = true;
         }
@@ -407,9 +471,295 @@ internal static class GuestBackgroundHardening
         return modified;
     }
 
+    internal static bool IsTamperProtectionActive(RegistryKey machineHive)
+    {
+        ArgumentNullException.ThrowIfNull(machineHive);
+
+        try
+        {
+            using RegistryKey? key = machineHive.OpenSubKey(
+                GuestBackgroundOptimizationPolicy.DefenderFeaturesSubKey,
+                writable: false);
+            return key?.GetValue(GuestBackgroundOptimizationPolicy.TamperProtectionValueName) is int value
+                && (value & 1) != 0;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+        catch (SecurityException)
+        {
+            return false;
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+    }
+
+    internal static WindowsSecurityPolicyApplyResult ApplyWindowsSecurityPolicyToHives(
+        RegistryKey machineHive,
+        RegistryKey? userHive,
+        bool disableWindowsSecurity)
+    {
+        ArgumentNullException.ThrowIfNull(machineHive);
+
+        bool tamperProtectionActive = IsTamperProtectionActive(machineHive);
+        bool modified = false;
+
+        IReadOnlyList<GuestRegistryDwordPolicy> machinePolicies =
+            GuestBackgroundOptimizationPolicy.WindowsSecurityDisableMachineDwords;
+
+        if (disableWindowsSecurity)
+        {
+            for (int i = 0; i < machinePolicies.Count; i++)
+            {
+                GuestRegistryDwordPolicy policy = machinePolicies[i];
+                if (EnsureRegistryDwordBestEffort(machineHive, policy.SubKeyPath, policy.ValueName, policy.Value))
+                {
+                    modified = true;
+                }
+            }
+
+            if (EnsureRegistryStringBestEffort(
+                machineHive,
+                GuestBackgroundOptimizationPolicy.ExplorerSubKey,
+                GuestBackgroundOptimizationPolicy.ExplorerSmartScreenEnabledValueName,
+                GuestBackgroundOptimizationPolicy.ExplorerSmartScreenOffValue))
+            {
+                modified = true;
+            }
+
+            if (userHive is not null
+                && ApplyWindowsSecurityUserHivePolicy(userHive, disableWindowsSecurity: true))
+            {
+                modified = true;
+            }
+        }
+        else
+        {
+            for (int i = 0; i < machinePolicies.Count; i++)
+            {
+                GuestRegistryDwordPolicy policy = machinePolicies[i];
+                if (DeleteRegistryValueBestEffort(machineHive, policy.SubKeyPath, policy.ValueName))
+                {
+                    modified = true;
+                }
+            }
+
+            if (RestoreExplorerSmartScreenIfOffBestEffort(machineHive))
+            {
+                modified = true;
+            }
+
+            if (userHive is not null
+                && ApplyWindowsSecurityUserHivePolicy(userHive, disableWindowsSecurity: false))
+            {
+                modified = true;
+            }
+        }
+
+        return new WindowsSecurityPolicyApplyResult(modified, tamperProtectionActive);
+    }
+
+    internal static bool ApplyWindowsSecurityUserHivePolicy(
+        RegistryKey userHive,
+        bool disableWindowsSecurity)
+    {
+        ArgumentNullException.ThrowIfNull(userHive);
+
+        if (disableWindowsSecurity)
+        {
+            return EnsureRegistryDwordBestEffort(
+                userHive,
+                GuestBackgroundOptimizationPolicy.UserAppHostSubKey,
+                GuestBackgroundOptimizationPolicy.AppHostEnableWebContentEvaluationValueName,
+                0);
+        }
+
+        try
+        {
+            using (RegistryKey? readKey = userHive.OpenSubKey(
+                GuestBackgroundOptimizationPolicy.UserAppHostSubKey,
+                writable: false))
+            {
+                if (readKey is null
+                    || readKey.GetValue(GuestBackgroundOptimizationPolicy.AppHostEnableWebContentEvaluationValueName) is not int current
+                    || current != 0)
+                {
+                    return false;
+                }
+            }
+
+            return EnsureRegistryDwordBestEffort(
+                userHive,
+                GuestBackgroundOptimizationPolicy.UserAppHostSubKey,
+                GuestBackgroundOptimizationPolicy.AppHostEnableWebContentEvaluationValueName,
+                1);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+        catch (SecurityException)
+        {
+            return false;
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+    }
+
+    internal static WindowsSecurityPolicyApplyResult ApplyWindowsSecurityPolicyLiveBestEffort(
+        string? guestUsername,
+        bool disableWindowsSecurity,
+        KernelTelemetryCollector? telemetryCollector,
+        CancellationToken cancellationToken)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return new WindowsSecurityPolicyApplyResult(Modified: false, TamperProtectionActive: false);
+        }
+
+        string effectiveUsername = string.IsNullOrWhiteSpace(guestUsername)
+            ? SandvisorConstants.DefaultGuestUsername
+            : guestUsername.Trim();
+
+        using RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+        using RegistryKey hku = RegistryKey.OpenBaseKey(RegistryHive.Users, RegistryView.Registry64);
+
+        string? guestUserSid = GuestProfileInitializer.TryLookupLocalUserSid(
+            effectiveUsername,
+            out string? resolvedSid,
+            out _)
+            ? resolvedSid
+            : null;
+
+        WindowsSecurityPolicyApplyResult result;
+        bool userHiveUpdated = false;
+        if (!string.IsNullOrWhiteSpace(guestUserSid))
+        {
+            try
+            {
+                using RegistryKey? loadedUserHive = hku.OpenSubKey(guestUserSid, writable: true);
+                if (loadedUserHive is not null)
+                {
+                    result = ApplyWindowsSecurityPolicyToHives(hklm, loadedUserHive, disableWindowsSecurity);
+                    userHiveUpdated = true;
+                }
+                else
+                {
+                    result = ApplyWindowsSecurityPolicyToHives(hklm, userHive: null, disableWindowsSecurity);
+                }
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException)
+            {
+                result = ApplyWindowsSecurityPolicyToHives(hklm, userHive: null, disableWindowsSecurity);
+            }
+        }
+        else
+        {
+            result = ApplyWindowsSecurityPolicyToHives(hklm, userHive: null, disableWindowsSecurity);
+        }
+
+        if (!userHiveUpdated)
+        {
+            bool backupEnabled = GuestTokenHelpers.TryEnablePrivilege(SeBackupPrivilegeName);
+            bool restoreEnabled = GuestTokenHelpers.TryEnablePrivilege(SeRestorePrivilegeName);
+            if (backupEnabled && restoreEnabled)
+            {
+                string? guestProfileRoot = ResolveProfilePath(hklm, guestUserSid);
+                if (!string.IsNullOrWhiteSpace(guestProfileRoot))
+                {
+                    if (ApplyWindowsSecurityToOfflineUserHiveBestEffort(
+                        hku,
+                        Path.Combine(guestProfileRoot, "NTUSER.DAT"),
+                        disableWindowsSecurity,
+                        fallbackLoadedUserSid: guestUserSid))
+                    {
+                        result = result with { Modified = true };
+                    }
+                }
+                else
+                {
+                    string? defaultProfileRoot = ResolveDefaultProfilePath(hklm);
+                    if (!string.IsNullOrWhiteSpace(defaultProfileRoot)
+                        && ApplyWindowsSecurityToOfflineUserHiveBestEffort(
+                            hku,
+                            Path.Combine(defaultProfileRoot, "NTUSER.DAT"),
+                            disableWindowsSecurity,
+                            fallbackLoadedUserSid: null))
+                    {
+                        result = result with { Modified = true };
+                    }
+                }
+            }
+        }
+
+        bool localPreferenceDrifted = !result.TamperProtectionActive
+            && HasDefenderRealtimePreferenceDrift(hklm, disableWindowsSecurity);
+
+        if ((result.Modified || localPreferenceDrifted)
+            && !result.TamperProtectionActive
+            && !cancellationToken.IsCancellationRequested)
+        {
+            TrySyncDefenderRealtimePreferenceBestEffort(
+                disableWindowsSecurity,
+                telemetryCollector,
+                cancellationToken);
+        }
+
+        return result;
+    }
+
+    internal static bool HasDefenderRealtimePreferenceDrift(
+        RegistryKey machineHive,
+        bool disableWindowsSecurity)
+    {
+        ArgumentNullException.ThrowIfNull(machineHive);
+
+        ReadOnlySpan<string> trackedValues =
+        [
+            "DisableRealtimeMonitoring",
+            "DisableBehaviorMonitoring",
+            "DisableIOAVProtection",
+            "DisableScriptScanning",
+        ];
+
+        try
+        {
+            using RegistryKey? localRtp = machineHive.OpenSubKey(
+                GuestBackgroundOptimizationPolicy.DefenderLocalRealTimeSubKey,
+                writable: false);
+            if (localRtp is null)
+            {
+                // Fresh default state has no local disable overrides: drifted only if disabling was requested.
+                return disableWindowsSecurity;
+            }
+
+            int desiredValue = disableWindowsSecurity ? 1 : 0;
+            for (int i = 0; i < trackedValues.Length; i++)
+            {
+                int currentValue = localRtp.GetValue(trackedValues[i]) is int val ? val : 0;
+                if (currentValue != desiredValue)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException)
+        {
+            return false;
+        }
+    }
+
     internal static IReadOnlyList<string> DiscoverPresentTargetScheduledTasks(
         RegistryKey machineHive,
-        out bool treeReadable)
+        out bool treeReadable,
+        bool trimBackgroundServices = true)
     {
         ArgumentNullException.ThrowIfNull(machineHive);
 
@@ -429,29 +779,34 @@ internal static class GuestBackgroundHardening
 
             treeReadable = true;
 
-            // Prioritize dynamic root updater tasks (MicrosoftEdgeUpdateTask*, OneDrive*) ahead of
-            // static Windows tasks so browser/OneDrive auto-updaters are disabled first.
-            string[] rootSubKeys = treeKey.GetSubKeyNames();
-            for (int i = 0; i < rootSubKeys.Length; i++)
+            if (trimBackgroundServices)
             {
-                string rootName = rootSubKeys[i];
-                if (!GuestBackgroundOptimizationPolicy.IsBlockedRootScheduledTask(rootName)
-                    || ContainsUnsafeCommandLineChars(rootName))
+                // Prioritize dynamic root updater tasks (MicrosoftEdgeUpdateTask*, OneDrive*) ahead of
+                // static Windows tasks so browser/OneDrive auto-updaters are disabled first.
+                string[] rootSubKeys = treeKey.GetSubKeyNames();
+                for (int i = 0; i < rootSubKeys.Length; i++)
                 {
-                    continue;
-                }
-
-                if (HasTaskCacheEntry(treeKey, rootName))
-                {
-                    string normalizedTaskPath = "\\" + rootName;
-                    if (seen.Add(normalizedTaskPath))
+                    string rootName = rootSubKeys[i];
+                    if (!GuestBackgroundOptimizationPolicy.IsBlockedRootScheduledTask(rootName)
+                        || ContainsUnsafeCommandLineChars(rootName))
                     {
-                        discovered.Add(normalizedTaskPath);
+                        continue;
+                    }
+
+                    if (HasTaskCacheEntry(treeKey, rootName))
+                    {
+                        string normalizedTaskPath = "\\" + rootName;
+                        if (seen.Add(normalizedTaskPath))
+                        {
+                            discovered.Add(normalizedTaskPath);
+                        }
                     }
                 }
             }
 
-            IReadOnlyList<string> exactTasks = GuestBackgroundOptimizationPolicy.DisabledScheduledTasks;
+            IReadOnlyList<string> exactTasks = trimBackgroundServices
+                ? GuestBackgroundOptimizationPolicy.DisabledScheduledTasks
+                : GuestBackgroundOptimizationPolicy.CoreSessionScheduledTasks;
             for (int i = 0; i < exactTasks.Count; i++)
             {
                 string taskPath = exactTasks[i];
@@ -834,7 +1189,134 @@ internal static class GuestBackgroundHardening
         }
     }
 
-    internal static bool RemoveBlockedRunValuesBestEffort(RegistryKey rootHive, string subKeyPath)
+    internal static bool EnsureRegistryStringBestEffort(
+        RegistryKey rootHive,
+        string subKeyPath,
+        string valueName,
+        string desiredValue)
+    {
+        try
+        {
+            using (RegistryKey? existingKey = rootHive.OpenSubKey(subKeyPath, writable: false))
+            {
+                if (existingKey is not null
+                    && existingKey.GetValue(valueName) is string current
+                    && string.Equals(current, desiredValue, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+
+            using RegistryKey? key = rootHive.CreateSubKey(subKeyPath, writable: true);
+            if (key is null)
+            {
+                return false;
+            }
+
+            if (key.GetValue(valueName) is string rechecked
+                && string.Equals(rechecked, desiredValue, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            key.SetValue(valueName, desiredValue, RegistryValueKind.String);
+            return true;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+        catch (SecurityException)
+        {
+            return false;
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+    }
+
+    internal static bool DeleteRegistryValueBestEffort(
+        RegistryKey rootHive,
+        string subKeyPath,
+        string valueName)
+    {
+        try
+        {
+            using (RegistryKey? existingKey = rootHive.OpenSubKey(subKeyPath, writable: false))
+            {
+                if (existingKey is null || existingKey.GetValue(valueName) is null)
+                {
+                    return false;
+                }
+            }
+
+            using RegistryKey? writableKey = rootHive.OpenSubKey(subKeyPath, writable: true);
+            if (writableKey is null || writableKey.GetValue(valueName) is null)
+            {
+                return false;
+            }
+
+            writableKey.DeleteValue(valueName, throwOnMissingValue: false);
+            return true;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+        catch (SecurityException)
+        {
+            return false;
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+    }
+
+    private static bool RestoreExplorerSmartScreenIfOffBestEffort(RegistryKey machineHive)
+    {
+        try
+        {
+            using (RegistryKey? existingKey = machineHive.OpenSubKey(
+                GuestBackgroundOptimizationPolicy.ExplorerSubKey,
+                writable: false))
+            {
+                if (existingKey is null
+                    || existingKey.GetValue(GuestBackgroundOptimizationPolicy.ExplorerSmartScreenEnabledValueName) is not string current
+                    || !string.Equals(
+                        current,
+                        GuestBackgroundOptimizationPolicy.ExplorerSmartScreenOffValue,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+
+            return EnsureRegistryStringBestEffort(
+                machineHive,
+                GuestBackgroundOptimizationPolicy.ExplorerSubKey,
+                GuestBackgroundOptimizationPolicy.ExplorerSmartScreenEnabledValueName,
+                GuestBackgroundOptimizationPolicy.ExplorerSmartScreenWarnValue);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+        catch (SecurityException)
+        {
+            return false;
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+    }
+
+    internal static bool RemoveBlockedRunValuesBestEffort(
+        RegistryKey rootHive,
+        string subKeyPath,
+        bool includeBackgroundTrim = true)
     {
         try
         {
@@ -850,7 +1332,7 @@ internal static class GuestBackgroundHardening
                 for (int i = 0; i < valueNames.Length; i++)
                 {
                     string valueName = valueNames[i];
-                    if (MatchesBlockedRunValue(readKey, valueName))
+                    if (MatchesBlockedRunValue(readKey, valueName, includeBackgroundTrim))
                     {
                         toDelete ??= [];
                         toDelete.Add(valueName);
@@ -892,9 +1374,12 @@ internal static class GuestBackgroundHardening
         }
     }
 
-    private static bool MatchesBlockedRunValue(RegistryKey key, string valueName)
+    private static bool MatchesBlockedRunValue(
+        RegistryKey key,
+        string valueName,
+        bool includeBackgroundTrim)
     {
-        if (GuestBackgroundOptimizationPolicy.IsBlockedRunEntry(valueName, valueData: null))
+        if (GuestBackgroundOptimizationPolicy.IsBlockedRunEntry(valueName, valueData: null, includeBackgroundTrim))
         {
             return true;
         }
@@ -906,14 +1391,14 @@ internal static class GuestBackgroundHardening
 
         if (rawValue is string stringValue)
         {
-            return GuestBackgroundOptimizationPolicy.IsBlockedRunEntry(valueName: null, stringValue);
+            return GuestBackgroundOptimizationPolicy.IsBlockedRunEntry(valueName: null, stringValue, includeBackgroundTrim);
         }
 
         if (rawValue is string[] multiStringValue)
         {
             for (int i = 0; i < multiStringValue.Length; i++)
             {
-                if (GuestBackgroundOptimizationPolicy.IsBlockedRunEntry(valueName: null, multiStringValue[i]))
+                if (GuestBackgroundOptimizationPolicy.IsBlockedRunEntry(valueName: null, multiStringValue[i], includeBackgroundTrim))
                 {
                     return true;
                 }
@@ -944,7 +1429,10 @@ internal static class GuestBackgroundHardening
         }
     }
 
-    private static bool TryApplyLoadedUserHiveHardening(RegistryKey hku, string? userSid)
+    private static bool TryApplyLoadedUserHiveHardening(
+        RegistryKey hku,
+        string? userSid,
+        bool trimBackgroundServices)
     {
         if (string.IsNullOrWhiteSpace(userSid))
         {
@@ -959,7 +1447,7 @@ internal static class GuestBackgroundHardening
                 return false;
             }
 
-            _ = ApplyUserHiveHardening(loadedUserHive);
+            _ = ApplyUserHiveHardening(loadedUserHive, trimBackgroundServices);
             return true;
         }
         catch (UnauthorizedAccessException)
@@ -981,7 +1469,8 @@ internal static class GuestBackgroundHardening
         RegistryKey hku,
         string? guestUserSid,
         string? guestProfileRoot,
-        bool guestHiveAlreadyLoaded)
+        bool guestHiveAlreadyLoaded,
+        bool trimBackgroundServices)
     {
         bool backupEnabled = GuestTokenHelpers.TryEnablePrivilege(SeBackupPrivilegeName);
         bool restoreEnabled = GuestTokenHelpers.TryEnablePrivilege(SeRestorePrivilegeName);
@@ -993,7 +1482,10 @@ internal static class GuestBackgroundHardening
         string? defaultProfileRoot = ResolveDefaultProfilePath(hklm);
         if (!string.IsNullOrWhiteSpace(defaultProfileRoot))
         {
-            HardenOfflineNtUserDatBestEffort(hku, Path.Combine(defaultProfileRoot, "NTUSER.DAT"));
+            HardenOfflineNtUserDatBestEffort(
+                hku,
+                Path.Combine(defaultProfileRoot, "NTUSER.DAT"),
+                trimBackgroundServices);
         }
 
         if (!guestHiveAlreadyLoaded && !string.IsNullOrWhiteSpace(guestProfileRoot))
@@ -1001,6 +1493,7 @@ internal static class GuestBackgroundHardening
             HardenOfflineNtUserDatBestEffort(
                 hku,
                 Path.Combine(guestProfileRoot, "NTUSER.DAT"),
+                trimBackgroundServices,
                 fallbackLoadedUserSid: guestUserSid);
         }
     }
@@ -1008,6 +1501,7 @@ internal static class GuestBackgroundHardening
     private static void HardenOfflineNtUserDatBestEffort(
         RegistryKey hku,
         string ntUserDatPath,
+        bool trimBackgroundServices,
         string? fallbackLoadedUserSid = null)
     {
         if (string.IsNullOrWhiteSpace(ntUserDatPath) || !File.Exists(ntUserDatPath))
@@ -1025,7 +1519,7 @@ internal static class GuestBackgroundHardening
                     && !string.IsNullOrWhiteSpace(fallbackLoadedUserSid))
                 {
                     // Profile hive was loaded concurrently by an interactive logon; apply directly in-place.
-                    _ = TryApplyLoadedUserHiveHardening(hku, fallbackLoadedUserSid);
+                    _ = TryApplyLoadedUserHiveHardening(hku, fallbackLoadedUserSid, trimBackgroundServices);
                 }
 
                 return;
@@ -1034,7 +1528,7 @@ internal static class GuestBackgroundHardening
             try
             {
                 using RegistryKey? loadedHive = hku.OpenSubKey(tempHiveName, writable: true);
-                if (loadedHive is not null && ApplyUserHiveHardening(loadedHive))
+                if (loadedHive is not null && ApplyUserHiveHardening(loadedHive, trimBackgroundServices))
                 {
                     loadedHive.Flush();
                 }
@@ -1056,6 +1550,93 @@ internal static class GuestBackgroundHardening
                 _ = GuestSystemNative.RegUnLoadKeyW(GuestSystemNative.s_hkeyUsers, tempHiveName);
             }
         }
+    }
+
+    private static bool ApplyWindowsSecurityToOfflineUserHiveBestEffort(
+        RegistryKey hku,
+        string ntUserDatPath,
+        bool disableWindowsSecurity,
+        string? fallbackLoadedUserSid)
+    {
+        if (string.IsNullOrWhiteSpace(ntUserDatPath) || !File.Exists(ntUserDatPath))
+        {
+            return false;
+        }
+
+        lock (s_offlineHiveLock)
+        {
+            string tempHiveName = $"UserSec_{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(6))}";
+            int loadStatus = GuestSystemNative.RegLoadKeyW(GuestSystemNative.s_hkeyUsers, tempHiveName, ntUserDatPath);
+            if (loadStatus != 0)
+            {
+                if (loadStatus == GuestSystemNative.ErrorSharingViolation
+                    && !string.IsNullOrWhiteSpace(fallbackLoadedUserSid))
+                {
+                    try
+                    {
+                        using RegistryKey? loadedUserHive = hku.OpenSubKey(fallbackLoadedUserSid, writable: true);
+                        return loadedUserHive is not null
+                            && ApplyWindowsSecurityUserHivePolicy(loadedUserHive, disableWindowsSecurity);
+                    }
+                    catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException)
+                    {
+                        return false;
+                    }
+                }
+
+                return false;
+            }
+
+            try
+            {
+                using RegistryKey? loadedHive = hku.OpenSubKey(tempHiveName, writable: true);
+                if (loadedHive is not null && ApplyWindowsSecurityUserHivePolicy(loadedHive, disableWindowsSecurity))
+                {
+                    loadedHive.Flush();
+                    return true;
+                }
+
+                return false;
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException)
+            {
+                return false;
+            }
+            finally
+            {
+                _ = GuestSystemNative.RegUnLoadKeyW(GuestSystemNative.s_hkeyUsers, tempHiveName);
+            }
+        }
+    }
+
+    private static void TrySyncDefenderRealtimePreferenceBestEffort(
+        bool disableWindowsSecurity,
+        KernelTelemetryCollector? telemetryCollector,
+        CancellationToken cancellationToken)
+    {
+        string powershellPath = Path.Combine(
+            Environment.SystemDirectory,
+            "WindowsPowerShell",
+            "v1.0",
+            "powershell.exe");
+        if (!File.Exists(powershellPath))
+        {
+            return;
+        }
+
+        string psBool = disableWindowsSecurity ? "$true" : "$false";
+        string command =
+            $"Set-MpPreference -DisableRealtimeMonitoring {psBool} -DisableBehaviorMonitoring {psBool} -DisableIOAVProtection {psBool} -DisableScriptScanning {psBool}";
+        string commandLine =
+            $"\"{powershellPath}\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"{command}\"";
+
+        _ = TryRunHiddenSystemTool(
+            powershellPath,
+            commandLine,
+            telemetryCollector,
+            cancellationToken,
+            out _,
+            timeoutMs: DefenderPreferenceTimeoutMs);
     }
 
     private static string? ResolveDefaultProfilePath(RegistryKey hklm)
@@ -1228,6 +1809,7 @@ internal static class GuestBackgroundHardening
     private static bool DisablePresentScheduledTasksBestEffort(
         RegistryKey hklm,
         KernelTelemetryCollector? telemetryCollector,
+        bool trimBackgroundServices,
         CancellationToken cancellationToken)
     {
         if (cancellationToken.IsCancellationRequested)
@@ -1246,7 +1828,10 @@ internal static class GuestBackgroundHardening
             return true;
         }
 
-        IReadOnlyList<string> presentTasks = DiscoverPresentTargetScheduledTasks(hklm, out bool treeReadable);
+        IReadOnlyList<string> presentTasks = DiscoverPresentTargetScheduledTasks(
+            hklm,
+            out bool treeReadable,
+            trimBackgroundServices);
         if (!treeReadable)
         {
             return false;
@@ -1373,7 +1958,8 @@ internal static class GuestBackgroundHardening
         string commandLine,
         KernelTelemetryCollector? telemetryCollector,
         CancellationToken cancellationToken,
-        out uint exitCode)
+        out uint exitCode,
+        uint timeoutMs = HelperProcessTimeoutMs)
     {
         exitCode = uint.MaxValue;
         if (cancellationToken.IsCancellationRequested)
@@ -1425,7 +2011,7 @@ internal static class GuestBackgroundHardening
 
                     if (waitResult != GuestSystemNative.WaitTimeout
                         || cancellationToken.IsCancellationRequested
-                        || Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds >= HelperProcessTimeoutMs)
+                        || Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds >= timeoutMs)
                     {
                         _ = GuestSystemNative.TerminateProcess(processHandle, 1u);
                         return false;

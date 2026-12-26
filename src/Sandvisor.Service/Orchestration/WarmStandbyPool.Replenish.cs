@@ -678,6 +678,20 @@ public sealed partial class WarmStandbyPool
             .ConfigureAwait(false);
         bool? configuredClipboardRestricted = clipboardConfigured ? standbyClipboardRestricted : null;
 
+        bool standbyDisableWindowsSecurity = currentSettings.DefaultDisableWindowsSecurity;
+        GuestWindowsSecurityPolicyResult standbyWinSecResult = await _guestControlClient
+            .ConfigureWindowsSecurityPolicyAsync(
+                runtimeVmId,
+                disableWindowsSecurity: standbyDisableWindowsSecurity,
+                cancellationToken)
+            .ConfigureAwait(false);
+        bool? configuredWindowsSecurityDisabled = standbyWinSecResult.Success
+            ? standbyDisableWindowsSecurity
+            : null;
+        bool? configuredWindowsSecurityTamperProtectionActive = standbyWinSecResult.Success
+            ? standbyWinSecResult.TamperProtectionActive
+            : null;
+
         bool vpnTunnelPrewarmed = networkMode == NetworkIsolationMode.VpnTunnel
             && await PrewarmStandbyVpnAsync(computeSystemId, runtimeVmId, template, baseImage, cancellationToken)
                 .ConfigureAwait(false);
@@ -723,6 +737,8 @@ public sealed partial class WarmStandbyPool
             guestAgentInstanceId: agentReady.AgentInstanceId,
             guestAgentUpToDate: agentReady.UpToDate,
             configuredClipboardRestricted: configuredClipboardRestricted,
+            configuredWindowsSecurityDisabled: configuredWindowsSecurityDisabled,
+            configuredWindowsSecurityTamperProtectionActive: configuredWindowsSecurityTamperProtectionActive,
             guestUserProfilePath: agentReady.GuestUserProfilePath,
             primedByUserSid: primedByUserSid);
 

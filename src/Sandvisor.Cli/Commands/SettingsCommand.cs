@@ -25,6 +25,8 @@ internal static class SettingsCommand
         "template-vpn-adapter",
         "template-bridge-adapter",
         "template-clipboard",
+        "template-trim-background-services",
+        "template-disable-smart-app-control",
         "default-template",
         "default-lifecycle",
         "default-network",
@@ -39,6 +41,7 @@ internal static class SettingsCommand
         "default-gpu",
         "default-clipboard",
         "default-drop-location",
+        "default-disable-windows-security",
         "toast-position",
         "animations",
         "sidebar-mica",
@@ -351,6 +354,14 @@ internal static class SettingsCommand
                 scope = "admin";
                 return current with { TemplateClipboardMode = CliValueParsers.ParseClipboardMode(rawValue, "settings set", key) };
 
+            case "template-trim-background-services":
+                scope = "admin";
+                return current with { TemplateTrimBackgroundServices = CliValueParsers.ParseBool(rawValue, key, "settings set") };
+
+            case "template-disable-smart-app-control":
+                scope = "admin";
+                return current with { TemplateDisableSmartAppControl = CliValueParsers.ParseBool(rawValue, key, "settings set") };
+
             // ---------- User-accessible keys ----------
             case "default-template":
             {
@@ -472,6 +483,10 @@ internal static class SettingsCommand
                 return current with { DefaultDropLocation = normalized };
             }
 
+            case "default-disable-windows-security":
+                scope = "user";
+                return current with { DefaultDisableWindowsSecurity = CliValueParsers.ParseBool(rawValue, key, "settings set") };
+
             case "toast-position":
             {
                 scope = "user";
@@ -529,6 +544,8 @@ internal static class SettingsCommand
         new("template-vpn-adapter", s.TemplateCustomNetworkProfile?.VpnAdapterName ?? s.TemplateCustomNetworkProfile?.VpnAdapterId ?? "", "admin", true),
         new("template-bridge-adapter", s.TemplateCustomNetworkProfile?.ExternalAdapterName ?? "", "admin", true),
         new("template-clipboard", CliValueParsers.FormatClipboardModeCli(s.TemplateClipboardMode), "admin", true),
+        new("template-trim-background-services", s.TemplateTrimBackgroundServices ? "true" : "false", "admin", true),
+        new("template-disable-smart-app-control", s.TemplateDisableSmartAppControl ? "true" : "false", "admin", true),
         new("default-template", s.DefaultTemplateId ?? "", "user", true),
         new("default-lifecycle", s.DefaultLifecycleMode.ToString().ToLowerInvariant(), "user", true),
         new("default-network", CliValueParsers.FormatNetworkModeCli(s.DefaultNetworkMode), "user", true),
@@ -543,6 +560,7 @@ internal static class SettingsCommand
         new("default-gpu", CliValueParsers.FormatGpuModeCli(s.DefaultGpuMode), "user", true),
         new("default-clipboard", CliValueParsers.FormatClipboardModeCli(s.DefaultClipboardMode), "user", true),
         new("default-drop-location", s.DefaultDropLocation, "user", true),
+        new("default-disable-windows-security", s.DefaultDisableWindowsSecurity ? "true" : "false", "user", true),
         new("toast-position", s.ToastPosition, "user", true),
         new("animations", s.EnableAnimations ? "true" : "false", "user", true),
         new("sidebar-mica", s.EnableSidebarMica ? "true" : "false", "user", true),

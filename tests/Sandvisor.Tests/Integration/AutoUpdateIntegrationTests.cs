@@ -772,7 +772,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
 
             // Settings sticky search indexes Software Updates (cross-language + single-row channel query).
             viewModel.Settings.SetThemeLightCommand.Execute(null);
-            viewModel.Settings.SearchQuery = "更新";
+            viewModel.Settings.SearchQuery = "软件更新";
             PumpUi(window);
             Assert.True(viewModel.Settings.Search.ShowSectionUpdates);
             Assert.True(viewModel.Settings.Search.IsUpdatesFirstVisible);
@@ -790,7 +790,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(34, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(37, viewModel.Settings.Search.MatchCount);
 
             // 7. P1 Service Offline strictly beats P4 Manual Download & P5 ReadyToRestart.
             backend.IsServiceConnected = false;
