@@ -1,0 +1,347 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Class="Sandvisor.App.Views.InspectorDetailDrawerView"
+             x:DataType="vm:InspectorViewModel">
+  <Grid RowDefinitions="Auto,*,Auto">
+    <!-- Drawer Header -->
+    <Border Grid.Row="0"
+            Padding="18,14,12,14"
+            BorderBrush="{DynamicResource LineBrush}"
+            BorderThickness="0,0,0,1">
+      <Grid ColumnDefinitions="*,Auto">
+        <StackPanel Grid.Column="0"
+                    Orientation="Horizontal"
+                    Spacing="10"
+                    VerticalAlignment="Center">
+          <controls:StatusIcon Kind="{Binding SelectedDetail.HeaderIcon, FallbackValue=Info}"
+                               State="{Binding SelectedDetail.IconState, FallbackValue=Neutral}"
+                               VerticalAlignment="Center" />
+          <TextBlock Text="{Binding SelectedDetail.HeaderTitle, FallbackValue=''}"
+                     FontSize="14.5"
+                     FontWeight="SemiBold"
+                     VerticalAlignment="Center" />
+        </StackPanel>
+
+        <Button Grid.Column="1"
+                Classes="IconBtn"
+                Command="{Binding CloseDetailDrawerCommand}"
+                ToolTip.Tip="{Binding InspectorDetailCloseTooltip, Source={x:Static loc:Loc.Instance}}">
+          <controls:SvgIcon Kind="Close" IconSize="15" />
+        </Button>
+      </Grid>
+    </Border>
+
+    <!-- Drawer Body -->
+    <ScrollViewer Grid.Row="1"
+                  HorizontalScrollBarVisibility="Disabled"
+                  VerticalScrollBarVisibility="Auto">
+      <StackPanel Spacing="14" Margin="18,16,18,18">
+        <SelectableTextBlock Text="{Binding SelectedDetail.Title, FallbackValue=''}"
+                             FontSize="15"
+                             FontWeight="SemiBold"
+                             TextWrapping="Wrap" />
+
+        <!-- Structured Decoded TLV Arguments Card (for API calls, surfaced above metadata) -->
+        <StackPanel Spacing="6"
+                    IsVisible="{Binding SelectedDetail.HasParsedArguments, FallbackValue=False}">
+          <TextBlock Classes="SecTitle"
+                     Text="{Binding InspectorDetailParsedArgsSection, Source={x:Static loc:Loc.Instance}}" />
+          <Border Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1"
+                  CornerRadius="8"
+                  Padding="10,2">
+            <ItemsControl ItemsSource="{Binding SelectedDetail.ParsedArguments}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:InspectorDetailField">
+                  <Border BorderBrush="{DynamicResource LineBrush}"
+                          BorderThickness="0,0,0,1"
+                          Padding="0,7">
+                    <StackPanel Spacing="2">
+                      <TextBlock Text="{Binding Label}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="11"
+                                 Foreground="{DynamicResource InkMutedBrush}" />
+                      <SelectableTextBlock Text="{Binding Value}"
+                                           FontFamily="{StaticResource MonoFontFamily}"
+                                           FontSize="11.5"
+                                           Foreground="{DynamicResource InkBrush}"
+                                           TextWrapping="Wrap" />
+                    </StackPanel>
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </Border>
+        </StackPanel>
+
+        <!-- Decrypted Content / Script Preview Box (surfaced above metadata for API calls) -->
+        <StackPanel Spacing="6"
+                    IsVisible="{Binding SelectedDetail.HasPreviewBlock, FallbackValue=False}">
+          <TextBlock Classes="SecTitle"
+                     Text="{Binding SelectedDetail.PreviewLabel, FallbackValue=''}" />
+          <Border Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1"
+                  CornerRadius="8"
+                  Padding="12,10">
+            <SelectableTextBlock Text="{Binding SelectedDetail.PreviewText, FallbackValue=''}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="11.5"
+                                 LineHeight="17"
+                                 Foreground="{DynamicResource InkSecondaryBrush}"
+                                 TextWrapping="Wrap" />
+          </Border>
+        </StackPanel>
+
+        <!-- Structured Key-Value Metadata -->
+        <Border Classes="FlatListHeader">
+          <ItemsControl ItemsSource="{Binding SelectedDetail.Metadata}">
+            <ItemsControl.ItemTemplate>
+              <DataTemplate x:DataType="vm:InspectorDetailField">
+                <Border BorderBrush="{DynamicResource LineBrush}"
+                        BorderThickness="0,0,0,1"
+                        Padding="0,7">
+                  <Grid ColumnDefinitions="92,*">
+                    <TextBlock Grid.Column="0"
+                               Classes="PropSub"
+                               Text="{Binding Label}"
+                               VerticalAlignment="Center" />
+                    <Panel Grid.Column="1" VerticalAlignment="Center">
+                      <SelectableTextBlock Text="{Binding Value}"
+                                           FontFamily="{StaticResource MonoFontFamily}"
+                                           FontSize="12"
+                                           Foreground="{DynamicResource InkBrush}"
+                                           TextWrapping="Wrap"
+                                           IsVisible="{Binding IsMonospace}" />
+                      <SelectableTextBlock Text="{Binding Value}"
+                                           FontSize="12.5"
+                                           Foreground="{DynamicResource InkBrush}"
+                                           TextWrapping="Wrap"
+                                           IsVisible="{Binding !IsMonospace}" />
+                    </Panel>
+                  </Grid>
+                </Border>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+        </Border>
+
+        <!-- Clickable Security Signals List (for Process details) -->
+        <StackPanel Spacing="6"
+                    IsVisible="{Binding SelectedDetail.HasSignals, FallbackValue=False}">
+          <TextBlock Classes="SecTitle"
+                     Text="{Binding InspectorDetailSignalsSection, Source={x:Static loc:Loc.Instance}}" />
+          <Border BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1,1,1,0"
+                  CornerRadius="8"
+                  ClipToBounds="True">
+            <ItemsControl ItemsSource="{Binding SelectedDetail.Signals}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:InspectorDetailSignalItem">
+                  <Button Classes="DrawerSignalRow"
+                          Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).JumpToSignalApiCommand}"
+                          CommandParameter="{Binding}"
+                          ToolTip.Tip="{Binding Summary}">
+                    <Grid ColumnDefinitions="Auto,*,Auto,Auto">
+                      <Panel Grid.Column="0" Margin="0,0,8,0" VerticalAlignment="Center">
+                        <Ellipse Classes="StatusDot Danger" IsVisible="{Binding IsDanger}" />
+                        <Ellipse Classes="StatusDot Warn" IsVisible="{Binding IsWarn}" />
+                      </Panel>
+                      <TextBlock Grid.Column="1"
+                                 Text="{Binding Label}"
+                                 FontSize="12.5"
+                                 FontWeight="Medium"
+                                 Foreground="{DynamicResource InkBrush}"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center" />
+                      <TextBlock Grid.Column="2"
+                                 Text="{Binding AttackId}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="11"
+                                 Foreground="{DynamicResource InkMutedBrush}"
+                                 Margin="8,0,6,0"
+                                 IsVisible="{Binding HasAttackId}"
+                                 VerticalAlignment="Center" />
+                      <controls:SvgIcon Grid.Column="3"
+                                        Kind="ChevronRight"
+                                        IconSize="13"
+                                        Foreground="{DynamicResource AccentTextBrush}"
+                                        VerticalAlignment="Center" />
+                    </Grid>
+                  </Button>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </Border>
+        </StackPanel>
+
+        <!-- Monospace Path / Command Line / SHA-256 / Value Box -->
+        <StackPanel Spacing="6"
+                    IsVisible="{Binding SelectedDetail.HasMonospaceBlock, FallbackValue=False}">
+          <TextBlock Classes="SecTitle"
+                     Text="{Binding SelectedDetail.MonospaceLabel, FallbackValue=''}" />
+          <Border Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1"
+                  CornerRadius="8"
+                  Padding="12,10">
+            <SelectableTextBlock Text="{Binding SelectedDetail.MonospaceText, FallbackValue=''}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="11.5"
+                                 LineHeight="17"
+                                 Foreground="{DynamicResource InkSecondaryBrush}"
+                                 TextWrapping="Wrap" />
+          </Border>
+        </StackPanel>
+      </StackPanel>
+    </ScrollViewer>
+
+    <!-- Pinned Drawer Actions Footer -->
+    <Border Grid.Row="2"
+            BorderBrush="{DynamicResource LineBrush}"
+            BorderThickness="0,1,0,0"
+            Background="{DynamicResource MainBgBrush}"
+            Padding="18,12,18,14">
+      <StackPanel Spacing="8">
+        <Grid ColumnDefinitions="*,8,*"
+              IsVisible="{Binding SelectedDetail.CanViewProcessApiCalls, FallbackValue=False}">
+          <Button x:Name="ViewProcessApiCallsButton"
+                  Grid.Column="0"
+                  Classes="BtnSecondary"
+                  HorizontalAlignment="Stretch"
+                  Command="{Binding ViewSelectedProcessApiCallsCommand}">
+            <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <controls:SvgIcon Kind="Code" IconSize="13.5" VerticalAlignment="Center" />
+              <TextBlock Text="{Binding InspectorDetailViewProcessApis, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center" />
+            </StackPanel>
+          </Button>
+
+          <Panel Grid.Column="2">
+            <Button x:Name="LocateProcessInGraphOnlyButton"
+                    Classes="BtnSecondary"
+                    HorizontalAlignment="Stretch"
+                    IsVisible="{Binding SelectedDetail.CanLocateProcessInGraphOnly, FallbackValue=False}"
+                    Command="{Binding LocateSelectedProcessInGraphCommand}">
+              <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <controls:SvgIcon Kind="ChevronRight" IconSize="13.5" VerticalAlignment="Center" />
+                <TextBlock Text="{Binding InspectorDetailLocateInGraph, Source={x:Static loc:Loc.Instance}}"
+                           VerticalAlignment="Center" />
+              </StackPanel>
+            </Button>
+
+            <Button x:Name="JumpToDetailTableProcessButton"
+                    Classes="BtnSecondary"
+                    HorizontalAlignment="Stretch"
+                    IsVisible="{Binding CanJumpToSelectedDetailTable}"
+                    Command="{Binding ViewSelectedDetailInTableCommand}">
+              <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <controls:SvgIcon Kind="ChevronRight" IconSize="13.5" VerticalAlignment="Center" />
+                <TextBlock Text="{Binding InspectorDetailViewDetails, Source={x:Static loc:Loc.Instance}}"
+                           VerticalAlignment="Center" />
+              </StackPanel>
+            </Button>
+          </Panel>
+        </Grid>
+
+        <Button x:Name="LocateArtifactApiButton"
+                Classes="BtnSecondary"
+                HorizontalAlignment="Stretch"
+                IsVisible="{Binding SelectedDetail.CanLocateTriggeringApi, FallbackValue=False}"
+                Command="{Binding LocateArtifactTriggeringApiCommand}">
+          <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+            <controls:SvgIcon Kind="Code" IconSize="14" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding InspectorDetailLocateTriggeringApi, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+          </StackPanel>
+        </Button>
+
+        <Grid ColumnDefinitions="*,8,*"
+              IsVisible="{Binding SelectedDetail.CanLocateProcessInTree, FallbackValue=False}">
+          <Button x:Name="LocateProcessInTreeButton"
+                  Grid.Column="0"
+                  Classes="BtnSecondary"
+                  HorizontalAlignment="Stretch"
+                  Command="{Binding LocateSelectedProcessInTreeCommand}"
+                  Content="{Binding InspectorDetailLocateInProcessTree, Source={x:Static loc:Loc.Instance}}" />
+          <Button x:Name="LocateProcessInGraphButton"
+                  Grid.Column="2"
+                  Classes="BtnSecondary"
+                  HorizontalAlignment="Stretch"
+                  IsVisible="{Binding SelectedDetail.CanLocateProcessInGraph, FallbackValue=False}"
+                  Command="{Binding LocateSelectedProcessInGraphCommand}"
+                  Content="{Binding InspectorDetailLocateInGraph, Source={x:Static loc:Loc.Instance}}" />
+        </Grid>
+
+        <Button x:Name="JumpToDetailTableButton"
+                Classes="BtnSecondary"
+                HorizontalAlignment="Stretch"
+                IsVisible="{Binding CanJumpToNonProcessDetailTable}"
+                Command="{Binding ViewSelectedDetailInTableCommand}">
+          <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+            <controls:SvgIcon Kind="ChevronRight" IconSize="14" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding InspectorDetailViewDetails, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+          </StackPanel>
+        </Button>
+
+        <Grid ColumnDefinitions="*,8,*"
+              IsVisible="{Binding SelectedDetail.CanDumpMemory, FallbackValue=False}">
+          <Button Grid.Column="0"
+                  Classes="BtnSecondary"
+                  HorizontalAlignment="Stretch"
+                  Command="{Binding CopySelectedDetailCommand}">
+            <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <controls:SvgIcon Kind="Copy" IconSize="13.5" VerticalAlignment="Center" />
+              <TextBlock Text="{Binding InspectorDetailCopy, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center" />
+            </StackPanel>
+          </Button>
+
+          <Button Grid.Column="2"
+                  Classes="BtnSecondary"
+                  HorizontalAlignment="Stretch"
+                  IsEnabled="{Binding CanDumpSelectedProcess}"
+                  ToolTip.Tip="{Binding DumpMemoryTooltip}"
+                  ToolTip.ShowOnDisabled="True"
+                  Command="{Binding DumpProcessMemoryCommand}">
+            <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <controls:SvgIcon Kind="Download" IconSize="13.5" VerticalAlignment="Center" />
+              <TextBlock Text="{Binding InspectorDumpMemory, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center" />
+            </StackPanel>
+          </Button>
+        </Grid>
+
+        <Button Classes="BtnSecondary"
+                HorizontalAlignment="Stretch"
+                IsVisible="{Binding SelectedDetail.CanDumpMemory, Converter={x:Static BoolConverters.Not}, FallbackValue=True}"
+                Command="{Binding CopySelectedDetailCommand}">
+          <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+            <controls:SvgIcon Kind="Copy" IconSize="14" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding InspectorDetailCopy, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+          </StackPanel>
+        </Button>
+
+        <Button Classes="BtnPrimary"
+                HorizontalAlignment="Stretch"
+                IsVisible="{Binding SelectedDetail.CanExtractArtifact, FallbackValue=False}"
+                IsEnabled="{Binding CanExtractSelectedArtifact}"
+                ToolTip.Tip="{Binding ExtractSingleArtifactTooltip}"
+                ToolTip.ShowOnDisabled="True"
+                Command="{Binding ExtractSingleArtifactCommand}">
+          <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+            <controls:SvgIcon Kind="Download" IconSize="14" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding InspectorExportSingleArtifact, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+          </StackPanel>
+        </Button>
+      </StackPanel>
+    </Border>
+  </Grid>
+</UserControl>

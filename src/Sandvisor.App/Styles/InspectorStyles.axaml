@@ -1,5 +1,38 @@
 <Styles xmlns="https://github.com/avaloniaui"
-        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:appControls="clr-namespace:Sandvisor.App.Controls"
+        xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+        xmlns:loc="clr-namespace:Sandvisor.App.Localization">
+
+  <!-- Inspector Reusable Table Column Header -->
+  <Style Selector="appControls|InspectorColumnHeader">
+    <Setter Property="Template">
+      <ControlTemplate TargetType="appControls:InspectorColumnHeader">
+        <Grid ColumnDefinitions="*,Auto,Auto">
+          <Button Grid.Column="0"
+                  Classes="SortHeaderBtn"
+                  Classes.Active="{TemplateBinding IsSortActive}"
+                  Command="{TemplateBinding SortCommand}"
+                  CommandParameter="{TemplateBinding SortCommandParameter}"
+                  Content="{TemplateBinding Title}" />
+          <Button x:Name="PART_FilterButton"
+                  Grid.Column="1"
+                  Classes="ColFilterBtn"
+                  Classes.Active="{TemplateBinding IsFilterActive}"
+                  IsVisible="{TemplateBinding ShowFilterButton}"
+                  Margin="0,0,1,0"
+                  Tag="{TemplateBinding FilterTag}"
+                  ToolTip.Tip="{Binding InspectorFilterColumnTooltip, Source={x:Static loc:Loc.Instance}}">
+            <controls:SvgIcon Kind="Filter" IconSize="12" />
+          </Button>
+          <Thumb x:Name="PART_ResizeThumb"
+                 Grid.Column="2"
+                 Classes="ColResizeHandle"
+                 Tag="{TemplateBinding ResizeTag}" />
+        </Grid>
+      </ControlTemplate>
+    </Setter>
+  </Style>
 
   <!-- Inspector Sortable Table Column Header Button -->
   <Style Selector="Button.SortHeaderBtn">

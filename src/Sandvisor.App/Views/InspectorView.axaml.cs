@@ -1,7 +1,6 @@
 using System.Globalization;
 using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
@@ -34,6 +33,9 @@ public sealed partial class InspectorView : UserControl
         ApiTableHost.SizeChanged += (_, e) => AutoFitTable(InspectorTab.Api, e.NewSize.Width);
 
         AddHandler(PointerPressedEvent, OnInspectorPointerPressed, RoutingStrategies.Tunnel);
+        AddHandler(InspectorColumnHeader.FilterClickEvent, OnColumnHeaderFilterClick);
+        AddHandler(InspectorColumnHeader.ResizeDeltaEvent, OnColumnHeaderResizeDelta);
+        AddHandler(InspectorColumnHeader.ResizeResetEvent, OnColumnHeaderResizeReset);
     }
 
     private void OnInspectorPointerPressed(object? sender, PointerPressedEventArgs e)
@@ -84,33 +86,30 @@ public sealed partial class InspectorView : UserControl
         }
     }
 
-    private void OnColumnResizeDragDelta(object? sender, VectorEventArgs e)
+    private void OnColumnHeaderResizeDelta(object? sender, InspectorColumnResizeDeltaEventArgs e)
     {
-        if (sender is Thumb { Tag: string tag }
-            && DataContext is InspectorViewModel vm
-            && TryParseColumnTag(tag, out InspectorTab tab, out int columnIndex))
+        if (DataContext is InspectorViewModel vm
+            && TryParseColumnTag(e.ResizeTag, out InspectorTab tab, out int columnIndex))
         {
-            vm.ResizeTableColumn(tab, columnIndex, e.Vector.X);
+            vm.ResizeTableColumn(tab, columnIndex, e.DeltaX);
             e.Handled = true;
         }
     }
 
-    private void OnColumnResizeDoubleTapped(object? sender, TappedEventArgs e)
+    private void OnColumnHeaderResizeReset(object? sender, InspectorColumnResizeResetEventArgs e)
     {
-        if (sender is Thumb { Tag: string tag }
-            && DataContext is InspectorViewModel vm
-            && TryParseColumnTag(tag, out InspectorTab tab, out _))
+        if (DataContext is InspectorViewModel vm
+            && TryParseColumnTag(e.ResizeTag, out InspectorTab tab, out _))
         {
             vm.ResetTableColumns(tab);
             e.Handled = true;
         }
     }
 
-    private void OnColumnFilterButtonClick(object? sender, RoutedEventArgs e)
+    private void OnColumnHeaderFilterClick(object? sender, InspectorColumnFilterClickEventArgs e)
     {
-        if (sender is not Button { Tag: string tag } button
-            || DataContext is not InspectorViewModel vm
-            || !TryParseColumnFilterTag(tag, out InspectorTab tab, out string fieldKey))
+        if (DataContext is not InspectorViewModel vm
+            || !TryParseColumnFilterTag(e.FilterTag, out InspectorTab tab, out string fieldKey))
         {
             return;
         }
@@ -120,7 +119,7 @@ public sealed partial class InspectorView : UserControl
             ColumnFilterPopover.IsOpen = false;
         }
 
-        ColumnFilterPopover.PlacementTarget = button;
+        ColumnFilterPopover.PlacementTarget = e.PlacementTarget;
         vm.OpenColumnFilter(tab, fieldKey);
 
         if (vm.IsColumnFilterTextOrNumeric)
@@ -150,25 +149,6 @@ public sealed partial class InspectorView : UserControl
         else if (e.Key == Key.Escape)
         {
             vm.CloseColumnFilterPopoverCommand.Execute(null);
-            e.Handled = true;
-        }
-    }
-
-    private void OnGlobalFilterValueKeyDown(object? sender, KeyEventArgs e)
-    {
-        if (e.Key == Key.Enter && DataContext is InspectorViewModel vm)
-        {
-            vm.ApplyGlobalFilterDialogCommand.Execute(null);
-            e.Handled = true;
-        }
-    }
-
-    private void OnFilterDialogBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
-    {
-        if (ReferenceEquals(e.Source, InspectorFilterDialogBackdrop)
-            && DataContext is InspectorViewModel vm)
-        {
-            vm.CloseGlobalFilterDialogCommand.Execute(null);
             e.Handled = true;
         }
     }

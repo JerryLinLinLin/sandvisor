@@ -1508,7 +1508,8 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             PumpUi(window);
 
             Assert.True(viewModel.Inspector.CanJumpToSelectedDetailTable);
-            Button jumpBtn = inspectorView.FindControl<Button>("JumpToDetailTableButton")!;
+            InspectorDetailDrawerView detailDrawerView = FindSingleDescendant<InspectorDetailDrawerView>(inspectorView);
+            Button jumpBtn = detailDrawerView.FindControl<Button>("JumpToDetailTableButton")!;
             Assert.True(jumpBtn.IsVisible);
             Assert.Contains(
                 viewModel.Inspector.SelectedDetail!.Metadata,
@@ -4579,7 +4580,8 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
 
                 // Verify strictly zero nested icon borders, zero resting background washes on any status,
                 // transparent resting border (reserved 1px for jitter-free keyboard focus), 10px radius, and zero bottom bar.
-                Assert.Null(inspectorView.FindControl<Border>("InspectorOverviewWhisperBar"));
+                InspectorOverviewView overviewView = FindSingleDescendant<InspectorOverviewView>(inspectorView);
+                Assert.Null(overviewView.FindControl<Border>("InspectorOverviewWhisperBar"));
                 List<Button> specimenButtons = inspectorView
                     .GetVisualDescendants()
                     .OfType<Button>()
@@ -4602,7 +4604,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
 
                 // Verify Running pulse ring matches green DotOnBrush and hides cleanly when Animations are disabled.
                 Avalonia.Controls.Shapes.Ellipse runningPulse = Assert.IsType<Avalonia.Controls.Shapes.Ellipse>(
-                    inspectorView.FindControl<Avalonia.Controls.Shapes.Ellipse>("OverviewRunningPulseRing"));
+                    overviewView.FindControl<Avalonia.Controls.Shapes.Ellipse>("OverviewRunningPulseRing"));
                 Assert.True(runningPulse.IsVisible);
                 viewModel.Inspector.IsAnimationEnabled = false;
                 PumpUi(window);
@@ -4649,7 +4651,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 Assert.False(pdfOpt.ShowUnmonitoredIcon);
 
                 // 3. Inline search filters live while retaining TextBox focus across Running -> Stopped -> Empty transitions + Escape clears.
-                TextBox searchBox = Assert.IsType<TextBox>(inspectorView.FindControl<TextBox>("OverviewSearchBox"));
+                TextBox searchBox = Assert.IsType<TextBox>(overviewView.FindControl<TextBox>("OverviewSearchBox"));
                 Assert.True(searchBox.Focus());
                 PumpUi(window);
                 Assert.True(searchBox.IsFocused);

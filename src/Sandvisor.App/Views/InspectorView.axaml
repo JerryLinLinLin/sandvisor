@@ -3,6 +3,7 @@
              xmlns:appControls="clr-namespace:Sandvisor.App.Controls"
              xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
              xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:views="clr-namespace:Sandvisor.App.Views"
              xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
              x:Class="Sandvisor.App.Views.InspectorView"
              x:DataType="vm:InspectorViewModel">
@@ -80,430 +81,7 @@
     </StackPanel>
 
     <!-- LEVEL 1: SANDBOX SHOWCASE OVERVIEW (Borderless C1: Bare Explorer Icons + 10px Hover Surface + Lucide Micro-Metrics) -->
-    <ScrollViewer x:Name="InspectorOverviewStage"
-                  IsVisible="{Binding ShowOverviewStage}"
-                  HorizontalScrollBarVisibility="Disabled"
-                  VerticalScrollBarVisibility="Auto"
-                  VerticalAlignment="Stretch"
-                  HorizontalAlignment="Stretch">
-      <Panel Margin="32,24,32,32">
-        <!-- Single Persistent Inline Search + Refresh Bar Anchored on Top-Right Baseline (Retains Focus Across Filter Transitions) -->
-        <StackPanel HorizontalAlignment="Right"
-                    VerticalAlignment="Top"
-                    Orientation="Horizontal"
-                    Spacing="6"
-                    ZIndex="2">
-          <Panel Width="204" Height="29">
-            <TextBox x:Name="OverviewSearchBox"
-                     Classes="OverviewSearchField"
-                     Text="{Binding OverviewSearchText}"
-                     PlaceholderText="{Binding InspectorOverviewSearchPlaceholder, Source={x:Static loc:Loc.Instance}}" />
-            <controls:SvgIcon Kind="Search"
-                              IconSize="13.5"
-                              Foreground="{DynamicResource InkMutedBrush}"
-                              HorizontalAlignment="Left"
-                              VerticalAlignment="Center"
-                              Margin="9,0,0,0"
-                              IsHitTestVisible="False" />
-          </Panel>
-          <Button x:Name="OverviewRefreshButton"
-                  Classes="IconBtn"
-                  Width="29"
-                  Height="29"
-                  Command="{Binding RefreshOverviewCommand}"
-                  ToolTip.Tip="{Binding CommonRefresh, Source={x:Static loc:Loc.Instance}}">
-            <controls:SvgIcon Kind="Refresh" IconSize="14" />
-          </Button>
-        </StackPanel>
-
-        <StackPanel Spacing="0">
-          <!-- Search Empty State (Centered Below Persistent Top-Right Search Bar) -->
-          <StackPanel IsVisible="{Binding ShowOverviewSearchEmpty}"
-                      HorizontalAlignment="Center"
-                      Margin="0,101,0,0"
-                      Spacing="12">
-            <TextBlock Text="{Binding InspectorOverviewSearchEmpty, Source={x:Static loc:Loc.Instance}}"
-                       FontSize="13.5"
-                       Foreground="{DynamicResource InkSecondaryBrush}"
-                       HorizontalAlignment="Center" />
-            <Button x:Name="OverviewClearSearchButton"
-                    Classes="BtnSecondary"
-                    HorizontalAlignment="Center"
-                    Command="{Binding ClearOverviewSearchCommand}"
-                    Content="{Binding InspectorOverviewClearSearch, Source={x:Static loc:Loc.Instance}}" />
-          </StackPanel>
-
-          <!-- RUNNING SECTION (Bare 52px Explorer Icons, Single Section Dot Only) -->
-          <StackPanel x:Name="OverviewRunningSection"
-                      IsVisible="{Binding HasRunningOverviewSandboxes}"
-                      Spacing="16">
-            <StackPanel Orientation="Horizontal"
-                        Spacing="7"
-                        MinHeight="29"
-                        Margin="0,0,252,0"
-                        VerticalAlignment="Center">
-              <Panel Width="15" Height="15" VerticalAlignment="Center">
-                <Ellipse x:Name="OverviewRunningPulseRing"
-                         Classes="StatusPulseRing"
-                         Fill="{DynamicResource DotOnBrush}"
-                         IsVisible="{Binding IsAnimationEnabled}" />
-                <Ellipse Classes="StatusDot On" />
-              </Panel>
-              <TextBlock Text="{Binding InspectorOverviewRunningHeading, Source={x:Static loc:Loc.Instance}}"
-                         FontSize="13"
-                         FontWeight="SemiBold"
-                         Foreground="{DynamicResource InkBrush}"
-                         VerticalAlignment="Center" />
-            </StackPanel>
-
-            <ItemsControl x:Name="OverviewRunningItemsControl"
-                          ItemsSource="{Binding RunningOverviewSandboxes}">
-              <ItemsControl.ItemsPanel>
-                <ItemsPanelTemplate>
-                  <WrapPanel Orientation="Horizontal" />
-                </ItemsPanelTemplate>
-              </ItemsControl.ItemsPanel>
-              <ItemsControl.ItemTemplate>
-                <DataTemplate x:DataType="vm:InspectorSandboxOption">
-                  <Button Classes="OverviewSpecimen"
-                          Classes.Unmonitored="{Binding IsUnmonitored}"
-                          Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).OpenSandboxDetailCommand}"
-                          CommandParameter="{Binding}"
-                          ToolTip.Tip="{Binding SpecimenTooltip}">
-                    <StackPanel Spacing="0" HorizontalAlignment="Stretch">
-                      <Panel Classes="SpecimenIconHost"
-                             HorizontalAlignment="Center"
-                             VerticalAlignment="Center">
-                        <Image Source="{Binding LaunchIconBitmap}"
-                               Width="52"
-                               Height="52"
-                               Stretch="Uniform"
-                               RenderOptions.BitmapInterpolationMode="HighQuality"
-                               IsVisible="{Binding HasLaunchIcon}"
-                               HorizontalAlignment="Center"
-                               VerticalAlignment="Center" />
-                        <controls:SvgIcon Kind="Monitor"
-                                          IconSize="38"
-                                          StrokeThickness="1.5"
-                                          Foreground="{DynamicResource InkSecondaryBrush}"
-                                          IsVisible="{Binding HasNoLaunchIcon}"
-                                          HorizontalAlignment="Center"
-                                          VerticalAlignment="Center" />
-                      </Panel>
-                      <TextBlock Classes="SpecimenName"
-                                 Margin="0,10,0,0"
-                                 Text="{Binding Name}" />
-
-                      <!-- Quiet Lucide Micro-Metrics Strip (Zero Redundant Status Dots or Prose) -->
-                      <Panel Classes="SpecimenMetricHost">
-                        <Border Background="Transparent"
-                                HorizontalAlignment="Center"
-                                IsVisible="{Binding IsAgentTampered}"
-                                ToolTip.Tip="{Binding AgentTamperedShort, Source={x:Static loc:Loc.Instance}}">
-                          <controls:SvgIcon Kind="Shield"
-                                            IconSize="12.5"
-                                            StrokeThickness="1.75"
-                                            Foreground="{DynamicResource DangerBrush}"
-                                            VerticalAlignment="Center" />
-                        </Border>
-
-                        <Border Background="Transparent"
-                                HorizontalAlignment="Center"
-                                IsVisible="{Binding IsAgentUnresponsive}"
-                                ToolTip.Tip="{Binding InspectorOverviewAgentUnresponsive, Source={x:Static loc:Loc.Instance}}">
-                          <controls:SvgIcon Kind="Unplug"
-                                            IconSize="12.5"
-                                            StrokeThickness="1.75"
-                                            Foreground="{DynamicResource DotWarnBrush}"
-                                            VerticalAlignment="Center" />
-                        </Border>
-
-                        <Border Background="Transparent"
-                                HorizontalAlignment="Center"
-                                IsVisible="{Binding ShowUnmonitoredIcon}"
-                                ToolTip.Tip="{Binding InspectorOverviewMonitoringDisabled, Source={x:Static loc:Loc.Instance}}">
-                          <controls:SvgIcon Kind="EyeOff"
-                                            IconSize="12.5"
-                                            StrokeThickness="1.65"
-                                            Foreground="{DynamicResource InkMutedBrush}"
-                                            Opacity="0.72"
-                                            VerticalAlignment="Center" />
-                        </Border>
-
-                        <StackPanel Orientation="Horizontal"
-                                    HorizontalAlignment="Center"
-                                    Spacing="7"
-                                    VerticalAlignment="Center"
-                                    IsVisible="{Binding ShowMicroMetricsRow}">
-                          <Border Background="Transparent"
-                                  IsVisible="{Binding HasProcesses}"
-                                  ToolTip.Tip="{Binding ProcessCountText}">
-                            <StackPanel Orientation="Horizontal" Spacing="2.5" VerticalAlignment="Center">
-                              <controls:SvgIcon Kind="Activity"
-                                                IconSize="12"
-                                                StrokeThickness="1.7"
-                                                Foreground="{DynamicResource InkMutedBrush}"
-                                                VerticalAlignment="Center" />
-                              <TextBlock Text="{Binding ProcessCountNumberText}"
-                                         FontFamily="{StaticResource MonoFontFamily}"
-                                         FontSize="11.5"
-                                         Foreground="{DynamicResource InkMutedBrush}"
-                                         VerticalAlignment="Center" />
-                            </StackPanel>
-                          </Border>
-
-                          <Border Background="Transparent"
-                                  IsVisible="{Binding HasExtractableArtifacts}"
-                                  ToolTip.Tip="{Binding ExtractableArtifactsText}">
-                            <StackPanel Orientation="Horizontal" Spacing="2.5" VerticalAlignment="Center">
-                              <controls:SvgIcon Kind="Package"
-                                                IconSize="12"
-                                                StrokeThickness="1.75"
-                                                Foreground="{DynamicResource AccentTextBrush}"
-                                                VerticalAlignment="Center" />
-                              <TextBlock Text="{Binding ExtractableArtifactCountNumberText}"
-                                         FontFamily="{StaticResource MonoFontFamily}"
-                                         FontSize="11.5"
-                                         FontWeight="Medium"
-                                         Foreground="{DynamicResource AccentTextBrush}"
-                                         VerticalAlignment="Center" />
-                            </StackPanel>
-                          </Border>
-
-                          <Border Background="Transparent"
-                                  IsVisible="{Binding HasPersistenceAlerts}"
-                                  ToolTip.Tip="{Binding PersistenceAlertsText}">
-                            <StackPanel Orientation="Horizontal" Spacing="2.5" VerticalAlignment="Center">
-                              <controls:SvgIcon Kind="AlertTriangle"
-                                                IconSize="12"
-                                                StrokeThickness="1.75"
-                                                Foreground="{DynamicResource DotWarnBrush}"
-                                                VerticalAlignment="Center" />
-                              <TextBlock Text="{Binding PersistenceCountNumberText}"
-                                         FontFamily="{StaticResource MonoFontFamily}"
-                                         FontSize="11.5"
-                                         FontWeight="Medium"
-                                         Foreground="{DynamicResource DotWarnBrush}"
-                                         VerticalAlignment="Center" />
-                            </StackPanel>
-                          </Border>
-
-                          <Border Background="Transparent"
-                                  IsVisible="{Binding HasBlockedNetworkAlerts}"
-                                  ToolTip.Tip="{Binding BlockedNetworkAlertsText}">
-                            <StackPanel Orientation="Horizontal" Spacing="2.5" VerticalAlignment="Center">
-                              <controls:SvgIcon Kind="Ban"
-                                                IconSize="12"
-                                                StrokeThickness="1.75"
-                                                Foreground="{DynamicResource DangerBrush}"
-                                                VerticalAlignment="Center" />
-                              <TextBlock Text="{Binding BlockedNetworkCountNumberText}"
-                                         FontFamily="{StaticResource MonoFontFamily}"
-                                         FontSize="11.5"
-                                         FontWeight="Medium"
-                                         Foreground="{DynamicResource DangerBrush}"
-                                         VerticalAlignment="Center" />
-                            </StackPanel>
-                          </Border>
-                        </StackPanel>
-
-                        <StackPanel Orientation="Horizontal"
-                                    HorizontalAlignment="Center"
-                                    Spacing="4"
-                                    Opacity="0.72"
-                                    VerticalAlignment="Center"
-                                    IsVisible="{Binding ShowIdleTimeMetric}">
-                          <controls:SvgIcon Kind="Clock"
-                                            IconSize="11.5"
-                                            StrokeThickness="1.65"
-                                            Foreground="{DynamicResource InkMutedBrush}"
-                                            VerticalAlignment="Center" />
-                          <TextBlock Text="{Binding LastActiveRelativeText}"
-                                     FontSize="11.5"
-                                     Foreground="{DynamicResource InkMutedBrush}"
-                                     VerticalAlignment="Center" />
-                        </StackPanel>
-                      </Panel>
-                    </StackPanel>
-                  </Button>
-                </DataTemplate>
-              </ItemsControl.ItemTemplate>
-            </ItemsControl>
-          </StackPanel>
-
-          <!-- HAIRLINE DIVIDER BETWEEN RUNNING & STOPPED SECTIONS -->
-          <Border Height="1"
-                  Margin="0,18,0,20"
-                  Background="{DynamicResource LineBrush}"
-                  IsVisible="{Binding ShowOverviewSectionDivider}" />
-
-          <!-- STOPPED SECTION (Quieter 42px Bare Explorer Icons, Zero Redundant Dot) -->
-          <StackPanel x:Name="OverviewStoppedSection"
-                      IsVisible="{Binding HasStoppedOverviewSandboxes}"
-                      Spacing="14">
-            <Grid MinHeight="29" Margin="0,0,252,0">
-              <TextBlock Text="{Binding InspectorOverviewStoppedHeading, Source={x:Static loc:Loc.Instance}}"
-                         FontSize="13"
-                         FontWeight="Medium"
-                         Foreground="{DynamicResource InkMutedBrush}"
-                         VerticalAlignment="Center" />
-            </Grid>
-
-            <ItemsControl x:Name="OverviewStoppedItemsControl"
-                          ItemsSource="{Binding StoppedOverviewSandboxes}">
-              <ItemsControl.ItemsPanel>
-                <ItemsPanelTemplate>
-                  <WrapPanel Orientation="Horizontal" />
-                </ItemsPanelTemplate>
-              </ItemsControl.ItemsPanel>
-              <ItemsControl.ItemTemplate>
-                <DataTemplate x:DataType="vm:InspectorSandboxOption">
-                  <Button Classes="OverviewSpecimen Stopped"
-                          Classes.Unmonitored="{Binding IsUnmonitored}"
-                          Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).OpenSandboxDetailCommand}"
-                          CommandParameter="{Binding}"
-                          ToolTip.Tip="{Binding SpecimenTooltip}">
-                    <StackPanel Spacing="0" HorizontalAlignment="Stretch">
-                      <Panel Classes="SpecimenIconHost"
-                             HorizontalAlignment="Center"
-                             VerticalAlignment="Center">
-                        <Image Source="{Binding LaunchIconBitmap}"
-                               Width="42"
-                               Height="42"
-                               Stretch="Uniform"
-                               RenderOptions.BitmapInterpolationMode="HighQuality"
-                               IsVisible="{Binding HasLaunchIcon}"
-                               HorizontalAlignment="Center"
-                               VerticalAlignment="Center" />
-                        <controls:SvgIcon Kind="Monitor"
-                                          IconSize="30"
-                                          StrokeThickness="1.5"
-                                          Foreground="{DynamicResource InkSecondaryBrush}"
-                                          IsVisible="{Binding HasNoLaunchIcon}"
-                                          HorizontalAlignment="Center"
-                                          VerticalAlignment="Center" />
-                      </Panel>
-                      <TextBlock Classes="SpecimenName"
-                                 Margin="0,9,0,0"
-                                 Text="{Binding Name}" />
-
-                      <!-- Quiet Lucide Micro-Metrics Strip -->
-                      <Panel Classes="SpecimenMetricHost">
-                        <Border Background="Transparent"
-                                HorizontalAlignment="Center"
-                                IsVisible="{Binding ShowUnmonitoredIcon}"
-                                ToolTip.Tip="{Binding InspectorOverviewMonitoringDisabled, Source={x:Static loc:Loc.Instance}}">
-                          <controls:SvgIcon Kind="EyeOff"
-                                            IconSize="12.5"
-                                            StrokeThickness="1.65"
-                                            Foreground="{DynamicResource InkMutedBrush}"
-                                            Opacity="0.72"
-                                            VerticalAlignment="Center" />
-                        </Border>
-
-                        <StackPanel Orientation="Horizontal"
-                                    HorizontalAlignment="Center"
-                                    Spacing="7"
-                                    VerticalAlignment="Center"
-                                    IsVisible="{Binding ShowMicroMetricsRow}">
-                          <Border Background="Transparent"
-                                  IsVisible="{Binding HasProcesses}"
-                                  ToolTip.Tip="{Binding ProcessCountText}">
-                            <StackPanel Orientation="Horizontal" Spacing="2.5" VerticalAlignment="Center">
-                              <controls:SvgIcon Kind="Activity"
-                                                IconSize="12"
-                                                StrokeThickness="1.7"
-                                                Foreground="{DynamicResource InkMutedBrush}"
-                                                VerticalAlignment="Center" />
-                              <TextBlock Text="{Binding ProcessCountNumberText}"
-                                         FontFamily="{StaticResource MonoFontFamily}"
-                                         FontSize="11.5"
-                                         Foreground="{DynamicResource InkMutedBrush}"
-                                         VerticalAlignment="Center" />
-                            </StackPanel>
-                          </Border>
-
-                          <Border Background="Transparent"
-                                  IsVisible="{Binding HasExtractableArtifacts}"
-                                  ToolTip.Tip="{Binding ExtractableArtifactsText}">
-                            <StackPanel Orientation="Horizontal" Spacing="2.5" VerticalAlignment="Center">
-                              <controls:SvgIcon Kind="Package"
-                                                IconSize="12"
-                                                StrokeThickness="1.75"
-                                                Foreground="{DynamicResource AccentTextBrush}"
-                                                VerticalAlignment="Center" />
-                              <TextBlock Text="{Binding ExtractableArtifactCountNumberText}"
-                                         FontFamily="{StaticResource MonoFontFamily}"
-                                         FontSize="11.5"
-                                         FontWeight="Medium"
-                                         Foreground="{DynamicResource AccentTextBrush}"
-                                         VerticalAlignment="Center" />
-                            </StackPanel>
-                          </Border>
-
-                          <Border Background="Transparent"
-                                  IsVisible="{Binding HasPersistenceAlerts}"
-                                  ToolTip.Tip="{Binding PersistenceAlertsText}">
-                            <StackPanel Orientation="Horizontal" Spacing="2.5" VerticalAlignment="Center">
-                              <controls:SvgIcon Kind="AlertTriangle"
-                                                IconSize="12"
-                                                StrokeThickness="1.75"
-                                                Foreground="{DynamicResource DotWarnBrush}"
-                                                VerticalAlignment="Center" />
-                              <TextBlock Text="{Binding PersistenceCountNumberText}"
-                                         FontFamily="{StaticResource MonoFontFamily}"
-                                         FontSize="11.5"
-                                         FontWeight="Medium"
-                                         Foreground="{DynamicResource DotWarnBrush}"
-                                         VerticalAlignment="Center" />
-                            </StackPanel>
-                          </Border>
-
-                          <Border Background="Transparent"
-                                  IsVisible="{Binding HasBlockedNetworkAlerts}"
-                                  ToolTip.Tip="{Binding BlockedNetworkAlertsText}">
-                            <StackPanel Orientation="Horizontal" Spacing="2.5" VerticalAlignment="Center">
-                              <controls:SvgIcon Kind="Ban"
-                                                IconSize="12"
-                                                StrokeThickness="1.75"
-                                                Foreground="{DynamicResource DangerBrush}"
-                                                VerticalAlignment="Center" />
-                              <TextBlock Text="{Binding BlockedNetworkCountNumberText}"
-                                         FontFamily="{StaticResource MonoFontFamily}"
-                                         FontSize="11.5"
-                                         FontWeight="Medium"
-                                         Foreground="{DynamicResource DangerBrush}"
-                                         VerticalAlignment="Center" />
-                            </StackPanel>
-                          </Border>
-                        </StackPanel>
-
-                        <StackPanel Orientation="Horizontal"
-                                    HorizontalAlignment="Center"
-                                    Spacing="4"
-                                    Opacity="0.72"
-                                    VerticalAlignment="Center"
-                                    IsVisible="{Binding ShowIdleTimeMetric}">
-                          <controls:SvgIcon Kind="Clock"
-                                            IconSize="11.5"
-                                            StrokeThickness="1.65"
-                                            Foreground="{DynamicResource InkMutedBrush}"
-                                            VerticalAlignment="Center" />
-                          <TextBlock Text="{Binding LastActiveRelativeText}"
-                                     FontSize="11.5"
-                                     Foreground="{DynamicResource InkMutedBrush}"
-                                     VerticalAlignment="Center" />
-                        </StackPanel>
-                      </Panel>
-                    </StackPanel>
-                  </Button>
-                </DataTemplate>
-              </ItemsControl.ItemTemplate>
-            </ItemsControl>
-          </StackPanel>
-        </StackPanel>
-      </Panel>
-    </ScrollViewer>
+    <views:InspectorOverviewView IsVisible="{Binding ShowOverviewStage}" />
 
     <!-- LEVEL 2: EXISTING SINGLE-SANDBOX DETAIL WORKSPACE (Preserved 100% + Back Button & Icon Dropdown) -->
     <Grid x:Name="InspectorDetailStage"
@@ -1005,106 +583,48 @@
                             BorderThickness="0,1,0,1"
                             Padding="10,2">
                       <StackPanel Orientation="Horizontal">
-                        <Grid Width="{Binding ProcessColumns.Col0}" ColumnDefinitions="*,Auto,Auto">
-                          <Button Grid.Column="0"
-                                  Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsProcSortPid}"
-                                  Command="{Binding SortProcessesByCommand}"
-                                  CommandParameter="Pid"
-                                  Content="{Binding ProcHeaderPid}" />
-                          <Button Grid.Column="1"
-                                  Classes="ColFilterBtn"
-                                  Classes.Active="{Binding IsProcColPidFiltered}"
-                                  Margin="0,0,1,0"
-                                  Tag="Process:Pid"
-                                  Click="OnColumnFilterButtonClick"
-                                  ToolTip.Tip="{Binding InspectorFilterColumnTooltip, Source={x:Static loc:Loc.Instance}}">
-                            <controls:SvgIcon Kind="Filter" IconSize="12" />
-                          </Button>
-                          <Thumb Grid.Column="2"
-                                 Classes="ColResizeHandle"
-                                 Tag="Process:0"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding ProcessColumns.Col1}" ColumnDefinitions="*,Auto,Auto">
-                          <Button Grid.Column="0"
-                                  Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsProcSortName}"
-                                  Command="{Binding SortProcessesByCommand}"
-                                  CommandParameter="ImageName"
-                                  Content="{Binding ProcHeaderName}" />
-                          <Button Grid.Column="1"
-                                  Classes="ColFilterBtn"
-                                  Classes.Active="{Binding IsProcColNameFiltered}"
-                                  Margin="0,0,1,0"
-                                  Tag="Process:ImageName"
-                                  Click="OnColumnFilterButtonClick"
-                                  ToolTip.Tip="{Binding InspectorFilterColumnTooltip, Source={x:Static loc:Loc.Instance}}">
-                            <controls:SvgIcon Kind="Filter" IconSize="12" />
-                          </Button>
-                          <Thumb Grid.Column="2"
-                                 Classes="ColResizeHandle"
-                                 Tag="Process:1"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding ProcessColumns.Col2}" ColumnDefinitions="*,Auto,Auto">
-                          <Button Grid.Column="0"
-                                  Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsProcSortParent}"
-                                  Command="{Binding SortProcessesByCommand}"
-                                  CommandParameter="ParentPid"
-                                  Content="{Binding ProcHeaderParent}" />
-                          <Button Grid.Column="1"
-                                  Classes="ColFilterBtn"
-                                  Classes.Active="{Binding IsProcColParentFiltered}"
-                                  Margin="0,0,1,0"
-                                  Tag="Process:Ppid"
-                                  Click="OnColumnFilterButtonClick"
-                                  ToolTip.Tip="{Binding InspectorFilterColumnTooltip, Source={x:Static loc:Loc.Instance}}">
-                            <controls:SvgIcon Kind="Filter" IconSize="12" />
-                          </Button>
-                          <Thumb Grid.Column="2"
-                                 Classes="ColResizeHandle"
-                                 Tag="Process:2"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding ProcessColumns.Col3}" ColumnDefinitions="*,Auto,Auto">
-                          <Button Grid.Column="0"
-                                  Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsProcSortStatus}"
-                                  Command="{Binding SortProcessesByCommand}"
-                                  CommandParameter="Status"
-                                  Content="{Binding ProcHeaderStatus}" />
-                          <Button Grid.Column="1"
-                                  Classes="ColFilterBtn"
-                                  Classes.Active="{Binding IsProcColStatusFiltered}"
-                                  Margin="0,0,1,0"
-                                  Tag="Process:Status"
-                                  Click="OnColumnFilterButtonClick"
-                                  ToolTip.Tip="{Binding InspectorFilterColumnTooltip, Source={x:Static loc:Loc.Instance}}">
-                            <controls:SvgIcon Kind="Filter" IconSize="12" />
-                          </Button>
-                          <Thumb Grid.Column="2"
-                                 Classes="ColResizeHandle"
-                                 Tag="Process:3"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding ProcessColumns.Col4}">
-                          <Button Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsProcSortStarted}"
-                                  Margin="0,0,8,0"
-                                  Command="{Binding SortProcessesByCommand}"
-                                  CommandParameter="StartedAt"
-                                  Content="{Binding ProcHeaderStarted}" />
-                          <Thumb Classes="ColResizeHandle"
-                                 Tag="Process:4"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
+                        <appControls:InspectorColumnHeader Width="{Binding ProcessColumns.Col0}"
+                                                           Title="{Binding ProcHeaderPid}"
+                                                           IsSortActive="{Binding IsProcSortPid}"
+                                                           SortCommand="{Binding SortProcessesByCommand}"
+                                                           SortCommandParameter="Pid"
+                                                           ShowFilterButton="True"
+                                                           IsFilterActive="{Binding IsProcColPidFiltered}"
+                                                           FilterTag="Process:Pid"
+                                                           ResizeTag="Process:0" />
+                        <appControls:InspectorColumnHeader Width="{Binding ProcessColumns.Col1}"
+                                                           Title="{Binding ProcHeaderName}"
+                                                           IsSortActive="{Binding IsProcSortName}"
+                                                           SortCommand="{Binding SortProcessesByCommand}"
+                                                           SortCommandParameter="ImageName"
+                                                           ShowFilterButton="True"
+                                                           IsFilterActive="{Binding IsProcColNameFiltered}"
+                                                           FilterTag="Process:ImageName"
+                                                           ResizeTag="Process:1" />
+                        <appControls:InspectorColumnHeader Width="{Binding ProcessColumns.Col2}"
+                                                           Title="{Binding ProcHeaderParent}"
+                                                           IsSortActive="{Binding IsProcSortParent}"
+                                                           SortCommand="{Binding SortProcessesByCommand}"
+                                                           SortCommandParameter="ParentPid"
+                                                           ShowFilterButton="True"
+                                                           IsFilterActive="{Binding IsProcColParentFiltered}"
+                                                           FilterTag="Process:Ppid"
+                                                           ResizeTag="Process:2" />
+                        <appControls:InspectorColumnHeader Width="{Binding ProcessColumns.Col3}"
+                                                           Title="{Binding ProcHeaderStatus}"
+                                                           IsSortActive="{Binding IsProcSortStatus}"
+                                                           SortCommand="{Binding SortProcessesByCommand}"
+                                                           SortCommandParameter="Status"
+                                                           ShowFilterButton="True"
+                                                           IsFilterActive="{Binding IsProcColStatusFiltered}"
+                                                           FilterTag="Process:Status"
+                                                           ResizeTag="Process:3" />
+                        <appControls:InspectorColumnHeader Width="{Binding ProcessColumns.Col4}"
+                                                           Title="{Binding ProcHeaderStarted}"
+                                                           IsSortActive="{Binding IsProcSortStarted}"
+                                                           SortCommand="{Binding SortProcessesByCommand}"
+                                                           SortCommandParameter="StartedAt"
+                                                           ResizeTag="Process:4" />
                       </StackPanel>
                     </Border>
 
@@ -1393,128 +913,57 @@
                             BorderThickness="0,1,0,1"
                             Padding="10,2">
                       <StackPanel Orientation="Horizontal">
-                        <Grid Width="{Binding ArtifactColumns.Col0}" ColumnDefinitions="*,Auto,Auto">
-                          <Button Grid.Column="0"
-                                  Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsArtifactSortName}"
-                                  Command="{Binding SortArtifactsByCommand}"
-                                  CommandParameter="Name"
-                                  Content="{Binding ArtifactHeaderName}" />
-                          <Button Grid.Column="1"
-                                  Classes="ColFilterBtn"
-                                  Classes.Active="{Binding IsArtColNameFiltered}"
-                                  Margin="0,0,1,0"
-                                  Tag="Artifact:FileName"
-                                  Click="OnColumnFilterButtonClick"
-                                  ToolTip.Tip="{Binding InspectorFilterColumnTooltip, Source={x:Static loc:Loc.Instance}}">
-                            <controls:SvgIcon Kind="Filter" IconSize="12" />
-                          </Button>
-                          <Thumb Grid.Column="2"
-                                 Classes="ColResizeHandle"
-                                 Tag="Artifact:0"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding ArtifactColumns.Col1}" ColumnDefinitions="*,Auto,Auto">
-                          <Button Grid.Column="0"
-                                  Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsArtifactSortPath}"
-                                  Command="{Binding SortArtifactsByCommand}"
-                                  CommandParameter="Path"
-                                  Content="{Binding ArtifactHeaderPath}" />
-                          <Button Grid.Column="1"
-                                  Classes="ColFilterBtn"
-                                  Classes.Active="{Binding IsArtColPathFiltered}"
-                                  Margin="0,0,1,0"
-                                  Tag="Artifact:Path"
-                                  Click="OnColumnFilterButtonClick"
-                                  ToolTip.Tip="{Binding InspectorFilterColumnTooltip, Source={x:Static loc:Loc.Instance}}">
-                            <controls:SvgIcon Kind="Filter" IconSize="12" />
-                          </Button>
-                          <Thumb Grid.Column="2"
-                                 Classes="ColResizeHandle"
-                                 Tag="Artifact:1"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding ArtifactColumns.Col2}" ColumnDefinitions="*,Auto,Auto">
-                          <Button Grid.Column="0"
-                                  Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsArtifactSortProcess}"
-                                  Command="{Binding SortArtifactsByCommand}"
-                                  CommandParameter="Process"
-                                  Content="{Binding ArtifactHeaderProcess}" />
-                          <Button Grid.Column="1"
-                                  Classes="ColFilterBtn"
-                                  Classes.Active="{Binding IsArtColProcessFiltered}"
-                                  Margin="0,0,1,0"
-                                  Tag="Artifact:Process"
-                                  Click="OnColumnFilterButtonClick"
-                                  ToolTip.Tip="{Binding InspectorFilterColumnTooltip, Source={x:Static loc:Loc.Instance}}">
-                            <controls:SvgIcon Kind="Filter" IconSize="12" />
-                          </Button>
-                          <Thumb Grid.Column="2"
-                                 Classes="ColResizeHandle"
-                                 Tag="Artifact:2"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding ArtifactColumns.Col3}" ColumnDefinitions="*,Auto,Auto">
-                          <Button Grid.Column="0"
-                                  Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsArtifactSortSize}"
-                                  Command="{Binding SortArtifactsByCommand}"
-                                  CommandParameter="Size"
-                                  Content="{Binding ArtifactHeaderSize}" />
-                          <Button Grid.Column="1"
-                                  Classes="ColFilterBtn"
-                                  Classes.Active="{Binding IsArtColSizeFiltered}"
-                                  Margin="0,0,1,0"
-                                  Tag="Artifact:Size"
-                                  Click="OnColumnFilterButtonClick"
-                                  ToolTip.Tip="{Binding InspectorFilterColumnTooltip, Source={x:Static loc:Loc.Instance}}">
-                            <controls:SvgIcon Kind="Filter" IconSize="12" />
-                          </Button>
-                          <Thumb Grid.Column="2"
-                                 Classes="ColResizeHandle"
-                                 Tag="Artifact:3"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding ArtifactColumns.Col4}">
-                          <Button Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsArtifactSortLastWrite}"
-                                  Margin="0,0,8,0"
-                                  Command="{Binding SortArtifactsByCommand}"
-                                  CommandParameter="LastWrite"
-                                  Content="{Binding ArtifactHeaderLastWrite}" />
-                          <Thumb Classes="ColResizeHandle"
-                                 Tag="Artifact:4"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding ArtifactColumns.Col5}" ColumnDefinitions="*,Auto,Auto">
-                          <Button Grid.Column="0"
-                                  Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsArtifactSortAction}"
-                                  Command="{Binding SortArtifactsByCommand}"
-                                  CommandParameter="Action"
-                                  Content="{Binding ArtifactHeaderAction}" />
-                          <Button Grid.Column="1"
-                                  Classes="ColFilterBtn"
-                                  Classes.Active="{Binding IsArtColExtractFiltered}"
-                                  Margin="0,0,1,0"
-                                  Tag="Artifact:Extractable"
-                                  Click="OnColumnFilterButtonClick"
-                                  ToolTip.Tip="{Binding InspectorFilterColumnTooltip, Source={x:Static loc:Loc.Instance}}">
-                            <controls:SvgIcon Kind="Filter" IconSize="12" />
-                          </Button>
-                          <Thumb Grid.Column="2"
-                                 Classes="ColResizeHandle"
-                                 Tag="Artifact:5"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
+                        <appControls:InspectorColumnHeader Width="{Binding ArtifactColumns.Col0}"
+                                                           Title="{Binding ArtifactHeaderName}"
+                                                           IsSortActive="{Binding IsArtifactSortName}"
+                                                           SortCommand="{Binding SortArtifactsByCommand}"
+                                                           SortCommandParameter="Name"
+                                                           ShowFilterButton="True"
+                                                           IsFilterActive="{Binding IsArtColNameFiltered}"
+                                                           FilterTag="Artifact:FileName"
+                                                           ResizeTag="Artifact:0" />
+                        <appControls:InspectorColumnHeader Width="{Binding ArtifactColumns.Col1}"
+                                                           Title="{Binding ArtifactHeaderPath}"
+                                                           IsSortActive="{Binding IsArtifactSortPath}"
+                                                           SortCommand="{Binding SortArtifactsByCommand}"
+                                                           SortCommandParameter="Path"
+                                                           ShowFilterButton="True"
+                                                           IsFilterActive="{Binding IsArtColPathFiltered}"
+                                                           FilterTag="Artifact:Path"
+                                                           ResizeTag="Artifact:1" />
+                        <appControls:InspectorColumnHeader Width="{Binding ArtifactColumns.Col2}"
+                                                           Title="{Binding ArtifactHeaderProcess}"
+                                                           IsSortActive="{Binding IsArtifactSortProcess}"
+                                                           SortCommand="{Binding SortArtifactsByCommand}"
+                                                           SortCommandParameter="Process"
+                                                           ShowFilterButton="True"
+                                                           IsFilterActive="{Binding IsArtColProcessFiltered}"
+                                                           FilterTag="Artifact:Process"
+                                                           ResizeTag="Artifact:2" />
+                        <appControls:InspectorColumnHeader Width="{Binding ArtifactColumns.Col3}"
+                                                           Title="{Binding ArtifactHeaderSize}"
+                                                           IsSortActive="{Binding IsArtifactSortSize}"
+                                                           SortCommand="{Binding SortArtifactsByCommand}"
+                                                           SortCommandParameter="Size"
+                                                           ShowFilterButton="True"
+                                                           IsFilterActive="{Binding IsArtColSizeFiltered}"
+                                                           FilterTag="Artifact:Size"
+                                                           ResizeTag="Artifact:3" />
+                        <appControls:InspectorColumnHeader Width="{Binding ArtifactColumns.Col4}"
+                                                           Title="{Binding ArtifactHeaderLastWrite}"
+                                                           IsSortActive="{Binding IsArtifactSortLastWrite}"
+                                                           SortCommand="{Binding SortArtifactsByCommand}"
+                                                           SortCommandParameter="LastWrite"
+                                                           ResizeTag="Artifact:4" />
+                        <appControls:InspectorColumnHeader Width="{Binding ArtifactColumns.Col5}"
+                                                           Title="{Binding ArtifactHeaderAction}"
+                                                           IsSortActive="{Binding IsArtifactSortAction}"
+                                                           SortCommand="{Binding SortArtifactsByCommand}"
+                                                           SortCommandParameter="Action"
+                                                           ShowFilterButton="True"
+                                                           IsFilterActive="{Binding IsArtColExtractFiltered}"
+                                                           FilterTag="Artifact:Extractable"
+                                                           ResizeTag="Artifact:5" />
                       </StackPanel>
                     </Border>
 
@@ -1696,118 +1145,54 @@
                             BorderThickness="0,1,0,1"
                             Padding="10,2">
                       <StackPanel Orientation="Horizontal">
-                        <Grid Width="{Binding FileColumns.Col0}">
-                          <Button Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsFileSortSeq}"
-                                  Margin="0,0,8,0"
-                                  Command="{Binding SortFilesByCommand}"
-                                  CommandParameter="Sequence"
-                                  Content="{Binding FileHeaderSeq}" />
-                          <Thumb Classes="ColResizeHandle"
-                                 Tag="File:0"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding FileColumns.Col1}">
-                          <Button Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsFileSortTime}"
-                                  Margin="0,0,8,0"
-                                  Command="{Binding SortFilesByCommand}"
-                                  CommandParameter="Timestamp"
-                                  Content="{Binding FileHeaderTime}" />
-                          <Thumb Classes="ColResizeHandle"
-                                 Tag="File:1"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding FileColumns.Col2}" ColumnDefinitions="*,Auto,Auto">
-                          <Button Grid.Column="0"
-                                  Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsFileSortAction}"
-                                  Command="{Binding SortFilesByCommand}"
-                                  CommandParameter="Action"
-                                  Content="{Binding FileHeaderAction}" />
-                          <Button Grid.Column="1"
-                                  Classes="ColFilterBtn"
-                                  Classes.Active="{Binding IsFileColActionFiltered}"
-                                  Margin="0,0,1,0"
-                                  Tag="File:Action"
-                                  Click="OnColumnFilterButtonClick"
-                                  ToolTip.Tip="{Binding InspectorFilterColumnTooltip, Source={x:Static loc:Loc.Instance}}">
-                            <controls:SvgIcon Kind="Filter" IconSize="12" />
-                          </Button>
-                          <Thumb Grid.Column="2"
-                                 Classes="ColResizeHandle"
-                                 Tag="File:2"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding FileColumns.Col3}" ColumnDefinitions="*,Auto,Auto">
-                          <Button Grid.Column="0"
-                                  Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsFileSortPath}"
-                                  Command="{Binding SortFilesByCommand}"
-                                  CommandParameter="Path"
-                                  Content="{Binding FileHeaderPath}" />
-                          <Button Grid.Column="1"
-                                  Classes="ColFilterBtn"
-                                  Classes.Active="{Binding IsFileColPathFiltered}"
-                                  Margin="0,0,1,0"
-                                  Tag="File:Path"
-                                  Click="OnColumnFilterButtonClick"
-                                  ToolTip.Tip="{Binding InspectorFilterColumnTooltip, Source={x:Static loc:Loc.Instance}}">
-                            <controls:SvgIcon Kind="Filter" IconSize="12" />
-                          </Button>
-                          <Thumb Grid.Column="2"
-                                 Classes="ColResizeHandle"
-                                 Tag="File:3"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding FileColumns.Col4}" ColumnDefinitions="*,Auto,Auto">
-                          <Button Grid.Column="0"
-                                  Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsFileSortProcess}"
-                                  Command="{Binding SortFilesByCommand}"
-                                  CommandParameter="Process"
-                                  Content="{Binding FileHeaderProcess}" />
-                          <Button Grid.Column="1"
-                                  Classes="ColFilterBtn"
-                                  Classes.Active="{Binding IsFileColProcessFiltered}"
-                                  Margin="0,0,1,0"
-                                  Tag="File:Process"
-                                  Click="OnColumnFilterButtonClick"
-                                  ToolTip.Tip="{Binding InspectorFilterColumnTooltip, Source={x:Static loc:Loc.Instance}}">
-                            <controls:SvgIcon Kind="Filter" IconSize="12" />
-                          </Button>
-                          <Thumb Grid.Column="2"
-                                 Classes="ColResizeHandle"
-                                 Tag="File:4"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding FileColumns.Col5}" ColumnDefinitions="*,Auto,Auto">
-                          <Button Grid.Column="0"
-                                  Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsFileSortSize}"
-                                  Command="{Binding SortFilesByCommand}"
-                                  CommandParameter="Size"
-                                  Content="{Binding FileHeaderSize}" />
-                          <Button Grid.Column="1"
-                                  Classes="ColFilterBtn"
-                                  Classes.Active="{Binding IsFileColSizeFiltered}"
-                                  Margin="0,0,1,0"
-                                  Tag="File:Size"
-                                  Click="OnColumnFilterButtonClick"
-                                  ToolTip.Tip="{Binding InspectorFilterColumnTooltip, Source={x:Static loc:Loc.Instance}}">
-                            <controls:SvgIcon Kind="Filter" IconSize="12" />
-                          </Button>
-                          <Thumb Grid.Column="2"
-                                 Classes="ColResizeHandle"
-                                 Tag="File:5"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
+                        <appControls:InspectorColumnHeader Width="{Binding FileColumns.Col0}"
+                                                           Title="{Binding FileHeaderSeq}"
+                                                           IsSortActive="{Binding IsFileSortSeq}"
+                                                           SortCommand="{Binding SortFilesByCommand}"
+                                                           SortCommandParameter="Sequence"
+                                                           ResizeTag="File:0" />
+                        <appControls:InspectorColumnHeader Width="{Binding FileColumns.Col1}"
+                                                           Title="{Binding FileHeaderTime}"
+                                                           IsSortActive="{Binding IsFileSortTime}"
+                                                           SortCommand="{Binding SortFilesByCommand}"
+                                                           SortCommandParameter="Timestamp"
+                                                           ResizeTag="File:1" />
+                        <appControls:InspectorColumnHeader Width="{Binding FileColumns.Col2}"
+                                                           Title="{Binding FileHeaderAction}"
+                                                           IsSortActive="{Binding IsFileSortAction}"
+                                                           SortCommand="{Binding SortFilesByCommand}"
+                                                           SortCommandParameter="Action"
+                                                           ShowFilterButton="True"
+                                                           IsFilterActive="{Binding IsFileColActionFiltered}"
+                                                           FilterTag="File:Action"
+                                                           ResizeTag="File:2" />
+                        <appControls:InspectorColumnHeader Width="{Binding FileColumns.Col3}"
+                                                           Title="{Binding FileHeaderPath}"
+                                                           IsSortActive="{Binding IsFileSortPath}"
+                                                           SortCommand="{Binding SortFilesByCommand}"
+                                                           SortCommandParameter="Path"
+                                                           ShowFilterButton="True"
+                                                           IsFilterActive="{Binding IsFileColPathFiltered}"
+                                                           FilterTag="File:Path"
+                                                           ResizeTag="File:3" />
+                        <appControls:InspectorColumnHeader Width="{Binding FileColumns.Col4}"
+                                                           Title="{Binding FileHeaderProcess}"
+                                                           IsSortActive="{Binding IsFileSortProcess}"
+                                                           SortCommand="{Binding SortFilesByCommand}"
+                                                           SortCommandParameter="Process"
+                                                           ShowFilterButton="True"
+                                                           IsFilterActive="{Binding IsFileColProcessFiltered}"
+                                                           FilterTag="File:Process"
+                                                           ResizeTag="File:4" />
+                        <appControls:InspectorColumnHeader Width="{Binding FileColumns.Col5}"
+                                                           Title="{Binding FileHeaderSize}"
+                                                           IsSortActive="{Binding IsFileSortSize}"
+                                                           SortCommand="{Binding SortFilesByCommand}"
+                                                           SortCommandParameter="Size"
+                                                           ShowFilterButton="True"
+                                                           IsFilterActive="{Binding IsFileColSizeFiltered}"
+                                                           FilterTag="File:Size"
+                                                           ResizeTag="File:5" />
                       </StackPanel>
                     </Border>
 
@@ -1978,96 +1363,45 @@
                             BorderThickness="0,1,0,1"
                             Padding="10,2">
                       <StackPanel Orientation="Horizontal">
-                        <Grid Width="{Binding RegistryColumns.Col0}">
-                          <Button Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsRegSortSeq}"
-                                  Margin="0,0,8,0"
-                                  Command="{Binding SortRegistryByCommand}"
-                                  CommandParameter="Sequence"
-                                  Content="{Binding RegHeaderSeq}" />
-                          <Thumb Classes="ColResizeHandle"
-                                 Tag="Registry:0"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding RegistryColumns.Col1}">
-                          <Button Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsRegSortTime}"
-                                  Margin="0,0,8,0"
-                                  Command="{Binding SortRegistryByCommand}"
-                                  CommandParameter="Timestamp"
-                                  Content="{Binding RegHeaderTime}" />
-                          <Thumb Classes="ColResizeHandle"
-                                 Tag="Registry:1"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding RegistryColumns.Col2}" ColumnDefinitions="*,Auto,Auto">
-                          <Button Grid.Column="0"
-                                  Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsRegSortAction}"
-                                  Command="{Binding SortRegistryByCommand}"
-                                  CommandParameter="Action"
-                                  Content="{Binding RegHeaderAction}" />
-                          <Button Grid.Column="1"
-                                  Classes="ColFilterBtn"
-                                  Classes.Active="{Binding IsRegColActionFiltered}"
-                                  Margin="0,0,1,0"
-                                  Tag="Registry:Action"
-                                  Click="OnColumnFilterButtonClick"
-                                  ToolTip.Tip="{Binding InspectorFilterColumnTooltip, Source={x:Static loc:Loc.Instance}}">
-                            <controls:SvgIcon Kind="Filter" IconSize="12" />
-                          </Button>
-                          <Thumb Grid.Column="2"
-                                 Classes="ColResizeHandle"
-                                 Tag="Registry:2"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding RegistryColumns.Col3}" ColumnDefinitions="*,Auto,Auto">
-                          <Button Grid.Column="0"
-                                  Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsRegSortKey}"
-                                  Command="{Binding SortRegistryByCommand}"
-                                  CommandParameter="KeyPath"
-                                  Content="{Binding RegHeaderKey}" />
-                          <Button Grid.Column="1"
-                                  Classes="ColFilterBtn"
-                                  Classes.Active="{Binding IsRegColKeyFiltered}"
-                                  Margin="0,0,1,0"
-                                  Tag="Registry:KeyPath"
-                                  Click="OnColumnFilterButtonClick"
-                                  ToolTip.Tip="{Binding InspectorFilterColumnTooltip, Source={x:Static loc:Loc.Instance}}">
-                            <controls:SvgIcon Kind="Filter" IconSize="12" />
-                          </Button>
-                          <Thumb Grid.Column="2"
-                                 Classes="ColResizeHandle"
-                                 Tag="Registry:3"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding RegistryColumns.Col4}" ColumnDefinitions="*,Auto,Auto">
-                          <Button Grid.Column="0"
-                                  Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsRegSortProcess}"
-                                  Command="{Binding SortRegistryByCommand}"
-                                  CommandParameter="Process"
-                                  Content="{Binding RegHeaderProcess}" />
-                          <Button Grid.Column="1"
-                                  Classes="ColFilterBtn"
-                                  Classes.Active="{Binding IsRegColProcessFiltered}"
-                                  Margin="0,0,1,0"
-                                  Tag="Registry:Process"
-                                  Click="OnColumnFilterButtonClick"
-                                  ToolTip.Tip="{Binding InspectorFilterColumnTooltip, Source={x:Static loc:Loc.Instance}}">
-                            <controls:SvgIcon Kind="Filter" IconSize="12" />
-                          </Button>
-                          <Thumb Grid.Column="2"
-                                 Classes="ColResizeHandle"
-                                 Tag="Registry:4"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
+                        <appControls:InspectorColumnHeader Width="{Binding RegistryColumns.Col0}"
+                                                           Title="{Binding RegHeaderSeq}"
+                                                           IsSortActive="{Binding IsRegSortSeq}"
+                                                           SortCommand="{Binding SortRegistryByCommand}"
+                                                           SortCommandParameter="Sequence"
+                                                           ResizeTag="Registry:0" />
+                        <appControls:InspectorColumnHeader Width="{Binding RegistryColumns.Col1}"
+                                                           Title="{Binding RegHeaderTime}"
+                                                           IsSortActive="{Binding IsRegSortTime}"
+                                                           SortCommand="{Binding SortRegistryByCommand}"
+                                                           SortCommandParameter="Timestamp"
+                                                           ResizeTag="Registry:1" />
+                        <appControls:InspectorColumnHeader Width="{Binding RegistryColumns.Col2}"
+                                                           Title="{Binding RegHeaderAction}"
+                                                           IsSortActive="{Binding IsRegSortAction}"
+                                                           SortCommand="{Binding SortRegistryByCommand}"
+                                                           SortCommandParameter="Action"
+                                                           ShowFilterButton="True"
+                                                           IsFilterActive="{Binding IsRegColActionFiltered}"
+                                                           FilterTag="Registry:Action"
+                                                           ResizeTag="Registry:2" />
+                        <appControls:InspectorColumnHeader Width="{Binding RegistryColumns.Col3}"
+                                                           Title="{Binding RegHeaderKey}"
+                                                           IsSortActive="{Binding IsRegSortKey}"
+                                                           SortCommand="{Binding SortRegistryByCommand}"
+                                                           SortCommandParameter="KeyPath"
+                                                           ShowFilterButton="True"
+                                                           IsFilterActive="{Binding IsRegColKeyFiltered}"
+                                                           FilterTag="Registry:KeyPath"
+                                                           ResizeTag="Registry:3" />
+                        <appControls:InspectorColumnHeader Width="{Binding RegistryColumns.Col4}"
+                                                           Title="{Binding RegHeaderProcess}"
+                                                           IsSortActive="{Binding IsRegSortProcess}"
+                                                           SortCommand="{Binding SortRegistryByCommand}"
+                                                           SortCommandParameter="Process"
+                                                           ShowFilterButton="True"
+                                                           IsFilterActive="{Binding IsRegColProcessFiltered}"
+                                                           FilterTag="Registry:Process"
+                                                           ResizeTag="Registry:4" />
                       </StackPanel>
                     </Border>
 
@@ -2233,118 +1567,54 @@
                             BorderThickness="0,1,0,1"
                             Padding="10,2">
                       <StackPanel Orientation="Horizontal">
-                        <Grid Width="{Binding NetworkColumns.Col0}">
-                          <Button Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsNetSortSeq}"
-                                  Margin="0,0,8,0"
-                                  Command="{Binding SortNetworkByCommand}"
-                                  CommandParameter="Sequence"
-                                  Content="{Binding NetHeaderSeq}" />
-                          <Thumb Classes="ColResizeHandle"
-                                 Tag="Network:0"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding NetworkColumns.Col1}">
-                          <Button Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsNetSortTime}"
-                                  Margin="0,0,8,0"
-                                  Command="{Binding SortNetworkByCommand}"
-                                  CommandParameter="Timestamp"
-                                  Content="{Binding NetHeaderTime}" />
-                          <Thumb Classes="ColResizeHandle"
-                                 Tag="Network:1"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding NetworkColumns.Col2}" ColumnDefinitions="*,Auto,Auto">
-                          <Button Grid.Column="0"
-                                  Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsNetSortProtocol}"
-                                  Command="{Binding SortNetworkByCommand}"
-                                  CommandParameter="Protocol"
-                                  Content="{Binding NetHeaderProtocol}" />
-                          <Button Grid.Column="1"
-                                  Classes="ColFilterBtn"
-                                  Classes.Active="{Binding IsNetColProtocolFiltered}"
-                                  Margin="0,0,1,0"
-                                  Tag="Network:Protocol"
-                                  Click="OnColumnFilterButtonClick"
-                                  ToolTip.Tip="{Binding InspectorFilterColumnTooltip, Source={x:Static loc:Loc.Instance}}">
-                            <controls:SvgIcon Kind="Filter" IconSize="12" />
-                          </Button>
-                          <Thumb Grid.Column="2"
-                                 Classes="ColResizeHandle"
-                                 Tag="Network:2"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding NetworkColumns.Col3}" ColumnDefinitions="*,Auto,Auto">
-                          <Button Grid.Column="0"
-                                  Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsNetSortDestination}"
-                                  Command="{Binding SortNetworkByCommand}"
-                                  CommandParameter="Destination"
-                                  Content="{Binding NetHeaderDestination}" />
-                          <Button Grid.Column="1"
-                                  Classes="ColFilterBtn"
-                                  Classes.Active="{Binding IsNetColDestFiltered}"
-                                  Margin="0,0,1,0"
-                                  Tag="Network:Destination"
-                                  Click="OnColumnFilterButtonClick"
-                                  ToolTip.Tip="{Binding InspectorFilterColumnTooltip, Source={x:Static loc:Loc.Instance}}">
-                            <controls:SvgIcon Kind="Filter" IconSize="12" />
-                          </Button>
-                          <Thumb Grid.Column="2"
-                                 Classes="ColResizeHandle"
-                                 Tag="Network:3"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding NetworkColumns.Col4}" ColumnDefinitions="*,Auto,Auto">
-                          <Button Grid.Column="0"
-                                  Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsNetSortProcess}"
-                                  Command="{Binding SortNetworkByCommand}"
-                                  CommandParameter="Process"
-                                  Content="{Binding NetHeaderProcess}" />
-                          <Button Grid.Column="1"
-                                  Classes="ColFilterBtn"
-                                  Classes.Active="{Binding IsNetColProcessFiltered}"
-                                  Margin="0,0,1,0"
-                                  Tag="Network:Process"
-                                  Click="OnColumnFilterButtonClick"
-                                  ToolTip.Tip="{Binding InspectorFilterColumnTooltip, Source={x:Static loc:Loc.Instance}}">
-                            <controls:SvgIcon Kind="Filter" IconSize="12" />
-                          </Button>
-                          <Thumb Grid.Column="2"
-                                 Classes="ColResizeHandle"
-                                 Tag="Network:4"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding NetworkColumns.Col5}" ColumnDefinitions="*,Auto,Auto">
-                          <Button Grid.Column="0"
-                                  Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsNetSortStatus}"
-                                  Command="{Binding SortNetworkByCommand}"
-                                  CommandParameter="Status"
-                                  Content="{Binding NetHeaderStatus}" />
-                          <Button Grid.Column="1"
-                                  Classes="ColFilterBtn"
-                                  Classes.Active="{Binding IsNetColStatusFiltered}"
-                                  Margin="0,0,1,0"
-                                  Tag="Network:Status"
-                                  Click="OnColumnFilterButtonClick"
-                                  ToolTip.Tip="{Binding InspectorFilterColumnTooltip, Source={x:Static loc:Loc.Instance}}">
-                            <controls:SvgIcon Kind="Filter" IconSize="12" />
-                          </Button>
-                          <Thumb Grid.Column="2"
-                                 Classes="ColResizeHandle"
-                                 Tag="Network:5"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
+                        <appControls:InspectorColumnHeader Width="{Binding NetworkColumns.Col0}"
+                                                           Title="{Binding NetHeaderSeq}"
+                                                           IsSortActive="{Binding IsNetSortSeq}"
+                                                           SortCommand="{Binding SortNetworkByCommand}"
+                                                           SortCommandParameter="Sequence"
+                                                           ResizeTag="Network:0" />
+                        <appControls:InspectorColumnHeader Width="{Binding NetworkColumns.Col1}"
+                                                           Title="{Binding NetHeaderTime}"
+                                                           IsSortActive="{Binding IsNetSortTime}"
+                                                           SortCommand="{Binding SortNetworkByCommand}"
+                                                           SortCommandParameter="Timestamp"
+                                                           ResizeTag="Network:1" />
+                        <appControls:InspectorColumnHeader Width="{Binding NetworkColumns.Col2}"
+                                                           Title="{Binding NetHeaderProtocol}"
+                                                           IsSortActive="{Binding IsNetSortProtocol}"
+                                                           SortCommand="{Binding SortNetworkByCommand}"
+                                                           SortCommandParameter="Protocol"
+                                                           ShowFilterButton="True"
+                                                           IsFilterActive="{Binding IsNetColProtocolFiltered}"
+                                                           FilterTag="Network:Protocol"
+                                                           ResizeTag="Network:2" />
+                        <appControls:InspectorColumnHeader Width="{Binding NetworkColumns.Col3}"
+                                                           Title="{Binding NetHeaderDestination}"
+                                                           IsSortActive="{Binding IsNetSortDestination}"
+                                                           SortCommand="{Binding SortNetworkByCommand}"
+                                                           SortCommandParameter="Destination"
+                                                           ShowFilterButton="True"
+                                                           IsFilterActive="{Binding IsNetColDestFiltered}"
+                                                           FilterTag="Network:Destination"
+                                                           ResizeTag="Network:3" />
+                        <appControls:InspectorColumnHeader Width="{Binding NetworkColumns.Col4}"
+                                                           Title="{Binding NetHeaderProcess}"
+                                                           IsSortActive="{Binding IsNetSortProcess}"
+                                                           SortCommand="{Binding SortNetworkByCommand}"
+                                                           SortCommandParameter="Process"
+                                                           ShowFilterButton="True"
+                                                           IsFilterActive="{Binding IsNetColProcessFiltered}"
+                                                           FilterTag="Network:Process"
+                                                           ResizeTag="Network:4" />
+                        <appControls:InspectorColumnHeader Width="{Binding NetworkColumns.Col5}"
+                                                           Title="{Binding NetHeaderStatus}"
+                                                           IsSortActive="{Binding IsNetSortStatus}"
+                                                           SortCommand="{Binding SortNetworkByCommand}"
+                                                           SortCommandParameter="Status"
+                                                           ShowFilterButton="True"
+                                                           IsFilterActive="{Binding IsNetColStatusFiltered}"
+                                                           FilterTag="Network:Status"
+                                                           ResizeTag="Network:5" />
                       </StackPanel>
                     </Border>
 
@@ -2554,128 +1824,57 @@
                             BorderThickness="0,1,0,1"
                             Padding="10,2">
                       <StackPanel Orientation="Horizontal">
-                        <Grid Width="{Binding ApiColumns.Col0}">
-                          <Button Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsApiSortTime}"
-                                  Margin="0,0,8,0"
-                                  Command="{Binding SortApiByCommand}"
-                                  CommandParameter="Timestamp"
-                                  Content="{Binding ApiHeaderTime}" />
-                          <Thumb Classes="ColResizeHandle"
-                                 Tag="Api:0"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding ApiColumns.Col1}" ColumnDefinitions="*,Auto,Auto">
-                          <Button Grid.Column="0"
-                                  Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsApiSortProcess}"
-                                  Command="{Binding SortApiByCommand}"
-                                  CommandParameter="Process"
-                                  Content="{Binding ApiHeaderProcess}" />
-                          <Button Grid.Column="1"
-                                  Classes="ColFilterBtn"
-                                  Classes.Active="{Binding IsApiColProcessFiltered}"
-                                  Margin="0,0,1,0"
-                                  Tag="Api:Process"
-                                  Click="OnColumnFilterButtonClick"
-                                  ToolTip.Tip="{Binding InspectorFilterColumnTooltip, Source={x:Static loc:Loc.Instance}}">
-                            <controls:SvgIcon Kind="Filter" IconSize="12" />
-                          </Button>
-                          <Thumb Grid.Column="2"
-                                 Classes="ColResizeHandle"
-                                 Tag="Api:1"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding ApiColumns.Col2}" ColumnDefinitions="*,Auto,Auto">
-                          <Button Grid.Column="0"
-                                  Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsApiSortCategory}"
-                                  Command="{Binding SortApiByCommand}"
-                                  CommandParameter="Category"
-                                  Content="{Binding ApiHeaderCategory}" />
-                          <Button Grid.Column="1"
-                                  Classes="ColFilterBtn"
-                                  Classes.Active="{Binding IsApiColCategoryFiltered}"
-                                  Margin="0,0,1,0"
-                                  Tag="Api:Category"
-                                  Click="OnColumnFilterButtonClick"
-                                  ToolTip.Tip="{Binding InspectorFilterColumnTooltip, Source={x:Static loc:Loc.Instance}}">
-                            <controls:SvgIcon Kind="Filter" IconSize="12" />
-                          </Button>
-                          <Thumb Grid.Column="2"
-                                 Classes="ColResizeHandle"
-                                 Tag="Api:2"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding ApiColumns.Col3}" ColumnDefinitions="*,Auto,Auto">
-                          <Button Grid.Column="0"
-                                  Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsApiSortName}"
-                                  Command="{Binding SortApiByCommand}"
-                                  CommandParameter="ApiName"
-                                  Content="{Binding ApiHeaderName}" />
-                          <Button Grid.Column="1"
-                                  Classes="ColFilterBtn"
-                                  Classes.Active="{Binding IsApiColApiFiltered}"
-                                  Margin="0,0,1,0"
-                                  Tag="Api:Api"
-                                  Click="OnColumnFilterButtonClick"
-                                  ToolTip.Tip="{Binding InspectorFilterColumnTooltip, Source={x:Static loc:Loc.Instance}}">
-                            <controls:SvgIcon Kind="Filter" IconSize="12" />
-                          </Button>
-                          <Thumb Grid.Column="2"
-                                 Classes="ColResizeHandle"
-                                 Tag="Api:3"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding ApiColumns.Col4}" ColumnDefinitions="*,Auto,Auto">
-                          <Button Grid.Column="0"
-                                  Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsApiSortArguments}"
-                                  Command="{Binding SortApiByCommand}"
-                                  CommandParameter="Arguments"
-                                  Content="{Binding ApiHeaderArguments}" />
-                          <Button Grid.Column="1"
-                                  Classes="ColFilterBtn"
-                                  Classes.Active="{Binding IsApiColArgumentsFiltered}"
-                                  Margin="0,0,1,0"
-                                  Tag="Api:Arguments"
-                                  Click="OnColumnFilterButtonClick"
-                                  ToolTip.Tip="{Binding InspectorFilterColumnTooltip, Source={x:Static loc:Loc.Instance}}">
-                            <controls:SvgIcon Kind="Filter" IconSize="12" />
-                          </Button>
-                          <Thumb Grid.Column="2"
-                                 Classes="ColResizeHandle"
-                                 Tag="Api:4"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
-                        <Grid Width="{Binding ApiColumns.Col5}" ColumnDefinitions="*,Auto,Auto">
-                          <Button Grid.Column="0"
-                                  Classes="SortHeaderBtn"
-                                  Classes.Active="{Binding IsApiSortResult}"
-                                  Command="{Binding SortApiByCommand}"
-                                  CommandParameter="Result"
-                                  Content="{Binding ApiHeaderResult}" />
-                          <Button Grid.Column="1"
-                                  Classes="ColFilterBtn"
-                                  Classes.Active="{Binding IsApiColResultFiltered}"
-                                  Margin="0,0,1,0"
-                                  Tag="Api:Result"
-                                  Click="OnColumnFilterButtonClick"
-                                  ToolTip.Tip="{Binding InspectorFilterColumnTooltip, Source={x:Static loc:Loc.Instance}}">
-                            <controls:SvgIcon Kind="Filter" IconSize="12" />
-                          </Button>
-                          <Thumb Grid.Column="2"
-                                 Classes="ColResizeHandle"
-                                 Tag="Api:5"
-                                 DragDelta="OnColumnResizeDragDelta"
-                                 DoubleTapped="OnColumnResizeDoubleTapped" />
-                        </Grid>
+                        <appControls:InspectorColumnHeader Width="{Binding ApiColumns.Col0}"
+                                                           Title="{Binding ApiHeaderTime}"
+                                                           IsSortActive="{Binding IsApiSortTime}"
+                                                           SortCommand="{Binding SortApiByCommand}"
+                                                           SortCommandParameter="Timestamp"
+                                                           ResizeTag="Api:0" />
+                        <appControls:InspectorColumnHeader Width="{Binding ApiColumns.Col1}"
+                                                           Title="{Binding ApiHeaderProcess}"
+                                                           IsSortActive="{Binding IsApiSortProcess}"
+                                                           SortCommand="{Binding SortApiByCommand}"
+                                                           SortCommandParameter="Process"
+                                                           ShowFilterButton="True"
+                                                           IsFilterActive="{Binding IsApiColProcessFiltered}"
+                                                           FilterTag="Api:Process"
+                                                           ResizeTag="Api:1" />
+                        <appControls:InspectorColumnHeader Width="{Binding ApiColumns.Col2}"
+                                                           Title="{Binding ApiHeaderCategory}"
+                                                           IsSortActive="{Binding IsApiSortCategory}"
+                                                           SortCommand="{Binding SortApiByCommand}"
+                                                           SortCommandParameter="Category"
+                                                           ShowFilterButton="True"
+                                                           IsFilterActive="{Binding IsApiColCategoryFiltered}"
+                                                           FilterTag="Api:Category"
+                                                           ResizeTag="Api:2" />
+                        <appControls:InspectorColumnHeader Width="{Binding ApiColumns.Col3}"
+                                                           Title="{Binding ApiHeaderName}"
+                                                           IsSortActive="{Binding IsApiSortName}"
+                                                           SortCommand="{Binding SortApiByCommand}"
+                                                           SortCommandParameter="ApiName"
+                                                           ShowFilterButton="True"
+                                                           IsFilterActive="{Binding IsApiColApiFiltered}"
+                                                           FilterTag="Api:Api"
+                                                           ResizeTag="Api:3" />
+                        <appControls:InspectorColumnHeader Width="{Binding ApiColumns.Col4}"
+                                                           Title="{Binding ApiHeaderArguments}"
+                                                           IsSortActive="{Binding IsApiSortArguments}"
+                                                           SortCommand="{Binding SortApiByCommand}"
+                                                           SortCommandParameter="Arguments"
+                                                           ShowFilterButton="True"
+                                                           IsFilterActive="{Binding IsApiColArgumentsFiltered}"
+                                                           FilterTag="Api:Arguments"
+                                                           ResizeTag="Api:4" />
+                        <appControls:InspectorColumnHeader Width="{Binding ApiColumns.Col5}"
+                                                           Title="{Binding ApiHeaderResult}"
+                                                           IsSortActive="{Binding IsApiSortResult}"
+                                                           SortCommand="{Binding SortApiByCommand}"
+                                                           SortCommandParameter="Result"
+                                                           ShowFilterButton="True"
+                                                           IsFilterActive="{Binding IsApiColResultFiltered}"
+                                                           FilterTag="Api:Result"
+                                                           ResizeTag="Api:5" />
                       </StackPanel>
                     </Border>
 
@@ -2874,345 +2073,7 @@
                   BorderThickness="1,0,0,0"
                   BoxShadow="{DynamicResource DrawerShadow}"
                   VerticalAlignment="Stretch">
-            <Grid RowDefinitions="Auto,*,Auto">
-              <!-- Drawer Header -->
-              <Border Grid.Row="0"
-                      Padding="18,14,12,14"
-                      BorderBrush="{DynamicResource LineBrush}"
-                      BorderThickness="0,0,0,1">
-                <Grid ColumnDefinitions="*,Auto">
-                  <StackPanel Grid.Column="0"
-                              Orientation="Horizontal"
-                              Spacing="10"
-                              VerticalAlignment="Center">
-                    <controls:StatusIcon Kind="{Binding SelectedDetail.HeaderIcon, FallbackValue=Info}"
-                                         State="{Binding SelectedDetail.IconState, FallbackValue=Neutral}"
-                                         VerticalAlignment="Center" />
-                    <TextBlock Text="{Binding SelectedDetail.HeaderTitle, FallbackValue=''}"
-                               FontSize="14.5"
-                               FontWeight="SemiBold"
-                               VerticalAlignment="Center" />
-                  </StackPanel>
-
-                  <Button Grid.Column="1"
-                          Classes="IconBtn"
-                          Command="{Binding CloseDetailDrawerCommand}"
-                          ToolTip.Tip="{Binding InspectorDetailCloseTooltip, Source={x:Static loc:Loc.Instance}}">
-                    <controls:SvgIcon Kind="Close" IconSize="15" />
-                  </Button>
-                </Grid>
-              </Border>
-
-              <!-- Drawer Body -->
-              <ScrollViewer Grid.Row="1"
-                            HorizontalScrollBarVisibility="Disabled"
-                            VerticalScrollBarVisibility="Auto">
-                <StackPanel Spacing="14" Margin="18,16,18,18">
-                  <SelectableTextBlock Text="{Binding SelectedDetail.Title, FallbackValue=''}"
-                                       FontSize="15"
-                                       FontWeight="SemiBold"
-                                       TextWrapping="Wrap" />
-
-                  <!-- Structured Decoded TLV Arguments Card (for API calls, surfaced above metadata) -->
-                  <StackPanel Spacing="6"
-                              IsVisible="{Binding SelectedDetail.HasParsedArguments, FallbackValue=False}">
-                    <TextBlock Classes="SecTitle"
-                               Text="{Binding InspectorDetailParsedArgsSection, Source={x:Static loc:Loc.Instance}}" />
-                    <Border Background="{DynamicResource SubtleBgBrush}"
-                            BorderBrush="{DynamicResource LineBrush}"
-                            BorderThickness="1"
-                            CornerRadius="8"
-                            Padding="10,2">
-                      <ItemsControl ItemsSource="{Binding SelectedDetail.ParsedArguments}">
-                        <ItemsControl.ItemTemplate>
-                          <DataTemplate x:DataType="vm:InspectorDetailField">
-                            <Border BorderBrush="{DynamicResource LineBrush}"
-                                    BorderThickness="0,0,0,1"
-                                    Padding="0,7">
-                              <StackPanel Spacing="2">
-                                <TextBlock Text="{Binding Label}"
-                                           FontFamily="{StaticResource MonoFontFamily}"
-                                           FontSize="11"
-                                           Foreground="{DynamicResource InkMutedBrush}" />
-                                <SelectableTextBlock Text="{Binding Value}"
-                                                     FontFamily="{StaticResource MonoFontFamily}"
-                                                     FontSize="11.5"
-                                                     Foreground="{DynamicResource InkBrush}"
-                                                     TextWrapping="Wrap" />
-                              </StackPanel>
-                            </Border>
-                          </DataTemplate>
-                        </ItemsControl.ItemTemplate>
-                      </ItemsControl>
-                    </Border>
-                  </StackPanel>
-
-                  <!-- Decrypted Content / Script Preview Box (surfaced above metadata for API calls) -->
-                  <StackPanel Spacing="6"
-                              IsVisible="{Binding SelectedDetail.HasPreviewBlock, FallbackValue=False}">
-                    <TextBlock Classes="SecTitle"
-                               Text="{Binding SelectedDetail.PreviewLabel, FallbackValue=''}" />
-                    <Border Background="{DynamicResource SubtleBgBrush}"
-                            BorderBrush="{DynamicResource LineBrush}"
-                            BorderThickness="1"
-                            CornerRadius="8"
-                            Padding="12,10">
-                      <SelectableTextBlock Text="{Binding SelectedDetail.PreviewText, FallbackValue=''}"
-                                           FontFamily="{StaticResource MonoFontFamily}"
-                                           FontSize="11.5"
-                                           LineHeight="17"
-                                           Foreground="{DynamicResource InkSecondaryBrush}"
-                                           TextWrapping="Wrap" />
-                    </Border>
-                  </StackPanel>
-
-                  <!-- Structured Key-Value Metadata -->
-                  <Border Classes="FlatListHeader">
-                    <ItemsControl ItemsSource="{Binding SelectedDetail.Metadata}">
-                      <ItemsControl.ItemTemplate>
-                        <DataTemplate x:DataType="vm:InspectorDetailField">
-                          <Border BorderBrush="{DynamicResource LineBrush}"
-                                  BorderThickness="0,0,0,1"
-                                  Padding="0,7">
-                            <Grid ColumnDefinitions="92,*">
-                              <TextBlock Grid.Column="0"
-                                         Classes="PropSub"
-                                         Text="{Binding Label}"
-                                         VerticalAlignment="Center" />
-                              <Panel Grid.Column="1" VerticalAlignment="Center">
-                                <SelectableTextBlock Text="{Binding Value}"
-                                                     FontFamily="{StaticResource MonoFontFamily}"
-                                                     FontSize="12"
-                                                     Foreground="{DynamicResource InkBrush}"
-                                                     TextWrapping="Wrap"
-                                                     IsVisible="{Binding IsMonospace}" />
-                                <SelectableTextBlock Text="{Binding Value}"
-                                                     FontSize="12.5"
-                                                     Foreground="{DynamicResource InkBrush}"
-                                                     TextWrapping="Wrap"
-                                                     IsVisible="{Binding !IsMonospace}" />
-                              </Panel>
-                            </Grid>
-                          </Border>
-                        </DataTemplate>
-                      </ItemsControl.ItemTemplate>
-                    </ItemsControl>
-                  </Border>
-
-                  <!-- Clickable Security Signals List (for Process details) -->
-                  <StackPanel Spacing="6"
-                              IsVisible="{Binding SelectedDetail.HasSignals, FallbackValue=False}">
-                    <TextBlock Classes="SecTitle"
-                               Text="{Binding InspectorDetailSignalsSection, Source={x:Static loc:Loc.Instance}}" />
-                    <Border BorderBrush="{DynamicResource LineBrush}"
-                            BorderThickness="1,1,1,0"
-                            CornerRadius="8"
-                            ClipToBounds="True">
-                      <ItemsControl ItemsSource="{Binding SelectedDetail.Signals}">
-                        <ItemsControl.ItemTemplate>
-                          <DataTemplate x:DataType="vm:InspectorDetailSignalItem">
-                            <Button Classes="DrawerSignalRow"
-                                    Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).JumpToSignalApiCommand}"
-                                    CommandParameter="{Binding}"
-                                    ToolTip.Tip="{Binding Summary}">
-                              <Grid ColumnDefinitions="Auto,*,Auto,Auto">
-                                <Panel Grid.Column="0" Margin="0,0,8,0" VerticalAlignment="Center">
-                                  <Ellipse Classes="StatusDot Danger" IsVisible="{Binding IsDanger}" />
-                                  <Ellipse Classes="StatusDot Warn" IsVisible="{Binding IsWarn}" />
-                                </Panel>
-                                <TextBlock Grid.Column="1"
-                                           Text="{Binding Label}"
-                                           FontSize="12.5"
-                                           FontWeight="Medium"
-                                           Foreground="{DynamicResource InkBrush}"
-                                           TextTrimming="CharacterEllipsis"
-                                           VerticalAlignment="Center" />
-                                <TextBlock Grid.Column="2"
-                                           Text="{Binding AttackId}"
-                                           FontFamily="{StaticResource MonoFontFamily}"
-                                           FontSize="11"
-                                           Foreground="{DynamicResource InkMutedBrush}"
-                                           Margin="8,0,6,0"
-                                           IsVisible="{Binding HasAttackId}"
-                                           VerticalAlignment="Center" />
-                                <controls:SvgIcon Grid.Column="3"
-                                                  Kind="ChevronRight"
-                                                  IconSize="13"
-                                                  Foreground="{DynamicResource AccentTextBrush}"
-                                                  VerticalAlignment="Center" />
-                              </Grid>
-                            </Button>
-                          </DataTemplate>
-                        </ItemsControl.ItemTemplate>
-                      </ItemsControl>
-                    </Border>
-                  </StackPanel>
-
-                  <!-- Monospace Path / Command Line / SHA-256 / Value Box -->
-                  <StackPanel Spacing="6"
-                              IsVisible="{Binding SelectedDetail.HasMonospaceBlock, FallbackValue=False}">
-                    <TextBlock Classes="SecTitle"
-                               Text="{Binding SelectedDetail.MonospaceLabel, FallbackValue=''}" />
-                    <Border Background="{DynamicResource SubtleBgBrush}"
-                            BorderBrush="{DynamicResource LineBrush}"
-                            BorderThickness="1"
-                            CornerRadius="8"
-                            Padding="12,10">
-                      <SelectableTextBlock Text="{Binding SelectedDetail.MonospaceText, FallbackValue=''}"
-                                           FontFamily="{StaticResource MonoFontFamily}"
-                                           FontSize="11.5"
-                                           LineHeight="17"
-                                           Foreground="{DynamicResource InkSecondaryBrush}"
-                                           TextWrapping="Wrap" />
-                    </Border>
-                  </StackPanel>
-                </StackPanel>
-              </ScrollViewer>
-
-              <!-- Pinned Drawer Actions Footer -->
-              <Border Grid.Row="2"
-                      BorderBrush="{DynamicResource LineBrush}"
-                      BorderThickness="0,1,0,0"
-                      Background="{DynamicResource MainBgBrush}"
-                      Padding="18,12,18,14">
-                <StackPanel Spacing="8">
-                  <Grid ColumnDefinitions="*,8,*"
-                        IsVisible="{Binding SelectedDetail.CanViewProcessApiCalls, FallbackValue=False}">
-                    <Button x:Name="ViewProcessApiCallsButton"
-                            Grid.Column="0"
-                            Classes="BtnSecondary"
-                            HorizontalAlignment="Stretch"
-                            Command="{Binding ViewSelectedProcessApiCallsCommand}">
-                      <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                        <controls:SvgIcon Kind="Code" IconSize="13.5" VerticalAlignment="Center" />
-                        <TextBlock Text="{Binding InspectorDetailViewProcessApis, Source={x:Static loc:Loc.Instance}}"
-                                   VerticalAlignment="Center" />
-                      </StackPanel>
-                    </Button>
-
-                    <Panel Grid.Column="2">
-                      <Button x:Name="LocateProcessInGraphOnlyButton"
-                              Classes="BtnSecondary"
-                              HorizontalAlignment="Stretch"
-                              IsVisible="{Binding SelectedDetail.CanLocateProcessInGraphOnly, FallbackValue=False}"
-                              Command="{Binding LocateSelectedProcessInGraphCommand}">
-                        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                          <controls:SvgIcon Kind="ChevronRight" IconSize="13.5" VerticalAlignment="Center" />
-                          <TextBlock Text="{Binding InspectorDetailLocateInGraph, Source={x:Static loc:Loc.Instance}}"
-                                     VerticalAlignment="Center" />
-                        </StackPanel>
-                      </Button>
-
-                      <Button x:Name="JumpToDetailTableProcessButton"
-                              Classes="BtnSecondary"
-                              HorizontalAlignment="Stretch"
-                              IsVisible="{Binding CanJumpToSelectedDetailTable}"
-                              Command="{Binding ViewSelectedDetailInTableCommand}">
-                        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                          <controls:SvgIcon Kind="ChevronRight" IconSize="13.5" VerticalAlignment="Center" />
-                          <TextBlock Text="{Binding InspectorDetailViewDetails, Source={x:Static loc:Loc.Instance}}"
-                                     VerticalAlignment="Center" />
-                        </StackPanel>
-                      </Button>
-                    </Panel>
-                  </Grid>
-
-                  <Button x:Name="LocateArtifactApiButton"
-                          Classes="BtnSecondary"
-                          HorizontalAlignment="Stretch"
-                          IsVisible="{Binding SelectedDetail.CanLocateTriggeringApi, FallbackValue=False}"
-                          Command="{Binding LocateArtifactTriggeringApiCommand}">
-                    <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
-                      <controls:SvgIcon Kind="Code" IconSize="14" VerticalAlignment="Center" />
-                      <TextBlock Text="{Binding InspectorDetailLocateTriggeringApi, Source={x:Static loc:Loc.Instance}}"
-                                 VerticalAlignment="Center" />
-                    </StackPanel>
-                  </Button>
-
-                  <Grid ColumnDefinitions="*,8,*"
-                        IsVisible="{Binding SelectedDetail.CanLocateProcessInTree, FallbackValue=False}">
-                    <Button x:Name="LocateProcessInTreeButton"
-                            Grid.Column="0"
-                            Classes="BtnSecondary"
-                            HorizontalAlignment="Stretch"
-                            Command="{Binding LocateSelectedProcessInTreeCommand}"
-                            Content="{Binding InspectorDetailLocateInProcessTree, Source={x:Static loc:Loc.Instance}}" />
-                    <Button x:Name="LocateProcessInGraphButton"
-                            Grid.Column="2"
-                            Classes="BtnSecondary"
-                            HorizontalAlignment="Stretch"
-                            IsVisible="{Binding SelectedDetail.CanLocateProcessInGraph, FallbackValue=False}"
-                            Command="{Binding LocateSelectedProcessInGraphCommand}"
-                            Content="{Binding InspectorDetailLocateInGraph, Source={x:Static loc:Loc.Instance}}" />
-                  </Grid>
-
-                  <Button x:Name="JumpToDetailTableButton"
-                          Classes="BtnSecondary"
-                          HorizontalAlignment="Stretch"
-                          IsVisible="{Binding CanJumpToNonProcessDetailTable}"
-                          Command="{Binding ViewSelectedDetailInTableCommand}">
-                    <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
-                      <controls:SvgIcon Kind="ChevronRight" IconSize="14" VerticalAlignment="Center" />
-                      <TextBlock Text="{Binding InspectorDetailViewDetails, Source={x:Static loc:Loc.Instance}}"
-                                 VerticalAlignment="Center" />
-                    </StackPanel>
-                  </Button>
-
-                  <Grid ColumnDefinitions="*,8,*"
-                        IsVisible="{Binding SelectedDetail.CanDumpMemory, FallbackValue=False}">
-                    <Button Grid.Column="0"
-                            Classes="BtnSecondary"
-                            HorizontalAlignment="Stretch"
-                            Command="{Binding CopySelectedDetailCommand}">
-                      <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                        <controls:SvgIcon Kind="Copy" IconSize="13.5" VerticalAlignment="Center" />
-                        <TextBlock Text="{Binding InspectorDetailCopy, Source={x:Static loc:Loc.Instance}}"
-                                   VerticalAlignment="Center" />
-                      </StackPanel>
-                    </Button>
-
-                    <Button Grid.Column="2"
-                            Classes="BtnSecondary"
-                            HorizontalAlignment="Stretch"
-                            IsEnabled="{Binding CanDumpSelectedProcess}"
-                            ToolTip.Tip="{Binding DumpMemoryTooltip}"
-                            ToolTip.ShowOnDisabled="True"
-                            Command="{Binding DumpProcessMemoryCommand}">
-                      <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                        <controls:SvgIcon Kind="Download" IconSize="13.5" VerticalAlignment="Center" />
-                        <TextBlock Text="{Binding InspectorDumpMemory, Source={x:Static loc:Loc.Instance}}"
-                                   VerticalAlignment="Center" />
-                      </StackPanel>
-                    </Button>
-                  </Grid>
-
-                  <Button Classes="BtnSecondary"
-                          HorizontalAlignment="Stretch"
-                          IsVisible="{Binding SelectedDetail.CanDumpMemory, Converter={x:Static BoolConverters.Not}, FallbackValue=True}"
-                          Command="{Binding CopySelectedDetailCommand}">
-                    <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
-                      <controls:SvgIcon Kind="Copy" IconSize="14" VerticalAlignment="Center" />
-                      <TextBlock Text="{Binding InspectorDetailCopy, Source={x:Static loc:Loc.Instance}}"
-                                 VerticalAlignment="Center" />
-                    </StackPanel>
-                  </Button>
-
-                  <Button Classes="BtnPrimary"
-                          HorizontalAlignment="Stretch"
-                          IsVisible="{Binding SelectedDetail.CanExtractArtifact, FallbackValue=False}"
-                          IsEnabled="{Binding CanExtractSelectedArtifact}"
-                          ToolTip.Tip="{Binding ExtractSingleArtifactTooltip}"
-                          ToolTip.ShowOnDisabled="True"
-                          Command="{Binding ExtractSingleArtifactCommand}">
-                    <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
-                      <controls:SvgIcon Kind="Download" IconSize="14" VerticalAlignment="Center" />
-                      <TextBlock Text="{Binding InspectorExportSingleArtifact, Source={x:Static loc:Loc.Instance}}"
-                                 VerticalAlignment="Center" />
-                    </StackPanel>
-                  </Button>
-                </StackPanel>
-              </Border>
-            </Grid>
+            <views:InspectorDetailDrawerView />
           </Border>
         </Grid>
       </Panel>
@@ -3305,214 +2166,7 @@
     </Popup>
 
     <!-- COMPACT GLOBAL MULTI-CONDITION FILTER DIALOG -->
-    <Border x:Name="InspectorFilterDialogBackdrop"
-            Classes="ModalBackdrop"
-            Background="{DynamicResource MaskBgBrush}"
-            IsVisible="{Binding IsFilterDialogOpen}"
-            ZIndex="60"
-            Padding="20"
-            PointerPressed="OnFilterDialogBackdropPointerPressed">
-      <Border Classes="ModalCard"
-              Width="544"
-              MaxWidth="580"
-              HorizontalAlignment="Center"
-              VerticalAlignment="Center"
-              CornerRadius="12"
-              Background="{DynamicResource MainBgBrush}"
-              BorderBrush="{DynamicResource PopBorderBrush}"
-              BorderThickness="1"
-              BoxShadow="0 16 40 -8 #380F172A">
-        <Grid RowDefinitions="Auto,Auto,*,Auto">
-          <!-- Header: [Filter icon] 筛选 + InfoTip + Close -->
-          <Border Grid.Row="0"
-                  Padding="18,13,12,13"
-                  BorderBrush="{DynamicResource LineBrush}"
-                  BorderThickness="0,0,0,1">
-            <Grid ColumnDefinitions="*,Auto">
-              <StackPanel Grid.Column="0"
-                          Orientation="Horizontal"
-                          Spacing="8"
-                          VerticalAlignment="Center">
-                <controls:SvgIcon Kind="Filter"
-                                  IconSize="15"
-                                  Foreground="{DynamicResource AccentTextBrush}"
-                                  VerticalAlignment="Center" />
-                <TextBlock Text="{Binding InspectorFilterDialogTitle, Source={x:Static loc:Loc.Instance}}"
-                           FontSize="14.5"
-                           FontWeight="SemiBold"
-                           VerticalAlignment="Center" />
-                <controls:InfoTip Tip="{Binding InspectorFilterDialogTip, Source={x:Static loc:Loc.Instance}}" />
-              </StackPanel>
-              <Button Grid.Column="1"
-                      Classes="IconBtn"
-                      Command="{Binding CloseGlobalFilterDialogCommand}"
-                      ToolTip.Tip="{Binding InspectorDetailCloseTooltip, Source={x:Static loc:Loc.Instance}}">
-                <controls:SvgIcon Kind="Close" IconSize="15" />
-              </Button>
-            </Grid>
-          </Border>
-
-          <!-- Top Bar: [全部 (AND) | 任一 (OR)] + Preset Chips -->
-          <Border Grid.Row="1"
-                  Padding="18,11,18,11"
-                  BorderBrush="{DynamicResource LineBrush}"
-                  BorderThickness="0,0,0,1">
-            <Grid ColumnDefinitions="Auto,*">
-              <Border Grid.Column="0" Classes="SegTrack" VerticalAlignment="Center">
-                <StackPanel Orientation="Horizontal" Spacing="2">
-                  <Button Classes="SegBtn"
-                          Classes.Active="{Binding IsDraftFilterLogicAnd}"
-                          Height="24"
-                          Padding="10,0"
-                          FontSize="12"
-                          Command="{Binding SetDraftFilterLogicAndCommand}"
-                          Content="{Binding InspectorFilterLogicAnd, Source={x:Static loc:Loc.Instance}}" />
-                  <Button Classes="SegBtn"
-                          Classes.Active="{Binding IsDraftFilterLogicOr}"
-                          Height="24"
-                          Padding="10,0"
-                          FontSize="12"
-                          Command="{Binding SetDraftFilterLogicOrCommand}"
-                          Content="{Binding InspectorFilterLogicOr, Source={x:Static loc:Loc.Instance}}" />
-                </StackPanel>
-              </Border>
-
-              <ItemsControl Grid.Column="1"
-                            HorizontalAlignment="Right"
-                            VerticalAlignment="Center"
-                            Margin="12,0,0,0"
-                            ItemsSource="{Binding ActiveTabPresets}"
-                            IsVisible="{Binding HasActiveTabPresets}">
-                <ItemsControl.ItemsPanel>
-                  <ItemsPanelTemplate>
-                    <WrapPanel Orientation="Horizontal" />
-                  </ItemsPanelTemplate>
-                </ItemsControl.ItemsPanel>
-                <ItemsControl.ItemTemplate>
-                  <DataTemplate x:DataType="vm:InspectorFilterPresetItem">
-                    <Button Classes="PresetChipBtn"
-                            Margin="6,2,0,2"
-                            Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).ApplyFilterPresetCommand}"
-                            CommandParameter="{Binding}">
-                      <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                        <controls:SvgIcon Kind="{Binding Icon}" IconSize="12" VerticalAlignment="Center" />
-                        <TextBlock Text="{Binding Label}" VerticalAlignment="Center" />
-                      </StackPanel>
-                    </Button>
-                  </DataTemplate>
-                </ItemsControl.ItemTemplate>
-              </ItemsControl>
-            </Grid>
-          </Border>
-
-          <!-- Rule Rows -->
-          <ScrollViewer Grid.Row="2"
-                        MaxHeight="280"
-                        HorizontalScrollBarVisibility="Disabled"
-                        VerticalScrollBarVisibility="Auto">
-            <ItemsControl ItemsSource="{Binding DraftFilterRules}"
-                          Margin="18,12,18,4">
-              <ItemsControl.ItemTemplate>
-                <DataTemplate x:DataType="vm:InspectorFilterRuleRow">
-                  <Grid ColumnDefinitions="130,84,*,Auto"
-                        Margin="0,0,0,8">
-                    <ComboBox Grid.Column="0"
-                              Classes="SelectField Compact"
-                              ItemsSource="{Binding AvailableFields}"
-                              SelectedItem="{Binding SelectedField}">
-                      <ComboBox.ItemTemplate>
-                        <DataTemplate x:DataType="vm:InspectorFilterFieldOption">
-                          <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" />
-                        </DataTemplate>
-                      </ComboBox.ItemTemplate>
-                    </ComboBox>
-
-                    <ComboBox Grid.Column="1"
-                              Margin="8,0,0,0"
-                              Classes="SelectField Compact"
-                              ItemsSource="{Binding AvailableOperators}"
-                              SelectedItem="{Binding SelectedOperator}">
-                      <ComboBox.ItemTemplate>
-                        <DataTemplate x:DataType="vm:InspectorFilterOperatorOption">
-                          <TextBlock Text="{Binding Label}" />
-                        </DataTemplate>
-                      </ComboBox.ItemTemplate>
-                    </ComboBox>
-
-                    <Panel Grid.Column="2" Margin="8,0,0,0">
-                      <TextBox Classes="Field Compact"
-                               IsVisible="{Binding IsTextField}"
-                               PlaceholderText="{Binding InspectorFilterValuePlaceholder, Source={x:Static loc:Loc.Instance}}"
-                               Text="{Binding ValueText}"
-                               KeyDown="OnGlobalFilterValueKeyDown" />
-                      <ComboBox Classes="SelectField Compact"
-                                IsVisible="{Binding IsEnumField}"
-                                ItemsSource="{Binding EnumOptions}"
-                                SelectedItem="{Binding SelectedEnumOption}">
-                        <ComboBox.ItemTemplate>
-                          <DataTemplate x:DataType="vm:InspectorFilterEnumOption">
-                            <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" />
-                          </DataTemplate>
-                        </ComboBox.ItemTemplate>
-                      </ComboBox>
-                    </Panel>
-
-                    <Button Grid.Column="3"
-                            Margin="6,0,0,0"
-                            Classes="IconBtn"
-                            Width="29"
-                            Height="29"
-                            Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).RemoveDraftFilterRuleCommand}"
-                            CommandParameter="{Binding}"
-                            ToolTip.Tip="{Binding InspectorFilterRemoveChipTooltip, Source={x:Static loc:Loc.Instance}}">
-                      <controls:SvgIcon Kind="Trash" IconSize="13.5" />
-                    </Button>
-                  </Grid>
-                </DataTemplate>
-              </ItemsControl.ItemTemplate>
-            </ItemsControl>
-          </ScrollViewer>
-
-          <!-- Footer: [Trash] 清空 on left; [+ 条件] + 应用 on right -->
-          <Border Grid.Row="3"
-                  Padding="18,11,18,12"
-                  BorderBrush="{DynamicResource LineBrush}"
-                  BorderThickness="0,1,0,0">
-            <Grid ColumnDefinitions="Auto,*,Auto">
-              <Button Grid.Column="0"
-                      Classes="BtnSecondary Compact"
-                      Command="{Binding ClearDraftFilterRulesCommand}">
-                <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                  <controls:SvgIcon Kind="Trash" IconSize="13" VerticalAlignment="Center" />
-                  <TextBlock Text="{Binding InspectorFilterClear, Source={x:Static loc:Loc.Instance}}"
-                             VerticalAlignment="Center" />
-                </StackPanel>
-              </Button>
-
-              <StackPanel Grid.Column="2"
-                          Orientation="Horizontal"
-                          Spacing="8"
-                          VerticalAlignment="Center">
-                <Button Classes="BtnSecondary Compact"
-                        Command="{Binding AddDraftFilterRuleCommand}">
-                  <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                    <controls:SvgIcon Kind="Plus" IconSize="13" VerticalAlignment="Center" />
-                    <TextBlock Text="{Binding InspectorFilterAddCondition, Source={x:Static loc:Loc.Instance}}"
-                               VerticalAlignment="Center" />
-                  </StackPanel>
-                </Button>
-                <Button x:Name="ApplyGlobalFilterButton"
-                        Classes="BtnPrimary"
-                        Height="28"
-                        Padding="14,0"
-                        FontSize="12.5"
-                        Command="{Binding ApplyGlobalFilterDialogCommand}"
-                        Content="{Binding InspectorFilterApply, Source={x:Static loc:Loc.Instance}}" />
-              </StackPanel>
-            </Grid>
-          </Border>
-        </Grid>
-      </Border>
-    </Border>
+    <views:InspectorFilterDialogView IsVisible="{Binding IsFilterDialogOpen}"
+                                     ZIndex="60" />
   </Panel>
 </UserControl>

@@ -1186,13 +1186,13 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
             Border inspectorDrawer = Assert.IsType<Border>(inspectorView.FindControl<Border>("InspectorDetailDrawer"));
-            StatusIcon inspectorDrawerIcon = inspectorDrawer.GetVisualDescendants().OfType<StatusIcon>().Single();
 
             BehaviorGraphNode aliveProcNode = viewModel.Inspector.GraphModel.Nodes.First(
                 static n => n.Kind == BehaviorGraphNodeKind.Process && n.Payload is TelemetryProcessRecord { IsAlive: true });
             viewModel.Inspector.SelectGraphNode(aliveProcNode);
             PumpUi(window);
             Assert.True(inspectorDrawer.IsVisible);
+            StatusIcon inspectorDrawerIcon = inspectorDrawer.GetVisualDescendants().OfType<StatusIcon>().Single();
             AssertStatusIconVisuals(inspectorDrawerIcon, IconKind.Activity, StatusIconState.Active, true, false, 13, true);
             viewModel.Notifications.Clear();
             CaptureIfRequested(window, screenshotDir, "status-icon-inspector-active-light.png");
