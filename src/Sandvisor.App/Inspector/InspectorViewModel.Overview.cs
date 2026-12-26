@@ -1,0 +1,394 @@
+using System.Collections.ObjectModel;
+using Avalonia.Media.Imaging;
+using Avalonia.Threading;
+using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
+using Sandvisor.App.Services;
+using Sandvisor.Core.Models;
+
+namespace Sandvisor.App.ViewModels;
+
+public sealed partial class InspectorViewModel
+{
+    private readonly SandboxLaunchIconCache _launchIconCache;
+    private readonly bool _ownsLaunchIconCache;
+    private long _overviewRequestVersion;
+    private HashSet<string>? _lastPrunedSandboxIds;
+
+    public ObservableCollection<InspectorSandboxOption> RunningOverviewSandboxes { get; } = [];
+
+    public ObservableCollection<InspectorSandboxOption> StoppedOverviewSandboxes { get; } = [];
+
+    // ---------- Level 1 Showcase <-> Level 2 Detail Navigation ----------
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsDetailMode))]
+    [NotifyPropertyChangedFor(nameof(ShowOverviewStage))]
+    [NotifyPropertyChangedFor(nameof(ShowDetailStage))]
+    [NotifyPropertyChangedFor(nameof(IsGraphCanvasVisible))]
+    public partial bool IsOverviewMode { get; set; }
+
+    public bool IsDetailMode => !IsOverviewMode;
+
+    public bool ShowOverviewStage => HasSandboxes && IsOverviewMode;
+
+    public bool ShowDetailStage => HasSandboxes && !IsOverviewMode;
+
+    public bool IsGraphCanvasVisible => ShowDetailStage && IsTabGraph;
+
+    // ---------- Level 1 Overview Search & Section Visibility ----------
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasOverviewSearchText))]
+    public partial string OverviewSearchText { get; set; }
+
+    public bool HasOverviewSearchText => !string.IsNullOrWhiteSpace(OverviewSearchText);
+
+    public bool HasRunningOverviewSandboxes => RunningOverviewSandboxes.Count > 0;
+
+    public bool HasStoppedOverviewSandboxes => StoppedOverviewSandboxes.Count > 0;
+
+    public bool ShowOverviewSectionDivider => HasRunningOverviewSandboxes && HasStoppedOverviewSandboxes;
+
+    public bool ShowOverviewSearchEmpty => HasSandboxes
+        && HasOverviewSearchText
+        && !HasRunningOverviewSandboxes
+        && !HasStoppedOverviewSandboxes;
+
+    // ---------- Public Overview Commands & Interaction Hooks ----------
+
+    [RelayCommand]
+    private void OpenSandboxDetail(InspectorSandboxOption? option)
+    {
+        if (option is null)
+        {
+            return;
+        }
+
+        IsOverviewMode = false;
+
+        if (ReferenceEquals(SelectedSandbox, option))
+        {
+            _ = RefreshTelemetryAsync();
+        }
+        else
+        {
+            SelectedSandbox = option;
+        }
+    }
+
+    [RelayCommand]
+    private void ReturnToOverview()
+    {
+        ResetDetailOverlaysAndSelection();
+
+        if (!IsOverviewMode)
+        {
+            IsOverviewMode = true;
+        }
+
+        _ = RefreshOverviewAsync();
+    }
+
+    private void ResetDetailOverlaysAndSelection()
+    {
+        CloseColumnFilterPopover();
+        CloseGlobalFilterDialog();
+        SelectedDetail = null;
+        _selectedDetailSourceRecord = null;
+        SelectedGraphNodeId = null;
+    }
+
+    [RelayCommand]
+    private Task RefreshOverviewAsync()
+    {
+        return RefreshOverviewCoreAsync(CancellationToken.None);
+    }
+
+    [RelayCommand]
+    private void ClearOverviewSearch()
+    {
+        OverviewSearchText = string.Empty;
+    }
+
+    public Task RefreshActiveViewAsync(CancellationToken cancellationToken = default)
+    {
+        return IsOverviewMode
+            ? RefreshOverviewCoreAsync(cancellationToken)
+            : RefreshTelemetryAsync(cancellationToken);
+    }
+
+    public async Task RefreshOverviewCoreAsync(CancellationToken cancellationToken = default)
+    {
+        if (_disposed || Sandboxes.Count == 0)
+        {
+            return;
+        }
+
+        long requestVersion = ++_overviewRequestVersion;
+        IpcResponse response = await _backend.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetTelemetryOverview),
+            cancellationToken);
+
+        if (_disposed || requestVersion != _overviewRequestVersion)
+        {
+            return;
+        }
+
+        if (response.Success && response.TelemetryOverview is TelemetryOverviewResponse overview)
+        {
+            ApplyOverviewResponse(overview);
+        }
+        else if (!response.Success)
+        {
+            AppDiagnostics.Debug("Inspector", $"GetTelemetryOverview failed: {response.ErrorMessage}");
+        }
+
+        for (int i = 0; i < Sandboxes.Count; i++)
+        {
+            Sandboxes[i].RefreshRelativeTimeIfChanged();
+        }
+    }
+
+    // ---------- Partial Change Hooks & In-Place Reconciliation ----------
+
+    partial void OnOverviewSearchTextChanged(string value)
+    {
+        RebuildOverviewGroups();
+    }
+
+    private void ApplyOverviewResponse(TelemetryOverviewResponse overview)
+    {
+        if (overview.Items is null || overview.Items.Count == 0)
+        {
+            return;
+        }
+
+        bool orderDirty = false;
+        for (int i = 0; i < overview.Items.Count; i++)
+        {
+            TelemetrySandboxOverviewItem item = overview.Items[i];
+            InspectorSandboxOption? option = FindSandboxOption(item.SandboxId);
+            if (option is null)
+            {
+                continue;
+            }
+
+            DateTimeOffset prevActivity = option.EffectiveActivityUtc;
+            option.IsMonitoringEnabled = item.IsMonitoringEnabled;
+            option.ProcessCount = item.ProcessCount;
+            option.ExtractableArtifactCount = item.ExtractableArtifactCount;
+            option.PersistenceCount = item.PersistenceCount;
+            option.BlockedNetworkCount = item.BlockedNetworkCount;
+            option.LastEventUtc = item.LastEventUtc;
+
+            if (option.EffectiveActivityUtc != prevActivity)
+            {
+                orderDirty = true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(item.PrimaryProcessIconBase64)
+                && string.IsNullOrWhiteSpace(option.LaunchTargetPath))
+            {
+                RequestLaunchIconForOption(option, item.PrimaryProcessIconBase64);
+            }
+        }
+
+        if (orderDirty)
+        {
+            RebuildOverviewGroups();
+        }
+    }
+
+    private void RequestLaunchIconForOption(
+        InspectorSandboxOption option,
+        string? fallbackProcessIconBase64 = null)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        if (_launchIconCache.TryGetCached(
+                option.SandboxId,
+                option.LaunchTargetPath,
+                out Bitmap? cachedBitmap)
+            && cachedBitmap is not null
+            && (string.IsNullOrWhiteSpace(fallbackProcessIconBase64) || !string.IsNullOrWhiteSpace(option.LaunchTargetPath)))
+        {
+            option.LaunchIconBitmap = cachedBitmap;
+            return;
+        }
+
+        _launchIconCache.RequestIcon(
+            option.SandboxId,
+            option.LaunchTargetPath,
+            option.LaunchTargetIsDirectory,
+            fallbackProcessIconBase64,
+            (resolvedSandboxId, bitmap) =>
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    InspectorSandboxOption? target = FindSandboxOption(resolvedSandboxId);
+                    if (target is not null)
+                    {
+                        target.LaunchIconBitmap = bitmap;
+                    }
+                }, DispatcherPriority.Background);
+            });
+    }
+
+    private void ScheduleIconCachePruneIfNeeded(HashSet<string> currentActiveIds)
+    {
+        if (currentActiveIds.Count == 0)
+        {
+            return;
+        }
+
+        bool shouldPrune = _lastPrunedSandboxIds is null;
+        if (!shouldPrune && _lastPrunedSandboxIds is not null)
+        {
+            foreach (string previousId in _lastPrunedSandboxIds)
+            {
+                if (!currentActiveIds.Contains(previousId))
+                {
+                    shouldPrune = true;
+                    break;
+                }
+            }
+        }
+
+        if (_lastPrunedSandboxIds is null || !_lastPrunedSandboxIds.SetEquals(currentActiveIds))
+        {
+            _lastPrunedSandboxIds = new HashSet<string>(currentActiveIds, StringComparer.OrdinalIgnoreCase);
+        }
+
+        if (shouldPrune)
+        {
+            _launchIconCache.SchedulePruneUnusedDiskEntries(currentActiveIds);
+        }
+    }
+
+    private void RebuildOverviewGroups()
+    {
+        string query = OverviewSearchText?.Trim() ?? string.Empty;
+        bool hasQuery = query.Length > 0;
+
+        List<InspectorSandboxOption> desiredRunning = [];
+        List<InspectorSandboxOption> desiredStopped = [];
+
+        for (int i = 0; i < Sandboxes.Count; i++)
+        {
+            InspectorSandboxOption option = Sandboxes[i];
+            if (hasQuery && !MatchesOverviewSearch(option, query))
+            {
+                continue;
+            }
+
+            if (option.IsRunning)
+            {
+                desiredRunning.Add(option);
+            }
+            else
+            {
+                desiredStopped.Add(option);
+            }
+        }
+
+        desiredRunning.Sort(CompareOverviewRecency);
+        desiredStopped.Sort(CompareOverviewRecency);
+
+        ReconcileOverviewCollection(RunningOverviewSandboxes, desiredRunning);
+        ReconcileOverviewCollection(StoppedOverviewSandboxes, desiredStopped);
+
+        NotifyOverviewStateChanged();
+    }
+
+    private static bool MatchesOverviewSearch(InspectorSandboxOption option, string query)
+    {
+        if (option.Name.Contains(query, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(option.TemplateName)
+            && option.TemplateName.Contains(query, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(option.LaunchTargetPath))
+        {
+            string fileName = Path.GetFileName(Path.TrimEndingDirectorySeparator(option.LaunchTargetPath));
+            if (!string.IsNullOrWhiteSpace(fileName)
+                && fileName.Contains(query, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static int CompareOverviewRecency(InspectorSandboxOption a, InspectorSandboxOption b)
+    {
+        int cmp = b.EffectiveActivityUtc.CompareTo(a.EffectiveActivityUtc);
+        if (cmp != 0)
+        {
+            return cmp;
+        }
+
+        return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static void ReconcileOverviewCollection(
+        ObservableCollection<InspectorSandboxOption> target,
+        List<InspectorSandboxOption> desired)
+    {
+        var desiredSet = new HashSet<InspectorSandboxOption>(desired);
+        for (int i = target.Count - 1; i >= 0; i--)
+        {
+            if (!desiredSet.Contains(target[i]))
+            {
+                target.RemoveAt(i);
+            }
+        }
+
+        for (int i = 0; i < desired.Count; i++)
+        {
+            InspectorSandboxOption item = desired[i];
+            int currentIdx = target.IndexOf(item);
+            if (currentIdx < 0)
+            {
+                target.Insert(i, item);
+            }
+            else if (currentIdx != i)
+            {
+                target.Move(currentIdx, i);
+            }
+        }
+    }
+
+    private void NotifyOverviewStateChanged()
+    {
+        OnPropertyChanged(nameof(HasSandboxes));
+        OnPropertyChanged(nameof(HasNoSandboxes));
+        OnPropertyChanged(nameof(ShowOverviewStage));
+        OnPropertyChanged(nameof(ShowDetailStage));
+        OnPropertyChanged(nameof(IsGraphCanvasVisible));
+        OnPropertyChanged(nameof(HasRunningOverviewSandboxes));
+        OnPropertyChanged(nameof(HasStoppedOverviewSandboxes));
+        OnPropertyChanged(nameof(ShowOverviewSectionDivider));
+        OnPropertyChanged(nameof(ShowOverviewSearchEmpty));
+    }
+}

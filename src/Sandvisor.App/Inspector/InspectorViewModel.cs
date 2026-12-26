@@ -77,7 +77,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         Action<string> showErrorDialog,
         Action? openSettings = null,
         Action? openHome = null,
-        Action<string>? openSelectedSandboxGeneral = null)
+        Action<string>? openSelectedSandboxGeneral = null,
+        SandboxLaunchIconCache? launchIconCache = null)
     {
         _backend = backend;
         _showToast = showToast;
@@ -85,6 +86,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         _openSettings = openSettings;
         _openHome = openHome;
         _openSelectedSandboxGeneral = openSelectedSandboxGeneral;
+        _ownsLaunchIconCache = launchIconCache is null;
+        _launchIconCache = launchIconCache ?? new SandboxLaunchIconCache();
 
         ProcessColumns = new InspectorTableColumnWidths(
             new InspectorColumnSpec(84, 68, 0),
@@ -133,6 +136,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             new InspectorColumnSpec(116, 86, 0));
 
         SelectedTab = InspectorTab.Graph;
+        IsOverviewMode = true;
+        OverviewSearchText = string.Empty;
         GraphModel = BehaviorGraphModel.Empty;
         GraphZoomScale = 1.0;
         ShowGraphProcesses = true;
@@ -356,6 +361,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsTabGraph))]
+    [NotifyPropertyChangedFor(nameof(IsGraphCanvasVisible))]
     [NotifyPropertyChangedFor(nameof(IsTabProcessTree))]
     [NotifyPropertyChangedFor(nameof(IsTabArtifacts))]
     [NotifyPropertyChangedFor(nameof(IsTabFiles))]
@@ -848,16 +854,29 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         SandvisorStateDocument state,
         IReadOnlyList<RunningSandboxInfo> runningSandboxes)
     {
-        Dictionary<string, GuestAgentHealth> runningHealthById = new(StringComparer.OrdinalIgnoreCase);
-        for (int i = 0; i < runningSandboxes.Count; i++)
+        Dictionary<string, string> templateNamesById = new(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < state.Templates.Count; i++)
         {
-            if (runningSandboxes[i].State != SandboxInstanceState.Maintenance)
-            {
-                runningHealthById[runningSandboxes[i].SandboxId] = runningSandboxes[i].AgentHealth;
-            }
+            templateNamesById[state.Templates[i].Id] = state.Templates[i].Name;
         }
 
-        List<(string Id, string Name, bool IsRunning, bool CanOfflineScan, GuestAgentHealth AgentHealth)> desired = [];
+        Dictionary<string, SandboxProfile> profilesById = new(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < state.Sandboxes.Count; i++)
+        {
+            profilesById[state.Sandboxes[i].Id] = state.Sandboxes[i];
+        }
+
+        List<(
+            string Id,
+            string Name,
+            bool IsRunning,
+            bool CanOfflineScan,
+            GuestAgentHealth AgentHealth,
+            string TemplateName,
+            string? LaunchTargetPath,
+            bool LaunchTargetIsDirectory,
+            DateTimeOffset LastUsedAtUtc,
+            bool IsMonitoringEnabled)> desired = [];
         HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
 
         for (int i = 0; i < runningSandboxes.Count; i++)
@@ -868,17 +887,34 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 continue;
             }
 
-            bool hasProfileDisk = false;
-            for (int j = 0; j < state.Sandboxes.Count; j++)
-            {
-                if (string.Equals(state.Sandboxes[j].Id, r.SandboxId, StringComparison.OrdinalIgnoreCase))
-                {
-                    hasProfileDisk = !string.IsNullOrWhiteSpace(state.Sandboxes[j].ActiveVhdxPath);
-                    break;
-                }
-            }
+            profilesById.TryGetValue(r.SandboxId, out SandboxProfile? profile);
+            bool hasProfileDisk = profile is not null && !string.IsNullOrWhiteSpace(profile.ActiveVhdxPath);
+            string templateId = r.TemplateId ?? profile?.TemplateId ?? string.Empty;
+            string templateName = !string.IsNullOrWhiteSpace(templateId)
+                && templateNamesById.TryGetValue(templateId, out string? resolvedTemplateName)
+                    ? resolvedTemplateName
+                    : string.Empty;
+            string? launchTargetPath = !string.IsNullOrWhiteSpace(r.LaunchTargetPath)
+                ? r.LaunchTargetPath
+                : profile?.LaunchTargetPath;
+            bool launchTargetIsDir = !string.IsNullOrWhiteSpace(r.LaunchTargetPath)
+                ? r.LaunchTargetIsDirectory == true
+                : profile?.LaunchTargetIsDirectory == true;
+            DateTimeOffset lastUsed = profile is not null && profile.LastUsedAtUtc > r.StartedAtUtc
+                ? profile.LastUsedAtUtc
+                : r.StartedAtUtc;
 
-            desired.Add((r.SandboxId, r.Name, true, hasProfileDisk, r.AgentHealth));
+            desired.Add((
+                r.SandboxId,
+                r.Name,
+                true,
+                hasProfileDisk,
+                r.AgentHealth,
+                templateName,
+                launchTargetPath,
+                launchTargetIsDir,
+                lastUsed,
+                r.IsTelemetryEnabled));
         }
 
         for (int i = 0; i < state.Sandboxes.Count; i++)
@@ -889,12 +925,28 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 continue;
             }
 
-            bool isRunning = runningHealthById.TryGetValue(p.Id, out GuestAgentHealth health);
             bool canScan = !string.IsNullOrWhiteSpace(p.ActiveVhdxPath);
-            desired.Add((p.Id, p.Name, isRunning, canScan, isRunning ? health : GuestAgentHealth.Healthy));
+            string templateName = !string.IsNullOrWhiteSpace(p.TemplateId)
+                && templateNamesById.TryGetValue(p.TemplateId, out string? resolvedTemplateName)
+                    ? resolvedTemplateName
+                    : string.Empty;
+            bool isMonitoringEnabled = p.EnableBehaviorMonitoring ?? state.Settings.EnableBehaviorMonitoring;
+
+            desired.Add((
+                p.Id,
+                p.Name,
+                false,
+                canScan,
+                GuestAgentHealth.Healthy,
+                templateName,
+                p.LaunchTargetPath,
+                p.LaunchTargetIsDirectory == true,
+                p.LastUsedAtUtc,
+                isMonitoringEnabled));
         }
 
         string? previousSelectedId = SelectedSandbox?.SandboxId;
+        bool selectedSandboxRemoved = previousSelectedId is not null && !seen.Contains(previousSelectedId);
         bool selectedRunningStateChanged = false;
         _suppressSelectionFetch = true;
         try
@@ -911,9 +963,10 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             {
                 var entry = desired[i];
                 int existingIdx = FindSandboxOptionIndex(entry.Id);
+                InspectorSandboxOption item;
                 if (existingIdx >= 0)
                 {
-                    InspectorSandboxOption item = Sandboxes[existingIdx];
+                    item = Sandboxes[existingIdx];
                     bool isSelectedItem = previousSelectedId is not null
                         && string.Equals(item.SandboxId, previousSelectedId, StringComparison.OrdinalIgnoreCase);
                     if (isSelectedItem && item.IsRunning != entry.IsRunning)
@@ -921,20 +974,46 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                         selectedRunningStateChanged = true;
                     }
 
+                    bool targetChanged = !string.Equals(
+                        item.LaunchTargetPath ?? string.Empty,
+                        entry.LaunchTargetPath ?? string.Empty,
+                        StringComparison.OrdinalIgnoreCase);
+
                     item.Name = entry.Name;
                     item.IsRunning = entry.IsRunning;
                     item.CanOfflineScan = entry.CanOfflineScan;
                     item.AgentHealth = entry.AgentHealth;
+                    item.TemplateName = entry.TemplateName;
+                    item.LaunchTargetPath = entry.LaunchTargetPath;
+                    item.LaunchTargetIsDirectory = entry.LaunchTargetIsDirectory;
+                    item.LastUsedAtUtc = entry.LastUsedAtUtc;
+                    item.IsMonitoringEnabled = entry.IsMonitoringEnabled;
+
                     if (existingIdx != i)
                     {
                         Sandboxes.Move(existingIdx, i);
                     }
+
+                    if (targetChanged || item.LaunchIconBitmap is null)
+                    {
+                        RequestLaunchIconForOption(item);
+                    }
                 }
                 else
                 {
-                    Sandboxes.Insert(
-                        i,
-                        new InspectorSandboxOption(entry.Id, entry.Name, entry.IsRunning, entry.CanOfflineScan, entry.AgentHealth));
+                    item = new InspectorSandboxOption(
+                        entry.Id,
+                        entry.Name,
+                        entry.IsRunning,
+                        entry.CanOfflineScan,
+                        entry.AgentHealth,
+                        entry.TemplateName,
+                        entry.LaunchTargetPath,
+                        entry.LaunchTargetIsDirectory,
+                        entry.LastUsedAtUtc,
+                        entry.IsMonitoringEnabled);
+                    Sandboxes.Insert(i, item);
+                    RequestLaunchIconForOption(item);
                 }
             }
 
@@ -951,13 +1030,24 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             {
                 _loadedPageTab = null;
             }
+
+            if (selectedSandboxRemoved)
+            {
+                ResetDetailOverlaysAndSelection();
+                if (!IsOverviewMode)
+                {
+                    IsOverviewMode = true;
+                }
+            }
         }
         finally
         {
             _suppressSelectionFetch = false;
         }
 
+        RebuildOverviewGroups();
         NotifySelectedSandboxRuntimeProperties();
+        ScheduleIconCachePruneIfNeeded(seen);
     }
 
     public void SelectSandboxById(string sandboxId)
@@ -967,6 +1057,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         {
             return;
         }
+
+        IsOverviewMode = false;
 
         if (ReferenceEquals(SelectedSandbox, match))
         {
@@ -1060,6 +1152,11 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             ApiCategoryChips[i].RefreshLocalizedText();
         }
 
+        for (int i = 0; i < Sandboxes.Count; i++)
+        {
+            Sandboxes[i].RefreshLocalizedText();
+        }
+
         NotifySelectedSandboxRuntimeProperties();
         NotifyAllSortHeaders();
         NotifyPaginationChanged();
@@ -1110,6 +1207,15 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         CancelPendingPageQuery();
         CancelPendingSearchDebounce();
         _iconCache.Dispose();
+        if (_ownsLaunchIconCache)
+        {
+            for (int i = 0; i < Sandboxes.Count; i++)
+            {
+                Sandboxes[i].LaunchIconBitmap = null;
+            }
+
+            _launchIconCache.Dispose();
+        }
     }
 
     // ---------- Partial Property Change Hooks ----------
@@ -1142,7 +1248,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             ClearTelemetryViews();
         }
 
-        if (!_suppressSelectionFetch)
+        if (!_suppressSelectionFetch && !IsOverviewMode)
         {
             _ = RefreshTelemetryAsync();
         }

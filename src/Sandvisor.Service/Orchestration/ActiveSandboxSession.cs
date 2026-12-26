@@ -131,6 +131,8 @@ internal sealed class ActiveSandboxSession
     private string _name;
     private string _borderAccentHex;
     private GuestLaunchDescriptor? _lastLaunchCommand;
+    private string? _launchTargetPath;
+    private bool? _launchTargetIsDirectory;
 
     public ActiveSandboxSession(
         string sandboxId,
@@ -168,6 +170,8 @@ internal sealed class ActiveSandboxSession
         string? gpuDriverDiffVhdxPath = null,
         string? guestUserProfilePath = null,
         DeviceRedirectionSettings? effectiveRedirection = null,
+        string? launchTargetPath = null,
+        bool? launchTargetIsDirectory = null,
         bool initialApiHookingEnabled = false,
         bool supportsTelemetryStream = false)
     {
@@ -204,6 +208,8 @@ internal sealed class ActiveSandboxSession
         _supportsTelemetryStream = supportsTelemetryStream ? 1 : 0;
         StartedAtUtc = startedAtUtc;
         _lastLaunchCommand = initialLaunchCommand;
+        _launchTargetPath = string.IsNullOrWhiteSpace(launchTargetPath) ? null : launchTargetPath.Trim();
+        _launchTargetIsDirectory = _launchTargetPath is not null ? launchTargetIsDirectory : null;
         GuestAgentExecutablePath = guestAgentExecutablePath;
         GuestRailTrackerPipeName = guestRailTrackerPipeName;
         BaseImage = baseImage;
@@ -237,6 +243,49 @@ internal sealed class ActiveSandboxSession
     public string ComputeSystemId { get; }
 
     public Guid RuntimeVmId { get; }
+
+    public string? LaunchTargetPath
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _launchTargetPath;
+            }
+        }
+    }
+
+    public bool? LaunchTargetIsDirectory
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _launchTargetIsDirectory;
+            }
+        }
+    }
+
+    public bool TrySetLaunchTargetIfUnset(string? hostPath, bool isDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(hostPath))
+        {
+            return false;
+        }
+
+        string trimmed = hostPath.Trim();
+        lock (_stateLock)
+        {
+            if (!string.IsNullOrWhiteSpace(_launchTargetPath))
+            {
+                return false;
+            }
+
+            _launchTargetPath = trimmed;
+            _launchTargetIsDirectory = isDirectory;
+            return true;
+        }
+    }
 
     public string Name
     {
@@ -1325,6 +1374,8 @@ internal sealed class ActiveSandboxSession
                 CopiedGuestPaths: _deliveredDropPaths.Count > 0 ? [.. _deliveredDropPaths] : null,
                 ActiveExecCount: _activeExecCount,
                 EffectiveRedirection: EffectiveRedirection,
+                LaunchTargetPath: _launchTargetPath,
+                LaunchTargetIsDirectory: _launchTargetIsDirectory,
                 IsApiHookingEnabled: IsApiHookingEnabled,
                 IsForensicHoldActive: IsForensicHoldActive);
         }

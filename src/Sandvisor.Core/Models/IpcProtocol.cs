@@ -96,6 +96,7 @@ public static class IpcCommandNames
     public const string ExportDiagnostics = "ExportDiagnostics";
     public const string GetSandboxTelemetry = "GetSandboxTelemetry";
     public const string GetSandboxTelemetrySummary = "GetSandboxTelemetrySummary";
+    public const string GetTelemetryOverview = "GetTelemetryOverview";
     public const string QuerySandboxTelemetryPage = "QuerySandboxTelemetryPage";
     public const string RunOfflineDiskScan = "RunOfflineDiskScan";
     public const string ExtractArtifacts = "ExtractArtifacts";
@@ -469,6 +470,7 @@ public sealed record IpcResponse(
     string? MemoryDumpPath = null,
     string? ActiveLaunchPhase = null,
     TelemetrySummaryResponse? TelemetrySummary = null,
+    TelemetryOverviewResponse? TelemetryOverview = null,
     TelemetryPageResponse? TelemetryPage = null,
     string? ErrorCode = null,
     bool HasAdminAccess = false,
@@ -668,6 +670,9 @@ public sealed record GuestSessionPrimeResult(
 [JsonSerializable(typeof(TelemetrySignalSeverity))]
 [JsonSerializable(typeof(SandboxTelemetrySnapshot))]
 [JsonSerializable(typeof(TelemetrySummaryResponse))]
+[JsonSerializable(typeof(TelemetrySandboxOverviewItem))]
+[JsonSerializable(typeof(IReadOnlyList<TelemetrySandboxOverviewItem>))]
+[JsonSerializable(typeof(TelemetryOverviewResponse))]
 [JsonSerializable(typeof(TelemetryPageQueryRequest))]
 [JsonSerializable(typeof(TelemetryFilterGroup))]
 [JsonSerializable(typeof(TelemetryFilterCondition))]

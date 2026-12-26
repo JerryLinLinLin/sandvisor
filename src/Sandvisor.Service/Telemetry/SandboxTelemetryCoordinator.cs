@@ -1938,6 +1938,99 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             TelemetrySummary: summary);
     }
 
+    public async Task<IpcResponse> HandleGetTelemetryOverviewAsync(
+        string requestId,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+        bool isAdmin = CheckIsAdmin(caller);
+        IReadOnlyList<RunningSandboxInfo> runningVisible = _runtime.GetRunningSandboxesSnapshotForCaller(
+            caller,
+            isAdmin,
+            out _);
+
+        var items = new List<TelemetrySandboxOverviewItem>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < runningVisible.Count; i++)
+        {
+            RunningSandboxInfo running = runningVisible[i];
+            if (running.State == SandboxInstanceState.Maintenance
+                || !ResourceIdValidator.IsValidId(running.SandboxId)
+                || !seen.Add(running.SandboxId))
+            {
+                continue;
+            }
+
+            if (_runtime.TryGetRunningSession(running.SandboxId, out ActiveSandboxSession? runningSession)
+                && runningSession is not null
+                && runningSession.IsTelemetryEnabled)
+            {
+                await PollRunningSessionAsync(runningSession, cancellationToken).ConfigureAwait(false);
+            }
+
+            bool includePrimaryIcon = string.IsNullOrWhiteSpace(running.LaunchTargetPath);
+            bool hasDb = TryExecuteWithDatabase(
+                running.SandboxId,
+                running.Name,
+                createIfMissing: false,
+                preOpenGuard: null,
+                db => db.GetOverviewItem(running.IsTelemetryEnabled, includePrimaryIcon),
+                out TelemetrySandboxOverviewItem item,
+                ownerSid: null);
+
+            items.Add(hasDb
+                ? item
+                : new TelemetrySandboxOverviewItem(
+                    SandboxId: running.SandboxId,
+                    IsMonitoringEnabled: running.IsTelemetryEnabled,
+                    ProcessCount: 0,
+                    ArtifactCount: 0,
+                    ExtractableArtifactCount: 0,
+                    PersistenceCount: 0,
+                    BlockedNetworkCount: 0));
+        }
+
+        for (int i = 0; i < state.Sandboxes.Count; i++)
+        {
+            SandboxProfile profile = state.Sandboxes[i];
+            if (!ResourceIdValidator.IsValidId(profile.Id)
+                || !seen.Add(profile.Id)
+                || !IsAuthorizedForSandbox(caller, profile.OwnerSid))
+            {
+                continue;
+            }
+
+            bool isMonitoringEnabled = profile.EnableBehaviorMonitoring ?? state.Settings.EnableBehaviorMonitoring;
+            bool includePrimaryIcon = string.IsNullOrWhiteSpace(profile.LaunchTargetPath);
+            bool hasDb = TryExecuteWithDatabase(
+                profile.Id,
+                profile.Name,
+                createIfMissing: false,
+                preOpenGuard: null,
+                db => db.GetOverviewItem(isMonitoringEnabled, includePrimaryIcon),
+                out TelemetrySandboxOverviewItem item,
+                ownerSid: profile.OwnerSid);
+
+            items.Add(hasDb
+                ? item
+                : new TelemetrySandboxOverviewItem(
+                    SandboxId: profile.Id,
+                    IsMonitoringEnabled: isMonitoringEnabled,
+                    ProcessCount: 0,
+                    ArtifactCount: 0,
+                    ExtractableArtifactCount: 0,
+                    PersistenceCount: 0,
+                    BlockedNetworkCount: 0));
+        }
+
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            TelemetryOverview: new TelemetryOverviewResponse(items));
+    }
+
     public async Task<IpcResponse> HandleQuerySandboxTelemetryPageAsync(
         string requestId,
         TelemetryPageQueryRequest? queryRequest,

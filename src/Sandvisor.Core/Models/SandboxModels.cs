@@ -330,6 +330,8 @@ public sealed record SandboxProfile(
     bool? EnableBehaviorMonitoring = null,
     string? OwnerSid = null,
     long? FileSizeBytes = null,
+    string? LaunchTargetPath = null,
+    bool? LaunchTargetIsDirectory = null,
     bool? EnableApiHooking = null);
 
 public sealed record GuestLaunchDescriptor(
@@ -371,6 +373,8 @@ public sealed record RunningSandboxInfo(
     IReadOnlyList<string>? CopiedGuestPaths = null,
     int ActiveExecCount = 0,
     DeviceRedirectionSettings? EffectiveRedirection = null,
+    string? LaunchTargetPath = null,
+    bool? LaunchTargetIsDirectory = null,
     bool IsApiHookingEnabled = false,
     bool IsForensicHoldActive = false);
 

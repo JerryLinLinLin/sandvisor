@@ -671,6 +671,15 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string InspectorEmptySandboxesAction => GetApp("Inspector.EmptySandboxesAction");
     public string InspectorDetailProcessPathLabel => GetApp("Inspector.DetailProcessPathLabel");
     public string InspectorDetailViewDetails => GetApp("Inspector.DetailViewDetails");
+    public string InspectorBackToOverviewTooltip => GetApp("Inspector.BackToOverviewTooltip");
+    public string InspectorOverviewRunningHeading => GetApp("Inspector.OverviewRunningHeading");
+    public string InspectorOverviewStoppedHeading => GetApp("Inspector.OverviewStoppedHeading");
+    public string InspectorOverviewSearchPlaceholder => GetApp("Inspector.OverviewSearchPlaceholder");
+    public string InspectorOverviewSearchEmpty => GetApp("Inspector.OverviewSearchEmpty");
+    public string InspectorOverviewClearSearch => GetApp("Inspector.OverviewClearSearch");
+    public string InspectorOverviewAgentUnresponsive => GetApp("Inspector.OverviewAgentUnresponsive");
+    public string InspectorOverviewMonitoringDisabled => GetApp("Inspector.OverviewMonitoringDisabled");
+    public string InspectorOverviewTimeJustNow => GetApp("Inspector.OverviewTimeJustNow");
 
     public string SandboxesCollapseListTooltip => GetApp("Sandboxes.CollapseListTooltip");
     public string SandboxesExpandListTooltip => GetApp("Sandboxes.ExpandListTooltip");

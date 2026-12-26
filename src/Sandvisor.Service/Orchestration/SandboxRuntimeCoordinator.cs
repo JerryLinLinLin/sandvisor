@@ -3817,10 +3817,34 @@ internal sealed partial class SandboxRuntimeCoordinator
                         allowSavedStateRestore = false;
                     }
 
+                    (string? launchTargetPath, bool? launchTargetIsDirectory) = ResolvePrimaryLaunchTarget(
+                        resolvedTargets,
+                        normalizedTargetPaths,
+                        persisted.LaunchTargetPath,
+                        persisted.LaunchTargetIsDirectory);
+
                     await _configStore.UpdateSandboxAsync(
                         persisted.Id,
-                        p => p with { LastUsedAtUtc = DateTimeOffset.UtcNow },
+                        p => p with
+                        {
+                            LastUsedAtUtc = DateTimeOffset.UtcNow,
+                            LaunchTargetPath = string.IsNullOrWhiteSpace(p.LaunchTargetPath)
+                                ? launchTargetPath
+                                : p.LaunchTargetPath,
+                            LaunchTargetIsDirectory = string.IsNullOrWhiteSpace(p.LaunchTargetPath)
+                                ? launchTargetIsDirectory
+                                : p.LaunchTargetIsDirectory,
+                        },
                         cancellationToken).ConfigureAwait(false);
+
+                    if (string.IsNullOrWhiteSpace(effectiveProfile.LaunchTargetPath) && launchTargetPath is not null)
+                    {
+                        effectiveProfile = effectiveProfile with
+                        {
+                            LaunchTargetPath = launchTargetPath,
+                            LaunchTargetIsDirectory = launchTargetIsDirectory,
+                        };
+                    }
 
                     // Release templateLock before VM boot while retaining sandboxLock.
                     if (templateLock is not null)
@@ -4051,6 +4075,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                             state,
                             template,
                             normalizedTargetPaths,
+                            resolvedTargets,
                             launchRequest.NetworkOverride,
                             launchRequest.CustomNetworkProfile,
                             effectiveClipboard,
@@ -4155,6 +4180,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                             trackedEphemeralTemplateId = template.Id;
                         }
 
+                        (string? ephemeralLaunchTargetPath, bool? ephemeralLaunchTargetIsDirectory) =
+                            ResolvePrimaryLaunchTarget(resolvedTargets, normalizedTargetPaths, null, null);
                         DateTimeOffset now = DateTimeOffset.UtcNow;
                         effectiveProfile = new SandboxProfile(
                             Id: ephemeralSandboxId,
@@ -4179,6 +4206,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                             LastUsedAtUtc: now,
                             EnableBehaviorMonitoring: effectiveBehaviorMonitoring,
                             OwnerSid: caller.Sid,
+                            LaunchTargetPath: ephemeralLaunchTargetPath,
+                            LaunchTargetIsDirectory: ephemeralLaunchTargetIsDirectory,
                             EnableApiHooking: effectiveApiHooking);
                     }
 
@@ -5477,6 +5506,12 @@ internal sealed partial class SandboxRuntimeCoordinator
                 && profile.Gpu.Mode == GpuMode.Disabled
                 && HcsComputeManager.CanSaveVmState(profile, trackedExtraShares, hasActiveVirtualPlan9Mounts: false);
 
+            (string? sessionLaunchTargetPath, bool? sessionLaunchTargetIsDirectory) = ResolvePrimaryLaunchTarget(
+                resolvedTargets,
+                targetPaths,
+                effectiveProfile.LaunchTargetPath,
+                effectiveProfile.LaunchTargetIsDirectory);
+
             var session = new ActiveSandboxSession(
                 sandboxId: profile.Id,
                 computeSystemId: computeSystemId,
@@ -5515,6 +5550,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                 gpuDriverDiffVhdxPath: gpuDriverDiffVhdxPath,
                 guestUserProfilePath: validatedGuestUserProfilePath,
                 effectiveRedirection: effectiveProfile.Redirection,
+                launchTargetPath: sessionLaunchTargetPath,
+                launchTargetIsDirectory: sessionLaunchTargetIsDirectory,
                 initialApiHookingEnabled: initialApiHookingEnabled,
                 supportsTelemetryStream: supportsTelemetryStream);
 
@@ -6175,11 +6212,30 @@ internal sealed partial class SandboxRuntimeCoordinator
 
             session.LastLaunchCommand = launchDescriptor;
 
+            (string? reusedLaunchPath, bool? reusedLaunchIsDirectory) = ResolvePrimaryLaunchTarget(
+                resolvedTargets,
+                targetPaths,
+                session.LaunchTargetPath,
+                session.LaunchTargetIsDirectory);
+            if (reusedLaunchPath is not null)
+            {
+                session.TrySetLaunchTargetIfUnset(reusedLaunchPath, reusedLaunchIsDirectory == true);
+            }
+
             if (session.LifecycleMode == LifecycleMode.Persistent && !session.IsTemplateMaintenance)
             {
                 await _configStore.UpdateSandboxAsync(
                     session.SandboxId,
-                    p => p with { LastUsedAtUtc = DateTimeOffset.UtcNow },
+                    p => p with
+                    {
+                        LastUsedAtUtc = DateTimeOffset.UtcNow,
+                        LaunchTargetPath = string.IsNullOrWhiteSpace(p.LaunchTargetPath)
+                            ? reusedLaunchPath
+                            : p.LaunchTargetPath,
+                        LaunchTargetIsDirectory = string.IsNullOrWhiteSpace(p.LaunchTargetPath)
+                            ? reusedLaunchIsDirectory
+                            : p.LaunchTargetIsDirectory,
+                    },
                     cancellationToken).ConfigureAwait(false);
             }
 
@@ -7080,6 +7136,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         SandvisorStateDocument state,
         SoftwareTemplateRecord template,
         IReadOnlyList<string> targetPaths,
+        IReadOnlyList<ResolvedTargetItem>? resolvedTargets,
         NetworkIsolationMode? networkOverride,
         NetworkProfileConfig? customNetworkProfile,
         ClipboardMode effectiveClipboard,
@@ -7092,6 +7149,11 @@ internal sealed partial class SandboxRuntimeCoordinator
         string activeVhdxPath = Path.Combine(_configStore.SandboxesDirectory, sandboxId, "active.vhdx");
         _vhdxManager.CreateDifferencingVhdx(activeVhdxPath, template.VhdxPath);
 
+        (string? launchTargetPath, bool? launchTargetIsDirectory) = ResolvePrimaryLaunchTarget(
+            resolvedTargets,
+            targetPaths,
+            null,
+            null);
         SandvisorGlobalSettings ownerSettings = state.GetEffectiveSettingsForUser(ownerSid);
         DateTimeOffset now = DateTimeOffset.UtcNow;
         var profile = new SandboxProfile(
@@ -7117,9 +7179,36 @@ internal sealed partial class SandboxRuntimeCoordinator
             LastUsedAtUtc: now,
             EnableBehaviorMonitoring: effectiveBehaviorMonitoring,
             OwnerSid: ownerSid,
+            LaunchTargetPath: launchTargetPath,
+            LaunchTargetIsDirectory: launchTargetIsDirectory,
             EnableApiHooking: effectiveApiHooking);
 
         return await _configStore.UpsertSandboxAsync(profile, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static (string? Path, bool? IsDirectory) ResolvePrimaryLaunchTarget(
+        IReadOnlyList<ResolvedTargetItem>? resolvedTargets,
+        IReadOnlyList<string> targetPaths,
+        string? existingPath,
+        bool? existingIsDirectory)
+    {
+        if (!string.IsNullOrWhiteSpace(existingPath))
+        {
+            return (existingPath.Trim(), existingIsDirectory);
+        }
+
+        if (resolvedTargets is { Count: > 0 } && !string.IsNullOrWhiteSpace(resolvedTargets[0].HostPath))
+        {
+            return (resolvedTargets[0].HostPath.Trim(), resolvedTargets[0].IsDirectory);
+        }
+
+        if (targetPaths.Count > 0 && !string.IsNullOrWhiteSpace(targetPaths[0]))
+        {
+            string candidate = targetPaths[0].Trim();
+            return (candidate, Directory.Exists(candidate));
+        }
+
+        return (null, null);
     }
 
     internal static GuestLaunchDescriptor PlanDeliveryAndLaunch(

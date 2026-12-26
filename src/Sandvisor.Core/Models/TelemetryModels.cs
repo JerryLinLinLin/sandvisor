@@ -197,6 +197,20 @@ public sealed record TelemetrySummaryResponse(
     IReadOnlyList<TelemetrySecuritySignal>? SecuritySignals = null,
     IReadOnlyList<TelemetryHealthMetric>? LatestHealthMetrics = null);
 
+public sealed record TelemetrySandboxOverviewItem(
+    string SandboxId,
+    bool IsMonitoringEnabled,
+    int ProcessCount,
+    int ArtifactCount,
+    int ExtractableArtifactCount,
+    int PersistenceCount,
+    int BlockedNetworkCount,
+    DateTimeOffset? LastEventUtc = null,
+    string? PrimaryProcessIconBase64 = null);
+
+public sealed record TelemetryOverviewResponse(
+    IReadOnlyList<TelemetrySandboxOverviewItem> Items);
+
 public sealed record TelemetryPageQueryRequest(
     string SandboxId,
     TelemetryPageTab Tab,

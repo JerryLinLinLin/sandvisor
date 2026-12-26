@@ -1679,6 +1679,8 @@ internal sealed partial class SandboxStorageCoordinator
                                 ? caller.Sid
                                 : existing.OwnerSid)
                             : caller.Sid,
+                        LaunchTargetPath = existing?.LaunchTargetPath,
+                        LaunchTargetIsDirectory = existing?.LaunchTargetIsDirectory,
                     };
 
                     if (isRunning

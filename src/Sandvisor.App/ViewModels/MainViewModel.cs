@@ -81,7 +81,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         bool ownsUpdateService = false,
         IShellLanguagePreferenceService? shellLanguageService = null,
         SoftwareCatalogService? softwareCatalog = null,
-        Func<AgentSkillEnvironment>? agentSkillEnvironmentFactory = null)
+        Func<AgentSkillEnvironment>? agentSkillEnvironmentFactory = null,
+        SandboxLaunchIconCache? launchIconCache = null)
     {
         _ownsBackend = backend is null;
         _ownsRailController = railController is null;
@@ -153,7 +154,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             ShowErrorDialog,
             NavigateSettings,
             NavigateHome,
-            OpenSandboxGeneralSettings);
+            OpenSandboxGeneralSettings,
+            launchIconCache);
 
         Library = new LibraryViewModel(
             _backend,
@@ -1679,7 +1681,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             }
             else
             {
-                _ = Inspector.RefreshTelemetryAsync();
+                _ = Inspector.RefreshActiveViewAsync();
             }
         }
         else if (newValue == NavigationSection.Settings)
@@ -1931,7 +1933,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         if (IsInspectorSelected)
         {
-            await Inspector.RefreshTelemetryAsync(cancellationToken);
+            await Inspector.RefreshActiveViewAsync(cancellationToken);
         }
     }
 
@@ -2480,7 +2482,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         if (CurrentSection == NavigationSection.Inspector)
         {
-            _ = Inspector.RefreshTelemetryAsync();
+            if (Inspector.IsDetailMode)
+            {
+                Inspector.ReturnToOverviewCommand.Execute(null);
+            }
+            else
+            {
+                _ = Inspector.RefreshActiveViewAsync();
+            }
+
             return;
         }
 
