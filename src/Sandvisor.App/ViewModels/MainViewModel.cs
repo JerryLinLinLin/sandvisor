@@ -64,6 +64,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private Task _startupContextMenuCheckTask = Task.CompletedTask;
     private int _launchNotificationCounter;
     private int _busyDepth;
+    private bool _hasLiveServiceConnection;
     private bool _disposed;
 
     public event Action? RequestBrowseInstallerFile;
@@ -127,6 +128,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
 
         IsServiceConnected = _backend.IsServiceConnected;
+        _hasLiveServiceConnection = _backend.IsServiceConnected;
         WarmStandbyStatus = new WarmStandbyStatus(
             Enabled: true,
             Ready: false,
@@ -1728,6 +1730,73 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         return RefreshStateAsync(isBackgroundOnly: false, cancellationToken);
     }
 
+    internal void HydrateFromCachedTraySnapshot(TrayUiStartupSnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        if (_disposed)
+        {
+            return;
+        }
+
+        bool cachedConnected = snapshot.HasServiceSnapshot && snapshot.ServiceConnected;
+        IReadOnlyList<HostGpuDeviceInfo>? cachedGpus = snapshot.CachedHostGpus;
+
+        Settings.ApplyCachedStartupPreferences(
+            snapshot.UiTheme,
+            snapshot.UiLanguage,
+            snapshot.EnableSidebarMica,
+            snapshot.EnableAnimations,
+            snapshot.CachedState,
+            cachedConnected,
+            cachedGpus);
+
+        if (snapshot.HasServiceSnapshot)
+        {
+            IsServiceConnected = cachedConnected;
+            IsHostEnvironmentReady = snapshot.HostEnvironmentReady;
+            Sandboxes.IsHostEnvironmentReady = IsHostEnvironmentReady;
+            if (snapshot.CachedStandbyStatus is not null)
+            {
+                WarmStandbyStatus = snapshot.CachedStandbyStatus;
+            }
+        }
+
+        if (snapshot.CachedState is { } state)
+        {
+            _lastState = state;
+            _lastRunning = snapshot.CachedRunningSandboxes ?? [];
+            _lastHostGpus = cachedGpus ?? [];
+            HasHostGpus = _lastHostGpus.Count > 0;
+
+            _isApplyingHomeSettingsFromState = true;
+            try
+            {
+                UpdateTemplateDropdown(state);
+                RebuildHomeSandboxes(state, _lastRunning);
+            }
+            finally
+            {
+                _isApplyingHomeSettingsFromState = false;
+            }
+
+            Sandboxes.UpdateFromState(state, _lastRunning, _lastHostGpus);
+            Inspector.UpdateSandboxes(state, _lastRunning);
+            Library.UpdateFromState(state, _lastRunning, _railController.GetTrackedWindowCount);
+            ApplyHomeSettingsFromStateCore(state.Settings, markInitialized: false);
+        }
+
+        Inspector.IsAnimationEnabled = Settings.EnableAnimations;
+        Onboarding.NotifyThemeChanged();
+        OnPropertyChanged(nameof(IsDarkTheme));
+        OnPropertyChanged(nameof(IsLightTheme));
+        OnPropertyChanged(nameof(EnableAnimations));
+        OnPropertyChanged(nameof(EnableSidebarMica));
+        OnPropertyChanged(nameof(ToastHorizontalAlignment));
+        OnPropertyChanged(nameof(ToastVerticalAlignment));
+        OnPropertyChanged(nameof(ToastMargin));
+        NotifySidebarStatusChanged();
+    }
+
     public async Task RefreshStateAsync(
         bool isBackgroundOnly,
         CancellationToken cancellationToken = default)
@@ -1736,13 +1805,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
             cancellationToken);
 
-        bool wasConnected = IsServiceConnected;
+        bool wasLiveConnected = _hasLiveServiceConnection;
         IsServiceConnected = _backend.IsServiceConnected;
+        _hasLiveServiceConnection = IsServiceConnected;
         Settings.UpdateServiceConnection(IsServiceConnected);
 
         if (!response.Success)
         {
-            if (IsServiceConnected || wasConnected)
+            if (IsServiceConnected || wasLiveConnected)
             {
                 AppDiagnostics.Warning("StateRefresh", $"GetStatus failed: {response.ErrorMessage}");
                 ShowToast(Loc.Instance.CommonError, response.ErrorMessage ?? Loc.Instance.CommonError, isError: true);
@@ -4735,14 +4805,20 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        SandvisorGlobalSettings incoming = state.Settings;
+        ApplyHomeSettingsFromStateCore(state.Settings, markInitialized: true);
+    }
+
+    private void ApplyHomeSettingsFromStateCore(SandvisorGlobalSettings incoming, bool markInitialized)
+    {
         bool isInitialLoad = !_homeDefaultsInitialized;
         SandvisorGlobalSettings? previous = _lastAppliedHomeSettings;
 
-        bool defaultsChanged = isInitialLoad
+        bool defaultsChanged = !markInitialized
+            || isInitialLoad
             || previous is null
             || !AreHomeDefaultSettingsEquivalent(previous, incoming);
-        bool targetChanged = isInitialLoad
+        bool targetChanged = !markInitialized
+            || isInitialLoad
             || previous is null
             || !AreHomeTargetSettingsEquivalent(previous, incoming);
 
@@ -4751,8 +4827,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        _homeDefaultsInitialized = true;
-        _lastAppliedHomeSettings = incoming;
+        if (markInitialized)
+        {
+            _homeDefaultsInitialized = true;
+            _lastAppliedHomeSettings = incoming;
+        }
 
         _isApplyingHomeSettingsFromState = true;
         try
@@ -4764,10 +4843,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 SelectedNetworkMode = incoming.DefaultNetworkMode;
                 SelectedTemplateOption = FindHomeTemplateOption(incoming.DefaultTemplateId);
                 SelectedHomeClipboardOption = FindHomeClipboardOption(incoming.DefaultClipboardMode);
-                if (isInitialLoad || _lastSyncedDefaultBehaviorMonitoring != incoming.EnableBehaviorMonitoring)
+                if (!markInitialized || isInitialLoad || _lastSyncedDefaultBehaviorMonitoring != incoming.EnableBehaviorMonitoring)
                 {
                     HomeBehaviorMonitoringEnabled = incoming.EnableBehaviorMonitoring;
-                    _lastSyncedDefaultBehaviorMonitoring = incoming.EnableBehaviorMonitoring;
+                    if (markInitialized)
+                    {
+                        _lastSyncedDefaultBehaviorMonitoring = incoming.EnableBehaviorMonitoring;
+                    }
                 }
 
                 HomeGpuEnabled = incoming.DefaultGpuMode != GpuMode.Disabled;
