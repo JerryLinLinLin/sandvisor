@@ -514,16 +514,13 @@ __declspec(noinline) static void EmitDirectSyscallTelemetry(_In_ uint64_t r10_ri
                                  (int32_t)rax_status, caller->trust_tier, caller->caller_rva,
                                  r10_rip, tlv.buf, tlv.len, detail, detail_len);
 
-  static const char kSignalDetail[] = "Direct syscall outside ntdll/win32u";
   (void)SvRingPublishSecuritySignal(kSvSignalDirectSyscallDetected, kSvSeverityCritical, 98u,
-                                    caller->trust_tier, caller->caller_rva, r10_rip, kSignalDetail,
-                                    (uint16_t)(sizeof(kSignalDetail) - 1u));
+                                    caller->trust_tier, caller->caller_rva, r10_rip, NULL, 0u);
 }
 
 __declspec(noinline) static void EmitIndirectSyscallTelemetry(
     _In_ uint64_t r10_rip, _In_ uint64_t caller_rip, _In_ uint64_t rax_status, _In_ uint32_t ssn,
-    _In_ const SvCallerInfo* caller, _In_ SvSignalCode signal_code, _In_ uint16_t score,
-    _In_reads_(signal_detail_len) const char* signal_detail, _In_ uint16_t signal_detail_len) {
+    _In_ const SvCallerInfo* caller, _In_ SvSignalCode signal_code, _In_ uint16_t score) {
   SvTlvBuilder tlv;
   SvTlvInit(&tlv);
   (void)SvTlvAddPtr(&tlv, 0u, (const void*)(uintptr_t)r10_rip);
@@ -538,7 +535,7 @@ __declspec(noinline) static void EmitIndirectSyscallTelemetry(
                                  r10_rip, tlv.buf, tlv.len, detail, detail_len);
 
   (void)SvRingPublishSecuritySignal(signal_code, kSvSeverityCritical, score, caller->trust_tier,
-                                    caller->caller_rva, r10_rip, signal_detail, signal_detail_len);
+                                    caller->caller_rva, r10_rip, NULL, 0u);
 }
 
 // ---------------------------------------------------------------------------
@@ -619,10 +616,8 @@ __declspec(noinline) static void SvOnSyscallIcSlowPath(_In_ uint64_t r10_rip,
     SvCallerInfo caller = {0};
     SvClassifyCallerAddressNoWalk((const void*)(uintptr_t)caller_rip, &caller);
     const uint32_t ssn = ExtractNtdllStubSsn(r10_rip);
-    static const char kDetail[] = "Indirect syscall bypassing hooked ntdll stub";
     EmitIndirectSyscallTelemetry(r10_rip, caller_rip, rax_status, ssn, &caller,
-                                 kSvSignalIndirectSyscallBypass, 96u, kDetail,
-                                 (uint16_t)(sizeof(kDetail) - 1u));
+                                 kSvSignalIndirectSyscallBypass, 96u);
     return;
   }
 
@@ -657,10 +652,8 @@ __declspec(noinline) static void SvOnSyscallIcSlowPath(_In_ uint64_t r10_rip,
       SvCallerInfo caller = {0};
       SvClassifyCallerAddressNoWalk((const void*)(uintptr_t)caller_rip, &caller);
       const uint32_t ssn = ExtractNtdllStubSsn(r10_rip);
-      static const char kDetail[] = "Unbacked indirect syscall via ntdll gadget";
       EmitIndirectSyscallTelemetry(r10_rip, caller_rip, rax_status, ssn, &caller,
-                                   kSvSignalIndirectSyscallBypass, 96u, kDetail,
-                                   (uint16_t)(sizeof(kDetail) - 1u));
+                                   kSvSignalIndirectSyscallBypass, 96u);
       return;
     }
 
@@ -692,10 +685,8 @@ __declspec(noinline) static void SvOnSyscallIcSlowPath(_In_ uint64_t r10_rip,
       SvCallerInfo caller = {0};
       SvClassifyCallerAddressNoWalk((const void*)(uintptr_t)caller_rip, &caller);
       const uint32_t ssn = ExtractNtdllStubSsn(r10_rip);
-      static const char kDetail[] = "Call-stack spoofed indirect syscall";
       EmitIndirectSyscallTelemetry(r10_rip, caller_rip, rax_status, ssn, &caller,
-                                   kSvSignalCallStackSpoofedSyscall, 95u, kDetail,
-                                   (uint16_t)(sizeof(kDetail) - 1u));
+                                   kSvSignalCallStackSpoofedSyscall, 95u);
     }
   }
 }
@@ -1040,12 +1031,10 @@ _Use_decl_annotations_ void SvSyscallIcVerifyWatchdog(const SvCallerInfo* caller
   if (hit == 0u && SvAtomicLoadU32(&g_ic_enabled) != 0u && SvRingIsActive()) {
     if (SvAtomicCompareExchangeU32(&g_ic_tamper_reported, 1u, 0u) == 0u) {
       SvRingIncrementUnhookDetected();
-      static const char kDetail[] = "ProcessInstrumentationCallback cleared or tampered";
       const uint32_t trust = (caller != NULL) ? caller->trust_tier : (uint32_t)kSvCallerTrustApp;
       const uint32_t rva = (caller != NULL) ? caller->caller_rva : 0u;
       (void)SvRingPublishSecuritySignal(kSvSignalInstrumentationCallbackTampered,
-                                        kSvSeverityCritical, 98u, trust, rva, 0u, kDetail,
-                                        (uint16_t)(sizeof(kDetail) - 1u));
+                                        kSvSeverityCritical, 98u, trust, rva, 0u, NULL, 0u);
     }
   }
 }

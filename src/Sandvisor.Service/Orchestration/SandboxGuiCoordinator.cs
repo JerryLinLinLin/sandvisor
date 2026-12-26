@@ -142,7 +142,8 @@ internal sealed class SandboxGuiCoordinator
         {
             IReadOnlyList<string> excludedPrefixes = GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(
                 session.Template,
-                session.BaseImage);
+                session.BaseImage,
+                session.HookStagingDirectory);
 
             GuiCommandRequest enriched = guiReq with
             {

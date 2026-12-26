@@ -155,7 +155,8 @@ internal sealed class SandboxExecCoordinator
         {
             IReadOnlyList<string> excludedPrefixes = GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(
                 session.Template,
-                session.BaseImage);
+                session.BaseImage,
+                session.HookStagingDirectory);
 
             int? effectiveTimeoutSeconds = execReq.Detach
                 ? execReq.TimeoutSeconds
@@ -565,7 +566,8 @@ internal sealed class SandboxExecCoordinator
                 string? callerUserProfile = PipeSecurityHelper.TryResolveCallerUserProfileDirectory(caller);
                 IReadOnlyList<string> excludedPrefixes = GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(
                     session.Template,
-                    session.BaseImage);
+                    session.BaseImage,
+                    session.HookStagingDirectory);
 
                 return direction == CopyDirections.ToSandbox
                     ? await CopyHostToSandboxAsync(

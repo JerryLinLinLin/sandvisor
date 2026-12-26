@@ -3705,4 +3705,378 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         Assert.True(SandvisorConfigStore.TryValidateSettings(rawSettings, out SandvisorGlobalSettings validatedSettings, out _));
         Assert.False(validatedSettings.EnableApiHooking);
     }
+
+    [Fact]
+    public async Task PeAuthenticodeStripperPatchesExportNameOnRealX64AndX86HookDllsAndRejectsInvalidInputs()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string hookReleaseDir = LocateHookReleaseDirectory();
+        string hookX64Path = Path.Combine(hookReleaseDir, SandvisorConstants.HookX64DllFileName);
+        string hookX86Path = Path.Combine(hookReleaseDir, SandvisorConstants.HookX86DllFileName);
+
+        Assert.True(File.Exists(hookX64Path), $"Missing {hookX64Path}");
+        Assert.True(File.Exists(hookX86Path), $"Missing {hookX86Path}");
+
+        string randomizedStagingDir = GuestEnvironmentLayoutGenerator.GenerateHookStagingDirectory();
+        Assert.True(GuestEnvironmentLayoutGenerator.IsValidHookStagingDirectory(randomizedStagingDir));
+        Assert.False(GuestEnvironmentLayoutGenerator.IsValidHookStagingDirectory(@"C:\Windows\System32\DispCache_12345678"));
+        Assert.False(GuestEnvironmentLayoutGenerator.IsValidHookStagingDirectory(@"C:\ProgramData\Microsoft\Windows\..\Temp\DispCache_12345678"));
+        Assert.False(GuestEnvironmentLayoutGenerator.IsValidHookStagingDirectory(@"\\server\share\DispCache_12345678"));
+
+        (string derivedX64Name, string derivedX86Name) =
+            GuestEnvironmentLayoutGenerator.DeriveHookFileNames(randomizedStagingDir);
+        (string derivedX64Again, string derivedX86Again) =
+            GuestEnvironmentLayoutGenerator.DeriveHookFileNames(randomizedStagingDir);
+        Assert.Equal(derivedX64Name, derivedX64Again);
+        Assert.Equal(derivedX86Name, derivedX86Again);
+
+        (string Path, string ReplacementName, bool ExpectPe32Plus)[] targets =
+        [
+            (hookX64Path, derivedX64Name, true),
+            (hookX86Path, derivedX86Name, false),
+        ];
+
+        foreach ((string dllPath, string replacementName, bool expectPe32Plus) in targets)
+        {
+            byte[] rawPe = await File.ReadAllBytesAsync(dllPath, ct);
+
+            // 1. Raw built hook DLL must expose neutral ordinal-only @1 export ("msdisp_runtime_core.dll", 0 names, 1 func).
+            (string rawExportName, uint rawNumFuncs, uint rawNumNames, uint rawCheckSum, int checkSumOffset, bool isPe32Plus) =
+                InspectPeExportAndHeader(rawPe);
+            Assert.Equal(expectPe32Plus, isPe32Plus);
+            Assert.Equal("msdisp_runtime_core.dll", rawExportName);
+            Assert.Equal(1u, rawNumFuncs);
+            Assert.Equal(0u, rawNumNames);
+            Assert.DoesNotContain("Sandvisor.Hook", Encoding.ASCII.GetString(rawPe), StringComparison.OrdinalIgnoreCase);
+
+            // 2. Patch unsigned PE in memory: export name updates cleanly, old bytes NUL-padded, checksum recomputed.
+            byte[] patchedUnsigned = PeAuthenticodeStripper.StripAndPatchExportNameToBytes(rawPe, replacementName);
+            Assert.Equal(rawPe.Length, patchedUnsigned.Length);
+            (string patchedName, uint patchedFuncs, uint patchedNames, uint patchedCheckSum, _, _) =
+                InspectPeExportAndHeader(patchedUnsigned);
+            Assert.Equal(replacementName, patchedName);
+            Assert.Equal(1u, patchedFuncs);
+            Assert.Equal(0u, patchedNames);
+            Assert.Equal(PeAuthenticodeStripper.ComputePeCheckSum(patchedUnsigned, checkSumOffset), patchedCheckSum);
+            Assert.DoesNotContain("msdisp_runtime_core", Encoding.ASCII.GetString(patchedUnsigned), StringComparison.OrdinalIgnoreCase);
+
+            // 3. Patch synthetic-signed PE (appended fake WIN_CERTIFICATE + DataDirectory[4]): strips cert AND patches name.
+            byte[] syntheticSigned = AppendSyntheticAuthenticodeTable(rawPe, isPe32Plus);
+            byte[] strippedAndPatched = PeAuthenticodeStripper.StripAndPatchExportNameToBytes(syntheticSigned, replacementName);
+            Assert.Equal(rawPe.Length, strippedAndPatched.Length);
+            Assert.Equal(patchedUnsigned, strippedAndPatched);
+
+            // 4. Reject oversized or unsafe replacement names.
+            _ = Assert.Throws<ArgumentException>(() =>
+                PeAuthenticodeStripper.StripAndPatchExportNameToBytes(rawPe, "this_replacement_export_name_is_far_too_long.dll"));
+            _ = Assert.Throws<ArgumentException>(() =>
+                PeAuthenticodeStripper.StripAndPatchExportNameToBytes(rawPe, @"..\evil.dll"));
+            _ = Assert.Throws<ArgumentException>(() =>
+                PeAuthenticodeStripper.StripAndPatchExportNameToBytes(rawPe, "no_dll_suffix.exe"));
+        }
+    }
+
+    [Fact]
+    public async Task HookStealthRandomizationSelfDefenseAndReverseMonitoringWorkEndToEndOnX64AndWow64()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string hookReleaseDir = LocateHookReleaseDirectory();
+        string hookX64Src = Path.Combine(hookReleaseDir, SandvisorConstants.HookX64DllFileName);
+        string hookX86Src = Path.Combine(hookReleaseDir, SandvisorConstants.HookX86DllFileName);
+        string targetX64Src = Path.Combine(hookReleaseDir, "sv_poc_target_x64.exe");
+        string targetX86Src = Path.Combine(hookReleaseDir, "sv_poc_target_x86.exe");
+
+        Assert.True(File.Exists(hookX64Src));
+        Assert.True(File.Exists(hookX86Src));
+        Assert.True(File.Exists(targetX64Src));
+        Assert.True(File.Exists(targetX86Src));
+
+        string workspace = CreateTempWorkspace("SandvisorStealthHardeningE2E");
+        string stagingRoot = Path.Combine(workspace, "staging-root");
+        string randomizedLeaf = Path.GetFileName(GuestEnvironmentLayoutGenerator.GenerateHookStagingDirectory());
+        string randomizedSubdir = Path.Combine(stagingRoot, randomizedLeaf);
+        (string neutralX64Name, string neutralX86Name) =
+            GuestEnvironmentLayoutGenerator.DeriveHookFileNames(randomizedSubdir);
+
+        byte[] rawX64 = await File.ReadAllBytesAsync(hookX64Src, ct);
+        byte[] rawX86 = await File.ReadAllBytesAsync(hookX86Src, ct);
+        byte[] patchedX64 = PeAuthenticodeStripper.StripAndPatchExportNameToBytes(rawX64, neutralX64Name);
+        byte[] patchedX86 = PeAuthenticodeStripper.StripAndPatchExportNameToBytes(rawX86, neutralX86Name);
+
+        var collector = new KernelTelemetryCollector(
+            sessionName: $"SandvisorStealthE2E_{Guid.NewGuid():N}",
+            enableEtwSession: false);
+        _disposables.Add(collector);
+        collector.SetTelemetryEnabled(true);
+
+        // Pass memoryCaptureDirectory: null (matching production GuestControlServer) to verify inline streaming!
+        var hookManager = new GuestApiHookManager(
+            collector,
+            logger: null,
+            hookStagingDirectory: stagingRoot,
+            localFallbackDirectory: null,
+            memoryCaptureDirectory: null);
+        _disposables.Add(hookManager);
+
+        StagedHookBinaryInfo stagedX64 = hookManager.StageHookBinary(
+            "x64",
+            patchedX64,
+            Convert.ToHexStringLower(SHA256.HashData(patchedX64)),
+            stagingDirectory: randomizedSubdir,
+            stagedFileName: neutralX64Name);
+        StagedHookBinaryInfo stagedX86 = hookManager.StageHookBinary(
+            "x86",
+            patchedX86,
+            Convert.ToHexStringLower(SHA256.HashData(patchedX86)),
+            stagingDirectory: randomizedSubdir,
+            stagedFileName: neutralX86Name);
+
+        Assert.Equal(Path.Combine(randomizedSubdir, neutralX64Name), stagedX64.StagedPath);
+        Assert.Equal(Path.Combine(randomizedSubdir, neutralX86Name), stagedX86.StagedPath);
+        Assert.Equal(neutralX64Name, hookManager.StagedX64FileName);
+        Assert.Equal(neutralX86Name, hookManager.StagedX86FileName);
+
+        hookManager.SetEnabled(true);
+
+        (string Arch, string TargetExe, string NeutralHookName)[] runs =
+        [
+            ("x64", targetX64Src, neutralX64Name),
+            ("x86", targetX86Src, neutralX86Name),
+        ];
+
+        foreach ((string arch, string targetExe, string neutralHookName) in runs)
+        {
+            string sandboxId = $"sbx-stealth-{arch}";
+            string sandboxName = $"Stealth Hardening ({arch})";
+            string dbPath = SandboxTelemetryDatabase.GetDatabasePath(workspace, sandboxId);
+            _tempDbPaths.Add(dbPath);
+            using var db = new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath, NullLogger.Instance);
+
+            long cursor = 0;
+            long? procRev = null;
+            DrainCollectorThroughWireProtocolIntoDb(collector, db, sandboxName, $"stealth-{arch}", ref cursor, ref procRev);
+            while (collector.TryDequeueMemoryArtifactChunk(out _))
+            {
+            }
+
+            string cmdLine = $"\"{targetExe}\" --stealth-probe {neutralHookName} --target-pid {Environment.ProcessId}";
+            StartupInfoW si = new() { Cb = (uint)Marshal.SizeOf<StartupInfoW>() };
+            bool created = CreateProcessW(
+                applicationName: targetExe,
+                commandLine: cmdLine,
+                processAttributes: nint.Zero,
+                threadAttributes: nint.Zero,
+                inheritHandles: false,
+                creationFlags: CreateSuspendedFlag | CreateNoWindowFlag,
+                environment: nint.Zero,
+                currentDirectory: workspace,
+                startupInfo: ref si,
+                out ProcessInformation pi);
+            Assert.True(created, $"[{arch}] CreateProcessW failed: {Marshal.GetLastPInvokeError()}");
+
+            using var procHandle = new SafeKernelHandle(pi.ProcessHandle, ownsHandle: true);
+            using var threadHandle = new SafeKernelHandle(pi.ThreadHandle, ownsHandle: true);
+            int targetPid = unchecked((int)pi.ProcessId);
+            collector.RegisterTrackedRootProcess(targetPid, targetExe, cmdLine);
+
+            bool resumed = false;
+            bool exited = false;
+            try
+            {
+                HookInjectionResult inj = hookManager.TryInjectSuspendedProcess(targetPid, pi.ProcessHandle, pi.ThreadHandle);
+                Assert.True(inj.Status == HookInjectionStatus.Injected, $"[{arch}] Injection failed: {inj.Status} ({inj.Reason})");
+
+                Assert.NotEqual(0xFFFF_FFFFu, ResumeThread(pi.ThreadHandle));
+                resumed = true;
+
+                DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(20);
+                while (DateTimeOffset.UtcNow < deadline)
+                {
+                    DrainCollectorThroughWireProtocolIntoDb(collector, db, sandboxName, $"stealth-{arch}", ref cursor, ref procRev);
+                    if (WaitForSingleObject(pi.ProcessHandle, 50u) == WaitObject0)
+                    {
+                        exited = true;
+                        break;
+                    }
+                }
+
+                Assert.True(exited, $"[{arch}] Stealth probe process did not exit within 20s.");
+                Assert.True(GetExitCodeProcess(pi.ProcessHandle, out uint exitCode));
+                // Exit code 0 proves: GetModuleHandleW found randomized DLL, 3x FreeLibrary stayed pinned,
+                // VirtualProtect(hook_mod, RWX) + VirtualProtectEx(PROCESS_VM_OPERATION, .text, PAGE_READONLY)
+                // failed with ERROR_ACCESS_DENIED, and NtUnmapViewOfSection + NtUnmapViewOfSectionEx(vmop)
+                // returned STATUS_ACCESS_DENIED.
+                Assert.Equal(0u, exitCode);
+            }
+            finally
+            {
+                if (!resumed || !exited)
+                {
+                    _ = TerminateProcess(pi.ProcessHandle, 1u);
+                }
+            }
+
+            DateTimeOffset drainDeadline = DateTimeOffset.UtcNow.AddSeconds(5);
+            while (hookManager.ActiveSessionCount > 0 && DateTimeOffset.UtcNow < drainDeadline)
+            {
+                DrainCollectorThroughWireProtocolIntoDb(collector, db, sandboxName, $"stealth-{arch}", ref cursor, ref procRev);
+                await Task.Delay(25, ct);
+            }
+
+            DrainCollectorThroughWireProtocolIntoDb(collector, db, sandboxName, $"stealth-{arch}", ref cursor, ref procRev);
+
+            HashSet<string> signals = ReadAllSignalCodesFromSqlite(dbPath);
+            Assert.Contains("HookTamperedOrUnhooked", signals);
+            Assert.Contains("AgentPipeOrPathProbed", signals);
+            Assert.Contains("AntiVmFirmware", signals);
+            Assert.Contains("AgentOpenProcessTamperAttempt", signals);
+
+            // Verify inline memory payload streaming queued at least one MZ chunk (zero guest-disk drop).
+            List<TelemetryMemoryArtifactChunk> inlineChunks = [];
+            while (collector.TryDequeueMemoryArtifactChunk(out TelemetryMemoryArtifactChunk? chunk) && chunk is not null)
+            {
+                inlineChunks.Add(chunk);
+            }
+
+            Assert.Contains(
+                inlineChunks,
+                c => c.ProcessId == targetPid
+                    && c.ChunkBytes.Length >= 2
+                    && c.ChunkBytes[0] == (byte)'M'
+                    && c.ChunkBytes[1] == (byte)'Z');
+        }
+    }
+
+    [Fact]
+    public void TelemetryCorrelatorReverseMonitorsVpnWinFspHyperVAndProtectedInfraPids()
+    {
+        using var collector = new KernelTelemetryCollector(
+            sessionName: $"SandvisorRevMon_{Guid.NewGuid():N}",
+            enableEtwSession: false);
+        collector.SetTelemetryEnabled(true);
+
+        const string agentDir = @"C:\ProgramData\Microsoft\Windows\DiagCore_112233";
+        const string vpnDir = @"C:\ProgramData\NetRuntime\NetMux_445566";
+        const string winFspDir = @"C:\Program Files (x86)\FsRuntime_778899";
+
+        collector.ConfigureReverseMonitoringIdentity(
+            serviceName: "SysDispBroker112233",
+            railTrackerPipeName: "nt.broker.1122334455",
+            agentDirectory: agentDir,
+            guestVpnDirectory: vpnDir,
+            winFspInstallDirectory: winFspDir);
+
+        const int attackerPid = 7777;
+        const int vpnPid = 8888;
+        collector.RegisterTrackedRootProcess(attackerPid, @"C:\Users\admin\probe.exe", "probe.exe");
+        collector.SetProtectedInfraPid(vpnPid);
+        Assert.True(collector.IsProtectedInfraPid(vpnPid));
+        Assert.Contains(vpnPid, collector.GetProtectedInfraPidsSnapshot());
+
+        long nowFt = DateTimeOffset.UtcNow.ToFileTime();
+        collector.InspectTierAFileProbe(attackerPid, 9001ul, $@"{vpnDir}\netmux445566.exe", nowFt);
+        collector.InspectTierAFileProbe(attackerPid, 9002ul, $@"{winFspDir}\bin\winfsp-x64.dll", nowFt);
+        collector.InspectTierARegistryProbe(
+            attackerPid,
+            9001ul,
+            @"\REGISTRY\MACHINE\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters",
+            ntStatus: 0u,
+            nowFt);
+        collector.InspectTierARegistryProbe(
+            attackerPid,
+            9001ul,
+            @"\REGISTRY\MACHINE\SOFTWARE\WinFsp",
+            ntStatus: 0u,
+            nowFt);
+        // Noisy PnP VMBUS enumeration MUST NOT trigger a Hyper-V registry signal.
+        collector.InspectTierARegistryProbe(
+            attackerPid,
+            9001ul,
+            @"\REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Enum\VMBUS\{00000000-0000-0000-0000-000000000000}",
+            ntStatus: 0u,
+            nowFt);
+
+        GuestTelemetryBatch batch = collector.DrainOrGetSince(0, "revmon-test", null);
+        Assert.NotNull(batch.SecuritySignals);
+        HashSet<string> codes = batch.SecuritySignals.Select(s => s.SignalCode).ToHashSet(StringComparer.Ordinal);
+        Assert.Contains("AgentPipeOrPathProbed", codes);
+        Assert.Contains(
+            batch.SecuritySignals,
+            s => s.SignalCode == "AgentPipeOrPathProbed"
+                && s.Detail is not null
+                && s.Detail.Contains("netmux445566.exe", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(
+            batch.SecuritySignals,
+            s => s.SignalCode == "AgentPipeOrPathProbed"
+                && s.Detail is not null
+                && s.Detail.Contains("winfsp-x64.dll", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains("HyperVGuestParametersProbed", codes);
+        Assert.Contains("WinFspRegistryProbed", codes);
+        Assert.DoesNotContain(
+            batch.SecuritySignals,
+            s => s.Detail is not null && s.Detail.Contains("VMBUS", StringComparison.OrdinalIgnoreCase));
+
+        collector.ClearProtectedInfraPid(vpnPid);
+        Assert.False(collector.IsProtectedInfraPid(vpnPid));
+    }
+
+    private static (string ExportName, uint NumberOfFunctions, uint NumberOfNames, uint CheckSum, int CheckSumOffset, bool IsPe32Plus)
+        InspectPeExportAndHeader(byte[] peBytes)
+    {
+        int peOffset = BinaryPrimitives.ReadInt32LittleEndian(peBytes.AsSpan(0x3C, 4));
+        int coffOffset = peOffset + 4;
+        ushort numSections = BinaryPrimitives.ReadUInt16LittleEndian(peBytes.AsSpan(coffOffset + 2, 2));
+        ushort optSize = BinaryPrimitives.ReadUInt16LittleEndian(peBytes.AsSpan(coffOffset + 16, 2));
+        int optOffset = coffOffset + 20;
+        ushort optMagic = BinaryPrimitives.ReadUInt16LittleEndian(peBytes.AsSpan(optOffset, 2));
+        bool isPe32Plus = optMagic == 0x020B;
+        int checkSumOffset = optOffset + 64;
+        uint checkSum = BinaryPrimitives.ReadUInt32LittleEndian(peBytes.AsSpan(checkSumOffset, 4));
+        int dataDirOffset = optOffset + (isPe32Plus ? 112 : 96);
+        uint exportRva = BinaryPrimitives.ReadUInt32LittleEndian(peBytes.AsSpan(dataDirOffset, 4));
+        int sectionTableOffset = optOffset + optSize;
+
+        int RvaToOffset(uint rva)
+        {
+            for (int i = 0; i < numSections; i++)
+            {
+                int sec = sectionTableOffset + (i * 40);
+                uint va = BinaryPrimitives.ReadUInt32LittleEndian(peBytes.AsSpan(sec + 12, 4));
+                uint rawSize = BinaryPrimitives.ReadUInt32LittleEndian(peBytes.AsSpan(sec + 16, 4));
+                uint rawPtr = BinaryPrimitives.ReadUInt32LittleEndian(peBytes.AsSpan(sec + 20, 4));
+                if (rva >= va && rva < va + rawSize)
+                {
+                    return checked((int)(rawPtr + (rva - va)));
+                }
+            }
+
+            throw new InvalidDataException($"RVA 0x{rva:X} not found in PE sections.");
+        }
+
+        int expOff = RvaToOffset(exportRva);
+        uint nameRva = BinaryPrimitives.ReadUInt32LittleEndian(peBytes.AsSpan(expOff + 12, 4));
+        uint numFuncs = BinaryPrimitives.ReadUInt32LittleEndian(peBytes.AsSpan(expOff + 20, 4));
+        uint numNames = BinaryPrimitives.ReadUInt32LittleEndian(peBytes.AsSpan(expOff + 24, 4));
+        int nameOff = RvaToOffset(nameRva);
+        int nulIdx = Array.IndexOf(peBytes, (byte)0, nameOff);
+        string exportName = Encoding.ASCII.GetString(peBytes, nameOff, nulIdx - nameOff);
+        return (exportName, numFuncs, numNames, checkSum, checkSumOffset, isPe32Plus);
+    }
+
+    private static byte[] AppendSyntheticAuthenticodeTable(byte[] rawPe, bool isPe32Plus)
+    {
+        const int FakeCertSize = 64;
+        byte[] signed = new byte[rawPe.Length + FakeCertSize];
+        Buffer.BlockCopy(rawPe, 0, signed, 0, rawPe.Length);
+
+        int peOffset = BinaryPrimitives.ReadInt32LittleEndian(signed.AsSpan(0x3C, 4));
+        int optOffset = peOffset + 24;
+        int secDirOffset = optOffset + (isPe32Plus ? 112 : 96) + (4 * 8);
+        BinaryPrimitives.WriteUInt32LittleEndian(signed.AsSpan(secDirOffset, 4), (uint)rawPe.Length);
+        BinaryPrimitives.WriteUInt32LittleEndian(signed.AsSpan(secDirOffset + 4, 4), FakeCertSize);
+        BinaryPrimitives.WriteUInt32LittleEndian(signed.AsSpan(rawPe.Length, 4), FakeCertSize);
+        BinaryPrimitives.WriteUInt16LittleEndian(signed.AsSpan(rawPe.Length + 4, 2), 0x0200);
+        BinaryPrimitives.WriteUInt16LittleEndian(signed.AsSpan(rawPe.Length + 6, 2), 0x0002);
+        return signed;
+    }
 }

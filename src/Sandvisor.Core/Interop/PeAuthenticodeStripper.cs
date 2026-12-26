@@ -1,11 +1,13 @@
 using System.Buffers.Binary;
+using System.Text;
 
 namespace Sandvisor.Core.Interop;
 
 /// <summary>
 /// Pure-managed, thread-safe, Native AOT-compatible PE32/PE32+ Authenticode signature stripper.
 /// Strips the appended <c>WIN_CERTIFICATE</c> table in memory, zeroes <c>DataDirectory[4]</c>,
-/// and recomputes the standard PE header checksum without writing any unsigned temporary file to the host disk.
+/// optionally patches <c>IMAGE_EXPORT_DIRECTORY.Name</c> in place, and recomputes the standard PE
+/// header checksum without writing any unsigned temporary file to the host disk.
 /// </summary>
 public static class PeAuthenticodeStripper
 {
@@ -18,6 +20,8 @@ public static class PeAuthenticodeStripper
     private const int DosPeHeaderPointerOffset = 0x3C;
     private const int CoffHeaderSize = 20;
     private const int SectionHeaderSize = 40;
+    private const int ExportDirectorySize = 40;
+    private const int ExportDirectoryNameRvaOffset = 12;
     private const int CheckSumOffsetInOptionalHeader = 64;
     private const int SizeOfHeadersOffsetInOptionalHeader = 60;
     private const int Pe32NumberOfRvaAndSizesOffset = 92;
@@ -29,23 +33,47 @@ public static class PeAuthenticodeStripper
 
     public static byte[] StripToBytes(ReadOnlySpan<byte> peBytes)
     {
+        return StripAndPatchExportNameToBytes(peBytes, replacementExportName: null);
+    }
+
+    public static byte[] StripAndPatchExportNameToBytes(
+        ReadOnlySpan<byte> peBytes,
+        string? replacementExportName)
+    {
         PeSecurityLayout layout = ParseAndValidateLayout(peBytes);
-        if (layout.CertificateOffset == 0 && layout.CertificateSize == 0)
+        bool hasSignature = layout.CertificateOffset != 0 || layout.CertificateSize != 0;
+
+        byte[] stripped;
+        if (hasSignature)
         {
-            return peBytes.ToArray();
+            int strippedLength = checked((int)layout.CertificateOffset);
+            stripped = new byte[strippedLength];
+            peBytes[..strippedLength].CopyTo(stripped);
+
+            // Zero IMAGE_DIRECTORY_ENTRY_SECURITY (VirtualAddress/file-offset + Size = 8 bytes).
+            stripped.AsSpan(layout.SecurityDirectoryEntryOffset, DataDirectoryEntrySize).Clear();
+        }
+        else
+        {
+            stripped = peBytes.ToArray();
         }
 
-        int strippedLength = checked((int)layout.CertificateOffset);
-        byte[] stripped = new byte[strippedLength];
-        peBytes[..strippedLength].CopyTo(stripped);
+        bool patchedExportName = false;
+        if (!string.IsNullOrWhiteSpace(replacementExportName))
+        {
+            PatchExportDirectoryNameInPlace(stripped, layout, replacementExportName);
+            patchedExportName = true;
+        }
 
-        // Zero IMAGE_DIRECTORY_ENTRY_SECURITY (VirtualAddress/file-offset + Size = 8 bytes).
-        stripped.AsSpan(layout.SecurityDirectoryEntryOffset, DataDirectoryEntrySize).Clear();
-
-        // Zero OptionalHeader.CheckSum before recomputing the standard 16-bit folded PE checksum.
-        stripped.AsSpan(layout.CheckSumFieldOffset, sizeof(uint)).Clear();
-        uint newCheckSum = ComputePeCheckSum(stripped, layout.CheckSumFieldOffset);
-        BinaryPrimitives.WriteUInt32LittleEndian(stripped.AsSpan(layout.CheckSumFieldOffset, sizeof(uint)), newCheckSum);
+        if (hasSignature || patchedExportName)
+        {
+            // Zero OptionalHeader.CheckSum before recomputing the standard 16-bit folded PE checksum.
+            stripped.AsSpan(layout.CheckSumFieldOffset, sizeof(uint)).Clear();
+            uint newCheckSum = ComputePeCheckSum(stripped, layout.CheckSumFieldOffset);
+            BinaryPrimitives.WriteUInt32LittleEndian(
+                stripped.AsSpan(layout.CheckSumFieldOffset, sizeof(uint)),
+                newCheckSum);
+        }
 
         return stripped;
     }
@@ -130,9 +158,174 @@ public static class PeAuthenticodeStripper
 
     private readonly record struct PeSecurityLayout(
         int CheckSumFieldOffset,
+        int ExportDirectoryEntryOffset,
         int SecurityDirectoryEntryOffset,
+        int SectionTableOffset,
+        ushort NumberOfSections,
         uint CertificateOffset,
         uint CertificateSize);
+
+    private static void PatchExportDirectoryNameInPlace(
+        byte[] image,
+        PeSecurityLayout layout,
+        string replacementExportName)
+    {
+        if (!IsValidReplacementExportName(replacementExportName))
+        {
+            throw new ArgumentException(
+                $"Replacement export name '{replacementExportName}' must be a single-segment ASCII DLL filename ending with '.dll'.",
+                nameof(replacementExportName));
+        }
+
+        uint exportRva = BinaryPrimitives.ReadUInt32LittleEndian(
+            image.AsSpan(layout.ExportDirectoryEntryOffset, 4));
+        uint exportSize = BinaryPrimitives.ReadUInt32LittleEndian(
+            image.AsSpan(layout.ExportDirectoryEntryOffset + 4, 4));
+        if (exportRva == 0 || exportSize < ExportDirectorySize)
+        {
+            throw new InvalidDataException(
+                "PE image does not expose a valid IMAGE_DIRECTORY_ENTRY_EXPORT table.");
+        }
+
+        if (!TryRvaToFileOffset(
+                image,
+                layout.SectionTableOffset,
+                layout.NumberOfSections,
+                exportRva,
+                ExportDirectorySize,
+                out int exportDirOffset,
+                out _))
+        {
+            throw new InvalidDataException(
+                $"PE export directory RVA (0x{exportRva:X}) could not be mapped to a valid section.");
+        }
+
+        uint nameRva = BinaryPrimitives.ReadUInt32LittleEndian(
+            image.AsSpan(exportDirOffset + ExportDirectoryNameRvaOffset, 4));
+        if (nameRva == 0)
+        {
+            throw new InvalidDataException("PE export directory Name RVA is zero.");
+        }
+
+        if (!TryRvaToFileOffset(
+                image,
+                layout.SectionTableOffset,
+                layout.NumberOfSections,
+                nameRva,
+                minLength: 1,
+                out int nameOffset,
+                out int nameSectionEnd))
+        {
+            throw new InvalidDataException(
+                $"PE export directory Name RVA (0x{nameRva:X}) could not be mapped to a valid section.");
+        }
+
+        ReadOnlySpan<byte> nameSlice = image.AsSpan(nameOffset, nameSectionEnd - nameOffset);
+        int existingLen = nameSlice.IndexOf((byte)0);
+        if (existingLen < 0)
+        {
+            throw new InvalidDataException(
+                "PE export directory Name string is not NUL-terminated within its section.");
+        }
+
+        byte[] replacementBytes = Encoding.ASCII.GetBytes(replacementExportName);
+        if (replacementBytes.Length > existingLen)
+        {
+            throw new ArgumentException(
+                $"Replacement export name '{replacementExportName}' ({replacementBytes.Length} bytes) exceeds existing export name length ({existingLen} bytes).",
+                nameof(replacementExportName));
+        }
+
+        replacementBytes.CopyTo(image.AsSpan(nameOffset, replacementBytes.Length));
+        if (replacementBytes.Length < existingLen)
+        {
+            image.AsSpan(nameOffset + replacementBytes.Length, existingLen - replacementBytes.Length).Clear();
+        }
+    }
+
+    private static bool IsValidReplacementExportName(string value)
+    {
+        if (value.Length <= 4
+            || value[0] == '.'
+            || value.Contains("..", StringComparison.Ordinal)
+            || !value.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        for (int i = 0; i < value.Length; i++)
+        {
+            char c = value[i];
+            if (!char.IsAsciiLetterOrDigit(c) && c is not ('_' or '.' or '-'))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool TryRvaToFileOffset(
+        ReadOnlySpan<byte> image,
+        int sectionTableOffset,
+        ushort numberOfSections,
+        uint rva,
+        int minLength,
+        out int fileOffset,
+        out int sectionRawEnd)
+    {
+        long endOfSectionTable = (long)sectionTableOffset + ((long)numberOfSections * SectionHeaderSize);
+        if (endOfSectionTable > image.Length)
+        {
+            throw new InvalidDataException("PE section table exceeds image bounds.");
+        }
+
+        for (int i = 0; i < numberOfSections; i++)
+        {
+            int secOffset = sectionTableOffset + (i * SectionHeaderSize);
+            uint virtualSize = BinaryPrimitives.ReadUInt32LittleEndian(image.Slice(secOffset + 8, 4));
+            uint virtualAddress = BinaryPrimitives.ReadUInt32LittleEndian(image.Slice(secOffset + 12, 4));
+            uint sizeOfRawData = BinaryPrimitives.ReadUInt32LittleEndian(image.Slice(secOffset + 16, 4));
+            uint pointerToRawData = BinaryPrimitives.ReadUInt32LittleEndian(image.Slice(secOffset + 20, 4));
+
+            if (pointerToRawData == 0 || sizeOfRawData == 0 || rva < virtualAddress)
+            {
+                continue;
+            }
+
+            long mappedSectionSize = virtualSize > 0
+                ? Math.Min((long)sizeOfRawData, (long)virtualSize)
+                : sizeOfRawData;
+            long delta = (long)rva - virtualAddress;
+            if (delta >= mappedSectionSize)
+            {
+                continue;
+            }
+
+            long rawStart = pointerToRawData;
+            long rawEnd = rawStart + sizeOfRawData;
+            if (rawEnd > image.Length)
+            {
+                throw new InvalidDataException("PE section raw data exceeds image bounds.");
+            }
+
+            long mappedEnd = rawStart + mappedSectionSize;
+            long mappedOffset = rawStart + delta;
+            if (mappedOffset + minLength > mappedEnd)
+            {
+                throw new InvalidDataException(
+                    $"PE RVA (0x{rva:X}) span ({minLength} bytes) exceeds section raw data bounds.");
+            }
+
+            fileOffset = checked((int)mappedOffset);
+            sectionRawEnd = checked((int)mappedEnd);
+            return true;
+        }
+
+        fileOffset = 0;
+        sectionRawEnd = 0;
+        return false;
+    }
 
     private static PeSecurityLayout ParseAndValidateLayout(ReadOnlySpan<byte> peBytes)
     {
@@ -203,16 +396,24 @@ public static class PeAuthenticodeStripper
         }
 
         int checkSumFieldOffset = optionalHeaderOffset + CheckSumOffsetInOptionalHeader;
-        int securityDirEntryOffset = optionalHeaderOffset
-            + dataDirectoryRelOffset
+        int exportDirEntryOffset = optionalHeaderOffset + dataDirectoryRelOffset;
+        int securityDirEntryOffset = exportDirEntryOffset
             + (SecurityDirectoryIndex * DataDirectoryEntrySize);
+        int sectionTableOffset = optionalHeaderOffset + sizeOfOptionalHeader;
 
         uint certOffset = BinaryPrimitives.ReadUInt32LittleEndian(peBytes.Slice(securityDirEntryOffset, 4));
         uint certSize = BinaryPrimitives.ReadUInt32LittleEndian(peBytes.Slice(securityDirEntryOffset + 4, 4));
 
         if (certOffset == 0 && certSize == 0)
         {
-            return new PeSecurityLayout(checkSumFieldOffset, securityDirEntryOffset, 0, 0);
+            return new PeSecurityLayout(
+                checkSumFieldOffset,
+                exportDirEntryOffset,
+                securityDirEntryOffset,
+                sectionTableOffset,
+                numberOfSections,
+                0,
+                0);
         }
 
         if (certOffset == 0 || certSize == 0)
@@ -220,8 +421,7 @@ public static class PeAuthenticodeStripper
             throw new InvalidDataException("PE IMAGE_DIRECTORY_ENTRY_SECURITY has a malformed offset or size.");
         }
 
-        long sectionTableOffset = (long)optionalHeaderOffset + sizeOfOptionalHeader;
-        long endOfSectionTable = sectionTableOffset + ((long)numberOfSections * SectionHeaderSize);
+        long endOfSectionTable = (long)sectionTableOffset + ((long)numberOfSections * SectionHeaderSize);
         if (endOfSectionTable > peBytes.Length)
         {
             throw new InvalidDataException("PE section table exceeds image bounds.");
@@ -233,7 +433,7 @@ public static class PeAuthenticodeStripper
 
         for (int i = 0; i < numberOfSections; i++)
         {
-            int secOffset = (int)(sectionTableOffset + ((long)i * SectionHeaderSize));
+            int secOffset = sectionTableOffset + (i * SectionHeaderSize);
             uint sizeOfRawData = BinaryPrimitives.ReadUInt32LittleEndian(peBytes.Slice(secOffset + 16, 4));
             uint pointerToRawData = BinaryPrimitives.ReadUInt32LittleEndian(peBytes.Slice(secOffset + 20, 4));
             if (sizeOfRawData > 0)
@@ -258,7 +458,14 @@ public static class PeAuthenticodeStripper
                 $"PE certificate table (offset={certOffset}, size={certSize}) does not terminate at image EOF ({peBytes.Length}).");
         }
 
-        return new PeSecurityLayout(checkSumFieldOffset, securityDirEntryOffset, certOffset, certSize);
+        return new PeSecurityLayout(
+            checkSumFieldOffset,
+            exportDirEntryOffset,
+            securityDirEntryOffset,
+            sectionTableOffset,
+            numberOfSections,
+            certOffset,
+            certSize);
     }
 
     private static byte[] ReadAllBytesShared(string filePath)

@@ -19,6 +19,7 @@
 #include <windows.h>
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <winternl.h>
 
@@ -34,6 +35,22 @@ typedef NTSTATUS(NTAPI* TargetNtOpenSectionFn)(PHANDLE section_handle, ACCESS_MA
                                                POBJECT_ATTRIBUTES object_attributes);
 
 typedef NTSTATUS(NTAPI* TargetNtCloseFn)(HANDLE handle);
+
+typedef NTSTATUS(NTAPI* TargetNtUnmapViewOfSectionFn)(HANDLE process_handle, PVOID base_address);
+
+typedef NTSTATUS(NTAPI* TargetNtUnmapViewOfSectionExFn)(HANDLE process_handle, PVOID base_address,
+                                                        ULONG flags);
+
+typedef NTSTATUS(NTAPI* TargetNtQuerySystemInformationFn)(ULONG info_class, PVOID info,
+                                                          ULONG length, PULONG ret_len);
+
+typedef struct TargetSystemFirmwareTableInfo {
+  ULONG provider_signature;
+  ULONG action;
+  ULONG table_id;
+  ULONG table_buffer_length;
+  uint8_t table_buffer[4];
+} TargetSystemFirmwareTableInfo;
 
 typedef int(WINAPI* TargetGetSystemMetricsFn)(int index);
 
@@ -445,19 +462,148 @@ static bool LaunchAndWaitGrandchild(void) {
   return (wait_res == WAIT_OBJECT_0 && exit_code == 0u);
 }
 
+static int RunStealthProbeMode(const wchar_t* hook_dll_name, DWORD target_pid) {
+  if (hook_dll_name == NULL || hook_dll_name[0] == L'\0') {
+    return 10;
+  }
+
+  // 1. Probe randomized hook DLL basename via GetModuleHandleW (triggers AgentPipeOrPathProbed).
+  HMODULE hook_mod = GetModuleHandleW(hook_dll_name);
+  if (hook_mod == NULL) {
+    printf("[TARGET-STEALTH] hook module '%ls' not loaded\n", hook_dll_name);
+    fflush(stdout);
+    return 11;
+  }
+
+  // 2. Verify LdrAddRefDll(LDR_ADDREF_DLL_PIN): repeated FreeLibrary must NOT unload hook DLL.
+  for (int i = 0; i < 3; ++i) {
+    (void)FreeLibrary(hook_mod);
+  }
+  if (GetModuleHandleW(hook_dll_name) != hook_mod) {
+    printf("[TARGET-STEALTH] hook module was unloaded by FreeLibrary!\n");
+    fflush(stdout);
+    return 12;
+  }
+
+  // 3. Verify HookNtProtectVirtualMemory self-defense blocks RWX AND PAGE_READONLY tampering on
+  //    self image, including via a PROCESS_VM_OPERATION-only real self-handle (no query rights).
+  DWORD old_prot = 0u;
+  SetLastError(0u);
+  const BOOL prot_ok = VirtualProtect(hook_mod, 4096u, PAGE_EXECUTE_READWRITE, &old_prot);
+  const DWORD prot_err = GetLastError();
+  if (prot_ok || prot_err != ERROR_ACCESS_DENIED) {
+    printf("[TARGET-STEALTH] VirtualProtect(hook_mod) unexpected ok=%d err=%lu\n", (int)prot_ok,
+           (unsigned long)prot_err);
+    fflush(stdout);
+    return 13;
+  }
+
+  HANDLE self_vmop = OpenProcess(PROCESS_VM_OPERATION, FALSE, GetCurrentProcessId());
+  if (self_vmop == NULL) {
+    printf("[TARGET-STEALTH] OpenProcess(PROCESS_VM_OPERATION, self) failed err=%lu\n",
+           (unsigned long)GetLastError());
+    fflush(stdout);
+    return 17;
+  }
+
+  SetLastError(0u);
+  const BOOL ro_prot_ok =
+      VirtualProtectEx(self_vmop, (uint8_t*)hook_mod + 0x1000u, 4096u, PAGE_READONLY, &old_prot);
+  const DWORD ro_prot_err = GetLastError();
+  if (ro_prot_ok || ro_prot_err != ERROR_ACCESS_DENIED) {
+    CloseHandle(self_vmop);
+    printf("[TARGET-STEALTH] VirtualProtectEx(vmop, .text, RO) unexpected ok=%d err=%lu\n",
+           (int)ro_prot_ok, (unsigned long)ro_prot_err);
+    fflush(stdout);
+    return 18;
+  }
+
+  // 4. Verify HookNtUnmapViewOfSection & HookNtUnmapViewOfSectionEx block self unmapping.
+  HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  if (ntdll == NULL) {
+    CloseHandle(self_vmop);
+    return 14;
+  }
+  TargetNtUnmapViewOfSectionFn fn_unmap =
+      (TargetNtUnmapViewOfSectionFn)(void*)GetProcAddress(ntdll, "NtUnmapViewOfSection");
+  if (fn_unmap == NULL) {
+    CloseHandle(self_vmop);
+    return 15;
+  }
+  const NTSTATUS unmap_status = fn_unmap(GetCurrentProcess(), hook_mod);
+  if (unmap_status != (NTSTATUS)0xC0000022L /* STATUS_ACCESS_DENIED */) {
+    CloseHandle(self_vmop);
+    printf("[TARGET-STEALTH] NtUnmapViewOfSection(hook_mod) returned 0x%08lX\n",
+           (unsigned long)unmap_status);
+    fflush(stdout);
+    return 16;
+  }
+
+  TargetNtUnmapViewOfSectionExFn fn_unmap_ex =
+      (TargetNtUnmapViewOfSectionExFn)(void*)GetProcAddress(ntdll, "NtUnmapViewOfSectionEx");
+  if (fn_unmap_ex != NULL) {
+    const NTSTATUS unmap_ex_status = fn_unmap_ex(self_vmop, hook_mod, 0u);
+    if (unmap_ex_status != (NTSTATUS)0xC0000022L /* STATUS_ACCESS_DENIED */) {
+      CloseHandle(self_vmop);
+      printf("[TARGET-STEALTH] NtUnmapViewOfSectionEx(vmop, hook_mod) returned 0x%08lX\n",
+             (unsigned long)unmap_ex_status);
+      fflush(stdout);
+      return 19;
+    }
+  }
+  CloseHandle(self_vmop);
+
+  // 5. Verify direct NtQuerySystemInformation(76, 'RSMB') anti-VM detection.
+  TargetNtQuerySystemInformationFn fn_qsi =
+      (TargetNtQuerySystemInformationFn)(void*)GetProcAddress(ntdll, "NtQuerySystemInformation");
+  if (fn_qsi != NULL) {
+    TargetSystemFirmwareTableInfo fw = {0};
+    fw.provider_signature = 0x52534D42u;  // 'RSMB'
+    fw.action = 0u;
+    ULONG ret_len = 0u;
+    (void)fn_qsi(76u, &fw, (ULONG)sizeof(fw), &ret_len);
+  }
+
+  // 6. Verify OpenProcess targeting protected GuestAgent/infrastructure PID triggers tamper signal.
+  if (target_pid > 4u) {
+    HANDLE hp = OpenProcess(PROCESS_VM_WRITE, FALSE, target_pid);
+    if (hp != NULL) {
+      CloseHandle(hp);
+    }
+  }
+
+  // 7. Exercise private RW -> RX MZ unpack to verify inline memory capture streaming
+  //    (zero guest-disk drop).
+  ExercisePrivateRwToRxExtraction();
+
+  printf("[TARGET-STEALTH pid=%lu arch=%u] ALL_STEALTH_PROBES_OK\n",
+         (unsigned long)GetCurrentProcessId(), (unsigned)(sizeof(void*) * 8u));
+  fflush(stdout);
+  return 0;
+}
+
 int wmain(int argc, wchar_t* argv[]) {
   bool is_grandchild = false;
   bool quick_mode = false;
+  const wchar_t* stealth_hook_dll = NULL;
+  DWORD stealth_target_pid = 0u;
   for (int i = 1; i < argc; ++i) {
     if (wcscmp(argv[i], L"--grandchild") == 0) {
       is_grandchild = true;
     } else if (wcscmp(argv[i], L"--quick") == 0) {
       quick_mode = true;
+    } else if (wcscmp(argv[i], L"--stealth-probe") == 0 && (i + 1) < argc) {
+      stealth_hook_dll = argv[++i];
+    } else if (wcscmp(argv[i], L"--target-pid") == 0 && (i + 1) < argc) {
+      stealth_target_pid = (DWORD)wcstoul(argv[++i], NULL, 10);
     }
   }
 
   if (is_grandchild) {
     return RunGrandchildMode();
+  }
+  if (stealth_hook_dll != NULL) {
+    return RunStealthProbeMode(stealth_hook_dll, stealth_target_pid);
   }
 
   PROCESS_MITIGATION_CONTROL_FLOW_GUARD_POLICY cfg_pol = {0};

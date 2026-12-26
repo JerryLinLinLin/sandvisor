@@ -1,0 +1,3 @@
+LIBRARY msdisp_runtime_core.dll
+EXPORTS
+  SvHookInit @1 NONAME

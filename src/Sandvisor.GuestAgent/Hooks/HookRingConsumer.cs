@@ -37,6 +37,19 @@ internal sealed unsafe class HookRingConsumer : IDisposable
     private const uint StatusAccessViolation = 0xC0000005u;
     private const uint StatusStackBufferOverrun = 0xC0000409u;
     private const uint StatusHeapCorruption = 0xC0000374u;
+    private const uint StatusAccessDenied = 0xC0000022u;
+
+    private const uint HookOpenProcessDangerousAccessMask =
+        0x0001u // PROCESS_TERMINATE
+        | 0x0002u // PROCESS_CREATE_THREAD
+        | 0x0008u // PROCESS_VM_OPERATION
+        | 0x0010u // PROCESS_VM_READ
+        | 0x0020u // PROCESS_VM_WRITE
+        | 0x0040u // PROCESS_DUP_HANDLE
+        | 0x0800u // PROCESS_SUSPEND_RESUME
+        | 0x00010000u // DELETE
+        | 0x00040000u // WRITE_DAC
+        | 0x00080000u; // WRITE_OWNER
 
     private static readonly TimeSpan s_circuitBreakerWindow = TimeSpan.FromSeconds(10);
     private static readonly long s_fastDrainCooldownTicks = Stopwatch.Frequency * 2L;
@@ -46,7 +59,10 @@ internal sealed unsafe class HookRingConsumer : IDisposable
     private readonly Func<bool> _canInjectNewProcesses;
     private readonly Action<string> _onCircuitBreakerTripped;
     private readonly Action? _onSnapshotRequestPending;
-    private readonly string _memoryCaptureDirectory;
+    private readonly Action<CapturedMemoryArtifact>? _onInlineMemoryArtifactCaptured;
+    private readonly Func<(string? StagingDir, string? X64Name, string? X86Name)>? _getHookArtifactNames;
+    private readonly Func<IReadOnlyCollection<int>>? _getProtectedInfraPids;
+    private readonly string? _memoryCaptureDirectory;
     private readonly ILogger? _logger;
 
     private readonly Lock _sessionsLock = new();
@@ -72,7 +88,10 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         Action<string> onCircuitBreakerTripped,
         string? memoryCaptureDirectory = null,
         ILogger? logger = null,
-        Action? onSnapshotRequestPending = null)
+        Action? onSnapshotRequestPending = null,
+        Action<CapturedMemoryArtifact>? onInlineMemoryArtifactCaptured = null,
+        Func<(string? StagingDir, string? X64Name, string? X86Name)>? getHookArtifactNames = null,
+        Func<IReadOnlyCollection<int>>? getProtectedInfraPids = null)
     {
         ArgumentNullException.ThrowIfNull(telemetryCollector);
         ArgumentNullException.ThrowIfNull(injector);
@@ -84,8 +103,11 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         _canInjectNewProcesses = canInjectNewProcesses;
         _onCircuitBreakerTripped = onCircuitBreakerTripped;
         _onSnapshotRequestPending = onSnapshotRequestPending;
+        _onInlineMemoryArtifactCaptured = onInlineMemoryArtifactCaptured;
+        _getHookArtifactNames = getHookArtifactNames;
+        _getProtectedInfraPids = getProtectedInfraPids;
         _memoryCaptureDirectory = string.IsNullOrWhiteSpace(memoryCaptureDirectory)
-            ? Path.Combine(Path.GetTempPath(), "sv_mempayloads")
+            ? null
             : Path.GetFullPath(memoryCaptureDirectory.Trim());
         _logger = logger;
     }
@@ -672,7 +694,317 @@ internal sealed unsafe class HookRingConsumer : IDisposable
             Detail: detail,
             Source: TelemetrySource.UserApiHook));
 
+        if (rec.CallerTrustTier >= (uint)SvCallerTrustTier.App
+            && rec.ApiId != (uint)SvApiId.HookInitialized
+            && rec.ApiId != (uint)SvApiId.HookDegraded)
+        {
+            InspectPostInitApiEventForReverseMonitoring(
+                session,
+                rec,
+                apiName,
+                argsSummary,
+                processName,
+                processStartKey,
+                timestamp);
+        }
+
         return true;
+    }
+
+    private void InspectPostInitApiEventForReverseMonitoring(
+        HookedProcessSession session,
+        in SvApiEventRecord rec,
+        string apiName,
+        string? argsSummary,
+        string? processName,
+        ulong processStartKey,
+        DateTimeOffset timestamp)
+    {
+        // 1. Detect post-init probes targeting the randomized hook staging directory or DLL names.
+        if (IsHookArtifactProbeApi(rec.ApiId, apiName)
+            && !string.IsNullOrWhiteSpace(argsSummary)
+            && _getHookArtifactNames is not null)
+        {
+            (string? stagingDir, string? x64Name, string? x86Name) = _getHookArtifactNames();
+            if (TryMatchHookArtifactProbe(argsSummary, stagingDir, x64Name, x86Name, out string? matchedArtifact))
+            {
+                _telemetryCollector.RecordSecuritySignal(
+                    new TelemetrySecuritySignal(
+                        Sequence: 0,
+                        TimestampUtc: timestamp,
+                        SignalCode: "AgentPipeOrPathProbed",
+                        Category: "AgentTamper",
+                        Severity: TelemetrySignalSeverity.High,
+                        TrustLevel: TelemetryTrustLevel.GuestReported,
+                        Score: 85,
+                        Summary: "Hooked process probed randomized API hook staging directory or binary.",
+                        Detail: string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"Api={apiName}, Matched={matchedArtifact}, Args={TruncateText(argsSummary, 384)}"),
+                        ProcessName: processName,
+                        ProcessId: session.Pid,
+                        ProcessStartKey: processStartKey,
+                        Source: TelemetrySource.UserApiHook),
+                    isUrgent: true);
+                return;
+            }
+        }
+
+        // 2. Detect OpenProcess / TerminateProcess tamper attempts targeting GuestAgent or protected VPN tunnel PIDs.
+        bool isOpenProcess = rec.ApiId == (uint)SvApiId.NtOpenProcess
+            || string.Equals(apiName, "OpenProcess", StringComparison.OrdinalIgnoreCase);
+        bool isTerminateProcess = rec.ApiId == (uint)SvApiId.NtTerminateProcess
+            || string.Equals(apiName, "TerminateProcess", StringComparison.OrdinalIgnoreCase);
+        if (!isOpenProcess && !isTerminateProcess)
+        {
+            return;
+        }
+
+        int targetPid = unchecked((int)(rec.AuxValue >> 32));
+        uint desiredAccess = unchecked((uint)(rec.AuxValue & 0xFFFFFFFFul));
+        if (targetPid <= 0 && !string.IsNullOrWhiteSpace(argsSummary))
+        {
+            _ = TryExtractPidFromArgsSummary(argsSummary, out targetPid);
+        }
+
+        if (targetPid <= 4 || targetPid == session.Pid || !IsProtectedInfraTargetPid(targetPid))
+        {
+            return;
+        }
+
+        if (isTerminateProcess)
+        {
+            _telemetryCollector.RecordSecuritySignal(
+                new TelemetrySecuritySignal(
+                    Sequence: 0,
+                    TimestampUtc: timestamp,
+                    SignalCode: "AgentTerminateProcessAttempt",
+                    Category: "AgentTamper",
+                    Severity: TelemetrySignalSeverity.Critical,
+                    TrustLevel: TelemetryTrustLevel.GuestReported,
+                    Score: 95,
+                    Summary: targetPid == Environment.ProcessId
+                        ? "Hooked process attempted TerminateProcess against GuestAgent."
+                        : "Hooked process attempted TerminateProcess against protected guest infrastructure process.",
+                    Detail: string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Api={apiName}, TargetPid={targetPid}, ReturnStatus=0x{unchecked((uint)rec.NtStatusOrRet):X8}"),
+                    ProcessName: processName,
+                    ProcessId: session.Pid,
+                    ProcessStartKey: processStartKey,
+                    Source: TelemetrySource.UserApiHook),
+                isUrgent: true);
+            return;
+        }
+
+        bool isAccessDenied = unchecked((uint)rec.NtStatusOrRet) == StatusAccessDenied;
+        bool hasDangerousAccess = (desiredAccess & HookOpenProcessDangerousAccessMask) != 0u
+            || (desiredAccess == 0u && !string.IsNullOrWhiteSpace(argsSummary) && HasDangerousProcessAccessText(argsSummary));
+        if (!hasDangerousAccess && !isAccessDenied)
+        {
+            return;
+        }
+
+        _telemetryCollector.RecordSecuritySignal(
+            new TelemetrySecuritySignal(
+                Sequence: 0,
+                TimestampUtc: timestamp,
+                SignalCode: "AgentOpenProcessTamperAttempt",
+                Category: "AgentTamper",
+                Severity: TelemetrySignalSeverity.Critical,
+                TrustLevel: TelemetryTrustLevel.GuestReported,
+                Score: 95,
+                Summary: targetPid == Environment.ProcessId
+                    ? "Hooked process requested invasive OpenProcess access to GuestAgent."
+                    : "Hooked process requested invasive OpenProcess access to protected guest infrastructure process.",
+                Detail: string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Api={apiName}, TargetPid={targetPid}, DesiredAccess=0x{desiredAccess:X8}, ReturnStatus=0x{unchecked((uint)rec.NtStatusOrRet):X8}"),
+                ProcessName: processName,
+                ProcessId: session.Pid,
+                ProcessStartKey: processStartKey,
+                Source: TelemetrySource.UserApiHook),
+            isUrgent: true);
+    }
+
+    private bool IsProtectedInfraTargetPid(int targetPid)
+    {
+        if (targetPid == Environment.ProcessId)
+        {
+            return true;
+        }
+
+        if (_getProtectedInfraPids is not null)
+        {
+            IReadOnlyCollection<int> protectedPids = _getProtectedInfraPids();
+            if (protectedPids is not null)
+            {
+                foreach (int pid in protectedPids)
+                {
+                    if (pid == targetPid)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        return _telemetryCollector.IsProtectedInfraPid(targetPid);
+    }
+
+    private static bool IsHookArtifactProbeApi(uint apiId, string apiName)
+    {
+        return apiId is (uint)SvApiId.NtCreateFile
+            or (uint)SvApiId.NtOpenFile
+            or (uint)SvApiId.NtDeleteFile
+            or (uint)SvApiId.DeleteFileW
+            or (uint)SvApiId.GetModuleHandleW
+            or (uint)SvApiId.LoadLibraryExW
+            or (uint)SvApiId.LdrLoadDll
+            || string.Equals(apiName, "LoadLibraryW", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool TryMatchHookArtifactProbe(
+        string argsSummary,
+        string? stagingDir,
+        string? x64Name,
+        string? x86Name,
+        out string? matchedArtifact)
+    {
+        string normalizedArgs = argsSummary.Contains('/', StringComparison.Ordinal)
+            ? argsSummary.Replace('/', '\\')
+            : argsSummary;
+
+        if (!string.IsNullOrWhiteSpace(stagingDir))
+        {
+            string trimmedDir = stagingDir.Trim().TrimEnd('\\');
+            if (trimmedDir.Length > 0 && normalizedArgs.Contains(trimmedDir, StringComparison.OrdinalIgnoreCase))
+            {
+                matchedArtifact = trimmedDir;
+                return true;
+            }
+
+            if (trimmedDir.Length >= 8
+                && char.IsAsciiLetter(trimmedDir[0])
+                && trimmedDir[1] == ':'
+                && trimmedDir[2] == '\\'
+                && normalizedArgs.AsSpan().Contains(trimmedDir.AsSpan(2), StringComparison.OrdinalIgnoreCase))
+            {
+                matchedArtifact = trimmedDir;
+                return true;
+            }
+        }
+
+        if (TryMatchHookModuleName(normalizedArgs, x64Name, out matchedArtifact))
+        {
+            return true;
+        }
+
+        if (TryMatchHookModuleName(normalizedArgs, x86Name, out matchedArtifact))
+        {
+            return true;
+        }
+
+        matchedArtifact = null;
+        return false;
+    }
+
+    private static bool TryMatchHookModuleName(string normalizedArgs, string? moduleFileName, out string? matchedArtifact)
+    {
+        if (string.IsNullOrWhiteSpace(moduleFileName))
+        {
+            matchedArtifact = null;
+            return false;
+        }
+
+        string trimmedName = moduleFileName.Trim();
+        if (normalizedArgs.Contains(trimmedName, StringComparison.OrdinalIgnoreCase))
+        {
+            matchedArtifact = trimmedName;
+            return true;
+        }
+
+        string stem = Path.GetFileNameWithoutExtension(trimmedName);
+        if (stem.Length >= 6 && normalizedArgs.Contains(stem, StringComparison.OrdinalIgnoreCase))
+        {
+            matchedArtifact = trimmedName;
+            return true;
+        }
+
+        matchedArtifact = null;
+        return false;
+    }
+
+    private static bool TryExtractPidFromArgsSummary(string argsSummary, out int pid)
+    {
+        pid = 0;
+        ReadOnlySpan<char> span = argsSummary.AsSpan();
+        int idx = span.IndexOf("targetPid=", StringComparison.OrdinalIgnoreCase);
+        int valueStart;
+        if (idx >= 0)
+        {
+            valueStart = idx + 10;
+        }
+        else
+        {
+            idx = span.IndexOf("pid=", StringComparison.OrdinalIgnoreCase);
+            if (idx < 0)
+            {
+                return false;
+            }
+
+            valueStart = idx + 4;
+        }
+
+        int valueEnd = valueStart;
+        while (valueEnd < span.Length && char.IsAsciiDigit(span[valueEnd]))
+        {
+            valueEnd++;
+        }
+
+        return valueEnd > valueStart
+            && int.TryParse(span[valueStart..valueEnd], NumberStyles.Integer, CultureInfo.InvariantCulture, out pid)
+            && pid > 0;
+    }
+
+    private static bool HasDangerousProcessAccessText(string argsSummary)
+    {
+        ReadOnlySpan<char> span = argsSummary.AsSpan();
+        int accessIdx = span.IndexOf("access=0x", StringComparison.OrdinalIgnoreCase);
+        if (accessIdx >= 0)
+        {
+            int hexStart = accessIdx + 9;
+            int hexEnd = hexStart;
+            while (hexEnd < span.Length && char.IsAsciiHexDigit(span[hexEnd]))
+            {
+                hexEnd++;
+            }
+
+            if (hexEnd > hexStart
+                && uint.TryParse(span[hexStart..hexEnd], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint parsedAccess)
+                && (parsedAccess & HookOpenProcessDangerousAccessMask) != 0u)
+            {
+                return true;
+            }
+        }
+
+        return argsSummary.Contains("PROCESS_ALL_ACCESS", StringComparison.OrdinalIgnoreCase)
+            || argsSummary.Contains("PROCESS_TERMINATE", StringComparison.OrdinalIgnoreCase)
+            || argsSummary.Contains("PROCESS_VM_WRITE", StringComparison.OrdinalIgnoreCase)
+            || argsSummary.Contains("PROCESS_VM_OPERATION", StringComparison.OrdinalIgnoreCase)
+            || argsSummary.Contains("PROCESS_CREATE_THREAD", StringComparison.OrdinalIgnoreCase)
+            || argsSummary.Contains("PROCESS_SUSPEND_RESUME", StringComparison.OrdinalIgnoreCase)
+            || argsSummary.Contains("PROCESS_DUP_HANDLE", StringComparison.OrdinalIgnoreCase)
+            || argsSummary.Contains("WRITE_DAC", StringComparison.OrdinalIgnoreCase)
+            || argsSummary.Contains("WRITE_OWNER", StringComparison.OrdinalIgnoreCase)
+            || argsSummary.Contains("DELETE", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string TruncateText(string value, int maxLength)
+    {
+        return value.Length <= maxLength ? value : value[..maxLength];
     }
 
     private bool ParseAndDispatchSecuritySignal(HookedProcessSession session, ReadOnlySpan<byte> frame)
@@ -738,24 +1070,53 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         }
 
         ReadOnlySpan<byte> payloadBytes = frame.Slice(headerBytes + bodyBytes, (int)memRec.CapturedBytes);
-        (string reasonTag, string reasonDisplay) =
+        (_, string reasonDisplay) =
             HookAbiMetadata.FormatMemoryPayloadReason((SvMemoryPayloadReason)memRec.Reason);
         DateTimeOffset timestamp = ConvertFileTimeUtc(memRec.TimestampFileTime);
         (string? processName, ulong processStartKey) = ResolveProcessContext(session);
 
-        string? savedPath = TrySaveMemoryPayloadArtifact(
-            session.Pid,
-            reasonTag,
-            memRec.BaseAddress,
-            payloadBytes,
-            out string? sha256Hex);
+        bool streamInline = _memoryCaptureDirectory is null;
+        string? streamedArtifactId = null;
+        string? savedPath = null;
+        string? sha256Hex;
+
+        if (streamInline)
+        {
+            streamedArtifactId = TryStreamInlineMemoryPayloadArtifact(
+                session,
+                memRec,
+                processName,
+                processStartKey,
+                payloadBytes,
+                timestamp,
+                out sha256Hex);
+        }
+        else
+        {
+            savedPath = TrySaveMemoryPayloadArtifact(
+                session.Pid,
+                payloadBytes,
+                out sha256Hex);
+        }
 
         string argsSummary = string.Create(
             CultureInfo.InvariantCulture,
             $"{reasonDisplay} @ 0x{memRec.BaseAddress:X} (captured={memRec.CapturedBytes} B, region={memRec.RegionSize} B, targetPid={memRec.TargetPid})");
-        string? detail = savedPath is not null
-            ? string.Create(CultureInfo.InvariantCulture, $"Artifact={savedPath}; SHA-256={sha256Hex}")
-            : "Memory capture quota reached; payload not written to disk.";
+        string detail;
+        if (streamedArtifactId is not null)
+        {
+            detail = string.Create(CultureInfo.InvariantCulture, $"ArtifactId={streamedArtifactId}; SHA-256={sha256Hex}");
+        }
+        else if (savedPath is not null)
+        {
+            detail = string.Create(CultureInfo.InvariantCulture, $"Artifact={savedPath}; SHA-256={sha256Hex}");
+        }
+        else
+        {
+            detail = streamInline
+                ? "Memory capture quota reached; payload not streamed."
+                : "Memory capture quota reached; payload not written to disk.";
+        }
 
         _telemetryCollector.RecordApiEvent(new TelemetryApiEvent(
             Sequence: 0,
@@ -792,10 +1153,86 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         return true;
     }
 
+    private string? TryStreamInlineMemoryPayloadArtifact(
+        HookedProcessSession session,
+        in SvMemoryPayloadRecord memRec,
+        string? processName,
+        ulong processStartKey,
+        ReadOnlySpan<byte> payloadBytes,
+        DateTimeOffset timestampUtc,
+        out string? sha256Hex)
+    {
+        sha256Hex = null;
+        if (payloadBytes.IsEmpty)
+        {
+            return null;
+        }
+
+        if (_memoryPayloadFileCount >= MaxMemoryPayloadFiles
+            || _memoryPayloadTotalBytes + payloadBytes.Length > MaxMemoryPayloadTotalBytes)
+        {
+            return null;
+        }
+
+        Span<byte> hash = stackalloc byte[SHA256.HashSizeInBytes];
+        _ = SHA256.HashData(payloadBytes, hash);
+        sha256Hex = Convert.ToHexStringLower(hash);
+
+        string artifactId = Guid.NewGuid().ToString("N");
+        byte[] payloadCopy = payloadBytes.ToArray();
+        int targetPid = memRec.TargetPid != 0u ? unchecked((int)memRec.TargetPid) : session.Pid;
+        string? artifactProcName = processName;
+        ulong artifactStartKey = processStartKey;
+        if (targetPid != session.Pid)
+        {
+            (string? targetProcName, ulong targetStartKey) = _telemetryCollector.TryGetHookProcessContext(targetPid);
+            if (!string.IsNullOrWhiteSpace(targetProcName))
+            {
+                artifactProcName = targetProcName;
+            }
+
+            if (targetStartKey != 0ul)
+            {
+                artifactStartKey = targetStartKey;
+            }
+        }
+
+        var artifact = new CapturedMemoryArtifact(
+            ArtifactId: artifactId,
+            ProcessId: targetPid,
+            ProcessStartKey: artifactStartKey,
+            ProcessName: artifactProcName,
+            BaseAddress: memRec.BaseAddress,
+            Reason: memRec.Reason,
+            Sha256Hex: sha256Hex,
+            Bytes: payloadCopy,
+            TimestampUtc: timestampUtc);
+
+        if (_onInlineMemoryArtifactCaptured is not null)
+        {
+            _onInlineMemoryArtifactCaptured(artifact);
+        }
+        else
+        {
+            _telemetryCollector.EnqueueMemoryArtifact(
+                artifact.ArtifactId,
+                artifact.ProcessId,
+                artifact.ProcessStartKey,
+                artifact.ProcessName,
+                artifact.BaseAddress,
+                artifact.Reason,
+                artifact.Sha256Hex,
+                artifact.Bytes,
+                artifact.TimestampUtc);
+        }
+
+        _memoryPayloadFileCount++;
+        _memoryPayloadTotalBytes += payloadCopy.Length;
+        return artifactId;
+    }
+
     private string? TrySaveMemoryPayloadArtifact(
         int pid,
-        string reasonTag,
-        ulong baseAddress,
         ReadOnlySpan<byte> payloadBytes,
         out string? sha256Hex)
     {
@@ -811,6 +1248,11 @@ internal sealed unsafe class HookRingConsumer : IDisposable
             return null;
         }
 
+        if (string.IsNullOrWhiteSpace(_memoryCaptureDirectory))
+        {
+            return null;
+        }
+
         try
         {
             DirectoryInfo dirInfo = Directory.CreateDirectory(_memoryCaptureDirectory);
@@ -819,12 +1261,14 @@ internal sealed unsafe class HookRingConsumer : IDisposable
                 return null;
             }
 
-            bool isPe = payloadBytes.Length >= 2 && payloadBytes[0] == (byte)'M' && payloadBytes[1] == (byte)'Z';
             long seq = ++_memoryPayloadSequence;
-            string extension = isPe ? ".pe.bin" : ".bin";
+            bool isPe = payloadBytes.Length >= 2
+                && payloadBytes[0] == (byte)'M'
+                && payloadBytes[1] == (byte)'Z';
+            string suffix = isPe ? ".pe.bin" : ".bin";
             string fileName = string.Create(
                 CultureInfo.InvariantCulture,
-                $"mem_pid{pid}_{reasonTag}_0x{baseAddress:X}_{seq}{extension}");
+                $"cap_{pid}_{seq}{suffix}");
             string fullPath = Path.Combine(_memoryCaptureDirectory, fileName);
 
             using (var fs = new FileStream(fullPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read))

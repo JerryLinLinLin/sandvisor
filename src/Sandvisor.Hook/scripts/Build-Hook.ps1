@@ -149,6 +149,7 @@ function Verify-HookDllPe {
     Write-Host "==> [PE Gate $Arch] Verifying $DllPath ..." -ForegroundColor Cyan
     $tempCmd = Join-Path $ObjRoot ("verify_" + $Arch + ".cmd")
     $importsOut = Join-Path $ObjRoot ("dumpbin_imports_" + $Arch + ".txt")
+    $exportsOut = Join-Path $ObjRoot ("dumpbin_exports_" + $Arch + ".txt")
     $headersOut = Join-Path $ObjRoot ("dumpbin_headers_" + $Arch + ".txt")
     $loadcfgOut = Join-Path $ObjRoot ("dumpbin_loadconfig_" + $Arch + ".txt")
     $disasmOut = Join-Path $ObjRoot ("dumpbin_disasm_" + $Arch + ".txt")
@@ -165,6 +166,8 @@ call "$VcVarsBat" >nul
 if errorlevel 1 exit /b 1
 dumpbin /nologo /imports "$DllPath" > "$importsOut"
 if errorlevel 1 exit /b 1
+dumpbin /nologo /exports "$DllPath" > "$exportsOut"
+if errorlevel 1 exit /b 1
 dumpbin /nologo /headers "$DllPath" > "$headersOut"
 if errorlevel 1 exit /b 1
 dumpbin /nologo /loadconfig "$DllPath" > "$loadcfgOut"
@@ -178,6 +181,7 @@ $disasmCmdLine
     }
 
     $importsText = Get-Content -Raw $importsOut
+    $exportsText = Get-Content -Raw $exportsOut
     $headersText = Get-Content -Raw $headersOut
     $loadcfgText = Get-Content -Raw $loadcfgOut
 
@@ -235,8 +239,45 @@ $disasmCmdLine
     $sizeOfOptHeader = [System.BitConverter]::ToUInt16($dllBytes, $eLfanew + 20)
     $optOff = $eLfanew + 24
     $optMagic = [System.BitConverter]::ToUInt16($dllBytes, $optOff)
-    $dataDirOff = if ($optMagic -eq 0x020B) { $optOff + 112 } elseif ($optMagic -eq 0x010B) { $optOff + 96 } else {
+    $imageBase = if ($optMagic -eq 0x020B) {
+        [System.BitConverter]::ToUInt64($dllBytes, $optOff + 24)
+    } elseif ($optMagic -eq 0x010B) {
+        [uint64][System.BitConverter]::ToUInt32($dllBytes, $optOff + 28)
+    } else {
         throw "[$Arch PE Gate FAIL] Unknown OptionalHeader Magic 0x$($optMagic.ToString('X4'))."
+    }
+    $dataDirOff = if ($optMagic -eq 0x020B) { $optOff + 112 } else { $optOff + 96 }
+
+    # 4a. Verify ordinal-only NONAME export + neutral DLL export name + .gfids coverage of ordinal @1.
+    $exportsWithoutBanner = ($exportsText -replace '(?m)^Dump of file .*$', '')
+    if ($exportsWithoutBanner -notmatch '(?m)Section contains the following exports for msdisp_runtime_core\.dll\s*$' -or
+        $exportsWithoutBanner -match '(?i)Sandvisor\.Hook') {
+        throw "[$Arch PE Gate FAIL] Export directory DLL name must be 'msdisp_runtime_core.dll' (and never 'Sandvisor.Hook')."
+    }
+    if ($exportsWithoutBanner -notmatch '(?m)^\s*1\s+number of functions\s*$' -or
+        $exportsWithoutBanner -notmatch '(?m)^\s*0\s+number of names\s*$') {
+        throw "[$Arch PE Gate FAIL] Expected strictly 1 ordinal-only function and 0 named exports in dumpbin /exports."
+    }
+    $ord1Match = [regex]::Match($exportsWithoutBanner, '(?m)^\s*1\s+([0-9A-Fa-f]{8})\s+\[NONAME\]')
+    if (-not $ord1Match.Success) {
+        throw "[$Arch PE Gate FAIL] Could not extract ordinal @1 [NONAME] RVA from dumpbin /exports."
+    }
+    $ord1Rva = [System.Convert]::ToUInt64($ord1Match.Groups[1].Value, 16)
+    $ord1Va = $imageBase + $ord1Rva
+
+    $gfidsTableMatch = [regex]::Match(
+        $loadcfgText,
+        '(?s)Guard CF Function Table\s+Address\s+-+\s+(.*?)(\r?\n\r?\n|\z)'
+    )
+    if (-not $gfidsTableMatch.Success) {
+        throw "[$Arch PE Gate FAIL] Could not locate Guard CF Function Table in dumpbin /loadconfig."
+    }
+    $gfidsSet = New-Object 'System.Collections.Generic.HashSet[UInt64]'
+    foreach ($addrMatch in [regex]::Matches($gfidsTableMatch.Groups[1].Value, '(?m)^\s*(?:[A-Z]+\s+)?([0-9A-Fa-f]{8,16})\b')) {
+        [void]$gfidsSet.Add([System.Convert]::ToUInt64($addrMatch.Groups[1].Value, 16))
+    }
+    if (-not $gfidsSet.Contains($ord1Va)) {
+        throw ("[$Arch PE Gate FAIL] Ordinal @1 (SvHookInit, RVA=0x{0:X8}, VA=0x{1:X16}) is missing from Guard CF Function Table (.gfids)." -f $ord1Rva, $ord1Va)
     }
     $tlsDirOff = $dataDirOff + (9 * 8)  # IMAGE_DIRECTORY_ENTRY_TLS = 9
     $tlsRva = [System.BitConverter]::ToUInt32($dllBytes, $tlsDirOff)
@@ -281,7 +322,14 @@ $disasmCmdLine
             @{ Pattern = "NB10"; IgnoreCase = $false },
             @{ Pattern = ".pdb"; IgnoreCase = $true },
             @{ Pattern = "\worktrees\"; IgnoreCase = $true },
-            @{ Pattern = "\Users\"; IgnoreCase = $true }
+            @{ Pattern = "\Users\"; IgnoreCase = $true },
+            @{ Pattern = "Sandvisor"; IgnoreCase = $true },
+            @{ Pattern = "SvHook"; IgnoreCase = $true },
+            @{ Pattern = "Direct syscall"; IgnoreCase = $true },
+            @{ Pattern = "PoolParty"; IgnoreCase = $true },
+            @{ Pattern = "Early Cascade"; IgnoreCase = $true },
+            @{ Pattern = "Waiting Thread"; IgnoreCase = $true },
+            @{ Pattern = "CLSID_ChromiumIElevator"; IgnoreCase = $true }
         )
         foreach ($entry in $forbiddenRawPatterns) {
             $hitKind = Find-RawPatternInBytes -Bytes $dllBytes -Pattern $entry.Pattern -IgnoreCase $entry.IgnoreCase
@@ -306,18 +354,6 @@ $disasmCmdLine
                 throw "[$Arch PE Gate FAIL] SvInstrumentationCallbackStub not found in Release MAP file."
             }
             $stubVa = [System.Convert]::ToUInt64($stubMapMatch.Groups[1].Value, 16)
-
-            $gfidsTableMatch = [regex]::Match(
-                $loadcfgText,
-                '(?s)Guard CF Function Table\s+Address\s+-+\s+(.*?)(\r?\n\r?\n|\z)'
-            )
-            if (-not $gfidsTableMatch.Success) {
-                throw "[$Arch PE Gate FAIL] Could not locate Guard CF Function Table in dumpbin /loadconfig."
-            }
-            $gfidsSet = New-Object 'System.Collections.Generic.HashSet[UInt64]'
-            foreach ($addrMatch in [regex]::Matches($gfidsTableMatch.Groups[1].Value, '(?m)^\s*([0-9A-Fa-f]{8,16})\b')) {
-                [void]$gfidsSet.Add([System.Convert]::ToUInt64($addrMatch.Groups[1].Value, 16))
-            }
             if (-not $gfidsSet.Contains($stubVa)) {
                 throw ("[$Arch PE Gate FAIL] SvInstrumentationCallbackStub (VA=0x{0:X16}) is missing from Guard CF Function Table (.gfids)." -f $stubVa)
             }
@@ -492,10 +528,11 @@ foreach ($arch in @("x64", "x86")) {
     $cfgLinkFlags = if ($Configuration -eq "Release") { "/OPT:REF /OPT:ICF /LTCG" } else { "/OPT:REF" }
 
     $ehContCl = if ($arch -eq "x64") { "/guard:ehcont" } else { "" }
+    $hookDefFile = Join-Path $SrcDir "sv_hook_$arch.def"
     $archLinkFlags = if ($arch -eq "x64") {
-        "/HIGHENTROPYVA /GUARD:EHCONT /EXPORT:SvHookInit"
+        "/HIGHENTROPYVA /GUARD:EHCONT /DEF:`"$hookDefFile`" /IGNORE:4070"
     } else {
-        "/SAFESEH /EXPORT:SvHookInit=_SvHookInit@4"
+        "/SAFESEH /DEF:`"$hookDefFile`" /IGNORE:4070"
     }
     $libMachine = if ($arch -eq "x64") { "X64" } else { "X86" }
     $asmCmd = if ($arch -eq "x64") {

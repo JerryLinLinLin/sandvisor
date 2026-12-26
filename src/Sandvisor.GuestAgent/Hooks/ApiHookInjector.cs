@@ -1,5 +1,4 @@
 using System.Runtime.InteropServices;
-using System.Text;
 using Microsoft.Extensions.Logging;
 using Sandvisor.Core.Interop;
 
@@ -559,14 +558,7 @@ internal sealed unsafe class ApiHookInjector
             block.InjectAckEventHandle = unchecked((ulong)(long)remoteAckEvt);
             block.FnLdrLoadDll = fnLdrLoadDll;
             block.FnLdrGetProcedureAddress = fnLdrGetProc;
-
-            ReadOnlySpan<byte> initExportAscii = "SvHookInit"u8;
-            for (int i = 0; i < initExportAscii.Length; i++)
-            {
-                block.InitExportName[i] = initExportAscii[i];
-            }
-
-            block.InitExportName[initExportAscii.Length] = 0;
+            block.SelfStubBase = unchecked((ulong)(long)remoteStub);
             block.DllPathLengthBytes = checked((uint)(dllPath.Length * sizeof(ushort)));
             for (int i = 0; i < dllPath.Length; i++)
             {
@@ -1096,7 +1088,7 @@ internal sealed unsafe class ApiHookInjector
             offset += bytes.Length;
         }
 
-        // push rbx; sub rsp, 0x50; mov rbx, rcx
+        // push rbx; sub rsp, 0x50; mov rbx, rcx (16-byte stack alignment preserved before every call)
         Emit(outCode, ref len, [0x53, 0x48, 0x83, 0xEC, 0x50, 0x48, 0x89, 0xCB]);
 
         // Build UNICODE_STRING at [rsp+0x20]: Length=[rbx+0x4C], MaxLen=520, Buffer=&[rbx+0x70]
@@ -1109,7 +1101,7 @@ internal sealed unsafe class ApiHookInjector
             0x48, 0x89, 0x44, 0x24, 0x28,
         ]);
 
-        // LdrLoadDll(NULL, NULL, &dll_us, &block->out_module_base)
+        // LdrLoadDll(NULL, NULL, &dll_us, &block->OutModuleBase)
         Emit(outCode, ref len,
         [
             0x31, 0xC9,
@@ -1123,35 +1115,26 @@ internal sealed unsafe class ApiHookInjector
         ]);
         int js1PatchOff = len - 1;
 
-        // Build ANSI_STRING at [rsp+0x30]: Length=10, MaxLen=11, Buffer=&[rbx+0x50] ("SvHookInit")
+        // LdrGetProcedureAddress(block->OutModuleBase, NULL, 1, &[rsp+0x40]) (ordinal @1)
         Emit(outCode, ref len,
         [
-            0x66, 0xC7, 0x44, 0x24, 0x30, 0x0A, 0x00,
-            0x66, 0xC7, 0x44, 0x24, 0x32, 0x0B, 0x00,
-            0x48, 0x8D, 0x43, 0x50,
-            0x48, 0x89, 0x44, 0x24, 0x38,
-        ]);
-
-        // LdrGetProcedureAddress(out_module_base, &proc_as, 0, &[rsp+0x40])
-        Emit(outCode, ref len,
-        [
-            0x48, 0x8B, 0x4B, 0x40,
-            0x48, 0x8D, 0x54, 0x24, 0x30,
-            0x45, 0x31, 0xC0,
-            0x4C, 0x8D, 0x4C, 0x24, 0x40,
-            0xFF, 0x53, 0x38,
-            0x89, 0x43, 0x48,
-            0x85, 0xC0,
-            0x78, 0x00,
+            0x48, 0x8B, 0x4B, 0x40,       // mov rcx, [rbx+0x40]
+            0x31, 0xD2,                   // xor edx, edx
+            0x41, 0xB8, 0x01, 0x00, 0x00, 0x00, // mov r8d, 1
+            0x4C, 0x8D, 0x4C, 0x24, 0x40, // lea r9, [rsp+0x40]
+            0xFF, 0x53, 0x38,             // call qword ptr [rbx+0x38]
+            0x89, 0x43, 0x48,             // mov [rbx+0x48], eax
+            0x85, 0xC0,                   // test eax, eax
+            0x78, 0x00,                   // js done
         ]);
         int js2PatchOff = len - 1;
 
-        // Call SvHookInit(block) strictly outside LdrpLoaderLock
+        // Call ordinal @1 init(block) strictly outside LdrpLoaderLock.
+        // Do NOT write to [rbx+...] afterwards: init zeroes and frees remoteBlock before returning.
         Emit(outCode, ref len,
         [
-            0x48, 0x89, 0xD9,
-            0xFF, 0x54, 0x24, 0x40,
-            0x89, 0x43, 0x48,
+            0x48, 0x89, 0xD9,             // mov rcx, rbx
+            0xFF, 0x54, 0x24, 0x40,       // call qword ptr [rsp+0x40]
         ]);
 
         int doneOff = len;
@@ -1202,7 +1185,7 @@ internal sealed unsafe class ApiHookInjector
         ]);
         int js1PatchOff = len - 1;
 
-        // Zero-extend 32-bit module base into 64-bit out_module_base
+        // Zero-extend 32-bit module base into 64-bit OutModuleBase
         Emit(outCode, ref len,
         [
             0x8B, 0x45, 0xE4,
@@ -1210,37 +1193,27 @@ internal sealed unsafe class ApiHookInjector
             0xC7, 0x43, 0x44, 0x00, 0x00, 0x00, 0x00,
         ]);
 
-        // Build ANSI_STRING32 at [ebp-0x14] ("SvHookInit", len=10, max=11)
+        // LdrGetProcedureAddress(mod_base_32, NULL, 1, &fn_init) (__stdcall, ordinal @1)
         Emit(outCode, ref len,
         [
-            0x66, 0xC7, 0x45, 0xEC, 0x0A, 0x00,
-            0x66, 0xC7, 0x45, 0xEE, 0x0B, 0x00,
-            0x8D, 0x43, 0x50,
-            0x89, 0x45, 0xF0,
-        ]);
-
-        // LdrGetProcedureAddress(mod_base_32, &proc_as, 0, &fn_init) (__stdcall)
-        Emit(outCode, ref len,
-        [
-            0x8D, 0x45, 0xE8,
-            0x50,
-            0x6A, 0x00,
-            0x8D, 0x45, 0xEC,
-            0x50,
-            0xFF, 0x75, 0xE4,
-            0xFF, 0x53, 0x38,
-            0x89, 0x43, 0x48,
-            0x85, 0xC0,
-            0x78, 0x00,
+            0x8D, 0x45, 0xE8,             // lea eax, [ebp-0x18] (&fn_init)
+            0x50,                         // push eax
+            0x6A, 0x01,                   // push 1 (ordinal @1)
+            0x6A, 0x00,                   // push 0 (NULL ProcedureName)
+            0xFF, 0x75, 0xE4,             // push dword ptr [ebp-0x1C] (mod_base_32)
+            0xFF, 0x53, 0x38,             // call dword ptr [ebx+0x38]
+            0x89, 0x43, 0x48,             // mov [ebx+0x48], eax
+            0x85, 0xC0,                   // test eax, eax
+            0x78, 0x00,                   // js done
         ]);
         int js2PatchOff = len - 1;
 
-        // Call SvHookInit(block) (__stdcall)
+        // Call ordinal @1 init(block) (__stdcall).
+        // Do NOT write to [ebx+...] afterwards: init zeroes and frees remoteBlock before returning.
         Emit(outCode, ref len,
         [
-            0x53,
-            0xFF, 0x55, 0xE8,
-            0x89, 0x43, 0x48,
+            0x53,                         // push ebx
+            0xFF, 0x55, 0xE8,             // call dword ptr [ebp-0x18]
         ]);
 
         int doneOff = len;

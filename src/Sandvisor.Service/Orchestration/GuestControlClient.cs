@@ -1280,6 +1280,8 @@ internal sealed partial class GuestControlClient
         string architecture,
         ReadOnlyMemory<byte> strippedDllBytes,
         string expectedSha256,
+        string? hookStagingDirectory = null,
+        string? hookStagedFileName = null,
         CancellationToken cancellationToken = default)
     {
         if (runtimeVmId == Guid.Empty
@@ -1295,6 +1297,13 @@ internal sealed partial class GuestControlClient
         {
             throw new ArgumentException($"Unsupported hook architecture '{architecture}'. Expected 'x64' or 'x86'.", nameof(architecture));
         }
+
+        string? normalizedStagingDir = string.IsNullOrWhiteSpace(hookStagingDirectory)
+            ? null
+            : hookStagingDirectory.Trim();
+        string? normalizedStagedFileName = string.IsNullOrWhiteSpace(hookStagedFileName)
+            ? null
+            : hookStagedFileName.Trim();
 
         try
         {
@@ -1319,7 +1328,9 @@ internal sealed partial class GuestControlClient
                     IsFinalChunk: isFinal,
                     FileOffset: offset,
                     ExpectedSha256: isFinal ? expectedSha256.Trim() : null,
-                    HookArchitecture: normalizedArch);
+                    HookArchitecture: normalizedArch,
+                    HookStagingDirectory: normalizedStagingDir,
+                    HookStagedFileName: normalizedStagedFileName);
 
                 using var chunkTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 chunkTimeoutCts.CancelAfter(s_defaultRequestTimeout);

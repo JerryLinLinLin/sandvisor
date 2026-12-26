@@ -119,6 +119,8 @@ internal sealed class GuestPathInspector
 
     private readonly string? _agentDirectory;
     private readonly string? _vpnDirectory;
+    private readonly Lock _dynamicExcludedLock = new();
+    private string[] _dynamicExcludedDirectories = [];
 
     public GuestPathInspector(
         string? guestAgentExecutablePath = null,
@@ -129,6 +131,32 @@ internal sealed class GuestPathInspector
             : Environment.ProcessPath;
         _agentDirectory = TryGetNormalizedDirectory(effectiveAgentExe, isFilePath: true);
         _vpnDirectory = TryGetNormalizedDirectory(guestVpnExecutablePath, isFilePath: true);
+    }
+
+    public void AddExcludedInfrastructureDirectory(string? directoryPath)
+    {
+        string? normalized = TryGetNormalizedDirectory(directoryPath, isFilePath: false);
+        if (string.IsNullOrWhiteSpace(normalized) || normalized.Length <= 3)
+        {
+            return;
+        }
+
+        lock (_dynamicExcludedLock)
+        {
+            string[] current = _dynamicExcludedDirectories;
+            for (int i = 0; i < current.Length; i++)
+            {
+                if (string.Equals(current[i], normalized, StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+            }
+
+            string[] updated = new string[current.Length + 1];
+            Array.Copy(current, updated, current.Length);
+            updated[current.Length] = normalized;
+            Volatile.Write(ref _dynamicExcludedDirectories, updated);
+        }
     }
 
     public bool TryValidateAndResolvePath(
@@ -262,6 +290,15 @@ internal sealed class GuestPathInspector
         if (!string.IsNullOrEmpty(_vpnDirectory) && IsSameOrDescendant(candidate, _vpnDirectory))
         {
             return true;
+        }
+
+        string[] dynamicExcluded = Volatile.Read(ref _dynamicExcludedDirectories);
+        for (int i = 0; i < dynamicExcluded.Length; i++)
+        {
+            if (IsSameOrDescendant(candidate, dynamicExcluded[i]))
+            {
+                return true;
+            }
         }
 
         if (hostExcludedPrefixes is null || hostExcludedPrefixes.Count == 0)
@@ -671,7 +708,7 @@ internal sealed class GuestPathInspector
 
             ValidateExistingGuestDestinationForWrite(canonicalDest, failIfExists, hostExcludedPrefixes);
 
-            string tempFileName = $".sandvisor-cp-{Guid.NewGuid():N}.tmp";
+            string tempFileName = $".tmp-{Guid.NewGuid().ToString("N")[..12]}.part";
             string tempFilePath = Path.Combine(canonicalParent, tempFileName);
 
             tempHandle = GuestSystemNative.CreateFileSafeHandleW(

@@ -18,11 +18,14 @@ extern "C" {
 // - Explicit padding and compile-time _Static_assert checks on sizeof and offsetof.
 // - Little-endian Windows layout.
 
+// Opaque non-ASCII 32-bit shared-memory magics (high bit set, so typed as uint32_t macros
+// rather than ISO C17 int-typed enumerators to avoid MSVC C4245 signed/unsigned warnings).
+#define kSvControlPageMagic ((uint32_t)0x8A3F1C92u)
+#define kSvDataRingMagic ((uint32_t)0xB4D17E29u)
+#define kSvBootstrapMagic ((uint32_t)0xE71A54C3u)
+
 enum {
-  kSvHookAbiVersion = 1u,
-  kSvControlPageMagic = 0x53564350u,  // 'SVCP'
-  kSvDataRingMagic = 0x53564452u,     // 'SVDR'
-  kSvBootstrapMagic = 0x53564253u,    // 'SVBS'
+  kSvHookAbiVersion = 2u,
   kSvControlPageSizeBytes = 4096u,
   kSvDataRingHeaderSizeBytes = 4096u,
   kSvMinRingCapacityBytes = 65536u,        // 64 KiB minimum (must be power of 2)
@@ -273,20 +276,21 @@ typedef struct SvSecuritySignalRecord {
 // Uses fixed-width uint64_t handles/addresses so the layout is identical across
 // x64 injector and both x64 and x86 WoW64 targets.
 typedef struct SvBootstrapBlock {
-  uint32_t magic;                                   // kSvBootstrapMagic
-  uint32_t version;                                 // kSvHookAbiVersion
-  uint32_t struct_size;                             // sizeof(SvBootstrapBlock)
-  uint32_t init_flags;                              // kSvBootstrapFlag*
-  uint64_t control_section_handle;                  // Duplicated RO section handle
-  uint64_t data_section_handle;                     // Duplicated RW section handle
-  uint64_t data_ready_event_handle;                 // Duplicated EVENT_MODIFY_STATE handle
-  uint64_t inject_ack_event_handle;                 // Duplicated SYNCHRONIZE handle
-  uint64_t fn_ldr_load_dll;                         // Target-arch ntdll!LdrLoadDll address
-  uint64_t fn_ldr_get_procedure_address;            // Target-arch ntdll!LdrGetProcedureAddress
-  uint64_t out_module_base;                         // Filled by APC stub after LdrLoadDll
-  int32_t out_status;                               // Filled by APC stub / SvHookInit
-  uint32_t dll_path_length_bytes;                   // Byte length of dll_path_buf (excl. NUL)
-  char init_export_name[32];                        // ASCII "SvHookInit"
+  uint32_t magic;                         // kSvBootstrapMagic
+  uint32_t version;                       // kSvHookAbiVersion
+  uint32_t struct_size;                   // sizeof(SvBootstrapBlock)
+  uint32_t init_flags;                    // kSvBootstrapFlag*
+  uint64_t control_section_handle;        // Duplicated RO section handle
+  uint64_t data_section_handle;           // Duplicated RW section handle
+  uint64_t data_ready_event_handle;       // Duplicated EVENT_MODIFY_STATE handle
+  uint64_t inject_ack_event_handle;       // Duplicated SYNCHRONIZE handle
+  uint64_t fn_ldr_load_dll;               // Target-arch ntdll!LdrLoadDll address
+  uint64_t fn_ldr_get_procedure_address;  // Target-arch ntdll!LdrGetProcedureAddress
+  uint64_t out_module_base;               // Filled by APC stub after LdrLoadDll
+  int32_t out_status;                     // Filled by APC stub / SvHookInit
+  uint32_t dll_path_length_bytes;         // Byte length of dll_path_buf (excl. NUL)
+  uint64_t self_stub_base;  // Base of APC bootstrap shellcode page to release after return
+  uint8_t reserved_pad[24];
   uint16_t dll_path_buf[kSvBootstrapMaxPathChars];  // UTF-16LE absolute DLL path
   uint32_t reserved_tail;
 } SvBootstrapBlock;
@@ -377,8 +381,8 @@ _Static_assert(offsetof(SvBootstrapBlock, fn_ldr_load_dll) == 48u,
                "SvBootstrapBlock.fn_ldr_load_dll offset mismatch");
 _Static_assert(offsetof(SvBootstrapBlock, out_module_base) == 64u,
                "SvBootstrapBlock.out_module_base offset mismatch");
-_Static_assert(offsetof(SvBootstrapBlock, init_export_name) == 80u,
-               "SvBootstrapBlock.init_export_name offset mismatch");
+_Static_assert(offsetof(SvBootstrapBlock, self_stub_base) == 80u,
+               "SvBootstrapBlock.self_stub_base offset mismatch");
 _Static_assert(offsetof(SvBootstrapBlock, dll_path_buf) == 112u,
                "SvBootstrapBlock.dll_path_buf offset mismatch");
 #endif

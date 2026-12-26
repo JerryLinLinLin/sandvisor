@@ -64,7 +64,10 @@ public sealed class GuestApiHookManager : IDisposable
             OnCircuitBreakerTripped,
             memoryCaptureDirectory,
             logger,
-            onSnapshotRequestPending: () => Volatile.Read(ref workerRef)?.SignalWake());
+            onSnapshotRequestPending: () => Volatile.Read(ref workerRef)?.SignalWake(),
+            onInlineMemoryArtifactCaptured: HandleCapturedMemoryArtifact,
+            getHookArtifactNames: GetActiveHookArtifactNames,
+            getProtectedInfraPids: _telemetryCollector.GetProtectedInfraPidsSnapshot);
         _snapshotWorker = new MemorySnapshotWorker(
             _telemetryCollector,
             _consumer.CopyActiveSessionsWithRef,
@@ -92,7 +95,13 @@ public sealed class GuestApiHookManager : IDisposable
 
     public int ActiveSessionCount => _consumer.ActiveSessionCount;
 
-    public string StagingDirectory => _stager.StagingDirectory;
+    public string ActiveHookStagingDirectory => _stager.ActiveStagingDirectory;
+
+    public string StagingDirectory => _stager.ActiveStagingDirectory;
+
+    public string? StagedX64FileName => _stager.StagedX64FileName;
+
+    public string? StagedX86FileName => _stager.StagedX86FileName;
 
     public void SetEnabled(bool enabled)
     {
@@ -137,19 +146,35 @@ public sealed class GuestApiHookManager : IDisposable
         byte[] chunkBytes,
         long fileOffset,
         bool isFinalChunk,
-        string? expectedSha256 = null)
+        string? expectedSha256 = null,
+        string? stagingDirectory = null,
+        string? stagedFileName = null)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        return _stager.StageChunk(architecture, chunkBytes, fileOffset, isFinalChunk, expectedSha256);
+        return _stager.StageChunk(
+            architecture,
+            chunkBytes,
+            fileOffset,
+            isFinalChunk,
+            expectedSha256,
+            stagingDirectory,
+            stagedFileName);
     }
 
     internal StagedHookBinaryInfo StageHookBinary(
         string architecture,
         byte[] binaryBytes,
-        string? expectedSha256 = null)
+        string? expectedSha256 = null,
+        string? stagingDirectory = null,
+        string? stagedFileName = null)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        return _stager.StageBinary(architecture, binaryBytes, expectedSha256);
+        return _stager.StageBinary(
+            architecture,
+            binaryBytes,
+            expectedSha256,
+            stagingDirectory,
+            stagedFileName);
     }
 
     internal HookInjectionResult TryInjectSuspendedProcess(
@@ -265,6 +290,9 @@ public sealed class GuestApiHookManager : IDisposable
         _snapshotWorker.Dispose();
         _consumer.Dispose();
     }
+
+    private (string? StagingDir, string? X64Name, string? X86Name) GetActiveHookArtifactNames() =>
+        (_stager.ActiveStagingDirectory, _stager.StagedX64FileName, _stager.StagedX86FileName);
 
     private void HandleCapturedMemoryArtifact(CapturedMemoryArtifact artifact)
     {

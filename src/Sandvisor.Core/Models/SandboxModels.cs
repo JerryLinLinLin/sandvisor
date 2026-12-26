@@ -332,7 +332,8 @@ public sealed record SandboxProfile(
     long? FileSizeBytes = null,
     string? LaunchTargetPath = null,
     bool? LaunchTargetIsDirectory = null,
-    bool? EnableApiHooking = null);
+    bool? EnableApiHooking = null,
+    string? HookStagingDirectory = null);
 
 public sealed record GuestLaunchDescriptor(
     string? ExecutablePath = null,

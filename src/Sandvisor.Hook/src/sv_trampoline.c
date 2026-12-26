@@ -79,7 +79,7 @@ static uint32_t g_unwind_count = 0u;
 #endif
 
 static SvTrampolineSlab g_slabs[kSvMaxSlabs];
-static uint32_t g_slab_count = 0u;
+static volatile uint32_t g_slab_count = 0u;
 static uint32_t g_lazy_slab_count = 0u;
 static bool g_initial_phase_complete = false;
 
@@ -244,7 +244,8 @@ static void RegisterPendingCfgTargetsLocked(void) {
 #if defined(_M_AMD64)
 static uint32_t TryAllocateNearSlabX64(_In_ uintptr_t target_va, _In_ size_t slab_size,
                                        _In_ bool is_lazy) {
-  if (g_slab_count >= kSvMaxSlabs || (is_lazy && g_lazy_slab_count >= kSvMaxLazySlabs)) {
+  const uint32_t idx = SvAtomicLoadU32(&g_slab_count);
+  if (idx >= kSvMaxSlabs || (is_lazy && g_lazy_slab_count >= kSvMaxLazySlabs)) {
     return kSvMaxSlabs;
   }
 
@@ -319,20 +320,22 @@ static uint32_t TryAllocateNearSlabX64(_In_ uintptr_t target_va, _In_ size_t sla
     return kSvMaxSlabs;
   }
 
-  const uint32_t idx = g_slab_count++;
-  if (is_lazy) {
-    ++g_lazy_slab_count;
-  }
   g_slabs[idx].base = (uint8_t*)alloc_base;
   g_slabs[idx].size = alloc_size;
   g_slabs[idx].used = 0u;
   g_slabs[idx].frozen_rx = false;
+  if (is_lazy) {
+    ++g_lazy_slab_count;
+  }
+  SvAtomicMemoryBarrier();
+  SvAtomicStoreU32(&g_slab_count, idx + 1u);
   return idx;
 }
 #endif
 
 static uint32_t AllocateAnySlab(_In_ size_t slab_size, _In_ bool is_lazy) {
-  if (g_slab_count >= kSvMaxSlabs || (is_lazy && g_lazy_slab_count >= kSvMaxLazySlabs)) {
+  const uint32_t idx = SvAtomicLoadU32(&g_slab_count);
+  if (idx >= kSvMaxSlabs || (is_lazy && g_lazy_slab_count >= kSvMaxLazySlabs)) {
     return kSvMaxSlabs;
   }
   uint32_t reent_slot = 0u;
@@ -348,14 +351,15 @@ static uint32_t AllocateAnySlab(_In_ size_t slab_size, _In_ bool is_lazy) {
     return kSvMaxSlabs;
   }
 
-  const uint32_t idx = g_slab_count++;
-  if (is_lazy) {
-    ++g_lazy_slab_count;
-  }
   g_slabs[idx].base = (uint8_t*)alloc_base;
   g_slabs[idx].size = alloc_size;
   g_slabs[idx].used = 0u;
   g_slabs[idx].frozen_rx = false;
+  if (is_lazy) {
+    ++g_lazy_slab_count;
+  }
+  SvAtomicMemoryBarrier();
+  SvAtomicStoreU32(&g_slab_count, idx + 1u);
   return idx;
 }
 
@@ -371,7 +375,8 @@ static uint32_t FindOrCreateWritableSlabForTarget(_In_ uintptr_t target_va,
 #endif
 
   // Only reuse slabs that have NOT been frozen RX yet (strict one-way W^X).
-  for (uint32_t i = 0u; i < g_slab_count; ++i) {
+  const uint32_t slab_count = SvAtomicLoadU32(&g_slab_count);
+  for (uint32_t i = 0u; i < slab_count; ++i) {
     SvTrampolineSlab* slab = &g_slabs[i];
     if (slab->frozen_rx) {
       continue;
@@ -796,7 +801,8 @@ static NTSTATUS CommitPendingPatchesLocked(void) {
   NTSTATUS overall_status = STATUS_SUCCESS;
 
   // Step 1: Freeze every used RW slab one-way RW -> RX (permanently immutable!).
-  for (uint32_t s = 0u; s < g_slab_count; ++s) {
+  const uint32_t slab_count = SvAtomicLoadU32(&g_slab_count);
+  for (uint32_t s = 0u; s < slab_count; ++s) {
     if (!g_slabs[s].frozen_rx && g_slabs[s].used > 0u) {
       NTSTATUS st = FreezeSlabExecutable(&g_slabs[s]);
       if (!NT_SUCCESS(st)) {
@@ -1508,4 +1514,48 @@ uint32_t SvTrampolineGetInstalledCount(void) {
     }
   }
   return active;
+}
+
+static bool SlabRangeOverlapsPageRounded(_In_ uintptr_t req_start, _In_ size_t req_size,
+                                         _In_ uintptr_t slab_start, _In_ uintptr_t slab_end) {
+  if (req_start == 0u || slab_start == 0u || slab_end <= slab_start) {
+    return false;
+  }
+  if (req_size == 0u) {
+    return req_start >= slab_start && req_start < slab_end;
+  }
+  const uintptr_t page_mask = ~(uintptr_t)0xFFFu;
+  const uintptr_t req_first = req_start & page_mask;
+  const uintptr_t max_addr = ~(uintptr_t)0u;
+  uintptr_t req_last_page = max_addr & page_mask;
+  if ((req_size - 1u) <= (max_addr - req_start)) {
+    req_last_page = (req_start + (req_size - 1u)) & page_mask;
+  }
+  const uintptr_t req_last = req_last_page | (uintptr_t)0xFFFu;
+  const uintptr_t slab_first = slab_start & page_mask;
+  const uintptr_t slab_last = ((slab_end - 1u) & page_mask) | (uintptr_t)0xFFFu;
+  return req_first <= slab_last && slab_first <= req_last;
+}
+
+_Use_decl_annotations_ bool SvTrampolineOverlapsAnySlab(uintptr_t req_start, size_t req_size) {
+  if (req_start == 0u) {
+    return false;
+  }
+  const uint32_t count = SvAtomicLoadU32(&g_slab_count);
+  const uint32_t limit = (count <= kSvMaxSlabs) ? count : (uint32_t)kSvMaxSlabs;
+  for (uint32_t i = 0u; i < limit; ++i) {
+    const uintptr_t slab_base = (uintptr_t)g_slabs[i].base;
+    const size_t slab_size = g_slabs[i].size;
+    if (slab_base == 0u || slab_size == 0u) {
+      continue;
+    }
+    const uintptr_t slab_end = slab_base + (uintptr_t)slab_size;
+    if (slab_end <= slab_base) {
+      continue;
+    }
+    if (SlabRangeOverlapsPageRounded(req_start, req_size, slab_base, slab_end)) {
+      return true;
+    }
+  }
+  return false;
 }

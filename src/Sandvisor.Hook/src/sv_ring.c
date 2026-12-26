@@ -149,17 +149,27 @@ static bool ReserveRingSlot(_In_ uint32_t record_size, _In_ uint32_t reserved_he
   return true;
 }
 
+static void CloseHandleIfValid(_In_opt_ HANDLE handle) {
+  if (handle != NULL && handle != INVALID_HANDLE_VALUE) {
+    (void)NtClose(handle);
+  }
+}
+
 _Use_decl_annotations_ NTSTATUS SvRingInit(const SvBootstrapBlock* block) {
   if (block == NULL) {
     return STATUS_INVALID_PARAMETER;
   }
 
-  const HANDLE control_sec = HandleFromU64(block->control_section_handle);
-  const HANDLE data_sec = HandleFromU64(block->data_section_handle);
-  const HANDLE data_ready_evt = HandleFromU64(block->data_ready_event_handle);
-  const HANDLE inject_ack_evt = HandleFromU64(block->inject_ack_event_handle);
+  HANDLE control_sec = HandleFromU64(block->control_section_handle);
+  HANDLE data_sec = HandleFromU64(block->data_section_handle);
+  HANDLE data_ready_evt = HandleFromU64(block->data_ready_event_handle);
+  HANDLE inject_ack_evt = HandleFromU64(block->inject_ack_event_handle);
 
   if (control_sec == NULL || data_sec == NULL) {
+    CloseHandleIfValid(control_sec);
+    CloseHandleIfValid(data_sec);
+    CloseHandleIfValid(data_ready_evt);
+    CloseHandleIfValid(inject_ack_evt);
     return STATUS_INVALID_PARAMETER;
   }
 
@@ -168,16 +178,26 @@ _Use_decl_annotations_ NTSTATUS SvRingInit(const SvBootstrapBlock* block) {
   SIZE_T control_size = kSvControlPageSizeBytes;
   NTSTATUS status = NtMapViewOfSection(control_sec, SV_NT_CURRENT_PROCESS, &control_view, 0u, 0u,
                                        NULL, &control_size, kSvViewUnmap, 0u, PAGE_READONLY);
+  // Active mapped view retains a kernel reference to the section object; close handle immediately.
+  CloseHandleIfValid(control_sec);
+  control_sec = NULL;
+
   if (!NT_SUCCESS(status) || control_view == NULL || control_size < kSvControlPageSizeBytes) {
     if (control_view != NULL) {
       (void)NtUnmapViewOfSection(SV_NT_CURRENT_PROCESS, control_view);
     }
+    CloseHandleIfValid(data_sec);
+    CloseHandleIfValid(data_ready_evt);
+    CloseHandleIfValid(inject_ack_evt);
     return NT_SUCCESS(status) ? STATUS_UNSUCCESSFUL : status;
   }
 
   const SvControlPage* ctrl = (const SvControlPage*)control_view;
   if (ctrl->magic != kSvControlPageMagic || ctrl->version != kSvHookAbiVersion) {
     (void)NtUnmapViewOfSection(SV_NT_CURRENT_PROCESS, control_view);
+    CloseHandleIfValid(data_sec);
+    CloseHandleIfValid(data_ready_evt);
+    CloseHandleIfValid(inject_ack_evt);
     return STATUS_INVALID_PARAMETER;
   }
 
@@ -186,12 +206,18 @@ _Use_decl_annotations_ NTSTATUS SvRingInit(const SvBootstrapBlock* block) {
   SIZE_T data_size = 0u;
   status = NtMapViewOfSection(data_sec, SV_NT_CURRENT_PROCESS, &data_view, 0u, 0u, NULL, &data_size,
                               kSvViewUnmap, 0u, PAGE_READWRITE);
+  // Active mapped view retains a kernel reference to the section object; close handle immediately.
+  CloseHandleIfValid(data_sec);
+  data_sec = NULL;
+
   if (!NT_SUCCESS(status) || data_view == NULL ||
       data_size < (SIZE_T)(kSvDataRingHeaderSizeBytes + kSvMinRingCapacityBytes)) {
     if (data_view != NULL) {
       (void)NtUnmapViewOfSection(SV_NT_CURRENT_PROCESS, data_view);
     }
     (void)NtUnmapViewOfSection(SV_NT_CURRENT_PROCESS, control_view);
+    CloseHandleIfValid(data_ready_evt);
+    CloseHandleIfValid(inject_ack_evt);
     return NT_SUCCESS(status) ? STATUS_UNSUCCESSFUL : status;
   }
 
@@ -202,6 +228,8 @@ _Use_decl_annotations_ NTSTATUS SvRingInit(const SvBootstrapBlock* block) {
       data_size < (SIZE_T)kSvDataRingHeaderSizeBytes + (SIZE_T)capacity) {
     (void)NtUnmapViewOfSection(SV_NT_CURRENT_PROCESS, data_view);
     (void)NtUnmapViewOfSection(SV_NT_CURRENT_PROCESS, control_view);
+    CloseHandleIfValid(data_ready_evt);
+    CloseHandleIfValid(inject_ack_evt);
     return STATUS_INVALID_PARAMETER;
   }
 
@@ -273,6 +301,35 @@ uint64_t SvRingGetHookGroupDisableMask(void) {
     return 0u;
   }
   return SvAtomicLoadU64(&g_control_page->hook_group_disable_mask);
+}
+
+_Use_decl_annotations_ void SvRingGetControlPageRange(uintptr_t* start, uintptr_t* end) {
+  *start = 0u;
+  *end = 0u;
+  if (SvAtomicLoadU32(&g_ring_ready) == 0u || g_control_page == NULL) {
+    return;
+  }
+  const uintptr_t base = (uintptr_t)g_control_page;
+  const uintptr_t limit = base + (uintptr_t)kSvControlPageSizeBytes;
+  if (limit > base) {
+    *start = base;
+    *end = limit;
+  }
+}
+
+_Use_decl_annotations_ void SvRingGetDataRingRange(uintptr_t* start, uintptr_t* end) {
+  *start = 0u;
+  *end = 0u;
+  if (SvAtomicLoadU32(&g_ring_ready) == 0u || g_data_header == NULL || g_ring_capacity == 0u) {
+    return;
+  }
+  const uintptr_t base = (uintptr_t)g_data_header;
+  const size_t total_size = (size_t)kSvDataRingHeaderSizeBytes + (size_t)g_ring_capacity;
+  const uintptr_t limit = base + (uintptr_t)total_size;
+  if (limit > base) {
+    *start = base;
+    *end = limit;
+  }
 }
 
 static bool PublishApiEventInternal(

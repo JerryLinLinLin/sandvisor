@@ -170,7 +170,10 @@ internal static unsafe partial class WinFspNative
         return candidates;
     }
 
-    private static string? TryReadWinFspInstallDir(RegistryView view)
+    internal static string? TryReadWinFspInstallDir() =>
+        TryReadWinFspInstallDir(RegistryView.Registry32) ?? TryReadWinFspInstallDir(RegistryView.Registry64);
+
+    internal static string? TryReadWinFspInstallDir(RegistryView view)
     {
         if (!OperatingSystem.IsWindows())
         {
