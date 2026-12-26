@@ -1,4 +1,3 @@
-using System.Security.Cryptography;
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.IO.Compression;
@@ -6,9 +5,12 @@ using System.IO.Pipes;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using Microsoft.Extensions.Logging.Abstractions;
+using Sandvisor.App.Localization;
+using Sandvisor.App.Services;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
@@ -2927,5 +2929,59 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
             serviceSignerThumbprint: null,
             useExplicitSignerThumbprint: true);
         await Assert.ThrowsAsync<InvalidDataException>(() => unsignedVpnClient.PrepareVerifiedVpnTunnelPayloadAsync(ct));
+    }
+
+    [Fact]
+    public async Task NamedPipeBackendClientRejectsSaveAndDeleteSandboxWhenServiceIsOffline()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+        using var client = new NamedPipeBackendClient(
+            pipeName: $"SandvisorNonExistentPipe_{Guid.NewGuid():N}");
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var profile = new SandboxProfile(
+            Id: "sbx-offline-test",
+            Name: "Offline Test",
+            TemplateId: string.Empty,
+            LifecycleMode: LifecycleMode.Persistent,
+            ActiveVhdxPath: string.Empty,
+            SavedStateFilePath: null,
+            Resources: new ResourceQuotaSettings(),
+            Gpu: new GpuSettings(GpuMode.Disabled),
+            Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            Redirection: new DeviceRedirectionSettings(),
+            SharedFolders: [],
+            Snapshots: [],
+            BorderAccentHex: "#0066CC",
+            PinnedOnHome: false,
+            CreatedAtUtc: now,
+            LastUsedAtUtc: now);
+
+        IpcResponse statusResp = await client.SendAsync(
+            new IpcRequest("req-status", IpcCommands.GetStatus),
+            ct);
+        Assert.False(statusResp.Success);
+        Assert.False(client.IsServiceConnected);
+        Assert.Equal(Loc.Instance.ServiceOfflineOperationBlocked, statusResp.ErrorMessage);
+
+        IpcResponse settingsResp = await client.SendAsync(
+            new IpcRequest("req-settings", IpcCommands.UpdateSettings, Settings: new SandvisorGlobalSettings(SandvisorConstants.DefaultDataRoot)),
+            ct);
+        Assert.False(settingsResp.Success);
+        Assert.Equal(Loc.Instance.ServiceOfflineOperationBlocked, settingsResp.ErrorMessage);
+
+        IpcResponse saveResp = await client.SendAsync(
+            new IpcRequest("req-save", IpcCommands.SaveSandbox, Profile: profile),
+            ct);
+        Assert.False(saveResp.Success);
+        Assert.Equal(Loc.Instance.ServiceOfflineOperationBlocked, saveResp.ErrorMessage);
+
+        IpcResponse deleteResp = await client.SendAsync(
+            new IpcRequest("req-del", IpcCommands.DeleteSandbox, SandboxId: profile.Id),
+            ct);
+        Assert.False(deleteResp.Success);
+        Assert.Equal(Loc.Instance.ServiceOfflineOperationBlocked, deleteResp.ErrorMessage);
     }
 }

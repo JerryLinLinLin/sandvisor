@@ -24,6 +24,7 @@ using Sandvisor.Core.Skills;
 using Sandvisor.Core.Updates;
 using Sandvisor.Core.Versioning;
 using Sandvisor.Tests.Helpers;
+using Sandvisor.Tests.Helpers.Ui;
 using Sandvisor.Service.Orchestration;
 using Xunit;
 
@@ -522,6 +523,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
     }
 
     [AvaloniaFact]
+    [Trait("Category", "Ui")]
     public async Task AvaloniaUiTopBarTriggerPriorityPopoverSettingsAndSafetyModalRenderAndBehaveCorrectly()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -604,7 +606,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
         };
 
         var backend = new FakeUpdateBackendClient(seed, running);
-        using var rail = new FakeUpdateRailController();
+        using var rail = new RecordingRailSessionController();
         using var fakeUpdater = new FakeUpdateClientService(new UpdateStateSnapshot(
             Phase: UpdatePhase.UpToDate,
             Channel: UpdateChannel.Stable,
@@ -1358,30 +1360,5 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
         public Task<bool> RequestAdminSessionAsync(CancellationToken cancellationToken = default) => Task.FromResult(false);
 
         public Task RevokeAdminSessionAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
-    }
-
-    private sealed class FakeUpdateRailController : IRailSessionController
-    {
-#pragma warning disable CS0067
-        public event Action<string, int>? WindowCountChanged;
-        public event Action<string, string>? SessionError;
-        public event Action<string, int, int>? SessionDisconnected;
-#pragma warning restore CS0067
-
-        public Task ConnectAndLaunchAsync(
-            RunningSandboxInfo sandbox,
-            DeviceRedirectionSettings redirection,
-            string? guestExecutablePath,
-            string? guestFilePath,
-            string? guestWorkingDirectory,
-            string? arguments,
-            CancellationToken cancellationToken = default) => Task.CompletedTask;
-
-        public Task DisconnectSandboxAsync(string sandboxId) => Task.CompletedTask;
-        public void UpdateBorderColor(string sandboxId, string accentColorHex, string? sandboxLabel = null) { }
-        public int GetTrackedWindowCount(string sandboxId) => 0;
-        public Task ReconcileRunningSandboxesAsync(IReadOnlySet<string> activeSandboxIds, bool includeMaintenance = false) => Task.CompletedTask;
-        public void SetDebugLoggingEnabled(bool enabled) { }
-        public void Dispose() { }
     }
 }

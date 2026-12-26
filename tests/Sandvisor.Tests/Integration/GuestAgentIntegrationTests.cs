@@ -5120,4 +5120,86 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         GuestEnvironmentLayout guestLayout,
         string provisionScriptGuestPath,
         CancellationToken cancellationToken);
+
+    [Fact]
+    public void GuestInteractiveWindowMonitorRecognizesExplorerFoldersMsixAppsAndMinimizedWindowsWhileExcludingShellChrome()
+    {
+        Assert.True(Sandvisor.GuestAgent.Services.GuestInteractiveWindowMonitor.EvaluateUserApplicationWindow(
+            className: "CabinetWClass",
+            title: "SandvisorUser",
+            processFileName: "explorer.exe",
+            exStyle: 0,
+            isVisible: true,
+            isMinimized: false,
+            isCloaked: false,
+            width: 960,
+            height: 640,
+            currentProcessId: 100,
+            windowProcessId: 200));
+
+        Assert.True(Sandvisor.GuestAgent.Services.GuestInteractiveWindowMonitor.EvaluateUserApplicationWindow(
+            className: "Notepad",
+            title: "notes.txt - Notepad",
+            processFileName: "Notepad.exe",
+            exStyle: 0,
+            isVisible: true,
+            isMinimized: false,
+            isCloaked: false,
+            width: 800,
+            height: 600,
+            currentProcessId: 100,
+            windowProcessId: 300));
+
+        Assert.True(Sandvisor.GuestAgent.Services.GuestInteractiveWindowMonitor.EvaluateUserApplicationWindow(
+            className: "CabinetWClass",
+            title: "Downloads",
+            processFileName: "explorer.exe",
+            exStyle: 0,
+            isVisible: true,
+            isMinimized: true,
+            isCloaked: true,
+            width: 0,
+            height: 0,
+            currentProcessId: 100,
+            windowProcessId: 200));
+
+        Assert.False(Sandvisor.GuestAgent.Services.GuestInteractiveWindowMonitor.EvaluateUserApplicationWindow(
+            className: "Progman",
+            title: "Program Manager",
+            processFileName: "explorer.exe",
+            exStyle: 0,
+            isVisible: true,
+            isMinimized: false,
+            isCloaked: false,
+            width: 1920,
+            height: 1080,
+            currentProcessId: 100,
+            windowProcessId: 200));
+
+        Assert.False(Sandvisor.GuestAgent.Services.GuestInteractiveWindowMonitor.EvaluateUserApplicationWindow(
+            className: "Shell_TrayWnd",
+            title: string.Empty,
+            processFileName: "explorer.exe",
+            exStyle: 0,
+            isVisible: true,
+            isMinimized: false,
+            isCloaked: false,
+            width: 1920,
+            height: 48,
+            currentProcessId: 100,
+            windowProcessId: 200));
+
+        Assert.False(Sandvisor.GuestAgent.Services.GuestInteractiveWindowMonitor.EvaluateUserApplicationWindow(
+            className: "Windows.UI.Core.CoreWindow",
+            title: "Search",
+            processFileName: "SearchHost.exe",
+            exStyle: 0,
+            isVisible: true,
+            isMinimized: false,
+            isCloaked: false,
+            width: 800,
+            height: 600,
+            currentProcessId: 100,
+            windowProcessId: 400));
+    }
 }

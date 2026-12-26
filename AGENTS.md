@@ -62,7 +62,7 @@ Condensed index, codebase map, and engineering rules for coding agents working o
 
 ### Test Suite Map (`tests/Sandvisor.Tests/Integration/`)
 
-- **Non-privileged (`Category!=PrivilegedHyperV`, runs in CI)**: `AutoUpdateIntegrationTests`, `AvaloniaHeadlessUiIntegrationTests`, `BehaviorTelemetryEndToEndTests`, `CliIntegrationTests`, `GuestAgentIntegrationTests`, `GuiAutomationIntegrationTests`, `HeadlessExecAndCopyIntegrationTests`, `HostSecurityHardeningIntegrationTests`, `OsPrimitivesIntegrationTests`, `Plan9ProtocolIntegrationTests`, `RailHostAndDiagnosticsIntegrationTests`, `ServiceOrchestratorIntegrationTests`, `SetupAndCliSecurityIntegrationTests`, `ShellAndLocalizationIntegrationTests`, `TemplateSoftwareStoreIntegrationTests`, `VhdxStorageIntegrationTests`, `VpnTunnelIntegrationTests`, `ZeroTrustAndApiHookIntegrationTests` *(requires native hook DLLs + test probes built via `.\src\Sandvisor.Hook\scripts\Build-Hook.ps1 -Configuration Release -BuildTests`)*.
+- **Non-privileged (`Category!=PrivilegedHyperV`, runs in CI)**: `AutoUpdateIntegrationTests`, `BehaviorTelemetryEndToEndTests`, `CliIntegrationTests`, `GuestAgentIntegrationTests`, `GuiAutomationIntegrationTests`, `HeadlessExecAndCopyIntegrationTests`, `HostSecurityHardeningIntegrationTests`, `OsPrimitivesIntegrationTests`, `Plan9ProtocolIntegrationTests`, `RailHostAndDiagnosticsIntegrationTests`, `ServiceFileTransferAndGpuIntegrationTests`, `ServiceLifecycleAndStorageIntegrationTests`, `SetupAndCliSecurityIntegrationTests`, `ShellAndLocalizationIntegrationTests`, `StateMigrationAndOutdatedLifecycleIntegrationTests`, `TemplateProvisioningAndRemediationIntegrationTests`, `TemplateSoftwareStoreIntegrationTests`, `VhdxStorageIntegrationTests`, `VpnTunnelIntegrationTests`, `WarmStandbyPoolIntegrationTests`, `ZeroTrustAndApiHookIntegrationTests` *(requires native hook DLLs + test probes built via `.\src\Sandvisor.Hook\scripts\Build-Hook.ps1 -Configuration Release -BuildTests`)*, plus 7 Avalonia UI suites under `Integration/Ui/` (`MainWindowAndShellUiTests`, `HomeAndLaunchUiTests`, `SandboxesAndNetworkUiTests`, `TemplatesAndSoftwareStoreUiTests`, `InspectorUiTests`, `OnboardingAndSetupUiTests`, `SettingsAndActivityUiTests`, tagged `Category=Ui`).
 - **Privileged (`Category=PrivilegedHyperV`, requires Admin + Hyper-V/VMP)**: `PrivilegedVirtualizationIntegrationTests`, plus the offline VHDX compaction test in `VhdxStorageIntegrationTests`.
 
 ---
@@ -87,7 +87,7 @@ dotnet test tests/Sandvisor.Tests/Sandvisor.Tests.csproj -c Release --filter "Ca
 
 # Capture real Sandvisor UI screenshots to gitignored artifacts/
 $env:SANDVISOR_CAPTURE_SCREENSHOTS = "artifacts/ui-review/<branch>"
-dotnet test tests/Sandvisor.Tests/Sandvisor.Tests.csproj -c Release --filter "FullyQualifiedName~AvaloniaHeadlessUiIntegrationTests"
+dotnet test tests/Sandvisor.Tests/Sandvisor.Tests.csproj -c Release --filter "Category=Ui"
 Remove-Item Env:SANDVISOR_CAPTURE_SCREENSHOTS
 
 # Native AOT win-x64 publish check (run on each affected AOT project: Cli, GuestAgent, ShellExt, Setup, Service, or App)

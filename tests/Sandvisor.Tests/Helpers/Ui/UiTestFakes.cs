@@ -1,0 +1,2851 @@
+using System.Collections.Frozen;
+using System.Globalization;
+using Sandvisor.App.Services;
+using Sandvisor.App.ViewModels;
+using Sandvisor.Core.Diagnostics;
+using Sandvisor.Core.Localization;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Protocols;
+using Sandvisor.Core.Updates;
+
+namespace Sandvisor.Tests.Helpers.Ui;
+
+internal sealed class CallbackShellLanguagePreferenceService(Action<string?> onSync) : IShellLanguagePreferenceService
+{
+    public void SyncLanguage(string? configuredLanguageCode) => onSync(configuredLanguageCode);
+}
+
+internal sealed class RecordingBackendClient : ISandvisorBackendClient
+{
+    private SandvisorStateDocument _state;
+    private readonly List<RunningSandboxInfo> _running = [];
+    private readonly Dictionary<string, SandboxTelemetrySnapshot> _telemetryBySandboxId = new(StringComparer.OrdinalIgnoreCase);
+    private CreateTemplateRequest? _pendingAsyncTemplateRequest;
+
+    public event Action<bool>? ConnectionStateChanged;
+
+    public RecordingBackendClient(SandvisorStateDocument initialState, IEnumerable<RunningSandboxInfo>? initialRunning = null)
+    {
+        _state = initialState;
+        if (initialRunning is not null)
+        {
+            _running.AddRange(initialRunning);
+        }
+    }
+
+    public void SetTelemetry(string sandboxId, SandboxTelemetrySnapshot snapshot)
+    {
+        _telemetryBySandboxId[sandboxId] = snapshot;
+    }
+
+    private bool _isServiceConnected = true;
+
+    public bool IsServiceConnected
+    {
+        get => _isServiceConnected;
+        set
+        {
+            _isServiceConnected = value;
+            ConnectionStateChanged?.Invoke(value);
+        }
+    }
+
+    public bool ReturnRequiresRestartOnUpsert { get; set; }
+
+    public IReadOnlyList<IsoEditionInfo>? CustomIsoEditions { get; set; }
+
+    public IReadOnlyList<ActivityLogEntry>? CustomActivityEntries { get; set; }
+
+    public IReadOnlyList<HostVpnAdapterInfo> HostVpnAdapters { get; set; } = [];
+
+    public string? LaunchWarningMessage { get; set; }
+
+    public Queue<BuildProgressInfo> BuildProgressSequence { get; } = new();
+
+    public Queue<BuildProgressInfo> TemplateBuildProgressSequence { get; } = new();
+
+    public List<IpcRequest> SentRequests { get; } = [];
+
+    public SandvisorStateDocument CurrentState => _state;
+
+    public IReadOnlyList<SandboxProfile> PersistedSandboxes => _state.Sandboxes;
+
+    public IReadOnlyList<RunningSandboxInfo> RunningSandboxes => _running;
+
+    public Func<IpcRequest, CancellationToken, Task<IpcResponse?>>? CustomHandler { get; set; }
+
+    public bool HasAdminAccess { get; set; }
+
+    public bool? HasActiveTemplateMaintenance { get; set; }
+
+    public bool HasOtherUsersResources { get; set; }
+
+    public bool HasOtherUsersRunningSandboxes { get; set; }
+
+    public bool IsHostEnvironmentReady { get; set; } = true;
+
+    public bool IsHostOsSupported { get; set; } = true;
+
+    public bool IsHostRebootPending { get; set; }
+
+    public bool IsHostRemediationInProgress { get; set; }
+
+    public HostPrerequisiteReport? HostPrerequisites { get; set; }
+
+    public HostRemediationProgress? HostRemediationProgress { get; set; }
+
+    public Queue<HostRemediationProgress> HostRemediationSequence { get; } = new();
+
+    public bool ApproveAdminElevation { get; set; } = true;
+
+    public int AdminSessionRequestCount { get; private set; }
+
+    public int AdminSessionRevokeCount { get; private set; }
+
+    public Func<CancellationToken, Task<bool>>? AdminSessionRequestHandler { get; set; }
+
+    public void UpdateState(Func<SandvisorStateDocument, SandvisorStateDocument> updater)
+    {
+        _state = updater(_state);
+    }
+
+    public void SetRunningSandboxes(IEnumerable<RunningSandboxInfo> running)
+    {
+        _running.Clear();
+        _running.AddRange(running);
+    }
+
+    public async Task<bool> RequestAdminSessionAsync(CancellationToken cancellationToken = default)
+    {
+        AdminSessionRequestCount++;
+        bool granted = AdminSessionRequestHandler is not null
+            ? await AdminSessionRequestHandler(cancellationToken)
+            : ApproveAdminElevation;
+        if (granted)
+        {
+            HasAdminAccess = true;
+        }
+
+        return granted;
+    }
+
+    public async Task RevokeAdminSessionAsync(CancellationToken cancellationToken = default)
+    {
+        AdminSessionRevokeCount++;
+        HasAdminAccess = false;
+        _ = await SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.RevokeAdminSession),
+            cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<HostVpnAdapterInfo>> EnumerateHostVpnAdaptersAsync(
+        CancellationToken cancellationToken = default)
+    {
+        IpcResponse response = await SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.EnumerateHostVpnAdapters),
+            cancellationToken);
+        return response.Success && response.HostVpnAdapters is not null
+            ? response.HostVpnAdapters
+            : [];
+    }
+
+    public async Task<IpcResponse> SendAsync(IpcRequest request, CancellationToken cancellationToken = default)
+    {
+        SentRequests.Add(request);
+
+        if (CustomHandler is not null)
+        {
+            IpcResponse? custom = await CustomHandler(request, cancellationToken);
+            if (custom is not null)
+            {
+                return custom;
+            }
+        }
+
+        IpcResponse response = request.Command switch
+        {
+            IpcCommands.GetStatus => HandleGetStatus(request),
+
+            IpcCommands.EnumerateHostAdapters => new IpcResponse(
+                request.RequestId,
+                Success: true,
+                HostNetworkAdapters: ["Ethernet", "Wi-Fi"]),
+
+            IpcCommands.EnumerateHostVpnAdapters => new IpcResponse(
+                request.RequestId,
+                Success: true,
+                HostVpnAdapters: HostVpnAdapters),
+
+            IpcCommands.GetActivityLog => new IpcResponse(
+                request.RequestId,
+                Success: true,
+                ActivityEntries: CustomActivityEntries ??
+                [
+                    new ActivityLogEntry(
+                        1,
+                        DateTimeOffset.UtcNow.AddSeconds(-30),
+                        ActivityCategory.System,
+                        ActivitySeverity.Success,
+                        "Sandvisor service ready",
+                        "Templates: 2, Sandboxes: 1",
+                        TitleKey: "Activity.ServiceReady",
+                        DetailKey: "Activity.ServiceReadyDetail",
+                        DetailArgs: ["2", "1"]),
+                    new ActivityLogEntry(
+                        2,
+                        DateTimeOffset.UtcNow.AddSeconds(-10),
+                        ActivityCategory.Standby,
+                        ActivitySeverity.Success,
+                        "Warm standby ready (Clean System)",
+                        "Network: Internet only",
+                        TitleKey: "Activity.StandbyReady",
+                        TitleArgs: ["Clean System"],
+                        DetailKey: "Activity.StandbyReadyDetail",
+                        DetailArgs: ["Enum.Network.InternetOnly"],
+                        DiagnosticTrace: "ComputeSystemId: standby-test\nHvSocketPort: 50001\nPreBootLatencyMs: 412"),
+                ]),
+
+            IpcCommands.ClearActivityLog => new IpcResponse(
+                request.RequestId,
+                Success: true,
+                ActivityEntries: []),
+
+            IpcCommands.ExportDiagnostics => new IpcResponse(
+                request.RequestId,
+                Success: true,
+                DiagnosticBundlePath: request.Path ?? @"C:\Users\Test\Desktop\Sandvisor-Diagnostics.zip"),
+
+            IpcCommands.GetSandboxTelemetry => HandleGetSandboxTelemetry(request),
+
+            IpcCommands.GetSandboxTelemetrySummary => HandleGetSandboxTelemetrySummary(request),
+
+            IpcCommands.GetTelemetryOverview => HandleGetTelemetryOverview(request),
+
+            IpcCommands.QuerySandboxTelemetryPage => HandleQuerySandboxTelemetryPage(request),
+
+            IpcCommands.RunOfflineDiskScan => HandleRunOfflineDiskScan(request),
+
+            IpcCommands.ExtractArtifacts => new IpcResponse(
+                request.RequestId,
+                Success: true,
+                ExtractedArtifactPath: request.ExtractArtifacts?.OutputZipPath ?? @"C:\Users\Test\Desktop\Sandvisor-Artifacts.zip"),
+
+            IpcCommands.DumpProcessMemory => new IpcResponse(
+                request.RequestId,
+                Success: true,
+                MemoryDumpPath: request.DumpProcessMemory?.OutputFilePath ?? @"C:\Users\Test\Desktop\Sandvisor-Dump.dmp"),
+
+            IpcCommands.InspectIso => new IpcResponse(
+                request.RequestId,
+                Success: true,
+                IsoEditions: CustomIsoEditions ??
+                [
+                    new IsoEditionInfo(1, "Windows 11 Home", 15L * 1024 * 1024 * 1024, IsSupportedForRail: false),
+                    new IsoEditionInfo(6, "Windows 11 Pro", 16L * 1024 * 1024 * 1024, IsSupportedForRail: true),
+                    new IsoEditionInfo(7, "Windows 11 Enterprise", 16L * 1024 * 1024 * 1024, IsSupportedForRail: true),
+                ]),
+
+            IpcCommands.BuildBaseImage when request.BuildBaseImage is not null => HandleBuildBaseImage(request),
+
+            IpcCommands.GetBuildProgress => HandleGetBuildProgress(request),
+
+            IpcCommands.CreateTemplate when request.CreateTemplate is not null => HandleCreateTemplate(request),
+
+            IpcCommands.GetTemplateBuildProgress => HandleGetTemplateBuildProgress(request),
+
+            IpcCommands.CancelTemplateBuild => HandleCancelTemplateBuild(request),
+
+            IpcCommands.CloneTemplate when !string.IsNullOrWhiteSpace(request.TemplateId) => HandleCloneTemplate(request),
+
+            IpcCommands.RenameTemplate when !string.IsNullOrWhiteSpace(request.TemplateId) => HandleRenameTemplate(request),
+
+            IpcCommands.RenameBaseImage when !string.IsNullOrWhiteSpace(request.BaseImageId) => HandleRenameBaseImage(request),
+
+            IpcCommands.StartTemplateMaintenance when !string.IsNullOrWhiteSpace(request.TemplateId) => HandleStartTemplateMaintenance(request),
+
+            IpcCommands.SaveSandbox when request.Profile is not null => HandleSaveSandbox(request),
+
+            IpcCommands.RenameSandbox when !string.IsNullOrWhiteSpace(request.SandboxId) => HandleRenameSandbox(request),
+
+            IpcCommands.LaunchSandbox when request.Launch is not null => HandleLaunchSandbox(request),
+
+            IpcCommands.RestartSandbox when !string.IsNullOrWhiteSpace(request.SandboxId) => new IpcResponse(
+                request.RequestId,
+                Success: true,
+                State: _state,
+                LaunchedSandbox: new RunningSandboxInfo(
+                    SandboxId: request.SandboxId,
+                    ComputeSystemId: Guid.NewGuid().ToString("D"),
+                    Name: _state.Sandboxes.FirstOrDefault(s => s.Id == request.SandboxId)?.Name ?? "Sandbox",
+                    LifecycleMode: LifecycleMode.Persistent,
+                    State: SandboxInstanceState.Running,
+                    ActiveWindowCount: 1,
+                    ActiveProcessCount: 1,
+                    LocalRdpTunnelPort: 54321,
+                    BorderAccentHex: "#0066CC",
+                    GuestUsername: SandvisorConstants.DefaultGuestUsername,
+                    ProtectedPasswordBase64: null,
+                    StartedAtUtc: DateTimeOffset.UtcNow,
+                    LaunchCommand: new GuestLaunchDescriptor(ExecutablePath: @"C:\Windows\explorer.exe"))),
+
+            IpcCommands.UpdateSettings when request.Settings is not null => HandleUpdateSettings(request),
+
+            IpcCommands.GetHostPrerequisites => new IpcResponse(
+                request.RequestId,
+                Success: true,
+                IsHostEnvironmentReady: IsHostEnvironmentReady,
+                IsHostOsSupported: IsHostOsSupported,
+                IsHostRebootPending: IsHostRebootPending,
+                IsHostRemediationInProgress: IsHostRemediationInProgress,
+                HostPrerequisites: HostPrerequisites,
+                HostRemediationProgress: HostRemediationProgress),
+
+            IpcCommands.RemediateHostPrerequisites => HandleRemediateHostPrerequisites(request),
+
+            IpcCommands.GetHostRemediationProgress => HandleGetHostRemediationProgress(request),
+
+            IpcCommands.RequestSystemRestart => new IpcResponse(
+                request.RequestId,
+                Success: IsHostRebootPending,
+                ErrorMessage: IsHostRebootPending ? null : "No pending restart.",
+                IsHostEnvironmentReady: IsHostEnvironmentReady,
+                IsHostOsSupported: IsHostOsSupported,
+                IsHostRebootPending: IsHostRebootPending),
+
+            IpcCommands.RevokeAdminSession => HandleRevokeAdminSession(request),
+
+            IpcCommands.CancelLaunchOperation => HandleCancelLaunchOperation(request),
+
+            IpcCommands.UnmountSessionShare => HandleUnmountSessionShare(request),
+
+            _ => new IpcResponse(request.RequestId, Success: true, State: _state),
+        };
+
+        return response;
+    }
+
+    private IpcResponse HandleRevokeAdminSession(IpcRequest request)
+    {
+        HasAdminAccess = false;
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            HasAdminAccess: false,
+            HasOtherUsersResources: HasOtherUsersResources);
+    }
+
+    public IReadOnlyList<HostGpuDeviceInfo> HostGpus { get; set; } =
+    [
+        new HostGpuDeviceInfo("NVIDIA GeForce RTX 4080", @"\\?\PCI#VEN_10DE", null),
+    ];
+
+    public IReadOnlyList<CopyProgressInfo>? ActiveCopyOperations { get; set; }
+
+    public string? ActiveLaunchPhase { get; set; }
+
+    private IpcResponse HandleCancelLaunchOperation(IpcRequest request)
+    {
+        return new IpcResponse(request.RequestId, Success: true);
+    }
+
+    private IpcResponse HandleUnmountSessionShare(IpcRequest request)
+    {
+        if (!string.IsNullOrWhiteSpace(request.SandboxId) && !string.IsNullOrWhiteSpace(request.ShareId))
+        {
+            int idx = _running.FindIndex(r => string.Equals(r.SandboxId, request.SandboxId, StringComparison.OrdinalIgnoreCase));
+            if (idx >= 0 && _running[idx].ActiveSessionMounts is { Count: > 0 } mounts)
+            {
+                List<SessionMountInfo> remaining = mounts
+                    .Where(m => !string.Equals(m.ShareId, request.ShareId, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                _running[idx] = _running[idx] with
+                {
+                    ActiveSessionMounts = remaining.Count > 0 ? remaining : null,
+                };
+            }
+        }
+
+        return new IpcResponse(request.RequestId, Success: true, State: _state, RunningSandboxes: [.. _running]);
+    }
+
+    private IpcResponse HandleRemediateHostPrerequisites(IpcRequest request)
+    {
+        IsHostRemediationInProgress = true;
+        HostRemediationProgress initial = HostRemediationSequence.Count > 0
+            ? HostRemediationSequence.Dequeue()
+            : HostRemediationProgress ?? new HostRemediationProgress(
+                OperationId: "env-op-1",
+                IsRunning: true,
+                IsCompleted: false,
+                Succeeded: false,
+                RequiresReboot: false,
+                RecoveredWithoutReboot: false,
+                PercentComplete: 25,
+                Stage: SandvisorLocalizer.Get("RemediationStep.EnablingVmp"),
+                StageKey: "RemediationStep.EnablingVmp",
+                CompletedSteps:
+                [
+                    new BuildStepProgress("RemediationStep.AdminAuthorized", SandvisorLocalizer.Get("RemediationStep.AdminAuthorized")),
+                ]);
+        HostRemediationProgress = initial;
+        if (initial.IsCompleted)
+        {
+            IsHostRemediationInProgress = false;
+            IsHostRebootPending = initial.RequiresReboot;
+            if (initial.UpdatedReport is not null)
+            {
+                HostPrerequisites = initial.UpdatedReport;
+                IsHostEnvironmentReady = initial.UpdatedReport.IsRuntimeReady;
+            }
+        }
+
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            IsHostEnvironmentReady: IsHostEnvironmentReady,
+            IsHostOsSupported: IsHostOsSupported,
+            IsHostRebootPending: IsHostRebootPending,
+            IsHostRemediationInProgress: IsHostRemediationInProgress,
+            HostPrerequisites: HostPrerequisites,
+            HostRemediationProgress: initial);
+    }
+
+    private IpcResponse HandleGetHostRemediationProgress(IpcRequest request)
+    {
+        if (HostRemediationSequence.Count > 0)
+        {
+            HostRemediationProgress = HostRemediationSequence.Dequeue();
+        }
+
+        if (HostRemediationProgress is { IsCompleted: true } done)
+        {
+            IsHostRemediationInProgress = false;
+            IsHostRebootPending = done.RequiresReboot;
+            if (done.UpdatedReport is not null)
+            {
+                HostPrerequisites = done.UpdatedReport;
+                IsHostEnvironmentReady = done.UpdatedReport.IsRuntimeReady;
+            }
+        }
+
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            IsHostEnvironmentReady: IsHostEnvironmentReady,
+            IsHostOsSupported: IsHostOsSupported,
+            IsHostRebootPending: IsHostRebootPending,
+            IsHostRemediationInProgress: IsHostRemediationInProgress,
+            HostPrerequisites: HostPrerequisites,
+            HostRemediationProgress: HostRemediationProgress);
+    }
+
+    private IpcResponse HandleGetStatus(IpcRequest request)
+    {
+        bool hasCompatibleBaseImage = GuestEnvironmentCompatibility.HasAnyCompatibleBaseImage(_state);
+        bool standbyEligible = IsHostEnvironmentReady
+            && hasCompatibleBaseImage
+            && !GuestEnvironmentCompatibility.HasOutdatedTemplatesWithoutCompatible(_state);
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            State: _state,
+            RunningSandboxes: [.. _running],
+            StandbyStatus: new WarmStandbyStatus(
+                Enabled: _state.Settings.EnableWarmStandby,
+                Ready: standbyEligible,
+                TemplateId: _state.Settings.DefaultTemplateId,
+                TemplateName: "Clean System",
+                ComputeSystemId: standbyEligible ? "standby-test" : null,
+                EstimatedMemoryMb: standbyEligible ? 128 : 0),
+            HostGpus: HostGpus,
+            ActiveLaunchPhase: ActiveLaunchPhase,
+            HasAdminAccess: HasAdminAccess,
+            HasActiveTemplateMaintenance: HasActiveTemplateMaintenance ?? _running.Any(r => r.State == SandboxInstanceState.Maintenance),
+            HasOtherUsersResources: HasOtherUsersResources,
+            HasOtherUsersRunningSandboxes: HasOtherUsersRunningSandboxes,
+            ActiveCopyOperations: ActiveCopyOperations,
+            IsHostEnvironmentReady: IsHostEnvironmentReady,
+            IsHostOsSupported: IsHostOsSupported,
+            IsHostRebootPending: IsHostRebootPending,
+            IsHostRemediationInProgress: IsHostRemediationInProgress,
+            HostPrerequisites: HostPrerequisites,
+            HostRemediationProgress: HostRemediationProgress);
+    }
+
+    private IpcResponse HandleSaveSandbox(IpcRequest request)
+    {
+        SandboxProfile incoming = request.Profile!;
+        List<SandboxProfile> updated = [.. _state.Sandboxes];
+        int idx = updated.FindIndex(s => string.Equals(s.Id, incoming.Id, StringComparison.OrdinalIgnoreCase));
+        int runningIdx = _running.FindIndex(r => string.Equals(r.SandboxId, incoming.Id, StringComparison.OrdinalIgnoreCase));
+
+        // Running temporary ephemeral sandbox (absent from _state.Sandboxes): apply live changes in _running WITHOUT persisting!
+        if (idx < 0 && runningIdx >= 0)
+        {
+            RunningSandboxInfo currentRunning = _running[runningIdx];
+            string nextBorder = string.IsNullOrWhiteSpace(incoming.BorderAccentHex)
+                ? currentRunning.BorderAccentHex
+                : incoming.BorderAccentHex.Trim();
+            bool nextTelemetry = incoming.EnableBehaviorMonitoring ?? currentRunning.IsTelemetryEnabled;
+            NetworkProfileConfig currentNet = currentRunning.EffectiveNetwork
+                ?? new NetworkProfileConfig(currentRunning.NetworkMode);
+            NetworkProfileConfig nextNet = currentNet;
+            if (currentNet.Mode is NetworkIsolationMode.InternetOnly or NetworkIsolationMode.StandardNat
+                && incoming.Network is { Mode: NetworkIsolationMode.InternetOnly or NetworkIsolationMode.StandardNat } incomingNet)
+            {
+                nextNet = incomingNet;
+            }
+            else if (currentNet.Mode is NetworkIsolationMode.AirGapped or NetworkIsolationMode.VpnTunnel
+                && incoming.Network is { Mode: NetworkIsolationMode.AirGapped or NetworkIsolationMode.VpnTunnel } incomingVpnNet)
+            {
+                nextNet = incomingVpnNet;
+            }
+
+            IReadOnlyList<SharedFolderRule> currentShares = currentRunning.ActiveSharedFolders ?? [];
+            IReadOnlyList<SharedFolderRule> nextShares = currentRunning.HasPlan9Device
+                ? (incoming.SharedFolders ?? [])
+                : currentShares;
+
+            List<string> tempLiveChanges = [];
+            if (!string.Equals(currentRunning.BorderAccentHex, nextBorder, StringComparison.OrdinalIgnoreCase))
+            {
+                tempLiveChanges.Add("BorderAccent");
+            }
+
+            if (currentRunning.IsTelemetryEnabled != nextTelemetry)
+            {
+                tempLiveChanges.Add("BehaviorMonitoring");
+            }
+
+            if (!SandboxesViewModel.AreNetworksEquivalent(currentNet, nextNet))
+            {
+                tempLiveChanges.Add(
+                    currentNet.Mode is NetworkIsolationMode.AirGapped or NetworkIsolationMode.VpnTunnel
+                        ? "VpnTunnel"
+                        : "NetworkAcl");
+            }
+
+            if (currentRunning.HasPlan9Device && !currentShares.SequenceEqual(nextShares))
+            {
+                tempLiveChanges.Add("SharedFolders");
+            }
+
+            RunningSandboxInfo nextRunning = currentRunning with
+            {
+                BorderAccentHex = nextBorder,
+                IsTelemetryEnabled = nextTelemetry,
+                EffectiveNetwork = nextNet,
+                NetworkMode = nextNet.Mode,
+                ActiveSharedFolders = nextShares,
+            };
+            _running[runningIdx] = nextRunning;
+
+            if (_telemetryBySandboxId.TryGetValue(incoming.Id, out SandboxTelemetrySnapshot? existingSnap))
+            {
+                _telemetryBySandboxId[incoming.Id] = existingSnap with { IsMonitoringEnabled = nextTelemetry };
+            }
+
+            SandboxProfile transientProfile = SandboxesViewModel.CreateTransientDisplayProfile(nextRunning, _state.Settings);
+            return new IpcResponse(
+                request.RequestId,
+                Success: true,
+                State: _state,
+                Sandbox: transientProfile,
+                RequiresRestart: false,
+                LiveAppliedChanges: tempLiveChanges.Count > 0 ? tempLiveChanges : null);
+        }
+
+        SandboxProfile? previous = idx >= 0 ? updated[idx] : null;
+        if (idx >= 0)
+        {
+            updated[idx] = incoming;
+        }
+        else
+        {
+            updated.Add(incoming);
+        }
+
+        _state = _state with { Sandboxes = updated };
+
+        bool isRunning = runningIdx >= 0;
+        List<string>? liveChanges = null;
+        if (ReturnRequiresRestartOnUpsert)
+        {
+            liveChanges = ["Network ACL"];
+        }
+        else if (isRunning
+            && previous is not null
+            && (previous.EnableBehaviorMonitoring ?? _state.Settings.EnableBehaviorMonitoring)
+                != (incoming.EnableBehaviorMonitoring ?? _state.Settings.EnableBehaviorMonitoring))
+        {
+            liveChanges = ["BehaviorMonitoring"];
+        }
+
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            State: _state,
+            Sandbox: incoming,
+            RequiresRestart: ReturnRequiresRestartOnUpsert,
+            WarningMessage: ReturnRequiresRestartOnUpsert
+                ? "CPU and memory changes will apply after restarting."
+                : null,
+            LiveAppliedChanges: liveChanges);
+    }
+
+    private IpcResponse HandleLaunchSandbox(IpcRequest request)
+    {
+        LaunchSandboxRequest launch = request.Launch!;
+        string sandboxId = launch.SandboxId ?? $"eph-{Guid.NewGuid().ToString("N")[..8]}";
+        string targetFile = launch.TargetPath ?? @"C:\Windows\explorer.exe";
+        var launched = new RunningSandboxInfo(
+            SandboxId: sandboxId,
+            ComputeSystemId: Guid.NewGuid().ToString("D"),
+            Name: Path.GetFileName(targetFile),
+            LifecycleMode: launch.LifecycleMode,
+            State: SandboxInstanceState.Running,
+            ActiveWindowCount: 1,
+            ActiveProcessCount: 1,
+            LocalRdpTunnelPort: 54320,
+            BorderAccentHex: "#0066CC",
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: null,
+            StartedAtUtc: DateTimeOffset.UtcNow,
+            LaunchCommand: new GuestLaunchDescriptor(
+                ExecutablePath: targetFile,
+                WorkingDirectory: Path.GetDirectoryName(targetFile)),
+            NetworkMode: launch.CustomNetworkProfile?.Mode ?? launch.NetworkOverride ?? NetworkIsolationMode.InternetOnly,
+            TemplateId: launch.TemplateId,
+            CanSaveState: launch.LifecycleMode == LifecycleMode.Persistent);
+
+        _running.RemoveAll(r => string.Equals(r.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase));
+        _running.Add(launched);
+
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            LaunchedSandbox: launched,
+            WarningMessage: LaunchWarningMessage);
+    }
+
+    private IpcResponse HandleUpdateSettings(IpcRequest request)
+    {
+        _state = _state with { Settings = request.Settings! };
+        ConnectionStateChanged?.Invoke(true);
+        return new IpcResponse(request.RequestId, Success: true, State: _state);
+    }
+
+    private IpcResponse HandleGetSandboxTelemetry(IpcRequest request)
+    {
+        return new IpcResponse(request.RequestId, Success: true, Telemetry: ResolveSnapshot(request.SandboxId ?? string.Empty));
+    }
+
+    private IpcResponse HandleGetSandboxTelemetrySummary(IpcRequest request)
+    {
+        SandboxTelemetrySnapshot snap = ResolveSnapshot(request.SandboxId ?? string.Empty);
+        return new IpcResponse(request.RequestId, Success: true, TelemetrySummary: BuildSummary(snap));
+    }
+
+    private IpcResponse HandleGetTelemetryOverview(IpcRequest request)
+    {
+        var items = new List<TelemetrySandboxOverviewItem>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (RunningSandboxInfo r in _running)
+        {
+            if (r.State == SandboxInstanceState.Maintenance || !seen.Add(r.SandboxId))
+            {
+                continue;
+            }
+
+            items.Add(BuildOverviewItem(r.SandboxId, r.IsTelemetryEnabled));
+        }
+
+        foreach (SandboxProfile p in _state.Sandboxes)
+        {
+            if (!seen.Add(p.Id))
+            {
+                continue;
+            }
+
+            bool monitoringEnabled = p.EnableBehaviorMonitoring ?? _state.Settings.EnableBehaviorMonitoring;
+            items.Add(BuildOverviewItem(p.Id, monitoringEnabled));
+        }
+
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            TelemetryOverview: new TelemetryOverviewResponse(items));
+    }
+
+    private TelemetrySandboxOverviewItem BuildOverviewItem(string sandboxId, bool defaultMonitoringEnabled)
+    {
+        SandboxTelemetrySnapshot snap = ResolveSnapshot(sandboxId);
+        List<TelemetryArtifactRecord> artifacts = BuildTestArtifacts(snap);
+        int extractableCount = artifacts.Count(static a => a.CanExtract);
+        int persistenceCount = snap.Registry.Count(static r => r.IsPersistence);
+        int blockedCount = snap.Network.Count(static n => n.IsBlocked);
+
+        DateTimeOffset? lastEvent = null;
+        foreach (TelemetryProcessRecord p in snap.Processes)
+        {
+            if (!lastEvent.HasValue || p.StartedAtUtc > lastEvent.Value)
+            {
+                lastEvent = p.StartedAtUtc;
+            }
+        }
+
+        foreach (TelemetryFileEvent f in snap.Files)
+        {
+            if (!lastEvent.HasValue || f.TimestampUtc > lastEvent.Value)
+            {
+                lastEvent = f.TimestampUtc;
+            }
+        }
+
+        foreach (TelemetryRegistryEvent r in snap.Registry)
+        {
+            if (!lastEvent.HasValue || r.TimestampUtc > lastEvent.Value)
+            {
+                lastEvent = r.TimestampUtc;
+            }
+        }
+
+        foreach (TelemetryNetworkEvent n in snap.Network)
+        {
+            if (!lastEvent.HasValue || n.TimestampUtc > lastEvent.Value)
+            {
+                lastEvent = n.TimestampUtc;
+            }
+        }
+
+        string? primaryIcon = snap.ProcessIconsBase64 is { Count: > 0 }
+            ? snap.ProcessIconsBase64.Values.FirstOrDefault(static v => !string.IsNullOrWhiteSpace(v))
+            : null;
+
+        return new TelemetrySandboxOverviewItem(
+            SandboxId: sandboxId,
+            IsMonitoringEnabled: _telemetryBySandboxId.ContainsKey(sandboxId) ? snap.IsMonitoringEnabled : defaultMonitoringEnabled,
+            ProcessCount: snap.Processes.Count,
+            ArtifactCount: artifacts.Count,
+            ExtractableArtifactCount: extractableCount,
+            PersistenceCount: persistenceCount,
+            BlockedNetworkCount: blockedCount,
+            LastEventUtc: lastEvent,
+            PrimaryProcessIconBase64: primaryIcon);
+    }
+
+    private IpcResponse HandleQuerySandboxTelemetryPage(IpcRequest request)
+    {
+        TelemetryPageQueryRequest query = request.TelemetryPageQuery
+            ?? new TelemetryPageQueryRequest(request.SandboxId ?? string.Empty, TelemetryPageTab.ProcessTree);
+        SandboxTelemetrySnapshot snap = ResolveSnapshot(query.SandboxId);
+        return new IpcResponse(request.RequestId, Success: true, TelemetryPage: ExecutePageQuery(snap, query));
+    }
+
+    private SandboxTelemetrySnapshot ResolveSnapshot(string sandboxId)
+    {
+        if (_telemetryBySandboxId.TryGetValue(sandboxId, out SandboxTelemetrySnapshot? existing))
+        {
+            return existing;
+        }
+
+        SandboxProfile? profile = _state.Sandboxes.FirstOrDefault(
+            s => string.Equals(s.Id, sandboxId, StringComparison.OrdinalIgnoreCase));
+        RunningSandboxInfo? running = _running.FirstOrDefault(
+            r => string.Equals(r.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase));
+
+        return new SandboxTelemetrySnapshot(
+            SandboxId: sandboxId,
+            SandboxName: profile?.Name ?? running?.Name ?? sandboxId,
+            IsRunning: running is not null,
+            CanOfflineScan: !string.IsNullOrWhiteSpace(profile?.ActiveVhdxPath),
+            HasOfflineScan: false,
+            LastOfflineScanUtc: null,
+            Processes: [],
+            Files: [],
+            Registry: [],
+            Network: [],
+            LastSequence: 0,
+            IsMonitoringEnabled: profile?.EnableBehaviorMonitoring
+                ?? running?.IsTelemetryEnabled
+                ?? _state.Settings.EnableBehaviorMonitoring);
+    }
+
+    private TelemetrySummaryResponse BuildSummary(SandboxTelemetrySnapshot snap)
+    {
+        SandboxProfile? profile = _state.Sandboxes.FirstOrDefault(
+            s => string.Equals(s.Id, snap.SandboxId, StringComparison.OrdinalIgnoreCase));
+        RunningSandboxInfo? running = _running.FirstOrDefault(
+            r => string.Equals(r.SandboxId, snap.SandboxId, StringComparison.OrdinalIgnoreCase));
+        bool isMonitoringEnabled = profile?.EnableBehaviorMonitoring
+            ?? running?.IsTelemetryEnabled
+            ?? _state.Settings.EnableBehaviorMonitoring;
+
+        List<TelemetryArtifactRecord> artifacts = BuildTestArtifacts(snap);
+        bool hasExtractable = artifacts.Any(static a => a.CanExtract);
+
+        List<TelemetryProcessRecord> graphProcs = snap.Processes.Take(12).ToList();
+
+        List<TelemetryFileEvent> graphFiles = [.. snap.Files];
+        graphFiles.Sort(static (a, b) =>
+        {
+            int extCmp = b.CanExtract.CompareTo(a.CanExtract);
+            if (extCmp != 0)
+            {
+                return extCmp;
+            }
+
+            bool aDel = string.Equals(a.Action, "Deleted", StringComparison.OrdinalIgnoreCase);
+            bool bDel = string.Equals(b.Action, "Deleted", StringComparison.OrdinalIgnoreCase);
+            int delCmp = bDel.CompareTo(aDel);
+            return delCmp != 0 ? delCmp : a.Sequence.CompareTo(b.Sequence);
+        });
+        graphFiles = graphFiles.Take(5).ToList();
+
+        List<TelemetryRegistryEvent> graphReg = [.. snap.Registry];
+        graphReg.Sort(static (a, b) =>
+        {
+            int pCmp = b.IsPersistence.CompareTo(a.IsPersistence);
+            return pCmp != 0 ? pCmp : a.Sequence.CompareTo(b.Sequence);
+        });
+        graphReg = graphReg.Take(4).ToList();
+
+        List<TelemetryNetworkEvent> graphNet = [.. snap.Network];
+        graphNet.Sort(static (a, b) =>
+        {
+            int bCmp = b.IsBlocked.CompareTo(a.IsBlocked);
+            return bCmp != 0 ? bCmp : a.Sequence.CompareTo(b.Sequence);
+        });
+        graphNet = graphNet.Take(5).ToList();
+
+        Dictionary<int, string> imagePathsByPid = [];
+        for (int i = 0; i < snap.Processes.Count; i++)
+        {
+            TelemetryProcessRecord proc = snap.Processes[i];
+            if (proc.ProcessId > 0 && !string.IsNullOrWhiteSpace(proc.ImagePath))
+            {
+                imagePathsByPid[proc.ProcessId] = proc.ImagePath.Trim();
+            }
+        }
+
+        return new TelemetrySummaryResponse(
+            SandboxId: snap.SandboxId,
+            SandboxName: snap.SandboxName,
+            IsRunning: snap.IsRunning,
+            IsMonitoringEnabled: isMonitoringEnabled,
+            CanOfflineScan: snap.CanOfflineScan,
+            HasOfflineScan: snap.HasOfflineScan,
+            LastOfflineScanUtc: snap.LastOfflineScanUtc,
+            LastSequence: snap.LastSequence,
+            DatabaseSizeBytes: snap.DatabaseSizeBytes > 0 ? snap.DatabaseSizeBytes : 65536,
+            ProcessCount: snap.Processes.Count,
+            ArtifactCount: artifacts.Count,
+            FileCount: snap.Files.Count,
+            RegistryCount: snap.Registry.Count,
+            NetworkCount: snap.Network.Count,
+            HasExtractableArtifacts: hasExtractable,
+            GraphProcesses: graphProcs,
+            GraphFiles: graphFiles,
+            GraphRegistry: graphReg,
+            GraphNetwork: graphNet,
+            GraphProcessImagePathsByPid: imagePathsByPid.Count > 0 ? imagePathsByPid : null,
+            ProcessIconsBase64: snap.ProcessIconsBase64,
+            AgentHealth: snap.AgentHealth != GuestAgentHealth.Healthy
+                ? snap.AgentHealth
+                : running?.AgentHealth ?? GuestAgentHealth.Healthy,
+            ApiCount: snap.ApiEvents?.Count ?? 0,
+            SecuritySignalCount: snap.SecuritySignals?.Count ?? 0,
+            SecuritySignals: snap.SecuritySignals,
+            LatestHealthMetrics: snap.HealthMetrics);
+    }
+
+    private enum FilterBoolDomain
+    {
+        ProcessStatus = 0,
+        ArtifactSource = 1,
+        BooleanFlag = 2,
+        PersistenceFlag = 3,
+        NetworkStatus = 4,
+    }
+
+    private static TelemetryPageResponse ExecutePageQuery(SandboxTelemetrySnapshot snap, TelemetryPageQueryRequest query)
+    {
+        int maxPageSize = query.Tab == TelemetryPageTab.ProcessTree ? 500 : 200;
+        int pageSize = Math.Clamp(query.PageSize <= 0 ? 50 : query.PageSize, 1, maxPageSize);
+        string search = query.SearchText?.Trim() ?? string.Empty;
+        string filter = string.IsNullOrWhiteSpace(query.FilterKey) ? "All" : query.FilterKey.Trim();
+        string? sortCol = string.IsNullOrWhiteSpace(query.SortColumn) ? null : query.SortColumn.Trim();
+        bool desc = query.SortDescending;
+        bool hasFilterGroup = HasActiveFilterGroup(query.FilterGroup);
+
+        Dictionary<int, string> imagePathsByPid = [];
+        for (int i = 0; i < snap.Processes.Count; i++)
+        {
+            TelemetryProcessRecord proc = snap.Processes[i];
+            if (proc.ProcessId > 0 && !string.IsNullOrWhiteSpace(proc.ImagePath))
+            {
+                imagePathsByPid[proc.ProcessId] = proc.ImagePath.Trim();
+            }
+        }
+
+        switch (query.Tab)
+        {
+            case TelemetryPageTab.ProcessTree:
+            {
+                List<(TelemetryProcessRecord Proc, int Depth)> rows;
+                if (string.IsNullOrEmpty(sortCol) && string.IsNullOrEmpty(search) && filter == "All" && !hasFilterGroup)
+                {
+                    rows = BuildIndentedProcesses(snap.Processes);
+                }
+                else
+                {
+                    rows = [];
+                    for (int i = 0; i < snap.Processes.Count; i++)
+                    {
+                        TelemetryProcessRecord p = snap.Processes[i];
+                        bool matchesFilter = filter switch
+                        {
+                            "Alive" => p.IsAlive,
+                            "Exited" => !p.IsAlive,
+                            "WithSignals" => (snap.SecuritySignals ?? []).Any(s =>
+                                s.Severity > TelemetrySignalSeverity.Info
+                                && !string.Equals(s.SignalCode, "GoTlsCaptured", StringComparison.OrdinalIgnoreCase)
+                                && ((p.ProcessStartKey != 0 && s.ProcessStartKey != 0 && s.ProcessStartKey == p.ProcessStartKey)
+                                    || ((p.ProcessStartKey == 0 || s.ProcessStartKey == 0) && s.ProcessId == p.ProcessId))),
+                            _ => true,
+                        };
+                        bool matchesQuery = string.IsNullOrEmpty(search)
+                            || p.ImageName.Contains(search, StringComparison.OrdinalIgnoreCase)
+                            || p.ProcessId.ToString(CultureInfo.InvariantCulture).Contains(search, StringComparison.OrdinalIgnoreCase)
+                            || p.ParentProcessId.ToString(CultureInfo.InvariantCulture).Contains(search, StringComparison.OrdinalIgnoreCase)
+                            || (p.CommandLine?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                            || (p.ImagePath?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false);
+                        bool matchesGroup = EvaluateFilterGroup(p, query.FilterGroup, MatchesProcessCondition);
+                        if (matchesFilter && matchesQuery && matchesGroup)
+                        {
+                            rows.Add((p, 0));
+                        }
+                    }
+
+                    if (!string.IsNullOrEmpty(sortCol))
+                    {
+                        int dir = desc ? -1 : 1;
+                        rows.Sort((a, b) =>
+                        {
+                            int cmp = sortCol.ToUpperInvariant() switch
+                            {
+                                "PID" => a.Proc.ProcessId.CompareTo(b.Proc.ProcessId),
+                                "IMAGENAME" => StringComparer.OrdinalIgnoreCase.Compare(a.Proc.ImageName, b.Proc.ImageName),
+                                "PARENTPID" => a.Proc.ParentProcessId.CompareTo(b.Proc.ParentProcessId),
+                                "STATUS" => b.Proc.IsAlive.CompareTo(a.Proc.IsAlive),
+                                _ => a.Proc.StartedAtUtc.CompareTo(b.Proc.StartedAtUtc),
+                            };
+                            return (cmp == 0 ? a.Proc.ProcessId.CompareTo(b.Proc.ProcessId) : cmp) * dir;
+                        });
+                    }
+                }
+
+                int? locateIdx = null;
+                if (!string.IsNullOrWhiteSpace(query.LocateItemKey)
+                    && query.LocateItemKey.StartsWith("proc:", StringComparison.OrdinalIgnoreCase))
+                {
+                    ReadOnlySpan<char> payload = query.LocateItemKey.AsSpan(5).Trim();
+                    int found = -1;
+                    if (payload.StartsWith("k:", StringComparison.OrdinalIgnoreCase)
+                        && ulong.TryParse(payload[2..], NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong targetStartKey))
+                    {
+                        found = rows.FindIndex(r => r.Proc.ProcessStartKey == targetStartKey);
+                    }
+                    else
+                    {
+                        int colonIdx = payload.IndexOf(':');
+                        if (colonIdx > 0
+                            && int.TryParse(payload[..colonIdx], NumberStyles.Integer, CultureInfo.InvariantCulture, out int pidWithTicks)
+                            && long.TryParse(payload[(colonIdx + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out long ticks))
+                        {
+                            found = rows.FindIndex(r => r.Proc.ProcessId == pidWithTicks && r.Proc.StartedAtUtc.UtcTicks == ticks);
+                        }
+                        else if (int.TryParse(payload, NumberStyles.Integer, CultureInfo.InvariantCulture, out int targetPid))
+                        {
+                            found = rows.FindIndex(r => r.Proc.ProcessId == targetPid);
+                        }
+                    }
+
+                    if (found >= 0)
+                    {
+                        locateIdx = found;
+                    }
+                }
+
+                (int page, int totalPages, int skip, int take, int? rowOnPage) = ComputeSlice(rows.Count, query.Page, pageSize, locateIdx);
+                List<TelemetryProcessRecord> slicedProcs = new(take);
+                List<int> slicedDepths = new(take);
+                for (int i = 0; i < take; i++)
+                {
+                    slicedProcs.Add(rows[skip + i].Proc);
+                    slicedDepths.Add(rows[skip + i].Depth);
+                }
+
+                return new TelemetryPageResponse(
+                    snap.SandboxId,
+                    TelemetryPageTab.ProcessTree,
+                    page,
+                    pageSize,
+                    rows.Count,
+                    totalPages,
+                    snap.LastSequence,
+                    rowOnPage,
+                    Processes: slicedProcs,
+                    ProcessDepths: slicedDepths,
+                    ProcessImagePathsByPid: imagePathsByPid,
+                    ProcessIconsBase64: query.IncludeIcons ? snap.ProcessIconsBase64 : null);
+            }
+
+            case TelemetryPageTab.Artifacts:
+            {
+                List<TelemetryArtifactRecord> all = BuildTestArtifacts(snap);
+                List<TelemetryArtifactRecord> rows = [];
+                for (int i = 0; i < all.Count; i++)
+                {
+                    TelemetryArtifactRecord a = all[i];
+                    bool matchesFilter = filter switch
+                    {
+                        "Extractable" => a.CanExtract,
+                        "DiskDiff" => a.IsFromDiskScan,
+                        _ => true,
+                    };
+                    string procDisplay = InspectorViewModel.FormatSourceProcess(a.ProcessName, a.ProcessId, a.Source);
+                    bool matchesQuery = string.IsNullOrEmpty(search)
+                        || a.FileName.Contains(search, StringComparison.OrdinalIgnoreCase)
+                        || a.NormalizedPath.Contains(search, StringComparison.OrdinalIgnoreCase)
+                        || procDisplay.Contains(search, StringComparison.OrdinalIgnoreCase)
+                        || (a.Sha256?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false);
+                    bool matchesGroup = EvaluateFilterGroup(a, query.FilterGroup, MatchesArtifactCondition);
+                    if (matchesFilter && matchesQuery && matchesGroup)
+                    {
+                        rows.Add(a);
+                    }
+                }
+
+                int dir = desc ? -1 : 1;
+                rows.Sort((a, b) =>
+                {
+                    int cmp = (sortCol ?? "NAME").ToUpperInvariant() switch
+                    {
+                        "PATH" => StringComparer.OrdinalIgnoreCase.Compare(a.NormalizedPath, b.NormalizedPath),
+                        "PROCESS" => StringComparer.OrdinalIgnoreCase.Compare(
+                            InspectorViewModel.FormatSourceProcess(a.ProcessName, a.ProcessId, a.Source),
+                            InspectorViewModel.FormatSourceProcess(b.ProcessName, b.ProcessId, b.Source)),
+                        "SIZE" => a.SizeBytes.CompareTo(b.SizeBytes),
+                        "LASTWRITE" => a.LastWriteUtc.CompareTo(b.LastWriteUtc),
+                        "ACTION" => a.CanExtract.CompareTo(b.CanExtract),
+                        _ => StringComparer.OrdinalIgnoreCase.Compare(a.FileName, b.FileName),
+                    };
+                    if (cmp == 0)
+                    {
+                        cmp = StringComparer.OrdinalIgnoreCase.Compare(a.FileName, b.FileName);
+                    }
+
+                    return cmp * dir;
+                });
+
+                int? locateIdx = null;
+                if (!string.IsNullOrWhiteSpace(query.LocateItemKey))
+                {
+                    int found = rows.FindIndex(r => string.Equals(r.ItemKey, query.LocateItemKey, StringComparison.Ordinal));
+                    if (found >= 0)
+                    {
+                        locateIdx = found;
+                    }
+                }
+
+                (int page, int totalPages, int skip, int take, int? rowOnPage) = ComputeSlice(rows.Count, query.Page, pageSize, locateIdx);
+                return new TelemetryPageResponse(
+                    snap.SandboxId,
+                    TelemetryPageTab.Artifacts,
+                    page,
+                    pageSize,
+                    rows.Count,
+                    totalPages,
+                    snap.LastSequence,
+                    rowOnPage,
+                    Artifacts: rows.GetRange(skip, take),
+                    ProcessImagePathsByPid: imagePathsByPid);
+            }
+
+            case TelemetryPageTab.Files:
+            {
+                List<TelemetryFileEvent> rows = [];
+                for (int i = 0; i < snap.Files.Count; i++)
+                {
+                    TelemetryFileEvent ev = snap.Files[i];
+                    bool matchesFilter = filter switch
+                    {
+                        "Created" => string.Equals(ev.Action, "Created", StringComparison.OrdinalIgnoreCase),
+                        "Modified" => string.Equals(ev.Action, "Modified", StringComparison.OrdinalIgnoreCase),
+                        "Deleted" => string.Equals(ev.Action, "Deleted", StringComparison.OrdinalIgnoreCase),
+                        "Extractable" => ev.CanExtract,
+                        _ => true,
+                    };
+                    string procDisplay = InspectorViewModel.FormatSourceProcess(ev.ProcessName, ev.ProcessId, ev.Source);
+                    bool matchesQuery = string.IsNullOrEmpty(search)
+                        || ev.Path.Contains(search, StringComparison.OrdinalIgnoreCase)
+                        || ev.Action.Contains(search, StringComparison.OrdinalIgnoreCase)
+                        || InspectorViewModel.FormatFileAction(ev.Action).Contains(search, StringComparison.OrdinalIgnoreCase)
+                        || procDisplay.Contains(search, StringComparison.OrdinalIgnoreCase)
+                        || (ev.Sha256?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false);
+                    bool matchesGroup = EvaluateFilterGroup(ev, query.FilterGroup, MatchesFileCondition);
+                    if (matchesFilter && matchesQuery && matchesGroup)
+                    {
+                        rows.Add(ev);
+                    }
+                }
+
+                int dir = desc ? -1 : 1;
+                rows.Sort((a, b) =>
+                {
+                    int cmp = (sortCol ?? "SEQUENCE").ToUpperInvariant() switch
+                    {
+                        "TIMESTAMP" => a.TimestampUtc.CompareTo(b.TimestampUtc),
+                        "ACTION" => StringComparer.OrdinalIgnoreCase.Compare(a.Action, b.Action),
+                        "PATH" => StringComparer.OrdinalIgnoreCase.Compare(a.Path, b.Path),
+                        "PROCESS" => StringComparer.OrdinalIgnoreCase.Compare(
+                            InspectorViewModel.FormatSourceProcess(a.ProcessName, a.ProcessId, a.Source),
+                            InspectorViewModel.FormatSourceProcess(b.ProcessName, b.ProcessId, b.Source)),
+                        "SIZE" => a.SizeBytes.CompareTo(b.SizeBytes),
+                        _ => a.Sequence.CompareTo(b.Sequence),
+                    };
+                    return (cmp == 0 ? a.Sequence.CompareTo(b.Sequence) : cmp) * dir;
+                });
+
+                int? locateIdx = null;
+                if (!string.IsNullOrWhiteSpace(query.LocateItemKey)
+                    && query.LocateItemKey.StartsWith("file:", StringComparison.Ordinal)
+                    && long.TryParse(query.LocateItemKey.AsSpan(5), NumberStyles.Integer, CultureInfo.InvariantCulture, out long targetSeq))
+                {
+                    int found = rows.FindIndex(r => r.Sequence == targetSeq);
+                    if (found >= 0)
+                    {
+                        locateIdx = found;
+                    }
+                }
+
+                (int page, int totalPages, int skip, int take, int? rowOnPage) = ComputeSlice(rows.Count, query.Page, pageSize, locateIdx);
+                return new TelemetryPageResponse(
+                    snap.SandboxId,
+                    TelemetryPageTab.Files,
+                    page,
+                    pageSize,
+                    rows.Count,
+                    totalPages,
+                    snap.LastSequence,
+                    rowOnPage,
+                    Files: rows.GetRange(skip, take),
+                    ProcessImagePathsByPid: imagePathsByPid);
+            }
+
+            case TelemetryPageTab.Registry:
+            {
+                List<TelemetryRegistryEvent> rows = [];
+                for (int i = 0; i < snap.Registry.Count; i++)
+                {
+                    TelemetryRegistryEvent ev = snap.Registry[i];
+                    bool matchesFilter = filter switch
+                    {
+                        "Persistence" => ev.IsPersistence,
+                        "SetValue" => string.Equals(ev.Action, "SetValue", StringComparison.OrdinalIgnoreCase),
+                        "CreateKey" => string.Equals(ev.Action, "CreateKey", StringComparison.OrdinalIgnoreCase),
+                        "Delete" => ev.Action.Contains("Delete", StringComparison.OrdinalIgnoreCase),
+                        _ => true,
+                    };
+                    string procDisplay = InspectorViewModel.FormatSourceProcess(ev.ProcessName, ev.ProcessId, ev.Source);
+                    bool matchesQuery = string.IsNullOrEmpty(search)
+                        || ev.KeyPath.Contains(search, StringComparison.OrdinalIgnoreCase)
+                        || ev.Action.Contains(search, StringComparison.OrdinalIgnoreCase)
+                        || (ev.ValueName?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                        || (ev.ValueData?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                        || procDisplay.Contains(search, StringComparison.OrdinalIgnoreCase);
+                    bool matchesGroup = EvaluateFilterGroup(ev, query.FilterGroup, MatchesRegistryCondition);
+                    if (matchesFilter && matchesQuery && matchesGroup)
+                    {
+                        rows.Add(ev);
+                    }
+                }
+
+                int dir = desc ? -1 : 1;
+                rows.Sort((a, b) =>
+                {
+                    int cmp = (sortCol ?? "SEQUENCE").ToUpperInvariant() switch
+                    {
+                        "TIMESTAMP" => a.TimestampUtc.CompareTo(b.TimestampUtc),
+                        "ACTION" => StringComparer.OrdinalIgnoreCase.Compare(a.Action, b.Action),
+                        "KEYPATH" => StringComparer.OrdinalIgnoreCase.Compare(a.KeyPath, b.KeyPath),
+                        "PROCESS" => StringComparer.OrdinalIgnoreCase.Compare(
+                            InspectorViewModel.FormatSourceProcess(a.ProcessName, a.ProcessId, a.Source),
+                            InspectorViewModel.FormatSourceProcess(b.ProcessName, b.ProcessId, b.Source)),
+                        _ => a.Sequence.CompareTo(b.Sequence),
+                    };
+                    return (cmp == 0 ? a.Sequence.CompareTo(b.Sequence) : cmp) * dir;
+                });
+
+                int? locateIdx = null;
+                if (!string.IsNullOrWhiteSpace(query.LocateItemKey)
+                    && query.LocateItemKey.StartsWith("reg:", StringComparison.Ordinal)
+                    && long.TryParse(query.LocateItemKey.AsSpan(4), NumberStyles.Integer, CultureInfo.InvariantCulture, out long targetSeq))
+                {
+                    int found = rows.FindIndex(r => r.Sequence == targetSeq);
+                    if (found >= 0)
+                    {
+                        locateIdx = found;
+                    }
+                }
+
+                (int page, int totalPages, int skip, int take, int? rowOnPage) = ComputeSlice(rows.Count, query.Page, pageSize, locateIdx);
+                return new TelemetryPageResponse(
+                    snap.SandboxId,
+                    TelemetryPageTab.Registry,
+                    page,
+                    pageSize,
+                    rows.Count,
+                    totalPages,
+                    snap.LastSequence,
+                    rowOnPage,
+                    Registry: rows.GetRange(skip, take),
+                    ProcessImagePathsByPid: imagePathsByPid);
+            }
+
+            default:
+            {
+                List<TelemetryNetworkEvent> rows = [];
+                for (int i = 0; i < snap.Network.Count; i++)
+                {
+                    TelemetryNetworkEvent ev = snap.Network[i];
+                    bool matchesFilter = filter switch
+                    {
+                        "Blocked" => ev.IsBlocked,
+                        "Allowed" => !ev.IsBlocked,
+                        "TCP" => string.Equals(ev.Protocol, "TCP", StringComparison.OrdinalIgnoreCase),
+                        "UDP" => string.Equals(ev.Protocol, "UDP", StringComparison.OrdinalIgnoreCase),
+                        "DNS" => string.Equals(ev.Protocol, "DNS", StringComparison.OrdinalIgnoreCase),
+                        _ => true,
+                    };
+                    string procDisplay = InspectorViewModel.FormatSourceProcess(ev.ProcessName, ev.ProcessId, ev.Source);
+                    bool matchesQuery = string.IsNullOrEmpty(search)
+                        || ev.RemoteEndpoint.Contains(search, StringComparison.OrdinalIgnoreCase)
+                        || (ev.DomainName?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                        || ev.Protocol.Contains(search, StringComparison.OrdinalIgnoreCase)
+                        || ev.RemotePort.ToString(CultureInfo.InvariantCulture).Contains(search, StringComparison.OrdinalIgnoreCase)
+                        || procDisplay.Contains(search, StringComparison.OrdinalIgnoreCase);
+                    bool matchesGroup = EvaluateFilterGroup(ev, query.FilterGroup, MatchesNetworkCondition);
+                    if (matchesFilter && matchesQuery && matchesGroup)
+                    {
+                        rows.Add(ev);
+                    }
+                }
+
+                int dir = desc ? -1 : 1;
+                rows.Sort((a, b) =>
+                {
+                    int cmp = (sortCol ?? "SEQUENCE").ToUpperInvariant() switch
+                    {
+                        "TIMESTAMP" => a.TimestampUtc.CompareTo(b.TimestampUtc),
+                        "PROTOCOL" => StringComparer.OrdinalIgnoreCase.Compare(a.Protocol, b.Protocol),
+                        "DESTINATION" => StringComparer.OrdinalIgnoreCase.Compare(
+                            InspectorViewModel.FormatNetworkDestination(a),
+                            InspectorViewModel.FormatNetworkDestination(b)),
+                        "PROCESS" => StringComparer.OrdinalIgnoreCase.Compare(
+                            InspectorViewModel.FormatSourceProcess(a.ProcessName, a.ProcessId, a.Source),
+                            InspectorViewModel.FormatSourceProcess(b.ProcessName, b.ProcessId, b.Source)),
+                        "STATUS" => a.IsBlocked.CompareTo(b.IsBlocked),
+                        _ => a.Sequence.CompareTo(b.Sequence),
+                    };
+                    return (cmp == 0 ? a.Sequence.CompareTo(b.Sequence) : cmp) * dir;
+                });
+
+                int? locateIdx = null;
+                if (!string.IsNullOrWhiteSpace(query.LocateItemKey)
+                    && query.LocateItemKey.StartsWith("net:", StringComparison.Ordinal)
+                    && long.TryParse(query.LocateItemKey.AsSpan(4), NumberStyles.Integer, CultureInfo.InvariantCulture, out long targetSeq))
+                {
+                    int found = rows.FindIndex(r => r.Sequence == targetSeq);
+                    if (found >= 0)
+                    {
+                        locateIdx = found;
+                    }
+                }
+
+                (int page, int totalPages, int skip, int take, int? rowOnPage) = ComputeSlice(rows.Count, query.Page, pageSize, locateIdx);
+                return new TelemetryPageResponse(
+                    snap.SandboxId,
+                    TelemetryPageTab.Network,
+                    page,
+                    pageSize,
+                    rows.Count,
+                    totalPages,
+                    snap.LastSequence,
+                    rowOnPage,
+                    Network: rows.GetRange(skip, take),
+                    ProcessImagePathsByPid: imagePathsByPid);
+            }
+
+            case TelemetryPageTab.Api:
+            {
+                IReadOnlyList<TelemetryApiEvent> allApis = snap.ApiEvents ?? [];
+                List<TelemetryApiEvent> rows = [];
+                for (int i = 0; i < allApis.Count; i++)
+                {
+                    TelemetryApiEvent ev = allApis[i];
+                    bool matchesFilterKey = MatchesApiFilterKey(ev, filter);
+                    string procDisplay = InspectorViewModel.FormatSourceProcess(ev.ProcessName, ev.ProcessId, ev.Source);
+                    bool matchesQuery = string.IsNullOrEmpty(search)
+                        || ev.ApiName.Contains(search, StringComparison.OrdinalIgnoreCase)
+                        || ev.Category.Contains(search, StringComparison.OrdinalIgnoreCase)
+                        || (ev.ModuleName?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                        || (ev.ArgumentsSummary?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                        || (ev.ReturnStatus?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                        || (ev.CallerModule?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                        || (ev.Detail?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                        || procDisplay.Contains(search, StringComparison.OrdinalIgnoreCase);
+                    bool matchesGroup = EvaluateFilterGroup(ev, query.FilterGroup, MatchesApiCondition);
+                    if (matchesFilterKey && matchesQuery && matchesGroup)
+                    {
+                        rows.Add(ev);
+                    }
+                }
+
+                int dir = desc ? -1 : 1;
+                rows.Sort((a, b) =>
+                {
+                    int cmp = (sortCol ?? "TIMESTAMP").ToUpperInvariant() switch
+                    {
+                        "TIMESTAMP" or "TIME" => a.TimestampUtc.CompareTo(b.TimestampUtc),
+                        "PROCESS" => StringComparer.OrdinalIgnoreCase.Compare(
+                            InspectorViewModel.FormatSourceProcess(a.ProcessName, a.ProcessId, a.Source),
+                            InspectorViewModel.FormatSourceProcess(b.ProcessName, b.ProcessId, b.Source)),
+                        "CATEGORY" => StringComparer.OrdinalIgnoreCase.Compare(a.Category, b.Category),
+                        "API" or "APINAME" => StringComparer.OrdinalIgnoreCase.Compare(a.ApiName, b.ApiName),
+                        "ARGUMENTS" => StringComparer.OrdinalIgnoreCase.Compare(a.ArgumentsSummary ?? string.Empty, b.ArgumentsSummary ?? string.Empty),
+                        "RESULT" or "RETURNSTATUS" => StringComparer.OrdinalIgnoreCase.Compare(a.ReturnStatus ?? string.Empty, b.ReturnStatus ?? string.Empty),
+                        _ => a.Sequence.CompareTo(b.Sequence),
+                    };
+                    return (cmp == 0 ? a.Sequence.CompareTo(b.Sequence) : cmp) * dir;
+                });
+
+                int? locateIdx = null;
+                if (!string.IsNullOrWhiteSpace(query.LocateItemKey)
+                    && query.LocateItemKey.StartsWith("api:", StringComparison.Ordinal)
+                    && long.TryParse(query.LocateItemKey.AsSpan(4), NumberStyles.Integer, CultureInfo.InvariantCulture, out long targetSeq))
+                {
+                    int found = rows.FindIndex(r => r.Sequence == targetSeq);
+                    if (found >= 0)
+                    {
+                        locateIdx = found;
+                    }
+                }
+
+                (int page, int totalPages, int skip, int take, int? rowOnPage) = ComputeSlice(rows.Count, query.Page, pageSize, locateIdx);
+                return new TelemetryPageResponse(
+                    snap.SandboxId,
+                    TelemetryPageTab.Api,
+                    page,
+                    pageSize,
+                    rows.Count,
+                    totalPages,
+                    snap.LastSequence,
+                    rowOnPage,
+                    ProcessImagePathsByPid: imagePathsByPid,
+                    ProcessIconsBase64: query.IncludeIcons ? snap.ProcessIconsBase64 : null,
+                    ApiEvents: rows.GetRange(skip, take));
+            }
+        }
+    }
+
+    private static bool HasActiveFilterGroup(TelemetryFilterGroup? group)
+    {
+        if (group?.Conditions is null || group.Conditions.Count == 0)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < group.Conditions.Count; i++)
+        {
+            TelemetryFilterCondition? c = group.Conditions[i];
+            if (c is not null && !string.IsNullOrWhiteSpace(c.Field) && !string.IsNullOrWhiteSpace(c.Value))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool EvaluateFilterGroup<TRow>(
+        TRow row,
+        TelemetryFilterGroup? group,
+        Func<TRow, string, TelemetryFilterOperator, string, bool> predicate)
+    {
+        if (group?.Conditions is null || group.Conditions.Count == 0)
+        {
+            return true;
+        }
+
+        bool isOr = group.Logic == TelemetryFilterLogic.Or;
+        bool sawCondition = false;
+
+        for (int i = 0; i < group.Conditions.Count; i++)
+        {
+            TelemetryFilterCondition? c = group.Conditions[i];
+            if (c is null)
+            {
+                continue;
+            }
+
+            string field = c.Field?.Trim() ?? string.Empty;
+            string value = c.Value?.Trim() ?? string.Empty;
+            if (field.Length == 0 || value.Length == 0)
+            {
+                continue;
+            }
+
+            sawCondition = true;
+            bool matched = predicate(row, field, c.Operator, value);
+            if (isOr && matched)
+            {
+                return true;
+            }
+
+            if (!isOr && !matched)
+            {
+                return false;
+            }
+        }
+
+        return !sawCondition || !isOr;
+    }
+
+    private static bool MatchesProcessCondition(TelemetryProcessRecord p, string field, TelemetryFilterOperator op, string value)
+    {
+        return field.ToLowerInvariant() switch
+        {
+            "pid" => EvaluateNumericFilter(p.ProcessId, op, value, isByteSize: false),
+            "ppid" => EvaluateNumericFilter(p.ParentProcessId, op, value, isByteSize: false),
+            "name" or "imagename" => EvaluateTextFilter(p.ImageName, op, value),
+            "path" or "imagepath" => EvaluateTextFilter(p.ImagePath, op, value),
+            "commandline" => EvaluateTextFilter(p.CommandLine, op, value),
+            "status" => EvaluateBoolEnumFilter(p.IsAlive, FilterBoolDomain.ProcessStatus, op, value),
+            "method" or "creationmethod" => EvaluateTextFilter(p.CreationMethod, op, value),
+            _ => false,
+        };
+    }
+
+    private static bool MatchesArtifactCondition(TelemetryArtifactRecord a, string field, TelemetryFilterOperator op, string value)
+    {
+        return field.ToLowerInvariant() switch
+        {
+            "name" or "filename" => EvaluateTextFilter(a.FileName, op, value),
+            "path" => EvaluateTextFilter(a.NormalizedPath, op, value),
+            "process" => EvaluateTextFilter(a.ProcessName, op, value),
+            "pid" => EvaluateNumericFilter(a.ProcessId, op, value, isByteSize: false),
+            "size" => EvaluateNumericFilter(a.SizeBytes, op, value, isByteSize: true),
+            "action" => EvaluateTextFilter(a.InitialAction, op, value),
+            "source" => MatchesArtifactSourceCondition(a, op, value),
+            "extractable" => EvaluateBoolEnumFilter(a.CanExtract, FilterBoolDomain.BooleanFlag, op, value),
+            _ => false,
+        };
+    }
+
+    private static bool MatchesFileCondition(TelemetryFileEvent ev, string field, TelemetryFilterOperator op, string value)
+    {
+        return field.ToLowerInvariant() switch
+        {
+            "seq" or "sequence" => EvaluateNumericFilter(ev.Sequence, op, value, isByteSize: false),
+            "action" => EvaluateTextFilter(ev.Action, op, value),
+            "path" => EvaluateTextFilter(ev.Path, op, value),
+            "process" => EvaluateTextFilter(ev.ProcessName, op, value),
+            "pid" => EvaluateNumericFilter(ev.ProcessId, op, value, isByteSize: false),
+            "size" => EvaluateNumericFilter(ev.SizeBytes, op, value, isByteSize: true),
+            "extractable" => EvaluateBoolEnumFilter(ev.CanExtract, FilterBoolDomain.BooleanFlag, op, value),
+            _ => false,
+        };
+    }
+
+    private static bool MatchesRegistryCondition(TelemetryRegistryEvent ev, string field, TelemetryFilterOperator op, string value)
+    {
+        return field.ToLowerInvariant() switch
+        {
+            "seq" or "sequence" => EvaluateNumericFilter(ev.Sequence, op, value, isByteSize: false),
+            "action" => EvaluateTextFilter(ev.Action, op, value),
+            "key" or "keypath" => EvaluateTextFilter(ev.KeyPath, op, value),
+            "valuename" => EvaluateTextFilter(ev.ValueName, op, value),
+            "valuedata" => EvaluateTextFilter(ev.ValueData, op, value),
+            "process" => EvaluateTextFilter(ev.ProcessName, op, value),
+            "pid" => EvaluateNumericFilter(ev.ProcessId, op, value, isByteSize: false),
+            "persistence" => EvaluateBoolEnumFilter(ev.IsPersistence, FilterBoolDomain.PersistenceFlag, op, value),
+            _ => false,
+        };
+    }
+
+    private static bool MatchesNetworkCondition(TelemetryNetworkEvent ev, string field, TelemetryFilterOperator op, string value)
+    {
+        return field.ToLowerInvariant() switch
+        {
+            "seq" or "sequence" => EvaluateNumericFilter(ev.Sequence, op, value, isByteSize: false),
+            "protocol" => EvaluateTextFilter(ev.Protocol, op, value),
+            "destination" or "endpoint" => EvaluateNetworkDestinationFilter(ev, op, value),
+            "port" => EvaluateNumericFilter(ev.RemotePort, op, value, isByteSize: false),
+            "process" => EvaluateTextFilter(ev.ProcessName, op, value),
+            "pid" => EvaluateNumericFilter(ev.ProcessId, op, value, isByteSize: false),
+            "status" => EvaluateBoolEnumFilter(ev.IsBlocked, FilterBoolDomain.NetworkStatus, op, value),
+            _ => false,
+        };
+    }
+
+    private static bool MatchesApiCondition(TelemetryApiEvent ev, string field, TelemetryFilterOperator op, string value)
+    {
+        return field.ToLowerInvariant() switch
+        {
+            "seq" or "sequence" => EvaluateNumericFilter(ev.Sequence, op, value, isByteSize: false),
+            "time" or "timestamp" => EvaluateTextFilter(ev.TimestampUtc.ToString("O", CultureInfo.InvariantCulture), op, value),
+            "process" => EvaluateTextFilter(ev.ProcessName, op, value),
+            "pid" => EvaluateNumericFilter(ev.ProcessId, op, value, isByteSize: false),
+            "tid" => EvaluateNumericFilter(ev.ThreadId, op, value, isByteSize: false),
+            "category" => MatchesApiCategoryCondition(ev, op, value),
+            "api" or "apiname" => EvaluateTextFilter(ev.ApiName, op, value),
+            "module" => EvaluateTextFilter(ev.ModuleName, op, value),
+            "arguments" => EvaluateTextFilter(ev.ArgumentsSummary, op, value),
+            "result" or "returnstatus" => EvaluateTextFilter(ev.ReturnStatus, op, value),
+            "caller" or "callermodule" => EvaluateTextFilter(ev.CallerModule, op, value),
+            "trust_tier" or "trusttier" or "callertier" or "callertrusttier" => EvaluateNumericFilter(ev.CallerTrustTier, op, value, isByteSize: false),
+            "source" => EvaluateTextFilter(ev.Source.ToString(), op, value),
+            "flagged" => EvaluateBoolEnumFilter(InspectorSignalTaxonomy.IsFlaggedApiEvent(ev), FilterBoolDomain.BooleanFlag, op, value),
+            _ => false,
+        };
+    }
+
+    private static bool MatchesArtifactSourceCondition(TelemetryArtifactRecord a, TelemetryFilterOperator op, string value)
+    {
+        string normalized = value.Trim().ToLowerInvariant();
+        bool matched = normalized switch
+        {
+            "diskdiff" or "diskscan" or "disk scan" or "offline" or "true" or "1" => a.IsFromDiskScan,
+            "userapihook" or "memorycapture" or "memory" or "apihook" => a.Source == TelemetrySource.UserApiHook,
+            "live" or "livekernel" or "realtime" or "false" or "0" => !a.IsFromDiskScan && a.Source != TelemetrySource.UserApiHook,
+            _ => false,
+        };
+        return op is TelemetryFilterOperator.NotEquals or TelemetryFilterOperator.NotContains
+            ? !matched
+            : matched;
+    }
+
+    private static bool MatchesApiFilterKey(TelemetryApiEvent ev, string filterKey)
+    {
+        if (string.IsNullOrWhiteSpace(filterKey)
+            || string.Equals(filterKey, "All", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (string.Equals(filterKey, "Flagged", StringComparison.OrdinalIgnoreCase))
+        {
+            return InspectorSignalTaxonomy.IsFlaggedApiEvent(ev);
+        }
+
+        if (filterKey.StartsWith("Flagged:", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!InspectorSignalTaxonomy.IsFlaggedApiEvent(ev))
+            {
+                return false;
+            }
+
+            string catPart = filterKey["Flagged:".Length..].Trim();
+            return string.IsNullOrEmpty(catPart)
+                || string.Equals(catPart, "All", StringComparison.OrdinalIgnoreCase)
+                || MatchesApiCategoryCondition(ev, TelemetryFilterOperator.Equals, catPart);
+        }
+
+        return MatchesApiCategoryCondition(ev, TelemetryFilterOperator.Equals, filterKey);
+    }
+
+    private static bool MatchesApiCategoryCondition(TelemetryApiEvent ev, TelemetryFilterOperator op, string value)
+    {
+        if (op is TelemetryFilterOperator.Equals or TelemetryFilterOperator.NotEquals)
+        {
+            string trimmed = value.Trim();
+            bool isCanonical = trimmed.Equals("Process", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Equals("Memory", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Equals("File", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Equals("Registry", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Equals("Network", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Equals("Crypto", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Equals("Script", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Equals("System", StringComparison.OrdinalIgnoreCase);
+
+            if (isCanonical)
+            {
+                string canonicalActual = InspectorSignalTaxonomy.NormalizeApiCategoryKey(ev.Category, ev.ModuleName);
+                bool matched = string.Equals(canonicalActual, trimmed, StringComparison.OrdinalIgnoreCase);
+                return op == TelemetryFilterOperator.NotEquals ? !matched : matched;
+            }
+        }
+
+        return EvaluateTextFilter(ev.Category, op, value);
+    }
+
+    private static bool EvaluateTextFilter(string? raw, TelemetryFilterOperator op, string value)
+    {
+        string text = raw ?? string.Empty;
+        return op switch
+        {
+            TelemetryFilterOperator.Equals => string.Equals(text, value, StringComparison.OrdinalIgnoreCase),
+            TelemetryFilterOperator.NotEquals => !string.Equals(text, value, StringComparison.OrdinalIgnoreCase),
+            TelemetryFilterOperator.Contains => text.Contains(value, StringComparison.OrdinalIgnoreCase),
+            TelemetryFilterOperator.NotContains => !text.Contains(value, StringComparison.OrdinalIgnoreCase),
+            TelemetryFilterOperator.StartsWith => text.StartsWith(value, StringComparison.OrdinalIgnoreCase),
+            TelemetryFilterOperator.GreaterThan => StringComparer.OrdinalIgnoreCase.Compare(text, value) > 0,
+            TelemetryFilterOperator.LessThan => StringComparer.OrdinalIgnoreCase.Compare(text, value) < 0,
+            _ => false,
+        };
+    }
+
+    private static bool EvaluateNetworkDestinationFilter(TelemetryNetworkEvent ev, TelemetryFilterOperator op, string value)
+    {
+        string domain = ev.DomainName ?? string.Empty;
+        string endpoint = ev.RemoteEndpoint ?? string.Empty;
+        string combined = $"{domain} {endpoint}".Trim();
+        return op switch
+        {
+            TelemetryFilterOperator.Equals =>
+                string.Equals(domain, value, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(endpoint, value, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(combined, value, StringComparison.OrdinalIgnoreCase),
+            TelemetryFilterOperator.NotEquals =>
+                !string.Equals(domain, value, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(endpoint, value, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(combined, value, StringComparison.OrdinalIgnoreCase),
+            TelemetryFilterOperator.Contains => combined.Contains(value, StringComparison.OrdinalIgnoreCase),
+            TelemetryFilterOperator.NotContains => !combined.Contains(value, StringComparison.OrdinalIgnoreCase),
+            TelemetryFilterOperator.StartsWith =>
+                domain.StartsWith(value, StringComparison.OrdinalIgnoreCase)
+                || endpoint.StartsWith(value, StringComparison.OrdinalIgnoreCase),
+            TelemetryFilterOperator.GreaterThan => StringComparer.OrdinalIgnoreCase.Compare(combined, value) > 0,
+            TelemetryFilterOperator.LessThan => StringComparer.OrdinalIgnoreCase.Compare(combined, value) < 0,
+            _ => false,
+        };
+    }
+
+    private static bool EvaluateNumericFilter(long actual, TelemetryFilterOperator op, string value, bool isByteSize)
+    {
+        if (op is TelemetryFilterOperator.Contains or TelemetryFilterOperator.NotContains or TelemetryFilterOperator.StartsWith)
+        {
+            string actualText = actual.ToString(CultureInfo.InvariantCulture);
+            return op switch
+            {
+                TelemetryFilterOperator.Contains => actualText.Contains(value, StringComparison.Ordinal),
+                TelemetryFilterOperator.NotContains => !actualText.Contains(value, StringComparison.Ordinal),
+                TelemetryFilterOperator.StartsWith => actualText.StartsWith(value, StringComparison.Ordinal),
+                _ => false,
+            };
+        }
+
+        bool parsed = isByteSize
+            ? TryParseFilterByteSize(value, out long target)
+            : long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out target);
+
+        if (!parsed)
+        {
+            return op == TelemetryFilterOperator.NotEquals;
+        }
+
+        return op switch
+        {
+            TelemetryFilterOperator.Equals => actual == target,
+            TelemetryFilterOperator.NotEquals => actual != target,
+            TelemetryFilterOperator.GreaterThan => actual > target,
+            TelemetryFilterOperator.LessThan => actual < target,
+            _ => false,
+        };
+    }
+
+    private static bool TryParseFilterByteSize(string rawValue, out long bytes)
+    {
+        bytes = 0;
+        if (string.IsNullOrWhiteSpace(rawValue))
+        {
+            return false;
+        }
+
+        string trimmed = rawValue.Trim();
+        if (long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out long exactBytes))
+        {
+            bytes = exactBytes;
+            return true;
+        }
+
+        double multiplier = 1.0;
+        ReadOnlySpan<char> numericSpan = trimmed.AsSpan();
+        if (trimmed.EndsWith("GB", StringComparison.OrdinalIgnoreCase))
+        {
+            multiplier = 1024.0 * 1024.0 * 1024.0;
+            numericSpan = numericSpan[..^2].Trim();
+        }
+        else if (trimmed.EndsWith("MB", StringComparison.OrdinalIgnoreCase))
+        {
+            multiplier = 1024.0 * 1024.0;
+            numericSpan = numericSpan[..^2].Trim();
+        }
+        else if (trimmed.EndsWith("KB", StringComparison.OrdinalIgnoreCase))
+        {
+            multiplier = 1024.0;
+            numericSpan = numericSpan[..^2].Trim();
+        }
+        else if (trimmed.EndsWith("B", StringComparison.OrdinalIgnoreCase))
+        {
+            numericSpan = numericSpan[..^1].Trim();
+        }
+        else if (trimmed.EndsWith("G", StringComparison.OrdinalIgnoreCase))
+        {
+            multiplier = 1024.0 * 1024.0 * 1024.0;
+            numericSpan = numericSpan[..^1].Trim();
+        }
+        else if (trimmed.EndsWith("M", StringComparison.OrdinalIgnoreCase))
+        {
+            multiplier = 1024.0 * 1024.0;
+            numericSpan = numericSpan[..^1].Trim();
+        }
+        else if (trimmed.EndsWith("K", StringComparison.OrdinalIgnoreCase))
+        {
+            multiplier = 1024.0;
+            numericSpan = numericSpan[..^1].Trim();
+        }
+
+        if (numericSpan.IsEmpty
+            || !double.TryParse(numericSpan, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed)
+            || !double.IsFinite(parsed))
+        {
+            return false;
+        }
+
+        double scaled = Math.Round(parsed * multiplier, MidpointRounding.AwayFromZero);
+        if (scaled < long.MinValue || scaled > long.MaxValue)
+        {
+            return false;
+        }
+
+        bytes = (long)scaled;
+        return true;
+    }
+
+    private static bool EvaluateBoolEnumFilter(bool actualFlag, FilterBoolDomain domain, TelemetryFilterOperator op, string value)
+    {
+        if (!TryParseBoolDomain(domain, value, out int target))
+        {
+            return op is TelemetryFilterOperator.NotEquals or TelemetryFilterOperator.NotContains;
+        }
+
+        int actual = actualFlag ? 1 : 0;
+        return op switch
+        {
+            TelemetryFilterOperator.Equals
+                or TelemetryFilterOperator.Contains
+                or TelemetryFilterOperator.StartsWith => actual == target,
+            TelemetryFilterOperator.NotEquals
+                or TelemetryFilterOperator.NotContains => actual != target,
+            TelemetryFilterOperator.GreaterThan => actual > target,
+            TelemetryFilterOperator.LessThan => actual < target,
+            _ => false,
+        };
+    }
+
+    private static bool TryParseBoolDomain(FilterBoolDomain domain, string rawValue, out int intValue)
+    {
+        intValue = 0;
+        string normalized = rawValue.Trim().ToLowerInvariant();
+        if (normalized.Length == 0)
+        {
+            return false;
+        }
+
+        switch (domain)
+        {
+            case FilterBoolDomain.ProcessStatus:
+                if (normalized is "alive" or "running" or "active" or "true" or "1")
+                {
+                    intValue = 1;
+                    return true;
+                }
+
+                if (normalized is "exited" or "stopped" or "terminated" or "dead" or "false" or "0")
+                {
+                    intValue = 0;
+                    return true;
+                }
+
+                return false;
+
+            case FilterBoolDomain.ArtifactSource:
+                if (normalized is "diskdiff" or "diskscan" or "disk scan" or "offline" or "true" or "1")
+                {
+                    intValue = 1;
+                    return true;
+                }
+
+                if (normalized is "live" or "livekernel" or "realtime" or "false" or "0")
+                {
+                    intValue = 0;
+                    return true;
+                }
+
+                return false;
+
+            case FilterBoolDomain.BooleanFlag:
+                if (normalized is "true" or "1" or "yes" or "extractable")
+                {
+                    intValue = 1;
+                    return true;
+                }
+
+                if (normalized is "false" or "0" or "no")
+                {
+                    intValue = 0;
+                    return true;
+                }
+
+                return false;
+
+            case FilterBoolDomain.PersistenceFlag:
+                if (normalized is "true" or "1" or "yes" or "persistence" or "autorun")
+                {
+                    intValue = 1;
+                    return true;
+                }
+
+                if (normalized is "false" or "0" or "no")
+                {
+                    intValue = 0;
+                    return true;
+                }
+
+                return false;
+
+            case FilterBoolDomain.NetworkStatus:
+                if (normalized is "blocked" or "denied" or "drop" or "dropped" or "true" or "1")
+                {
+                    intValue = 1;
+                    return true;
+                }
+
+                if (normalized is "allowed" or "permitted" or "pass" or "false" or "0")
+                {
+                    intValue = 0;
+                    return true;
+                }
+
+                return false;
+
+            default:
+                return false;
+        }
+    }
+
+    private static (int Page, int TotalPages, int Skip, int Take, int? RowOnPage) ComputeSlice(
+        int totalCount,
+        int requestedPage,
+        int pageSize,
+        int? locatedGlobalIndex)
+    {
+        int totalPages = Math.Max(1, (totalCount + pageSize - 1) / pageSize);
+        int page = locatedGlobalIndex.HasValue
+            ? (locatedGlobalIndex.Value / pageSize) + 1
+            : Math.Clamp(requestedPage, 1, totalPages);
+        int skip = (page - 1) * pageSize;
+        int take = Math.Min(pageSize, Math.Max(0, totalCount - skip));
+        int? rowOnPage = locatedGlobalIndex.HasValue ? locatedGlobalIndex.Value % pageSize : null;
+        return (page, totalPages, skip, take, rowOnPage);
+    }
+
+    private static List<(TelemetryProcessRecord Proc, int Depth)> BuildIndentedProcesses(IReadOnlyList<TelemetryProcessRecord> processes)
+    {
+        Dictionary<string, TelemetryProcessRecord> byKey = new(processes.Count, StringComparer.Ordinal);
+        Dictionary<ulong, string> keyByStartKey = new(processes.Count);
+        Dictionary<int, string> keyByPid = new(processes.Count);
+        for (int i = 0; i < processes.Count; i++)
+        {
+            TelemetryProcessRecord p = processes[i];
+            string key = InspectorViewModel.GetProcessItemKey(p);
+            byKey[key] = p;
+            if (p.ProcessStartKey != 0)
+            {
+                keyByStartKey[p.ProcessStartKey] = key;
+            }
+
+            if (p.ProcessId > 0)
+            {
+                keyByPid[p.ProcessId] = key;
+            }
+        }
+
+        Dictionary<string, List<TelemetryProcessRecord>> children = new(StringComparer.Ordinal);
+        List<TelemetryProcessRecord> roots = [];
+
+        for (int i = 0; i < processes.Count; i++)
+        {
+            TelemetryProcessRecord p = processes[i];
+            string selfKey = InspectorViewModel.GetProcessItemKey(p);
+            string? parentKey = null;
+            if (p.ParentProcessStartKey != 0
+                && p.ParentProcessStartKey != p.ProcessStartKey
+                && keyByStartKey.TryGetValue(p.ParentProcessStartKey, out string? pskParent))
+            {
+                parentKey = pskParent;
+            }
+            else if (p.ParentProcessId > 0
+                && p.ParentProcessId != p.ProcessId
+                && keyByPid.TryGetValue(p.ParentProcessId, out string? pidParent))
+            {
+                parentKey = pidParent;
+            }
+
+            if (parentKey is not null
+                && !string.Equals(parentKey, selfKey, StringComparison.Ordinal)
+                && byKey.ContainsKey(parentKey))
+            {
+                if (!children.TryGetValue(parentKey, out List<TelemetryProcessRecord>? kids))
+                {
+                    kids = [];
+                    children[parentKey] = kids;
+                }
+
+                kids.Add(p);
+            }
+            else
+            {
+                roots.Add(p);
+            }
+        }
+
+        static int Cmp(TelemetryProcessRecord a, TelemetryProcessRecord b)
+        {
+            int r = b.IsTrackedRoot.CompareTo(a.IsTrackedRoot);
+            if (r != 0)
+            {
+                return r;
+            }
+
+            int t = a.StartedAtUtc.CompareTo(b.StartedAtUtc);
+            return t != 0 ? t : a.ProcessId.CompareTo(b.ProcessId);
+        }
+
+        roots.Sort(Cmp);
+        foreach (List<TelemetryProcessRecord> kids in children.Values)
+        {
+            kids.Sort(Cmp);
+        }
+
+        List<(TelemetryProcessRecord, int)> result = new(processes.Count);
+        HashSet<string> visited = new(StringComparer.Ordinal);
+        void Visit(TelemetryProcessRecord node, int depth)
+        {
+            string key = InspectorViewModel.GetProcessItemKey(node);
+            if (!visited.Add(key))
+            {
+                return;
+            }
+
+            result.Add((node, depth));
+            if (children.TryGetValue(key, out List<TelemetryProcessRecord>? kids))
+            {
+                for (int i = 0; i < kids.Count; i++)
+                {
+                    Visit(kids[i], depth + 1);
+                }
+            }
+        }
+
+        for (int i = 0; i < roots.Count; i++)
+        {
+            Visit(roots[i], 0);
+        }
+
+        return result;
+    }
+
+    private static List<TelemetryArtifactRecord> BuildTestArtifacts(SandboxTelemetrySnapshot snap)
+    {
+        Dictionary<string, TelemetryArtifactRecord> byPath = new(StringComparer.OrdinalIgnoreCase);
+        List<TelemetryFileEvent> ordered = [.. snap.Files];
+        ordered.Sort(static (a, b) => a.Sequence.CompareTo(b.Sequence));
+
+        for (int i = 0; i < ordered.Count; i++)
+        {
+            TelemetryFileEvent ev = ordered[i];
+            if (string.IsNullOrWhiteSpace(ev.Path) || ev.Path.Length < 4 || ev.Path[1] != ':')
+            {
+                continue;
+            }
+
+            string normalized = char.ToUpperInvariant(ev.Path[0]) + ev.Path[1..].Trim().Replace('/', '\\');
+            string action = ev.Action.Trim().ToUpperInvariant();
+            if (action is "DELETED" or "DELETE")
+            {
+                byPath.Remove(normalized);
+                continue;
+            }
+
+            if (action is not ("CREATED" or "CREATE" or "MODIFIED" or "MODIFY" or "WRITE" or "RENAMED" or "RENAME"))
+            {
+                continue;
+            }
+
+            bool genericDiskDiff = ev.Source == TelemetrySource.DiskDiff && ev.ProcessId <= 0;
+            string? incomingProc = genericDiskDiff && string.Equals(ev.ProcessName, "DiskDiff", StringComparison.OrdinalIgnoreCase)
+                ? null
+                : ev.ProcessName;
+
+            if (byPath.TryGetValue(normalized, out TelemetryArtifactRecord? existing))
+            {
+                bool hasAttr = existing.ProcessId > 0 || !string.IsNullOrWhiteSpace(existing.ProcessName);
+                string? nextProcName = (!genericDiskDiff || !hasAttr) && (!string.IsNullOrWhiteSpace(incomingProc) || ev.ProcessId > 0)
+                    ? incomingProc
+                    : existing.ProcessName;
+                int nextProcId = (!genericDiskDiff || !hasAttr) && (!string.IsNullOrWhiteSpace(incomingProc) || ev.ProcessId > 0)
+                    ? ev.ProcessId
+                    : existing.ProcessId;
+                string? nextSha = !string.IsNullOrWhiteSpace(ev.Sha256)
+                    ? ev.Sha256
+                    : (ev.Source != TelemetrySource.DiskDiff && action is "MODIFIED" or "MODIFY" or "WRITE" or "CREATED" or "CREATE"
+                        ? null
+                        : existing.Sha256);
+
+                byPath[normalized] = existing with
+                {
+                    LatestSequence = Math.Max(existing.LatestSequence, ev.Sequence),
+                    LastWriteUtc = ev.TimestampUtc >= existing.LastWriteUtc ? ev.TimestampUtc : existing.LastWriteUtc,
+                    SizeBytes = ev.SizeBytes > 0 ? ev.SizeBytes : existing.SizeBytes,
+                    Sha256 = nextSha,
+                    ProcessName = nextProcName,
+                    ProcessId = nextProcId,
+                    CanExtract = existing.CanExtract || ev.CanExtract,
+                    Source = ev.Source,
+                    IsFromDiskScan = existing.IsFromDiskScan || ev.Source == TelemetrySource.DiskDiff,
+                };
+            }
+            else
+            {
+                string fileName = Path.GetFileName(normalized);
+                if (string.IsNullOrWhiteSpace(fileName))
+                {
+                    continue;
+                }
+
+                string initialAction = action switch
+                {
+                    "CREATED" or "CREATE" => "Created",
+                    "RENAMED" or "RENAME" => "Renamed",
+                    _ => "Modified",
+                };
+                byPath[normalized] = new TelemetryArtifactRecord(
+                    ItemKey: $"artifact:{normalized.ToUpperInvariant()}",
+                    FileName: fileName,
+                    NormalizedPath: normalized,
+                    InitialAction: initialAction,
+                    FirstSequence: ev.Sequence,
+                    LatestSequence: ev.Sequence,
+                    LastWriteUtc: ev.TimestampUtc,
+                    SizeBytes: ev.SizeBytes,
+                    Sha256: string.IsNullOrWhiteSpace(ev.Sha256) ? null : ev.Sha256,
+                    ProcessName: incomingProc,
+                    ProcessId: ev.ProcessId,
+                    CanExtract: ev.CanExtract,
+                    Source: ev.Source,
+                    IsFromDiskScan: ev.Source == TelemetrySource.DiskDiff);
+            }
+        }
+
+        if (snap.OfflineArtifacts is { Count: > 0 } offline)
+        {
+            for (int i = 0; i < offline.Count; i++)
+            {
+                TelemetryArtifactRecord art = offline[i];
+                if (!byPath.ContainsKey(art.NormalizedPath))
+                {
+                    byPath[art.NormalizedPath] = art;
+                }
+            }
+        }
+
+        return [.. byPath.Values];
+    }
+
+    private IpcResponse HandleRunOfflineDiskScan(IpcRequest request)
+    {
+        string sandboxId = request.SandboxId ?? string.Empty;
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        SandboxTelemetrySnapshot baseSnapshot = ResolveSnapshot(sandboxId);
+
+        long nextSeq = baseSnapshot.LastSequence + 1;
+        const string droppedPath = @"C:\Users\admin\AppData\Roaming\OfflineDrop\dropped_agent.bin";
+        List<TelemetryArtifactRecord> offlineArtifacts =
+        [
+            .. (baseSnapshot.OfflineArtifacts ?? []),
+            new TelemetryArtifactRecord(
+                ItemKey: $"artifact:{droppedPath.ToUpperInvariant()}",
+                FileName: "dropped_agent.bin",
+                NormalizedPath: droppedPath,
+                InitialAction: "Created",
+                FirstSequence: 0,
+                LatestSequence: 0,
+                LastWriteUtc: now,
+                SizeBytes: 65536,
+                Sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                ProcessName: null,
+                ProcessId: 0,
+                CanExtract: true,
+                Source: TelemetrySource.DiskDiff,
+                IsFromDiskScan: true),
+        ];
+
+        SandboxTelemetrySnapshot updated = baseSnapshot with
+        {
+            HasOfflineScan = true,
+            LastOfflineScanUtc = now,
+            OfflineArtifacts = offlineArtifacts,
+            LastSequence = nextSeq,
+        };
+        _telemetryBySandboxId[sandboxId] = updated;
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            Telemetry: updated,
+            TelemetrySummary: BuildSummary(updated));
+    }
+
+    private IpcResponse HandleBuildBaseImage(IpcRequest request)
+    {
+        BuildProgressInfo progress = BuildProgressSequence.Count > 0
+            ? BuildProgressSequence.Dequeue()
+            : new BuildProgressInfo(
+                OperationId: "op-build-1",
+                Stage: "Base image is ready",
+                PercentComplete: 100,
+                IsCompleted: true,
+                StageKey: "BuildStep.BaseImageReady");
+
+        BaseImageRecord? builtImage = null;
+        if (progress.IsCompleted && string.IsNullOrWhiteSpace(progress.ErrorMessage))
+        {
+            builtImage = AppendBuiltBaseImage(request.BuildBaseImage!.Name);
+        }
+
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            BuildProgress: progress,
+            BaseImage: builtImage,
+            State: _state);
+    }
+
+    private IpcResponse HandleGetBuildProgress(IpcRequest request)
+    {
+        BuildProgressInfo progress = BuildProgressSequence.Count > 0
+            ? BuildProgressSequence.Dequeue()
+            : new BuildProgressInfo(
+                OperationId: request.Name ?? "op-build-1",
+                Stage: "Base image is ready",
+                PercentComplete: 100,
+                IsCompleted: true,
+                StageKey: "BuildStep.BaseImageReady");
+
+        BaseImageRecord? builtImage = null;
+        if (progress.IsCompleted && string.IsNullOrWhiteSpace(progress.ErrorMessage) && _state.BaseImages.Count == 0)
+        {
+            builtImage = AppendBuiltBaseImage("Windows 11");
+        }
+
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            BuildProgress: progress,
+            BaseImage: builtImage,
+            State: _state);
+    }
+
+    private IpcResponse HandleCreateTemplate(IpcRequest request)
+    {
+        CreateTemplateRequest req = request.CreateTemplate!;
+        if (TemplateBuildProgressSequence.Count > 0)
+        {
+            BuildProgressInfo progress = TemplateBuildProgressSequence.Dequeue();
+            if (progress.IsCompleted && string.IsNullOrWhiteSpace(progress.ErrorMessage))
+            {
+                SoftwareTemplateRecord completedTemplate = AppendCreatedTemplate(req);
+                _pendingAsyncTemplateRequest = null;
+                return new IpcResponse(
+                    request.RequestId,
+                    Success: true,
+                    State: _state,
+                    Template: completedTemplate,
+                    TemplateBuildProgress: progress);
+            }
+
+            _pendingAsyncTemplateRequest = req;
+            return new IpcResponse(
+                request.RequestId,
+                Success: true,
+                State: _state,
+                TemplateBuildProgress: progress);
+        }
+
+        SoftwareTemplateRecord created = AppendCreatedTemplate(req);
+        return new IpcResponse(request.RequestId, Success: true, State: _state, Template: created);
+    }
+
+    private IpcResponse HandleGetTemplateBuildProgress(IpcRequest request)
+    {
+        BuildProgressInfo progress = TemplateBuildProgressSequence.Count > 0
+            ? TemplateBuildProgressSequence.Dequeue()
+            : new BuildProgressInfo(
+                OperationId: request.Name ?? "op-tpl-1",
+                Stage: "Template is ready",
+                PercentComplete: 100,
+                IsCompleted: true,
+                StageKey: "TemplateStep.Ready",
+                TargetName: _pendingAsyncTemplateRequest?.Name);
+
+        SoftwareTemplateRecord? created = null;
+        if (progress.IsCompleted
+            && string.IsNullOrWhiteSpace(progress.ErrorMessage)
+            && !string.Equals(progress.StageKey, "BuildStep.Canceled", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(progress.StageKey, "BuildStep.TemplateCanceled", StringComparison.OrdinalIgnoreCase)
+            && _pendingAsyncTemplateRequest is not null)
+        {
+            created = AppendCreatedTemplate(_pendingAsyncTemplateRequest);
+            _pendingAsyncTemplateRequest = null;
+        }
+
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            State: _state,
+            Template: created,
+            TemplateBuildProgress: progress);
+    }
+
+    private IpcResponse HandleCancelTemplateBuild(IpcRequest request)
+    {
+        string? targetName = _pendingAsyncTemplateRequest?.Name;
+        _pendingAsyncTemplateRequest = null;
+        TemplateBuildProgressSequence.Clear();
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            State: _state,
+            TemplateBuildProgress: new BuildProgressInfo(
+                OperationId: request.Name ?? "op-tpl-cancel",
+                Stage: "Base image build was canceled",
+                PercentComplete: 0,
+                IsCompleted: true,
+                StageKey: "BuildStep.Canceled",
+                TargetName: targetName));
+    }
+
+    private SoftwareTemplateRecord AppendCreatedTemplate(CreateTemplateRequest req)
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var created = new SoftwareTemplateRecord(
+            Id: $"tpl-{Guid.NewGuid().ToString("N")[..8]}",
+            Name: req.Name,
+            Description: req.Description,
+            BaseImageId: req.BaseImageId,
+            VhdxPath: $@"C:\ProgramData\Sandvisor\templates\{req.Name}.vhdx",
+            InstalledSoftware: [],
+            IsSealedReadOnly: false,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
+
+        List<SoftwareTemplateRecord> updated = [.. _state.Templates, created];
+        _state = _state with { Templates = updated };
+        return created;
+    }
+
+    private IpcResponse HandleCloneTemplate(IpcRequest request)
+    {
+        SoftwareTemplateRecord? source = _state.Templates.FirstOrDefault(
+            t => string.Equals(t.Id, request.TemplateId, StringComparison.OrdinalIgnoreCase));
+        if (source is null)
+        {
+            return new IpcResponse(request.RequestId, Success: false, ErrorMessage: "Template not found.");
+        }
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var cloned = new SoftwareTemplateRecord(
+            Id: $"tpl-clone-{Guid.NewGuid().ToString("N")[..8]}",
+            Name: $"{source.Name} (Copy)",
+            Description: source.Description,
+            BaseImageId: source.BaseImageId,
+            VhdxPath: $@"C:\ProgramData\Sandvisor\templates\{source.Id}-clone.vhdx",
+            InstalledSoftware: [.. source.InstalledSoftware],
+            IsSealedReadOnly: false,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now,
+            TemplateEnvironmentVersion: source.TemplateEnvironmentVersion);
+
+        _state = _state with { Templates = [.. _state.Templates, cloned] };
+        return new IpcResponse(request.RequestId, Success: true, State: _state, Template: cloned);
+    }
+
+    private IpcResponse HandleRenameTemplate(IpcRequest request)
+    {
+        if (!ResourceNameValidator.TryNormalize(request.Name, out string normalizedName))
+        {
+            return new IpcResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "Invalid template name.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        List<SoftwareTemplateRecord> updated = [.. _state.Templates];
+        int idx = updated.FindIndex(t => string.Equals(t.Id, request.TemplateId, StringComparison.OrdinalIgnoreCase));
+        if (idx < 0)
+        {
+            return new IpcResponse(request.RequestId, Success: false, ErrorMessage: "Template not found.", ErrorCode: IpcErrorCodes.NotFound);
+        }
+
+        SoftwareTemplateRecord renamed = updated[idx] with
+        {
+            Name = normalizedName,
+            UpdatedAtUtc = DateTimeOffset.UtcNow,
+        };
+        updated[idx] = renamed;
+        _state = _state with { Templates = updated };
+
+        string maintId = $"maint-{renamed.Id}";
+        int maintIdx = _running.FindIndex(r => string.Equals(r.SandboxId, maintId, StringComparison.OrdinalIgnoreCase));
+        if (maintIdx >= 0)
+        {
+            _running[maintIdx] = _running[maintIdx] with { Name = $"{normalizedName} (Editor)" };
+        }
+
+        return new IpcResponse(request.RequestId, Success: true, State: _state, Template: renamed);
+    }
+
+    private IpcResponse HandleRenameBaseImage(IpcRequest request)
+    {
+        if (!ResourceNameValidator.TryNormalize(request.Name, out string normalizedName))
+        {
+            return new IpcResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "Invalid base image name.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        List<BaseImageRecord> updated = [.. _state.BaseImages];
+        int idx = updated.FindIndex(b => string.Equals(b.Id, request.BaseImageId, StringComparison.OrdinalIgnoreCase));
+        if (idx < 0)
+        {
+            return new IpcResponse(request.RequestId, Success: false, ErrorMessage: "Base image not found.", ErrorCode: IpcErrorCodes.NotFound);
+        }
+
+        BaseImageRecord renamed = updated[idx] with { Name = normalizedName };
+        updated[idx] = renamed;
+        _state = _state with { BaseImages = updated };
+        return new IpcResponse(request.RequestId, Success: true, State: _state, BaseImage: renamed);
+    }
+
+    private IpcResponse HandleRenameSandbox(IpcRequest request)
+    {
+        if (!ResourceNameValidator.TryNormalize(request.Name, out string normalizedName))
+        {
+            return new IpcResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "Invalid sandbox name.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        List<SandboxProfile> updated = [.. _state.Sandboxes];
+        int idx = updated.FindIndex(s => string.Equals(s.Id, request.SandboxId, StringComparison.OrdinalIgnoreCase));
+        int runIdx = _running.FindIndex(r => string.Equals(r.SandboxId, request.SandboxId, StringComparison.OrdinalIgnoreCase));
+        if (idx < 0 && runIdx < 0)
+        {
+            return new IpcResponse(request.RequestId, Success: false, ErrorMessage: "Sandbox not found.", ErrorCode: IpcErrorCodes.NotFound);
+        }
+
+        SandboxProfile resultProfile;
+        if (idx >= 0)
+        {
+            resultProfile = updated[idx] with { Name = normalizedName };
+            updated[idx] = resultProfile;
+            _state = _state with { Sandboxes = updated };
+        }
+        else
+        {
+            resultProfile = SandboxesViewModel.CreateTransientDisplayProfile(_running[runIdx], _state.Settings) with
+            {
+                Name = normalizedName,
+            };
+        }
+
+        if (runIdx >= 0)
+        {
+            _running[runIdx] = _running[runIdx] with { Name = normalizedName };
+        }
+
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            State: _state,
+            Sandbox: resultProfile,
+            LiveAppliedChanges: runIdx >= 0 ? ["Name"] : null);
+    }
+
+    private IpcResponse HandleStartTemplateMaintenance(IpcRequest request)
+    {
+        SoftwareTemplateRecord? tpl = _state.Templates.FirstOrDefault(
+            t => string.Equals(t.Id, request.TemplateId, StringComparison.OrdinalIgnoreCase));
+        if (tpl is null)
+        {
+            return new IpcResponse(request.RequestId, Success: false, ErrorMessage: "Template not found.");
+        }
+
+        var launched = new RunningSandboxInfo(
+            SandboxId: $"maint-{tpl.Id}",
+            ComputeSystemId: Guid.NewGuid().ToString("D"),
+            Name: tpl.Name,
+            LifecycleMode: LifecycleMode.Persistent,
+            State: SandboxInstanceState.Maintenance,
+            ActiveWindowCount: 1,
+            ActiveProcessCount: 1,
+            LocalRdpTunnelPort: 54322,
+            BorderAccentHex: "#0066CC",
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: null,
+            StartedAtUtc: DateTimeOffset.UtcNow,
+            UseFullDesktopRdp: true,
+            NetworkMode: _state.Settings.TemplateNetworkMode,
+            MaintenanceTemplateId: tpl.Id,
+            TemplateId: tpl.Id);
+
+        _running.RemoveAll(r => string.Equals(r.SandboxId, launched.SandboxId, StringComparison.OrdinalIgnoreCase));
+        _running.Add(launched);
+
+        return new IpcResponse(request.RequestId, Success: true, State: _state, LaunchedSandbox: launched);
+    }
+
+    private BaseImageRecord AppendBuiltBaseImage(string imageName)
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        string imageId = _state.BaseImages.Any(b => string.Equals(b.Id, "base-win11-built", StringComparison.OrdinalIgnoreCase))
+            ? $"base-win11-built-{_state.BaseImages.Count + 1}"
+            : "base-win11-built";
+        var baseImage = new BaseImageRecord(
+            Id: imageId,
+            Name: imageName,
+            EditionName: "Windows 11 Pro",
+            VhdxPath: $@"C:\ProgramData\Sandvisor\base-images\{imageId}.vhdx",
+            VirtualSizeBytes: 64L * 1024 * 1024 * 1024,
+            FileSizeBytes: 15L * 1024 * 1024 * 1024,
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: string.Empty,
+            CreatedAtUtc: now,
+            GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentBaseImageFormatVersion);
+
+        _state = _state with
+        {
+            BaseImages = [.. _state.BaseImages, baseImage],
+        };
+        return baseImage;
+    }
+}
+
+internal sealed record RailLaunchCall(
+    string SandboxId,
+    string? GuestExecutablePath,
+    string? GuestFilePath,
+    string? GuestWorkingDirectory,
+    string? Arguments,
+    DeviceRedirectionSettings? Redirection = null);
+
+internal sealed class RecordingRailSessionController : IRailSessionController
+{
+    private readonly Dictionary<string, int> _trackedWindows = new(StringComparer.OrdinalIgnoreCase);
+
+    public event Action<string, int>? WindowCountChanged;
+
+    public event Action<string, string>? SessionError;
+
+    public event Action<string, int, int>? SessionDisconnected;
+
+    public bool AutoEmitWindowReadyOnLaunch { get; set; } = true;
+
+    public Action<RunningSandboxInfo>? OnConnectAndLaunch { get; set; }
+
+    public List<RailLaunchCall> LaunchCalls { get; } = [];
+
+    public List<(string SandboxId, string AccentHex, string? Label)> BorderColorUpdates { get; } = [];
+
+    public Task ConnectAndLaunchAsync(
+        RunningSandboxInfo sandbox,
+        DeviceRedirectionSettings redirection,
+        string? guestExecutablePath,
+        string? guestFilePath,
+        string? guestWorkingDirectory,
+        string? arguments,
+        CancellationToken cancellationToken = default)
+    {
+        LaunchCalls.Add(new RailLaunchCall(
+            sandbox.SandboxId,
+            guestExecutablePath,
+            guestFilePath,
+            guestWorkingDirectory,
+            arguments,
+            redirection));
+        OnConnectAndLaunch?.Invoke(sandbox);
+        if (AutoEmitWindowReadyOnLaunch)
+        {
+            int nextCount = GetTrackedWindowCount(sandbox.SandboxId) + 1;
+            _trackedWindows[sandbox.SandboxId] = nextCount;
+            WindowCountChanged?.Invoke(sandbox.SandboxId, nextCount);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    public Task DisconnectSandboxAsync(string sandboxId)
+    {
+        _trackedWindows.Remove(sandboxId);
+        return Task.CompletedTask;
+    }
+
+    public void UpdateBorderColor(string sandboxId, string accentColorHex, string? sandboxLabel = null)
+    {
+        BorderColorUpdates.Add((sandboxId, accentColorHex, sandboxLabel));
+    }
+
+    public int GetTrackedWindowCount(string sandboxId)
+    {
+        return _trackedWindows.TryGetValue(sandboxId, out int count) ? count : 0;
+    }
+
+    public void EmitWindowCount(string sandboxId, int count)
+    {
+        _trackedWindows[sandboxId] = count;
+        WindowCountChanged?.Invoke(sandboxId, count);
+    }
+
+    public void EmitSessionDisconnected(string sandboxId, int disconnectReason = 0, int extendedDisconnectReason = 0)
+    {
+        _trackedWindows.Remove(sandboxId);
+        SessionDisconnected?.Invoke(sandboxId, disconnectReason, extendedDisconnectReason);
+    }
+
+    public void EmitSessionError(string sandboxId, string message)
+    {
+        SessionError?.Invoke(sandboxId, message);
+    }
+
+    public void Dispose()
+    {
+        _ = WindowCountChanged;
+        _ = SessionError;
+        _ = SessionDisconnected;
+    }
+}
+
+internal sealed record RecordedNativeNotification(
+    string Title,
+    string Message,
+    NativeNotificationSeverity Severity,
+    string? SandboxIdToOpen,
+    string? Tag = null,
+    string? Group = null);
+
+internal sealed record RecordedProgressNotification(
+    string Tag,
+    string Group,
+    string Title,
+    string TargetLabel,
+    string StatusText,
+    double ProgressValue,
+    string? ValueStringOverride,
+    bool IsIndeterminate,
+    uint SequenceNumber,
+    bool IsInitial);
+
+internal sealed class RecordingNativeNotificationService : INativeNotificationService
+{
+    public bool IsMainWindowFocused { get; set; }
+
+    public string? FocusedRailSandboxId { get; set; }
+
+    public bool IsRailWindowFocusedForSandbox(string sandboxId) =>
+        !string.IsNullOrWhiteSpace(FocusedRailSandboxId)
+        && string.Equals(FocusedRailSandboxId, sandboxId, StringComparison.OrdinalIgnoreCase);
+
+    public List<RecordedNativeNotification> Notifications { get; } = [];
+
+    public List<RecordedProgressNotification> ProgressUpdates { get; } = [];
+
+    public List<(string Tag, string Group)> RemovedNotifications { get; } = [];
+
+    public void Show(
+        string title,
+        string message,
+        NativeNotificationSeverity severity = NativeNotificationSeverity.Info,
+        string? sandboxIdToOpen = null,
+        string? tag = null,
+        string? group = null)
+    {
+        Notifications.Add(new RecordedNativeNotification(title, message, severity, sandboxIdToOpen, tag, group));
+    }
+
+    public void ShowProgress(
+        string tag,
+        string group,
+        string title,
+        string targetLabel,
+        string statusText,
+        double progressValue,
+        string? valueStringOverride = null,
+        bool isIndeterminate = false,
+        string? sandboxIdToOpen = null,
+        string? cancelActionArguments = null,
+        string? cancelActionLabel = null)
+    {
+        _ = cancelActionArguments;
+        _ = cancelActionLabel;
+        ProgressUpdates.Add(new RecordedProgressNotification(
+            tag,
+            group,
+            title,
+            targetLabel,
+            statusText,
+            progressValue,
+            valueStringOverride,
+            isIndeterminate,
+            SequenceNumber: 1,
+            IsInitial: true));
+    }
+
+    public void UpdateProgress(
+        string tag,
+        string group,
+        uint sequenceNumber,
+        string statusText,
+        double progressValue,
+        string? valueStringOverride = null,
+        bool isIndeterminate = false)
+    {
+        ProgressUpdates.Add(new RecordedProgressNotification(
+            tag,
+            group,
+            Title: string.Empty,
+            TargetLabel: string.Empty,
+            statusText,
+            progressValue,
+            valueStringOverride,
+            isIndeterminate,
+            sequenceNumber,
+            IsInitial: false));
+    }
+
+    public void Remove(string tag, string group)
+    {
+        RemovedNotifications.Add((tag, group));
+    }
+
+    public void ClearAll()
+    {
+        Notifications.Clear();
+        ProgressUpdates.Clear();
+        RemovedNotifications.Clear();
+    }
+}
+
+internal sealed class FakeModernContextMenuService : IModernContextMenuService
+{
+    private readonly Lock _sync = new();
+
+    public FakeModernContextMenuService(bool canRegister, bool installed = false)
+    {
+        CanRegister = canRegister;
+        Installed = installed;
+    }
+
+    public bool CanRegister { get; set; }
+
+    public bool Installed { get; set; }
+
+    public ContextMenuOperationResult NextInstallResult { get; set; } = new(Success: true);
+
+    public ContextMenuOperationResult NextUninstallResult { get; set; } = new(Success: true);
+
+    public Action? OnInstallEntered { get; set; }
+
+    public int InstallCallCount { get; private set; }
+
+    public int UninstallCallCount { get; private set; }
+
+    public int LegacyCleanupCallCount { get; private set; }
+
+    public string? LastInstallDirectory { get; private set; }
+
+    public bool? LastUninstallAllUsers { get; private set; }
+
+    public int LastInstallThreadId { get; private set; }
+
+    public int LastUninstallThreadId { get; private set; }
+
+    public bool CanRegisterInDirectory(string installDirectory)
+    {
+        lock (_sync)
+        {
+            return CanRegister;
+        }
+    }
+
+    public bool IsInstalled(string installDirectory)
+    {
+        lock (_sync)
+        {
+            return Installed;
+        }
+    }
+
+    public ContextMenuOperationResult Install(string installDirectory)
+    {
+        OnInstallEntered?.Invoke();
+
+        lock (_sync)
+        {
+            InstallCallCount++;
+            LastInstallDirectory = installDirectory;
+            LastInstallThreadId = Environment.CurrentManagedThreadId;
+            if (NextInstallResult.Success)
+            {
+                Installed = true;
+            }
+
+            return NextInstallResult;
+        }
+    }
+
+    public ContextMenuOperationResult Uninstall(bool allUsers = false)
+    {
+        lock (_sync)
+        {
+            UninstallCallCount++;
+            LastUninstallAllUsers = allUsers;
+            LastUninstallThreadId = Environment.CurrentManagedThreadId;
+            if (NextUninstallResult.Success)
+            {
+                Installed = false;
+            }
+
+            return NextUninstallResult;
+        }
+    }
+
+    public void RemoveLegacyClassicContextMenuKeys()
+    {
+        lock (_sync)
+        {
+            LegacyCleanupCallCount++;
+        }
+    }
+}
+
+internal sealed class RecordingAutoStartService : IAutoStartService
+{
+    public bool Enabled { get; set; }
+
+    public int SetCallCount { get; private set; }
+
+    public string? LastInstallDirectory { get; private set; }
+
+    public bool IsEnabled() => Enabled;
+
+    public void SetEnabled(bool enabled, string installDirectory)
+    {
+        Enabled = enabled;
+        LastInstallDirectory = installDirectory;
+        SetCallCount++;
+    }
+}
+
+internal sealed class StubOnboardingUpdateClientService : IUpdateClientService
+{
+    private UpdateStateSnapshot _snapshot;
+    private readonly Func<bool, bool, CancellationToken, Task<UpdateStateSnapshot>> _checkHandler;
+    private readonly Func<CancellationToken, Task<UpdateStateSnapshot>>? _downloadHandler;
+    private readonly Func<string?, string?, CancellationToken, Task<UpdateApplyLaunchResult>>? _applyHandler;
+    private readonly Action? _onSkipUpdate;
+
+    public event Action<UpdateStateSnapshot>? StateChanged;
+
+    public StubOnboardingUpdateClientService(
+        UpdateStateSnapshot initialSnapshot,
+        Func<bool, bool, CancellationToken, Task<UpdateStateSnapshot>> checkHandler,
+        Func<CancellationToken, Task<UpdateStateSnapshot>>? downloadHandler = null,
+        Func<string?, string?, CancellationToken, Task<UpdateApplyLaunchResult>>? applyHandler = null,
+        Action? onSkipUpdate = null)
+    {
+        _snapshot = initialSnapshot;
+        _checkHandler = checkHandler;
+        _downloadHandler = downloadHandler;
+        _applyHandler = applyHandler;
+        _onSkipUpdate = onSkipUpdate;
+    }
+
+    public UpdateStateSnapshot CurrentSnapshot => _snapshot;
+
+    public void SetSnapshot(UpdateStateSnapshot next) => _snapshot = next;
+
+    public void Push(UpdateStateSnapshot next)
+    {
+        _snapshot = next;
+        StateChanged?.Invoke(next);
+    }
+
+    public Task<UpdateStateSnapshot> RefreshStatusAsync(CancellationToken cancellationToken = default) =>
+        Task.FromResult(_snapshot);
+
+    public Task<UpdateStateSnapshot> CheckForUpdatesAsync(
+        bool isManual = true,
+        bool skipAutoDownload = false,
+        CancellationToken cancellationToken = default) =>
+        _checkHandler(isManual, skipAutoDownload, cancellationToken);
+
+    public Task<UpdateStateSnapshot> DownloadUpdateAsync(CancellationToken cancellationToken = default) =>
+        _downloadHandler is not null ? _downloadHandler(cancellationToken) : Task.FromResult(_snapshot);
+
+    public Task CancelDownloadAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+    public Task<UpdateStateSnapshot> SkipUpdateAsync(CancellationToken cancellationToken = default)
+    {
+        _onSkipUpdate?.Invoke();
+        return Task.FromResult(_snapshot);
+    }
+
+    public Task<UpdateStateSnapshot> UpdatePreferencesAsync(
+        UpdateChannel? channel = null,
+        bool? autoCheckEnabled = null,
+        bool? autoDownloadEnabled = null,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult(_snapshot);
+
+    public Task<UpdateApplyLaunchResult> ApplyStagedUpdateAndRestartAsync(
+        string? language,
+        string? theme,
+        CancellationToken cancellationToken = default) =>
+        _applyHandler is not null
+            ? _applyHandler(language, theme, cancellationToken)
+            : Task.FromResult(new UpdateApplyLaunchResult(UpdateApplyLaunchStatus.Launched));
+
+    public void ClearJustUpdatedFlag() { }
+
+    public void Dispose() { }
+}
