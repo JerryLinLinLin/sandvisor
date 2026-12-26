@@ -568,4 +568,20 @@ internal static class CliArgumentParser
 
         return prev[target.Length];
     }
+
+    public static CliException UnknownSubcommand(
+        string commandPrefix,
+        string subcommand,
+        IReadOnlyList<string> validSubcommands)
+    {
+        string? suggestion = SuggestClosest(subcommand, validSubcommands);
+        string validList = string.Join(", ", validSubcommands);
+        string hint = suggestion is not null
+            ? $"Did you mean 'sandvisor {commandPrefix} {suggestion}'? Valid subcommands: {validList}."
+            : $"Valid subcommands: {validList}.";
+        return CliException.Usage(
+            $"Unknown '{commandPrefix}' subcommand '{subcommand}'.",
+            hint: hint,
+            command: commandPrefix);
+    }
 }

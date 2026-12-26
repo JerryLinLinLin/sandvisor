@@ -711,12 +711,6 @@ internal static class SkillCommand
         return CliExitCodes.Success;
     }
 
-    private static CliException UnknownSubcommand(string sub)
-    {
-        string? suggestion = CliArgumentParser.SuggestClosest(sub, s_subcommands);
-        string hint = suggestion is not null
-            ? $"Did you mean 'sandvisor skill {suggestion}'? Valid subcommands: {string.Join(", ", s_subcommands)}."
-            : $"Valid subcommands: {string.Join(", ", s_subcommands)}.";
-        return CliException.Usage($"Unknown 'skill' subcommand '{sub}'.", hint: hint, command: "skill");
-    }
+    private static CliException UnknownSubcommand(string sub) =>
+        CliArgumentParser.UnknownSubcommand("skill", sub, s_subcommands);
 }

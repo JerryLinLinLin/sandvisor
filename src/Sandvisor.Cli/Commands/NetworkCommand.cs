@@ -537,12 +537,6 @@ internal static class NetworkCommand
         return CliExitCodes.Success;
     }
 
-    private static CliException UnknownSubcommand(string sub)
-    {
-        string? suggestion = CliArgumentParser.SuggestClosest(sub, s_subcommands);
-        string hint = suggestion is not null
-            ? $"Did you mean 'sandvisor network {suggestion}'? Valid subcommands: {string.Join(", ", s_subcommands)}."
-            : $"Valid subcommands: {string.Join(", ", s_subcommands)}.";
-        return CliException.Usage($"Unknown 'network' subcommand '{sub}'.", hint: hint, command: "network");
-    }
+    private static CliException UnknownSubcommand(string sub) =>
+        CliArgumentParser.UnknownSubcommand("network", sub, s_subcommands);
 }

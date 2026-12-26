@@ -599,73 +599,31 @@ internal static class TemplateCommand
         return CliExitCodes.Success;
     }
 
-    private static async Task<BuildProgressInfo> WaitForTemplateBuildAsync(
+    private static Task<BuildProgressInfo> WaitForTemplateBuildAsync(
         CliContext ctx,
         BuildProgressInfo initial,
         CancellationToken cancellationToken)
     {
-        TimeSpan waitLimit = ctx.Globals.TimeoutOverride ?? TimeSpan.FromMinutes(30);
-        DateTimeOffset deadline = DateTimeOffset.UtcNow + waitLimit;
-        string pinnedOpId = initial.OperationId;
-        int lastPercent = -1;
-        string? lastStage = null;
-
-        while (true)
-        {
-            if (DateTimeOffset.UtcNow >= deadline)
-            {
-                throw CliException.Timeout(
-                    $"Timed out waiting for template build operation '{pinnedOpId}' after {(int)waitLimit.TotalSeconds}s.",
-                    hint: "Check status with 'sandvisor template build-status' or pass a larger --timeout.",
-                    command: "template create");
-            }
-
-            try
-            {
-                await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                throw CliException.Canceled("Wait cancelled by user (build continues in service; run 'sandvisor template build-cancel' to stop it).", command: "template create");
-            }
-
-            IpcResponse poll = await ctx.Ipc.SendAsync(
-                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetTemplateBuildProgress),
-                "template create",
-                cancellationToken,
-                allowUacRetry: false).ConfigureAwait(false);
-
-            if (!poll.Success)
-            {
-                throw CliException.FromIpcResponse(poll, "Failed to poll template build progress.", "template create");
-            }
-
-            BuildProgressInfo? current = poll.TemplateBuildProgress;
-            if (current is null)
-            {
-                throw CliException.ServiceUnavailable(
-                    "Template build progress is no longer available (SandvisorService may have restarted).",
-                    command: "template create");
-            }
-
-            if (!string.Equals(current.OperationId, pinnedOpId, StringComparison.OrdinalIgnoreCase))
-            {
-                throw CliException.PreconditionFailed(
-                    IpcErrorCodes.Conflict,
-                    $"Active template build operation changed from '{pinnedOpId}' to '{current.OperationId}'.",
-                    command: "template create");
-            }
-
-            if (current.PercentComplete != lastPercent || !string.Equals(current.Stage, lastStage, StringComparison.Ordinal))
-            {
-                lastPercent = current.PercentComplete;
-                lastStage = current.Stage;
-                ctx.Output.WriteProgress(string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"[{current.PercentComplete}%] {current.Stage}"));
-            }
-
-            if (current.IsCompleted)
+        return CliOperationPoller.WaitForOperationAsync(
+            ipc: ctx.Ipc,
+            output: ctx.Output,
+            timeoutOverride: ctx.Globals.TimeoutOverride,
+            commandName: "template create",
+            pinnedOperationId: initial.OperationId,
+            pollIpcCommand: IpcCommandNames.GetTemplateBuildProgress,
+            defaultTimeout: TimeSpan.FromMinutes(30),
+            formatTimeoutMessage: waitLimit => $"Timed out waiting for template build operation '{initial.OperationId}' after {(int)waitLimit.TotalSeconds}s.",
+            timeoutHint: "Check status with 'sandvisor template build-status' or pass a larger --timeout.",
+            canceledMessage: "Wait cancelled by user (build continues in service; run 'sandvisor template build-cancel' to stop it).",
+            pollFailedMessage: "Failed to poll template build progress.",
+            disappearedMessage: "Template build progress is no longer available (SandvisorService may have restarted).",
+            formatOperationChangedMessage: static (expectedId, actualId) => $"Active template build operation changed from '{expectedId}' to '{actualId}'.",
+            extractProgress: static poll => poll.TemplateBuildProgress,
+            getOperationId: static current => current.OperationId,
+            getPercentComplete: static current => current.PercentComplete,
+            getStage: static current => current.Stage,
+            isCompleted: static current => current.IsCompleted,
+            throwIfFailed: static current =>
             {
                 if (!string.IsNullOrWhiteSpace(current.ErrorMessage))
                 {
@@ -676,10 +634,8 @@ internal static class TemplateCommand
 
                     throw CliException.General("TemplateBuildFailed", current.ErrorMessage, command: "template create");
                 }
-
-                return current;
-            }
-        }
+            },
+            cancellationToken: cancellationToken);
     }
 
     private static SoftwareTemplateRecord? FindTemplate(IpcResponse status, string templateId)
@@ -701,12 +657,6 @@ internal static class TemplateCommand
         return null;
     }
 
-    private static CliException UnknownSubcommand(string sub)
-    {
-        string? suggestion = CliArgumentParser.SuggestClosest(sub, s_subcommands);
-        string hint = suggestion is not null
-            ? $"Did you mean 'sandvisor template {suggestion}'? Valid subcommands: {string.Join(", ", s_subcommands)}."
-            : $"Valid subcommands: {string.Join(", ", s_subcommands)}.";
-        return CliException.Usage($"Unknown 'template' subcommand '{sub}'.", hint: hint, command: "template");
-    }
+    private static CliException UnknownSubcommand(string sub) =>
+        CliArgumentParser.UnknownSubcommand("template", sub, s_subcommands);
 }

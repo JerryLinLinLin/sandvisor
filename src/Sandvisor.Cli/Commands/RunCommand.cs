@@ -44,8 +44,8 @@ internal static class RunCommand
     ];
 
     public static async Task<int> ExecuteRunAsync(
-        string[] args,
         CliContext ctx,
+        string[] args,
         CancellationToken cancellationToken)
     {
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, s_runOptions, "run");
@@ -397,8 +397,8 @@ internal static class RunCommand
     }
 
     public static async Task<int> ExecuteChooseAsync(
-        string[] args,
         CliContext ctx,
+        string[] args,
         CancellationToken cancellationToken)
     {
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, s_chooseOptions, "choose");
@@ -470,8 +470,8 @@ internal static class RunCommand
     }
 
     public static async Task<int> ExecuteLaunchGroupAsync(
-        string[] args,
         CliContext ctx,
+        string[] args,
         CancellationToken cancellationToken)
     {
         if (args.Length == 0)

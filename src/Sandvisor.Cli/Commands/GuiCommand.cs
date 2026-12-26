@@ -151,8 +151,8 @@ internal static class GuiCommand
     ];
 
     public static async Task<int> ExecuteAsync(
-        string[] args,
         CliContext ctx,
+        string[] args,
         CancellationToken cancellationToken,
         string commandName = "gui")
     {

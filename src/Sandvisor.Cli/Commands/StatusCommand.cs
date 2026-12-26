@@ -7,8 +7,8 @@ namespace Sandvisor.Cli.Commands;
 internal static class StatusCommand
 {
     public static async Task<int> ExecuteAsync(
-        string[] args,
         CliContext ctx,
+        string[] args,
         CancellationToken cancellationToken)
     {
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, [], "status");

@@ -16,8 +16,8 @@ internal static class SnapshotCommand
     ];
 
     public static async Task<int> ExecuteAsync(
-        string[] args,
         CliContext ctx,
+        string[] args,
         CancellationToken cancellationToken)
     {
         if (args.Length == 0)

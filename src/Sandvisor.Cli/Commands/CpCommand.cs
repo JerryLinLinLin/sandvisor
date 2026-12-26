@@ -22,8 +22,8 @@ internal static class CpCommand
     private readonly record struct CopyEndpoint(bool IsSandbox, string? SandboxSelector, string Path);
 
     public static async Task<int> ExecuteAsync(
-        string[] args,
         CliContext ctx,
+        string[] args,
         CancellationToken cancellationToken,
         string commandName = "cp")
     {
