@@ -480,7 +480,7 @@ public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
 
         await orchestrator.InitializeAsync(ct);
 
-        var currentUserSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        var currentUserSid = new SecurityIdentifier(ProcessTokenHelper.GetCurrentUserSid());
         await using var ipcServer = new NamedPipeIpcServer(orchestrator, pipeName, allowedUserSid: currentUserSid);
         ipcServer.Start();
 
@@ -826,7 +826,7 @@ public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
         CancellationToken ct = TestContext.Current.CancellationToken;
         string dataRoot = Path.Combine(_tempRoot, "service-data-prime");
         Directory.CreateDirectory(dataRoot);
-        var currentUserSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        var currentUserSid = new SecurityIdentifier(ProcessTokenHelper.GetCurrentUserSid());
 
         var driver = new RecordingSoftwareExecutionDriver();
         var configStore = new SandvisorConfigStore(dataRoot);
@@ -1097,7 +1097,7 @@ public sealed class TemplateSoftwareStoreIntegrationTests : IAsyncDisposable
             selfSignatureVerificationFailed: true));
 
         // 4. PipeSecurityHelper.VerifyServerPipeIdentity enforces explicit expectedServerProcessId over a real Named Pipe.
-        var currentSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        var currentSid = new SecurityIdentifier(ProcessTokenHelper.GetCurrentUserSid());
         string verifyPipeName = $"{GuestSessionPrimeHost.PipeNamePrefix}{Guid.NewGuid():N}";
         using NamedPipeServerStream serverPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
             verifyPipeName,

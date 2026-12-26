@@ -1019,7 +1019,7 @@ public sealed class UpdateCoordinator : IDisposable
             UpdateStateSnapshot priorReadySnapshot = CurrentSnapshot;
 
             // Cached-CRL offline re-verification right before UAC handoff (hard-rejects CERT_E_REVOKED).
-            UpdatePackageVerificationResult verify = AuthenticodeVerifier.VerifyUpdatePackageFile(
+            UpdatePackageVerificationResult verify = UpdatePackageVerifier.VerifyUpdatePackageFile(
                 stagedPath,
                 referenceSignedBinaryPath: _currentExecutablePath,
                 expectedSha256: stagedSha,
@@ -1099,13 +1099,13 @@ public sealed class UpdateCoordinator : IDisposable
             parts.Add(EscapeWindowsArgument(cleanInstallDir));
         }
 
-        if (SandvisorConfigStore.TryNormalizeUiLanguage(language, out string cleanLanguage))
+        if (SandvisorStateNormalizer.TryNormalizeUiLanguage(language, out string cleanLanguage))
         {
             parts.Add("--lang");
             parts.Add(EscapeWindowsArgument(cleanLanguage));
         }
 
-        if (SandvisorConfigStore.TryNormalizeUiTheme(theme, out string cleanTheme))
+        if (SandvisorStateNormalizer.TryNormalizeUiTheme(theme, out string cleanTheme))
         {
             parts.Add("--theme");
             parts.Add(EscapeWindowsArgument(cleanTheme));

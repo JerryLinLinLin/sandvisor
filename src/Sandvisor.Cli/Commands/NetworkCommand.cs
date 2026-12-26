@@ -354,7 +354,7 @@ internal static class NetworkCommand
             throw CliException.Usage("Option '--protocol' is required (tcp, udp, both, icmp, any).", command: "network acl add");
         }
 
-        if (!WfpIsolationManager.TryValidateWhitelistRule(address, protocol, ports, out string? validationError))
+        if (!NetworkProfilePolicyValidator.TryValidateWhitelistRule(address, protocol, ports, out string? validationError))
         {
             throw CliException.Usage(
                 validationError ?? "Invalid NAT ACL whitelist rule.",

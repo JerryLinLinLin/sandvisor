@@ -1168,7 +1168,7 @@ internal sealed partial class SandboxStorageCoordinator
         }
 
         if (incomingProfile.Network is not null
-            && !WfpIsolationManager.TryValidateNetworkProfile(incomingProfile.Network, out string? networkError))
+            && !NetworkProfilePolicyValidator.TryValidateNetworkProfile(incomingProfile.Network, out string? networkError))
         {
             return new IpcResponse(
                 requestId,
@@ -1180,7 +1180,7 @@ internal sealed partial class SandboxStorageCoordinator
         string? validatedBorderAccentHex = null;
         if (!string.IsNullOrWhiteSpace(incomingProfile.BorderAccentHex))
         {
-            if (!SandvisorConfigStore.TryNormalizeBorderAccentHex(
+            if (!SandvisorStateNormalizer.TryNormalizeBorderAccentHex(
                 incomingProfile.BorderAccentHex,
                 out string normalizedAccent))
             {
@@ -1243,7 +1243,7 @@ internal sealed partial class SandboxStorageCoordinator
 
         if (incomingProfile.SharedFolders is { Count: > 0 })
         {
-            string? callerProfileDir = PipeSecurityHelper.TryResolveCallerUserProfileDirectory(caller);
+            string? callerProfileDir = ProcessTokenHelper.TryResolveCallerUserProfileDirectory(caller);
             for (int i = 0; i < incomingProfile.SharedFolders.Count; i++)
             {
                 SharedFolderRule? rule = incomingProfile.SharedFolders[i];
@@ -1301,7 +1301,7 @@ internal sealed partial class SandboxStorageCoordinator
 
                 try
                 {
-                    _ = PipeSecurityHelper.ValidateCallerHostPathSyntax(rawHostPath);
+                    _ = SafeHostFileAccess.ValidateCallerHostPathSyntax(rawHostPath);
                 }
                 catch (ArgumentException ex)
                 {
@@ -1315,7 +1315,7 @@ internal sealed partial class SandboxStorageCoordinator
                 bool effectiveIsFile = rule.IsFile;
                 try
                 {
-                    (bool existsAsFile, bool existsAsDir) = PipeSecurityHelper.RunAsCaller(
+                    (bool existsAsFile, bool existsAsDir) = ProcessTokenHelper.RunAsCaller(
                         caller,
                         () => (File.Exists(rawHostPath), Directory.Exists(rawHostPath)));
                     if (existsAsFile && !existsAsDir)
@@ -2465,7 +2465,7 @@ internal sealed partial class SandboxStorageCoordinator
             return InvalidResourceIdResponse(requestId, sandboxId);
         }
 
-        if (!WfpIsolationManager.TryValidateNetworkProfile(aclRequest.Network, out string? networkError))
+        if (!NetworkProfilePolicyValidator.TryValidateNetworkProfile(aclRequest.Network, out string? networkError))
         {
             return new IpcResponse(
                 requestId,
@@ -2656,7 +2656,7 @@ internal sealed partial class SandboxStorageCoordinator
             LifecycleMode = runningSession.LifecycleMode,
             BorderAccentHex = string.IsNullOrWhiteSpace(incomingProfile.BorderAccentHex)
                 ? runningSession.BorderAccentHex
-                : SandvisorConfigStore.NormalizeBorderAccentHex(incomingProfile.BorderAccentHex),
+                : SandvisorStateNormalizer.NormalizeBorderAccentHex(incomingProfile.BorderAccentHex),
             EnableBehaviorMonitoring = targetMonitoring,
             EnableApiHooking = targetApiHooking,
             Network = incomingProfile.Network ?? runningSession.EffectiveNetwork,
@@ -2664,7 +2664,7 @@ internal sealed partial class SandboxStorageCoordinator
             SharedFolders = incomingProfile.SharedFolders ?? [],
         };
 
-        if (!WfpIsolationManager.TryValidateNetworkProfile(targetProfile.Network, out string? targetNetworkError))
+        if (!NetworkProfilePolicyValidator.TryValidateNetworkProfile(targetProfile.Network, out string? targetNetworkError))
         {
             return new IpcResponse(
                 requestId,
@@ -3131,7 +3131,7 @@ internal sealed partial class SandboxStorageCoordinator
                 for (int i = 0; i < toAdd.Count; i++)
                 {
                     SharedFolderRule rule = toAdd[i];
-                    bool hostDirExists = PipeSecurityHelper.RunAsCaller(caller, () => Directory.Exists(rule.HostPath));
+                    bool hostDirExists = ProcessTokenHelper.RunAsCaller(caller, () => Directory.Exists(rule.HostPath));
                     if (!hostDirExists)
                     {
                         LogMissingSharedFolderHostPath(_logger, session.SandboxId, rule.HostPath);
@@ -3275,7 +3275,7 @@ internal sealed partial class SandboxStorageCoordinator
             for (int i = 0; i < virtualToAdd.Count; i++)
             {
                 SharedFolderRule rule = virtualToAdd[i];
-                bool hostFileExists = PipeSecurityHelper.RunAsCaller(caller, () => File.Exists(rule.HostPath));
+                bool hostFileExists = ProcessTokenHelper.RunAsCaller(caller, () => File.Exists(rule.HostPath));
                 if (!hostFileExists)
                 {
                     LogMissingSharedFolderHostPath(_logger, session.SandboxId, rule.HostPath);

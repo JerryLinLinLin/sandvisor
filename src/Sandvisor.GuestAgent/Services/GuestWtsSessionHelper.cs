@@ -267,7 +267,7 @@ internal static class GuestWtsSessionHelper
         try
         {
             string actualSid = GuestGuiBroker.ExtractTokenUserSid(wtsToken);
-            if (PipeSecurityHelper.IsSystemAccountSid(actualSid))
+            if (ProcessTokenHelper.IsSystemAccountSid(actualSid))
             {
                 return false;
             }

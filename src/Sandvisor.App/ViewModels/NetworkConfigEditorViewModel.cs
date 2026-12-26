@@ -572,7 +572,7 @@ public sealed partial class NetworkConfigEditorViewModel : ObservableObject
             ? "*"
             : NewRuleRemotePorts.Trim();
 
-        if (!WfpIsolationManager.TryValidateWhitelistRule(prefix, protocol, ports, out _))
+        if (!NetworkProfilePolicyValidator.TryValidateWhitelistRule(prefix, protocol, ports, out _))
         {
             WhitelistValidationError = Loc.Instance.NetworkInvalidWhitelistRule;
             return;
@@ -591,7 +591,7 @@ public sealed partial class NetworkConfigEditorViewModel : ObservableObject
             Mode: NetworkIsolationMode.StandardNat,
             WhitelistRules: candidateRules,
             PortMappings: BuildPortMappingList());
-        if (!WfpIsolationManager.TryValidateNetworkProfile(candidateProfile, out _))
+        if (!NetworkProfilePolicyValidator.TryValidateNetworkProfile(candidateProfile, out _))
         {
             WhitelistValidationError = Loc.Instance.NetworkInvalidWhitelistRule;
             return;

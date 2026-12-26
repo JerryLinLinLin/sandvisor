@@ -3502,7 +3502,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         Assert.False(RailWorkerHost.TryParseCommandLine([RailWorkerHost.WorkerFlag], out _));
 
         // Full-duplex SID-authenticated Named Pipe round-trip using source-generated RailWorkerJsonContext.
-        var currentUserSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        var currentUserSid = new SecurityIdentifier(ProcessTokenHelper.GetCurrentUserSid());
         using NamedPipeServerStream serverPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
             pipeName,
             currentUserSid,
@@ -6991,7 +6991,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
     public async Task SingleInstanceActivationServerBuffersColdStartActivationsUntilHandlerAttaches()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string sid = PipeSecurityHelper.GetCurrentUserSid();
+        string sid = ProcessTokenHelper.GetCurrentUserSid();
         string pipeName = $"SandvisorColdStartTest_{Guid.NewGuid():N}";
 
         using var server = new SingleInstanceActivationServer(pipeName, new SecurityIdentifier(sid));
@@ -7029,7 +7029,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
     public async Task ChooseActivationForwardsOverPipeAndRestoresMinimizedMaximizedWindow()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string sid = PipeSecurityHelper.GetCurrentUserSid();
+        string sid = ProcessTokenHelper.GetCurrentUserSid();
         string pipeName = $"SandvisorChooseFocusTest_{Guid.NewGuid():N}";
 
         // Pure --tray invocations skip foreground transfer; interactive --choose / empty invocations do not.
@@ -12140,7 +12140,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
 
         // 1. Real NamedPipeBackendClient transparent UAC lease retry, cancel handling, concurrent serialization, and revoke.
         string pipeName = $"Sandvisor.SecurityRetry.{Guid.NewGuid():N}";
-        var currentUserSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        var currentUserSid = new SecurityIdentifier(ProcessTokenHelper.GetCurrentUserSid());
         using var serverCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
         bool adminLeaseGranted = false;
@@ -13521,7 +13521,7 @@ public sealed partial class AvaloniaHeadlessUiIntegrationTests : IDisposable
         string ipcPipeName = $"Sandvisor.PerfPoolTest.{Guid.NewGuid():N}";
         int acceptedConnections = 0;
         int handledRequests = 0;
-        var currentUserSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        var currentUserSid = new SecurityIdentifier(ProcessTokenHelper.GetCurrentUserSid());
         await using var ipcServer = new NamedPipeIpcServer(
             (req, _, _) =>
             {

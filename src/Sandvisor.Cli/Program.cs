@@ -265,7 +265,7 @@ internal static class Program
 
     private static RollingDiagnosticLogger? CreateCliLoggerOrNull(CliRuntimeEnvironment env)
     {
-        if (PipeSecurityHelper.IsCurrentProcessElevatedAdmin())
+        if (ProcessTokenHelper.IsCurrentProcessElevatedAdmin())
         {
             // Never write elevated CLI logs into user-writable %LocalAppData%\Sandvisor\logs,
             // and never touch host C:\ProgramData during in-process test runs.

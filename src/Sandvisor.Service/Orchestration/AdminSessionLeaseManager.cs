@@ -76,7 +76,7 @@ internal sealed class AdminSessionLeaseManager
         bool useExplicitSignerThumbprint = false,
         Func<string, string?>? signerThumbprintResolver = null)
     {
-        _processInspector = processInspector ?? PipeSecurityHelper.TryInspectProcessIdentity;
+        _processInspector = processInspector ?? ProcessTokenHelper.TryInspectProcessIdentity;
         _utcNowProvider = utcNowProvider ?? (() => DateTimeOffset.UtcNow);
         _serviceImagePath = string.IsNullOrWhiteSpace(serviceImagePath)
             ? Environment.ProcessPath

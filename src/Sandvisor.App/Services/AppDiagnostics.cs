@@ -177,7 +177,7 @@ public static class AppDiagnostics
 
     private static string? ResolveSafeAppLogsDirectory()
     {
-        if (!PipeSecurityHelper.IsCurrentProcessElevatedAdmin())
+        if (!ProcessTokenHelper.IsCurrentProcessElevatedAdmin())
         {
             return DiagnosticLogPaths.GetUserLogsDirectory();
         }

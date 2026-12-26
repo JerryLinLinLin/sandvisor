@@ -426,7 +426,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
         bool visualsChanged = false;
         if (!string.IsNullOrWhiteSpace(uiLanguage))
         {
-            string normalizedLanguage = SandvisorConfigStore.NormalizeUiLanguage(uiLanguage);
+            string normalizedLanguage = SandvisorStateNormalizer.NormalizeUiLanguage(uiLanguage);
             SandvisorLocalizer.SetLanguage(normalizedLanguage);
             ShellLanguageRegistryHelper.WriteConfiguredLanguage(normalizedLanguage);
             visualsChanged = true;
@@ -434,7 +434,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
         if (!string.IsNullOrWhiteSpace(uiTheme))
         {
-            _currentUiTheme = SandvisorConfigStore.NormalizeUiTheme(uiTheme);
+            _currentUiTheme = SandvisorStateNormalizer.NormalizeUiTheme(uiTheme);
             _popupMenu.SetThemePreference(_currentUiTheme);
             _statusFlyout.SetThemePreference(_currentUiTheme);
             visualsChanged = true;
@@ -1401,8 +1401,8 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
         UpdateApplyLaunchResult result = await _updateCoordinator.TryLaunchStagedUpdateAsync(
             waitForPid: Environment.ProcessId,
-            language: SandvisorConfigStore.NormalizeUiLanguage(SandvisorLocalizer.ConfiguredLanguage),
-            theme: SandvisorConfigStore.NormalizeUiTheme(_currentUiTheme),
+            language: SandvisorStateNormalizer.NormalizeUiLanguage(SandvisorLocalizer.ConfiguredLanguage),
+            theme: SandvisorStateNormalizer.NormalizeUiTheme(_currentUiTheme),
             relaunchUi: _bridgeServer.IsUiConnected,
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
@@ -2180,11 +2180,11 @@ internal sealed partial class TrayDaemonHost : IDisposable
 
             case TrayBridgeCommands.ApplyUpdateAndShutdown:
             {
-                string effectiveLang = SandvisorConfigStore.NormalizeUiLanguage(
+                string effectiveLang = SandvisorStateNormalizer.NormalizeUiLanguage(
                     !string.IsNullOrWhiteSpace(request.UiLanguage)
                         ? request.UiLanguage
                         : SandvisorLocalizer.ConfiguredLanguage);
-                string effectiveTheme = SandvisorConfigStore.NormalizeUiTheme(
+                string effectiveTheme = SandvisorStateNormalizer.NormalizeUiTheme(
                     !string.IsNullOrWhiteSpace(request.UiTheme)
                         ? request.UiTheme
                         : _currentUiTheme);

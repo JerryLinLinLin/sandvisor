@@ -1,27 +1,7 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
-using Microsoft.Win32.SafeHandles;
 
 namespace Sandvisor.Core.Interop;
-
-public sealed class SafeKernelHandle : SafeHandleZeroOrMinusOneIsInvalid
-{
-    public SafeKernelHandle()
-        : base(ownsHandle: true)
-    {
-    }
-
-    public SafeKernelHandle(nint preexistingHandle, bool ownsHandle)
-        : base(ownsHandle)
-    {
-        SetHandle(preexistingHandle);
-    }
-
-    protected override bool ReleaseHandle()
-    {
-        return JobObjectNative.CloseHandle(handle);
-    }
-}
 
 public sealed class ProcessTreeJobTracker : IAsyncDisposable, IDisposable
 {
@@ -99,7 +79,7 @@ public sealed class ProcessTreeJobTracker : IAsyncDisposable, IDisposable
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(processId);
 
-        using SafeKernelHandle processHandle = JobObjectNative.OpenProcess(
+        using SafeKernelHandle processHandle = Kernel32.OpenProcess(
             JobObjectNative.ProcessSetQuota | JobObjectNative.ProcessTerminate,
             false,
             (uint)processId);
@@ -791,18 +771,6 @@ internal static partial class JobObjectNative
         uint dwNumberOfBytesTransferred,
         nuint dwCompletionKey,
         nint lpOverlapped);
-
-    [LibraryImport(Kernel32Dll, EntryPoint = "OpenProcess", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    internal static partial SafeKernelHandle OpenProcess(
-        uint dwDesiredAccess,
-        [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle,
-        uint dwProcessId);
-
-    [LibraryImport(Kernel32Dll, EntryPoint = "CloseHandle", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    internal static partial bool CloseHandle(nint hObject);
 
     [LibraryImport(Kernel32Dll, EntryPoint = "CreateProcessW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

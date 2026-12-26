@@ -1334,14 +1334,14 @@ internal sealed partial class SandboxRuntimeCoordinator
 
         bool isReadOnly = (share.Flags & (int)HcsPlan9ShareFlags.ReadOnly) != 0;
 
-        (SafeFileHandle lockedDirHandle, string finalPath) = PipeSecurityHelper.OpenDirectoryHandleLockedNoReparseAsCaller(
+        (SafeFileHandle lockedDirHandle, string finalPath) = SafeHostFileAccess.OpenDirectoryHandleLockedNoReparseAsCaller(
             caller,
             share.Path,
             requireWriteAccess: !isReadOnly);
 
         using (lockedDirHandle)
         {
-            string? callerProfile = PipeSecurityHelper.TryResolveCallerUserProfileDirectory(caller);
+            string? callerProfile = ProcessTokenHelper.TryResolveCallerUserProfileDirectory(caller);
             HostPathPolicyEvaluation policy = HostPathMappingPolicy.Evaluate(
                 finalPath,
                 isFile: false,
@@ -1354,7 +1354,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                     policy.Message ?? SandvisorLocalizer.Format("ServiceErr.PathBlockedSystem", finalPath));
             }
 
-            if (!PipeSecurityHelper.TryOpenVerifiedCallerPrimaryToken(caller, out SafeKernelHandle callerToken)
+            if (!ProcessTokenHelper.TryOpenVerifiedCallerPrimaryToken(caller, out SafeKernelHandle callerToken)
                 || callerToken.IsInvalid)
             {
                 callerToken.Dispose();
@@ -1365,7 +1365,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             HcsPlan9Share lockedShare = share with { Path = finalPath };
             using (callerToken)
             {
-                if (!PipeSecurityHelper.TryCreatePrivilegeStrippedPlan9Token(
+                if (!ProcessTokenHelper.TryCreatePrivilegeStrippedPlan9Token(
                         callerToken,
                         out SafeKernelHandle restrictedPlan9Token)
                     || restrictedPlan9Token.IsInvalid)
@@ -1441,13 +1441,13 @@ internal sealed partial class SandboxRuntimeCoordinator
         }
 
         (SafeFileHandle pinnedHandle, string finalPath, long length, DateTime lastWriteUtc, DateTime creationUtc, DateTime lastAccessUtc) =
-            PipeSecurityHelper.OpenPinnedReadOnlyFileHandleNoReparseAsCaller(caller, hostFilePath);
+            SafeHostFileAccess.OpenPinnedReadOnlyFileHandleNoReparseAsCaller(caller, hostFilePath);
 
         VirtualReadOnlyPlan9Server server;
         bool handleOwnershipTransferred = false;
         try
         {
-            string? callerProfile = PipeSecurityHelper.TryResolveCallerUserProfileDirectory(caller);
+            string? callerProfile = ProcessTokenHelper.TryResolveCallerUserProfileDirectory(caller);
             HostPathPolicyEvaluation policy = HostPathMappingPolicy.Evaluate(
                 finalPath,
                 isFile: true,
@@ -1699,8 +1699,8 @@ internal sealed partial class SandboxRuntimeCoordinator
         {
             try
             {
-                string fullInstallerPath = PipeSecurityHelper.ValidateCallerHostPathSyntax(installerPath.Trim().Trim('"'));
-                bool installerExists = PipeSecurityHelper.RunAsCaller(
+                string fullInstallerPath = SafeHostFileAccess.ValidateCallerHostPathSyntax(installerPath.Trim().Trim('"'));
+                bool installerExists = ProcessTokenHelper.RunAsCaller(
                     caller,
                     () => File.Exists(fullInstallerPath) || Directory.Exists(fullInstallerPath));
                 if (!installerExists)
@@ -1946,7 +1946,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                     SandvisorGlobalSettings maintCallerSettings = state.GetEffectiveSettingsForUser(caller.Sid);
                     string guestDropFolder = ResolveGuestDropFolder(
                         maintCallerSettings.DefaultDropLocation,
-                        BaseImageBuilder.ResolveGuestUsername(template, baseImage));
+                        GuestEnvironmentLayout.ResolveGuestUsername(template, baseImage));
 
                     (ActiveSandboxSession session, GuestLaunchDescriptor launchDescriptor, _) = await BootNewSessionAsync(
                         profile: maintenanceProfile,
@@ -2280,7 +2280,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
             string guestDropFolder = ResolveGuestDropFolder(
                 state.Settings.DefaultDropLocation,
-                BaseImageBuilder.ResolveGuestUsername(template, baseImage));
+                GuestEnvironmentLayout.ResolveGuestUsername(template, baseImage));
 
             (ActiveSandboxSession session, _, _) = await BootNewSessionAsync(
                 profile: maintenanceProfile,
@@ -2352,7 +2352,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         }
 
         if (launchRequest.CustomNetworkProfile is not null
-            && !WfpIsolationManager.TryValidateNetworkProfile(launchRequest.CustomNetworkProfile, out string? launchNetworkError))
+            && !NetworkProfilePolicyValidator.TryValidateNetworkProfile(launchRequest.CustomNetworkProfile, out string? launchNetworkError))
         {
             return new IpcResponse(
                 requestId,
@@ -2383,7 +2383,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 ErrorCode: IpcErrorCodes.AccessDenied);
         }
 
-        string? callerUserProfile = PipeSecurityHelper.TryResolveCallerUserProfileDirectory(caller);
+        string? callerUserProfile = ProcessTokenHelper.TryResolveCallerUserProfileDirectory(caller);
         List<ResolvedTargetItem> resolvedTargets = new(requestedTargets.Count);
         List<string> normalizedTargetPaths = new(requestedTargets.Count);
 
@@ -2394,7 +2394,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             bool isDirectory;
             try
             {
-                (isFile, isDirectory) = PipeSecurityHelper.RunAsCaller(
+                (isFile, isDirectory) = ProcessTokenHelper.RunAsCaller(
                     caller,
                     () => (File.Exists(targetPath), Directory.Exists(targetPath)));
             }
@@ -2784,7 +2784,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                     SandvisorGlobalSettings restartCallerSettings = state.GetEffectiveSettingsForUser(caller.Sid);
                     string guestDropFolder = ResolveGuestDropFolder(
                         restartCallerSettings.DefaultDropLocation,
-                        BaseImageBuilder.ResolveGuestUsername(template, baseImage));
+                        GuestEnvironmentLayout.ResolveGuestUsername(template, baseImage));
 
                     ActiveSandboxSession restartedSession;
                     GuestLaunchDescriptor launchDescriptor;
@@ -3856,7 +3856,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                     SandvisorGlobalSettings existingCallerSettings = state.GetEffectiveSettingsForUser(caller.Sid);
                     string guestDropFolder = ResolveGuestDropFolder(
                         existingCallerSettings.DefaultDropLocation,
-                        BaseImageBuilder.ResolveGuestUsername(template, baseImage));
+                        GuestEnvironmentLayout.ResolveGuestUsername(template, baseImage));
 
                     return await BootNewSessionWithActivityAsync(
                         requestId: requestId,
@@ -3987,7 +3987,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                     SandvisorGlobalSettings callerSettings = state.GetEffectiveSettingsForUser(caller.Sid);
                     guestDropFolder = ResolveGuestDropFolder(
                         callerSettings.DefaultDropLocation,
-                        BaseImageBuilder.ResolveGuestUsername(template, baseImage));
+                        GuestEnvironmentLayout.ResolveGuestUsername(template, baseImage));
                     bool effectiveBehaviorMonitoring = launchRequest.BehaviorMonitoringOverride
                         ?? state.Settings.EnableBehaviorMonitoring;
                     defaultBehaviorMonitoring = effectiveBehaviorMonitoring;
@@ -5040,7 +5040,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
             // Rebase drop-folder deliveries when an existing persistent sandbox or edited template
             // already has a disambiguated Windows profile root (for example C:\Users\admin.DESKTOP-XXXX).
-            string resolvedGuestUsername = BaseImageBuilder.ResolveGuestUsername(template, baseImage);
+            string resolvedGuestUsername = GuestEnvironmentLayout.ResolveGuestUsername(template, baseImage);
             string? validatedGuestUserProfilePath = TryValidateGuestUserProfilePath(
                 reportedGuestUserProfilePath,
                 resolvedGuestUsername);
@@ -5238,14 +5238,14 @@ internal sealed partial class SandboxRuntimeCoordinator
                     _logger);
                 virtualPlan9Server.Start();
 
-                string? callerProfileForVirtual = PipeSecurityHelper.TryResolveCallerUserProfileDirectory(caller);
+                string? callerProfileForVirtual = ProcessTokenHelper.TryResolveCallerUserProfileDirectory(caller);
                 var mountedVirtualShares = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
                 for (int i = 0; i < plannedVirtualMounts.Count; i++)
                 {
                     PlannedVirtualFileMount vmMount = plannedVirtualMounts[i];
                     (SafeFileHandle pinnedHandle, string finalPath, long len, DateTime writeUtc, DateTime createUtc, DateTime accessUtc) =
-                        PipeSecurityHelper.OpenPinnedReadOnlyFileHandleNoReparseAsCaller(caller, vmMount.HostFilePath);
+                        SafeHostFileAccess.OpenPinnedReadOnlyFileHandleNoReparseAsCaller(caller, vmMount.HostFilePath);
 
                     bool handleOwnershipTransferred = false;
                     try
@@ -5364,7 +5364,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 }
             }
 
-            string? callerProfileForCopy = PipeSecurityHelper.TryResolveCallerUserProfileDirectory(caller);
+            string? callerProfileForCopy = ProcessTokenHelper.TryResolveCallerUserProfileDirectory(caller);
             List<CopiedInBaselineFile> copiedBaselineFiles = [];
 
             async Task DeliverPlannedCopiesAsync(CancellationToken phaseToken)
@@ -5537,7 +5537,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 effectiveNetwork: profile.Network,
                 borderAccentHex: profile.BorderAccentHex,
                 guestUsername: resolvedGuestUsername,
-                protectedPasswordBase64: BaseImageBuilder.ResolveProtectedPasswordBase64(template, baseImage),
+                protectedPasswordBase64: GuestEnvironmentLayout.ResolveProtectedPasswordBase64(template, baseImage),
                 ownerSid: !string.IsNullOrWhiteSpace(profile.OwnerSid) ? profile.OwnerSid : caller.Sid,
                 isTemplateMaintenance: isTemplateMaintenance,
                 maintenanceTemplateId: maintenanceTemplateId,
@@ -5550,11 +5550,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                     : SandboxInstanceState.Running,
                 startedAtUtc: DateTimeOffset.UtcNow,
                 initialLaunchCommand: launchDescriptor,
-                guestAgentExecutablePath: BaseImageBuilder.ResolveGuestAgentExecutablePath(template, baseImage),
+                guestAgentExecutablePath: GuestEnvironmentLayout.ResolveGuestAgentExecutablePath(template, baseImage),
                 hasGpuPv: hasGpuPv,
                 initialTelemetryEnabled: initialTelemetryEnabled,
                 vpnTunnelBridge: vpnTunnelBridge,
-                guestRailTrackerPipeName: BaseImageBuilder.ResolveGuestRailTrackerPipeName(template, baseImage),
+                guestRailTrackerPipeName: GuestEnvironmentLayout.ResolveGuestRailTrackerPipeName(template, baseImage),
                 baseImage: baseImage,
                 template: template,
                 gpuDriverDiffVhdxPath: gpuDriverDiffVhdxPath,
@@ -5803,7 +5803,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             List<string> newWatchPaths = [];
             var seenWatchPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             List<CopiedInBaselineFile> copiedBaselineFiles = [];
-            string? callerProfile = PipeSecurityHelper.TryResolveCallerUserProfileDirectory(caller);
+            string? callerProfile = ProcessTokenHelper.TryResolveCallerUserProfileDirectory(caller);
 
             GuestLaunchDescriptor launchDescriptor;
             if (resolvedTargets.Count > 0)
@@ -6848,7 +6848,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         CallerIdentityInfo peer;
         try
         {
-            peer = PipeSecurityHelper.InspectProcessIdentity(peerPid);
+            peer = ProcessTokenHelper.InspectProcessIdentity(peerPid);
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or UnauthorizedAccessException or ArgumentException)
         {
@@ -7268,12 +7268,12 @@ internal sealed partial class SandboxRuntimeCoordinator
 
         bool DirectoryExistsForCaller(string path) =>
             caller is not null
-                ? PipeSecurityHelper.RunAsCaller(caller, () => Directory.Exists(path))
+                ? ProcessTokenHelper.RunAsCaller(caller, () => Directory.Exists(path))
                 : Directory.Exists(path);
 
         bool FileExistsForCaller(string path) =>
             caller is not null
-                ? PipeSecurityHelper.RunAsCaller(caller, () => File.Exists(path))
+                ? ProcessTokenHelper.RunAsCaller(caller, () => File.Exists(path))
                 : File.Exists(path);
 
         if (profile.SharedFolders is { Count: > 0 })
@@ -8299,7 +8299,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 return;
             }
 
-            string normalized = Path.TrimEndingDirectorySeparator(PipeSecurityHelper.ValidateCallerHostPathSyntax(cleaned));
+            string normalized = Path.TrimEndingDirectorySeparator(SafeHostFileAccess.ValidateCallerHostPathSyntax(cleaned));
             if (seen.Add(normalized))
             {
                 if (results.Count >= MaxLaunchTargets)
@@ -8555,7 +8555,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         CallerIdentityInfo caller)
     {
         long[] sizes = new long[looseCopies.Count];
-        long totalBytes = PipeSecurityHelper.RunAsCaller(caller, () =>
+        long totalBytes = ProcessTokenHelper.RunAsCaller(caller, () =>
         {
             long sum = 0;
             for (int i = 0; i < looseCopies.Count; i++)
@@ -9359,7 +9359,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             string? expectedAgentSha256 = await _guestControlClient
                 .TryGetExpectedHostAgentSha256Async(CancellationToken.None)
                 .ConfigureAwait(false);
-            string guestAgentServiceName = BaseImageBuilder.ResolveGuestAgentServiceName(session.Template, session.BaseImage);
+            string guestAgentServiceName = GuestEnvironmentLayout.ResolveGuestAgentServiceName(session.Template, session.BaseImage);
             IReadOnlyList<string> exclusionPrefixes =
                 GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(session.Template, session.BaseImage);
             Dictionary<string, CopiedInBaselineEntry>? copiedInBaselineFiles =
@@ -9853,7 +9853,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             : defaultDropFolder;
 
         string validatedHostPath = caller is not null
-            ? PipeSecurityHelper.ValidateCallerHostPathSyntax(rule.HostPath)
+            ? SafeHostFileAccess.ValidateCallerHostPathSyntax(rule.HostPath)
             : Path.GetFullPath(rule.HostPath);
 
         void Collect()
@@ -9885,7 +9885,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
         if (caller is not null)
         {
-            PipeSecurityHelper.RunAsCaller(caller, Collect);
+            ProcessTokenHelper.RunAsCaller(caller, Collect);
         }
         else
         {

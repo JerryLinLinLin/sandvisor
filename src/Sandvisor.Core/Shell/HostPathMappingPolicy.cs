@@ -303,7 +303,7 @@ public static class HostPathMappingPolicy
 
         try
         {
-            string full = PipeSecurityHelper.ValidateCallerHostPathSyntax(rawPath);
+            string full = SafeHostFileAccess.ValidateCallerHostPathSyntax(rawPath);
             normalizedPath = TrimNonRootSeparator(full);
             return true;
         }
@@ -334,7 +334,7 @@ public static class HostPathMappingPolicy
         string validated;
         try
         {
-            validated = PipeSecurityHelper.ValidateCallerHostPathSyntax(cleaned);
+            validated = SafeHostFileAccess.ValidateCallerHostPathSyntax(cleaned);
         }
         catch (ArgumentException ex)
         {

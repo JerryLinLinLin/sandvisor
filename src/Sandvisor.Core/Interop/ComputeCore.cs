@@ -353,7 +353,6 @@ public static partial class ComputeCore
     private static unsafe partial class NativeMethods
     {
         private const string ComputeCoreDll = "computecore.dll";
-        private const string Kernel32Dll = "kernel32.dll";
 
         [LibraryImport(ComputeCoreDll)]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -503,10 +502,6 @@ public static partial class ComputeCore
         [LibraryImport(ComputeCoreDll, StringMarshalling = StringMarshalling.Utf16)]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcsGrantVmGroupAccess(string filePath);
-
-        [LibraryImport(Kernel32Dll)]
-        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        internal static partial nint LocalFree(nint hMem);
     }
 
     public const uint GenericAllAccess = 0x10000000;
@@ -1105,7 +1100,7 @@ public static partial class ComputeCore
         }
         finally
         {
-            _ = NativeMethods.LocalFree(nativePtr);
+            _ = Kernel32.LocalFree(nativePtr);
         }
     }
 

@@ -1230,14 +1230,6 @@ public static partial class HostPrerequisiteEvaluator
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial int IsProcessorFeaturePresentNative(uint processorFeature);
 
-    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial int GetDiskFreeSpaceExW(
-        string? lpDirectoryName,
-        out ulong lpFreeBytesAvailableToCaller,
-        out ulong lpTotalNumberOfBytes,
-        out ulong lpTotalNumberOfFreeBytes);
-
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial int GlobalMemoryStatusEx(ref MemoryStatusEx lpBuffer);
@@ -1343,7 +1335,7 @@ public static partial class HostPrerequisiteEvaluator
 
             string? existingAncestor = ResolveNearestExistingAncestor(targetPath);
             if (existingAncestor is null
-                || GetDiskFreeSpaceExW(existingAncestor, out freeBytes, out _, out _) == 0)
+                || !Kernel32.GetDiskFreeSpaceExW(existingAncestor, out freeBytes, out _, out _))
             {
                 return false;
             }

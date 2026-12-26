@@ -134,7 +134,7 @@ public sealed partial class UpdateStagingCoordinator : IDisposable
             // Open the caller's downloaded file impersonating the caller, refusing reparse points
             // and holding an exclusive write lock (FILE_SHARE_READ only).
             (SafeFileHandle sourceHandle, _, long sourceLength) =
-                PipeSecurityHelper.OpenFileHandleExclusiveWriteLockedNoReparseAsCaller(
+                SafeHostFileAccess.OpenFileHandleExclusiveWriteLockedNoReparseAsCaller(
                     caller,
                     request.SourceFilePath);
 
@@ -155,7 +155,7 @@ public sealed partial class UpdateStagingCoordinator : IDisposable
 
             // Perform full SHA-256 + Authenticode + RFC 3161 + Publisher + PE identity + SemVer verification
             // strictly inside the Admin+SYSTEM-only temp directory.
-            UpdatePackageVerificationResult verification = AuthenticodeVerifier.VerifyUpdatePackageFile(
+            UpdatePackageVerificationResult verification = UpdatePackageVerifier.VerifyUpdatePackageFile(
                 stagedFilePath: tempCopyPath,
                 referenceSignedBinaryPath: _serviceExecutablePath,
                 expectedSha256: request.ExpectedSha256,
@@ -297,7 +297,7 @@ public sealed partial class UpdateStagingCoordinator : IDisposable
                 return;
             }
 
-            if (PipeSecurityHelper.IsCurrentProcessElevatedAdmin()
+            if (ProcessTokenHelper.IsCurrentProcessElevatedAdmin()
                 && !DirectoryAclHelper.IsOwnedByAdminOrSystem(_stagingRoot))
             {
                 return;
@@ -393,7 +393,7 @@ public sealed partial class UpdateStagingCoordinator : IDisposable
 
     private static void ApplyReadExecuteAclToVerifiedVersionDir(string versionDir)
     {
-        if (!PipeSecurityHelper.IsCurrentProcessElevatedAdmin())
+        if (!ProcessTokenHelper.IsCurrentProcessElevatedAdmin())
         {
             return;
         }

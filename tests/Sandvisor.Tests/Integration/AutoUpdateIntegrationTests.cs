@@ -119,7 +119,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
 
         CallerIdentityInfo caller = new(
             ProcessId: Environment.ProcessId,
-            Sid: PipeSecurityHelper.GetCurrentUserSid(),
+            Sid: ProcessTokenHelper.GetCurrentUserSid(),
             IsElevatedAdmin: false,
             SessionId: 1,
             ProcessCreationTimeUtcTicks: DateTimeOffset.UtcNow.UtcTicks,
@@ -480,7 +480,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
         // Using dotnet.exe as both reference and candidate exercises the full signed WinVerifyTrust +
         // WTHelperProvDataFromStateData + RFC 3161 timestamp + publisher match path with zero ObjectDisposedException,
         // then rejects cleanly at PE ProductName/OriginalFilename check because dotnet.exe is not Sandvisor Setup.
-        UpdatePackageVerificationResult result = AuthenticodeVerifier.VerifyUpdatePackageFile(
+        UpdatePackageVerificationResult result = UpdatePackageVerifier.VerifyUpdatePackageFile(
             stagedFilePath: dotnetExe,
             referenceSignedBinaryPath: dotnetExe,
             expectedSha256: sha,
@@ -822,7 +822,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
     public async Task TrayBridgeUpdateClientApplyUpdateCompletesForegroundHandoffOverRealPipe()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string sid = PipeSecurityHelper.GetCurrentUserSid();
+        string sid = ProcessTokenHelper.GetCurrentUserSid();
         string pipeName = $"SandvisorUpdateBridgeFg_{Guid.NewGuid():N}";
         TrayBridgeRequest? receivedRequest = null;
 
@@ -925,7 +925,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
 
         CallerIdentityInfo caller = new(
             ProcessId: Environment.ProcessId,
-            Sid: PipeSecurityHelper.GetCurrentUserSid(),
+            Sid: ProcessTokenHelper.GetCurrentUserSid(),
             IsElevatedAdmin: false,
             SessionId: 1,
             ProcessCreationTimeUtcTicks: DateTimeOffset.UtcNow.UtcTicks,
@@ -1064,7 +1064,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
             await File.WriteAllBytesAsync(unsignedCopy, strippedBytes, ct);
             string unsignedSha = Convert.ToHexStringLower(SHA256.HashData(strippedBytes));
 
-            UpdatePackageVerificationResult unsignedResult = AuthenticodeVerifier.VerifyUpdatePackageFile(
+            UpdatePackageVerificationResult unsignedResult = UpdatePackageVerifier.VerifyUpdatePackageFile(
                 stagedFilePath: unsignedCopy,
                 referenceSignedBinaryPath: realSignedPe,
                 expectedSha256: unsignedSha,
@@ -1082,7 +1082,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
             File.Copy(realSignedPe, wrongPeCopy, overwrite: true);
             string wrongPeSha = Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(wrongPeCopy, ct)));
 
-            UpdatePackageVerificationResult wrongPeResult = AuthenticodeVerifier.VerifyUpdatePackageFile(
+            UpdatePackageVerificationResult wrongPeResult = UpdatePackageVerifier.VerifyUpdatePackageFile(
                 stagedFilePath: wrongPeCopy,
                 referenceSignedBinaryPath: realSignedPe,
                 expectedSha256: wrongPeSha,

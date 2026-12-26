@@ -1976,7 +1976,7 @@ internal sealed class GuestCommandExecutor : IAsyncDisposable
             return "D:P(A;;GA;;;SY)";
         }
 
-        string currentSid = PipeSecurityHelper.GetCurrentUserSid();
+        string currentSid = ProcessTokenHelper.GetCurrentUserSid();
         return $"D:P(A;;GA;;;{currentSid})";
     }
 

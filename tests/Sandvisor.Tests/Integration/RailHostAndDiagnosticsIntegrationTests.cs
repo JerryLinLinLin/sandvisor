@@ -2035,7 +2035,7 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
 
         // 2. Real Named Pipe TrayHostBridge test: ConnectAndLaunch synchronously returns WorkerProcessIdsBySandbox
         //    so per-sandbox focus isolation works immediately with zero push-event race.
-        var userSid = new System.Security.Principal.SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        var userSid = new System.Security.Principal.SecurityIdentifier(ProcessTokenHelper.GetCurrentUserSid());
         string pipeName = TrayHostBridgeServer.BuildRandomPipeName();
         Dictionary<string, int> serverWorkers = new(StringComparer.OrdinalIgnoreCase);
         long serverPidVersion = 0;

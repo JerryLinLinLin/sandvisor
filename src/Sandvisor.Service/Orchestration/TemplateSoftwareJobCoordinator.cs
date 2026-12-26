@@ -1683,7 +1683,7 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
             BaseImageRecord? baseImage = await _configStore
                 .GetBaseImageAsync(template.BaseImageId, cancellationToken)
                 .ConfigureAwait(false);
-            return BaseImageBuilder.ResolveProtectedPasswordBase64(template, baseImage);
+            return GuestEnvironmentLayout.ResolveProtectedPasswordBase64(template, baseImage);
         }
 
         private async Task<(string Username, string Password)> ResolveGuestCredentialsAsync(
@@ -1696,10 +1696,10 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
                 .ConfigureAwait(false);
             string username = !string.IsNullOrWhiteSpace(session.GuestUsername)
                 ? session.GuestUsername
-                : BaseImageBuilder.ResolveGuestUsername(template, baseImage);
+                : GuestEnvironmentLayout.ResolveGuestUsername(template, baseImage);
             string protectedPassword = !string.IsNullOrWhiteSpace(session.ProtectedPasswordBase64)
                 ? session.ProtectedPasswordBase64
-                : BaseImageBuilder.ResolveProtectedPasswordBase64(template, baseImage);
+                : GuestEnvironmentLayout.ResolveProtectedPasswordBase64(template, baseImage);
             string plainPassword = !string.IsNullOrWhiteSpace(protectedPassword)
                 ? BaseImageBuilder.UnprotectPassword(protectedPassword)
                 : string.Empty;

@@ -246,7 +246,7 @@ internal static class UpdateCommand
 
         try
         {
-            if (!PipeSecurityHelper.TryInspectLocalPathNoReparse(
+            if (!SafeHostFileAccess.TryInspectLocalPathNoReparse(
                 statePath,
                 out bool exists,
                 out bool isDirectory,

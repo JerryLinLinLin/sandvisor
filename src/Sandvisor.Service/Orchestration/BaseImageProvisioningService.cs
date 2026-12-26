@@ -99,7 +99,7 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
         string finalIsoPath;
         try
         {
-            (isoHandle, finalIsoPath) = PipeSecurityHelper.OpenPathHandleLockedForReadAsCaller(
+            (isoHandle, finalIsoPath) = SafeHostFileAccess.OpenPathHandleLockedForReadAsCaller(
                 caller,
                 isoPath,
                 isDirectory: false);
@@ -186,7 +186,7 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
         string finalIsoPath;
         try
         {
-            (isoHandle, finalIsoPath) = PipeSecurityHelper.OpenPathHandleLockedForReadAsCaller(
+            (isoHandle, finalIsoPath) = SafeHostFileAccess.OpenPathHandleLockedForReadAsCaller(
                 caller,
                 buildRequest.IsoPath,
                 isDirectory: false);

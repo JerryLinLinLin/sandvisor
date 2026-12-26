@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
+using Microsoft.Win32.SafeHandles;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
@@ -567,161 +568,6 @@ public sealed partial class BaseImageBuilder
         return DpapiProtector.UnprotectString(protectedPasswordBase64);
     }
 
-    public static string ResolveGuestUsername(
-        SoftwareTemplateRecord? template,
-        BaseImageRecord? baseImage = null)
-    {
-        if (!string.IsNullOrWhiteSpace(template?.GuestUsername))
-        {
-            return template.GuestUsername.Trim();
-        }
-
-        if (!string.IsNullOrWhiteSpace(baseImage?.GuestUsername))
-        {
-            return baseImage.GuestUsername.Trim();
-        }
-
-        return SandvisorConstants.DefaultGuestUsername;
-    }
-
-    public static string ResolveProtectedPasswordBase64(
-        SoftwareTemplateRecord? template,
-        BaseImageRecord? baseImage = null)
-    {
-        if (!string.IsNullOrWhiteSpace(template?.ProtectedPasswordBase64))
-        {
-            return template.ProtectedPasswordBase64.Trim();
-        }
-
-        if (!string.IsNullOrWhiteSpace(baseImage?.ProtectedPasswordBase64))
-        {
-            return baseImage.ProtectedPasswordBase64.Trim();
-        }
-
-        return string.Empty;
-    }
-
-    public static string ResolveGuestAgentExecutablePath(
-        SoftwareTemplateRecord? template,
-        BaseImageRecord? baseImage = null)
-    {
-        if (!string.IsNullOrWhiteSpace(template?.GuestAgentExecutablePath))
-        {
-            return template.GuestAgentExecutablePath.Trim();
-        }
-
-        if (!string.IsNullOrWhiteSpace(baseImage?.GuestAgentExecutablePath))
-        {
-            return baseImage.GuestAgentExecutablePath.Trim();
-        }
-
-        return SandvisorConstants.GuestAgentInstalledPath;
-    }
-
-    public static string ResolveGuestAgentServiceName(
-        SoftwareTemplateRecord? template,
-        BaseImageRecord? baseImage = null)
-    {
-        if (!string.IsNullOrWhiteSpace(template?.GuestAgentServiceName))
-        {
-            return template.GuestAgentServiceName.Trim();
-        }
-
-        if (!string.IsNullOrWhiteSpace(baseImage?.GuestAgentServiceName))
-        {
-            return baseImage.GuestAgentServiceName.Trim();
-        }
-
-        return SandvisorConstants.GuestAgentServiceName;
-    }
-
-    public static string ResolveGuestRailTrackerPipeName(
-        SoftwareTemplateRecord? template,
-        BaseImageRecord? baseImage = null)
-    {
-        if (!string.IsNullOrWhiteSpace(template?.GuestRailTrackerPipeName))
-        {
-            return template.GuestRailTrackerPipeName.Trim();
-        }
-
-        if (!string.IsNullOrWhiteSpace(baseImage?.GuestRailTrackerPipeName))
-        {
-            return baseImage.GuestRailTrackerPipeName.Trim();
-        }
-
-        return SandvisorConstants.GuestRailTrackerPipeName;
-    }
-
-    public static string ResolveGuestVpnDirectory(
-        SoftwareTemplateRecord? template,
-        BaseImageRecord? baseImage = null)
-    {
-        if (!string.IsNullOrWhiteSpace(template?.GuestVpnDirectory))
-        {
-            return template.GuestVpnDirectory.Trim();
-        }
-
-        if (!string.IsNullOrWhiteSpace(template?.GuestVpnTunnelExecutablePath))
-        {
-            string? parent = Path.GetDirectoryName(template.GuestVpnTunnelExecutablePath.Trim());
-            if (!string.IsNullOrWhiteSpace(parent))
-            {
-                return parent;
-            }
-        }
-
-        if (!string.IsNullOrWhiteSpace(baseImage?.GuestVpnDirectory))
-        {
-            return baseImage.GuestVpnDirectory.Trim();
-        }
-
-        if (!string.IsNullOrWhiteSpace(baseImage?.GuestVpnTunnelExecutablePath))
-        {
-            string? parent = Path.GetDirectoryName(baseImage.GuestVpnTunnelExecutablePath.Trim());
-            if (!string.IsNullOrWhiteSpace(parent))
-            {
-                return parent;
-            }
-        }
-
-        string agentPath = ResolveGuestAgentExecutablePath(template, baseImage);
-        return Path.GetDirectoryName(agentPath) ?? @"C:\ProgramData\NetRuntime";
-    }
-
-    public static string ResolveGuestVpnTunnelExecutablePath(
-        SoftwareTemplateRecord? template,
-        BaseImageRecord? baseImage = null)
-    {
-        if (!string.IsNullOrWhiteSpace(template?.GuestVpnTunnelExecutablePath))
-        {
-            return template.GuestVpnTunnelExecutablePath.Trim();
-        }
-
-        if (!string.IsNullOrWhiteSpace(baseImage?.GuestVpnTunnelExecutablePath))
-        {
-            return baseImage.GuestVpnTunnelExecutablePath.Trim();
-        }
-
-        return Path.Combine(ResolveGuestVpnDirectory(template, baseImage), SandvisorConstants.HevSocks5TunnelFileName);
-    }
-
-    public static string ResolveGuestVpnAdapterName(
-        SoftwareTemplateRecord? template,
-        BaseImageRecord? baseImage = null)
-    {
-        if (!string.IsNullOrWhiteSpace(template?.GuestVpnAdapterName))
-        {
-            return template.GuestVpnAdapterName.Trim();
-        }
-
-        if (!string.IsNullOrWhiteSpace(baseImage?.GuestVpnAdapterName))
-        {
-            return baseImage.GuestVpnAdapterName.Trim();
-        }
-
-        return SandvisorConstants.GuestVpnAdapterName;
-    }
-
     [GeneratedRegex(@"PhysicalDrive(\d+)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex PhysicalDriveRegex();
 
@@ -985,7 +831,7 @@ public sealed partial class BaseImageBuilder
         await File.WriteAllTextAsync(scriptPath, scriptContent, Encoding.ASCII, cancellationToken)
             .ConfigureAwait(false);
 
-        _ = await RunSystemToolAsync("diskpart.exe", ["/s", scriptPath], cancellationToken)
+        _ = await DiskpartRunner.RunScriptAsync(scriptPath, cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -1010,7 +856,7 @@ public sealed partial class BaseImageBuilder
         await File.WriteAllTextAsync(scriptPath, scriptContent, Encoding.ASCII, cancellationToken)
             .ConfigureAwait(false);
 
-        await RunSystemToolAsync("diskpart.exe", ["/s", scriptPath], cancellationToken).ConfigureAwait(false);
+        _ = await DiskpartRunner.RunScriptAsync(scriptPath, cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task WaitForVolumesReadyAsync(
@@ -1692,88 +1538,17 @@ public sealed partial class BaseImageBuilder
             .ConfigureAwait(false);
     }
 
-    private static async Task<string> RunSystemToolAsync(
+    private static Task<string> RunSystemToolAsync(
         string toolFileName,
         IReadOnlyList<string> arguments,
-        CancellationToken cancellationToken)
-    {
-        string executablePath = Path.Combine(Environment.SystemDirectory, toolFileName);
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = executablePath,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
+        CancellationToken cancellationToken) =>
+        DiskpartRunner.RunSystemToolAsync(toolFileName, arguments, cancellationToken);
 
-        for (int i = 0; i < arguments.Count; i++)
-        {
-            startInfo.ArgumentList.Add(arguments[i]);
-        }
+    private static string TrimDiagnosticOutput(string stdOut, string stdErr) =>
+        DiskpartRunner.TrimDiagnosticOutput(stdOut, stdErr);
 
-        using var process = new Process { StartInfo = startInfo };
-        if (!process.Start())
-        {
-            throw new InvalidOperationException($"Failed to start '{executablePath}'.");
-        }
-
-        Task<string> stdOutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        Task<string> stdErrTask = process.StandardError.ReadToEndAsync(cancellationToken);
-
-        try
-        {
-            await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-            await Task.WhenAll(stdOutTask, stdErrTask).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            TryKillProcessTree(process);
-            throw;
-        }
-
-        string stdOut = await stdOutTask.ConfigureAwait(false);
-        string stdErr = await stdErrTask.ConfigureAwait(false);
-
-        if (process.ExitCode != 0)
-        {
-            throw new InvalidOperationException(
-                $"{toolFileName} exited with code {process.ExitCode}. "
-                + $"Output: {TrimDiagnosticOutput(stdOut, stdErr)}");
-        }
-
-        return stdOut;
-    }
-
-    private static string TrimDiagnosticOutput(string stdOut, string stdErr)
-    {
-        string combined = string.IsNullOrWhiteSpace(stdErr)
-            ? stdOut.Trim()
-            : $"{stdOut.Trim()} {stdErr.Trim()}".Trim();
-
-        const int MaxLength = 1000;
-        return combined.Length <= MaxLength ? combined : combined[^MaxLength..];
-    }
-
-    private static void TryKillProcessTree(Process process)
-    {
-        try
-        {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-                _ = process.WaitForExit(5000);
-            }
-        }
-        catch (InvalidOperationException)
-        {
-            // Process already exited.
-        }
-        catch (Win32Exception)
-        {
-            // Process is terminating.
-        }
-    }
+    private static void TryKillProcessTree(Process process) =>
+        DiskpartRunner.TryKillProcessTree(process);
 
     private static void DetachAndDispose(SafeVirtualDiskHandle? handle)
     {
@@ -1842,14 +1617,14 @@ public sealed partial class BaseImageBuilder
         const uint RegOptionBackupRestore = 0x00000004;
         const uint RegDword = 4;
 
-        int rc = RegLoadAppKeyW(bcdPath, out nint rootKey, KeyReadWrite, dwOptions: 0, reserved: 0);
-        if (rc != 0)
+        int rc = RegLoadAppKeyW(bcdPath, out SafeRegistryHandle rootKey, KeyReadWrite, dwOptions: 0, reserved: 0);
+        using (rootKey)
         {
-            throw new Win32Exception(rc, $"RegLoadAppKeyW failed for BCD store '{bcdPath}' (Win32 error {rc}).");
-        }
+            if (rc != 0 || rootKey.IsInvalid)
+            {
+                throw new Win32Exception(rc, $"RegLoadAppKeyW failed for BCD store '{bcdPath}' (Win32 error {rc}).");
+            }
 
-        try
-        {
             rc = RegCreateKeyExW(
                 rootKey,
                 "Description",
@@ -1858,16 +1633,16 @@ public sealed partial class BaseImageBuilder
                 RegOptionBackupRestore,
                 KeyReadWrite,
                 lpSecurityAttributes: nint.Zero,
-                out nint descriptionKey,
+                out SafeRegistryHandle descriptionKey,
                 out _);
 
-            if (rc != 0)
+            using (descriptionKey)
             {
-                throw new Win32Exception(rc, $"RegCreateKeyExW('Description') failed for BCD store '{bcdPath}' (Win32 error {rc}).");
-            }
+                if (rc != 0 || descriptionKey.IsInvalid)
+                {
+                    throw new Win32Exception(rc, $"RegCreateKeyExW('Description') failed for BCD store '{bcdPath}' (Win32 error {rc}).");
+                }
 
-            try
-            {
                 uint one = 1;
                 rc = RegSetValueExW(descriptionKey, "System", reserved: 0, RegDword, ref one, cbData: sizeof(uint));
                 if (rc != 0)
@@ -1884,106 +1659,53 @@ public sealed partial class BaseImageBuilder
                 _ = RegFlushKey(descriptionKey);
                 _ = RegFlushKey(rootKey);
             }
-            finally
-            {
-                _ = RegCloseKey(descriptionKey);
-            }
-        }
-        finally
-        {
-            _ = RegCloseKey(rootKey);
         }
     }
 
-    private static void EnableProcessPrivilege(string privilegeName)
+    private static unsafe void EnableProcessPrivilege(string privilegeName)
     {
-        const uint TokenAdjustPrivileges = 0x0020;
-        const uint TokenQuery = 0x0008;
-        const uint SePrivilegeEnabled = 0x00000002;
-
-        if (!OpenProcessToken(GetCurrentProcess(), TokenAdjustPrivileges | TokenQuery, out nint tokenHandle))
+        if (!Advapi32.OpenProcessTokenRaw(
+                Kernel32.GetCurrentProcess(),
+                Advapi32.TokenAdjustPrivileges | Advapi32.TokenQuery,
+                out SafeKernelHandle tokenHandle))
         {
+            tokenHandle.Dispose();
             return;
         }
 
-        try
+        using (tokenHandle)
         {
-            if (!LookupPrivilegeValueW(lpSystemName: null, privilegeName, out Luid luid))
+            if (tokenHandle.IsInvalid
+                || !Advapi32.LookupPrivilegeValueW(lpSystemName: null, privilegeName, out LUID luid))
             {
                 return;
             }
 
-            var privileges = new TokenPrivileges
+            var privileges = new TOKEN_PRIVILEGES
             {
                 PrivilegeCount = 1,
-                Luid = luid,
-                Attributes = SePrivilegeEnabled,
+                Privileges = new LUID_AND_ATTRIBUTES
+                {
+                    Luid = luid,
+                    Attributes = Advapi32.SePrivilegeEnabled,
+                },
             };
 
-            _ = AdjustTokenPrivileges(
+            _ = Advapi32.AdjustTokenPrivileges(
                 tokenHandle,
                 disableAllPrivileges: false,
-                ref privileges,
+                in privileges,
                 bufferLength: 0,
-                previousState: nint.Zero,
-                returnLength: nint.Zero);
-        }
-        finally
-        {
-            _ = CloseHandle(tokenHandle);
+                previousState: null,
+                returnLength: null);
         }
     }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Luid
-    {
-        public uint LowPart;
-        public int HighPart;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct TokenPrivileges
-    {
-        public uint PrivilegeCount;
-        public Luid Luid;
-        public uint Attributes;
-    }
-
-    [LibraryImport("advapi32.dll", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool OpenProcessToken(nint processHandle, uint desiredAccess, out nint tokenHandle);
-
-    [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool LookupPrivilegeValueW(string? lpSystemName, string lpName, out Luid lpLuid);
-
-    [LibraryImport("advapi32.dll", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool AdjustTokenPrivileges(
-        nint tokenHandle,
-        [MarshalAs(UnmanagedType.Bool)] bool disableAllPrivileges,
-        ref TokenPrivileges newState,
-        uint bufferLength,
-        nint previousState,
-        nint returnLength);
-
-    [LibraryImport("kernel32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint GetCurrentProcess();
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool CloseHandle(nint hObject);
 
     [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial int RegLoadAppKeyW(
         string lpFile,
-        out nint phkResult,
+        out SafeRegistryHandle phkResult,
         uint samDesired,
         uint dwOptions,
         uint reserved);
@@ -1991,20 +1713,20 @@ public sealed partial class BaseImageBuilder
     [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial int RegCreateKeyExW(
-        nint hKey,
+        SafeRegistryHandle hKey,
         string lpSubKey,
         uint reserved,
         string? lpClass,
         uint dwOptions,
         uint samDesired,
         nint lpSecurityAttributes,
-        out nint phkResult,
+        out SafeRegistryHandle phkResult,
         out uint lpdwDisposition);
 
     [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial int RegSetValueExW(
-        nint hKey,
+        SafeRegistryHandle hKey,
         string lpValueName,
         uint reserved,
         uint dwType,
@@ -2013,9 +1735,5 @@ public sealed partial class BaseImageBuilder
 
     [LibraryImport("advapi32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial int RegFlushKey(nint hKey);
-
-    [LibraryImport("advapi32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial int RegCloseKey(nint hKey);
+    private static partial int RegFlushKey(SafeRegistryHandle hKey);
 }

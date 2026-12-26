@@ -270,7 +270,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
             currentIdentity.AccessToken.DangerousGetHandle(),
             ownsHandle: false);
         string? extractedCurrentSid = (string?)InvokeUnwrapping(extractSidMethod, [borrowedTokenHandle]);
-        Assert.Equal(PipeSecurityHelper.GetCurrentUserSid(), extractedCurrentSid, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(ProcessTokenHelper.GetCurrentUserSid(), extractedCurrentSid, StringComparer.OrdinalIgnoreCase);
 
         // 6. Setup context-menu opt-out persists ModernContextMenuInstalled = false for both fresh and existing installs
         //    without creating spurious state.json files in secondary VHDX storage roots.
@@ -452,7 +452,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
     public async Task CliHandlesElevationRequiredWithExitCode5AndDispatchesGrantAdminSessionOverNamedPipe()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string currentUserSidString = PipeSecurityHelper.GetCurrentUserSid();
+        string currentUserSidString = ProcessTokenHelper.GetCurrentUserSid();
         var currentUserSid = new SecurityIdentifier(currentUserSidString);
 
         // 1. ElevationRequired -> exit code 5 + actionable stderr message + Impersonation level negotiated.
@@ -1068,7 +1068,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         Assert.False(HasUserData(cleanRoot, cleanRoot, requireAdminOwner: false));
 
         // 2. Non-elevated ownership fail-safe returns true when requireAdminOwner is enabled.
-        if (!PipeSecurityHelper.IsCurrentProcessElevatedAdmin())
+        if (!ProcessTokenHelper.IsCurrentProcessElevatedAdmin())
         {
             Assert.True(HasUserData(cleanRoot, cleanRoot, requireAdminOwner: true));
         }
@@ -1287,13 +1287,13 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         //         non-elevated impersonation handle accepted by WindowsIdentity.RunImpersonated.
         object?[] tokenArgs = [null, null];
         bool acquiredSelfImpToken = (bool)InvokeUnwrapping(tryAcquireSelfImpTokenMethod, tokenArgs)!;
-        if (!string.Equals(PipeSecurityHelper.GetCurrentUserSid(), SystemSid, StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(ProcessTokenHelper.GetCurrentUserSid(), SystemSid, StringComparison.OrdinalIgnoreCase))
         {
             Assert.True(acquiredSelfImpToken);
             using var impToken = Assert.IsType<SafeAccessTokenHandle>(tokenArgs[0]);
             Assert.False(impToken.IsInvalid);
             string? resolvedSid = Assert.IsType<string>(tokenArgs[1]);
-            Assert.Equal(PipeSecurityHelper.GetCurrentUserSid(), resolvedSid, StringComparer.OrdinalIgnoreCase);
+            Assert.Equal(ProcessTokenHelper.GetCurrentUserSid(), resolvedSid, StringComparer.OrdinalIgnoreCase);
 
             bool ranImpersonated = false;
             WindowsIdentity.RunImpersonated(impToken, () =>
@@ -1789,8 +1789,8 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
     {
         using SafeFileHandle firstHandle = File.OpenHandle(firstPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         using SafeFileHandle secondHandle = File.OpenHandle(secondPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        Assert.True(PipeSecurityNative.GetFileInformationByHandle(firstHandle, out BY_HANDLE_FILE_INFORMATION firstInfo));
-        Assert.True(PipeSecurityNative.GetFileInformationByHandle(secondHandle, out BY_HANDLE_FILE_INFORMATION secondInfo));
+        Assert.True(Kernel32.GetFileInformationByHandle(firstHandle, out BY_HANDLE_FILE_INFORMATION firstInfo));
+        Assert.True(Kernel32.GetFileInformationByHandle(secondHandle, out BY_HANDLE_FILE_INFORMATION secondInfo));
         Assert.Equal(firstInfo.dwVolumeSerialNumber, secondInfo.dwVolumeSerialNumber);
         Assert.Equal(firstInfo.nFileIndexHigh, secondInfo.nFileIndexHigh);
         Assert.Equal(firstInfo.nFileIndexLow, secondInfo.nFileIndexLow);
@@ -2343,7 +2343,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         // (e) Pre-existing non-empty directory with matching-publisher signed marker passes cleanly (non-elevated or admin-owned).
         if (!string.IsNullOrWhiteSpace(Environment.ProcessPath)
             && File.Exists(Environment.ProcessPath)
-            && !PipeSecurityHelper.IsCurrentProcessElevatedAdmin())
+            && !ProcessTokenHelper.IsCurrentProcessElevatedAdmin())
         {
             string verifiedMarkerDir = Path.Combine(_tempRoot, "verified-marker-app");
             Directory.CreateDirectory(verifiedMarkerDir);

@@ -63,7 +63,7 @@ internal static partial class HostEnvironmentService
 
     public static IReadOnlyList<string> EnumerateHostPhysicalAdapters()
     {
-        return Sandvisor.Core.Networking.HcnNetworkManager.EnumerateHostNetworkAdapters();
+        return Sandvisor.Core.Networking.HostNetworkTopologyDiscovery.EnumerateHostNetworkAdapters();
     }
 
     public static bool IsOwnedByCaller(string? resourceOwnerSid, string? callerSid)
@@ -125,9 +125,9 @@ internal static partial class HostEnvironmentService
     {
         ArgumentNullException.ThrowIfNull(caller);
 
-        string? desktop = PipeSecurityHelper.TryResolveCallerDesktopDirectory(caller);
+        string? desktop = ProcessTokenHelper.TryResolveCallerDesktopDirectory(caller);
         if (!string.IsNullOrWhiteSpace(desktop)
-            && PipeSecurityHelper.RunAsCaller(caller, () => Directory.Exists(desktop)))
+            && ProcessTokenHelper.RunAsCaller(caller, () => Directory.Exists(desktop)))
         {
             return desktop;
         }
@@ -136,13 +136,13 @@ internal static partial class HostEnvironmentService
         if (!string.IsNullOrWhiteSpace(profileDirectory))
         {
             string profileDesktop = Path.Combine(profileDirectory, "Desktop");
-            if (PipeSecurityHelper.RunAsCaller(caller, () => Directory.Exists(profileDesktop)))
+            if (ProcessTokenHelper.RunAsCaller(caller, () => Directory.Exists(profileDesktop)))
             {
                 return profileDesktop;
             }
 
             string profileTemp = Path.Combine(profileDirectory, "AppData", "Local", "Temp");
-            if (PipeSecurityHelper.RunAsCaller(caller, () => Directory.Exists(profileTemp)))
+            if (ProcessTokenHelper.RunAsCaller(caller, () => Directory.Exists(profileTemp)))
             {
                 return profileTemp;
             }
@@ -181,7 +181,7 @@ internal static partial class HostEnvironmentService
             }
 
             string expanded = Environment.ExpandEnvironmentVariables(rawProfilePath.Trim());
-            return PipeSecurityHelper.ValidateCallerHostPathSyntax(expanded);
+            return SafeHostFileAccess.ValidateCallerHostPathSyntax(expanded);
         }
         catch (ArgumentException)
         {

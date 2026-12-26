@@ -511,7 +511,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         }
 
         string trimmed = userSid.Trim();
-        if (PipeSecurityHelper.IsSystemAccountSid(trimmed))
+        if (ProcessTokenHelper.IsSystemAccountSid(trimmed))
         {
             return;
         }
@@ -668,7 +668,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(state);
 
-        if (string.IsNullOrWhiteSpace(callerSid) || PipeSecurityHelper.IsSystemAccountSid(callerSid))
+        if (string.IsNullOrWhiteSpace(callerSid) || ProcessTokenHelper.IsSystemAccountSid(callerSid))
         {
             return false;
         }
@@ -2522,8 +2522,8 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                     }
                 }
 
-                string guestUsername = BaseImageBuilder.ResolveGuestUsername(template, baseImage);
-                string protectedPassword = BaseImageBuilder.ResolveProtectedPasswordBase64(template, baseImage);
+                string guestUsername = GuestEnvironmentLayout.ResolveGuestUsername(template, baseImage);
+                string protectedPassword = GuestEnvironmentLayout.ResolveProtectedPasswordBase64(template, baseImage);
                 string? primedByUserSid = null;
 
                 // Tier 2.3: Wait for guest TermService TCP 3389 listener readiness (bailing immediately
@@ -3046,7 +3046,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         if (ActiveSettingsUserSidOverride is { } overrideResolver)
         {
             string? overridden = overrideResolver();
-            return !string.IsNullOrWhiteSpace(overridden) && !PipeSecurityHelper.IsSystemAccountSid(overridden)
+            return !string.IsNullOrWhiteSpace(overridden) && !ProcessTokenHelper.IsSystemAccountSid(overridden)
                 ? overridden.Trim()
                 : null;
         }
@@ -3060,7 +3060,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (string sid in _observedInteractiveUserSids.Keys)
         {
-            if (!PipeSecurityHelper.IsSystemAccountSid(sid))
+            if (!ProcessTokenHelper.IsSystemAccountSid(sid))
             {
                 candidates.Add(sid);
             }
@@ -3070,7 +3070,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         {
             foreach (string sid in userSettings.Keys)
             {
-                if (!string.IsNullOrWhiteSpace(sid) && !PipeSecurityHelper.IsSystemAccountSid(sid))
+                if (!string.IsNullOrWhiteSpace(sid) && !ProcessTokenHelper.IsSystemAccountSid(sid))
                 {
                     candidates.Add(sid.Trim());
                 }
@@ -3078,7 +3078,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         }
 
         if (!string.IsNullOrWhiteSpace(additionalCandidateSid)
-            && !PipeSecurityHelper.IsSystemAccountSid(additionalCandidateSid))
+            && !ProcessTokenHelper.IsSystemAccountSid(additionalCandidateSid))
         {
             candidates.Add(additionalCandidateSid.Trim());
         }
@@ -3093,7 +3093,7 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         if (ActiveSettingsUserSidOverride is { } overrideResolver)
         {
             string? overridden = overrideResolver();
-            return !string.IsNullOrWhiteSpace(overridden) && !PipeSecurityHelper.IsSystemAccountSid(overridden)
+            return !string.IsNullOrWhiteSpace(overridden) && !ProcessTokenHelper.IsSystemAccountSid(overridden)
                 ? overridden.Trim()
                 : null;
         }
@@ -3107,13 +3107,13 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
         var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (string sid in _observedInteractiveUserSids.Keys)
         {
-            if (!PipeSecurityHelper.IsSystemAccountSid(sid))
+            if (!ProcessTokenHelper.IsSystemAccountSid(sid))
             {
                 candidates.Add(sid);
             }
         }
 
-        if (!string.IsNullOrWhiteSpace(reconciledSid) && !PipeSecurityHelper.IsSystemAccountSid(reconciledSid))
+        if (!string.IsNullOrWhiteSpace(reconciledSid) && !ProcessTokenHelper.IsSystemAccountSid(reconciledSid))
         {
             candidates.Add(reconciledSid.Trim());
         }

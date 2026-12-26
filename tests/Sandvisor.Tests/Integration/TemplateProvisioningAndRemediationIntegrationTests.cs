@@ -580,7 +580,7 @@ public sealed class TemplateProvisioningAndRemediationIntegrationTests : Service
         await File.WriteAllBytesAsync(dummyIsoPath, [0x00, 0x01, 0x02, 0x03], ct);
         var currentCaller = new CallerIdentityInfo(
             ProcessId: Environment.ProcessId,
-            Sid: PipeSecurityHelper.GetCurrentUserSid(),
+            Sid: ProcessTokenHelper.GetCurrentUserSid(),
             IsElevatedAdmin: true);
 
         await using var baseProvisioningService = new BaseImageProvisioningService(
@@ -667,8 +667,8 @@ public sealed class TemplateProvisioningAndRemediationIntegrationTests : Service
         Assert.False(standby.GetStatus().Ready);
         Assert.False(standby.GetStatus().IsPreparing);
 
-        var adminCaller = new CallerIdentityInfo(Environment.ProcessId, PipeSecurityHelper.GetCurrentUserSid(), IsElevatedAdmin: true);
-        var standardCaller = new CallerIdentityInfo(Environment.ProcessId, PipeSecurityHelper.GetCurrentUserSid(), IsElevatedAdmin: false);
+        var adminCaller = new CallerIdentityInfo(Environment.ProcessId, ProcessTokenHelper.GetCurrentUserSid(), IsElevatedAdmin: true);
+        var standardCaller = new CallerIdentityInfo(Environment.ProcessId, ProcessTokenHelper.GetCurrentUserSid(), IsElevatedAdmin: false);
 
         // 1. GetStatus exposes degraded flags and prerequisite report cleanly.
         IpcResponse status = await orchestrator.HandleRequestAsync(
@@ -772,7 +772,7 @@ public sealed class TemplateProvisioningAndRemediationIntegrationTests : Service
 
         Assert.Equal([20.0, 65.5, 100.0], parsedPercents);
 
-        var adminCaller = new CallerIdentityInfo(Environment.ProcessId, PipeSecurityHelper.GetCurrentUserSid(), IsElevatedAdmin: true);
+        var adminCaller = new CallerIdentityInfo(Environment.ProcessId, ProcessTokenHelper.GetCurrentUserSid(), IsElevatedAdmin: true);
 
         // 2. VMP enable returning 3010 writes boot-session reboot marker, blocks concurrent start, and permits planned restart.
         string rebootRoot = Path.Combine(TempRoot, "remediation-reboot");

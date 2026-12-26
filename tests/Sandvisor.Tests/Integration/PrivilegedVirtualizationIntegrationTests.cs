@@ -149,7 +149,7 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
                 && JsonSerializer.Deserialize(policy.Settings, HcnJsonContext.Default.HcnPortMappingPolicySettings) is
                     { Protocol: 6, InternalPort: 8080, ExternalPort: 18080 });
 
-        IReadOnlyList<string> hostAdapters = HcnNetworkManager.EnumerateHostNetworkAdapters();
+        IReadOnlyList<string> hostAdapters = HostNetworkTopologyDiscovery.EnumerateHostNetworkAdapters();
         Assert.DoesNotContain(hostAdapters, name => name.StartsWith("vEthernet", StringComparison.OrdinalIgnoreCase));
         Assert.DoesNotContain(hostAdapters, name => name.Contains("Loopback", StringComparison.OrdinalIgnoreCase));
 
@@ -352,7 +352,7 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
         string airGappedJson = manager.BuildComputeSystemDocument(
             plainProfile,
             vhdxPath: @"C:\ProgramData\Sandvisor\Instances\test.vhdx",
-            guestOwnerSid: PipeSecurityHelper.GetCurrentUserSid(),
+            guestOwnerSid: ProcessTokenHelper.GetCurrentUserSid(),
             endpointId: Guid.NewGuid());
 
         using (JsonDocument parsed = JsonDocument.Parse(airGappedJson))
@@ -553,7 +553,7 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
                 profile: gpuProfile,
                 vhdxPath: activeVhdxPath,
                 vmgsPath: vmgsPath,
-                guestOwnerSid: PipeSecurityHelper.GetCurrentUserSid(),
+                guestOwnerSid: ProcessTokenHelper.GetCurrentUserSid(),
                 endpointId: null,
                 plan9Shares: null,
                 gpuDriverCacheVhdxPath: vm1Lun1DiffPath,
@@ -631,7 +631,7 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
                 profile: gpuProfile,
                 vhdxPath: vm2ActiveVhdxPath,
                 vmgsPath: vm2VmgsPath,
-                guestOwnerSid: PipeSecurityHelper.GetCurrentUserSid(),
+                guestOwnerSid: ProcessTokenHelper.GetCurrentUserSid(),
                 endpointId: null,
                 plan9Shares: null,
                 gpuDriverCacheVhdxPath: vm2Lun1DiffPath,
@@ -699,7 +699,7 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
                 profile: gpuOffProfile,
                 vhdxPath: activeVhdxPath,
                 vmgsPath: vmgsPath,
-                guestOwnerSid: PipeSecurityHelper.GetCurrentUserSid(),
+                guestOwnerSid: ProcessTokenHelper.GetCurrentUserSid(),
                 endpointId: null,
                 plan9Shares: null,
                 gpuDriverCacheVhdxPath: null,
@@ -845,7 +845,7 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
                 profile: profile,
                 vhdxPath: activeVhdxPath,
                 vmgsPath: vmgsPath,
-                guestOwnerSid: PipeSecurityHelper.GetCurrentUserSid(),
+                guestOwnerSid: ProcessTokenHelper.GetCurrentUserSid(),
                 endpointId: null,
                 plan9Shares: null,
                 gpuDriverCacheVhdxPath: null,
@@ -918,8 +918,8 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
                 cancellationToken: ct);
             Assert.True(clipEnabled, "ConfigureClipboardPolicy(true) failed on live VM.");
 
-            string guestSvcName = BaseImageBuilder.ResolveGuestAgentServiceName(template, baseImage);
-            string guestExePath = BaseImageBuilder.ResolveGuestAgentExecutablePath(template, baseImage);
+            string guestSvcName = GuestEnvironmentLayout.ResolveGuestAgentServiceName(template, baseImage);
+            string guestExePath = GuestEnvironmentLayout.ResolveGuestAgentExecutablePath(template, baseImage);
             string guestSecReport = await RunLiveGuestSecurityInspectionAsync(
                 guestClient,
                 vm1RuntimeId,
@@ -946,14 +946,14 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
 
             // Live VPN HvSocket channel: stage VPN runtime into temp child VHDX if not yet present in template,
             // then verify live VpnTunnelServiceId SDDL, HV_GUID_PARENT bind, mutual SVA1 auth, and rogue rejection.
-            string guestVpnExePath = BaseImageBuilder.ResolveGuestVpnTunnelExecutablePath(template, baseImage);
+            string guestVpnExePath = GuestEnvironmentLayout.ResolveGuestVpnTunnelExecutablePath(template, baseImage);
             (bool vpnExeExists, _) = await guestClient.CheckFileSha256Async(vm1RuntimeId, guestVpnExePath, ct);
             if (!vpnExeExists)
             {
                 string? hostVpnDir = TryResolveHostVpnRuntimeDirectory();
                 if (!string.IsNullOrWhiteSpace(hostVpnDir))
                 {
-                    string guestVpnDir = BaseImageBuilder.ResolveGuestVpnDirectory(template, baseImage);
+                    string guestVpnDir = GuestEnvironmentLayout.ResolveGuestVpnDirectory(template, baseImage);
                     await guestClient.SendFileAsync(
                         vm1RuntimeId,
                         Path.Combine(hostVpnDir, SandvisorConstants.HevSocks5TunnelFileName),
@@ -1050,7 +1050,7 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
                 profile: profile,
                 vhdxPath: activeVhdxPath,
                 vmgsPath: vmgsPath,
-                guestOwnerSid: PipeSecurityHelper.GetCurrentUserSid(),
+                guestOwnerSid: ProcessTokenHelper.GetCurrentUserSid(),
                 endpointId: null,
                 plan9Shares: null,
                 gpuDriverCacheVhdxPath: null,
@@ -1149,7 +1149,7 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
                 profile: profile,
                 vhdxPath: activeVhdxPath,
                 vmgsPath: vmgsPath,
-                guestOwnerSid: PipeSecurityHelper.GetCurrentUserSid(),
+                guestOwnerSid: ProcessTokenHelper.GetCurrentUserSid(),
                 endpointId: null,
                 plan9Shares: null,
                 gpuDriverCacheVhdxPath: null,
@@ -1622,8 +1622,8 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
         // auth authenticate the upgrade; legacy pre-auth agents return null and continue unauthenticated.
         _ = await guestClient.TryBootstrapSessionKeyAsync(vmGuid, ct);
 
-        string guestExePath = BaseImageBuilder.ResolveGuestAgentExecutablePath(template, baseImage);
-        string guestSvcName = BaseImageBuilder.ResolveGuestAgentServiceName(template, baseImage);
+        string guestExePath = GuestEnvironmentLayout.ResolveGuestAgentExecutablePath(template, baseImage);
+        string guestSvcName = GuestEnvironmentLayout.ResolveGuestAgentServiceName(template, baseImage);
         string stagedPath = guestExePath + ".next";
 
         await guestClient.SendFileAsync(vmGuid, aotGuestAgentPath, stagedPath, grantUserAccess: false, cancellationToken: ct);
@@ -1947,7 +1947,7 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
         (string? hostLanIpText, string? lanRouterIpText) = ResolvePhysicalHostLanAndRouterIpv4();
         if (string.IsNullOrWhiteSpace(hostLanIpText))
         {
-            IReadOnlyList<string> hostIpv4s = HcnNetworkManager.DetectHostIpv4Addresses();
+            IReadOnlyList<string> hostIpv4s = HostNetworkTopologyDiscovery.DetectHostIpv4Addresses();
             hostLanIpText = hostIpv4s.FirstOrDefault(static ip =>
                 IPAddress.TryParse(ip, out IPAddress? parsed)
                 && parsed.AddressFamily == AddressFamily.InterNetwork
@@ -2059,7 +2059,7 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
                 profile: profile,
                 vhdxPath: activeVhdxPath,
                 vmgsPath: vmgsPath,
-                guestOwnerSid: PipeSecurityHelper.GetCurrentUserSid(),
+                guestOwnerSid: ProcessTokenHelper.GetCurrentUserSid(),
                 endpointId: targetEndpoint.EndpointId,
                 plan9Shares: null,
                 gpuDriverCacheVhdxPath: null,
@@ -2395,11 +2395,11 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
                 $"Requires a sealed host template, {TestAotGuestAgentEnvVar}, and Sandvisor.App.exe (optional {TestAotAppEnvVar}).");
         }
 
-        string guestUsername = BaseImageBuilder.ResolveGuestUsername(template, baseImage);
-        string protectedPassword = BaseImageBuilder.ResolveProtectedPasswordBase64(template, baseImage);
-        string guestAgentExePath = BaseImageBuilder.ResolveGuestAgentExecutablePath(template, baseImage);
-        string guestRailPipeName = BaseImageBuilder.ResolveGuestRailTrackerPipeName(template, baseImage);
-        string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
+        string guestUsername = GuestEnvironmentLayout.ResolveGuestUsername(template, baseImage);
+        string protectedPassword = GuestEnvironmentLayout.ResolveProtectedPasswordBase64(template, baseImage);
+        string guestAgentExePath = GuestEnvironmentLayout.ResolveGuestAgentExecutablePath(template, baseImage);
+        string guestRailPipeName = GuestEnvironmentLayout.ResolveGuestRailTrackerPipeName(template, baseImage);
+        string currentUserSid = ProcessTokenHelper.GetCurrentUserSid();
 
         IReadOnlyList<HostGpuDeviceInfo> hostGpus = GpuDiscovery.EnumeratePartitionableGpus();
         bool testGpuPv = hostGpus.Count > 0;

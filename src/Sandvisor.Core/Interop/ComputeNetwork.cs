@@ -262,6 +262,14 @@ public static partial class ComputeNetwork
 
         [LibraryImport(ComputeNetworkDll, StringMarshalling = StringMarshalling.Utf16)]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        internal static partial int HcnQueryEndpointStats(
+            SafeHcnEndpointHandle endpoint,
+            string query,
+            out nint stats,
+            out nint errorRecord);
+
+        [LibraryImport(ComputeNetworkDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcnDeleteEndpoint(
             in Guid id,
             out nint errorRecord);
@@ -477,6 +485,47 @@ public static partial class ComputeNetwork
         }
 
         return propertiesJson ?? "{}";
+    }
+
+    public static string? TryQueryEndpointStats(SafeHcnEndpointHandle endpoint, string queryJson)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+        ArgumentException.ThrowIfNullOrWhiteSpace(queryJson);
+
+        nint statsPtr = nint.Zero;
+        nint errorPtr = nint.Zero;
+        try
+        {
+            int hr = NativeMethods.HcnQueryEndpointStats(
+                endpoint,
+                queryJson,
+                out statsPtr,
+                out errorPtr);
+            if (hr < 0 || statsPtr == nint.Zero)
+            {
+                return null;
+            }
+
+            return Marshal.PtrToStringUni(statsPtr);
+        }
+        catch (Exception ex) when (ex is EntryPointNotFoundException
+            or DllNotFoundException
+            or BadImageFormatException)
+        {
+            return null;
+        }
+        finally
+        {
+            if (statsPtr != nint.Zero)
+            {
+                Marshal.FreeCoTaskMem(statsPtr);
+            }
+
+            if (errorPtr != nint.Zero)
+            {
+                Marshal.FreeCoTaskMem(errorPtr);
+            }
+        }
     }
 
     public static void DeleteEndpoint(Guid id)

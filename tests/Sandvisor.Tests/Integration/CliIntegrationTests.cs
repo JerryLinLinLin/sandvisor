@@ -173,11 +173,11 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         (int vpnSetExit, _, _) = await InvokeCliAsync(["settings", "set", "default-vpn-adapter", "WireGuard0"], MakeEnv);
         Assert.Equal(0, vpnSetExit);
         SandvisorStateDocument afterVpnState = await fixture.ConfigStore.GetStateAsync(ct);
-        NetworkIsolationMode expectedGlobalDefaultMode = PipeSecurityHelper.IsCurrentProcessElevatedAdmin()
+        NetworkIsolationMode expectedGlobalDefaultMode = ProcessTokenHelper.IsCurrentProcessElevatedAdmin()
             ? NetworkIsolationMode.VpnTunnel
             : NetworkIsolationMode.InternetOnly;
         Assert.Equal(expectedGlobalDefaultMode, afterVpnState.Settings.DefaultNetworkMode);
-        SandvisorGlobalSettings afterVpnSettings = afterVpnState.GetEffectiveSettingsForUser(PipeSecurityHelper.GetCurrentUserSid());
+        SandvisorGlobalSettings afterVpnSettings = afterVpnState.GetEffectiveSettingsForUser(ProcessTokenHelper.GetCurrentUserSid());
         Assert.Equal(NetworkIsolationMode.VpnTunnel, afterVpnSettings.DefaultNetworkMode);
         Assert.Equal(NetworkIsolationMode.VpnTunnel, afterVpnSettings.DefaultCustomNetworkProfile?.Mode);
         Assert.Equal("WireGuard0", afterVpnSettings.DefaultCustomNetworkProfile?.VpnAdapterName);
@@ -335,7 +335,7 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         }
 
         // Verify Page 1 with pinned active operations >= --limit preserves a non-null nextBeforeId cursor and sets hasMore=true.
-        string callerSid = PipeSecurityHelper.GetCurrentUserSid();
+        string callerSid = ProcessTokenHelper.GetCurrentUserSid();
         long activeOp1 = fixture.Orchestrator.ActivityLog.StartOperation(ActivityCategory.Sandbox, "Active Op 1", ownerSid: callerSid);
         long activeOp2 = fixture.Orchestrator.ActivityLog.StartOperation(ActivityCategory.Sandbox, "Active Op 2", ownerSid: callerSid);
         try
@@ -381,7 +381,7 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         BaseImageRecord baseImage = await fixture.SeedBaseImageAsync("base-live-01", "Win11 Base", "SECRET_BASE", ct);
         SoftwareTemplateRecord template = await fixture.SeedSealedTemplateAsync("tpl-live-01", "Base Tpl", baseImage.Id, "SECRET_TPL", ct);
 
-        string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
+        string currentUserSid = ProcessTokenHelper.GetCurrentUserSid();
         string ephVhdx = Path.Combine(dataRoot, "sandboxes", "eph-live-01.vhdx");
         Directory.CreateDirectory(Path.GetDirectoryName(ephVhdx)!);
         await File.WriteAllBytesAsync(ephVhdx, [0x01], ct);
@@ -474,7 +474,7 @@ public sealed class CliIntegrationTests : IAsyncDisposable
     public async Task CliUacElevationLeaseRevocationAndConfirmationBoundariesAsync()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string currentUserSidString = PipeSecurityHelper.GetCurrentUserSid();
+        string currentUserSidString = ProcessTokenHelper.GetCurrentUserSid();
         var currentUserSid = new SecurityIdentifier(currentUserSidString);
 
         // 1. Non-interactive mode fails immediately with exit 5 WITHOUT invoking ElevationRequester.
@@ -852,7 +852,7 @@ public sealed class CliIntegrationTests : IAsyncDisposable
     public async Task DiagnosticsExportFallbackAndSecurityDenialBoundariesAsync()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string currentUserSidString = PipeSecurityHelper.GetCurrentUserSid();
+        string currentUserSidString = ProcessTokenHelper.GetCurrentUserSid();
         var currentUserSid = new SecurityIdentifier(currentUserSidString);
 
         // 1. --offline succeeds without touching the pipe.
@@ -1814,7 +1814,7 @@ public sealed class CliIntegrationTests : IAsyncDisposable
 
         await orchestrator.InitializeAsync(cancellationToken);
 
-        var currentUserSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        var currentUserSid = new SecurityIdentifier(ProcessTokenHelper.GetCurrentUserSid());
         var ipcServer = new NamedPipeIpcServer(orchestrator, pipeName, allowedUserSid: currentUserSid);
         ipcServer.Start();
 

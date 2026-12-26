@@ -461,7 +461,7 @@ public sealed class ServiceLifecycleAndStorageIntegrationTests : ServiceOrchestr
         SoftwareTemplateRecord maintTemplate = await CreateTemplateViaPipeAsync("Maintenance Template", baseImage.Id, ct);
         SandboxProfile sandbox = await CreatePersistentSandboxViaPipeAsync("sbx-live-01", "Live Workspace", template1.Id, ct);
 
-        string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
+        string currentUserSid = ProcessTokenHelper.GetCurrentUserSid();
 
         // Register a live running persistent session (no Plan 9, GPU disabled -> CanSaveState=true).
         ActiveSandboxSession persistentSession = CreateSyntheticRunningSession(
@@ -819,7 +819,7 @@ public sealed class ServiceLifecycleAndStorageIntegrationTests : ServiceOrchestr
             vhdxPath: ephemeralVhdxPath,
             network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
             borderAccentHex: "#0071E3",
-            ownerSid: PipeSecurityHelper.GetCurrentUserSid(),
+            ownerSid: ProcessTokenHelper.GetCurrentUserSid(),
             isTemplateMaintenance: false,
             maintenanceTemplateId: null,
             hasPlan9Device: false);
@@ -1021,7 +1021,7 @@ public sealed class ServiceLifecycleAndStorageIntegrationTests : ServiceOrchestr
             vhdxPath: template.VhdxPath,
             network: new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
             borderAccentHex: "#FF9F0A",
-            ownerSid: PipeSecurityHelper.GetCurrentUserSid(),
+            ownerSid: ProcessTokenHelper.GetCurrentUserSid(),
             isTemplateMaintenance: true,
             maintenanceTemplateId: template.Id,
             hasPlan9Device: false);
@@ -1182,7 +1182,7 @@ public sealed class ServiceLifecycleAndStorageIntegrationTests : ServiceOrchestr
         //    and verify non-admin callers receive ElevationRequired.
         var nonAdminCaller = new CallerIdentityInfo(
             ProcessId: 0,
-            Sid: PipeSecurityHelper.GetCurrentUserSid(),
+            Sid: ProcessTokenHelper.GetCurrentUserSid(),
             IsElevatedAdmin: false);
         IpcResponse deniedExportResp = await Orchestrator.HandleRequestAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.ExportDiagnostics),
@@ -1193,7 +1193,7 @@ public sealed class ServiceLifecycleAndStorageIntegrationTests : ServiceOrchestr
 
         var elevatedAdminCaller = new CallerIdentityInfo(
             ProcessId: Environment.ProcessId,
-            Sid: PipeSecurityHelper.GetCurrentUserSid(),
+            Sid: ProcessTokenHelper.GetCurrentUserSid(),
             IsElevatedAdmin: true);
         IpcResponse defaultExportResp = await Orchestrator.HandleRequestAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.ExportDiagnostics),
@@ -1335,7 +1335,7 @@ public sealed class ServiceLifecycleAndStorageIntegrationTests : ServiceOrchestr
         await StartServiceStackAsync(ct);
         await DisableWarmStandbyAsync(ct);
 
-        string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
+        string currentUserSid = ProcessTokenHelper.GetCurrentUserSid();
         string sharedHostDir = Path.Combine(TempRoot, "ephemeral-share");
         Directory.CreateDirectory(sharedHostDir);
 
@@ -1479,7 +1479,7 @@ public sealed class ServiceLifecycleAndStorageIntegrationTests : ServiceOrchestr
 
         Guid vmIdA = Guid.NewGuid();
         Guid vmIdB = Guid.NewGuid();
-        string ownerSid = PipeSecurityHelper.GetCurrentUserSid();
+        string ownerSid = ProcessTokenHelper.GetCurrentUserSid();
         var caller = new CallerIdentityInfo(Environment.ProcessId, ownerSid);
 
         var probeResponses = new ConcurrentDictionary<Guid, Func<GuestControlResponse?>>();
@@ -1931,7 +1931,7 @@ public sealed class ServiceLifecycleAndStorageIntegrationTests : ServiceOrchestr
         await StartServiceStackAsync(ct);
         await DisableWarmStandbyAsync(ct);
 
-        string ownerSid = PipeSecurityHelper.GetCurrentUserSid();
+        string ownerSid = ProcessTokenHelper.GetCurrentUserSid();
         const string otherUserSid = "S-1-5-21-3623811015-3361044348-30300820-1099";
         var standardOwnerCaller = new CallerIdentityInfo(Environment.ProcessId, ownerSid, IsElevatedAdmin: false);
         var otherStandardCaller = new CallerIdentityInfo(Environment.ProcessId, otherUserSid, IsElevatedAdmin: false);
@@ -2120,7 +2120,7 @@ public sealed class ServiceLifecycleAndStorageIntegrationTests : ServiceOrchestr
         await StartServiceStackAsync(ct);
         await DisableWarmStandbyAsync(ct);
 
-        string currentSid = PipeSecurityHelper.GetCurrentUserSid();
+        string currentSid = ProcessTokenHelper.GetCurrentUserSid();
         var standardCaller = new CallerIdentityInfo(Environment.ProcessId, currentSid, IsElevatedAdmin: false);
         var adminCaller = new CallerIdentityInfo(Environment.ProcessId, currentSid, IsElevatedAdmin: true);
 
@@ -2305,10 +2305,10 @@ public sealed class ServiceLifecycleAndStorageIntegrationTests : ServiceOrchestr
         Assert.Equal(IpcErrorCodes.InvalidArgument, overTargetsResp.ErrorCode);
 
         // 5. R4-07: Privilege-stripped Plan 9 token succeeds on verified caller primary token and keeps SIDs intact.
-        Assert.True(PipeSecurityHelper.TryOpenVerifiedCallerPrimaryToken(standardCaller, out SafeKernelHandle primaryToken));
+        Assert.True(ProcessTokenHelper.TryOpenVerifiedCallerPrimaryToken(standardCaller, out SafeKernelHandle primaryToken));
         using (primaryToken)
         {
-            Assert.True(PipeSecurityHelper.TryCreatePrivilegeStrippedPlan9Token(primaryToken, out SafeKernelHandle strippedToken));
+            Assert.True(ProcessTokenHelper.TryCreatePrivilegeStrippedPlan9Token(primaryToken, out SafeKernelHandle strippedToken));
             using (strippedToken)
             {
                 Assert.False(strippedToken.IsInvalid);

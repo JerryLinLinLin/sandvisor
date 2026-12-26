@@ -123,7 +123,7 @@ internal static class SetupDiagnosticLog
 
                 if (!Directory.Exists(dataRoot)
                     && enforceAdminOwner
-                    && PipeSecurityHelper.IsCurrentProcessElevatedAdmin())
+                    && ProcessTokenHelper.IsCurrentProcessElevatedAdmin())
                 {
                     _ = DirectoryAclHelper.EnsureAdminOnlyDirectoryAtomically(
                         dataRoot,
@@ -178,7 +178,7 @@ internal static class SetupDiagnosticLog
 
         if (enforceAdminOwner
             && Directory.Exists(dataRoot)
-            && PipeSecurityHelper.IsCurrentProcessElevatedAdmin()
+            && ProcessTokenHelper.IsCurrentProcessElevatedAdmin()
             && !DirectoryAclHelper.IsOwnedByAdminOrSystem(dataRoot))
         {
             return false;

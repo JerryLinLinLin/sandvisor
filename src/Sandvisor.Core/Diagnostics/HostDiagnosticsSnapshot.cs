@@ -21,41 +21,8 @@ public readonly record struct DiagnosticLogPrefixQuota(string Prefix, int Reserv
 /// client log appender, and offline diagnostic bundle helpers used by
 /// <c>Sandvisor.Service</c>, <c>Sandvisor.App</c>, and <c>Sandvisor.Cli</c>.
 /// </summary>
-public static partial class HostDiagnosticsSnapshot
+public static class HostDiagnosticsSnapshot
 {
-    private sealed class SafeScmHandle : SafeHandleZeroOrMinusOneIsInvalid
-    {
-        public SafeScmHandle()
-            : base(ownsHandle: true)
-        {
-        }
-
-        public SafeScmHandle(nint existingHandle)
-            : base(ownsHandle: true)
-        {
-            SetHandle(existingHandle);
-        }
-
-        protected override bool ReleaseHandle()
-        {
-            return NativeMethods.CloseServiceHandle(handle) != 0;
-        }
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ServiceStatusProcess
-    {
-        public uint ServiceType;
-        public uint CurrentState;
-        public uint ControlsAccepted;
-        public uint Win32ExitCode;
-        public uint ServiceSpecificExitCode;
-        public uint CheckPoint;
-        public uint WaitHint;
-        public uint ProcessId;
-        public uint ServiceFlags;
-    }
-
     public const int DefaultClientMaxLogFiles = 20;
     public const long DefaultMaxLogTailBytes = 5L * 1024 * 1024;
     public const string ClientDisplaysEntryName = "client/displays.txt";
@@ -63,11 +30,6 @@ public static partial class HostDiagnosticsSnapshot
     public const string ClientLogsEntryPrefix = "client/logs/";
     public const string BundleModeEntryName = "BUNDLE-MODE.txt";
 
-    private const uint ScManagerConnect = 0x0001u;
-    private const uint ServiceQueryStatus = 0x0004u;
-    private const int ScStatusProcessInfo = 0;
-    private const int ErrorAccessDenied = 5;
-    private const int ErrorServiceDoesNotExist = 1060;
     private const int MaxUpdaterStateChars = 32 * 1024;
 
     private static readonly string[] s_monitoredHostServices =
@@ -143,114 +105,8 @@ public static partial class HostDiagnosticsSnapshot
         }
     }
 
-    public static unsafe bool TryQueryWindowsServiceProcessId(
-        string serviceName,
-        out uint currentState,
-        out int processId)
-    {
-        currentState = 0;
-        processId = 0;
-        if (string.IsNullOrWhiteSpace(serviceName))
-        {
-            return false;
-        }
-
-        nint rawScm = NativeMethods.OpenSCManagerW(null, null, ScManagerConnect);
-        if (rawScm == nint.Zero)
-        {
-            return false;
-        }
-
-        using var scm = new SafeScmHandle(rawScm);
-        nint rawService = NativeMethods.OpenServiceW(scm.DangerousGetHandle(), serviceName, ServiceQueryStatus);
-        if (rawService == nint.Zero)
-        {
-            return false;
-        }
-
-        using var service = new SafeScmHandle(rawService);
-        ServiceStatusProcess status = default;
-        uint needed = 0;
-        int ok = NativeMethods.QueryServiceStatusEx(
-            service.DangerousGetHandle(),
-            ScStatusProcessInfo,
-            (byte*)&status,
-            (uint)sizeof(ServiceStatusProcess),
-            out needed);
-
-        if (ok == 0)
-        {
-            return false;
-        }
-
-        currentState = status.CurrentState;
-        processId = checked((int)status.ProcessId);
-        return true;
-    }
-
-    public static unsafe string QueryWindowsServiceState(string serviceName)
-    {
-        if (string.IsNullOrWhiteSpace(serviceName))
-        {
-            return "Unknown";
-        }
-
-        nint rawScm = NativeMethods.OpenSCManagerW(null, null, ScManagerConnect);
-        if (rawScm == nint.Zero)
-        {
-            int scmError = Marshal.GetLastPInvokeError();
-            return scmError == ErrorAccessDenied
-                ? "AccessDenied"
-                : string.Create(CultureInfo.InvariantCulture, $"ScmError({scmError})");
-        }
-
-        using var scm = new SafeScmHandle(rawScm);
-        nint rawService = NativeMethods.OpenServiceW(scm.DangerousGetHandle(), serviceName, ServiceQueryStatus);
-        if (rawService == nint.Zero)
-        {
-            int openError = Marshal.GetLastPInvokeError();
-            return openError switch
-            {
-                ErrorServiceDoesNotExist => "NotInstalled",
-                ErrorAccessDenied => "AccessDenied",
-                _ => string.Create(CultureInfo.InvariantCulture, $"OpenError({openError})"),
-            };
-        }
-
-        using var service = new SafeScmHandle(rawService);
-        ServiceStatusProcess status = default;
-        uint needed = 0;
-        int ok = NativeMethods.QueryServiceStatusEx(
-            service.DangerousGetHandle(),
-            ScStatusProcessInfo,
-            (byte*)&status,
-            (uint)sizeof(ServiceStatusProcess),
-            out needed);
-
-        if (ok == 0)
-        {
-            int queryError = Marshal.GetLastPInvokeError();
-            return string.Create(CultureInfo.InvariantCulture, $"QueryError({queryError})");
-        }
-
-        string stateName = status.CurrentState switch
-        {
-            1 => "Stopped",
-            2 => "StartPending",
-            3 => "StopPending",
-            4 => "Running",
-            5 => "ContinuePending",
-            6 => "PausePending",
-            7 => "Paused",
-            _ => string.Create(CultureInfo.InvariantCulture, $"State({status.CurrentState})"),
-        };
-
-        return status.ProcessId > 0
-            ? string.Create(CultureInfo.InvariantCulture, $"{stateName} (pid={status.ProcessId})")
-            : status.Win32ExitCode != 0
-                ? string.Create(CultureInfo.InvariantCulture, $"{stateName} (win32Exit={status.Win32ExitCode})")
-                : stateName;
-    }
+    public static string QueryWindowsServiceState(string serviceName) =>
+        Advapi32ServiceConfig.QueryWindowsServiceState(serviceName);
 
     public static string FormatHostServicesSummary()
     {
@@ -346,8 +202,8 @@ public static partial class HostDiagnosticsSnapshot
             using SafeFileHandle? handle = RollingDiagnosticLogger.OpenVerifiedLogFileHandle(
                 statePath,
                 resolvedStateDir!,
-                PipeSecurityNative.GenericRead,
-                PipeSecurityNative.OpenExisting,
+                Kernel32.GenericRead,
+                Kernel32.OpenExisting,
                 out _);
             if (handle is null || handle.IsInvalid)
             {
@@ -646,8 +502,8 @@ public static partial class HostDiagnosticsSnapshot
                 using SafeFileHandle? verifiedHandle = RollingDiagnosticLogger.OpenVerifiedLogFileHandle(
                     filePath,
                     resolvedLogDir,
-                    PipeSecurityNative.GenericRead,
-                    PipeSecurityNative.OpenExisting,
+                    Kernel32.GenericRead,
+                    Kernel32.OpenExisting,
                     out _);
                 if (verifiedHandle is null || verifiedHandle.IsInvalid)
                 {
@@ -829,29 +685,5 @@ public static partial class HostDiagnosticsSnapshot
 
         char next = fileName[prefix.Length];
         return next is '.' or '-' or '_';
-    }
-
-    private static unsafe partial class NativeMethods
-    {
-        [LibraryImport("advapi32.dll", EntryPoint = "OpenSCManagerW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        internal static partial nint OpenSCManagerW(string? lpMachineName, string? lpDatabaseName, uint dwDesiredAccess);
-
-        [LibraryImport("advapi32.dll", EntryPoint = "OpenServiceW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        internal static partial nint OpenServiceW(nint hSCManager, string lpServiceName, uint dwDesiredAccess);
-
-        [LibraryImport("advapi32.dll", EntryPoint = "QueryServiceStatusEx", SetLastError = true)]
-        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        internal static partial int QueryServiceStatusEx(
-            nint hService,
-            int infoLevel,
-            byte* lpBuffer,
-            uint cbBufSize,
-            out uint pcbBytesNeeded);
-
-        [LibraryImport("advapi32.dll", EntryPoint = "CloseServiceHandle", SetLastError = true)]
-        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        internal static partial int CloseServiceHandle(nint hSCObject);
     }
 }

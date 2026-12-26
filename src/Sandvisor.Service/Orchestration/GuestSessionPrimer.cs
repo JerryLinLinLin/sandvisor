@@ -337,8 +337,8 @@ internal sealed partial class GuestSessionPrimer
             return null;
         }
 
-        string currentSid = PipeSecurityHelper.GetCurrentUserSid();
-        return !PipeSecurityHelper.IsSystemAccountSid(currentSid) && ContainsSidOrdinalIgnoreCase(allowedUserSids, currentSid)
+        string currentSid = ProcessTokenHelper.GetCurrentUserSid();
+        return !ProcessTokenHelper.IsSystemAccountSid(currentSid) && ContainsSidOrdinalIgnoreCase(allowedUserSids, currentSid)
             ? currentSid
             : null;
     }
@@ -768,7 +768,7 @@ internal sealed partial class GuestSessionPrimer
                 "Non-LocalSystem service process is not running in an interactive host session.");
         }
 
-        string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
+        string currentUserSid = ProcessTokenHelper.GetCurrentUserSid();
         if (!string.Equals(currentUserSid, expectedUserSid, StringComparison.OrdinalIgnoreCase))
         {
             throw CreatePrimeFailureException(
@@ -795,7 +795,7 @@ internal sealed partial class GuestSessionPrimer
 
             if (targetCaller is not null)
             {
-                if (string.IsNullOrWhiteSpace(targetCaller.Sid) || PipeSecurityHelper.IsSystemAccountSid(targetCaller.Sid))
+                if (string.IsNullOrWhiteSpace(targetCaller.Sid) || ProcessTokenHelper.IsSystemAccountSid(targetCaller.Sid))
                 {
                     return false;
                 }
@@ -859,8 +859,8 @@ internal sealed partial class GuestSessionPrimer
             return false;
         }
 
-        string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
-        if (PipeSecurityHelper.IsSystemAccountSid(currentUserSid))
+        string currentUserSid = ProcessTokenHelper.GetCurrentUserSid();
+        if (ProcessTokenHelper.IsSystemAccountSid(currentUserSid))
         {
             return false;
         }
@@ -928,7 +928,7 @@ internal sealed partial class GuestSessionPrimer
         {
             if (TryAcquireSessionToken(
                     activeSessions[i],
-                    sid => !PipeSecurityHelper.IsSystemAccountSid(sid) && ContainsSidOrdinalIgnoreCase(allowedUserSids, sid),
+                    sid => !ProcessTokenHelper.IsSystemAccountSid(sid) && ContainsSidOrdinalIgnoreCase(allowedUserSids, sid),
                     acquirePrimaryToken,
                     requireElevatedToken: false,
                     out matchedSid,
@@ -1770,7 +1770,7 @@ internal sealed partial class GuestSessionPrimer
             {
                 try
                 {
-                    // Match PipeSecurityHelper.InspectProcessIdentity (.NET DateTime UTC ticks, 0001 epoch).
+                    // Match ProcessTokenHelper.InspectProcessIdentity (.NET DateTime UTC ticks, 0001 epoch).
                     return DateTime.FromFileTimeUtc(rawFileTime).Ticks;
                 }
                 catch (ArgumentOutOfRangeException)

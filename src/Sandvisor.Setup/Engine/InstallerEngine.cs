@@ -648,7 +648,7 @@ internal sealed class InstallerEngine
             return;
         }
 
-        bool isElevated = PipeSecurityHelper.IsCurrentProcessElevatedAdmin();
+        bool isElevated = ProcessTokenHelper.IsCurrentProcessElevatedAdmin();
         var cmdEligibleDirs = new List<string>(explicitTempDirs.Length);
         var rebootFallbackDirs = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -954,7 +954,7 @@ internal sealed class InstallerEngine
 
         // Stage and verify the payload inside an isolated temporary directory BEFORE mutating
         // installDir ACLs, stopping services, or modifying existing binaries.
-        string stagingParent = PipeSecurityHelper.IsCurrentProcessElevatedAdmin()
+        string stagingParent = ProcessTokenHelper.IsCurrentProcessElevatedAdmin()
             ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp")
             : Path.GetTempPath();
         string stagingDir = Path.Combine(stagingParent, $"Sandvisor-Staging-{Guid.NewGuid():N}");
@@ -1044,7 +1044,7 @@ internal sealed class InstallerEngine
                     }
 
                     DirectoryAclHelper.EnsureSecureInstallDirectoryAncestors(installDir);
-                    if (PipeSecurityHelper.IsCurrentProcessElevatedAdmin()
+                    if (ProcessTokenHelper.IsCurrentProcessElevatedAdmin()
                         && !DirectoryAclHelper.IsOwnedByAdminOrSystem(installDir))
                     {
                         throw new UnauthorizedAccessException(
@@ -1536,7 +1536,7 @@ internal sealed class InstallerEngine
         string? currentLocalAppData = null;
         try
         {
-            string candidateSid = PipeSecurityHelper.GetCurrentUserSid();
+            string candidateSid = ProcessTokenHelper.GetCurrentUserSid();
             if (IsStandardUserSid(candidateSid))
             {
                 currentSid = candidateSid;
@@ -2152,7 +2152,7 @@ internal sealed class InstallerEngine
                 || (serviceLocation is not null
                     && string.Equals(normalizedTarget, serviceLocation, StringComparison.OrdinalIgnoreCase)));
 
-        bool isElevated = PipeSecurityHelper.IsCurrentProcessElevatedAdmin();
+        bool isElevated = ProcessTokenHelper.IsCurrentProcessElevatedAdmin();
         bool verifiedExistingSandvisor = (!isElevated || DirectoryAclHelper.IsOwnedByAdminOrSystem(installDir))
             && ContainsVerifiedSandvisorInstallationMarkers(installDir);
 
@@ -2211,7 +2211,7 @@ internal sealed class InstallerEngine
         }
 
         DirectoryAclHelper.EnsureSecureInstallDirectoryAncestors(normalized);
-        if (PipeSecurityHelper.IsCurrentProcessElevatedAdmin()
+        if (ProcessTokenHelper.IsCurrentProcessElevatedAdmin()
             && Directory.Exists(normalized)
             && !DirectoryAclHelper.IsOwnedByAdminOrSystem(normalized))
         {
@@ -2570,7 +2570,7 @@ internal sealed class InstallerEngine
                 TryEnableCurrentProcessPrivilege(Advapi32.SE_DEBUG_NAME);
                 try
                 {
-                    string shellSid = PipeSecurityHelper.GetProcessUserSid(checked((int)shellPid));
+                    string shellSid = ProcessTokenHelper.GetProcessUserSid(checked((int)shellPid));
                     if (IsStandardUserSid(shellSid))
                     {
                         return shellSid;
@@ -2599,7 +2599,7 @@ internal sealed class InstallerEngine
         // (e.g. headless/silent admin session), record the current non-system user SID.
         try
         {
-            string currentSid = PipeSecurityHelper.GetCurrentUserSid();
+            string currentSid = ProcessTokenHelper.GetCurrentUserSid();
             if (IsStandardUserSid(currentSid))
             {
                 return currentSid;
@@ -3788,7 +3788,7 @@ internal sealed class InstallerEngine
     {
         try
         {
-            return IsStandardUserSid(PipeSecurityHelper.GetCurrentUserSid());
+            return IsStandardUserSid(ProcessTokenHelper.GetCurrentUserSid());
         }
         catch (Exception ex) when (ex is Win32Exception or UnauthorizedAccessException or InvalidOperationException)
         {
@@ -3819,7 +3819,7 @@ internal sealed class InstallerEngine
 
         try
         {
-            if (IsStandardUserSid(PipeSecurityHelper.GetCurrentUserSid()))
+            if (IsStandardUserSid(ProcessTokenHelper.GetCurrentUserSid()))
             {
                 return Registry.CurrentUser;
             }
@@ -4701,7 +4701,7 @@ internal sealed class InstallerEngine
     }
 
     private static string? ResolveTargetUserSidForState() =>
-        TryGetInteractiveDesktopUserSid() ?? PipeSecurityHelper.GetCurrentUserSid();
+        TryGetInteractiveDesktopUserSid() ?? ProcessTokenHelper.GetCurrentUserSid();
 
     private static string? TryReadDataRootPathFromStateFile(string dataRoot) =>
         TryReadSettingsStringFromStateFile(dataRoot, "dataRootPath", targetUserSid: null);
@@ -4834,7 +4834,7 @@ internal sealed class InstallerEngine
         string fullPath;
         try
         {
-            fullPath = PipeSecurityHelper.ValidateCallerHostPathSyntax(rawPath.Trim().Trim('"'));
+            fullPath = SafeHostFileAccess.ValidateCallerHostPathSyntax(rawPath.Trim().Trim('"'));
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
         {

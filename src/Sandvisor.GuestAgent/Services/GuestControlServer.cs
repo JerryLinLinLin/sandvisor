@@ -2323,7 +2323,7 @@ public sealed class GuestControlServer : IAsyncDisposable
 
         // Open with FILE_FLAG_OPEN_REPARSE_POINT and resolve canonical final path to defeat both
         // leaf reparse points and ancestor NTFS junctions redirecting deletion outside guest drop roots.
-        if (!PipeSecurityHelper.TryInspectLocalPathNoReparse(
+        if (!SafeHostFileAccess.TryInspectLocalPathNoReparse(
                 targetPath,
                 out bool targetExists,
                 out bool isDirectoryTarget,

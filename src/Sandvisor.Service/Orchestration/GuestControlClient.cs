@@ -1546,10 +1546,10 @@ internal sealed partial class GuestControlClient
         CancellationToken cancellationToken = default)
     {
         string? tunnelExecutablePath = enabled
-            ? BaseImageBuilder.ResolveGuestVpnTunnelExecutablePath(template, baseImage)
+            ? GuestEnvironmentLayout.ResolveGuestVpnTunnelExecutablePath(template, baseImage)
             : null;
         string? adapterName = enabled
-            ? BaseImageBuilder.ResolveGuestVpnAdapterName(template, baseImage)
+            ? GuestEnvironmentLayout.ResolveGuestVpnAdapterName(template, baseImage)
             : null;
 
         GuestControlResponse response = await SendRequestAsync(
@@ -1585,9 +1585,9 @@ internal sealed partial class GuestControlClient
             throw new ArgumentException("Runtime VM ID must be non-empty.", nameof(runtimeVmId));
         }
 
-        string guestTunnelExecutablePath = BaseImageBuilder.ResolveGuestVpnTunnelExecutablePath(template, baseImage);
+        string guestTunnelExecutablePath = GuestEnvironmentLayout.ResolveGuestVpnTunnelExecutablePath(template, baseImage);
         string guestVpnDirectory = Path.GetDirectoryName(guestTunnelExecutablePath)
-            ?? BaseImageBuilder.ResolveGuestVpnDirectory(template, baseImage);
+            ?? GuestEnvironmentLayout.ResolveGuestVpnDirectory(template, baseImage);
 
         Task wintunTask = EnsureVpnRuntimeComponentAsync(
             runtimeVmId,
@@ -1923,8 +1923,8 @@ internal sealed partial class GuestControlClient
             && !string.IsNullOrEmpty(safeOldVersion)
                 ? safeOldVersion
                 : "unknown";
-        string guestExePath = BaseImageBuilder.ResolveGuestAgentExecutablePath(template, baseImage);
-        string guestSvcName = BaseImageBuilder.ResolveGuestAgentServiceName(template, baseImage);
+        string guestExePath = GuestEnvironmentLayout.ResolveGuestAgentExecutablePath(template, baseImage);
+        string guestSvcName = GuestEnvironmentLayout.ResolveGuestAgentServiceName(template, baseImage);
         string stagedPath = guestExePath + ".next";
 
         try
@@ -2120,13 +2120,13 @@ internal sealed partial class GuestControlClient
         if (caller is not null)
         {
             (SafeFileHandle pinnedHandle, string finalPath, long len, DateTime writeUtc, _, _) =
-                PipeSecurityHelper.OpenPinnedReadOnlyFileHandleNoReparseAsCaller(caller, hostFilePath);
+                SafeHostFileAccess.OpenPinnedReadOnlyFileHandleNoReparseAsCaller(caller, hostFilePath);
             fileLength = len;
             lastWriteTimeUtc = writeUtc;
             try
             {
                 // Re-evaluate HostPathMappingPolicy against canonical finalPath to defeat ancestor NTFS junctions/symlinks.
-                string? callerProfile = PipeSecurityHelper.TryResolveCallerUserProfileDirectory(caller);
+                string? callerProfile = ProcessTokenHelper.TryResolveCallerUserProfileDirectory(caller);
                 HostPathPolicyEvaluation finalPolicy = HostPathMappingPolicy.Evaluate(
                     finalPath,
                     isFile: true,
@@ -2305,7 +2305,7 @@ internal sealed partial class GuestControlClient
         ArgumentNullException.ThrowIfNull(caller);
 
         SafeKernelHandle? callerToken = null;
-        bool hasCallerToken = PipeSecurityHelper.TryOpenVerifiedCallerPrimaryToken(caller, out SafeKernelHandle openedToken);
+        bool hasCallerToken = ProcessTokenHelper.TryOpenVerifiedCallerPrimaryToken(caller, out SafeKernelHandle openedToken);
         if (hasCallerToken && !openedToken.IsInvalid)
         {
             callerToken = openedToken;
@@ -2323,7 +2323,7 @@ internal sealed partial class GuestControlClient
         using (callerToken)
         {
             (SafeFileHandle rootDirHandle, string finalRootPath) =
-                PipeSecurityHelper.OpenDirectoryHandleLockedNoReparseAsCaller(
+                SafeHostFileAccess.OpenDirectoryHandleLockedNoReparseAsCaller(
                     caller,
                     hostDirectoryPath,
                     requireWriteAccess: false,
@@ -2407,7 +2407,7 @@ internal sealed partial class GuestControlClient
                         string guestFilePath = Path.Combine(guestDestinationRoot, relFilePath);
 
                         (SafeFileHandle pinnedHandle, string finalFilePath, long liveLength, DateTime lastWriteUtc, _, _) =
-                            PipeSecurityHelper.OpenPinnedReadOnlyFileHandleNoReparseAsCaller(
+                            SafeHostFileAccess.OpenPinnedReadOnlyFileHandleNoReparseAsCaller(
                                 caller,
                                 hostFilePath,
                                 callerToken);
@@ -2493,7 +2493,7 @@ internal sealed partial class GuestControlClient
             cancellationToken.ThrowIfCancellationRequested();
             (string currentDir, string currentRel, int depth) = stack.Pop();
 
-            (List<string> childDirs, List<(string Path, long Length)> childFiles) = PipeSecurityHelper.RunWithCallerToken(
+            (List<string> childDirs, List<(string Path, long Length)> childFiles) = ProcessTokenHelper.RunWithCallerToken(
                 caller,
                 callerToken,
                 () =>

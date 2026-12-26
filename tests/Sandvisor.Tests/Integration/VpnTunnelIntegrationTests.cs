@@ -700,9 +700,9 @@ public sealed class VpnTunnelIntegrationTests : IAsyncDisposable
             GuestWinFspInstallDirectory: layout.GuestWinFspInstallDirectory,
             GuestComputerName: layout.GuestComputerName);
 
-        Assert.Equal(layout.GuestVpnDirectory, BaseImageBuilder.ResolveGuestVpnDirectory(template, pureBaseImage));
-        Assert.Equal(layout.GuestVpnTunnelExecutablePath, BaseImageBuilder.ResolveGuestVpnTunnelExecutablePath(template, pureBaseImage));
-        Assert.Equal(layout.GuestVpnAdapterName, BaseImageBuilder.ResolveGuestVpnAdapterName(template, pureBaseImage));
+        Assert.Equal(layout.GuestVpnDirectory, GuestEnvironmentLayout.ResolveGuestVpnDirectory(template, pureBaseImage));
+        Assert.Equal(layout.GuestVpnTunnelExecutablePath, GuestEnvironmentLayout.ResolveGuestVpnTunnelExecutablePath(template, pureBaseImage));
+        Assert.Equal(layout.GuestVpnAdapterName, GuestEnvironmentLayout.ResolveGuestVpnAdapterName(template, pureBaseImage));
 
         GuestEnvironmentLayout fallbackLayout = GuestEnvironmentLayoutGenerator.Generate();
         BaseImageRecord baseWithLegacyFields = pureBaseImage with
@@ -711,9 +711,9 @@ public sealed class VpnTunnelIntegrationTests : IAsyncDisposable
             GuestVpnTunnelExecutablePath = fallbackLayout.GuestVpnTunnelExecutablePath,
             GuestVpnAdapterName = fallbackLayout.GuestVpnAdapterName,
         };
-        Assert.Equal(layout.GuestVpnDirectory, BaseImageBuilder.ResolveGuestVpnDirectory(template, baseWithLegacyFields));
-        Assert.Equal(layout.GuestVpnTunnelExecutablePath, BaseImageBuilder.ResolveGuestVpnTunnelExecutablePath(template, baseWithLegacyFields));
-        Assert.Equal(layout.GuestVpnAdapterName, BaseImageBuilder.ResolveGuestVpnAdapterName(template, baseWithLegacyFields));
+        Assert.Equal(layout.GuestVpnDirectory, GuestEnvironmentLayout.ResolveGuestVpnDirectory(template, baseWithLegacyFields));
+        Assert.Equal(layout.GuestVpnTunnelExecutablePath, GuestEnvironmentLayout.ResolveGuestVpnTunnelExecutablePath(template, baseWithLegacyFields));
+        Assert.Equal(layout.GuestVpnAdapterName, GuestEnvironmentLayout.ResolveGuestVpnAdapterName(template, baseWithLegacyFields));
         Assert.DoesNotContain("Sandvisor", SandvisorConstants.GuestVpnAdapterName, StringComparison.OrdinalIgnoreCase);
     }
 

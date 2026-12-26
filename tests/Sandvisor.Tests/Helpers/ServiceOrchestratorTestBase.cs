@@ -117,7 +117,7 @@ public abstract class ServiceOrchestratorTestBase : IAsyncDisposable
         // run deterministically even when dotnet test is executed from a non-elevated shell.
         var elevatedGrantor = new CallerIdentityInfo(
             ProcessId: Environment.ProcessId,
-            Sid: PipeSecurityHelper.GetCurrentUserSid(),
+            Sid: ProcessTokenHelper.GetCurrentUserSid(),
             IsElevatedAdmin: true);
         IpcResponse grantResp = await stack.Orchestrator.HandleRequestAsync(
             new IpcRequest(
@@ -506,7 +506,7 @@ public abstract class ServiceOrchestratorTestBase : IAsyncDisposable
             ownsDependencies: true,
             hostPrerequisiteProbe: FakeHostPrerequisiteProbe.CreateReady());
 
-        var currentUserSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        var currentUserSid = new SecurityIdentifier(ProcessTokenHelper.GetCurrentUserSid());
         var ipcServer = new NamedPipeIpcServer(orchestrator, PipeName, allowedUserSid: currentUserSid);
         var client = new NamedPipeBackendClient(
             PipeName,

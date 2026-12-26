@@ -866,7 +866,7 @@ public sealed class StateMigrationAndOutdatedLifecycleIntegrationTests : Service
             vhdxPath: outdatedSandboxA.ActiveVhdxPath,
             network: outdatedSandboxA.Network,
             borderAccentHex: outdatedSandboxA.BorderAccentHex,
-            ownerSid: PipeSecurityHelper.GetCurrentUserSid(),
+            ownerSid: ProcessTokenHelper.GetCurrentUserSid(),
             isTemplateMaintenance: false,
             maintenanceTemplateId: null,
             hasPlan9Device: false);

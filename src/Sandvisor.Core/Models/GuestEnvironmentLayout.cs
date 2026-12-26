@@ -280,7 +280,163 @@ public sealed record GuestEnvironmentLayout(
     string GuestVpnTunnelExecutablePath,
     string GuestVpnAdapterName,
     string GuestWinFspInstallDirectory,
-    string GuestComputerName);
+    string GuestComputerName)
+{
+    public static string ResolveGuestUsername(
+        SoftwareTemplateRecord? template,
+        BaseImageRecord? baseImage = null)
+    {
+        if (!string.IsNullOrWhiteSpace(template?.GuestUsername))
+        {
+            return template.GuestUsername.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(baseImage?.GuestUsername))
+        {
+            return baseImage.GuestUsername.Trim();
+        }
+
+        return SandvisorConstants.DefaultGuestUsername;
+    }
+
+    public static string ResolveProtectedPasswordBase64(
+        SoftwareTemplateRecord? template,
+        BaseImageRecord? baseImage = null)
+    {
+        if (!string.IsNullOrWhiteSpace(template?.ProtectedPasswordBase64))
+        {
+            return template.ProtectedPasswordBase64.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(baseImage?.ProtectedPasswordBase64))
+        {
+            return baseImage.ProtectedPasswordBase64.Trim();
+        }
+
+        return string.Empty;
+    }
+
+    public static string ResolveGuestAgentExecutablePath(
+        SoftwareTemplateRecord? template,
+        BaseImageRecord? baseImage = null)
+    {
+        if (!string.IsNullOrWhiteSpace(template?.GuestAgentExecutablePath))
+        {
+            return template.GuestAgentExecutablePath.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(baseImage?.GuestAgentExecutablePath))
+        {
+            return baseImage.GuestAgentExecutablePath.Trim();
+        }
+
+        return SandvisorConstants.GuestAgentInstalledPath;
+    }
+
+    public static string ResolveGuestAgentServiceName(
+        SoftwareTemplateRecord? template,
+        BaseImageRecord? baseImage = null)
+    {
+        if (!string.IsNullOrWhiteSpace(template?.GuestAgentServiceName))
+        {
+            return template.GuestAgentServiceName.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(baseImage?.GuestAgentServiceName))
+        {
+            return baseImage.GuestAgentServiceName.Trim();
+        }
+
+        return SandvisorConstants.GuestAgentServiceName;
+    }
+
+    public static string ResolveGuestRailTrackerPipeName(
+        SoftwareTemplateRecord? template,
+        BaseImageRecord? baseImage = null)
+    {
+        if (!string.IsNullOrWhiteSpace(template?.GuestRailTrackerPipeName))
+        {
+            return template.GuestRailTrackerPipeName.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(baseImage?.GuestRailTrackerPipeName))
+        {
+            return baseImage.GuestRailTrackerPipeName.Trim();
+        }
+
+        return SandvisorConstants.GuestRailTrackerPipeName;
+    }
+
+    public static string ResolveGuestVpnDirectory(
+        SoftwareTemplateRecord? template,
+        BaseImageRecord? baseImage = null)
+    {
+        if (!string.IsNullOrWhiteSpace(template?.GuestVpnDirectory))
+        {
+            return template.GuestVpnDirectory.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(template?.GuestVpnTunnelExecutablePath))
+        {
+            string? parent = Path.GetDirectoryName(template.GuestVpnTunnelExecutablePath.Trim());
+            if (!string.IsNullOrWhiteSpace(parent))
+            {
+                return parent;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(baseImage?.GuestVpnDirectory))
+        {
+            return baseImage.GuestVpnDirectory.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(baseImage?.GuestVpnTunnelExecutablePath))
+        {
+            string? parent = Path.GetDirectoryName(baseImage.GuestVpnTunnelExecutablePath.Trim());
+            if (!string.IsNullOrWhiteSpace(parent))
+            {
+                return parent;
+            }
+        }
+
+        string agentPath = ResolveGuestAgentExecutablePath(template, baseImage);
+        return Path.GetDirectoryName(agentPath) ?? @"C:\ProgramData\NetRuntime";
+    }
+
+    public static string ResolveGuestVpnTunnelExecutablePath(
+        SoftwareTemplateRecord? template,
+        BaseImageRecord? baseImage = null)
+    {
+        if (!string.IsNullOrWhiteSpace(template?.GuestVpnTunnelExecutablePath))
+        {
+            return template.GuestVpnTunnelExecutablePath.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(baseImage?.GuestVpnTunnelExecutablePath))
+        {
+            return baseImage.GuestVpnTunnelExecutablePath.Trim();
+        }
+
+        return Path.Combine(ResolveGuestVpnDirectory(template, baseImage), SandvisorConstants.HevSocks5TunnelFileName);
+    }
+
+    public static string ResolveGuestVpnAdapterName(
+        SoftwareTemplateRecord? template,
+        BaseImageRecord? baseImage = null)
+    {
+        if (!string.IsNullOrWhiteSpace(template?.GuestVpnAdapterName))
+        {
+            return template.GuestVpnAdapterName.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(baseImage?.GuestVpnAdapterName))
+        {
+            return baseImage.GuestVpnAdapterName.Trim();
+        }
+
+        return SandvisorConstants.GuestVpnAdapterName;
+    }
+}
 
 /// <summary>
 /// Generates cryptographically randomized, neutral Windows-style installation layouts for each

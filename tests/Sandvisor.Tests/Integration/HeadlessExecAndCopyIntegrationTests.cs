@@ -295,7 +295,7 @@ public sealed class HeadlessExecAndCopyIntegrationTests : IAsyncDisposable
         await fixture.SeedStoppedSandboxAsync("sbx-other-stopped", OtherUserSecretName, "S-1-5-21-999-999-999-1002", ct);
         var nonAdminCaller = new CallerIdentityInfo(
             ProcessId: 0,
-            Sid: PipeSecurityHelper.GetCurrentUserSid(),
+            Sid: ProcessTokenHelper.GetCurrentUserSid(),
             IsElevatedAdmin: false);
         IpcResponse crossJobResp = await fixture.Orchestrator.HandleRequestAsync(
             new IpcRequest(
@@ -701,7 +701,7 @@ public sealed class HeadlessExecAndCopyIntegrationTests : IAsyncDisposable
     public async Task CliExecAndCpEdgeCasesParsingUacRetryRunNoAttachAndSkillContentAsync()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string currentUserSidString = PipeSecurityHelper.GetCurrentUserSid();
+        string currentUserSidString = ProcessTokenHelper.GetCurrentUserSid();
         var currentUserSid = new SecurityIdentifier(currentUserSidString);
 
         // 1. Streaming ElevationRequired UAC retry on exec: denies once -> elevates -> streams frames -> revokes lease on close!
@@ -1153,7 +1153,7 @@ public sealed class HeadlessExecAndCopyIntegrationTests : IAsyncDisposable
             GuestAgentExecutablePath: fakeAgentExe);
         await configStore.UpsertTemplateAsync(template, ct);
 
-        string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
+        string currentUserSid = ProcessTokenHelper.GetCurrentUserSid();
         string sandboxId = "sbx-exec-e2e";
         string unauthSandboxId = "sbx-exec-nokey";
         string dummyVhdx = Path.Combine(dataRoot, "sandboxes", $"{sandboxId}.vhdx");

@@ -558,11 +558,11 @@ internal sealed class SandboxExecCoordinator
         using (execScope)
         {
             SafeKernelHandle? callerPrimaryToken = null;
-            _ = PipeSecurityHelper.TryOpenVerifiedCallerPrimaryToken(caller, out callerPrimaryToken);
+            _ = ProcessTokenHelper.TryOpenVerifiedCallerPrimaryToken(caller, out callerPrimaryToken);
 
             try
             {
-                string? callerUserProfile = PipeSecurityHelper.TryResolveCallerUserProfileDirectory(caller);
+                string? callerUserProfile = ProcessTokenHelper.TryResolveCallerUserProfileDirectory(caller);
                 IReadOnlyList<string> excludedPrefixes = GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(
                     session.Template,
                     session.BaseImage);
@@ -655,9 +655,9 @@ internal sealed class SandboxExecCoordinator
         long startedAt = Stopwatch.GetTimestamp();
         int effectiveMaxMb = Math.Clamp(copyReq.MaxTotalMb > 0 ? copyReq.MaxTotalMb : 256, 1, MaxCopyMbLimit);
         long maxTotalBytes = (long)effectiveMaxMb * 1024L * 1024L;
-        string normalizedHostSource = PipeSecurityHelper.ValidateCallerHostPathSyntax(copyReq.SourcePath);
+        string normalizedHostSource = SafeHostFileAccess.ValidateCallerHostPathSyntax(copyReq.SourcePath);
 
-        if (!PipeSecurityHelper.TryInspectLocalPathNoReparseAsCaller(
+        if (!SafeHostFileAccess.TryInspectLocalPathNoReparseAsCaller(
                 caller,
                 normalizedHostSource,
                 out bool hostExists,
@@ -768,7 +768,7 @@ internal sealed class SandboxExecCoordinator
         {
             // Single-file Host -> Sandbox upload.
             (SafeFileHandle hostHandle, string pinnedFinalPath, long fileLength, DateTime lastWriteUtc, _, _) =
-                PipeSecurityHelper.OpenPinnedReadOnlyFileHandleNoReparseAsCaller(caller, effectiveHostSource, callerPrimaryToken);
+                SafeHostFileAccess.OpenPinnedReadOnlyFileHandleNoReparseAsCaller(caller, effectiveHostSource, callerPrimaryToken);
 
             await using var hostFileStream = new FileStream(hostHandle, FileAccess.Read, bufferSize: 65536, isAsync: hostHandle.IsAsync);
             HostPathPolicyEvaluation pinnedPolicy = HostPathMappingPolicy.Evaluate(
@@ -877,7 +877,7 @@ internal sealed class SandboxExecCoordinator
                 ErrorCode: IpcErrorCodes.Conflict);
         }
 
-        (SafeFileHandle rootDirHandle, string pinnedHostDir) = PipeSecurityHelper.OpenDirectoryHandleLockedNoReparseAsCaller(
+        (SafeFileHandle rootDirHandle, string pinnedHostDir) = SafeHostFileAccess.OpenDirectoryHandleLockedNoReparseAsCaller(
             caller,
             effectiveHostSource,
             requireWriteAccess: false,
@@ -1013,7 +1013,7 @@ internal sealed class SandboxExecCoordinator
                     cancellationToken.ThrowIfCancellationRequested();
                     (string hostFilePath, string relPath, _) = files[i];
                     (SafeFileHandle fHandle, string fFinalPath, long fLength, DateTime fLastWriteUtc, _, _) =
-                        PipeSecurityHelper.OpenPinnedReadOnlyFileHandleNoReparseAsCaller(caller, hostFilePath, callerPrimaryToken);
+                        SafeHostFileAccess.OpenPinnedReadOnlyFileHandleNoReparseAsCaller(caller, hostFilePath, callerPrimaryToken);
 
                     await using var fStream = new FileStream(fHandle, FileAccess.Read, bufferSize: 65536, isAsync: fHandle.IsAsync);
 
@@ -1133,7 +1133,7 @@ internal sealed class SandboxExecCoordinator
         int effectiveMaxMb = Math.Clamp(copyReq.MaxTotalMb > 0 ? copyReq.MaxTotalMb : 256, 1, MaxCopyMbLimit);
         long maxTotalBytes = (long)effectiveMaxMb * 1024L * 1024L;
 
-        string normalizedHostDest = PipeSecurityHelper.ValidateCallerHostPathSyntax(copyReq.DestinationPath);
+        string normalizedHostDest = SafeHostFileAccess.ValidateCallerHostPathSyntax(copyReq.DestinationPath);
         string defaultGuestBaseDir = ResolveDefaultGuestBaseDirectory(session);
         if (!TryResolveCanonicalGuestPath(
                 copyReq.SourcePath,
@@ -1196,7 +1196,7 @@ internal sealed class SandboxExecCoordinator
                 ErrorCode: IpcErrorCodes.AccessDenied);
         }
 
-        if (!PipeSecurityHelper.TryInspectLocalPathNoReparseAsCaller(
+        if (!SafeHostFileAccess.TryInspectLocalPathNoReparseAsCaller(
                 caller,
                 normalizedHostDest,
                 out bool hostDestExists,
@@ -1274,7 +1274,7 @@ internal sealed class SandboxExecCoordinator
                 : guestSource.FileSizeBytes + HostFreeSpaceReserveBytes;
             EnsureHostFreeSpace(targetHostFile, singleFileRequiredBytes, expectedGuestSource);
 
-            await using SafeCallerWriteFileSession writeSession = PipeSecurityHelper.OpenFileForWriteNoReparseAsCaller(
+            await using SafeCallerWriteFileSession writeSession = SafeHostFileAccess.OpenFileForWriteNoReparseAsCaller(
                 caller,
                 targetHostFile,
                 copyReq.Overwrite,
@@ -1392,7 +1392,7 @@ internal sealed class SandboxExecCoordinator
             : estimatedTotalBytes + HostFreeSpaceReserveBytes;
         EnsureHostFreeSpace(normalizedHostDest, dirRequiredBytes, expectedGuestSource);
 
-        string canonicalDestRoot = PipeSecurityHelper.EnsureDirectoryPathNoReparseAsCaller(
+        string canonicalDestRoot = SafeHostFileAccess.EnsureDirectoryPathNoReparseAsCaller(
             caller,
             normalizedHostDest,
             out int totalDirsCreated,
@@ -1453,7 +1453,7 @@ internal sealed class SandboxExecCoordinator
 
                 if (entry.IsDirectory)
                 {
-                    string createdDir = PipeSecurityHelper.EnsureDirectoryPathNoReparseAsCaller(
+                    string createdDir = SafeHostFileAccess.EnsureDirectoryPathNoReparseAsCaller(
                         caller,
                         hostEntryPath,
                         out int createdCount,
@@ -1479,7 +1479,7 @@ internal sealed class SandboxExecCoordinator
                         SandvisorLocalizer.Format("ServiceErr.CopyLimitExceeded", expectedGuestSource, effectiveMaxMb));
                 }
 
-                await using SafeCallerWriteFileSession fileSession = PipeSecurityHelper.OpenFileForWriteNoReparseAsCaller(
+                await using SafeCallerWriteFileSession fileSession = SafeHostFileAccess.OpenFileForWriteNoReparseAsCaller(
                     caller,
                     hostEntryPath,
                     copyReq.Overwrite,
@@ -1685,7 +1685,7 @@ internal sealed class SandboxExecCoordinator
             SafeKernelHandle? callerPrimaryToken,
             string pinnedHostRootDir)
     {
-        return PipeSecurityHelper.RunWithCallerToken(caller, callerPrimaryToken, () =>
+        return ProcessTokenHelper.RunWithCallerToken(caller, callerPrimaryToken, () =>
         {
             var relDirs = new List<string>();
             var files = new List<(string HostPath, string RelativePath, long SizeBytes)>();
@@ -1712,7 +1712,7 @@ internal sealed class SandboxExecCoordinator
                 {
                     if ((child.Attributes & FileAttributes.ReparsePoint) != 0)
                     {
-                        bool inspected = PipeSecurityHelper.TryInspectLocalPathNoReparse(
+                        bool inspected = SafeHostFileAccess.TryInspectLocalPathNoReparse(
                             child.FullName,
                             out _,
                             out _,

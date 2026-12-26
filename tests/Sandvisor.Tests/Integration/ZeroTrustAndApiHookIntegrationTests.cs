@@ -1510,7 +1510,7 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
 
                 // Direct host extraction of memcaptures/ works for a stopped sandbox WITHOUT any VHDX mount
                 // and blocks any path pointing outside captureDir into _dataRootPath (e.g., state.json)!
-                var caller = new CallerIdentityInfo(Environment.ProcessId, PipeSecurityHelper.GetCurrentUserSid());
+                var caller = new CallerIdentityInfo(Environment.ProcessId, ProcessTokenHelper.GetCurrentUserSid());
                 IpcResponse extractResp = await coordinator.HandleExtractArtifactsAsync(
                     Guid.NewGuid().ToString("N"),
                     new ExtractArtifactsRequest(
@@ -2893,7 +2893,7 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
             EnableBehaviorMonitoring = false,
             EnableApiHooking = true,
         };
-        Assert.True(SandvisorConfigStore.TryValidateSettings(rawSettings, out SandvisorGlobalSettings validatedSettings, out _));
+        Assert.True(SandvisorStateNormalizer.TryValidateSettings(rawSettings, out SandvisorGlobalSettings validatedSettings, out _));
         Assert.False(validatedSettings.EnableApiHooking);
     }
 }

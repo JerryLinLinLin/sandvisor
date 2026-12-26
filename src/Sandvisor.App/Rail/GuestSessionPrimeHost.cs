@@ -339,7 +339,7 @@ internal static partial class GuestSessionPrimeHost
         RandomNumberGenerator.Fill(workerPipeEntropy);
         string workerPipeName = $"{WorkerPipeNamePrefix}{Convert.ToHexStringLower(workerPipeEntropy)}";
 
-        var currentUserSid = new SecurityIdentifier(PipeSecurityHelper.GetCurrentUserSid());
+        var currentUserSid = new SecurityIdentifier(ProcessTokenHelper.GetCurrentUserSid());
 
         SafeDesktopHandle? hiddenDesktop = null;
         NamedPipeServerStream? workerPipe = null;

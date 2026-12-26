@@ -546,7 +546,7 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
 
         telemetryCoordinator.MergeOfflineArtifacts(sandbox.Id, sandbox.Name, diff);
 
-        var caller = new CallerIdentityInfo(ProcessId: Environment.ProcessId, Sid: PipeSecurityHelper.GetCurrentUserSid());
+        var caller = new CallerIdentityInfo(ProcessId: Environment.ProcessId, Sid: ProcessTokenHelper.GetCurrentUserSid());
         IpcResponse telemetryResp = await telemetryCoordinator.HandleGetSandboxTelemetryAsync(
             "tel-1",
             sandbox.Id,
@@ -629,7 +629,7 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
             vhdxPath: sandbox.ActiveVhdxPath,
             network: sandbox.Network,
             borderAccentHex: sandbox.BorderAccentHex,
-            ownerSid: PipeSecurityHelper.GetCurrentUserSid(),
+            ownerSid: ProcessTokenHelper.GetCurrentUserSid(),
             isTemplateMaintenance: false,
             maintenanceTemplateId: null,
             hasPlan9Device: false,
@@ -961,7 +961,7 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
         telemetryCoordinator.MergeGuestBatch(sandbox.Id, sandbox.Name, overlappingBatch);
         telemetryCoordinator.MergeGuestBatch(sandbox.Id, sandbox.Name, firstBatch);
 
-        var caller = new CallerIdentityInfo(Environment.ProcessId, PipeSecurityHelper.GetCurrentUserSid());
+        var caller = new CallerIdentityInfo(Environment.ProcessId, ProcessTokenHelper.GetCurrentUserSid());
         IpcResponse dedupSnapshotResp = await telemetryCoordinator.HandleGetSandboxTelemetryAsync(
             "dedup-1",
             sandbox.Id,
@@ -1275,7 +1275,7 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
             vhdxPath: testVhdxPath,
             network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
             borderAccentHex: "#0066CC",
-            ownerSid: PipeSecurityHelper.GetCurrentUserSid(),
+            ownerSid: ProcessTokenHelper.GetCurrentUserSid(),
             isTemplateMaintenance: false,
             maintenanceTemplateId: null,
             hasPlan9Device: false);
@@ -1664,7 +1664,7 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
             vhdxPath: sandbox.ActiveVhdxPath,
             network: sandbox.Network,
             borderAccentHex: sandbox.BorderAccentHex,
-            ownerSid: PipeSecurityHelper.GetCurrentUserSid(),
+            ownerSid: ProcessTokenHelper.GetCurrentUserSid(),
             isTemplateMaintenance: false,
             maintenanceTemplateId: null,
             hasPlan9Device: false);
@@ -1882,7 +1882,7 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
         //    with distinct localized errors (preventing orphaned .vmrs files).
         await StartServiceStackAsync(ct);
         await DisableWarmStandbyAsync(ct);
-        string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
+        string currentUserSid = ProcessTokenHelper.GetCurrentUserSid();
         BaseImageRecord baseImage = await SeedBaseImageAsync("base-gpu-hib", "GPU Hib Base", ct);
         SoftwareTemplateRecord template = await CreateTemplateViaPipeAsync("GPU Hib Template", baseImage.Id, ct);
         SandboxProfile sandbox = await CreatePersistentSandboxViaPipeAsync("sbx-gpu-hib", "GPU Hib Workspace", template.Id, ct);
@@ -2088,7 +2088,7 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
         string guestDestRoot = Path.Combine(TempRoot, "guest-dest", "copy-source-tree");
         var currentCaller = new CallerIdentityInfo(
             ProcessId: Environment.ProcessId,
-            Sid: PipeSecurityHelper.GetCurrentUserSid(),
+            Sid: ProcessTokenHelper.GetCurrentUserSid(),
             IsElevatedAdmin: false);
 
         List<(int Done, int Total, long Bytes, long TotalBytes)> progressEvents = [];
@@ -2196,7 +2196,7 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
 
         var caller = new CallerIdentityInfo(
             ProcessId: Environment.ProcessId,
-            Sid: PipeSecurityHelper.GetCurrentUserSid(),
+            Sid: ProcessTokenHelper.GetCurrentUserSid(),
             IsElevatedAdmin: false);
 
         // 1. Direct SendFileAsync streams real-time chunk-by-chunk progress (0 -> 1 MB -> 2 MB -> 2.5 MB).

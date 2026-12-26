@@ -428,7 +428,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
             var vhdx = new VhdxManager();
             await using var standby = new WarmStandbyPool(configStore, hcs, hcn, vhdx);
             var runtime = new SandboxRuntimeCoordinator(configStore, hcs, hcn, vhdx, standby, new GuestControlClient(), NullLogger.Instance);
-            var caller = new CallerIdentityInfo(Environment.ProcessId, PipeSecurityHelper.GetCurrentUserSid());
+            var caller = new CallerIdentityInfo(Environment.ProcessId, ProcessTokenHelper.GetCurrentUserSid());
 
             using var telemetryCoordinator = new SandboxTelemetryCoordinator(
                 configStore,
@@ -1200,7 +1200,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
             var vhdx = new VhdxManager();
             await using var standby = new WarmStandbyPool(configStore, hcs, hcn, vhdx);
             var runtime = new SandboxRuntimeCoordinator(configStore, hcs, hcn, vhdx, standby, new GuestControlClient(), NullLogger.Instance);
-            var caller = new CallerIdentityInfo(Environment.ProcessId, PipeSecurityHelper.GetCurrentUserSid());
+            var caller = new CallerIdentityInfo(Environment.ProcessId, ProcessTokenHelper.GetCurrentUserSid());
 
             using var coordinator = new SandboxTelemetryCoordinator(
                 configStore,
@@ -1818,7 +1818,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
 
             var caller = new CallerIdentityInfo(
                 Environment.ProcessId,
-                PipeSecurityHelper.GetCurrentUserSid(),
+                ProcessTokenHelper.GetCurrentUserSid(),
                 IsElevatedAdmin: true);
 
             // 1. Writing telemetry opens the SQLite database slot.
@@ -1939,7 +1939,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
             using var coordinator = new SandboxTelemetryCoordinator(configStore, guestClient, runtime);
 
             Guid runtimeVmId = Guid.NewGuid();
-            string ownerSid = PipeSecurityHelper.GetCurrentUserSid();
+            string ownerSid = ProcessTokenHelper.GetCurrentUserSid();
             await using var rdpTunnel = new LoopbackHvSocketTunnel(
                 static _ => Task.FromResult<Stream>(new MemoryStream()),
                 authorizedUserSid: ownerSid);

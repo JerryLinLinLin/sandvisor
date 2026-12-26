@@ -58,37 +58,6 @@ public sealed partial class HcnNetworkManager : IDisposable
     private static readonly string s_detailedQueryJson =
         JsonSerializer.Serialize(new HcnQuery(s_hcnSchemaVersion, Flags: HostComputeQueryFlagDetailed), HcnJsonContext.Default.HcnQuery);
 
-    private static readonly string[] s_rfc1918AndLinkLocalPrefixes =
-    [
-        "0.0.0.0/8",
-        "10.0.0.0/8",
-        "100.64.0.0/10",
-        "127.0.0.0/8",
-        "169.254.0.0/16",
-        "172.16.0.0/12",
-        "192.168.0.0/16",
-        "224.0.0.0/4",
-        "240.0.0.0/4",
-    ];
-
-    private static readonly string[] s_virtualAdapterDescriptionTokens =
-    [
-        "Hyper-V Virtual",
-        "Virtual Ethernet",
-        "Virtual Switch",
-        "Wi-Fi Direct Virtual",
-        "Loopback",
-        "VirtualBox",
-        "VMware Virtual",
-        "Bluetooth Device (Personal Area Network)",
-        "WAN Miniport",
-        "Kernel Debug",
-        "TAP-Windows",
-        "Wintun",
-        "Tailscale",
-        "ZeroTier",
-    ];
-
     private const int EndpointLockStripeCount = 16;
 
     private readonly SemaphoreSlim _networkLock = new(1, 1);
@@ -245,7 +214,7 @@ public sealed partial class HcnNetworkManager : IDisposable
         }
 
         if (networkConfig.Mode is NetworkIsolationMode.InternetOnly or NetworkIsolationMode.StandardNat
-            && !WfpIsolationManager.TryValidateNetworkProfile(networkConfig, out string? validationError))
+            && !NetworkProfilePolicyValidator.TryValidateNetworkProfile(networkConfig, out string? validationError))
         {
             throw new ArgumentException(validationError ?? "Invalid network profile configuration.", nameof(networkConfig));
         }
@@ -296,9 +265,9 @@ public sealed partial class HcnNetworkManager : IDisposable
             }
         }
 
-        IReadOnlyList<string> hostIpv4Snapshot = DetectHostIpv4Addresses();
-        IReadOnlyList<string> hostIpv6Snapshot = DetectHostIpv6Addresses();
-        IReadOnlyList<string> hostOnLinkSubnetsSnapshot = DetectHostOnLinkIpv4Subnets();
+        IReadOnlyList<string> hostIpv4Snapshot = HostNetworkTopologyDiscovery.DetectHostIpv4Addresses();
+        IReadOnlyList<string> hostIpv6Snapshot = HostNetworkTopologyDiscovery.DetectHostIpv6Addresses();
+        IReadOnlyList<string> hostOnLinkSubnetsSnapshot = HostNetworkTopologyDiscovery.DetectHostOnLinkIpv4Subnets();
 
         IReadOnlyList<HcnEndpointPolicy> policies = networkConfig.Mode == NetworkIsolationMode.Transparent
             ? []
@@ -529,40 +498,7 @@ public sealed partial class HcnNetworkManager : IDisposable
 
     private static string? TryQueryRawEndpointStatsJson(SafeHcnEndpointHandle handle)
     {
-        nint statsPtr = nint.Zero;
-        nint errorPtr = nint.Zero;
-        try
-        {
-            int hr = NativeHcnStats.HcnQueryEndpointStats(
-                handle,
-                s_defaultQueryJson,
-                out statsPtr,
-                out errorPtr);
-            if (hr < 0 || statsPtr == nint.Zero)
-            {
-                return null;
-            }
-
-            return Marshal.PtrToStringUni(statsPtr);
-        }
-        catch (Exception ex) when (ex is EntryPointNotFoundException
-            or DllNotFoundException
-            or BadImageFormatException)
-        {
-            return null;
-        }
-        finally
-        {
-            if (statsPtr != nint.Zero)
-            {
-                Marshal.FreeCoTaskMem(statsPtr);
-            }
-
-            if (errorPtr != nint.Zero)
-            {
-                Marshal.FreeCoTaskMem(errorPtr);
-            }
-        }
+        return ComputeNetwork.TryQueryEndpointStats(handle, s_defaultQueryJson);
     }
 
     internal static bool TryParseEndpointTrafficStats(
@@ -956,306 +892,6 @@ public sealed partial class HcnNetworkManager : IDisposable
         return endpointPolicies;
     }
 
-    public static IReadOnlyList<string> EnumerateHostNetworkAdapters()
-    {
-        var candidates = new List<(string Name, bool IsUp)>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        Dictionary<Guid, WindowsNetworkInterfaceMetadata> ifTable = WindowsNetworkInterfaceTable.TryQueryByGuid();
-
-        try
-        {
-            NetworkInterface[] interfaces = NetworkInterface.GetAllNetworkInterfaces();
-            foreach (NetworkInterface networkInterface in interfaces)
-            {
-                if (string.IsNullOrWhiteSpace(networkInterface.Name))
-                {
-                    continue;
-                }
-
-                if (networkInterface.OperationalStatus == OperationalStatus.NotPresent)
-                {
-                    continue;
-                }
-
-                if (ifTable.Count > 0
-                    && WindowsNetworkInterfaceTable.TryParseNetworkInterfaceGuid(networkInterface.Id, out Guid interfaceGuid)
-                    && ifTable.TryGetValue(interfaceGuid, out WindowsNetworkInterfaceMetadata metadata)
-                    && !metadata.IsPhysicalBridgeCandidate)
-                {
-                    continue;
-                }
-
-                if (networkInterface.NetworkInterfaceType is NetworkInterfaceType.Loopback
-                    or NetworkInterfaceType.Tunnel
-                    or NetworkInterfaceType.Ppp
-                    or NetworkInterfaceType.Unknown)
-                {
-                    continue;
-                }
-
-                string name = networkInterface.Name.Trim();
-                if (name.StartsWith("vEthernet", StringComparison.OrdinalIgnoreCase)
-                    || name.StartsWith("Loopback", StringComparison.OrdinalIgnoreCase)
-                    || name.StartsWith("Local Area Connection*", StringComparison.OrdinalIgnoreCase)
-                    || name.Contains("-QoS Packet Scheduler", StringComparison.OrdinalIgnoreCase)
-                    || name.Contains("-WFP ", StringComparison.OrdinalIgnoreCase)
-                    || name.Contains("Filter Driver", StringComparison.OrdinalIgnoreCase)
-                    || name.Contains("LightWeight Filter", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                if (IsVirtualAdapterDescription(networkInterface.Description))
-                {
-                    continue;
-                }
-
-                if (seen.Add(name))
-                {
-                    candidates.Add((name, networkInterface.OperationalStatus == OperationalStatus.Up));
-                }
-            }
-        }
-        catch (NetworkInformationException)
-        {
-            // Return any adapters collected before adapter enumeration changed state.
-        }
-
-        candidates.Sort(
-            static (left, right) =>
-            {
-                int upOrder = right.IsUp.CompareTo(left.IsUp);
-                return upOrder != 0
-                    ? upOrder
-                    : StringComparer.OrdinalIgnoreCase.Compare(left.Name, right.Name);
-            });
-
-        var result = new List<string>(candidates.Count);
-        for (int i = 0; i < candidates.Count; i++)
-        {
-            result.Add(candidates[i].Name);
-        }
-
-        return result;
-    }
-
-    public static IReadOnlyList<string> DetectHostIpv4Addresses()
-    {
-        var addresses = new HashSet<string>(StringComparer.Ordinal);
-
-        try
-        {
-            NetworkInterface[] interfaces = NetworkInterface.GetAllNetworkInterfaces();
-            foreach (NetworkInterface networkInterface in interfaces)
-            {
-                if (networkInterface.NetworkInterfaceType == NetworkInterfaceType.Loopback)
-                {
-                    continue;
-                }
-
-                IPInterfaceProperties ipProperties = networkInterface.GetIPProperties();
-                foreach (UnicastIPAddressInformation unicast in ipProperties.UnicastAddresses)
-                {
-                    if (unicast.Address.AddressFamily != AddressFamily.InterNetwork
-                        || IPAddress.IsLoopback(unicast.Address))
-                    {
-                        continue;
-                    }
-
-                    addresses.Add(unicast.Address.ToString());
-                }
-            }
-        }
-        catch (NetworkInformationException)
-        {
-            // Return any host IPv4 addresses collected before adapter enumeration changed state.
-        }
-
-        var sorted = new List<string>(addresses);
-        sorted.Sort(StringComparer.Ordinal);
-        return sorted;
-    }
-
-    public static IReadOnlyList<string> DetectHostOnLinkIpv4Subnets()
-    {
-        var subnets = new HashSet<string>(StringComparer.Ordinal);
-        Dictionary<Guid, WindowsNetworkInterfaceMetadata> ifTable = WindowsNetworkInterfaceTable.TryQueryByGuid();
-
-        try
-        {
-            NetworkInterface[] interfaces = NetworkInterface.GetAllNetworkInterfaces();
-            foreach (NetworkInterface nic in interfaces)
-            {
-                if (nic.OperationalStatus != OperationalStatus.Up
-                    || nic.NetworkInterfaceType is NetworkInterfaceType.Loopback
-                        or NetworkInterfaceType.Tunnel
-                        or NetworkInterfaceType.Ppp
-                        or NetworkInterfaceType.Unknown)
-                {
-                    continue;
-                }
-
-                string name = nic.Name ?? string.Empty;
-                string description = nic.Description ?? string.Empty;
-                if (name.StartsWith("vEthernet", StringComparison.OrdinalIgnoreCase)
-                    || IsVirtualAdapterDescription(description)
-                    || HostVpnAdapterDiscovery.IsLikelyVpnAdapter(name, description, nic.NetworkInterfaceType))
-                {
-                    continue;
-                }
-
-                if (Guid.TryParse(nic.Id, out Guid nicGuid)
-                    && ifTable.TryGetValue(nicGuid, out WindowsNetworkInterfaceMetadata metadata)
-                    && !metadata.IsPhysicalBridgeCandidate)
-                {
-                    continue;
-                }
-
-                IPInterfaceProperties ipProps;
-                try
-                {
-                    ipProps = nic.GetIPProperties();
-                }
-                catch (NetworkInformationException)
-                {
-                    continue;
-                }
-
-                foreach (UnicastIPAddressInformation unicast in ipProps.UnicastAddresses)
-                {
-                    if (unicast.Address.AddressFamily != AddressFamily.InterNetwork
-                        || IPAddress.IsLoopback(unicast.Address)
-                        || unicast.IPv4Mask is null)
-                    {
-                        continue;
-                    }
-
-                    if (!TryComputeNonPrivateOnLinkIpv4Prefix(unicast.Address, unicast.IPv4Mask, out string? prefix)
-                        || string.IsNullOrEmpty(prefix))
-                    {
-                        continue;
-                    }
-
-                    subnets.Add(prefix);
-                }
-            }
-        }
-        catch (NetworkInformationException)
-        {
-            // Return any prefixes collected before adapter enumeration changed state.
-        }
-
-        var sorted = new List<string>(subnets);
-        sorted.Sort(StringComparer.Ordinal);
-        return sorted;
-    }
-
-    internal static bool TryComputeNonPrivateOnLinkIpv4Prefix(
-        IPAddress address,
-        IPAddress mask,
-        out string? normalizedCidr)
-    {
-        normalizedCidr = null;
-        if (address.AddressFamily != AddressFamily.InterNetwork || mask.AddressFamily != AddressFamily.InterNetwork)
-        {
-            return false;
-        }
-
-        Span<byte> addrBytes = stackalloc byte[4];
-        Span<byte> maskBytes = stackalloc byte[4];
-        if (!address.TryWriteBytes(addrBytes, out int addrLen) || addrLen != 4
-            || !mask.TryWriteBytes(maskBytes, out int maskLen) || maskLen != 4)
-        {
-            return false;
-        }
-
-        uint addrVal = BinaryPrimitives.ReadUInt32BigEndian(addrBytes);
-        uint maskVal = BinaryPrimitives.ReadUInt32BigEndian(maskBytes);
-        if (!TryGetContiguousPrefixLength(maskVal, out int prefixLength) || prefixLength is < 16 or >= 32)
-        {
-            return false;
-        }
-
-        uint networkVal = addrVal & maskVal;
-
-        // Exclude RFC 2544 198.18.0.0/15 (widely used by host TUN/Fake-IP proxies such as Clash/Mihomo)
-        // and any prefix already covered by the static private/link-local/reserved blocklist.
-        const uint rfc2544Network = 0xC612_0000u;
-        const uint rfc2544Mask = 0xFFFE_0000u;
-        if ((networkVal & rfc2544Mask) == rfc2544Network && prefixLength >= 15)
-        {
-            return false;
-        }
-
-        if (WfpIsolationManager.IsIpv4CidrCoveredByPrivateOrLinkLocal(networkVal, prefixLength))
-        {
-            return false;
-        }
-
-        Span<byte> netBytes = stackalloc byte[4];
-        BinaryPrimitives.WriteUInt32BigEndian(netBytes, networkVal);
-        normalizedCidr = string.Create(CultureInfo.InvariantCulture, $"{new IPAddress(netBytes)}/{prefixLength}");
-        return true;
-    }
-
-    private static bool TryGetContiguousPrefixLength(uint mask, out int prefixLength)
-    {
-        prefixLength = 0;
-        if (mask == 0)
-        {
-            return true;
-        }
-
-        uint inverted = ~mask;
-        if ((inverted & (inverted + 1u)) != 0u)
-        {
-            return false;
-        }
-
-        prefixLength = System.Numerics.BitOperations.PopCount(mask);
-        return true;
-    }
-
-    public static IReadOnlyList<string> DetectHostIpv6Addresses()
-    {
-        var addresses = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        try
-        {
-            NetworkInterface[] interfaces = NetworkInterface.GetAllNetworkInterfaces();
-            foreach (NetworkInterface networkInterface in interfaces)
-            {
-                if (networkInterface.NetworkInterfaceType == NetworkInterfaceType.Loopback)
-                {
-                    continue;
-                }
-
-                IPInterfaceProperties ipProperties = networkInterface.GetIPProperties();
-                foreach (UnicastIPAddressInformation unicast in ipProperties.UnicastAddresses)
-                {
-                    IPAddress addr = unicast.Address;
-                    if (addr.AddressFamily != AddressFamily.InterNetworkV6
-                        || IPAddress.IsLoopback(addr)
-                        || addr.IsIPv6LinkLocal
-                        || addr.IsIPv6Multicast)
-                    {
-                        continue;
-                    }
-
-                    addresses.Add(addr.ToString());
-                }
-            }
-        }
-        catch (NetworkInformationException)
-        {
-            // Return any host IPv6 addresses collected before adapter enumeration changed state.
-        }
-
-        var sorted = new List<string>(addresses);
-        sorted.Sort(StringComparer.OrdinalIgnoreCase);
-        return sorted;
-    }
-
     public int CleanupOrphanedWfpFilters()
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
@@ -1563,9 +1199,9 @@ public sealed partial class HcnNetworkManager : IDisposable
 
     private static string ComputeHostIpFingerprint() =>
         FormatHostIpFingerprint(
-            DetectHostIpv4Addresses(),
-            DetectHostIpv6Addresses(),
-            DetectHostOnLinkIpv4Subnets());
+            HostNetworkTopologyDiscovery.DetectHostIpv4Addresses(),
+            HostNetworkTopologyDiscovery.DetectHostIpv6Addresses(),
+            HostNetworkTopologyDiscovery.DetectHostOnLinkIpv4Subnets());
 
     internal static string FormatHostIpFingerprint(
         IReadOnlyCollection<string> ipv4Addresses,
@@ -1727,7 +1363,7 @@ public sealed partial class HcnNetworkManager : IDisposable
             : HcnEndpointFlags.DisableInterComputeCommunication;
 
         if (networkConfig.Mode is NetworkIsolationMode.InternetOnly or NetworkIsolationMode.StandardNat
-            && !WfpIsolationManager.TryValidateNetworkProfile(networkConfig, out string? validationError))
+            && !NetworkProfilePolicyValidator.TryValidateNetworkProfile(networkConfig, out string? validationError))
         {
             throw new ArgumentException(validationError ?? "Invalid network profile configuration.", nameof(networkConfig));
         }
@@ -1741,9 +1377,9 @@ public sealed partial class HcnNetworkManager : IDisposable
                 $"Unable to resolve the live IPv4 subnet and gateway address for HCN network '{networkId}'.");
         }
 
-        IReadOnlyList<string> hostIpv4Snapshot = DetectHostIpv4Addresses();
-        IReadOnlyList<string> hostIpv6Snapshot = DetectHostIpv6Addresses();
-        IReadOnlyList<string> hostOnLinkSubnetsSnapshot = DetectHostOnLinkIpv4Subnets();
+        IReadOnlyList<string> hostIpv4Snapshot = HostNetworkTopologyDiscovery.DetectHostIpv4Addresses();
+        IReadOnlyList<string> hostIpv6Snapshot = HostNetworkTopologyDiscovery.DetectHostIpv6Addresses();
+        IReadOnlyList<string> hostOnLinkSubnetsSnapshot = HostNetworkTopologyDiscovery.DetectHostOnLinkIpv4Subnets();
 
         IReadOnlyList<HcnEndpointPolicy> builtPolicies = BuildEndpointPolicies(
             networkConfig,
@@ -1923,7 +1559,7 @@ public sealed partial class HcnNetworkManager : IDisposable
 
                 foreach (HcnSubnet subnet in ipam.Subnets)
                 {
-                    if (!WfpIsolationManager.TryParseIpv4Cidr(subnet.IpAddressPrefix, out _))
+                    if (!NetworkProfilePolicyValidator.TryParseIpv4Cidr(subnet.IpAddressPrefix, out _))
                     {
                         continue;
                     }
@@ -2061,24 +1697,6 @@ public sealed partial class HcnNetworkManager : IDisposable
         BinaryPrimitives.WriteUInt32BigEndian(bytes, hostOrderAddress & mask);
         var networkAddress = new IPAddress(bytes);
         return string.Create(CultureInfo.InvariantCulture, $"{networkAddress}/{prefixLength}");
-    }
-
-    private static bool IsVirtualAdapterDescription(string? description)
-    {
-        if (string.IsNullOrWhiteSpace(description))
-        {
-            return false;
-        }
-
-        for (int i = 0; i < s_virtualAdapterDescriptionTokens.Length; i++)
-        {
-            if (description.Contains(s_virtualAdapterDescriptionTokens[i], StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     private static Guid? FindNetworkByNameAndType(string expectedName, string expectedType)
@@ -2274,9 +1892,10 @@ public sealed partial class HcnNetworkManager : IDisposable
         string? gatewayAddress = null)
     {
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        var ordered = new List<string>(s_rfc1918AndLinkLocalPrefixes.Length + 6);
+        string[] privatePrefixes = NetworkProfilePolicyValidator.PrivateAndLinkLocalPrefixStrings;
+        var ordered = new List<string>(privatePrefixes.Length + 6);
 
-        foreach (string prefix in s_rfc1918AndLinkLocalPrefixes)
+        foreach (string prefix in privatePrefixes)
         {
             if (seen.Add(prefix))
             {
@@ -2284,7 +1903,7 @@ public sealed partial class HcnNetworkManager : IDisposable
             }
         }
 
-        IReadOnlyCollection<string> hostAddresses = hostIpv4AddressesOverride ?? DetectHostIpv4Addresses();
+        IReadOnlyCollection<string> hostAddresses = hostIpv4AddressesOverride ?? HostNetworkTopologyDiscovery.DetectHostIpv4Addresses();
         foreach (string rawAddress in hostAddresses)
         {
             if (string.IsNullOrWhiteSpace(rawAddress))
@@ -2300,7 +1919,7 @@ public sealed partial class HcnNetworkManager : IDisposable
         }
 
         IReadOnlyCollection<string> onLinkSubnets = hostOnLinkIpv4SubnetsOverride
-            ?? (hostIpv4AddressesOverride is null ? DetectHostOnLinkIpv4Subnets() : []);
+            ?? (hostIpv4AddressesOverride is null ? HostNetworkTopologyDiscovery.DetectHostOnLinkIpv4Subnets() : []);
         foreach (string rawSubnet in onLinkSubnets)
         {
             if (string.IsNullOrWhiteSpace(rawSubnet))
@@ -2309,10 +1928,10 @@ public sealed partial class HcnNetworkManager : IDisposable
             }
 
             string normalized = NormalizeAddressPrefix(rawSubnet);
-            if (!WfpIsolationManager.TryParseIpv4Cidr(normalized, out WfpIsolationManager.Ipv4Cidr parsedSubnet)
-                || WfpIsolationManager.IsIpv4CidrCoveredByPrivateOrLinkLocal(parsedSubnet.Address, parsedSubnet.PrefixLength)
-                || WfpIsolationManager.IsIpv4CidrInRfc2544BenchmarkRange(parsedSubnet.Address, parsedSubnet.PrefixLength)
-                || WfpIsolationManager.DoesIpv4CidrOverlapSandboxOrGateway(normalized, sandboxSubnetCidr, gatewayAddress))
+            if (!NetworkProfilePolicyValidator.TryParseIpv4Cidr(normalized, out Ipv4Cidr parsedSubnet)
+                || NetworkProfilePolicyValidator.IsIpv4CidrCoveredByPrivateOrLinkLocal(parsedSubnet.Address, parsedSubnet.PrefixLength)
+                || NetworkProfilePolicyValidator.IsIpv4CidrInRfc2544BenchmarkRange(parsedSubnet.Address, parsedSubnet.PrefixLength)
+                || NetworkProfilePolicyValidator.DoesIpv4CidrOverlapSandboxOrGateway(normalized, sandboxSubnetCidr, gatewayAddress))
             {
                 continue;
             }
@@ -2340,7 +1959,7 @@ public sealed partial class HcnNetworkManager : IDisposable
             }
         }
 
-        IReadOnlyCollection<string> hostAddresses = hostIpv6AddressesOverride ?? DetectHostIpv6Addresses();
+        IReadOnlyCollection<string> hostAddresses = hostIpv6AddressesOverride ?? HostNetworkTopologyDiscovery.DetectHostIpv6Addresses();
         foreach (string rawAddress in hostAddresses)
         {
             if (string.IsNullOrWhiteSpace(rawAddress))
@@ -2533,15 +2152,4 @@ public sealed partial class HcnNetworkManager : IDisposable
         bool IsPerSandboxNetwork,
         NetworkProfileConfig? NetworkConfig = null,
         Guid? VSwitchId = null);
-
-    private static partial class NativeHcnStats
-    {
-        [LibraryImport("computenetwork.dll", StringMarshalling = StringMarshalling.Utf16)]
-        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        internal static partial int HcnQueryEndpointStats(
-            SafeHcnEndpointHandle endpoint,
-            string query,
-            out nint stats,
-            out nint errorRecord);
-    }
 }

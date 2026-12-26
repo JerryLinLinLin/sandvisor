@@ -69,7 +69,7 @@ public static partial class Program
                     $"Sandvisor tray host unexpectedly inherited package identity '{unexpectedPackageFullName}'. Re-enable the Windows 11 context menu in Settings to refresh ExternalLocation isolation.");
             }
 
-            string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
+            string currentUserSid = ProcessTokenHelper.GetCurrentUserSid();
             string pipeName = SingleInstanceActivationServer.BuildPerUserPipeName(currentUserSid);
 
             using var singleInstanceMutex = new Mutex(

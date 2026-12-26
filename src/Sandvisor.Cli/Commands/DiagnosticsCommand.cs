@@ -251,7 +251,7 @@ internal static class DiagnosticsCommand
             return Path.Combine(fallbackDir, defaultFileName);
         }
 
-        string fullPath = PipeSecurityHelper.ValidateCallerHostPathSyntax(normalizedRequestedPath);
+        string fullPath = SafeHostFileAccess.ValidateCallerHostPathSyntax(normalizedRequestedPath);
         bool lacksZipExtension = !string.Equals(
             Path.GetExtension(fullPath),
             ".zip",

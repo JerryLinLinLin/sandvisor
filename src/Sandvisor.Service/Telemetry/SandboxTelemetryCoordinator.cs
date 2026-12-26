@@ -2735,7 +2735,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     if (writeAsCaller)
                     {
                         GuestControlClient.EnsureHostFreeSpaceReserve(outputZipPath, MinHostFreeDiskReserveBytes);
-                        await using FileStream destinationStream = PipeSecurityHelper.OpenFileStreamAsCaller(
+                        await using FileStream destinationStream = SafeHostFileAccess.OpenFileStreamAsCaller(
                             caller,
                             outputZipPath,
                             FileMode.Create,
@@ -2894,7 +2894,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             FileStream destinationStream;
             try
             {
-                destinationStream = PipeSecurityHelper.OpenFileStreamAsCaller(
+                destinationStream = SafeHostFileAccess.OpenFileStreamAsCaller(
                     caller,
                     outputPath,
                     FileMode.Create,
@@ -3898,14 +3898,14 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             return (Path.Combine(callerDir, defaultFileName), WriteAsCaller: true);
         }
 
-        string fullPath = PipeSecurityHelper.ValidateCallerHostPathSyntax(cleaned);
+        string fullPath = SafeHostFileAccess.ValidateCallerHostPathSyntax(cleaned);
         bool endsWithSeparator = cleaned.EndsWith(Path.DirectorySeparatorChar)
             || cleaned.EndsWith(Path.AltDirectorySeparatorChar);
         bool lacksZipExtension = !string.Equals(
             Path.GetExtension(fullPath),
             ".zip",
             StringComparison.OrdinalIgnoreCase);
-        bool isExistingDirectory = PipeSecurityHelper.RunAsCaller(caller, () => Directory.Exists(fullPath));
+        bool isExistingDirectory = ProcessTokenHelper.RunAsCaller(caller, () => Directory.Exists(fullPath));
 
         string resolvedPath = isExistingDirectory || endsWithSeparator || lacksZipExtension
             ? Path.Combine(fullPath, defaultFileName)
@@ -3949,14 +3949,14 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             return (Path.Combine(callerDir, defaultFileName), WriteAsCaller: true);
         }
 
-        string fullPath = PipeSecurityHelper.ValidateCallerHostPathSyntax(cleaned);
+        string fullPath = SafeHostFileAccess.ValidateCallerHostPathSyntax(cleaned);
         bool endsWithSeparator = cleaned.EndsWith(Path.DirectorySeparatorChar)
             || cleaned.EndsWith(Path.AltDirectorySeparatorChar);
         bool lacksDumpExtension = !string.Equals(
             Path.GetExtension(fullPath),
             ".dmp",
             StringComparison.OrdinalIgnoreCase);
-        bool isExistingDirectory = PipeSecurityHelper.RunAsCaller(caller, () => Directory.Exists(fullPath));
+        bool isExistingDirectory = ProcessTokenHelper.RunAsCaller(caller, () => Directory.Exists(fullPath));
 
         string resolvedPath = isExistingDirectory || endsWithSeparator || lacksDumpExtension
             ? Path.Combine(fullPath, defaultFileName)
@@ -3969,7 +3969,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
     {
         try
         {
-            PipeSecurityHelper.RunAsCaller(caller, () =>
+            ProcessTokenHelper.RunAsCaller(caller, () =>
             {
                 if (File.Exists(filePath))
                 {

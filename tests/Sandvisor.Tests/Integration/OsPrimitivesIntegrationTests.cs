@@ -57,7 +57,7 @@ public sealed class OsPrimitivesIntegrationTests
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         string pipeName = $"Sandvisor.TestPipe.{Guid.NewGuid():N}";
-        string currentUserSidString = PipeSecurityHelper.GetCurrentUserSid();
+        string currentUserSidString = ProcessTokenHelper.GetCurrentUserSid();
         var currentUserSid = new SecurityIdentifier(currentUserSidString);
         var unauthorizedSid = new SecurityIdentifier(WellKnownSidType.AnonymousSid, null);
 
@@ -283,7 +283,7 @@ public sealed class OsPrimitivesIntegrationTests
     public async Task ForegroundWindowHelperResolvesNamedPipeServerPidAndValidatesBoundaries()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string currentUserSid = PipeSecurityHelper.GetCurrentUserSid();
+        string currentUserSid = ProcessTokenHelper.GetCurrentUserSid();
         string pipeName = $"SandvisorForegroundPipe_{Guid.NewGuid():N}";
 
         await using NamedPipeServerStream server = PipeSecurityHelper.CreateAuthenticatedServerPipe(

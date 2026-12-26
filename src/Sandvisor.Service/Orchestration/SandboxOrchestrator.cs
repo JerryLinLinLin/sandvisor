@@ -1307,7 +1307,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"));
         }
 
-        if (!SandvisorConfigStore.TryValidateSettings(
+        if (!SandvisorStateNormalizer.TryValidateSettings(
                 settings,
                 out SandvisorGlobalSettings sanitizedSettings,
                 out string? validationError))
@@ -1571,7 +1571,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             {
                 if (writeAsCaller)
                 {
-                    await using FileStream destinationStream = PipeSecurityHelper.OpenFileStreamAsCaller(
+                    await using FileStream destinationStream = SafeHostFileAccess.OpenFileStreamAsCaller(
                         caller,
                         outputZipPath,
                         FileMode.Create,
@@ -2102,14 +2102,14 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             return (Path.Combine(callerDir, defaultFileName), WriteAsCaller: true);
         }
 
-        string fullPath = PipeSecurityHelper.ValidateCallerHostPathSyntax(cleaned);
+        string fullPath = SafeHostFileAccess.ValidateCallerHostPathSyntax(cleaned);
         bool endsWithSeparator = cleaned.EndsWith(Path.DirectorySeparatorChar)
             || cleaned.EndsWith(Path.AltDirectorySeparatorChar);
         bool lacksZipExtension = !string.Equals(
             Path.GetExtension(fullPath),
             ".zip",
             StringComparison.OrdinalIgnoreCase);
-        bool isExistingDirectory = PipeSecurityHelper.RunAsCaller(caller, () => Directory.Exists(fullPath));
+        bool isExistingDirectory = ProcessTokenHelper.RunAsCaller(caller, () => Directory.Exists(fullPath));
 
         string resolvedPath = isExistingDirectory || endsWithSeparator || lacksZipExtension
             ? Path.Combine(fullPath, defaultFileName)

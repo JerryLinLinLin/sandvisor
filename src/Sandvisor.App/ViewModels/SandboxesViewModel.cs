@@ -1485,7 +1485,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         string validatedPath;
         try
         {
-            validatedPath = PipeSecurityHelper.ValidateCallerHostPathSyntax(trimmed);
+            validatedPath = SafeHostFileAccess.ValidateCallerHostPathSyntax(trimmed);
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
         {
@@ -1777,7 +1777,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         string? validatedHostPath = null;
         try
         {
-            validatedHostPath = PipeSecurityHelper.ValidateCallerHostPathSyntax(hostPath);
+            validatedHostPath = SafeHostFileAccess.ValidateCallerHostPathSyntax(hostPath);
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
         {
