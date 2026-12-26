@@ -47,6 +47,11 @@ on:
         required: false
         type: boolean
         default: false
+      skip_if_ongoing_submission:
+        description: 'Skip with a warning instead of failing when Partner Center already has an active submission in certification'
+        required: false
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -78,6 +83,7 @@ jobs:
           EXPECTED_SHA256_INPUT: ${{ inputs.expected_sha256 }}
           DRY_RUN_INPUT: ${{ inputs.dry_run }}
           PUBLISH_EXISTING_DRAFT_INPUT: ${{ inputs.publish_existing_draft }}
+          SKIP_IF_ONGOING_SUBMISSION_INPUT: ${{ inputs.skip_if_ongoing_submission }}
           R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
           MS_STORE_PRODUCT_ID: ${{ vars.MS_STORE_PRODUCT_ID }}
           MS_STORE_TENANT_ID: ${{ secrets.MS_STORE_TENANT_ID }}
@@ -165,6 +171,7 @@ jobs:
 
           $dryRun = if (($env:DRY_RUN_INPUT ?? '').Trim().Equals('true', [System.StringComparison]::OrdinalIgnoreCase)) { 'true' } else { 'false' }
           $publishExistingDraft = if ($env:EVENT_NAME -eq 'workflow_dispatch' -and ($env:PUBLISH_EXISTING_DRAFT_INPUT ?? '').Trim().Equals('true', [System.StringComparison]::OrdinalIgnoreCase)) { 'true' } else { 'false' }
+          $skipIfOngoingSubmission = if (($env:SKIP_IF_ONGOING_SUBMISSION_INPUT ?? '').Trim().Equals('true', [System.StringComparison]::OrdinalIgnoreCase)) { 'true' } else { 'false' }
 
           @(
             'should_publish=true'
@@ -175,9 +182,10 @@ jobs:
             "expected_sha256=$expectedSha256"
             "dry_run=$dryRun"
             "publish_existing_draft=$publishExistingDraft"
+            "skip_if_ongoing_submission=$skipIfOngoingSubmission"
           ) | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-          Write-Host "Validated Microsoft Store publish inputs: tag=$tag, package_url=$packageUrl, dry_run=$dryRun, publish_existing_draft=$publishExistingDraft"
+          Write-Host "Validated Microsoft Store publish inputs: tag=$tag, package_url=$packageUrl, dry_run=$dryRun, publish_existing_draft=$publishExistingDraft, skip_if_ongoing_submission=$skipIfOngoingSubmission"
 
       - name: Verify Published GitHub Release and Direct 200 OK R2 Installer
         id: verify-installer
@@ -466,6 +474,7 @@ jobs:
           TARGET_PACKAGE_URL: ${{ steps.validate.outputs.package_url }}
           DRY_RUN: ${{ steps.validate.outputs.dry_run }}
           PUBLISH_EXISTING_DRAFT: ${{ steps.validate.outputs.publish_existing_draft }}
+          SKIP_IF_ONGOING_SUBMISSION: ${{ steps.validate.outputs.skip_if_ongoing_submission }}
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
@@ -474,6 +483,7 @@ jobs:
           $productId = $env:MS_STORE_PRODUCT_ID.Trim()
           $dryRun = $env:DRY_RUN -eq 'true'
           $publishExistingDraft = $env:PUBLISH_EXISTING_DRAFT -eq 'true'
+          $skipIfOngoingSubmission = $env:SKIP_IF_ONGOING_SUBMISSION -eq 'true'
           $oidcPath = $env:MSSTORE_CLIENT_ASSERTION_FILE
           $ciOpts = [System.Text.Json.Nodes.JsonNodeOptions]@{ PropertyNameCaseInsensitive = $true }
           $stderrFile = Join-Path $env:RUNNER_TEMP 'msstore-stderr.txt'
@@ -582,9 +592,19 @@ jobs:
           Write-Host "Partner Center status: IsReady=$isReady, OngoingSubmissionId='$ongoingId', FatalErrors=$($fatalErrors.Count)"
 
           if (-not [string]::IsNullOrEmpty($ongoingId)) {
-            $msg = "An active Microsoft Store submission ('$ongoingId') is already in progress. Wait for certification to complete, then re-run 'Publish Release to Microsoft Store' via workflow_dispatch for tag '$($env:TAG)'."
+            $msg = "An active Microsoft Store submission ('$ongoingId') is already in progress. Wait for certification to complete, then re-run 'Publish Release to Microsoft Store' via workflow_dispatch for tag '$($env:TAG)' (for example: gh workflow run publish-microsoft-store.yml --ref main -f tag=$($env:TAG))."
             if ($dryRun) {
-              Write-Host "::warning::$msg"
+              Write-Host "::warning title=Microsoft Store Submission In Progress::$msg"
+            }
+            elseif ($skipIfOngoingSubmission) {
+              Write-Host "::warning title=Microsoft Store Submission Skipped (Certification In Progress)::$msg"
+              @(
+                'action=skip_ongoing_submission'
+                'current_package_url='
+                'payload_path='
+                "ongoing_submission_id=$ongoingId"
+              ) | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+              exit 0
             }
             else {
               Write-Host "::error::$msg"
@@ -615,7 +635,19 @@ jobs:
               $respData = Get-JsonProp $statusNode 'ResponseData'
               $ongoingId = (Get-JsonString $respData 'OngoingSubmissionId').Trim()
               if (-not [string]::IsNullOrEmpty($ongoingId)) {
-                Write-Host "::error::An active Microsoft Store submission ('$ongoingId') started while waiting for draft readiness."
+                $msg = "An active Microsoft Store submission ('$ongoingId') started while waiting for draft readiness. Wait for certification to complete, then re-run 'Publish Release to Microsoft Store' via workflow_dispatch for tag '$($env:TAG)' (for example: gh workflow run publish-microsoft-store.yml --ref main -f tag=$($env:TAG))."
+                if ($skipIfOngoingSubmission) {
+                  Write-Host "::warning title=Microsoft Store Submission Skipped (Certification In Progress)::$msg"
+                  @(
+                    'action=skip_ongoing_submission'
+                    'current_package_url='
+                    'payload_path='
+                    "ongoing_submission_id=$ongoingId"
+                  ) | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+                  exit 0
+                }
+
+                Write-Host "::error::$msg"
                 exit 1
               }
 
@@ -758,6 +790,7 @@ jobs:
             "action=$action"
             "current_package_url=$currentPackageUrl"
             "payload_path=$payloadPath"
+            "ongoing_submission_id=$ongoingId"
           ) | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Update Draft Package and Publish Submission
@@ -966,6 +999,7 @@ jobs:
           INSTALLER_SHA256: ${{ steps.verify-installer.outputs.installer_sha256 }}
           INSTALLER_SIZE: ${{ steps.verify-installer.outputs.installer_size }}
           SUBMISSION_ID: ${{ steps.publish.outputs.submission_id }}
+          ONGOING_SUBMISSION_ID: ${{ steps.prepare.outputs.ongoing_submission_id }}
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
@@ -974,12 +1008,22 @@ jobs:
           $summary.Add(('### Microsoft Store Submission (`{0}`)' -f $env:TAG))
           $summary.Add('')
           $summary.Add(('- **Action**: `{0}`' -f $env:ACTION))
-          $summary.Add(('- **Previous Package URL**: `{0}`' -f $env:CURRENT_PACKAGE_URL))
+          if (-not [string]::IsNullOrWhiteSpace($env:CURRENT_PACKAGE_URL)) {
+            $summary.Add(('- **Previous Package URL**: `{0}`' -f $env:CURRENT_PACKAGE_URL))
+          }
           $summary.Add(('- **Target Package URL**: `{0}`' -f $env:TARGET_PACKAGE_URL))
           $summary.Add(('- **Verified Size**: `{0}` bytes' -f $env:INSTALLER_SIZE))
           $summary.Add(('- **Verified SHA-256**: `{0}`' -f $env:INSTALLER_SHA256))
+          if (-not [string]::IsNullOrWhiteSpace($env:ONGOING_SUBMISSION_ID)) {
+            $summary.Add(('- **Blocking Ongoing Submission ID**: `{0}`' -f $env:ONGOING_SUBMISSION_ID))
+          }
           if (-not [string]::IsNullOrWhiteSpace($env:SUBMISSION_ID)) {
             $summary.Add(('- **Submission ID**: `{0}`' -f $env:SUBMISSION_ID))
+          }
+          if ($env:ACTION -eq 'skip_ongoing_submission') {
+            $summary.Add('')
+            $summary.Add('> [!WARNING]')
+            $summary.Add(('> Skipped Microsoft Store submission because Partner Center submission `{0}` is still in certification. Once it completes, submit `{1}` manually via `Publish Release to Microsoft Store` (`gh workflow run publish-microsoft-store.yml --ref main -f tag={1}`).' -f $env:ONGOING_SUBMISSION_ID, $env:TAG))
           }
 
           $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
