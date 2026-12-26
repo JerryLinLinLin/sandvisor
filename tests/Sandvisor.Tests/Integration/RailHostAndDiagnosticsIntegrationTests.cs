@@ -9,6 +9,7 @@ using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Avalonia.Headless.XUnit;
 using Microsoft.Extensions.Logging;
 using MSTSCLib;
 using Sandvisor.App.Interop;
@@ -3111,7 +3112,7 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         Assert.Equal(RailWorkerCommandKinds.Disconnect, receivedDisconnect?.Kind);
     }
 
-    [Fact]
+    [AvaloniaFact]
     public void SandboxBorderManagerIgnoresFirstLogonHelperConsolesWithoutBlockingUserApps()
     {
         // Guest-controlled titles can NEVER bypass isolation borders (F-02): logon helper consoles
