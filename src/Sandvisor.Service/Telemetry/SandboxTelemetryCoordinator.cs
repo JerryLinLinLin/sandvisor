@@ -392,14 +392,14 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     {
                         _ = slot.Database.MarkRunningProcessesExited();
                     }
-                    catch (SqliteException ex)
+                    catch (SqliteException ex) when (SqliteDatabaseSupport.IsCorruptionError(ex))
                     {
                         string dbPath = slot.Database.DbPath;
                         string? knownOwnerSid = slot.Database.OwnerSid;
                         slot.Database.Dispose();
                         slot.Database = null;
 
-                        string quarantinedPath = SandboxTelemetryDatabase.QuarantineDatabaseFiles(dbPath);
+                        string quarantinedPath = SqliteDatabaseSupport.QuarantineDatabaseFiles(dbPath);
                         RecordTelemetryDatabaseQuarantined(trimmedId, trimmedId, dbPath, quarantinedPath, ex, knownOwnerSid);
                     }
 
@@ -3236,7 +3236,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
                 return true;
             }
-            catch (SqliteException ex)
+            catch (SqliteException ex) when (SqliteDatabaseSupport.IsCorruptionError(ex))
             {
                 bool shouldRetryLoop = false;
                 SandboxTelemetryDatabase? recoveredDb = null;
@@ -3271,7 +3271,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                             }
                             else
                             {
-                                string quarantinedPath = SandboxTelemetryDatabase.QuarantineDatabaseFiles(dbPath);
+                                string quarantinedPath = SqliteDatabaseSupport.QuarantineDatabaseFiles(dbPath);
                                 RecordTelemetryDatabaseQuarantined(trimmedId, fallbackName ?? trimmedId, dbPath, quarantinedPath, ex, knownOwnerSid);
 
                                 recoveredDb = new SandboxTelemetryDatabase(trimmedId, fallbackName ?? trimmedId, dbPath, _logger);
@@ -3329,9 +3329,9 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         {
             return new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath, _logger);
         }
-        catch (SqliteException ex)
+        catch (SqliteException ex) when (SqliteDatabaseSupport.IsCorruptionError(ex))
         {
-            string quarantinedPath = SandboxTelemetryDatabase.QuarantineDatabaseFiles(dbPath);
+            string quarantinedPath = SqliteDatabaseSupport.QuarantineDatabaseFiles(dbPath);
             RecordTelemetryDatabaseQuarantined(sandboxId, sandboxName, dbPath, quarantinedPath, ex, ownerSid);
             return new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath, _logger);
         }

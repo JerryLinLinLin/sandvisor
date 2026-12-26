@@ -124,7 +124,7 @@ public sealed class ActivityPersistenceIntegrationTests : IAsyncDisposable
     [Fact]
     public void ActivityLogDatabaseDowngradeFutureSchemaVersionPreservesMainAndWalFilesByteForByte()
     {
-        ActivityLogDatabase.EnsureSqliteInitialized();
+        SqliteDatabaseSupport.EnsureSqliteInitialized();
 
         // Case 1: Checkpointed future-version DB (PRAGMA user_version = 99 in main .db header)
         string checkpointedDir = Path.Combine(_tempRoot, "future-checkpointed");
@@ -207,7 +207,7 @@ public sealed class ActivityPersistenceIntegrationTests : IAsyncDisposable
             }
 
             // Probe while WAL holds uncheckpointed page 1 with user_version = 99.
-            Assert.True(ActivityLogDatabase.TryProbeFutureSchemaVersion(walOnlyPath, out int walDetected));
+            Assert.True(SqliteDatabaseSupport.TryProbeFutureSchemaVersion(walOnlyPath, ActivityLogDatabase.CurrentSchemaVersion, out int walDetected));
             Assert.Equal(99, walDetected);
 
             using (SqliteCommand endCmd = readerConn.CreateCommand())

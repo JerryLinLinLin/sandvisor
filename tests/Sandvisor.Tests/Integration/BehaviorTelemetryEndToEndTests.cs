@@ -1068,7 +1068,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
 
         try
         {
-            SandboxTelemetryDatabase.EnsureSqliteInitialized();
+            SqliteDatabaseSupport.EnsureSqliteInitialized();
 
             // 1. Seed a genuine legacy v1 SQLite database (processes table without instance_key column).
             DateTimeOffset rootStarted = new(2026, 1, 15, 10, 0, 0, TimeSpan.Zero);
@@ -3183,7 +3183,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
 
         try
         {
-            SandboxTelemetryDatabase.EnsureSqliteInitialized();
+            SqliteDatabaseSupport.EnsureSqliteInitialized();
             DateTimeOffset seededTime = new(2026, 9, 1, 14, 30, 0, TimeSpan.Zero);
             string seededIso = seededTime.ToString("O", CultureInfo.InvariantCulture);
 

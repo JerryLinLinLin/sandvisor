@@ -3053,6 +3053,7 @@ public sealed partial class WfpIsolationManager : IDisposable
         private const string FwpuclntDll = "fwpuclnt.dll";
 
         [LibraryImport(FwpuclntDll, EntryPoint = "FwpmEngineOpen0")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static unsafe partial uint FwpmEngineOpen0(
             char* serverName,
             uint authnService,
@@ -3061,15 +3062,18 @@ public sealed partial class WfpIsolationManager : IDisposable
             out nint engineHandle);
 
         [LibraryImport(FwpuclntDll, EntryPoint = "FwpmEngineClose0")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial uint FwpmEngineClose0(nint engineHandle);
 
         [LibraryImport(FwpuclntDll, EntryPoint = "FwpmEngineSetOption0")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static unsafe partial uint FwpmEngineSetOption0(
             nint engineHandle,
             uint option,
             FwpValue0* newValue);
 
         [LibraryImport(FwpuclntDll, EntryPoint = "FwpmNetEventSubscribe4")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static unsafe partial uint FwpmNetEventSubscribe4(
             nint engineHandle,
             FwpmNetEventSubscription0* subscription,
@@ -3078,33 +3082,40 @@ public sealed partial class WfpIsolationManager : IDisposable
             out nint eventsHandle);
 
         [LibraryImport(FwpuclntDll, EntryPoint = "FwpmNetEventUnsubscribe0")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial uint FwpmNetEventUnsubscribe0(
             nint engineHandle,
             nint eventsHandle);
 
         [LibraryImport(FwpuclntDll, EntryPoint = "FwpmSubLayerAdd0")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static unsafe partial uint FwpmSubLayerAdd0(
             nint engineHandle,
             FwpmSubLayer0* subLayer,
             nint securityDescriptor);
 
         [LibraryImport(FwpuclntDll, EntryPoint = "FwpmSubLayerDeleteByKey0")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static unsafe partial uint FwpmSubLayerDeleteByKey0(
             nint engineHandle,
             Guid* key);
 
         [LibraryImport(FwpuclntDll, EntryPoint = "FwpmTransactionBegin0")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial uint FwpmTransactionBegin0(
             nint engineHandle,
             uint flags);
 
         [LibraryImport(FwpuclntDll, EntryPoint = "FwpmTransactionCommit0")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial uint FwpmTransactionCommit0(nint engineHandle);
 
         [LibraryImport(FwpuclntDll, EntryPoint = "FwpmTransactionAbort0")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial uint FwpmTransactionAbort0(nint engineHandle);
 
         [LibraryImport(FwpuclntDll, EntryPoint = "FwpmFilterAdd0")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static unsafe partial uint FwpmFilterAdd0(
             nint engineHandle,
             FwpmFilter0* filter,
@@ -3112,23 +3123,27 @@ public sealed partial class WfpIsolationManager : IDisposable
             out ulong filterId);
 
         [LibraryImport(FwpuclntDll, EntryPoint = "FwpmFilterDeleteById0")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial uint FwpmFilterDeleteById0(
             nint engineHandle,
             ulong filterId);
 
         [LibraryImport(FwpuclntDll, EntryPoint = "FwpmFilterGetById0")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static unsafe partial uint FwpmFilterGetById0(
             nint engineHandle,
             ulong filterId,
             out nint filter);
 
         [LibraryImport(FwpuclntDll, EntryPoint = "FwpmFilterCreateEnumHandle0")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial uint FwpmFilterCreateEnumHandle0(
             nint engineHandle,
             nint enumTemplate,
             out nint enumHandle);
 
         [LibraryImport(FwpuclntDll, EntryPoint = "FwpmFilterEnum0")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial uint FwpmFilterEnum0(
             nint engineHandle,
             nint enumHandle,
@@ -3137,11 +3152,13 @@ public sealed partial class WfpIsolationManager : IDisposable
             out uint numEntriesReturned);
 
         [LibraryImport(FwpuclntDll, EntryPoint = "FwpmFilterDestroyEnumHandle0")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial uint FwpmFilterDestroyEnumHandle0(
             nint engineHandle,
             nint enumHandle);
 
         [LibraryImport(FwpuclntDll, EntryPoint = "FwpmFreeMemory0")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static unsafe partial void FwpmFreeMemory0(nint* memory);
     }
 }

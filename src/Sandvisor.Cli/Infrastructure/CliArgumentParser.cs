@@ -121,7 +121,7 @@ internal static class CliArgumentParser
         "--host", "--guest", "--address", "--protocol", "--ports",
         "--tab", "--page", "--page-size", "--logic", "--sort", "--after-seq",
         "--path", "--output", "-o", "--pid", "--base-image", "--iso", "--index",
-        "--actions", "--after", "--limit", "--category", "--severity",
+        "--actions", "--after", "--before", "--before-ts", "--limit", "--category", "--severity", "--min-severity",
         "--channel", "--ref", "--scope", "--project-dir", "--agent", "--dir",
         "--lifecycle",
         "--shell", "-s", "--workdir", "-w", "--env", "-e",
@@ -133,6 +133,29 @@ internal static class CliArgumentParser
         "--format", "--quality", "--exe", "--file",
         "--window-title", "--automation-id", "--lease-ttl",
     };
+
+    internal static bool IsValueExpectingCommandOption(string token) =>
+        s_valueExpectingCommandOptions.Contains(token);
+
+    internal static HashSet<string> BuildValueExpectingOptionSet(ReadOnlySpan<CliOptionSpec> specs)
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < specs.Length; i++)
+        {
+            if (!specs[i].ExpectsValue)
+            {
+                continue;
+            }
+
+            set.Add("--" + specs[i].LongName);
+            if (!string.IsNullOrWhiteSpace(specs[i].ShortName))
+            {
+                set.Add("-" + specs[i].ShortName);
+            }
+        }
+
+        return set;
+    }
 
     public static (CliGlobalOptions Globals, string[] RemainingArgs) ExtractGlobalOptions(
         string[] args,

@@ -1337,3 +1337,67 @@ internal static partial class KernelTelemetryLog
         Message = "Optional ETW provider '{ProviderId}' unavailable or skipped (Win32 status {Status}).")]
     internal static partial void EtwOptionalProviderSkipped(ILogger logger, Guid providerId, uint status);
 }
+
+public sealed partial class KernelTelemetryCollector
+{
+    internal (string? ProcessName, ulong ProcessStartKey) TryGetHookProcessContext(int processId)
+    {
+        if (processId <= 0 || Volatile.Read(ref _disposed) != 0)
+        {
+            return (null, 0ul);
+        }
+
+        string? processName = ResolveProcessName(processId);
+        ulong startKey = 0ul;
+        lock (_stateLock)
+        {
+            _ = _activeStartKeyByPid.TryGetValue(processId, out startKey);
+        }
+
+        return (processName, startKey);
+    }
+
+    internal void RecordHookCapturedFileEvent(
+        string action,
+        string path,
+        int processId,
+        long sizeBytes,
+        string? sha256,
+        DateTimeOffset timestampUtc)
+    {
+        if (!IsTelemetryEnabled
+            || Volatile.Read(ref _disposed) != 0
+            || processId <= 0
+            || IsExcludedProcessId(processId)
+            || string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+
+        string? processName = ResolveProcessName(processId);
+        int pending;
+        lock (_stateLock)
+        {
+            long seq = ++_sequence;
+            EnqueueBounded(
+                _fileEvents,
+                new TelemetryFileEvent(
+                    Sequence: seq,
+                    TimestampUtc: timestampUtc,
+                    Action: action,
+                    Path: path,
+                    ProcessName: processName,
+                    ProcessId: processId,
+                    SizeBytes: Math.Max(0L, sizeBytes),
+                    Sha256: string.IsNullOrWhiteSpace(sha256) ? null : sha256,
+                    CanExtract: true,
+                    Source: TelemetrySource.UserApiHook));
+            pending = Interlocked.Increment(ref _pendingStreamEventsCount);
+        }
+
+        if (pending >= StreamFlushBatchSizeThreshold)
+        {
+            SignalBulkStreamWakeup();
+        }
+    }
+}

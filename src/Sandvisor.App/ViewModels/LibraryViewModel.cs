@@ -1917,18 +1917,30 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         BuildProgressPercent = Math.Clamp(progress.PercentComplete, 0, 100);
 
         List<(string? Key, IReadOnlyList<string>? Args, string Fallback, bool Completed)> desired = [];
+        HashSet<string> completedKeys = new(StringComparer.OrdinalIgnoreCase);
+
         if (progress.CompletedSteps is { Count: > 0 })
         {
             for (int i = 0; i < progress.CompletedSteps.Count; i++)
             {
                 BuildStepProgress step = progress.CompletedSteps[i];
+                if (!string.IsNullOrWhiteSpace(step.StepKey))
+                {
+                    completedKeys.Add(step.StepKey);
+                }
+
                 desired.Add((step.StepKey, step.Args, step.Label, true));
             }
         }
 
         if (!progress.IsCompleted && (!string.IsNullOrWhiteSpace(progress.StageKey) || !string.IsNullOrWhiteSpace(progress.Stage)))
         {
-            desired.Add((progress.StageKey, progress.StageArgs, progress.Stage, false));
+            bool alreadyCompleted = !string.IsNullOrWhiteSpace(progress.StageKey)
+                && completedKeys.Contains(progress.StageKey);
+            if (!alreadyCompleted)
+            {
+                desired.Add((progress.StageKey, progress.StageArgs, progress.Stage, false));
+            }
         }
 
         while (BuildSteps.Count > desired.Count)

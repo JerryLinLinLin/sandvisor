@@ -1013,19 +1013,11 @@ public sealed class GuestControlServer : IAsyncDisposable
                 }
 
                 string incomingCommand = request.Command?.Trim() ?? string.Empty;
-                bool requiresAuthenticatedSession =
-                    incomingCommand.Equals(GuestControlCommands.ExecCommandStream, StringComparison.OrdinalIgnoreCase)
-                    || incomingCommand.Equals(GuestControlCommands.TelemetryStream, StringComparison.OrdinalIgnoreCase)
-                    || incomingCommand.Equals(GuestControlCommands.ExecJobControl, StringComparison.OrdinalIgnoreCase)
-                    || incomingCommand.Equals(GuestControlCommands.InspectPath, StringComparison.OrdinalIgnoreCase)
-                    || incomingCommand.Equals(GuestControlCommands.EnsureWinGetReady, StringComparison.OrdinalIgnoreCase)
-                    || incomingCommand.Equals(GuestControlCommands.RunWinGetPackageOp, StringComparison.OrdinalIgnoreCase)
-                    || incomingCommand.Equals(GuestControlCommands.ScanInstalledSoftware, StringComparison.OrdinalIgnoreCase)
-                    || incomingCommand.Equals(GuestControlCommands.GuiCommand, StringComparison.OrdinalIgnoreCase)
-                    || incomingCommand.Equals(GuestControlCommands.PrepareForSaveState, StringComparison.OrdinalIgnoreCase)
-                    || incomingCommand.Equals(GuestControlCommands.DeployHookBinaries, StringComparison.OrdinalIgnoreCase);
+                bool allowedBeforeBootstrap =
+                    incomingCommand.Equals(GuestControlCommands.Ping, StringComparison.OrdinalIgnoreCase)
+                    || incomingCommand.Equals(GuestControlCommands.BootstrapSessionKey, StringComparison.OrdinalIgnoreCase);
 
-                if (requiresAuthenticatedSession
+                if (!allowedBeforeBootstrap
                     && !connectionAuthenticated
                     && _sessionKeyStore is { RequireAuthenticatedChannelsForVpnAndRdp: true })
                 {
@@ -1200,7 +1192,7 @@ public sealed class GuestControlServer : IAsyncDisposable
                 string c when c.Equals(GuestControlCommands.PrepareDirectoryCopy, StringComparison.OrdinalIgnoreCase) =>
                     HandlePrepareDirectoryCopy(request),
                 string c when c.Equals(GuestControlCommands.CleanupPartialPath, StringComparison.OrdinalIgnoreCase) =>
-                    await HandleCleanupPartialPathAsync(request, openReceiveStreams).ConfigureAwait(false),
+                    await HandleCleanupPartialPathAsync(request, openReceiveStreams, openHardenedReceiveSessions).ConfigureAwait(false),
                 string c when c.Equals(GuestControlCommands.GetVolumeFreeBytes, StringComparison.OrdinalIgnoreCase) =>
                     HandleGetVolumeFreeBytes(request),
                 string c when c.Equals(GuestControlCommands.ReadFile, StringComparison.OrdinalIgnoreCase) =>
@@ -2233,7 +2225,8 @@ public sealed class GuestControlServer : IAsyncDisposable
 
     private async Task<GuestControlResponse> HandleCleanupPartialPathAsync(
         GuestControlRequest request,
-        Dictionary<string, FileStream>? openReceiveStreams)
+        Dictionary<string, FileStream>? openReceiveStreams,
+        Dictionary<string, SafeGuestWriteFileSession>? openHardenedReceiveSessions)
     {
         if (string.IsNullOrWhiteSpace(request.DestinationPath))
         {
@@ -2286,6 +2279,35 @@ public sealed class GuestControlServer : IAsyncDisposable
                     if (openReceiveStreams.Remove(key, out FileStream? stream))
                     {
                         await stream.DisposeAsync().ConfigureAwait(false);
+                    }
+                }
+            }
+        }
+
+        if (openHardenedReceiveSessions is not null && openHardenedReceiveSessions.Count > 0)
+        {
+            List<string>? hardenedToClose = null;
+            foreach (KeyValuePair<string, SafeGuestWriteFileSession> pair in openHardenedReceiveSessions)
+            {
+                string destPath = pair.Value.FinalDestinationPath;
+                if (string.Equals(pair.Key, targetPath, StringComparison.OrdinalIgnoreCase)
+                    || IsPathWithinDirectory(pair.Key, targetPath)
+                    || string.Equals(destPath, targetPath, StringComparison.OrdinalIgnoreCase)
+                    || IsPathWithinDirectory(destPath, targetPath))
+                {
+                    hardenedToClose ??= [];
+                    hardenedToClose.Add(pair.Key);
+                }
+            }
+
+            if (hardenedToClose is not null)
+            {
+                for (int i = 0; i < hardenedToClose.Count; i++)
+                {
+                    string key = hardenedToClose[i];
+                    if (openHardenedReceiveSessions.Remove(key, out SafeGuestWriteFileSession? session))
+                    {
+                        await session.DisposeAsync().ConfigureAwait(false);
                     }
                 }
             }
@@ -5752,68 +5774,4 @@ internal static partial class GuestControlServerLog
         Level = LogLevel.Information,
         Message = "Applied guest session and background optimization policy hardening.")]
     internal static partial void GuestSessionHardeningApplied(ILogger logger);
-}
-
-public sealed partial class KernelTelemetryCollector
-{
-    internal (string? ProcessName, ulong ProcessStartKey) TryGetHookProcessContext(int processId)
-    {
-        if (processId <= 0 || Volatile.Read(ref _disposed) != 0)
-        {
-            return (null, 0ul);
-        }
-
-        string? processName = ResolveProcessName(processId);
-        ulong startKey = 0ul;
-        lock (_stateLock)
-        {
-            _ = _activeStartKeyByPid.TryGetValue(processId, out startKey);
-        }
-
-        return (processName, startKey);
-    }
-
-    internal void RecordHookCapturedFileEvent(
-        string action,
-        string path,
-        int processId,
-        long sizeBytes,
-        string? sha256,
-        DateTimeOffset timestampUtc)
-    {
-        if (!IsTelemetryEnabled
-            || Volatile.Read(ref _disposed) != 0
-            || processId <= 0
-            || IsExcludedProcessId(processId)
-            || string.IsNullOrWhiteSpace(path))
-        {
-            return;
-        }
-
-        string? processName = ResolveProcessName(processId);
-        int pending;
-        lock (_stateLock)
-        {
-            long seq = ++_sequence;
-            EnqueueBounded(
-                _fileEvents,
-                new TelemetryFileEvent(
-                    Sequence: seq,
-                    TimestampUtc: timestampUtc,
-                    Action: action,
-                    Path: path,
-                    ProcessName: processName,
-                    ProcessId: processId,
-                    SizeBytes: Math.Max(0L, sizeBytes),
-                    Sha256: string.IsNullOrWhiteSpace(sha256) ? null : sha256,
-                    CanExtract: true,
-                    Source: TelemetrySource.UserApiHook));
-            pending = Interlocked.Increment(ref _pendingStreamEventsCount);
-        }
-
-        if (pending >= StreamFlushBatchSizeThreshold)
-        {
-            SignalBulkStreamWakeup();
-        }
-    }
 }

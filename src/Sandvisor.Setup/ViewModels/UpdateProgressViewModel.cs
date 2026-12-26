@@ -31,6 +31,7 @@ internal sealed partial class UpdateProgressViewModel : ObservableObject
         InstalledVersionInfo existing = InstallerEngine.DetectExistingInstallation();
         _targetInstallDir = options.InstallDirOverride
             ?? existing.InstallLocation
+            ?? InstallerEngine.TryGetRegisteredServiceInstallDirectory()
             ?? InstallerEngine.DefaultInstallDirectory;
 
         VersionTransitionText = !string.IsNullOrWhiteSpace(existing.InstalledVersion)

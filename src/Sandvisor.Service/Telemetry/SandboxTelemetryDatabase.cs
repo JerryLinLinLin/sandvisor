@@ -110,8 +110,6 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     private const string MetaKeyOwnerSid = "owner_sid";
 
     private static readonly TimeSpan s_quotaCheckInterval = TimeSpan.FromSeconds(30);
-    private static readonly Lock s_sqliteInitLock = new();
-    private static bool s_sqliteInitialized;
 
     private readonly Lock _syncLock = new();
     private readonly Lock _readLock = new();
@@ -153,7 +151,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(sandboxId);
         ArgumentException.ThrowIfNullOrWhiteSpace(dbPath);
 
-        EnsureSqliteInitialized();
+        SqliteDatabaseSupport.EnsureSqliteInitialized();
 
         SandboxId = sandboxId.Trim();
         DbPath = Path.GetFullPath(dbPath);
@@ -163,7 +161,23 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         string? parentDir = Path.GetDirectoryName(DbPath);
         if (!string.IsNullOrWhiteSpace(parentDir))
         {
+            SqliteDatabaseSupport.EnsurePathsNotReparsePoints(parentDir, DbPath, "Telemetry");
             Directory.CreateDirectory(parentDir);
+            SqliteDatabaseSupport.EnsurePathsNotReparsePoints(parentDir, DbPath, "Telemetry");
+        }
+
+        bool existedBeforeOpen = File.Exists(DbPath);
+        long existingFileLength = existedBeforeOpen ? new FileInfo(DbPath).Length : 0L;
+        if (existedBeforeOpen && existingFileLength > 0)
+        {
+            if (SqliteDatabaseSupport.TryProbeFutureSchemaVersion(DbPath, CurrentSchemaVersionNumber, out int detectedVersion))
+            {
+                string versionText = detectedVersion.ToString(CultureInfo.InvariantCulture);
+                LogUnsupportedSchemaVersion(_logger, SandboxId, DbPath, versionText);
+                throw new SqliteException(
+                    $"Telemetry database '{DbPath}' has unsupported future PRAGMA user_version {detectedVersion} (max supported {CurrentSchemaVersionNumber}).",
+                    SQLitePCL.raw.SQLITE_SCHEMA);
+            }
         }
 
         var writerConnectionBuilder = new SqliteConnectionStringBuilder
@@ -180,6 +194,13 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         SqliteConnection? readConnection = null;
         try
         {
+            bool isBrandNew = !existedBeforeOpen || existingFileLength == 0;
+            if (isBrandNew)
+            {
+                // Must execute BEFORE journal_mode = WAL and BEFORE any table creation so page 1 enables incremental vacuum.
+                ExecuteNonQueryLocked("PRAGMA auto_vacuum = INCREMENTAL;");
+            }
+
             ConfigurePragmasLocked();
             int? priorSchemaVersion = ValidateExistingSchemaVersionLocked();
             EnsureSchemaLocked(priorSchemaVersion);
@@ -317,23 +338,6 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         return sanitized;
     }
 
-    internal static void EnsureSqliteInitialized()
-    {
-        if (Volatile.Read(ref s_sqliteInitialized))
-        {
-            return;
-        }
-
-        lock (s_sqliteInitLock)
-        {
-            if (!s_sqliteInitialized)
-            {
-                SQLitePCL.Batteries_V2.Init();
-                s_sqliteInitialized = true;
-            }
-        }
-    }
-
     internal const int MaxCopiedInBaselineRows = 50_000;
 
     internal static void DeleteDatabaseFiles(string dbPath)
@@ -344,9 +348,9 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         }
 
         string fullPath = Path.GetFullPath(dbPath);
-        TryDeleteFileWithRetry(fullPath);
-        TryDeleteFileWithRetry(fullPath + "-wal");
-        TryDeleteFileWithRetry(fullPath + "-shm");
+        SqliteDatabaseSupport.TryDeleteFileWithRetry(fullPath);
+        SqliteDatabaseSupport.TryDeleteFileWithRetry(fullPath + "-wal");
+        SqliteDatabaseSupport.TryDeleteFileWithRetry(fullPath + "-shm");
 
         string? parentDir = Path.GetDirectoryName(fullPath);
         string dbFileName = Path.GetFileName(fullPath);
@@ -361,7 +365,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 {
                     foreach (string sibling in Directory.EnumerateFiles(parentDir, patterns[p], SearchOption.TopDirectoryOnly))
                     {
-                        TryDeleteFileWithRetry(sibling);
+                        SqliteDatabaseSupport.TryDeleteFileWithRetry(sibling);
                     }
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -369,24 +373,6 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 }
             }
         }
-    }
-
-    internal static string QuarantineDatabaseFiles(string dbPath)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(dbPath);
-
-        string fullPath = Path.GetFullPath(dbPath);
-        string stamp = DateTimeOffset.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
-        string quarantineBase = $"{fullPath}.corrupt-{stamp}";
-        if (File.Exists(quarantineBase))
-        {
-            quarantineBase = $"{quarantineBase}-{Guid.NewGuid().ToString("N")[..8]}";
-        }
-
-        TryMoveOrDeleteFileWithRetry(fullPath, quarantineBase);
-        TryMoveOrDeleteFileWithRetry(fullPath + "-wal", quarantineBase + "-wal");
-        TryMoveOrDeleteFileWithRetry(fullPath + "-shm", quarantineBase + "-shm");
-        return quarantineBase;
     }
 
     internal static bool TryNormalizeConcreteDrivePath(string? rawPath, out string normalizedPath)
@@ -1862,17 +1848,17 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         catch (SqliteException ex)
         {
             LogLegacyBackupWarning(_logger, SandboxId, backupPath, ex);
-            TryDeleteFileWithRetry(backupPath);
+            SqliteDatabaseSupport.TryDeleteFileWithRetry(backupPath);
         }
         catch (IOException ex)
         {
             LogLegacyBackupWarning(_logger, SandboxId, backupPath, ex);
-            TryDeleteFileWithRetry(backupPath);
+            SqliteDatabaseSupport.TryDeleteFileWithRetry(backupPath);
         }
         catch (UnauthorizedAccessException ex)
         {
             LogLegacyBackupWarning(_logger, SandboxId, backupPath, ex);
-            TryDeleteFileWithRetry(backupPath);
+            SqliteDatabaseSupport.TryDeleteFileWithRetry(backupPath);
         }
     }
 
@@ -3507,7 +3493,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     {
         long pageCount = ExecuteScalarLongLocked("PRAGMA page_count;");
         long pageSize = ExecuteScalarLongLocked("PRAGMA page_size;");
-        long walBytes = GetFileLengthSafe(DbPath + "-wal");
+        long walBytes = SqliteDatabaseSupport.GetFileLengthSafe(DbPath + "-wal");
         return (pageCount * pageSize) + walBytes;
     }
 
@@ -3692,9 +3678,9 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     private long GetDatabaseSizeBytesLocked()
     {
         long total = 0;
-        total += GetFileLengthSafe(DbPath);
-        total += GetFileLengthSafe(DbPath + "-wal");
-        total += GetFileLengthSafe(DbPath + "-shm");
+        total += SqliteDatabaseSupport.GetFileLengthSafe(DbPath);
+        total += SqliteDatabaseSupport.GetFileLengthSafe(DbPath + "-wal");
+        total += SqliteDatabaseSupport.GetFileLengthSafe(DbPath + "-shm");
         return total;
     }
 
@@ -3781,95 +3767,6 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     private static object ToDbValue(int? value)
     {
         return value.HasValue ? value.Value : DBNull.Value;
-    }
-
-    private static long GetFileLengthSafe(string filePath)
-    {
-        try
-        {
-            return File.Exists(filePath) ? new FileInfo(filePath).Length : 0L;
-        }
-        catch (IOException)
-        {
-            return 0L;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            return 0L;
-        }
-    }
-
-    private static void TryMoveOrDeleteFileWithRetry(string sourcePath, string destinationPath)
-    {
-        const int MaxAttempts = 5;
-        const int RetryDelayMs = 20;
-
-        for (int attempt = 0; attempt < MaxAttempts; attempt++)
-        {
-            try
-            {
-                if (!File.Exists(sourcePath))
-                {
-                    return;
-                }
-
-                File.Move(sourcePath, destinationPath, overwrite: true);
-                return;
-            }
-            catch (IOException) when (attempt + 1 < MaxAttempts)
-            {
-                Thread.Sleep(RetryDelayMs);
-            }
-            catch (UnauthorizedAccessException) when (attempt + 1 < MaxAttempts)
-            {
-                Thread.Sleep(RetryDelayMs);
-            }
-            catch (IOException)
-            {
-                break;
-            }
-            catch (UnauthorizedAccessException)
-            {
-                break;
-            }
-        }
-
-        TryDeleteFileWithRetry(sourcePath);
-    }
-
-    private static void TryDeleteFileWithRetry(string filePath)
-    {
-        const int MaxAttempts = 5;
-        const int RetryDelayMs = 20;
-
-        for (int attempt = 0; attempt < MaxAttempts; attempt++)
-        {
-            try
-            {
-                if (File.Exists(filePath))
-                {
-                    File.Delete(filePath);
-                }
-
-                return;
-            }
-            catch (IOException) when (attempt + 1 < MaxAttempts)
-            {
-                Thread.Sleep(RetryDelayMs);
-            }
-            catch (UnauthorizedAccessException) when (attempt + 1 < MaxAttempts)
-            {
-                Thread.Sleep(RetryDelayMs);
-            }
-            catch (IOException)
-            {
-                return;
-            }
-            catch (UnauthorizedAccessException)
-            {
-                return;
-            }
-        }
     }
 
     [LoggerMessage(

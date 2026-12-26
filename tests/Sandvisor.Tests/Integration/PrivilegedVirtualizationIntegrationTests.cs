@@ -576,6 +576,7 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
                 template,
                 baseImage,
                 ct);
+            _ = await guestClient.TryBootstrapSessionKeyAsync(props1.RuntimeId, ct);
 
             // Mount native kernel NTFS HostDriverStore + sync CopyToVm* DLLs BEFORE GPU-PV hot-plug.
             GuestControlResponse prepResp = await guestClient.PrepareGpuDriversAsync(
@@ -652,6 +653,7 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
                 template,
                 baseImage,
                 ct);
+            _ = await guestClient.TryBootstrapSessionKeyAsync(concurrentProps.RuntimeId, ct);
 
             GuestControlResponse concurrentPrepResp = await guestClient.PrepareGpuDriversAsync(
                 concurrentProps.RuntimeId,
@@ -709,6 +711,7 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
                 timeout: TimeSpan.FromSeconds(120),
                 cancellationToken: ct);
             Assert.True(ready2, "GuestAgent did not become ready on GPU-OFF reboot VM.");
+            _ = await guestClient.TryBootstrapSessionKeyAsync(props2.RuntimeId, ct);
 
             GuestControlResponse cleanupResp = await guestClient.CleanupGpuDriversAsync(props2.RuntimeId, ct);
             Assert.True(cleanupResp.Success, $"CleanupGpuDrivers failed: {cleanupResp.ErrorMessage}");
@@ -1614,6 +1617,10 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
         {
             return;
         }
+
+        // Bootstrap K_vm ahead of ReceiveFile/UpgradeAgent so agents enforcing strict pre-bootstrap
+        // auth authenticate the upgrade; legacy pre-auth agents return null and continue unauthenticated.
+        _ = await guestClient.TryBootstrapSessionKeyAsync(vmGuid, ct);
 
         string guestExePath = BaseImageBuilder.ResolveGuestAgentExecutablePath(template, baseImage);
         string guestSvcName = BaseImageBuilder.ResolveGuestAgentServiceName(template, baseImage);

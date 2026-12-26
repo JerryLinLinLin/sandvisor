@@ -4971,6 +4971,16 @@ internal sealed partial class SandboxRuntimeCoordinator
             }
             else
             {
+                // Bootstrap K_vm before guest hot-upgrade so newer GuestAgents enforcing a strict
+                // pre-bootstrap allowlist authenticate ReceiveFile/UpgradeAgent; legacy pre-bootstrap
+                // GuestAgents return null here and get bootstrapped after upgrading below.
+                if (!_guestControlClient.HasVmSessionKey(vmGuid))
+                {
+                    _ = await _guestControlClient
+                        .TryBootstrapSessionKeyAsync(vmGuid, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
                 string? upgradeActivityOwnerSid = isTemplateMaintenance
                     ? null
                     : (!string.IsNullOrWhiteSpace(profile.OwnerSid) ? profile.OwnerSid : caller.Sid);

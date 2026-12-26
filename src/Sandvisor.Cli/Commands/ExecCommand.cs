@@ -42,17 +42,8 @@ internal static class ExecCommand
         new("keep"),
     ];
 
-    private static readonly HashSet<string> s_valueExpectingExecOptions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "--shell", "-s",
-        "--workdir", "-w",
-        "--env", "-e",
-        "--max-output-kb",
-        "--output-encoding",
-        "--template",
-        "--network",
-        "--target",
-    };
+    private static readonly HashSet<string> s_valueExpectingExecOptions =
+        CliArgumentParser.BuildValueExpectingOptionSet(s_execOptions);
 
     public static async Task<int> ExecuteAsync(
         string[] args,

@@ -1950,14 +1950,17 @@ public sealed partial class BaseImageBuilder
     }
 
     [LibraryImport("advapi32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool OpenProcessToken(nint processHandle, uint desiredAccess, out nint tokenHandle);
 
     [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool LookupPrivilegeValueW(string? lpSystemName, string lpName, out Luid lpLuid);
 
     [LibraryImport("advapi32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool AdjustTokenPrivileges(
         nint tokenHandle,
@@ -1968,13 +1971,16 @@ public sealed partial class BaseImageBuilder
         nint returnLength);
 
     [LibraryImport("kernel32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial nint GetCurrentProcess();
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool CloseHandle(nint hObject);
 
     [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial int RegLoadAppKeyW(
         string lpFile,
         out nint phkResult,
@@ -1983,6 +1989,7 @@ public sealed partial class BaseImageBuilder
         uint reserved);
 
     [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial int RegCreateKeyExW(
         nint hKey,
         string lpSubKey,
@@ -1995,6 +2002,7 @@ public sealed partial class BaseImageBuilder
         out uint lpdwDisposition);
 
     [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial int RegSetValueExW(
         nint hKey,
         string lpValueName,
@@ -2004,8 +2012,10 @@ public sealed partial class BaseImageBuilder
         uint cbData);
 
     [LibraryImport("advapi32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial int RegFlushKey(nint hKey);
 
     [LibraryImport("advapi32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial int RegCloseKey(nint hKey);
 }

@@ -674,6 +674,19 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public bool HasActiveDialog => ActiveDialog is not null;
 
+    public bool HasBlockingOverlayOpen =>
+        HasActiveDialog
+        || IsStatusPopoverOpen
+        || IsWizardOpen
+        || IsLaunchOptionsOpen
+        || IsTemplateEditPathModalOpen
+        || IsTemplateSoftwareModalOpen
+        || IsCustomNetworkDialogOpen
+        || IsLicensesDialogOpen
+        || IsAgentSkillModalOpen
+        || Library.IsCreateTemplateOpen
+        || Library.IsImportIsoOpen;
+
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasHostInstallWarning))]
     public partial string? PendingHostInstallWarningPath { get; set; }

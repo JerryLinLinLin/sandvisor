@@ -658,15 +658,7 @@ public sealed partial class MainWindow : Window
             && _viewModel.IsInspectorSelected
             && _viewModel.Inspector.ShowDetailStage
             && !_viewModel.IsOnboardingActive
-            && !_viewModel.HasActiveDialog
-            && !_viewModel.IsStatusPopoverOpen
-            && !_viewModel.IsWizardOpen
-            && !_viewModel.IsLaunchOptionsOpen
-            && !_viewModel.IsTemplateEditPathModalOpen
-            && !_viewModel.IsTemplateSoftwareModalOpen
-            && !_viewModel.IsCustomNetworkDialogOpen
-            && !_viewModel.IsLicensesDialogOpen
-            && !_viewModel.IsAgentSkillModalOpen
+            && !_viewModel.HasBlockingOverlayOpen
             && !_viewModel.Inspector.IsFilterDialogOpen
             && !_viewModel.Inspector.IsColumnFilterPopoverOpen)
         {
@@ -805,15 +797,7 @@ public sealed partial class MainWindow : Window
             && e.KeyModifiers.HasFlag(KeyModifiers.Control)
             && _viewModel.IsSettingsSelected
             && !_viewModel.IsOnboardingActive
-            && !_viewModel.HasActiveDialog
-            && !_viewModel.IsStatusPopoverOpen
-            && !_viewModel.IsWizardOpen
-            && !_viewModel.IsLaunchOptionsOpen
-            && !_viewModel.IsTemplateEditPathModalOpen
-            && !_viewModel.IsTemplateSoftwareModalOpen
-            && !_viewModel.IsCustomNetworkDialogOpen
-            && !_viewModel.IsLicensesDialogOpen
-            && !_viewModel.IsAgentSkillModalOpen)
+            && !_viewModel.HasBlockingOverlayOpen)
         {
             if (EnsureSectionViewMounted(NavigationSection.Settings) is SettingsView settingsView)
             {
@@ -833,17 +817,7 @@ public sealed partial class MainWindow : Window
             || !_viewModel.IsHomeSelected
             || _viewModel.IsHomeLaunching
             || _viewModel.ShowHomeOutdatedComposerOverlay
-            || _viewModel.HasActiveDialog
-            || _viewModel.IsStatusPopoverOpen
-            || _viewModel.IsWizardOpen
-            || _viewModel.IsLaunchOptionsOpen
-            || _viewModel.IsTemplateEditPathModalOpen
-            || _viewModel.IsTemplateSoftwareModalOpen
-            || _viewModel.IsCustomNetworkDialogOpen
-            || _viewModel.IsLicensesDialogOpen
-            || _viewModel.IsAgentSkillModalOpen
-            || _viewModel.Library.IsCreateTemplateOpen
-            || _viewModel.Library.IsImportIsoOpen)
+            || _viewModel.HasBlockingOverlayOpen)
         {
             return;
         }

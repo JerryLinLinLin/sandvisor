@@ -179,39 +179,6 @@ internal sealed class InstallerEngine
         return "1.0.0";
     }
 
-    public static bool TryParseNormalizedVersion(string? rawVersion, out Version normalizedVersion)
-    {
-        normalizedVersion = new Version(0, 0, 0, 0);
-        if (string.IsNullOrWhiteSpace(rawVersion))
-        {
-            return false;
-        }
-
-        string candidate = rawVersion.Trim();
-        if (candidate.StartsWith('v') || candidate.StartsWith('V'))
-        {
-            candidate = candidate[1..];
-        }
-
-        int suffixIndex = candidate.IndexOfAny(['-', '+']);
-        if (suffixIndex >= 0)
-        {
-            candidate = candidate[..suffixIndex];
-        }
-
-        if (!Version.TryParse(candidate, out Version? parsed))
-        {
-            return false;
-        }
-
-        normalizedVersion = new Version(
-            Math.Max(0, parsed.Major),
-            Math.Max(0, parsed.Minor),
-            Math.Max(0, parsed.Build),
-            Math.Max(0, parsed.Revision));
-        return true;
-    }
-
     public static bool TryCompareVersions(string? left, string? right, out int comparison)
     {
         if (SemVer2.TryParseLenient(left, out SemVer2 leftParsed)

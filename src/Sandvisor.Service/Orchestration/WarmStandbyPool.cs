@@ -2382,6 +2382,13 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                         $"Warm standby VM '{computeSystemId}' failed to reach SandvisorGuestAgent readiness before exit or timeout.");
                 }
 
+                // Bootstrap K_vm before guest hot-upgrade so newer GuestAgents enforcing a strict
+                // pre-bootstrap allowlist authenticate ReceiveFile/UpgradeAgent; legacy pre-bootstrap
+                // GuestAgents return null here and get bootstrapped right after upgrading below.
+                standbySessionKey = await _guestControlClient
+                    .TryBootstrapSessionKeyAsync(runtimeVmId, cancellationToken)
+                    .ConfigureAwait(false);
+
                 // Silently bring older template GuestAgents up to the expected version in the background before pausing standby.
                 GuestAgentUpgradeResult upgradeResult = await _guestControlClient
                     .TryEnsureGuestAgentUpToDateAsync(
@@ -2419,9 +2426,9 @@ public sealed partial class WarmStandbyPool : IAsyncDisposable
                         .ConfigureAwait(false);
                 }
 
-                // Bootstrap a per-boot 256-bit K_vm while the standby VM is still pre-userland so
-                // subsequent Control/VPN/RDP HvSocket channels authenticate mutually with zero launch latency.
-                standbySessionKey = await _guestControlClient
+                // If the pre-upgrade GuestAgent predated K_vm bootstrap, bootstrap now that the
+                // updated agent is running so subsequent Control/VPN/RDP channels authenticate mutually.
+                standbySessionKey ??= await _guestControlClient
                     .TryBootstrapSessionKeyAsync(runtimeVmId, cancellationToken)
                     .ConfigureAwait(false);
 

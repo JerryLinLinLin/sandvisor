@@ -90,7 +90,7 @@ internal static partial class Program
     public static async Task<int> Main(string[] args)
     {
         ProcessHardening.HardenDllSearchOrder();
-        SQLitePCL.Batteries_V2.Init();
+        SqliteDatabaseSupport.EnsureSqliteInitialized();
 
         ServiceHostOptions options;
         try

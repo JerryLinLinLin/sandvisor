@@ -840,6 +840,7 @@ internal static unsafe partial class LoopbackTunnelNative
     internal const uint TokenUserClass = 1;
 
     [LibraryImport("iphlpapi.dll", EntryPoint = "GetExtendedTcpTable")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial uint GetExtendedTcpTable(
         byte* tcpTable,
         ref uint size,
@@ -849,21 +850,25 @@ internal static unsafe partial class LoopbackTunnelNative
         uint reserved);
 
     [LibraryImport("kernel32.dll", EntryPoint = "OpenProcess", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial SafeTunnelWin32Handle OpenProcess(
         uint desiredAccess,
         int inheritHandle,
         uint processId);
 
     [LibraryImport("kernel32.dll", EntryPoint = "CloseHandle", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial int CloseHandle(nint handle);
 
     [LibraryImport("advapi32.dll", EntryPoint = "OpenProcessToken", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial int OpenProcessToken(
         SafeTunnelWin32Handle processHandle,
         uint desiredAccess,
         out SafeTunnelWin32Handle tokenHandle);
 
     [LibraryImport("advapi32.dll", EntryPoint = "GetTokenInformation", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial int GetTokenInformation(
         SafeTunnelWin32Handle tokenHandle,
         uint tokenInformationClass,

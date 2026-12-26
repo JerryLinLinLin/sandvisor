@@ -2537,6 +2537,7 @@ public sealed partial class HcnNetworkManager : IDisposable
     private static partial class NativeHcnStats
     {
         [LibraryImport("computenetwork.dll", StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcnQueryEndpointStats(
             SafeHcnEndpointHandle endpoint,
             string query,

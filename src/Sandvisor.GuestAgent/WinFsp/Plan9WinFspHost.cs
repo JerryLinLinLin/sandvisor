@@ -96,6 +96,8 @@ public sealed class Plan9OpenHandle
     private string[] _segments;
     private List<P9DirEntry>? _cachedDirectoryEntries;
     private int _closed;
+    private int _deleted;
+    private int _pendingDeleteOnClose;
 
     internal Plan9OpenHandle(uint fid, string[] segments, bool isDirectory, uint ioUnit)
     {
@@ -113,9 +115,17 @@ public sealed class Plan9OpenHandle
 
     public bool IsClosed => Volatile.Read(ref _closed) != 0;
 
-    internal bool Deleted { get; set; }
+    internal bool Deleted
+    {
+        get => Volatile.Read(ref _deleted) != 0;
+        set => Volatile.Write(ref _deleted, value ? 1 : 0);
+    }
 
-    internal bool PendingDeleteOnClose { get; set; }
+    internal bool PendingDeleteOnClose
+    {
+        get => Volatile.Read(ref _pendingDeleteOnClose) != 0;
+        set => Volatile.Write(ref _pendingDeleteOnClose, value ? 1 : 0);
+    }
 
     public string[] GetSegmentsSnapshot()
     {

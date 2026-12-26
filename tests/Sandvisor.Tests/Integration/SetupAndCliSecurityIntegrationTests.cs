@@ -1968,25 +1968,29 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
     private static Assembly LoadUpToDateSetupAssembly()
     {
         string repoRoot = FindRepositoryRoot();
-        string setupProjectPath = Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Sandvisor.Setup.csproj");
-        string[] trackedSources =
-        [
-            Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Program.cs"),
-            Path.Combine(repoRoot, "src", "Sandvisor.Setup", "MainWindow.axaml"),
-            Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Views", "UpdateProgressWindow.axaml"),
-            Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Styles", "SetupTheme.axaml"),
-            Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Engine", "RuntimeBootstrap.cs"),
-            Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Engine", "InstallerEngine.cs"),
-            Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Engine", "ServiceControlManager.cs"),
-            Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Engine", "SetupDiagnosticLog.cs"),
-            Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Engine", "SetupOptions.cs"),
-            Path.Combine(repoRoot, "src", "Sandvisor.Setup", "Interop", "Kernel32.cs"),
-        ];
+        string setupDir = Path.Combine(repoRoot, "src", "Sandvisor.Setup");
+        string setupProjectPath = Path.Combine(setupDir, "Sandvisor.Setup.csproj");
 
         DateTime sourceWriteTimeUtc = DateTime.MinValue;
-        for (int i = 0; i < trackedSources.Length; i++)
+        foreach (string filePath in Directory.EnumerateFiles(setupDir, "*", SearchOption.AllDirectories))
         {
-            DateTime writeTime = File.GetLastWriteTimeUtc(trackedSources[i]);
+            string relative = Path.GetRelativePath(setupDir, filePath);
+            if (relative.StartsWith("bin" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                || relative.StartsWith("obj" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string ext = Path.GetExtension(filePath);
+            if (!ext.Equals(".cs", StringComparison.OrdinalIgnoreCase)
+                && !ext.Equals(".axaml", StringComparison.OrdinalIgnoreCase)
+                && !ext.Equals(".json", StringComparison.OrdinalIgnoreCase)
+                && !ext.Equals(".csproj", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            DateTime writeTime = File.GetLastWriteTimeUtc(filePath);
             if (writeTime > sourceWriteTimeUtc)
             {
                 sourceWriteTimeUtc = writeTime;

@@ -176,12 +176,14 @@ public static partial class ComputeNetwork
         private const string ComputeNetworkDll = "computenetwork.dll";
 
         [LibraryImport(ComputeNetworkDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcnEnumerateNetworks(
             string query,
             out nint networks,
             out nint errorRecord);
 
         [LibraryImport(ComputeNetworkDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcnCreateNetwork(
             in Guid id,
             string settings,
@@ -189,18 +191,21 @@ public static partial class ComputeNetwork
             out nint errorRecord);
 
         [LibraryImport(ComputeNetworkDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcnOpenNetwork(
             in Guid id,
             out nint network,
             out nint errorRecord);
 
         [LibraryImport(ComputeNetworkDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcnModifyNetwork(
             SafeHcnNetworkHandle network,
             string settings,
             out nint errorRecord);
 
         [LibraryImport(ComputeNetworkDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcnQueryNetworkProperties(
             SafeHcnNetworkHandle network,
             string query,
@@ -208,20 +213,24 @@ public static partial class ComputeNetwork
             out nint errorRecord);
 
         [LibraryImport(ComputeNetworkDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcnDeleteNetwork(
             in Guid id,
             out nint errorRecord);
 
         [LibraryImport(ComputeNetworkDll)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcnCloseNetwork(nint network);
 
         [LibraryImport(ComputeNetworkDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcnEnumerateEndpoints(
             string query,
             out nint endpoints,
             out nint errorRecord);
 
         [LibraryImport(ComputeNetworkDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcnCreateEndpoint(
             SafeHcnNetworkHandle network,
             in Guid id,
@@ -230,18 +239,21 @@ public static partial class ComputeNetwork
             out nint errorRecord);
 
         [LibraryImport(ComputeNetworkDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcnOpenEndpoint(
             in Guid id,
             out nint endpoint,
             out nint errorRecord);
 
         [LibraryImport(ComputeNetworkDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcnModifyEndpoint(
             SafeHcnEndpointHandle endpoint,
             string settings,
             out nint errorRecord);
 
         [LibraryImport(ComputeNetworkDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcnQueryEndpointProperties(
             SafeHcnEndpointHandle endpoint,
             string query,
@@ -249,11 +261,13 @@ public static partial class ComputeNetwork
             out nint errorRecord);
 
         [LibraryImport(ComputeNetworkDll, StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcnDeleteEndpoint(
             in Guid id,
             out nint errorRecord);
 
         [LibraryImport(ComputeNetworkDll)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         internal static partial int HcnCloseEndpoint(nint endpoint);
     }
 

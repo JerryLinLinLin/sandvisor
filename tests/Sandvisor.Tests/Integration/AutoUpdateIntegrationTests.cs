@@ -496,15 +496,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
     [Fact]
     public void SetupOptionsAndToastActionParsingHandleUpdateModeFlags()
     {
-        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
-        string setupDll = Path.Combine(repoRoot, "src", "Sandvisor.Setup", "bin", "Release", "net10.0-windows", "Sandvisor.Setup.dll");
-        if (!File.Exists(setupDll))
-        {
-            setupDll = Path.Combine(repoRoot, "src", "Sandvisor.Setup", "bin", "Debug", "net10.0-windows", "Sandvisor.Setup.dll");
-        }
-
-        Assert.True(File.Exists(setupDll), $"Expected built Sandvisor.Setup.dll at '{setupDll}'.");
-        Assembly setupAsm = Assembly.LoadFrom(setupDll);
+        Assembly setupAsm = SetupAndCliSecurityIntegrationTests.LoadSetupAssembly();
         Type setupOptionsType = setupAsm.GetType("Sandvisor.Setup.Engine.SetupOptions", throwOnError: true)!;
         MethodInfo parseMethod = setupOptionsType.GetMethod("Parse", BindingFlags.Public | BindingFlags.Static)!;
 
