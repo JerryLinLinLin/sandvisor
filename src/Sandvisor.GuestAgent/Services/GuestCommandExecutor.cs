@@ -949,117 +949,24 @@ internal sealed class GuestCommandExecutor : IAsyncDisposable
                 job,
                 inputLoopCts.Token);
 
-            Task processWaitTask = WaitForProcessHandleExitAsync(job.ProcessHandle, linkedCts.Token);
-
-            if (start.TimeoutSeconds is int timeoutSec && timeoutSec > 0)
-            {
-                using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSec));
-                Task timeoutTask = Task.Delay(Timeout.Infinite, timeoutCts.Token);
-                Task winner = await Task.WhenAny(processWaitTask, timeoutTask).ConfigureAwait(false);
-                if (ReferenceEquals(winner, timeoutTask) && !processWaitTask.IsCompleted)
+            (exitCode, timedOut, canceled) = await WaitForJobExitAndDrainOutputsAsync(
+                job,
+                start.TimeoutSeconds,
+                stdoutPipe,
+                stderrPipe,
+                stdoutPump,
+                stderrPump,
+                pipeReadCts,
+                isStreamBroken: () => Volatile.Read(ref streamBroken),
+                terminateChildrenOnDrainTimeout: true,
+                onBeforeDrain: () =>
                 {
-                    timedOut = true;
-                    job.RequestCancel(timedOut: true);
-                    try
-                    {
-                        await WaitForProcessHandleExitAsync(job.ProcessHandle, CancellationToken.None)
-                            .WaitAsync(TimeSpan.FromSeconds(3), CancellationToken.None)
-                            .ConfigureAwait(false);
-                    }
-                    catch (TimeoutException)
-                    {
-                    }
-                }
-            }
-            else
-            {
-                try
-                {
-                    await processWaitTask.ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    canceled = true;
-                    job.RequestCancel(timedOut: false);
-                }
-            }
-
-            if (linkedCts.IsCancellationRequested && !timedOut)
-            {
-                canceled = true;
-                job.RequestCancel(timedOut: false);
-                try
-                {
-                    await WaitForProcessHandleExitAsync(job.ProcessHandle, CancellationToken.None)
-                        .WaitAsync(TimeSpan.FromSeconds(2), CancellationToken.None)
-                        .ConfigureAwait(false);
-                }
-                catch (TimeoutException)
-                {
-                }
-            }
-
-            if (GuestSystemNative.GetExitCodeProcess(job.ProcessHandle, out uint rawExit)
-                && rawExit != GuestSystemNative.StillActiveExitCode)
-            {
-                exitCode = unchecked((int)rawExit);
-            }
-
-            // Close stdin immediately once primary process exits.
-            stdinPipe?.Dispose();
-            stdinPipe = null;
-
-            // Give stdout/stderr up to 2 seconds to finish draining buffered output after process exit.
-            Task bothPumps = Task.WhenAll(stdoutPump, stderrPump);
-            if (!Volatile.Read(ref streamBroken))
-            {
-                try
-                {
-                    await bothPumps.WaitAsync(s_postExitDrainTimeout, serverCancellationToken).ConfigureAwait(false);
-                }
-                catch (TimeoutException)
-                {
-                    pipeReadCts.Cancel();
-                    try
-                    {
-                        job.JobTracker.TerminateAll(1u);
-                    }
-                    catch (ObjectDisposedException)
-                    {
-                    }
-                    catch (Win32Exception)
-                    {
-                    }
-
-                    job.AddWarning(
-                        "Primary command exited, but background child processes kept stdout/stderr open for over 2 seconds and were terminated.");
-                }
-                catch (OperationCanceledException)
-                {
-                    pipeReadCts.Cancel();
-                }
-            }
-            else
-            {
-                pipeReadCts.Cancel();
-            }
-
-            if (!bothPumps.IsCompleted)
-            {
-                pipeReadCts.Cancel();
-                stdoutPipe.Dispose();
-                stderrPipe.Dispose();
-                try
-                {
-                    await bothPumps.WaitAsync(TimeSpan.FromSeconds(1), CancellationToken.None).ConfigureAwait(false);
-                }
-                catch (TimeoutException)
-                {
-                }
-                catch (OperationCanceledException)
-                {
-                }
-            }
+                    // Close stdin immediately once primary process exits.
+                    stdinPipe?.Dispose();
+                    stdinPipe = null;
+                },
+                linkedToken: linkedCts.Token,
+                drainCancellationToken: serverCancellationToken).ConfigureAwait(false);
 
             await inputLoopCts.CancelAsync().ConfigureAwait(false);
             _ = inputLoop; // Dedicated stream closes immediately on return, unblocking any pending ReadAsync.
@@ -1136,74 +1043,19 @@ internal sealed class GuestCommandExecutor : IAsyncDisposable
             Task stdoutPump = PumpOutputToBufferAsync(stdoutPipe.ParentStream, job.StdoutBuffer!, pipeReadCts.Token);
             Task stderrPump = PumpOutputToBufferAsync(stderrPipe.ParentStream, job.StderrBuffer!, pipeReadCts.Token);
 
-            Task processWaitTask = WaitForProcessHandleExitAsync(job.ProcessHandle, linkedCts.Token);
-            if (timeoutSeconds is int timeoutSec && timeoutSec > 0)
-            {
-                using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSec));
-                Task timeoutTask = Task.Delay(Timeout.Infinite, timeoutCts.Token);
-                Task winner = await Task.WhenAny(processWaitTask, timeoutTask).ConfigureAwait(false);
-                if (ReferenceEquals(winner, timeoutTask) && !processWaitTask.IsCompleted)
-                {
-                    timedOut = true;
-                    job.RequestCancel(timedOut: true);
-                    try
-                    {
-                        await WaitForProcessHandleExitAsync(job.ProcessHandle, CancellationToken.None)
-                            .WaitAsync(TimeSpan.FromSeconds(3))
-                            .ConfigureAwait(false);
-                    }
-                    catch (TimeoutException)
-                    {
-                    }
-                }
-            }
-            else
-            {
-                try
-                {
-                    await processWaitTask.ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    canceled = true;
-                    job.RequestCancel(timedOut: false);
-                }
-            }
-
-            if (linkedCts.IsCancellationRequested && !timedOut)
-            {
-                canceled = true;
-                job.RequestCancel(timedOut: false);
-            }
-
-            if (GuestSystemNative.GetExitCodeProcess(job.ProcessHandle, out uint rawExit)
-                && rawExit != GuestSystemNative.StillActiveExitCode)
-            {
-                exitCode = unchecked((int)rawExit);
-            }
-
-            Task bothPumps = Task.WhenAll(stdoutPump, stderrPump);
-            try
-            {
-                await bothPumps.WaitAsync(s_postExitDrainTimeout).ConfigureAwait(false);
-            }
-            catch (TimeoutException)
-            {
-                pipeReadCts.Cancel();
-                try
-                {
-                    await bothPumps.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
-                }
-                catch (TimeoutException)
-                {
-                }
-                catch (OperationCanceledException)
-                {
-                }
-            }
-            catch (OperationCanceledException)
-            {
-            }
+            (exitCode, timedOut, canceled) = await WaitForJobExitAndDrainOutputsAsync(
+                job,
+                timeoutSeconds,
+                stdoutPipe,
+                stderrPipe,
+                stdoutPump,
+                stderrPump,
+                pipeReadCts,
+                isStreamBroken: null,
+                terminateChildrenOnDrainTimeout: false,
+                onBeforeDrain: null,
+                linkedToken: linkedCts.Token,
+                drainCancellationToken: CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -1215,6 +1067,148 @@ internal sealed class GuestCommandExecutor : IAsyncDisposable
             stderrPipe.Dispose();
             FinalizeManagedJob(job, exitCode, timedOut, canceled, DateTimeOffset.UtcNow);
         }
+    }
+
+    private static async Task<(int? ExitCode, bool TimedOut, bool Canceled)> WaitForJobExitAndDrainOutputsAsync(
+        ManagedExecJob job,
+        int? timeoutSeconds,
+        OverlappedPipePair stdoutPipe,
+        OverlappedPipePair stderrPipe,
+        Task stdoutPump,
+        Task stderrPump,
+        CancellationTokenSource pipeReadCts,
+        Func<bool>? isStreamBroken,
+        bool terminateChildrenOnDrainTimeout,
+        Action? onBeforeDrain,
+        CancellationToken linkedToken,
+        CancellationToken drainCancellationToken)
+    {
+        bool timedOut = false;
+        bool canceled = false;
+        int? exitCode = null;
+
+        Task processWaitTask = WaitForProcessHandleExitAsync(job.ProcessHandle, linkedToken);
+
+        if (timeoutSeconds is int timeoutSec && timeoutSec > 0)
+        {
+            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSec));
+            Task timeoutTask = Task.Delay(Timeout.Infinite, timeoutCts.Token);
+            Task winner = await Task.WhenAny(processWaitTask, timeoutTask).ConfigureAwait(false);
+            if (ReferenceEquals(winner, timeoutTask) && !processWaitTask.IsCompleted)
+            {
+                timedOut = true;
+                job.RequestCancel(timedOut: true);
+                try
+                {
+                    await WaitForProcessHandleExitAsync(job.ProcessHandle, CancellationToken.None)
+                        .WaitAsync(TimeSpan.FromSeconds(3), CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                }
+            }
+        }
+        else
+        {
+            try
+            {
+                await processWaitTask.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                canceled = true;
+                job.RequestCancel(timedOut: false);
+            }
+        }
+
+        if (linkedToken.IsCancellationRequested && !timedOut)
+        {
+            canceled = true;
+            job.RequestCancel(timedOut: false);
+            if (terminateChildrenOnDrainTimeout)
+            {
+                try
+                {
+                    await WaitForProcessHandleExitAsync(job.ProcessHandle, CancellationToken.None)
+                        .WaitAsync(TimeSpan.FromSeconds(2), CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                }
+            }
+        }
+
+        if (GuestSystemNative.GetExitCodeProcess(job.ProcessHandle, out uint rawExit)
+            && rawExit != GuestSystemNative.StillActiveExitCode)
+        {
+            exitCode = unchecked((int)rawExit);
+        }
+
+        onBeforeDrain?.Invoke();
+
+        // Give stdout/stderr up to 2 seconds to finish draining buffered output after process exit.
+        Task bothPumps = Task.WhenAll(stdoutPump, stderrPump);
+        bool broken = isStreamBroken?.Invoke() == true;
+        if (!broken)
+        {
+            try
+            {
+                await bothPumps.WaitAsync(s_postExitDrainTimeout, drainCancellationToken).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                pipeReadCts.Cancel();
+                if (terminateChildrenOnDrainTimeout)
+                {
+                    try
+                    {
+                        job.JobTracker.TerminateAll(1u);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                    catch (Win32Exception)
+                    {
+                    }
+
+                    job.AddWarning(
+                        "Primary command exited, but background child processes kept stdout/stderr open for over 2 seconds and were terminated.");
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                pipeReadCts.Cancel();
+            }
+        }
+        else
+        {
+            pipeReadCts.Cancel();
+        }
+
+        if (!bothPumps.IsCompleted)
+        {
+            pipeReadCts.Cancel();
+            if (terminateChildrenOnDrainTimeout)
+            {
+                stdoutPipe.Dispose();
+                stderrPipe.Dispose();
+            }
+
+            try
+            {
+                await bothPumps.WaitAsync(TimeSpan.FromSeconds(1), CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+
+        return (exitCode, timedOut, canceled);
     }
 
     private void TryInjectApiHooksFailOpen(

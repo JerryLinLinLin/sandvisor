@@ -983,8 +983,8 @@ internal static class GuestBackgroundHardening
         string? guestProfileRoot,
         bool guestHiveAlreadyLoaded)
     {
-        bool backupEnabled = GuestControlServer.TryEnablePrivilege(SeBackupPrivilegeName);
-        bool restoreEnabled = GuestControlServer.TryEnablePrivilege(SeRestorePrivilegeName);
+        bool backupEnabled = GuestTokenHelpers.TryEnablePrivilege(SeBackupPrivilegeName);
+        bool restoreEnabled = GuestTokenHelpers.TryEnablePrivilege(SeRestorePrivilegeName);
         if (!backupEnabled || !restoreEnabled)
         {
             return;

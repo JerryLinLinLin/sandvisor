@@ -552,29 +552,11 @@ internal sealed unsafe class GuestGuiUiaEngine : IDisposable
         }
     }
 
-    private IUIAutomationElement* TryGetFirstChildBuildCache(IUIAutomationElement* element)
-    {
-        try
-        {
-            return _controlWalker->GetFirstChildElementBuildCache(element, _cacheRequest);
-        }
-        catch (COMException)
-        {
-            return null;
-        }
-    }
+    private IUIAutomationElement* TryGetFirstChildBuildCache(IUIAutomationElement* element) =>
+        UiaComHelpers.TryGetFirstChildBuildCache(_controlWalker, element, _cacheRequest);
 
-    private IUIAutomationElement* TryGetNextSiblingBuildCache(IUIAutomationElement* element)
-    {
-        try
-        {
-            return _controlWalker->GetNextSiblingElementBuildCache(element, _cacheRequest);
-        }
-        catch (COMException)
-        {
-            return null;
-        }
-    }
+    private IUIAutomationElement* TryGetNextSiblingBuildCache(IUIAutomationElement* element) =>
+        UiaComHelpers.TryGetNextSiblingBuildCache(_controlWalker, element, _cacheRequest);
 
     private GuiElementNode? WalkElement(
         IUIAutomationElement* element,
@@ -1476,56 +1458,11 @@ internal sealed unsafe class GuestGuiUiaEngine : IDisposable
         }
     }
 
-    private static string? ReadCachedBstr(IUIAutomationElement* element, bool isAutomationId, bool isClassName)
-    {
-        BSTR bstr = default;
-        try
-        {
-            bstr = isAutomationId
-                ? element->CachedAutomationId
-                : isClassName
-                    ? element->CachedClassName
-                    : element->CachedName;
+    private static string? ReadCachedBstr(IUIAutomationElement* element, bool isAutomationId, bool isClassName) =>
+        UiaComHelpers.ReadCachedBstr(element, isAutomationId, isClassName, emptyAsNull: true);
 
-            if (bstr.Value is null)
-            {
-                return null;
-            }
-
-            string value = bstr.ToString();
-            return string.IsNullOrEmpty(value) ? null : value;
-        }
-        catch (COMException)
-        {
-            return null;
-        }
-        finally
-        {
-            if (bstr.Value is not null)
-            {
-                PInvoke.SysFreeString(bstr);
-            }
-        }
-    }
-
-    private static bool ReadCachedBoolProperty(IUIAutomationElement* element, UIA_PROPERTY_ID propId)
-    {
-        VARIANT v = default;
-        try
-        {
-            v = element->GetCachedPropertyValue(propId);
-            return v.Anonymous.Anonymous.vt == VARENUM.VT_BOOL
-                && v.Anonymous.Anonymous.Anonymous.boolVal != 0;
-        }
-        catch (COMException)
-        {
-            return false;
-        }
-        finally
-        {
-            _ = PInvoke.VariantClear(&v);
-        }
-    }
+    private static bool ReadCachedBoolProperty(IUIAutomationElement* element, UIA_PROPERTY_ID propId) =>
+        UiaComHelpers.ReadCachedBoolProperty(element, propId);
 
     private static bool? ReadCachedNullableBoolProperty(IUIAutomationElement* element, UIA_PROPERTY_ID propId)
     {

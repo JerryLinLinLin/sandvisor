@@ -204,7 +204,7 @@ internal static class GuestWtsSessionHelper
         SafeKernelHandle? primaryToken = null;
         try
         {
-            string actualSid = GuestGuiBroker.ExtractTokenUserSid(wtsToken);
+            string actualSid = GuestTokenHelpers.ExtractTokenUserSid(wtsToken);
             if (!string.Equals(actualSid, expectedSid, StringComparison.OrdinalIgnoreCase))
             {
                 return false;
@@ -266,7 +266,7 @@ internal static class GuestWtsSessionHelper
         nint envBlock = nint.Zero;
         try
         {
-            string actualSid = GuestGuiBroker.ExtractTokenUserSid(wtsToken);
+            string actualSid = GuestTokenHelpers.ExtractTokenUserSid(wtsToken);
             if (ProcessTokenHelper.IsSystemAccountSid(actualSid))
             {
                 return false;

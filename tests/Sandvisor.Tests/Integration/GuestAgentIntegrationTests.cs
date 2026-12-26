@@ -1005,8 +1005,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             }
         }
 
-        Assert.False(GuestControlServer.IsAllowedTempDumpDeletionPath(@"C:\Windows\Temp\..\System32\escape.dmp"));
-        Assert.False(GuestControlServer.IsAllowedTempDumpDeletionPath(@"C:\Windows\TempEvil\prefix.dmp"));
+        Assert.False(GuestFileTransferHandler.IsAllowedTempDumpDeletionPath(@"C:\Windows\Temp\..\System32\escape.dmp"));
+        Assert.False(GuestFileTransferHandler.IsAllowedTempDumpDeletionPath(@"C:\Windows\TempEvil\prefix.dmp"));
 
         // 2c. ReceiveFile with GrantUserAccess: false writes cleanly without adding BUILTIN\Users Modify,
         // and TryResetToInheritedAcl strips explicit ACEs and restores parent directory inheritance.
@@ -1986,7 +1986,7 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
 
         Assert.Equal(
             @"C:\Shared\Incoming\rufus-4.15.exe",
-            KernelTelemetryCollector.NormalizeDevicePath($@"{VolumeDevicePrefix}\rufus-4.15.exe"));
+            telemetry.NormalizeDevicePath($@"{VolumeDevicePrefix}\rufus-4.15.exe"));
 
         telemetry.AddWatchedLaunchPaths([@"C:\Shared\Incoming\rufus-4.15.exe"]);
         telemetry.RecordProcessStart(
@@ -2007,7 +2007,7 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         telemetry.UnregisterMountPoint(ShareMountPoint);
         Assert.Equal(
             $@"{VolumeDevicePrefix}\rufus-4.15.exe",
-            KernelTelemetryCollector.NormalizeDevicePath($@"{VolumeDevicePrefix}\rufus-4.15.exe"));
+            telemetry.NormalizeDevicePath($@"{VolumeDevicePrefix}\rufus-4.15.exe"));
     }
 
     [Fact]

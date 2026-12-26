@@ -157,11 +157,6 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     private static readonly TimeSpan s_remoteThreadChildSuppressionWindow = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan s_breakawayAttributionWindow = TimeSpan.FromMinutes(2);
 
-    private static readonly Lock s_deviceMapLock = new();
-    private static readonly Dictionary<KernelTelemetryCollector, Dictionary<string, string>> s_explicitMountsByCollector = [];
-    private static List<KeyValuePair<string, string>>? s_cachedDeviceMappings;
-    private static long s_lastDeviceMapRefreshTimestamp;
-
     private readonly string _sessionName;
     private readonly string _sysProcSessionName;
     private readonly string _bulkSessionName;
@@ -174,7 +169,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     private readonly Lock _etwLifecycleLock = new();
     private readonly SemaphoreSlim _activeZeroWakeup = new(0, 1);
 
-    private readonly Dictionary<string, string> _explicitMountMappings = new(StringComparer.OrdinalIgnoreCase);
+    private readonly DevicePathNormalizer _pathNormalizer = new();
     private readonly Dictionary<ulong, TelemetryProcessRecord> _processesByInstanceKey = [];
     private readonly Dictionary<int, ulong> _activeInstanceKeyByPid = [];
     private readonly Dictionary<int, ulong> _activeStartKeyByPid = [];
@@ -339,7 +334,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 return;
             }
 
-            _ = RefreshDeviceMappings();
+            DevicePathNormalizer.RefreshSystemDeviceMappings();
             SeedLiveProcessesFromSnapshot();
             _started = StartEtwSessionCore();
         }
@@ -364,7 +359,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
             {
                 if (enabled && !_started && _enableEtwSession)
                 {
-                    _ = RefreshDeviceMappings();
+                    DevicePathNormalizer.RefreshSystemDeviceMappings();
                     SeedLiveProcessesFromSnapshot();
                     _started = StartEtwSessionCore();
                 }
@@ -381,7 +376,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
             }
             else if (_enableEtwSession)
             {
-                _ = RefreshDeviceMappings();
+                DevicePathNormalizer.RefreshSystemDeviceMappings();
                 SeedLiveProcessesFromSnapshot();
                 _started = StartEtwSessionCore();
             }
@@ -618,15 +613,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         }
 
         _trackedPidBitmap.ClearAll();
-
-        lock (s_deviceMapLock)
-        {
-            if (s_explicitMountsByCollector.Remove(this))
-            {
-                _explicitMountMappings.Clear();
-                _ = RefreshDeviceMappingsLocked();
-            }
-        }
+        _pathNormalizer.Clear();
 
         SignalActiveTrackedZero();
         SignalStreamWakeup();

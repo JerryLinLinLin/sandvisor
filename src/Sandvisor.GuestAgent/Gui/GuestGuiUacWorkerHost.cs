@@ -365,7 +365,7 @@ internal static class GuestGuiUacWorkerHost
 
         using (tokenHandle)
         {
-            string? userSid = TryExtractTokenUserSid(tokenHandle);
+            string? userSid = GuestTokenHelpers.TryExtractTokenUserSid(tokenHandle);
             return string.Equals(userSid, LocalSystemSid, StringComparison.OrdinalIgnoreCase);
         }
     }
@@ -1115,10 +1115,10 @@ internal static class GuestGuiUacWorkerHost
             visited++;
 
             UIA_CONTROLTYPE_ID controlType = TryGet(() => element->CachedControlType);
-            string? name = ReadCachedBstr(element, isAutomationId: false);
-            string? automationId = ReadCachedBstr(element, isAutomationId: true);
+            string? name = UiaComHelpers.ReadCachedBstr(element, isAutomationId: false);
+            string? automationId = UiaComHelpers.ReadCachedBstr(element, isAutomationId: true);
             bool enabled = TryGet(() => element->CachedIsEnabled) != 0;
-            bool isPassword = ReadCachedBoolProperty(element, UIA_PROPERTY_ID.UIA_IsPasswordPropertyId);
+            bool isPassword = UiaComHelpers.ReadCachedBoolProperty(element, UIA_PROPERTY_ID.UIA_IsPasswordPropertyId);
 
             if (IsConsentMarkerAutomationId(automationId))
             {
@@ -1165,7 +1165,7 @@ internal static class GuestGuiUacWorkerHost
                 return;
             }
 
-            IUIAutomationElement* child = TryGetFirstChildBuildCache(walker, element, cacheRequest);
+            IUIAutomationElement* child = UiaComHelpers.TryGetFirstChildBuildCache(walker, element, cacheRequest);
             while (child is not null)
             {
                 if (visited >= UiaWalkMaxNodes
@@ -1176,7 +1176,7 @@ internal static class GuestGuiUacWorkerHost
                     break;
                 }
 
-                IUIAutomationElement* nextSibling = TryGetNextSiblingBuildCache(walker, child, cacheRequest);
+                IUIAutomationElement* nextSibling = UiaComHelpers.TryGetNextSiblingBuildCache(walker, child, cacheRequest);
                 try
                 {
                     WalkUacElement(
@@ -1267,76 +1267,6 @@ internal static class GuestGuiUacWorkerHost
             {
                 pattern->Release();
             }
-        }
-    }
-
-    private static unsafe IUIAutomationElement* TryGetFirstChildBuildCache(
-        IUIAutomationTreeWalker* walker,
-        IUIAutomationElement* element,
-        IUIAutomationCacheRequest* cacheRequest)
-    {
-        try
-        {
-            return walker->GetFirstChildElementBuildCache(element, cacheRequest);
-        }
-        catch (COMException)
-        {
-            return null;
-        }
-    }
-
-    private static unsafe IUIAutomationElement* TryGetNextSiblingBuildCache(
-        IUIAutomationTreeWalker* walker,
-        IUIAutomationElement* element,
-        IUIAutomationCacheRequest* cacheRequest)
-    {
-        try
-        {
-            return walker->GetNextSiblingElementBuildCache(element, cacheRequest);
-        }
-        catch (COMException)
-        {
-            return null;
-        }
-    }
-
-    private static unsafe string? ReadCachedBstr(IUIAutomationElement* element, bool isAutomationId)
-    {
-        BSTR bstr = default;
-        try
-        {
-            bstr = isAutomationId ? element->CachedAutomationId : element->CachedName;
-            return bstr.Value is null ? null : bstr.ToString();
-        }
-        catch (COMException)
-        {
-            return null;
-        }
-        finally
-        {
-            if (bstr.Value is not null)
-            {
-                PInvoke.SysFreeString(bstr);
-            }
-        }
-    }
-
-    private static unsafe bool ReadCachedBoolProperty(IUIAutomationElement* element, UIA_PROPERTY_ID propertyId)
-    {
-        Windows.Win32.System.Variant.VARIANT value = default;
-        try
-        {
-            value = element->GetCachedPropertyValue(propertyId);
-            return value.Anonymous.Anonymous.vt == Windows.Win32.System.Variant.VARENUM.VT_BOOL
-                && value.Anonymous.Anonymous.Anonymous.boolVal != 0;
-        }
-        catch (COMException)
-        {
-            return false;
-        }
-        finally
-        {
-            _ = PInvoke.VariantClear(&value);
         }
     }
 
@@ -1469,39 +1399,6 @@ internal static class GuestGuiUacWorkerHost
                 Warnings: warnings,
                 UacPromptActive: prompt.Active && prompt.Dismissed != true,
                 UacPrompt: prompt));
-    }
-
-    private static unsafe string? TryExtractTokenUserSid(SafeKernelHandle tokenHandle)
-    {
-        _ = GuestSystemNative.GetTokenInformation(tokenHandle, TokenUserClass, null, 0, out uint needed);
-        if (needed == 0 || needed > 4096)
-        {
-            return null;
-        }
-
-        byte[] buffer = new byte[needed];
-        fixed (byte* bufPtr = buffer)
-        {
-            if (!GuestSystemNative.GetTokenInformation(tokenHandle, TokenUserClass, bufPtr, needed, out _))
-            {
-                return null;
-            }
-
-            void* sidPtr = *(void**)bufPtr;
-            if (!GuestSystemNative.ConvertSidToStringSidW(sidPtr, out nint stringSidPtr) || stringSidPtr == nint.Zero)
-            {
-                return null;
-            }
-
-            try
-            {
-                return Marshal.PtrToStringUni(stringSidPtr);
-            }
-            finally
-            {
-                _ = GuestSystemNative.LocalFree(stringSidPtr);
-            }
-        }
     }
 
     private static string? SanitizeField(string? value, int maxChars)
