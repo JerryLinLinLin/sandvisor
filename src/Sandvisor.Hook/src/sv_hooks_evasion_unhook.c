@@ -437,8 +437,10 @@ static NTSTATUS NTAPI HookLdrLoadDll(_In_opt_ PWSTR path, _In_opt_ PULONG flags,
   if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
-    SvHookPublishWithCaller(kSvApiLdrLoadDll, kSvApiCatMemory, ev_flags, (int32_t)status, &caller,
-                            0u, mod_utf8, mod_len, NULL, 0u, NULL, 0u);
+    if (ev_flags != 0u || caller.trust_tier >= kSvCallerTrustApp) {
+      SvHookPublishWithCaller(kSvApiLdrLoadDll, kSvApiCatMemory, ev_flags, (int32_t)status, &caller,
+                              0u, mod_utf8, mod_len, NULL, 0u, NULL, 0u);
+    }
     SvReentrancyLeave(slot);
   }
   return status;
@@ -492,7 +494,7 @@ static NTSTATUS NTAPI HookNtQuerySystemInformation(_In_ ULONG info_class, _Out_ 
       info_class == 103u) {
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
-    if (info_class == 35u || caller.trust_tier >= kSvCallerTrustApp) {
+    if (caller.trust_tier >= kSvCallerTrustApp) {
       SvTlvBuilder tlv;
       SvTlvInit(&tlv);
       (void)SvTlvAddU32(&tlv, 0u, (uint32_t)info_class);
@@ -503,8 +505,7 @@ static NTSTATUS NTAPI HookNtQuerySystemInformation(_In_ ULONG info_class, _Out_ 
         (void)SvRingPublishSecuritySignal(kSvSignalAntiDebugQuery, kSvSeverityHigh, 80u,
                                           caller.trust_tier, caller.caller_rva,
                                           (uint64_t)info_class, NULL, 0u);
-      } else if (info_class == 76u && info != NULL && length >= 16u &&
-                 caller.trust_tier >= kSvCallerTrustApp) {
+      } else if (info_class == 76u && info != NULL && length >= 16u) {
         uint32_t provider_sig = 0u;
         if (SvSafeReadU32(info, &provider_sig) &&
             (provider_sig == 0x52534D42u || provider_sig == 0x41435049u)) {
@@ -657,7 +658,8 @@ static UINT WINAPI HookGetSystemFirmwareTable(_In_ DWORD provider, _In_ DWORD ta
     SvHookPublishTlvWithCaller(kSvApiGetSystemFirmwareTable, kSvApiCatAntiEvasion, 0u, (int32_t)res,
                                &caller, aux, &tlv);
 
-    if (provider == 0x52534D42u || provider == 0x41435049u) {  // 'RSMB' or 'ACPI'
+    if (caller.trust_tier >= kSvCallerTrustApp &&
+        (provider == 0x52534D42u || provider == 0x41435049u)) {  // 'RSMB' or 'ACPI'
       (void)SvRingPublishSecuritySignal(kSvSignalAntiVmFirmware, kSvSeverityHigh, 85u,
                                         caller.trust_tier, caller.caller_rva, aux, sig_ascii, 4u);
     }

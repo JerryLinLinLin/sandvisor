@@ -111,6 +111,7 @@ NTSTATUS NTAPI SvHookInit(_Inout_ SvBootstrapBlock* block) {
 
   SvTrampolineSetLateAttachMode(is_late_attach);
   SvSyscallIcSetLateAttachMode(is_late_attach);
+  SvSyscallIcInitProcessIdentity();
 
   status = SvTrampolineEngineInit();
   if (!NT_SUCCESS(status)) {

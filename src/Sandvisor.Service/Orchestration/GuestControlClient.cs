@@ -1360,6 +1360,7 @@ internal sealed partial class GuestControlClient
         IReadOnlyList<string>? watchServiceNames = null,
         IReadOnlyList<string>? watchScheduledTaskNames = null,
         IReadOnlyList<string>? watchPersistentPaths = null,
+        bool? resetTelemetry = null,
         CancellationToken cancellationToken = default)
     {
         if (runtimeVmId == Guid.Empty)
@@ -1381,7 +1382,8 @@ internal sealed partial class GuestControlClient
                     EnableApiHooking: enableApiHooking,
                     WatchServiceNames: watchServiceNames is { Count: > 0 } ? watchServiceNames : null,
                     WatchScheduledTaskNames: watchScheduledTaskNames is { Count: > 0 } ? watchScheduledTaskNames : null,
-                    WatchPersistentPaths: watchPersistentPaths is { Count: > 0 } ? watchPersistentPaths : null),
+                    WatchPersistentPaths: watchPersistentPaths is { Count: > 0 } ? watchPersistentPaths : null,
+                    ResetTelemetry: resetTelemetry),
                 s_telemetryTimeout,
                 cancellationToken).ConfigureAwait(false);
 

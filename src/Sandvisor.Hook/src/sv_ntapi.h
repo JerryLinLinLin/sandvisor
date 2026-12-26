@@ -125,6 +125,7 @@ typedef struct SvThreadBasicInformation {
 enum {
   kSvProcessBasicInformationClass = 0,
   kSvProcessWow64InformationClass = 26,
+  kSvProcessImageFileNameClass = 27,
   kSvThreadBasicInformationClass = 0,
   kSvLdrDllNotificationReasonLoaded = 1,
   kSvLdrDllNotificationReasonUnloaded = 2,

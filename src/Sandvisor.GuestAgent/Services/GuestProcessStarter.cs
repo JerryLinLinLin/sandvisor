@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using Sandvisor.Core.Interop;
 
 namespace Sandvisor.GuestAgent.Services;
@@ -459,6 +460,216 @@ internal static class GuestProcessStarter
         return "/separate";
     }
 
+    internal static bool TryBuildCommandArgumentsFromAssocTemplate(
+        string commandTemplate,
+        string executablePath,
+        string filePath,
+        string? extraArguments,
+        out string resolvedArguments)
+    {
+        resolvedArguments = string.Empty;
+        if (string.IsNullOrWhiteSpace(commandTemplate)
+            || string.IsNullOrWhiteSpace(executablePath)
+            || string.IsNullOrWhiteSpace(filePath))
+        {
+            return false;
+        }
+
+        // Expand environment variables strictly on the registry command template BEFORE
+        // substituting filePath so literal '%' characters in filenames are never expanded.
+        string expandedTemplate = Environment.ExpandEnvironmentVariables(commandTemplate.Trim()).Trim();
+        string normalizedExe = executablePath.Trim().Trim('"');
+        string exeFileName = Path.GetFileName(normalizedExe);
+        string exeNameWithoutExt = Path.GetFileNameWithoutExtension(normalizedExe);
+
+        string remainder;
+        if (expandedTemplate.StartsWith('"'))
+        {
+            int closingQuote = expandedTemplate.IndexOf('"', 1);
+            if (closingQuote <= 1)
+            {
+                return false;
+            }
+
+            string templateExe = expandedTemplate[1..closingQuote].Trim();
+            if (!TemplateMatchesExecutable(templateExe, normalizedExe, exeFileName, exeNameWithoutExt))
+            {
+                return false;
+            }
+
+            remainder = expandedTemplate[(closingQuote + 1)..].Trim();
+        }
+        else if (expandedTemplate.StartsWith(normalizedExe, StringComparison.OrdinalIgnoreCase)
+            && (expandedTemplate.Length == normalizedExe.Length
+                || char.IsWhiteSpace(expandedTemplate[normalizedExe.Length])))
+        {
+            // Handles unquoted paths containing spaces (e.g. C:\Program Files\Sublime Text\sublime_text.exe "%1").
+            remainder = expandedTemplate[normalizedExe.Length..].Trim();
+        }
+        else
+        {
+            int firstSpace = expandedTemplate.IndexOfAny([' ', '\t']);
+            string firstToken = firstSpace > 0 ? expandedTemplate[..firstSpace] : expandedTemplate;
+            if (!TemplateMatchesExecutable(firstToken, normalizedExe, exeFileName, exeNameWithoutExt))
+            {
+                return false;
+            }
+
+            remainder = firstSpace > 0 ? expandedTemplate[(firstSpace + 1)..].Trim() : string.Empty;
+        }
+
+        if (string.IsNullOrEmpty(remainder))
+        {
+            return false;
+        }
+
+        var builder = new StringBuilder(remainder.Length + filePath.Length + 16);
+        bool inQuotes = false;
+        bool substitutedFile = false;
+        bool substitutedExtra = false;
+        bool isSingleArgumentMode = false;
+
+        for (int i = 0; i < remainder.Length; i++)
+        {
+            char ch = remainder[i];
+            if (ch == '"')
+            {
+                inQuotes = !inQuotes;
+                builder.Append(ch);
+                continue;
+            }
+
+            if (ch == '%' && i + 1 < remainder.Length)
+            {
+                char next = remainder[i + 1];
+                if (next is '1' or 'L' or 'l')
+                {
+                    substitutedFile = true;
+                    bool trailingSingleArg = !inQuotes
+                        && i + 2 == remainder.Length
+                        && EndsWithSingleArgumentFlag(builder);
+                    if (trailingSingleArg)
+                    {
+                        isSingleArgumentMode = true;
+                        builder.Append(filePath);
+                    }
+                    else if (inQuotes)
+                    {
+                        builder.Append(filePath);
+                    }
+                    else
+                    {
+                        builder.Append('"');
+                        builder.Append(filePath);
+                        builder.Append('"');
+                    }
+
+                    i++;
+                    continue;
+                }
+
+                if (next == '*')
+                {
+                    substitutedExtra = true;
+                    if (!string.IsNullOrWhiteSpace(extraArguments))
+                    {
+                        builder.Append(extraArguments.Trim());
+                    }
+
+                    i++;
+                    continue;
+                }
+
+                if (next == '%')
+                {
+                    builder.Append('%');
+                    i++;
+                    continue;
+                }
+
+                // Unsupported shell placeholders (%I, %D, %H, %S, %W, %V, %u, %2..%9, etc.):
+                // bail out cleanly so ShellExecuteExW performs full shell substitution.
+                if (char.IsAsciiLetterOrDigit(next))
+                {
+                    return false;
+                }
+            }
+
+            builder.Append(ch);
+        }
+
+        if (!substitutedFile || inQuotes)
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(extraArguments) && !substitutedExtra && !isSingleArgumentMode)
+        {
+            if (builder.Length > 0 && !char.IsWhiteSpace(builder[^1]))
+            {
+                builder.Append(' ');
+            }
+
+            builder.Append(extraArguments.Trim());
+        }
+
+        resolvedArguments = builder.ToString().Trim();
+        return !string.IsNullOrEmpty(resolvedArguments);
+    }
+
+    private static bool TemplateMatchesExecutable(
+        string candidateToken,
+        string normalizedExe,
+        string exeFileName,
+        string exeNameWithoutExt)
+    {
+        if (string.IsNullOrWhiteSpace(candidateToken))
+        {
+            return false;
+        }
+
+        string trimmed = candidateToken.Trim().Trim('"');
+        if (string.Equals(trimmed, normalizedExe, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        string candidateFileName = Path.GetFileName(trimmed);
+        return string.Equals(candidateFileName, exeFileName, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(candidateFileName, exeNameWithoutExt, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool EndsWithSingleArgumentFlag(StringBuilder builder)
+    {
+        const string Flag = "--single-argument";
+        int end = builder.Length;
+        while (end > 0 && char.IsWhiteSpace(builder[end - 1]))
+        {
+            end--;
+        }
+
+        if (end == builder.Length || end < Flag.Length)
+        {
+            return false;
+        }
+
+        int start = end - Flag.Length;
+        if (start > 0 && !char.IsWhiteSpace(builder[start - 1]))
+        {
+            return false;
+        }
+
+        for (int i = 0; i < Flag.Length; i++)
+        {
+            if (char.ToLowerInvariant(builder[start + i]) != Flag[i])
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private static string BuildCommandLine(string fileName, string? arguments)
     {
         string trimmedExecutable = fileName.Trim();
@@ -743,6 +954,40 @@ internal static class GuestProcessStarter
                     onProcessCreatedSuspended: onProcessCreatedSuspended,
                     createNoWindow: createNoWindow,
                     onProcessCreatedSuspendedWithHandles: onProcessCreatedSuspendedWithHandles));
+        }
+
+        if (!string.IsNullOrEmpty(extension)
+            && Path.IsPathRooted(filePath)
+            && File.Exists(filePath)
+            && GuestSystemNative.TryResolveAssociatedOpenCommand(
+                extension,
+                out string handlerExecutablePath,
+                out string handlerCommandTemplate)
+            && !IsExplorerExecutable(handlerExecutablePath)
+            && TryBuildCommandArgumentsFromAssocTemplate(
+                handlerCommandTemplate,
+                handlerExecutablePath,
+                filePath,
+                arguments,
+                out string resolvedHandlerArguments))
+        {
+            try
+            {
+                return LaunchExecutableWithElevationFallback(
+                    tracker,
+                    handlerExecutablePath,
+                    resolvedHandlerArguments,
+                    workingDirectory,
+                    onProcessCreatedSuspended,
+                    createNoWindow,
+                    spoofExplorerParent,
+                    allowInteractiveUacPrompt,
+                    onProcessCreatedSuspendedWithHandles);
+            }
+            catch (Win32Exception)
+            {
+                // Fail-Open: fall back to ShellExecuteExW if direct handler launch fails.
+            }
         }
 
         try

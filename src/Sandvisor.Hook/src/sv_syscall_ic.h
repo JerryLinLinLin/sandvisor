@@ -36,6 +36,18 @@ void SvSyscallIcSetSelfModule(_In_opt_ PVOID module_base, _In_ size_t image_size
 // trigger false-positive IndirectSyscallBypass alerts.
 void SvSyscallIcSetLateAttachMode(_In_ bool late_attach);
 
+// Initializes kernel-immutable process identity and OS volume prefix for trusted Chromium
+// verification on both x64 and x86. Call before installing hooks so late-attach threads never
+// race against initialization and checks work regardless of syscall instrumentation flags.
+void SvSyscallIcInitProcessIdentity(void);
+
+// Returns true iff BOTH (1) the current process is verified via kernel-immutable
+// ProcessImageFileName as a legitimate Microsoft Edge / WebView2 / Google Chrome executable under
+// OS Program Files AND (2) caller_addr resides in a committed MEM_IMAGE backed by OS System32 /
+// SysWOW64 or the trusted Chromium Program Files install tree (rejects injected shellcode and
+// rogue third-party DLLs inside Chromium processes).
+bool SvSyscallIcIsTrustedChromiumCaller(_In_opt_ const void* caller_addr);
+
 // Registers an inline-hooked ntdll!Nt* stub target address into the 16-byte granularity
 // hooked-stub bitmap. Must be called strictly AFTER WriteCodePatchAtomic succeeds.
 // Safe to invoke before SvSyscallIcInit(); entries are buffered and replayed on init.

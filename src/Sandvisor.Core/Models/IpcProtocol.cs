@@ -571,7 +571,8 @@ public sealed record GuestControlRequest(
     string? HookStagedFileName = null,
     IReadOnlyList<string>? WatchServiceNames = null,
     IReadOnlyList<string>? WatchScheduledTaskNames = null,
-    IReadOnlyList<string>? WatchPersistentPaths = null);
+    IReadOnlyList<string>? WatchPersistentPaths = null,
+    bool? ResetTelemetry = null);
 
 public sealed record GuestControlResponse(
     string RequestId,

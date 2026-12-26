@@ -221,6 +221,7 @@ internal static unsafe partial class HookNative
     internal const uint StillActiveExitCode = 259u;
 
     internal const int ErrorDynamicCodeBlocked = 1655;
+    internal const int StatusBufferOverflow = unchecked((int)0x80000005);
     internal const int StatusAccessDenied = unchecked((int)0xC0000022);
     internal const int StatusDynamicCodeBlocked = unchecked((int)0xC0000604);
 

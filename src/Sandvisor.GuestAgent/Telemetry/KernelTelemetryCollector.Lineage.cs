@@ -7,6 +7,22 @@ namespace Sandvisor.GuestAgent.Services;
 
 public sealed partial class KernelTelemetryCollector
 {
+    private static readonly HashSet<string> s_coreProtectedOsProcessNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "System",
+        "Registry",
+        "smss.exe",
+        "csrss.exe",
+        "wininit.exe",
+        "winlogon.exe",
+        "services.exe",
+        "lsass.exe",
+    };
+
+    private static bool IsCoreProtectedOsProcessName(string? imageName) =>
+        !string.IsNullOrWhiteSpace(imageName)
+        && s_coreProtectedOsProcessNames.Contains(imageName.Trim());
+
     private static readonly HashSet<string> s_noisySystemProcesses = new(StringComparer.OrdinalIgnoreCase)
     {
         "System",
@@ -42,7 +58,10 @@ public sealed partial class KernelTelemetryCollector
         "RuntimeBroker.exe",
         "ShellExperienceHost.exe",
         "ShellHost.exe",
+        "ShellAppRuntime.exe",
         "StartMenuExperienceHost.exe",
+        "ApplicationFrameHost.exe",
+        "OpenWith.exe",
         "SearchHost.exe",
         "SearchApp.exe",
         "SearchIndexer.exe",
@@ -51,6 +70,12 @@ public sealed partial class KernelTelemetryCollector
         "LockApp.exe",
         "TextInputHost.exe",
         "Widgets.exe",
+        "WidgetService.exe",
+        "MoUsoCoreWorker.exe",
+        "UsoClient.exe",
+        "CompatTelRunner.exe",
+        "DeviceCensus.exe",
+        "WMIADAP.exe",
         "svchost.exe",
         "conhost.exe",
         "dllhost.exe",
@@ -1744,7 +1769,8 @@ public sealed partial class KernelTelemetryCollector
         }
 
         string? targetImage = ResolveProcessName(targetPid);
-        if (IsExcludedInfraProcessName(targetImage))
+        if (IsExcludedInfraProcessName(targetImage)
+            || IsCoreProtectedOsProcessName(targetImage))
         {
             return;
         }

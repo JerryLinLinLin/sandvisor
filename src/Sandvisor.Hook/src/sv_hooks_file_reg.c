@@ -342,16 +342,22 @@ static NTSTATUS NTAPI HookNtCreateFile(_Out_ PHANDLE file_handle, _In_ ACCESS_MA
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
 
-  (void)SvTlvAddU32(&tlv, 1u, (uint32_t)desired_access);
-  (void)SvTlvAddU32(&tlv, 2u, (uint32_t)share_access);
-  (void)SvTlvAddU32(&tlv, 3u, (uint32_t)create_disposition);
-  if (file_attributes != 0u) {
-    (void)SvTlvAddU32(&tlv, 4u, (uint32_t)file_attributes);
-  }
-
   const uint64_t aux = ((uint64_t)create_disposition << 32) | (uint64_t)desired_access;
-  SvHookPublishTlvWithCaller(kSvApiNtCreateFile, kSvApiCatFile, event_flags, (int32_t)status,
-                             &caller, aux, &tlv);
+  const bool is_mutating_file_open =
+      create_disposition != 1u /* FILE_OPEN */ ||
+      (desired_access & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL | DELETE |
+                         WRITE_DAC | WRITE_OWNER)) != 0u;
+  if (is_root_probe || event_flags != 0u || is_mutating_file_open ||
+      caller.trust_tier >= kSvCallerTrustApp) {
+    (void)SvTlvAddU32(&tlv, 1u, (uint32_t)desired_access);
+    (void)SvTlvAddU32(&tlv, 2u, (uint32_t)share_access);
+    (void)SvTlvAddU32(&tlv, 3u, (uint32_t)create_disposition);
+    if (file_attributes != 0u) {
+      (void)SvTlvAddU32(&tlv, 4u, (uint32_t)file_attributes);
+    }
+    SvHookPublishTlvWithCaller(kSvApiNtCreateFile, kSvApiCatFile, event_flags, (int32_t)status,
+                               &caller, aux, &tlv);
+  }
 
   if (is_root_probe) {
     (void)SvRingPublishSecuritySignal(kSvSignalAntiVmRootDevice, kSvSeverityHigh, 85u,
@@ -1016,14 +1022,17 @@ static HMODULE WINAPI HookLoadLibraryExW(_In_ LPCWSTR lib_file_name, _In_opt_ HA
 
   uint32_t slot = 0u;
   if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
     char path[224] = {0};
     uint16_t ev_flags = 0u;
     const uint16_t len =
         SvHookReadWideToUtf8((const uint16_t*)lib_file_name, path, sizeof(path), &ev_flags);
-    SvCallerInfo caller = {0};
-    SvClassifyCallerAddress(ret_addr, &caller);
-    SvHookPublishWithCaller(kSvApiLoadLibraryExW, kSvApiCatMemory, ev_flags, (mod != NULL) ? 1 : 0,
-                            &caller, (uint64_t)flags, path, len, NULL, 0u, NULL, 0u);
+    if (ev_flags != 0u || caller.trust_tier >= kSvCallerTrustApp) {
+      SvHookPublishWithCaller(kSvApiLoadLibraryExW, kSvApiCatMemory, ev_flags,
+                              (mod != NULL) ? 1 : 0, &caller, (uint64_t)flags, path, len, NULL, 0u,
+                              NULL, 0u);
+    }
     SvReentrancyLeave(slot);
   }
   return mod;

@@ -190,6 +190,8 @@ public sealed partial class KernelTelemetryCollector
     private long _signalSequence;
     private long _lastPolledSignalSequence;
     private long _hookRingDropped;
+    private long _totalKernelNetworkEventsObserved;
+    private long _bootProcessStartKeyPrefix;
     private long _bulkHighWaterSinceTimestamp;
     private long _bulkSheddingUntilTimestamp;
     private long _lastHealthQueryTimestamp;
@@ -211,6 +213,115 @@ public sealed partial class KernelTelemetryCollector
     internal bool IsCorrelatorActive => Volatile.Read(ref _correlatorRunning) != 0;
 
     internal long HookRingDroppedCount => Volatile.Read(ref _hookRingDropped);
+
+    internal long TotalKernelNetworkEventsObserved => Interlocked.Read(ref _totalKernelNetworkEventsObserved);
+
+    private static readonly string s_windowsSystemAppsPrefix = BuildWindowsSubdirPrefix("SystemApps");
+    private static readonly string s_windowsImmersiveControlPanelPrefix =
+        BuildWindowsSubdirPrefix("ImmersiveControlPanel");
+    private static readonly string s_programFilesWindowsAppsMicrosoftPrefix =
+        BuildProgramFilesWindowsAppsMicrosoftPrefix();
+
+    private static string BuildWindowsSubdirPrefix(string relativeSubdir)
+    {
+        string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        if (string.IsNullOrWhiteSpace(winDir))
+        {
+            winDir = @"C:\Windows";
+        }
+
+        return Path.Combine(winDir.TrimEnd('\\'), relativeSubdir) + @"\";
+    }
+
+    private static string BuildProgramFilesWindowsAppsMicrosoftPrefix()
+    {
+        string pfDir = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        if (string.IsNullOrWhiteSpace(pfDir))
+        {
+            pfDir = @"C:\Program Files";
+        }
+
+        return Path.Combine(pfDir.TrimEnd('\\'), "WindowsApps", "Microsoft.");
+    }
+
+    /// <summary>
+    /// Clears pre-claim warm-standby telemetry queues and signals so background OS activity from
+    /// standby pre-boot never leaks into a newly claimed sandbox session.
+    /// </summary>
+    public void ResetBufferedTelemetryForNewSession()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        lock (_stateLock)
+        {
+            _fileEvents.Clear();
+            _registryEvents.Clear();
+            _networkEvents.Clear();
+            _apiEvents.Clear();
+            _securitySignals.Clear();
+            _healthMetrics.Clear();
+            _pendingMemoryArtifactChunks.Clear();
+            _hookSignalDedupe.Clear();
+            _emittedSignals.Clear();
+            _categoryScores.Clear();
+            _untrackedStartedServices.Clear();
+            _untrackedStartedTasks.Clear();
+            _lastPolledSignalSequence = _signalSequence;
+            Volatile.Write(ref _pendingStreamEventsCount, 0);
+            Volatile.Write(ref _urgentStreamPending, 0);
+            Volatile.Write(ref _pendingMemoryArtifactChunkCount, 0);
+            Volatile.Write(ref _pendingMemoryArtifactBytes, 0L);
+            Interlocked.Exchange(ref _totalKernelNetworkEventsObserved, 0L);
+
+            if (_trackedPids.Count == 0 && _processesByInstanceKey.Count > 0)
+            {
+                _processesByInstanceKey.Clear();
+                _activeInstanceKeyByPid.Clear();
+                _activeStartKeyByPid.Clear();
+                _cachedSortedProcesses = [];
+                _processesDirty = true;
+                _processRevision++;
+            }
+        }
+    }
+
+    private bool IsImmutableWindowsShellAppProcess(int pid)
+    {
+        string? imagePath = TryQueryLiveProcessImagePath(pid);
+        if (string.IsNullOrWhiteSpace(imagePath))
+        {
+            return false;
+        }
+
+        string normalized = imagePath.Trim();
+        if (normalized.StartsWith(@"\\?\", StringComparison.Ordinal))
+        {
+            normalized = normalized[4..];
+        }
+
+        return normalized.StartsWith(s_windowsSystemAppsPrefix, StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith(s_windowsImmersiveControlPanelPrefix, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private bool IsImmutableMicrosoftWindowsAppProcess(int pid)
+    {
+        string? imagePath = TryQueryLiveProcessImagePath(pid);
+        if (string.IsNullOrWhiteSpace(imagePath))
+        {
+            return false;
+        }
+
+        string normalized = imagePath.Trim();
+        if (normalized.StartsWith(@"\\?\", StringComparison.Ordinal))
+        {
+            normalized = normalized[4..];
+        }
+
+        return normalized.StartsWith(s_programFilesWindowsAppsMicrosoftPrefix, StringComparison.OrdinalIgnoreCase);
+    }
 
     public void ConfigureReverseMonitoringIdentity(
         string? serviceName,
@@ -1454,7 +1565,8 @@ public sealed partial class KernelTelemetryCollector
 
             case 5: // OpenProcess
             {
-                if (!_trackedPidSet.ContainsKey(callerPid) && IsNoisySystemProcess(callerName))
+                if (!_trackedPidSet.ContainsKey(callerPid)
+                    && (IsNoisySystemProcess(callerName) || IsImmutableWindowsShellAppProcess(callerPid)))
                 {
                     return;
                 }
@@ -1493,7 +1605,8 @@ public sealed partial class KernelTelemetryCollector
 
             case 6: // OpenThread
             {
-                if (!_trackedPidSet.ContainsKey(callerPid) && IsNoisySystemProcess(callerName))
+                if (!_trackedPidSet.ContainsKey(callerPid)
+                    && (IsNoisySystemProcess(callerName) || IsImmutableWindowsShellAppProcess(callerPid)))
                 {
                     return;
                 }
@@ -1725,6 +1838,18 @@ public sealed partial class KernelTelemetryCollector
                 string normalizedCandidate = NormalizeDevicePath(rawFileName);
                 if (!string.IsNullOrEmpty(agentDir) && IsSameOrUnderDirectory(normalizedCandidate, agentDir))
                 {
+                    // When ShellExecuteExW launches a first-party MSIX App Execution Alias (such as
+                    // Windows 11 Store Notepad) from RailProcessLauncher, Windows AppModel inspects
+                    // the launching parent executable path itself. Suppress only that exact read by
+                    // an immutable TrustedInstaller-owned WindowsApps\Microsoft.* process.
+                    string? currentExePath = Environment.ProcessPath;
+                    if (!string.IsNullOrWhiteSpace(currentExePath)
+                        && string.Equals(normalizedCandidate, currentExePath, StringComparison.OrdinalIgnoreCase)
+                        && IsImmutableMicrosoftWindowsAppProcess(processId))
+                    {
+                        return;
+                    }
+
                     EmitTierASignal(
                         processId,
                         processStartKey,

@@ -180,6 +180,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         _runtime.AttachTelemetryAuditReaders(
             GetMaxGuestNetworkSequence,
             CountGuestNetworkEventsAfterSequence,
+            GetMaxHealthMetricId,
+            GetLatestGuestKernelNetworkObservedCount,
             TryGetCopiedInBaselineFiles,
             CountUnreportedOfflineFiles,
             TryGetPersistentWatchlistSeed);
@@ -1021,6 +1023,74 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 out long count))
             {
                 return count;
+            }
+        }
+        catch (Exception ex) when (ex is SqliteException or IOException or UnauthorizedAccessException or ObjectDisposedException)
+        {
+            // Best-effort read for host network mismatch audit.
+        }
+
+        return 0L;
+    }
+
+    public long GetMaxHealthMetricId(string sandboxId)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId) || Volatile.Read(ref _disposed) != 0)
+        {
+            return 0L;
+        }
+
+        string trimmedId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return 0L;
+        }
+
+        try
+        {
+            if (TryExecuteWithDatabase(
+                trimmedId,
+                fallbackName: null,
+                createIfMissing: false,
+                preOpenGuard: null,
+                static db => db.GetMaxHealthMetricId(),
+                out long maxId))
+            {
+                return maxId;
+            }
+        }
+        catch (Exception ex) when (ex is SqliteException or IOException or UnauthorizedAccessException or ObjectDisposedException)
+        {
+            // Best-effort read for host network mismatch audit.
+        }
+
+        return 0L;
+    }
+
+    public long GetLatestGuestKernelNetworkObservedCount(string sandboxId, long afterHealthMetricId = 0)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId) || Volatile.Read(ref _disposed) != 0)
+        {
+            return 0L;
+        }
+
+        string trimmedId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return 0L;
+        }
+
+        try
+        {
+            if (TryExecuteWithDatabase(
+                trimmedId,
+                fallbackName: null,
+                createIfMissing: false,
+                preOpenGuard: null,
+                db => db.GetLatestGuestKernelNetworkObservedCount(afterHealthMetricId),
+                out long observed))
+            {
+                return observed;
             }
         }
         catch (Exception ex) when (ex is SqliteException or IOException or UnauthorizedAccessException or ObjectDisposedException)

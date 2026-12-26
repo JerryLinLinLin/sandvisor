@@ -303,13 +303,28 @@ public sealed partial class InspectorViewModel
                     payload: net,
                     seed: (int)(net.Sequence * 59)));
 
-                if (TryResolveOwnerProcess(procNodeIdByPid, net.ProcessId, fallbackRootId, out string ownerId))
+                if (net.ProcessId > 0
+                    && TryResolveOwnerProcess(procNodeIdByPid, net.ProcessId, fallbackRootId, out string ownerId))
                 {
                     edges.Add(new BehaviorGraphEdge
                     {
                         SourceId = ownerId,
                         TargetId = id,
                         IsDanger = net.IsBlocked,
+                    });
+                }
+                else if (net.ProcessId <= 0
+                    && !string.IsNullOrWhiteSpace(fallbackRootId)
+                    && net.IsBlocked)
+                {
+                    // Unattributed host-enforced network blocks (ProcessId == 0) render with a
+                    // dashed edge so they are visually distinct from direct process-attributed traffic.
+                    edges.Add(new BehaviorGraphEdge
+                    {
+                        SourceId = fallbackRootId,
+                        TargetId = id,
+                        IsDanger = true,
+                        IsDashed = true,
                     });
                 }
             }

@@ -905,6 +905,9 @@ internal sealed unsafe class ApiHookInjector
         return false;
     }
 
+    internal static ulong TryQueryCurrentProcessStartKey() =>
+        TryQueryProcessStartKey(HookNative.CurrentProcessPseudoHandle);
+
     internal static ulong TryQueryProcessStartKey(nint processHandle)
     {
         HookNative.ProcessTelemetryIdInformation info = default;
@@ -915,7 +918,12 @@ internal sealed unsafe class ApiHookInjector
             &info,
             (uint)sizeof(HookNative.ProcessTelemetryIdInformation),
             out _);
-        return status >= 0 ? info.ProcessStartKey : 0ul;
+        // ProcessTelemetryIdInformation appends variable-length image/command-line strings after the
+        // 96-byte fixed header, so a 128-byte fixed buffer normally returns STATUS_BUFFER_OVERFLOW
+        // (0x80000005) while still populating HeaderSize, ProcessId, and ProcessStartKey completely.
+        return (status >= 0 || status == HookNative.StatusBufferOverflow) && info.HeaderSize >= 24u
+            ? info.ProcessStartKey
+            : 0ul;
     }
 
     internal static bool IsTargetProcessLoaderInitialized(nint processHandle, bool isWow64)

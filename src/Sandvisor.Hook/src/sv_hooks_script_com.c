@@ -16,6 +16,7 @@
 #include "sv_reentrancy.h"
 #include "sv_ring.h"
 #include "sv_seh.h"
+#include "sv_syscall_ic.h"
 #include "sv_tlv_encoder.h"
 
 // Minimal CLR CORINFO_METHOD_INFO stable prefix (first 4 fields across .NET 4.8 and .NET 6-10).
@@ -1672,11 +1673,20 @@ static uint32_t WINAPI HookJs9RunSerializedScript(_In_ LPCWSTR script, _In_ uint
 
 __declspec(noinline) static void EmitComClsidSignals(_In_ const GUID* clsid, _In_ DWORD cls_context,
                                                      _In_ const SvCallerInfo* caller,
+                                                     _In_opt_ const void* ret_addr,
                                                      _In_ bool has_remote_server) {
   if (IsChromiumAbeClsid(clsid)) {
-    (void)SvRingPublishSecuritySignal(kSvSignalChromiumAbeAttempt, kSvSeverityCritical, 92u,
-                                      caller->trust_tier, caller->caller_rva, (uint64_t)cls_context,
-                                      NULL, 0u);
+    // Legitimate Edge/Chrome/WebView2 executables in OS Program Files routinely instantiate their
+    // own IElevator COM service to decrypt their own profile; verify BOTH the host process AND
+    // that the caller return address lives inside a committed MEM_IMAGE backed by OS System32 /
+    // SysWOW64 or the trusted Chromium install tree (so injected shellcode or rogue DLLs inside
+    // Edge/Chrome still fire ChromiumAbeAttempt).
+    if (caller->trust_tier == kSvCallerTrustUnbackedExec ||
+        !SvSyscallIcIsTrustedChromiumCaller(ret_addr)) {
+      (void)SvRingPublishSecuritySignal(kSvSignalChromiumAbeAttempt, kSvSeverityCritical, 92u,
+                                        caller->trust_tier, caller->caller_rva, (uint64_t)cls_context,
+                                        NULL, 0u);
+    }
     return;
   }
 
@@ -1687,10 +1697,13 @@ __declspec(noinline) static void EmitComClsidSignals(_In_ const GUID* clsid, _In
     return;
   }
 
+  // Exclude CLSID_ShellLink (benign .lnk shortcut reading/writing) from WMI lateral-movement
+  // alerts, and require app/unbacked caller trust tier for local CLSID_WbemLocator /
+  // CLSID_ShellWindows so internal OS COM initialization does not false-positive.
   const bool is_wbem = GuidEquals(clsid, &kSvClsidWbemLocator);
-  const bool is_shell =
-      GuidEquals(clsid, &kSvClsidShellLink) || GuidEquals(clsid, &kSvClsidShellWindows);
-  if (is_wbem || is_shell || has_remote_server) {
+  const bool is_shell_windows = GuidEquals(clsid, &kSvClsidShellWindows);
+  if (has_remote_server ||
+      ((is_wbem || is_shell_windows) && caller->trust_tier >= kSvCallerTrustApp)) {
     char guid_str[40] = {0};
     const uint16_t dlen = (uint16_t)SvFormatGuid(clsid, guid_str, sizeof(guid_str));
     const SvSignalSeverity sev =
@@ -1749,7 +1762,7 @@ static HRESULT WINAPI HookCoCreateInstance(_In_ const GUID* rclsid, _In_opt_ PVO
         }
         SvHookPublishTlvWithCaller(kSvApiCoCreateInstance, kSvApiCatComWmi, 0u, (int32_t)hr,
                                    &caller, (uint64_t)cls_context, &tlv);
-        EmitComClsidSignals(&clsid, cls_context, &caller, false);
+        EmitComClsidSignals(&clsid, cls_context, &caller, ret_addr, false);
       }
 
       if (SUCCEEDED(hr) && ppv != NULL) {
@@ -1804,7 +1817,7 @@ static HRESULT WINAPI HookCoCreateInstanceEx(_In_ const GUID* rclsid, _In_opt_ P
         }
         SvHookPublishTlvWithCaller(kSvApiCoCreateInstanceEx, kSvApiCatComWmi, 0u, (int32_t)hr,
                                    &caller, (uint64_t)cls_ctx, &tlv);
-        EmitComClsidSignals(&clsid, cls_ctx, &caller, has_remote);
+        EmitComClsidSignals(&clsid, cls_ctx, &caller, ret_addr, has_remote);
       }
 
       if (SUCCEEDED(hr) && results != NULL && count > 0u) {

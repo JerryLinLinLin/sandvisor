@@ -296,6 +296,12 @@ internal sealed class OfflineRegistryHiveDiffer
                 SnapshotValueRecord curr = pair.Value;
                 if (!baseline.Values.TryGetValue(pair.Key, out SnapshotValueRecord prev))
                 {
+                    if (!curr.IsAgentServiceKey
+                        && IsUnmodifiedWindowsPerUserServiceInstance(curr, baseline, active))
+                    {
+                        continue;
+                    }
+
                     bool isAgentTamper = curr.IsAgentServiceKey;
                     entries.Add(new OfflineRegistryDiffEntry(
                         HiveName: curr.HiveName,
@@ -345,6 +351,12 @@ internal sealed class OfflineRegistryHiveDiffer
                 if (!active.Values.ContainsKey(pair.Key))
                 {
                     SnapshotValueRecord prev = pair.Value;
+                    if (!prev.IsAgentServiceKey
+                        && IsUnmodifiedWindowsPerUserServiceInstance(prev, baseline, baseline))
+                    {
+                        continue;
+                    }
+
                     bool isAgentTamper = prev.IsAgentServiceKey;
                     entries.Add(new OfflineRegistryDiffEntry(
                         HiveName: prev.HiveName,
@@ -481,6 +493,161 @@ internal sealed class OfflineRegistryHiveDiffer
             GuestAgentServiceTampered: agentServiceTampered,
             GuestAgentServiceTamperDetail: agentServiceTamperDetail,
             ReplayedDirtyHiveCount: active.ReplayedDirtyHiveCount + (baseline?.ReplayedDirtyHiveCount ?? 0));
+    }
+
+    private static bool IsUnmodifiedWindowsPerUserServiceInstance(
+        SnapshotValueRecord record,
+        VolumeRegistrySnapshot baseline,
+        VolumeRegistrySnapshot ownerSnapshot)
+    {
+        // Windows automatically creates per-user session service instances under
+        // HKLM\SYSTEM\ControlSetNNN\Services\<TemplateName>_<HexLuid> on every interactive logon
+        // (e.g., AarSvc_4f99a, CDPUserSvc_4f99a, WpnUserService_4f99a). Treat a service instance as
+        // OS housekeeping ONLY when:
+        //  1. Its name ends with _<4..8 hex chars> and <TemplateName> existed in the baseline hive
+        //     with SERVICE_USER_SERVICE (0x40) in Type;
+        //  2. The instance itself carries SERVICE_USER_SERVICE | SERVICE_USERSERVICE_INSTANCE (0xC0)
+        //     in Type; and
+        //  3. Its ImagePath and ServiceDll (if present) match the baseline template unmodified.
+        const uint ServiceUserServiceFlag = 0x40u;
+        const uint ServiceUserServiceInstanceFlag = 0x80u;
+        const uint ServiceUserServiceInstanceMask = ServiceUserServiceFlag | ServiceUserServiceInstanceFlag;
+
+        if (!string.Equals(record.HiveName, "SYSTEM", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        const string ServicesMarker = @"\Services\";
+        int servicesIdx = record.KeyPath.IndexOf(ServicesMarker, StringComparison.OrdinalIgnoreCase);
+        if (servicesIdx < 0)
+        {
+            return false;
+        }
+
+        int svcNameStart = servicesIdx + ServicesMarker.Length;
+        if (svcNameStart >= record.KeyPath.Length)
+        {
+            return false;
+        }
+
+        int nextSlash = record.KeyPath.IndexOf('\\', svcNameStart);
+        string serviceName = nextSlash >= 0
+            ? record.KeyPath[svcNameStart..nextSlash]
+            : record.KeyPath[svcNameStart..];
+
+        int underscoreIdx = serviceName.LastIndexOf('_');
+        if (underscoreIdx <= 0 || underscoreIdx >= serviceName.Length - 1)
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> luidSuffix = serviceName.AsSpan(underscoreIdx + 1);
+        if (luidSuffix.Length is < 4 or > 8)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < luidSuffix.Length; i++)
+        {
+            if (!Uri.IsHexDigit(luidSuffix[i]))
+            {
+                return false;
+            }
+        }
+
+        string templateServiceName = serviceName[..underscoreIdx];
+        string serviceRootPrefix = record.KeyPath[..svcNameStart];
+        string instanceRootKey = string.Concat(serviceRootPrefix, serviceName);
+        string templateRootKey = string.Concat(serviceRootPrefix, templateServiceName);
+
+        if (!TryReadSnapshotDword(baseline, templateRootKey, "Type", out uint templateType)
+            || (templateType & ServiceUserServiceFlag) == 0u)
+        {
+            return false;
+        }
+
+        // Instance Type must preserve the exact baseline template service type bits and add ONLY
+        // SERVICE_USERSERVICE_INSTANCE (0x80).
+        if (!TryReadSnapshotDword(ownerSnapshot, instanceRootKey, "Type", out uint instanceType)
+            || (instanceType & ServiceUserServiceInstanceMask) != ServiceUserServiceInstanceMask
+            || (instanceType & ~ServiceUserServiceInstanceFlag) != (templateType & ~ServiceUserServiceInstanceFlag))
+        {
+            return false;
+        }
+
+        if (!ServiceValueMatchesBaselineTemplate(ownerSnapshot, baseline, instanceRootKey, templateRootKey, "ImagePath")
+            || !ServiceValueMatchesBaselineTemplate(ownerSnapshot, baseline, instanceRootKey, templateRootKey, "FailureCommand")
+            || !ServiceValueMatchesBaselineTemplate(
+                ownerSnapshot,
+                baseline,
+                string.Concat(instanceRootKey, @"\Parameters"),
+                string.Concat(templateRootKey, @"\Parameters"),
+                "ServiceDll"))
+        {
+            return false;
+        }
+
+        // Every specific value being filtered (except Type on the instance root, already verified above)
+        // must itself exist on the baseline template at the corresponding relative path with the exact
+        // same value so newly injected values such as FailureCommand or rogue subkeys are never hidden.
+        string relativeSubpath = record.KeyPath.Length > instanceRootKey.Length
+            ? record.KeyPath[instanceRootKey.Length..]
+            : string.Empty;
+        if (relativeSubpath.Length == 0
+            && string.Equals(record.ValueName, "Type", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        string correspondingTemplateKey = string.Concat(templateRootKey, relativeSubpath);
+        string templateLookup = string.Concat(correspondingTemplateKey, "\0", record.ValueName);
+        return baseline.Values.TryGetValue(templateLookup, out SnapshotValueRecord baselineRecord)
+            && string.Equals(
+                baselineRecord.ValuePreview.Trim(),
+                record.ValuePreview.Trim(),
+                StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool TryReadSnapshotDword(
+        VolumeRegistrySnapshot snapshot,
+        string keyPath,
+        string valueName,
+        out uint value)
+    {
+        value = 0u;
+        string lookup = string.Concat(keyPath, "\0", valueName);
+        if (!snapshot.Values.TryGetValue(lookup, out SnapshotValueRecord rec)
+            || string.IsNullOrWhiteSpace(rec.ValuePreview))
+        {
+            return false;
+        }
+
+        string preview = rec.ValuePreview.Trim();
+        if (preview.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+        {
+            return uint.TryParse(preview.AsSpan(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out value);
+        }
+
+        return uint.TryParse(preview, NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
+    }
+
+    private static bool ServiceValueMatchesBaselineTemplate(
+        VolumeRegistrySnapshot instanceSnapshot,
+        VolumeRegistrySnapshot baselineSnapshot,
+        string instanceKeyPath,
+        string templateKeyPath,
+        string valueName)
+    {
+        string instanceLookup = string.Concat(instanceKeyPath, "\0", valueName);
+        if (!instanceSnapshot.Values.TryGetValue(instanceLookup, out SnapshotValueRecord instanceVal))
+        {
+            return true;
+        }
+
+        string templateLookup = string.Concat(templateKeyPath, "\0", valueName);
+        return baselineSnapshot.Values.TryGetValue(templateLookup, out SnapshotValueRecord templateVal)
+            && string.Equals(instanceVal.ValuePreview, templateVal.ValuePreview, StringComparison.OrdinalIgnoreCase);
     }
 
     internal static byte[]? LoadHiveWithDirtyLogReplay(string hivePath, out bool replayedDirtyLogs)

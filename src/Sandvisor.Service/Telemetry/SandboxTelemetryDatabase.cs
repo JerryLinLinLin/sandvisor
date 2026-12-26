@@ -1302,6 +1302,73 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         }
     }
 
+    public long GetMaxHealthMetricId()
+    {
+        lock (_readLock)
+        {
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
+
+            using SqliteCommand cmd = _readConnection.CreateCommand();
+            cmd.CommandText = "SELECT COALESCE(MAX(id), 0) FROM telemetry_health_metrics;";
+            object? scalar = cmd.ExecuteScalar();
+            return scalar is null or DBNull ? 0L : Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+        }
+    }
+
+    public long GetLatestGuestKernelNetworkObservedCount(long afterHealthMetricId = 0)
+    {
+        lock (_readLock)
+        {
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
+
+            using SqliteCommand cmd = _readConnection.CreateCommand();
+            cmd.CommandText = """
+                SELECT detail
+                FROM telemetry_health_metrics
+                WHERE id > @afterId AND detail IS NOT NULL
+                ORDER BY id DESC
+                LIMIT 12;
+                """;
+            cmd.Parameters.AddWithValue("@afterId", afterHealthMetricId);
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                if (!reader.IsDBNull(0)
+                    && TryParseHealthMetricLongField(reader.GetString(0), "NetObs=", out long observed))
+                {
+                    return observed;
+                }
+            }
+
+            return 0L;
+        }
+    }
+
+    internal static bool TryParseHealthMetricLongField(string detail, string token, out long value)
+    {
+        value = 0L;
+        if (string.IsNullOrEmpty(detail))
+        {
+            return false;
+        }
+
+        int idx = detail.IndexOf(token, StringComparison.Ordinal);
+        if (idx < 0)
+        {
+            return false;
+        }
+
+        int start = idx + token.Length;
+        int end = start;
+        while (end < detail.Length && char.IsAsciiDigit(detail[end]))
+        {
+            end++;
+        }
+
+        return end > start
+            && long.TryParse(detail.AsSpan(start, end - start), NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
+    }
+
     public int CountUnreportedOfflineFiles(IReadOnlyList<TelemetryFileEvent> offlineFiles)
     {
         ArgumentNullException.ThrowIfNull(offlineFiles);
@@ -2961,7 +3028,12 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 parent_process_start_key = CASE WHEN excluded.parent_process_start_key <> 0 THEN excluded.parent_process_start_key ELSE processes.parent_process_start_key END,
                 creator_process_id = CASE WHEN excluded.creator_process_id > 0 THEN excluded.creator_process_id ELSE processes.creator_process_id END,
                 creation_method = CASE WHEN excluded.creation_method IS NOT NULL AND length(trim(excluded.creation_method)) > 0 THEN excluded.creation_method ELSE processes.creation_method END,
-                image_name = CASE WHEN length(trim(excluded.image_name)) > 0 THEN excluded.image_name ELSE processes.image_name END,
+                image_name = CASE
+                    WHEN length(trim(excluded.image_name)) > 0
+                         AND (excluded.image_name NOT LIKE 'pid-%' OR processes.image_name = '' OR processes.image_name LIKE 'pid-%')
+                    THEN excluded.image_name
+                    ELSE processes.image_name
+                END,
                 image_path = CASE WHEN excluded.image_path IS NOT NULL AND length(trim(excluded.image_path)) > 0 THEN excluded.image_path ELSE processes.image_path END,
                 command_line = CASE WHEN excluded.command_line IS NOT NULL AND length(trim(excluded.command_line)) > 0 THEN excluded.command_line ELSE processes.command_line END,
                 started_at_ticks = CASE WHEN processes.started_at_ticks > 0 THEN processes.started_at_ticks ELSE excluded.started_at_ticks END,
@@ -2977,7 +3049,9 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 OR (excluded.parent_process_start_key <> 0 AND processes.parent_process_start_key IS NOT excluded.parent_process_start_key)
                 OR (excluded.creator_process_id > 0 AND processes.creator_process_id IS NOT excluded.creator_process_id)
                 OR (excluded.creation_method IS NOT NULL AND length(trim(excluded.creation_method)) > 0 AND processes.creation_method IS NOT excluded.creation_method)
-                OR (length(trim(excluded.image_name)) > 0 AND processes.image_name IS NOT excluded.image_name)
+                OR (length(trim(excluded.image_name)) > 0
+                    AND (excluded.image_name NOT LIKE 'pid-%' OR processes.image_name = '' OR processes.image_name LIKE 'pid-%')
+                    AND processes.image_name IS NOT excluded.image_name)
                 OR (excluded.image_path IS NOT NULL AND length(trim(excluded.image_path)) > 0 AND processes.image_path IS NOT excluded.image_path)
                 OR (excluded.command_line IS NOT NULL AND length(trim(excluded.command_line)) > 0 AND processes.command_line IS NOT excluded.command_line)
                 OR (processes.started_at_ticks <= 0 AND excluded.started_at_ticks > 0)
@@ -3101,9 +3175,62 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         bool hasBootScope = !string.IsNullOrEmpty(_bootInstanceScope);
         if (incoming.ProcessStartKey > 0)
         {
-            return hasBootScope
+            string canonicalKey = hasBootScope
                 ? string.Create(CultureInfo.InvariantCulture, $"{_bootInstanceScope}:k:{incoming.ProcessStartKey}")
                 : string.Create(CultureInfo.InvariantCulture, $"k:{incoming.ProcessStartKey}");
+
+            // Promote any provisional pre-ETW row (process_start_key = 0) for the same PID in this boot
+            // scope into the canonical ProcessStartKey row so directly launched processes never appear twice.
+            if (incoming.ProcessId > 0)
+            {
+                PromoteProvisionalProcessRowLocked(tx, incoming, startedAtTicks, canonicalKey, hasBootScope);
+            }
+
+            return canonicalKey;
+        }
+
+        if (incoming.ProcessId > 0)
+        {
+            // If an alive canonical ProcessStartKey row already exists for this PID (with compatible
+            // image_name) in this boot scope, reuse it instead of spawning a duplicate provisional
+            // p:<pid>:<ticks> row. Restricting to is_alive = 1 + compatible image_name prevents PID
+            // reuse (even if a prior process missed ProcessStop) from hijacking an unrelated row.
+            using SqliteCommand findCanonicalCmd = _connection.CreateCommand();
+            findCanonicalCmd.Transaction = tx;
+            findCanonicalCmd.CommandText = hasBootScope
+                ? """
+                  SELECT instance_key
+                  FROM processes
+                  WHERE process_id = @pid
+                    AND process_start_key <> 0
+                    AND is_alive = 1
+                    AND instance_key LIKE @bootPrefix
+                    AND (image_name = '' OR image_name LIKE 'pid-%' OR @imageName = '' OR @imageName LIKE 'pid-%' OR image_name = @imageName COLLATE NOCASE)
+                  ORDER BY started_at_ticks DESC
+                  LIMIT 1;
+                  """
+                : """
+                  SELECT instance_key
+                  FROM processes
+                  WHERE process_id = @pid
+                    AND process_start_key <> 0
+                    AND is_alive = 1
+                    AND (image_name = '' OR image_name LIKE 'pid-%' OR @imageName = '' OR @imageName LIKE 'pid-%' OR image_name = @imageName COLLATE NOCASE)
+                  ORDER BY started_at_ticks DESC
+                  LIMIT 1;
+                  """;
+            findCanonicalCmd.Parameters.AddWithValue("@pid", incoming.ProcessId);
+            findCanonicalCmd.Parameters.AddWithValue("@imageName", incoming.ImageName ?? string.Empty);
+            if (hasBootScope)
+            {
+                findCanonicalCmd.Parameters.AddWithValue("@bootPrefix", $"{_bootInstanceScope}:%");
+            }
+
+            object? canonicalExisting = findCanonicalCmd.ExecuteScalar();
+            if (canonicalExisting is string canonicalStr && !string.IsNullOrEmpty(canonicalStr))
+            {
+                return canonicalStr;
+            }
         }
 
         if (startedAtTicks > 0)
@@ -3148,6 +3275,127 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         return hasBootScope
             ? string.Create(CultureInfo.InvariantCulture, $"{_bootInstanceScope}:p:{incoming.ProcessId}:0")
             : string.Create(CultureInfo.InvariantCulture, $"p:{incoming.ProcessId}:0");
+    }
+
+    private void PromoteProvisionalProcessRowLocked(
+        SqliteTransaction tx,
+        TelemetryProcessRecord incoming,
+        long startedAtTicks,
+        string canonicalKey,
+        bool hasBootScope)
+    {
+        const long FastExitMergeWindowTicks = 5L * TimeSpan.TicksPerSecond;
+
+        using SqliteCommand findProvCmd = _connection.CreateCommand();
+        findProvCmd.Transaction = tx;
+        findProvCmd.CommandText = hasBootScope
+            ? """
+              SELECT instance_key
+              FROM processes
+              WHERE process_id = @pid
+                AND process_start_key = 0
+                AND instance_key LIKE @bootPrefix
+                AND (image_name = '' OR image_name LIKE 'pid-%' OR @imageName = '' OR @imageName LIKE 'pid-%' OR image_name = @imageName COLLATE NOCASE)
+                AND (is_alive = 1 OR ABS(started_at_ticks - @startedTicks) <= @mergeWindow)
+              ORDER BY is_alive DESC, started_at_ticks DESC
+              LIMIT 1;
+              """
+            : """
+              SELECT instance_key
+              FROM processes
+              WHERE process_id = @pid
+                AND process_start_key = 0
+                AND (image_name = '' OR image_name LIKE 'pid-%' OR @imageName = '' OR @imageName LIKE 'pid-%' OR image_name = @imageName COLLATE NOCASE)
+                AND (is_alive = 1 OR ABS(started_at_ticks - @startedTicks) <= @mergeWindow)
+              ORDER BY is_alive DESC, started_at_ticks DESC
+              LIMIT 1;
+              """;
+        findProvCmd.Parameters.AddWithValue("@pid", incoming.ProcessId);
+        findProvCmd.Parameters.AddWithValue("@imageName", incoming.ImageName ?? string.Empty);
+        findProvCmd.Parameters.AddWithValue("@startedTicks", startedAtTicks);
+        findProvCmd.Parameters.AddWithValue("@mergeWindow", FastExitMergeWindowTicks);
+        if (hasBootScope)
+        {
+            findProvCmd.Parameters.AddWithValue("@bootPrefix", $"{_bootInstanceScope}:%");
+        }
+
+        object? provObj = findProvCmd.ExecuteScalar();
+        if (provObj is not string provKey
+            || string.IsNullOrEmpty(provKey)
+            || string.Equals(provKey, canonicalKey, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        using SqliteCommand existsCmd = _connection.CreateCommand();
+        existsCmd.Transaction = tx;
+        existsCmd.CommandText = "SELECT 1 FROM processes WHERE instance_key = @canonicalKey LIMIT 1;";
+        existsCmd.Parameters.AddWithValue("@canonicalKey", canonicalKey);
+        bool canonicalAlreadyExists = existsCmd.ExecuteScalar() is not null;
+
+        if (!canonicalAlreadyExists)
+        {
+            using SqliteCommand renameCmd = _connection.CreateCommand();
+            renameCmd.Transaction = tx;
+            renameCmd.CommandText = "UPDATE processes SET instance_key = @canonicalKey WHERE instance_key = @provKey;";
+            renameCmd.Parameters.AddWithValue("@canonicalKey", canonicalKey);
+            renameCmd.Parameters.AddWithValue("@provKey", provKey);
+            _ = renameCmd.ExecuteNonQuery();
+            return;
+        }
+
+        int provIsRoot = 0;
+        int provPpid = 0;
+        int provCreatorPid = 0;
+        string? provCreationMethod = null;
+        string? provImagePath = null;
+        string? provCommandLine = null;
+
+        using (SqliteCommand readProvCmd = _connection.CreateCommand())
+        {
+            readProvCmd.Transaction = tx;
+            readProvCmd.CommandText = """
+                SELECT is_tracked_root, parent_process_id, creator_process_id, creation_method, image_path, command_line
+                FROM processes
+                WHERE instance_key = @provKey
+                LIMIT 1;
+                """;
+            readProvCmd.Parameters.AddWithValue("@provKey", provKey);
+            using SqliteDataReader reader = readProvCmd.ExecuteReader();
+            if (reader.Read())
+            {
+                provIsRoot = reader.IsDBNull(0) ? 0 : reader.GetInt32(0);
+                provPpid = reader.IsDBNull(1) ? 0 : reader.GetInt32(1);
+                provCreatorPid = reader.IsDBNull(2) ? 0 : reader.GetInt32(2);
+                provCreationMethod = reader.IsDBNull(3) ? null : reader.GetString(3);
+                provImagePath = reader.IsDBNull(4) ? null : reader.GetString(4);
+                provCommandLine = reader.IsDBNull(5) ? null : reader.GetString(5);
+            }
+        }
+
+        using SqliteCommand mergeRootCmd = _connection.CreateCommand();
+        mergeRootCmd.Transaction = tx;
+        mergeRootCmd.CommandText = """
+            UPDATE processes
+            SET
+                is_tracked_root = (is_tracked_root OR @provIsRoot),
+                parent_process_id = CASE WHEN parent_process_id <= 0 AND @provPpid > 0 THEN @provPpid ELSE parent_process_id END,
+                creator_process_id = CASE WHEN creator_process_id <= 0 AND @provCreatorPid > 0 THEN @provCreatorPid ELSE creator_process_id END,
+                creation_method = CASE WHEN (creation_method IS NULL OR length(trim(creation_method)) = 0) AND @provCreationMethod IS NOT NULL AND length(trim(@provCreationMethod)) > 0 THEN @provCreationMethod ELSE creation_method END,
+                image_path = CASE WHEN (image_path IS NULL OR length(trim(image_path)) = 0) AND @provImagePath IS NOT NULL AND length(trim(@provImagePath)) > 0 THEN @provImagePath ELSE image_path END,
+                command_line = CASE WHEN (command_line IS NULL OR length(trim(command_line)) = 0) AND @provCommandLine IS NOT NULL AND length(trim(@provCommandLine)) > 0 THEN @provCommandLine ELSE command_line END
+            WHERE instance_key = @canonicalKey;
+            DELETE FROM processes WHERE instance_key = @provKey;
+            """;
+        mergeRootCmd.Parameters.AddWithValue("@canonicalKey", canonicalKey);
+        mergeRootCmd.Parameters.AddWithValue("@provKey", provKey);
+        mergeRootCmd.Parameters.AddWithValue("@provIsRoot", provIsRoot);
+        mergeRootCmd.Parameters.AddWithValue("@provPpid", provPpid);
+        mergeRootCmd.Parameters.AddWithValue("@provCreatorPid", provCreatorPid);
+        mergeRootCmd.Parameters.AddWithValue("@provCreationMethod", ToDbValue(provCreationMethod));
+        mergeRootCmd.Parameters.AddWithValue("@provImagePath", ToDbValue(provImagePath));
+        mergeRootCmd.Parameters.AddWithValue("@provCommandLine", ToDbValue(provCommandLine));
+        _ = mergeRootCmd.ExecuteNonQuery();
     }
 
     private int MergeProcessIconsLocked(

@@ -698,6 +698,11 @@ public sealed partial class GuestControlServer
 
     private GuestControlResponse HandleConfigureTelemetry(GuestControlRequest request)
     {
+        if (request.ResetTelemetry == true)
+        {
+            _telemetryCollector.ResetBufferedTelemetryForNewSession();
+        }
+
         if (request.WatchLaunchPaths is { Count: > 0 })
         {
             _telemetryCollector.AddWatchedLaunchPaths(request.WatchLaunchPaths);
@@ -733,7 +738,8 @@ public sealed partial class GuestControlServer
         bool hasPersistenceSeeds = request.WatchPersistentPaths is { Count: > 0 }
             || request.WatchServiceNames is { Count: > 0 }
             || request.WatchScheduledTaskNames is { Count: > 0 };
-        if (_telemetryCollector.IsTelemetryEnabled
+        if (request.ResetTelemetry != true
+            && _telemetryCollector.IsTelemetryEnabled
             && (request.TelemetryEnabled == true || hasPersistenceSeeds))
         {
             _telemetryCollector.RetroactivelyAdoptMatchingBootProcesses();
