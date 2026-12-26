@@ -187,15 +187,15 @@ internal sealed partial class SandboxTelemetryDatabase
         bool isMonitoringEnabled,
         bool includePrimaryProcessIcon)
     {
-        lock (_syncLock)
+        lock (_readLock)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
 
-            int processCount = (int)ExecuteScalarLongLocked("SELECT COUNT(*) FROM processes;");
-            int artifactCount = (int)ExecuteScalarLongLocked("SELECT COUNT(*) FROM artifacts;");
-            int extractableArtifactCount = (int)ExecuteScalarLongLocked("SELECT COUNT(*) FROM artifacts WHERE can_extract = 1;");
-            int persistenceCount = (int)ExecuteScalarLongLocked("SELECT COUNT(*) FROM registry_events WHERE is_persistence = 1;");
-            int blockedNetworkCount = (int)ExecuteScalarLongLocked("SELECT COUNT(*) FROM network_events WHERE is_blocked = 1;");
+            int processCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM processes;");
+            int artifactCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM artifacts;");
+            int extractableArtifactCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM artifacts WHERE can_extract = 1;");
+            int persistenceCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM registry_events WHERE is_persistence = 1;");
+            int blockedNetworkCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM network_events WHERE is_blocked = 1;");
             DateTimeOffset? lastEventUtc = QueryLatestTelemetryTimestampLocked();
 
             string? primaryIconBase64 = null;
@@ -221,7 +221,7 @@ internal sealed partial class SandboxTelemetryDatabase
     {
         DateTimeOffset? latest = null;
 
-        long maxProcTicks = ExecuteScalarLongLocked("SELECT COALESCE(MAX(started_at_ticks), 0) FROM processes;");
+        long maxProcTicks = ExecuteReadScalarLongLocked("SELECT COALESCE(MAX(started_at_ticks), 0) FROM processes;");
         if (maxProcTicks > 0 && maxProcTicks <= DateTime.MaxValue.Ticks)
         {
             latest = new DateTimeOffset(new DateTime(maxProcTicks, DateTimeKind.Utc));
@@ -233,11 +233,12 @@ internal sealed partial class SandboxTelemetryDatabase
             "SELECT MAX(timestamp_utc) FROM file_events;",
             "SELECT MAX(timestamp_utc) FROM registry_events;",
             "SELECT MAX(timestamp_utc) FROM network_events;",
+            "SELECT MAX(timestamp_utc) FROM api_events;",
         ];
 
         for (int i = 0; i < isoQueries.Length; i++)
         {
-            using SqliteCommand cmd = _connection.CreateCommand();
+            using SqliteCommand cmd = _readConnection.CreateCommand();
             cmd.CommandText = isoQueries[i];
             object? scalar = cmd.ExecuteScalar();
             if (scalar is string raw
@@ -255,7 +256,7 @@ internal sealed partial class SandboxTelemetryDatabase
     private string? QueryPrimaryProcessIconBase64Locked()
     {
         string? primaryImagePath = null;
-        using (SqliteCommand cmd = _connection.CreateCommand())
+        using (SqliteCommand cmd = _readConnection.CreateCommand())
         {
             cmd.CommandText = """
                 SELECT p.image_path
