@@ -16,6 +16,8 @@ public sealed class GuestApiHookManager : IDisposable
     private readonly HookBinaryStager _stager;
     private readonly ApiHookInjector _injector;
     private readonly HookRingConsumer _consumer;
+    private readonly MemorySnapshotWorker _snapshotWorker;
+    private readonly Action<CapturedMemoryArtifact>? _onMemoryArtifactCaptured;
     private readonly ILogger<GuestApiHookManager>? _logger;
 
     private int _enabled;
@@ -29,20 +31,46 @@ public sealed class GuestApiHookManager : IDisposable
         string? hookStagingDirectory = null,
         string? localFallbackDirectory = null,
         string? memoryCaptureDirectory = null)
+        : this(
+            telemetryCollector,
+            logger,
+            hookStagingDirectory,
+            localFallbackDirectory,
+            memoryCaptureDirectory,
+            onMemoryArtifactCaptured: null)
+    {
+    }
+
+    internal GuestApiHookManager(
+        KernelTelemetryCollector telemetryCollector,
+        ILogger<GuestApiHookManager>? logger,
+        string? hookStagingDirectory,
+        string? localFallbackDirectory,
+        string? memoryCaptureDirectory,
+        Action<CapturedMemoryArtifact>? onMemoryArtifactCaptured)
     {
         ArgumentNullException.ThrowIfNull(telemetryCollector);
 
         _telemetryCollector = telemetryCollector;
         _logger = logger;
+        _onMemoryArtifactCaptured = onMemoryArtifactCaptured;
         _stager = new HookBinaryStager(hookStagingDirectory, localFallbackDirectory, logger);
         _injector = new ApiHookInjector(_stager, logger);
+        MemorySnapshotWorker? workerRef = null;
         _consumer = new HookRingConsumer(
             _telemetryCollector,
             _injector,
             () => CanInjectNewProcesses,
             OnCircuitBreakerTripped,
             memoryCaptureDirectory,
+            logger,
+            onSnapshotRequestPending: () => Volatile.Read(ref workerRef)?.SignalWake());
+        _snapshotWorker = new MemorySnapshotWorker(
+            _telemetryCollector,
+            _consumer.CopyActiveSessionsWithRef,
+            HandleCapturedMemoryArtifact,
             logger);
+        Volatile.Write(ref workerRef, _snapshotWorker);
 
         _enabled = _telemetryCollector.IsApiHookingEnabled ? 1 : 0;
         _hostKillSwitchActive = _telemetryCollector.IsKillSwitchActive ? 1 : 0;
@@ -79,6 +107,7 @@ public sealed class GuestApiHookManager : IDisposable
         if (enabled && !IsKillSwitchActive)
         {
             _consumer.EnsureStarted();
+            _snapshotWorker.EnsureStarted();
             _consumer.SetAllSessionsKillSwitch(active: false);
         }
         else if (!enabled)
@@ -141,7 +170,13 @@ public sealed class GuestApiHookManager : IDisposable
         try
         {
             _consumer.EnsureStarted();
-            HookInjectionResult result = _injector.TryInjectSuspendedProcess(pid, processHandle, threadHandle);
+            _snapshotWorker.EnsureStarted();
+            HookInjectionResult result = _injector.TryInjectSuspendedProcess(
+                pid,
+                processHandle,
+                threadHandle,
+                isRootProcess: true,
+                activeSessionCount: _consumer.ActiveSessionCount);
             if (result.Status == HookInjectionStatus.Injected && result.Session is not null)
             {
                 _consumer.RegisterSession(result.Session);
@@ -227,7 +262,23 @@ public sealed class GuestApiHookManager : IDisposable
         }
 
         _telemetryCollector.KillSwitchChanged -= OnTelemetryKillSwitchChanged;
+        _snapshotWorker.Dispose();
         _consumer.Dispose();
+    }
+
+    private void HandleCapturedMemoryArtifact(CapturedMemoryArtifact artifact)
+    {
+        _telemetryCollector.EnqueueMemoryArtifact(
+            artifact.ArtifactId,
+            artifact.ProcessId,
+            artifact.ProcessStartKey,
+            artifact.ProcessName,
+            artifact.BaseAddress,
+            artifact.Reason,
+            artifact.Sha256Hex,
+            artifact.Bytes,
+            artifact.TimestampUtc);
+        _onMemoryArtifactCaptured?.Invoke(artifact);
     }
 
     private void OnTelemetryKillSwitchChanged(bool killSwitchActive)

@@ -1,0 +1,98 @@
+{
+  "schema_version": 1,
+  "domain": "go_syscall",
+  "apis": [
+    {
+      "id": "0x0D01",
+      "symbol": "GoTlsConnWrite",
+      "api_name": "GoTlsConnWrite",
+      "module": "go:crypto/tls",
+      "category": "GoRuntime",
+      "params": [
+        { "slot": 0, "label": "conn", "wire_type": "Ptr" },
+        { "slot": 1, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0D02",
+      "symbol": "GoTlsConnRead",
+      "api_name": "GoTlsConnRead",
+      "module": "go:crypto/tls",
+      "category": "GoRuntime",
+      "params": [
+        { "slot": 0, "label": "conn", "wire_type": "Ptr" },
+        { "slot": 1, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0D03",
+      "symbol": "GoHttpTransportRoundTrip",
+      "api_name": "GoHttpTransportRoundTrip",
+      "module": "go:net/http",
+      "category": "GoRuntime",
+      "params": [
+        { "slot": 0, "label": "method", "wire_type": "Utf8" },
+        { "slot": 1, "label": "url", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0D04",
+      "symbol": "GoExecCmdStart",
+      "api_name": "GoExecCmdStart",
+      "module": "go:os/exec",
+      "category": "GoRuntime",
+      "params": [
+        { "slot": 0, "label": "path", "wire_type": "Utf8" },
+        { "slot": 1, "label": "args", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0D05",
+      "symbol": "GoNetDial",
+      "api_name": "GoNetDial",
+      "module": "go:net",
+      "category": "GoRuntime",
+      "params": [
+        { "slot": 0, "label": "network", "wire_type": "Utf8" },
+        { "slot": 1, "label": "address", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0D06",
+      "symbol": "GoSyscallN",
+      "api_name": "GoSyscallN",
+      "module": "go:syscall",
+      "category": "GoRuntime",
+      "params": [
+        { "slot": 0, "label": "trap", "wire_type": "Ptr" },
+        { "slot": 1, "label": "argCount", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x0E01",
+      "symbol": "DirectSyscall",
+      "api_name": "DirectSyscall",
+      "module": "syscall",
+      "category": "SyscallMonitor",
+      "params": [
+        { "slot": 0, "label": "returnRip", "wire_type": "Ptr" },
+        { "slot": 1, "label": "ssn", "wire_type": "U32", "format": "hex" },
+        { "slot": 2, "label": "status", "wire_type": "NtStatus" },
+        { "slot": 3, "label": "module", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0E02",
+      "symbol": "IndirectSyscall",
+      "api_name": "IndirectSyscall",
+      "module": "syscall",
+      "category": "SyscallMonitor",
+      "params": [
+        { "slot": 0, "label": "returnRip", "wire_type": "Ptr" },
+        { "slot": 1, "label": "callerRip", "wire_type": "Ptr" },
+        { "slot": 2, "label": "ssn", "wire_type": "U32", "format": "hex" },
+        { "slot": 3, "label": "status", "wire_type": "NtStatus" }
+      ]
+    }
+  ]
+}

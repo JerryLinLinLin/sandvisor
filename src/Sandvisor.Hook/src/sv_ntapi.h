@@ -177,11 +177,46 @@ NTSYSAPI NTSTATUS NTAPI LdrLoadDll(_In_opt_ PWSTR path_to_file, _In_opt_ PULONG 
                                    _In_ PUNICODE_STRING module_file_name,
                                    _Out_ PVOID* module_handle);
 
+#ifndef MEM_EXTENDED_PARAMETER_TYPE_BITS
+typedef enum MEM_EXTENDED_PARAMETER_TYPE {
+  MemExtendedParameterInvalidType = 0,
+  MemExtendedParameterAddressRequirements = 1,
+} MEM_EXTENDED_PARAMETER_TYPE, *PMEM_EXTENDED_PARAMETER_TYPE;
+
+#define MEM_EXTENDED_PARAMETER_TYPE_BITS 8
+
+typedef struct DECLSPEC_ALIGN(8) MEM_EXTENDED_PARAMETER {
+  struct {
+    DWORD64 Type : MEM_EXTENDED_PARAMETER_TYPE_BITS;
+    DWORD64 Reserved : 64 - MEM_EXTENDED_PARAMETER_TYPE_BITS;
+  } DUMMYSTRUCTNAME;
+  union {
+    DWORD64 ULong64;
+    PVOID Pointer;
+    SIZE_T Size;
+    HANDLE Handle;
+    DWORD ULong;
+  } DUMMYUNIONNAME;
+} MEM_EXTENDED_PARAMETER, *PMEM_EXTENDED_PARAMETER;
+
+typedef struct _MEM_ADDRESS_REQUIREMENTS {
+  PVOID LowestStartingAddress;
+  PVOID HighestEndingAddress;
+  SIZE_T Alignment;
+} MEM_ADDRESS_REQUIREMENTS, *PMEM_ADDRESS_REQUIREMENTS;
+#endif
+
 NTSYSAPI NTSTATUS NTAPI NtAllocateVirtualMemory(_In_ HANDLE process_handle,
                                                 _Inout_ PVOID* base_address,
                                                 _In_ ULONG_PTR zero_bits,
                                                 _Inout_ PSIZE_T region_size,
                                                 _In_ ULONG allocation_type, _In_ ULONG protect);
+
+NTSYSAPI NTSTATUS NTAPI NtAllocateVirtualMemoryEx(
+    _In_ HANDLE process_handle, _Inout_ PVOID* base_address, _Inout_ PSIZE_T region_size,
+    _In_ ULONG allocation_type, _In_ ULONG page_protection,
+    _Inout_updates_opt_(extended_parameter_count) PMEM_EXTENDED_PARAMETER extended_parameters,
+    _In_ ULONG extended_parameter_count);
 
 NTSYSAPI NTSTATUS NTAPI NtFreeVirtualMemory(_In_ HANDLE process_handle, _Inout_ PVOID* base_address,
                                             _Inout_ PSIZE_T region_size, _In_ ULONG free_type);

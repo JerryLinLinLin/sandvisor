@@ -16,6 +16,7 @@
 #include "sv_reentrancy.h"
 #include "sv_ring.h"
 #include "sv_seh.h"
+#include "sv_tlv_encoder.h"
 
 // Minimal SHELLEXECUTEINFOW prefix needed to safely inspect lpVerb / lpFile / lpParameters
 // without pulling in <shellapi.h>.
@@ -29,6 +30,39 @@ typedef struct SvShellExecuteInfoWPrefix {
   LPCWSTR lpDirectory;
   int nShow;
 } SvShellExecuteInfoWPrefix;
+
+typedef struct SvCopyFile2ExtParamsPrefix {
+  DWORD dw_size;
+  DWORD dw_copy_flags;
+  BOOL* pf_cancel;
+  PVOID progress_routine;
+  PVOID callback_context;
+} SvCopyFile2ExtParamsPrefix;
+
+_Static_assert(offsetof(SvCopyFile2ExtParamsPrefix, progress_routine) ==
+                   (sizeof(void*) == 8u ? 16u : 12u),
+               "SvCopyFile2ExtParamsPrefix layout must match COPYFILE2_EXTENDED_PARAMETERS");
+
+enum {
+  kSvFsctlLockVolume = 0x00090018u,
+  kSvFsctlDismountVolume = 0x00090020u,
+  kSvFsctlSetSparse = 0x000900C4u,
+  kSvFsctlDeleteUsnJournal = 0x000900EBu,
+};
+
+static bool IsSuspiciousFsctl(_In_ ULONG code) {
+  return code == kSvFsctlDeleteUsnJournal || code == kSvFsctlLockVolume ||
+         code == kSvFsctlDismountVolume || code == kSvFsctlSetSparse;
+}
+
+__declspec(noinline) static bool IsCallbackUnbackedExec(_In_opt_ const void* addr) {
+  if (addr == NULL) {
+    return false;
+  }
+  SvCallerInfo info = {0};
+  SvClassifyCallerAddressNoWalk(addr, &info);
+  return info.trust_tier == kSvCallerTrustUnbackedExec;
+}
 
 static bool IsRootDeviceAntiVmProbe(_In_reads_(len) const char* path, _In_ size_t len) {
   return SvAsciiContainsIgnoreCase(path, len, "VBoxGuest", 9u) ||
@@ -154,6 +188,40 @@ typedef HRESULT(WINAPI* SvUrlDownloadToFileWFn)(_In_opt_ PVOID caller, _In_ LPCW
 typedef BOOL(WINAPI* SvShGetSpecialFolderPathWFn)(_In_opt_ HWND hwnd, _Out_ LPWSTR path,
                                                   _In_ int csidl, _In_ BOOL create);
 
+typedef NTSTATUS(NTAPI* SvNtCreateTransactionFn)(
+    _Out_ PHANDLE tx_handle, _In_ ACCESS_MASK desired_access,
+    _In_opt_ POBJECT_ATTRIBUTES object_attributes, _In_opt_ LPGUID uow, _In_opt_ HANDLE tm_handle,
+    _In_ ULONG create_options, _In_ ULONG isolation_level, _In_ ULONG isolation_flags,
+    _In_opt_ PLARGE_INTEGER timeout, _In_opt_ PUNICODE_STRING description);
+
+typedef NTSTATUS(NTAPI* SvNtRollbackTransactionFn)(_In_ HANDLE tx_handle, _In_ BOOLEAN wait);
+
+typedef NTSTATUS(NTAPI* SvNtFsControlFileFn)(
+    _In_ HANDLE file_handle, _In_opt_ HANDLE event, _In_opt_ PVOID apc_routine,
+    _In_opt_ PVOID apc_context, _Out_ PIO_STATUS_BLOCK io_status_block, _In_ ULONG fs_control_code,
+    _In_opt_ PVOID input_buffer, _In_ ULONG input_buffer_length, _Out_opt_ PVOID output_buffer,
+    _In_ ULONG output_buffer_length);
+
+typedef HRESULT(WINAPI* SvCopyFile2Fn)(_In_ PCWSTR existing_file, _In_ PCWSTR new_file,
+                                       _In_opt_ SvCopyFile2ExtParamsPrefix* extended_params);
+
+typedef DWORD(WINAPI* SvRmStartSessionFn)(_Out_ DWORD* session_handle, _In_ DWORD session_flags,
+                                          _Out_ LPWSTR session_key);
+
+typedef DWORD(WINAPI* SvRmRegisterResourcesFn)(_In_ DWORD session_handle, _In_ UINT num_files,
+                                               _In_opt_ LPCWSTR* file_names, _In_ UINT num_apps,
+                                               _In_opt_ PVOID applications, _In_ UINT num_services,
+                                               _In_opt_ LPCWSTR* service_names);
+
+typedef DWORD(WINAPI* SvRmGetListFn)(_In_ DWORD session_handle, _Out_ UINT* proc_info_needed,
+                                     _Inout_ UINT* proc_info, _Inout_opt_ PVOID affected_apps,
+                                     _Out_ LPDWORD reboot_reasons);
+
+typedef DWORD(WINAPI* SvRmShutdownFn)(_In_ DWORD session_handle, _In_ ULONG action_flags,
+                                      _In_opt_ PVOID status_callback);
+
+typedef DWORD(WINAPI* SvRmEndSessionFn)(_In_ DWORD session_handle);
+
 static void* g_orig_nt_create_file = NULL;
 static void* g_orig_nt_open_file = NULL;
 static void* g_orig_nt_set_info_file = NULL;
@@ -183,6 +251,15 @@ static void* g_orig_get_proc_address = NULL;
 static void* g_orig_shell_execute_ex_w = NULL;
 static void* g_orig_url_download_to_file_w = NULL;
 static void* g_orig_sh_get_special_folder_w = NULL;
+static void* g_orig_nt_create_transaction = NULL;
+static void* g_orig_nt_rollback_transaction = NULL;
+static void* g_orig_nt_fs_control_file = NULL;
+static void* g_orig_copy_file2 = NULL;
+static void* g_orig_rm_start_session = NULL;
+static void* g_orig_rm_register_resources = NULL;
+static void* g_orig_rm_get_list = NULL;
+static void* g_orig_rm_shutdown = NULL;
+static void* g_orig_rm_end_session = NULL;
 
 // ---------------------------------------------------------------------------
 // ntdll File, Pipe, Mutant Hooks
@@ -199,18 +276,30 @@ static NTSTATUS NTAPI HookNtCreateFile(_Out_ PHANDLE file_handle, _In_ ACCESS_MA
   SvNtCreateFileFn orig = (SvNtCreateFileFn)g_orig_nt_create_file;
   uint32_t slot = 0u;
   if (!SvRingIsActive() || !SvReentrancyEnter(&slot)) {
-    return orig(file_handle, desired_access, object_attributes, io_status_block, allocation_size,
-                file_attributes, share_access, create_disposition, create_options, ea_buffer,
-                ea_length);
+    volatile NTSTATUS passthrough_status = orig(
+        file_handle, desired_access, object_attributes, io_status_block, allocation_size,
+        file_attributes, share_access, create_disposition, create_options, ea_buffer, ea_length);
+    return passthrough_status;
   }
 
   const void* ret_addr = _ReturnAddress();
-  uint16_t event_flags = 0u;
-  char utf8_path[320] = {0};
-  const uint16_t utf8_len =
-      SvHookReadObjAttrPath(object_attributes, utf8_path, sizeof(utf8_path), &event_flags);
+  SvTlvBuilder tlv;
+  SvTlvInit(&tlv);
+  const bool have_path = SvTlvAddObjAttrPath(&tlv, 0u, object_attributes, 180u);
+  const char* path_ascii = NULL;
+  uint16_t path_ascii_len = 0u;
+  if (have_path && tlv.len >= 4u && tlv.buf[0] == 0u && tlv.buf[1] == (uint8_t)kSvTlvUtf8) {
+    path_ascii_len = (uint16_t)((uint16_t)tlv.buf[2] | ((uint16_t)tlv.buf[3] << 8));
+    if ((size_t)4u + (size_t)path_ascii_len <= (size_t)tlv.len) {
+      path_ascii = (const char*)(tlv.buf + 4);
+    } else {
+      path_ascii_len = 0u;
+    }
+  }
 
-  const bool is_root_probe = (utf8_len > 0u) && IsRootDeviceAntiVmProbe(utf8_path, utf8_len);
+  uint16_t event_flags = 0u;
+  const bool is_root_probe = (path_ascii != NULL && path_ascii_len > 0u) &&
+                             IsRootDeviceAntiVmProbe(path_ascii, path_ascii_len);
   if (is_root_probe) {
     event_flags |= (uint16_t)kSvEventFlagRootDeviceProbe;
   }
@@ -222,14 +311,21 @@ static NTSTATUS NTAPI HookNtCreateFile(_Out_ PHANDLE file_handle, _In_ ACCESS_MA
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
 
+  (void)SvTlvAddU32(&tlv, 1u, (uint32_t)desired_access);
+  (void)SvTlvAddU32(&tlv, 2u, (uint32_t)share_access);
+  (void)SvTlvAddU32(&tlv, 3u, (uint32_t)create_disposition);
+  if (file_attributes != 0u) {
+    (void)SvTlvAddU32(&tlv, 4u, (uint32_t)file_attributes);
+  }
+
   const uint64_t aux = ((uint64_t)create_disposition << 32) | (uint64_t)desired_access;
-  SvHookPublishWithCaller(kSvApiNtCreateFile, kSvApiCatFile, event_flags, (int32_t)status, &caller,
-                          aux, utf8_path, utf8_len, NULL, 0u, NULL, 0u);
+  SvHookPublishTlvWithCaller(kSvApiNtCreateFile, kSvApiCatFile, event_flags, (int32_t)status,
+                             &caller, aux, &tlv);
 
   if (is_root_probe) {
     (void)SvRingPublishSecuritySignal(kSvSignalAntiVmRootDevice, kSvSeverityHigh, 85u,
-                                      caller.trust_tier, caller.caller_rva, aux, utf8_path,
-                                      utf8_len);
+                                      caller.trust_tier, caller.caller_rva, aux, path_ascii,
+                                      path_ascii_len);
   }
 
   SvReentrancyLeave(slot);
@@ -243,8 +339,9 @@ static NTSTATUS NTAPI HookNtOpenFile(_Out_ PHANDLE file_handle, _In_ ACCESS_MASK
   SvNtOpenFileFn orig = (SvNtOpenFileFn)g_orig_nt_open_file;
   uint32_t slot = 0u;
   if (!SvRingIsActive() || !SvReentrancyEnter(&slot)) {
-    return orig(file_handle, desired_access, object_attributes, io_status_block, share_access,
-                open_options);
+    volatile NTSTATUS passthrough_status = orig(file_handle, desired_access, object_attributes,
+                                                io_status_block, share_access, open_options);
+    return passthrough_status;
   }
   const void* ret_addr = _ReturnAddress();
   uint16_t flags = 0u;
@@ -281,7 +378,9 @@ static NTSTATUS NTAPI HookNtSetInformationFile(_In_ HANDLE file_handle,
   SvNtSetInformationFileFn orig = (SvNtSetInformationFileFn)g_orig_nt_set_info_file;
   uint32_t slot = 0u;
   if (!SvRingIsActive() || !SvReentrancyEnter(&slot)) {
-    return orig(file_handle, io_status_block, file_information, length, file_information_class);
+    volatile NTSTATUS passthrough_status =
+        orig(file_handle, io_status_block, file_information, length, file_information_class);
+    return passthrough_status;
   }
   const void* ret_addr = _ReturnAddress();
   const NTSTATUS status =
@@ -294,8 +393,13 @@ static NTSTATUS NTAPI HookNtSetInformationFile(_In_ HANDLE file_handle,
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
     const uint64_t aux = ((uint64_t)file_information_class << 32) | (uint64_t)length;
-    SvHookPublishWithCaller(kSvApiNtSetInformationFile, kSvApiCatFile, 0u, (int32_t)status, &caller,
-                            aux, NULL, 0u, NULL, 0u, NULL, 0u);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddPtr(&tlv, 0u, file_handle);
+    (void)SvTlvAddU32(&tlv, 1u, (uint32_t)file_information_class);
+    (void)SvTlvAddU32(&tlv, 2u, (uint32_t)length);
+    SvHookPublishTlvWithCaller(kSvApiNtSetInformationFile, kSvApiCatFile, 0u, (int32_t)status,
+                               &caller, aux, &tlv);
   }
   SvReentrancyLeave(slot);
   return status;
@@ -305,7 +409,8 @@ static NTSTATUS NTAPI HookNtDeleteFile(_In_ POBJECT_ATTRIBUTES object_attributes
   SvNtDeleteFileFn orig = (SvNtDeleteFileFn)g_orig_nt_delete_file;
   uint32_t slot = 0u;
   if (!SvRingIsActive() || !SvReentrancyEnter(&slot)) {
-    return orig(object_attributes);
+    volatile NTSTATUS passthrough_status = orig(object_attributes);
+    return passthrough_status;
   }
   const void* ret_addr = _ReturnAddress();
   uint16_t flags = 0u;
@@ -329,8 +434,10 @@ static NTSTATUS NTAPI HookNtDeviceIoControlFile(
   SvNtDeviceIoControlFileFn orig = (SvNtDeviceIoControlFileFn)g_orig_nt_device_io_ctrl;
   uint32_t slot = 0u;
   if (!SvRingIsActive() || !SvReentrancyEnter(&slot)) {
-    return orig(file_handle, event, apc_routine, apc_context, io_status_block, io_control_code,
-                input_buffer, input_buffer_length, output_buffer, output_buffer_length);
+    volatile NTSTATUS passthrough_status =
+        orig(file_handle, event, apc_routine, apc_context, io_status_block, io_control_code,
+             input_buffer, input_buffer_length, output_buffer, output_buffer_length);
+    return passthrough_status;
   }
   const void* ret_addr = _ReturnAddress();
   const NTSTATUS status =
@@ -341,8 +448,14 @@ static NTSTATUS NTAPI HookNtDeviceIoControlFile(
   SvClassifyCallerAddress(ret_addr, &caller);
   if (caller.trust_tier >= kSvCallerTrustApp) {
     const uint64_t aux = ((uint64_t)io_control_code << 32) | (uint64_t)input_buffer_length;
-    SvHookPublishWithCaller(kSvApiNtDeviceIoControlFile, kSvApiCatFile, 0u, (int32_t)status,
-                            &caller, aux, NULL, 0u, NULL, 0u, NULL, 0u);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddPtr(&tlv, 0u, file_handle);
+    (void)SvTlvAddU32(&tlv, 1u, (uint32_t)io_control_code);
+    (void)SvTlvAddU32(&tlv, 2u, (uint32_t)input_buffer_length);
+    (void)SvTlvAddU32(&tlv, 3u, (uint32_t)output_buffer_length);
+    SvHookPublishTlvWithCaller(kSvApiNtDeviceIoControlFile, kSvApiCatFile, 0u, (int32_t)status,
+                               &caller, aux, &tlv);
   }
   SvReentrancyLeave(slot);
   return status;
@@ -357,9 +470,11 @@ static NTSTATUS NTAPI HookNtCreateNamedPipeFile(
   SvNtCreateNamedPipeFileFn orig = (SvNtCreateNamedPipeFileFn)g_orig_nt_create_named_pipe;
   uint32_t slot = 0u;
   if (!SvRingIsActive() || !SvReentrancyEnter(&slot)) {
-    return orig(pipe_handle, desired_access, object_attributes, io_status_block, share_access,
-                create_disposition, create_options, named_pipe_type, read_mode, completion_mode,
-                max_instances, inbound_quota, outbound_quota, default_timeout);
+    volatile NTSTATUS passthrough_status =
+        orig(pipe_handle, desired_access, object_attributes, io_status_block, share_access,
+             create_disposition, create_options, named_pipe_type, read_mode, completion_mode,
+             max_instances, inbound_quota, outbound_quota, default_timeout);
+    return passthrough_status;
   }
   const void* ret_addr = _ReturnAddress();
   uint16_t flags = 0u;
@@ -386,7 +501,9 @@ static NTSTATUS NTAPI HookNtCreateMutant(_Out_ PHANDLE mutant_handle,
   SvNtCreateMutantFn orig = (SvNtCreateMutantFn)g_orig_nt_create_mutant;
   uint32_t slot = 0u;
   if (!SvRingIsActive() || !SvReentrancyEnter(&slot)) {
-    return orig(mutant_handle, desired_access, object_attributes, initial_owner);
+    volatile NTSTATUS passthrough_status =
+        orig(mutant_handle, desired_access, object_attributes, initial_owner);
+    return passthrough_status;
   }
   const void* ret_addr = _ReturnAddress();
   uint16_t flags = 0u;
@@ -409,7 +526,8 @@ static NTSTATUS NTAPI HookNtOpenMutant(_Out_ PHANDLE mutant_handle, _In_ ACCESS_
   SvNtOpenMutantFn orig = (SvNtOpenMutantFn)g_orig_nt_open_mutant;
   uint32_t slot = 0u;
   if (!SvRingIsActive() || !SvReentrancyEnter(&slot)) {
-    return orig(mutant_handle, desired_access, object_attributes);
+    volatile NTSTATUS passthrough_status = orig(mutant_handle, desired_access, object_attributes);
+    return passthrough_status;
   }
   const void* ret_addr = _ReturnAddress();
   uint16_t flags = 0u;
@@ -438,8 +556,10 @@ static NTSTATUS NTAPI HookNtCreateKey(_Out_ PHANDLE key_handle, _In_ ACCESS_MASK
   SvNtCreateKeyFn orig = (SvNtCreateKeyFn)g_orig_nt_create_key;
   uint32_t slot = 0u;
   if (!SvRingIsActive() || !SvReentrancyEnter(&slot)) {
-    return orig(key_handle, desired_access, object_attributes, title_index, class_str,
-                create_options, disposition);
+    volatile NTSTATUS passthrough_status =
+        orig(key_handle, desired_access, object_attributes, title_index, class_str, create_options,
+             disposition);
+    return passthrough_status;
   }
   const void* ret_addr = _ReturnAddress();
   uint16_t flags = 0u;
@@ -461,7 +581,8 @@ static NTSTATUS NTAPI HookNtOpenKey(_Out_ PHANDLE key_handle, _In_ ACCESS_MASK d
   SvNtOpenKeyFn orig = (SvNtOpenKeyFn)g_orig_nt_open_key;
   uint32_t slot = 0u;
   if (!SvRingIsActive() || !SvReentrancyEnter(&slot)) {
-    return orig(key_handle, desired_access, object_attributes);
+    volatile NTSTATUS passthrough_status = orig(key_handle, desired_access, object_attributes);
+    return passthrough_status;
   }
   const void* ret_addr = _ReturnAddress();
   const NTSTATUS status = orig(key_handle, desired_access, object_attributes);
@@ -487,7 +608,9 @@ static NTSTATUS NTAPI HookNtOpenKeyEx(_Out_ PHANDLE key_handle, _In_ ACCESS_MASK
   SvNtOpenKeyExFn orig = (SvNtOpenKeyExFn)g_orig_nt_open_key_ex;
   uint32_t slot = 0u;
   if (!SvRingIsActive() || !SvReentrancyEnter(&slot)) {
-    return orig(key_handle, desired_access, object_attributes, open_options);
+    volatile NTSTATUS passthrough_status =
+        orig(key_handle, desired_access, object_attributes, open_options);
+    return passthrough_status;
   }
   const void* ret_addr = _ReturnAddress();
   const NTSTATUS status = orig(key_handle, desired_access, object_attributes, open_options);
@@ -513,7 +636,9 @@ static NTSTATUS NTAPI HookNtSetValueKey(_In_ HANDLE key_handle, _In_ PUNICODE_ST
   SvNtSetValueKeyFn orig = (SvNtSetValueKeyFn)g_orig_nt_set_value_key;
   uint32_t slot = 0u;
   if (!SvRingIsActive() || !SvReentrancyEnter(&slot)) {
-    return orig(key_handle, value_name, title_index, type, data, data_size);
+    volatile NTSTATUS passthrough_status =
+        orig(key_handle, value_name, title_index, type, data, data_size);
+    return passthrough_status;
   }
   const void* ret_addr = _ReturnAddress();
   uint16_t flags = 0u;
@@ -544,7 +669,8 @@ static NTSTATUS NTAPI HookNtDeleteValueKey(_In_ HANDLE key_handle,
   SvNtDeleteValueKeyFn orig = (SvNtDeleteValueKeyFn)g_orig_nt_delete_value_key;
   uint32_t slot = 0u;
   if (!SvRingIsActive() || !SvReentrancyEnter(&slot)) {
-    return orig(key_handle, value_name);
+    volatile NTSTATUS passthrough_status = orig(key_handle, value_name);
+    return passthrough_status;
   }
   const void* ret_addr = _ReturnAddress();
   uint16_t flags = 0u;
@@ -564,15 +690,19 @@ static NTSTATUS NTAPI HookNtDeleteKey(_In_ HANDLE key_handle) {
   SvNtDeleteKeyFn orig = (SvNtDeleteKeyFn)g_orig_nt_delete_key;
   uint32_t slot = 0u;
   if (!SvRingIsActive() || !SvReentrancyEnter(&slot)) {
-    return orig(key_handle);
+    volatile NTSTATUS passthrough_status = orig(key_handle);
+    return passthrough_status;
   }
   const void* ret_addr = _ReturnAddress();
   const NTSTATUS status = orig(key_handle);
 
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
-  SvHookPublishWithCaller(kSvApiNtDeleteKey, kSvApiCatRegistry, 0u, (int32_t)status, &caller,
-                          (uint64_t)(uintptr_t)key_handle, NULL, 0u, NULL, 0u, NULL, 0u);
+  SvTlvBuilder tlv;
+  SvTlvInit(&tlv);
+  (void)SvTlvAddPtr(&tlv, 0u, key_handle);
+  SvHookPublishTlvWithCaller(kSvApiNtDeleteKey, kSvApiCatRegistry, 0u, (int32_t)status, &caller,
+                             (uint64_t)(uintptr_t)key_handle, &tlv);
   SvReentrancyLeave(slot);
   return status;
 }
@@ -593,16 +723,19 @@ static NTSTATUS NTAPI HookRtlDecompressBuffer(_In_ USHORT format, _Out_ PUCHAR u
   if (final_size != NULL) {
     (void)SvSafeReadU32(final_size, &out_sz);
   }
-  char preview[128] = {0};
-  uint16_t preview_len = 0u;
-  if (NT_SUCCESS(status) && uncompressed != NULL && out_sz > 0u) {
-    preview_len = SvHookReadBufferPreview(uncompressed, out_sz, preview, sizeof(preview));
-  }
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
   const uint64_t aux = ((uint64_t)format << 32) | (uint64_t)out_sz;
-  SvHookPublishWithCaller(kSvApiRtlDecompressBuffer, kSvApiCatScript, 0u, (int32_t)status, &caller,
-                          aux, preview, preview_len, NULL, 0u, NULL, 0u);
+  SvTlvBuilder tlv;
+  SvTlvInit(&tlv);
+  (void)SvTlvAddU32(&tlv, 0u, (uint32_t)format);
+  (void)SvTlvAddU32(&tlv, 1u, (uint32_t)compressed_size);
+  (void)SvTlvAddU32(&tlv, 2u, out_sz);
+  if (NT_SUCCESS(status) && uncompressed != NULL && out_sz > 0u) {
+    (void)SvTlvAddBytesPreview(&tlv, 3u, uncompressed, out_sz, 128u);
+  }
+  SvHookPublishTlvWithCaller(kSvApiRtlDecompressBuffer, kSvApiCatScript, 0u, (int32_t)status,
+                             &caller, aux, &tlv);
   SvReentrancyLeave(slot);
   return status;
 }
@@ -625,16 +758,19 @@ static NTSTATUS NTAPI HookRtlDecompressBufferEx(_In_ USHORT format, _Out_ PUCHAR
   if (final_size != NULL) {
     (void)SvSafeReadU32(final_size, &out_sz);
   }
-  char preview[128] = {0};
-  uint16_t preview_len = 0u;
-  if (NT_SUCCESS(status) && uncompressed != NULL && out_sz > 0u) {
-    preview_len = SvHookReadBufferPreview(uncompressed, out_sz, preview, sizeof(preview));
-  }
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
   const uint64_t aux = ((uint64_t)format << 32) | (uint64_t)out_sz;
-  SvHookPublishWithCaller(kSvApiRtlDecompressBufferEx, kSvApiCatScript, 0u, (int32_t)status,
-                          &caller, aux, preview, preview_len, NULL, 0u, NULL, 0u);
+  SvTlvBuilder tlv;
+  SvTlvInit(&tlv);
+  (void)SvTlvAddU32(&tlv, 0u, (uint32_t)format);
+  (void)SvTlvAddU32(&tlv, 1u, (uint32_t)compressed_size);
+  (void)SvTlvAddU32(&tlv, 2u, out_sz);
+  if (NT_SUCCESS(status) && uncompressed != NULL && out_sz > 0u) {
+    (void)SvTlvAddBytesPreview(&tlv, 3u, uncompressed, out_sz, 128u);
+  }
+  SvHookPublishTlvWithCaller(kSvApiRtlDecompressBufferEx, kSvApiCatScript, 0u, (int32_t)status,
+                             &caller, aux, &tlv);
   SvReentrancyLeave(slot);
   return status;
 }
@@ -744,8 +880,21 @@ static BOOL WINAPI HookCreatePipe(_Out_ PHANDLE read_pipe, _Out_ PHANDLE write_p
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
     if (caller.trust_tier >= kSvCallerTrustApp) {
-      SvHookPublishWithCaller(kSvApiCreatePipe, kSvApiCatFile, 0u, ok ? 1 : 0, &caller,
-                              (uint64_t)size, NULL, 0u, NULL, 0u, NULL, 0u);
+      HANDLE r_pipe = NULL;
+      HANDLE w_pipe = NULL;
+      if (ok && read_pipe != NULL) {
+        (void)SvSafeReadPtr(read_pipe, &r_pipe);
+      }
+      if (ok && write_pipe != NULL) {
+        (void)SvSafeReadPtr(write_pipe, &w_pipe);
+      }
+      SvTlvBuilder tlv;
+      SvTlvInit(&tlv);
+      (void)SvTlvAddU32(&tlv, 0u, (uint32_t)size);
+      (void)SvTlvAddPtr(&tlv, 1u, r_pipe);
+      (void)SvTlvAddPtr(&tlv, 2u, w_pipe);
+      SvHookPublishTlvWithCaller(kSvApiCreatePipe, kSvApiCatFile, 0u, ok ? 1 : 0, &caller,
+                                 (uint64_t)size, &tlv);
     }
     SvReentrancyLeave(slot);
   }
@@ -958,6 +1107,279 @@ static BOOL WINAPI HookShGetSpecialFolderPathW(_In_opt_ HWND hwnd, _Out_ LPWSTR 
 }
 
 // ---------------------------------------------------------------------------
+// Transaction, FSCTL, CopyFile2 & Ransomware Restart Manager Hooks (9 APIs)
+// ---------------------------------------------------------------------------
+
+static NTSTATUS NTAPI HookNtCreateTransaction(
+    _Out_ PHANDLE tx_handle, _In_ ACCESS_MASK desired_access,
+    _In_opt_ POBJECT_ATTRIBUTES object_attributes, _In_opt_ LPGUID uow, _In_opt_ HANDLE tm_handle,
+    _In_ ULONG create_options, _In_ ULONG isolation_level, _In_ ULONG isolation_flags,
+    _In_opt_ PLARGE_INTEGER timeout, _In_opt_ PUNICODE_STRING description) {
+  SvNtCreateTransactionFn orig = (SvNtCreateTransactionFn)g_orig_nt_create_transaction;
+  uint32_t slot = 0u;
+  if (!SvRingIsActive() || !SvReentrancyEnter(&slot)) {
+    volatile NTSTATUS passthrough_status =
+        orig(tx_handle, desired_access, object_attributes, uow, tm_handle, create_options,
+             isolation_level, isolation_flags, timeout, description);
+    return passthrough_status;
+  }
+  const void* ret_addr = _ReturnAddress();
+  SvTlvBuilder tlv;
+  SvTlvInit(&tlv);
+  (void)SvTlvAddUnicodeString(&tlv, 0u, description, 160u);
+  (void)SvTlvAddU32(&tlv, 1u, (uint32_t)desired_access);
+
+  volatile NTSTATUS status =
+      orig(tx_handle, desired_access, object_attributes, uow, tm_handle, create_options,
+           isolation_level, isolation_flags, timeout, description);
+
+  SvCallerInfo caller = {0};
+  SvClassifyCallerAddress(ret_addr, &caller);
+  SvHookPublishTlvWithCaller(kSvApiNtCreateTransaction, kSvApiCatFile, 0u, (int32_t)status, &caller,
+                             (uint64_t)desired_access, &tlv);
+  SvReentrancyLeave(slot);
+  return status;
+}
+
+static NTSTATUS NTAPI HookNtRollbackTransaction(_In_ HANDLE tx_handle, _In_ BOOLEAN wait) {
+  SvNtRollbackTransactionFn orig = (SvNtRollbackTransactionFn)g_orig_nt_rollback_transaction;
+  uint32_t slot = 0u;
+  if (!SvRingIsActive() || !SvReentrancyEnter(&slot)) {
+    volatile NTSTATUS passthrough_status = orig(tx_handle, wait);
+    return passthrough_status;
+  }
+  const void* ret_addr = _ReturnAddress();
+  volatile NTSTATUS status = orig(tx_handle, wait);
+
+  SvCallerInfo caller = {0};
+  SvClassifyCallerAddress(ret_addr, &caller);
+  SvTlvBuilder tlv;
+  SvTlvInit(&tlv);
+  (void)SvTlvAddPtr(&tlv, 0u, tx_handle);
+  (void)SvTlvAddU32(&tlv, 1u, wait ? 1u : 0u);
+  SvHookPublishTlvWithCaller(kSvApiNtRollbackTransaction, kSvApiCatFile, 0u, (int32_t)status,
+                             &caller, (uint64_t)(uintptr_t)tx_handle, &tlv);
+  SvReentrancyLeave(slot);
+  return status;
+}
+
+static NTSTATUS NTAPI HookNtFsControlFile(_In_ HANDLE file_handle, _In_opt_ HANDLE event,
+                                          _In_opt_ PVOID apc_routine, _In_opt_ PVOID apc_context,
+                                          _Out_ PIO_STATUS_BLOCK io_status_block,
+                                          _In_ ULONG fs_control_code, _In_opt_ PVOID input_buffer,
+                                          _In_ ULONG input_buffer_length,
+                                          _Out_opt_ PVOID output_buffer,
+                                          _In_ ULONG output_buffer_length) {
+  SvNtFsControlFileFn orig = (SvNtFsControlFileFn)g_orig_nt_fs_control_file;
+  uint32_t slot = 0u;
+  if (!SvRingIsActive() || !SvReentrancyEnter(&slot)) {
+    volatile NTSTATUS passthrough_status =
+        orig(file_handle, event, apc_routine, apc_context, io_status_block, fs_control_code,
+             input_buffer, input_buffer_length, output_buffer, output_buffer_length);
+    return passthrough_status;
+  }
+  const void* ret_addr = _ReturnAddress();
+  volatile NTSTATUS status =
+      orig(file_handle, event, apc_routine, apc_context, io_status_block, fs_control_code,
+           input_buffer, input_buffer_length, output_buffer, output_buffer_length);
+
+  SvCallerInfo caller = {0};
+  SvClassifyCallerAddress(ret_addr, &caller);
+  const bool flagged = IsSuspiciousFsctl(fs_control_code);
+  if (flagged || caller.trust_tier >= kSvCallerTrustApp) {
+    const uint64_t aux = ((uint64_t)fs_control_code << 32) | (uint64_t)input_buffer_length;
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddPtr(&tlv, 0u, file_handle);
+    (void)SvTlvAddU32(&tlv, 1u, (uint32_t)fs_control_code);
+    (void)SvTlvAddU32(&tlv, 2u, (uint32_t)input_buffer_length);
+    (void)SvTlvAddU32(&tlv, 3u, (uint32_t)output_buffer_length);
+    SvHookPublishTlvWithCaller(kSvApiNtFsControlFile, kSvApiCatFile, 0u, (int32_t)status, &caller,
+                               aux, &tlv);
+  }
+  SvReentrancyLeave(slot);
+  return status;
+}
+
+static HRESULT WINAPI HookCopyFile2(_In_ PCWSTR existing_file, _In_ PCWSTR new_file,
+                                    _In_opt_ SvCopyFile2ExtParamsPrefix* extended_params) {
+  SvCopyFile2Fn orig = (SvCopyFile2Fn)g_orig_copy_file2;
+  const void* ret_addr = _ReturnAddress();
+
+  PVOID callback_fn = NULL;
+  uint32_t slot = 0u;
+  if (extended_params != NULL && SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCopyFile2ExtParamsPrefix ext = {0};
+    if (SvSafeCopyBytes(&ext, extended_params, sizeof(ext))) {
+      callback_fn = ext.progress_routine;
+    }
+    if (callback_fn != NULL && IsCallbackUnbackedExec(callback_fn)) {
+      SvCallerInfo caller = {0};
+      SvClassifyCallerAddress(ret_addr, &caller);
+      (void)SvRingPublishSecuritySignal(
+          kSvSignalRwToRxUnpack, kSvSeverityHigh, 88u, caller.trust_tier, caller.caller_rva,
+          (uint64_t)(uintptr_t)callback_fn, "CopyFile2 with unbacked executable progress callback",
+          52u);
+    }
+    SvReentrancyLeave(slot);
+  }
+
+  const HRESULT hr = orig(existing_file, new_file, extended_params);
+
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddWideString(&tlv, 0u, (const uint16_t*)existing_file, 180u);
+    (void)SvTlvAddWideString(&tlv, 1u, (const uint16_t*)new_file, 180u);
+    SvHookPublishTlvWithCaller(kSvApiCopyFile2, kSvApiCatFile, 0u, (int32_t)hr, &caller,
+                               (uint64_t)(uintptr_t)callback_fn, &tlv);
+    SvReentrancyLeave(slot);
+  }
+  return hr;
+}
+
+static DWORD WINAPI HookRmStartSession(_Out_ DWORD* session_handle, _In_ DWORD session_flags,
+                                       _Out_ LPWSTR session_key) {
+  SvRmStartSessionFn orig = (SvRmStartSessionFn)g_orig_rm_start_session;
+  const void* ret_addr = _ReturnAddress();
+  const DWORD res = orig(session_handle, session_flags, session_key);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    uint32_t handle_val = 0u;
+    if (res == 0u && session_handle != NULL) {
+      (void)SvSafeReadU32(session_handle, &handle_val);
+    }
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddU32(&tlv, 0u, handle_val);
+    if (res == 0u && session_key != NULL) {
+      (void)SvTlvAddWideString(&tlv, 1u, (const uint16_t*)session_key, 64u);
+    }
+    SvHookPublishTlvWithCaller(kSvApiRmStartSession, kSvApiCatFile, 0u, (int32_t)res, &caller,
+                               (uint64_t)handle_val, &tlv);
+    SvReentrancyLeave(slot);
+  }
+  return res;
+}
+
+static DWORD WINAPI HookRmRegisterResources(_In_ DWORD session_handle, _In_ UINT num_files,
+                                            _In_opt_ LPCWSTR* file_names, _In_ UINT num_apps,
+                                            _In_opt_ PVOID applications, _In_ UINT num_services,
+                                            _In_opt_ LPCWSTR* service_names) {
+  SvRmRegisterResourcesFn orig = (SvRmRegisterResourcesFn)g_orig_rm_register_resources;
+  const void* ret_addr = _ReturnAddress();
+  const DWORD res = orig(session_handle, num_files, file_names, num_apps, applications,
+                         num_services, service_names);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddU32(&tlv, 0u, (uint32_t)session_handle);
+    (void)SvTlvAddU32(&tlv, 1u, (uint32_t)num_files);
+    if (num_files > 0u && file_names != NULL) {
+      PVOID first_file = NULL;
+      if (SvSafeReadPtr((const void*)file_names, &first_file) && first_file != NULL) {
+        (void)SvTlvAddWideString(&tlv, 2u, (const uint16_t*)first_file, 180u);
+      }
+    }
+    const uint64_t aux = ((uint64_t)session_handle << 32) | (uint64_t)num_files;
+    SvHookPublishTlvWithCaller(kSvApiRmRegisterResources, kSvApiCatFile, 0u, (int32_t)res, &caller,
+                               aux, &tlv);
+    if (res == 0u && num_files > 0u && caller.trust_tier >= kSvCallerTrustApp) {
+      (void)SvRingPublishSecuritySignal(kSvSignalRansomwareRestartManager, kSvSeverityMedium, 65u,
+                                        caller.trust_tier, caller.caller_rva, aux,
+                                        "RmRegisterResources registering locked files", 44u);
+    }
+    SvReentrancyLeave(slot);
+  }
+  return res;
+}
+
+static DWORD WINAPI HookRmGetList(_In_ DWORD session_handle, _Out_ UINT* proc_info_needed,
+                                  _Inout_ UINT* proc_info, _Inout_opt_ PVOID affected_apps,
+                                  _Out_ LPDWORD reboot_reasons) {
+  SvRmGetListFn orig = (SvRmGetListFn)g_orig_rm_get_list;
+  const void* ret_addr = _ReturnAddress();
+  const DWORD res =
+      orig(session_handle, proc_info_needed, proc_info, affected_apps, reboot_reasons);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    uint32_t proc_count = 0u;
+    if (proc_info_needed != NULL) {
+      (void)SvSafeReadU32(proc_info_needed, &proc_count);
+    }
+    if (proc_count == 0u && proc_info != NULL) {
+      (void)SvSafeReadU32(proc_info, &proc_count);
+    }
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddU32(&tlv, 0u, (uint32_t)session_handle);
+    (void)SvTlvAddU32(&tlv, 1u, proc_count);
+    SvHookPublishTlvWithCaller(kSvApiRmGetList, kSvApiCatFile, 0u, (int32_t)res, &caller,
+                               ((uint64_t)session_handle << 32) | (uint64_t)proc_count, &tlv);
+    SvReentrancyLeave(slot);
+  }
+  return res;
+}
+
+static DWORD WINAPI HookRmShutdown(_In_ DWORD session_handle, _In_ ULONG action_flags,
+                                   _In_opt_ PVOID status_callback) {
+  SvRmShutdownFn orig = (SvRmShutdownFn)g_orig_rm_shutdown;
+  const void* ret_addr = _ReturnAddress();
+  const DWORD res = orig(session_handle, action_flags, status_callback);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    const uint64_t aux = ((uint64_t)session_handle << 32) | (uint64_t)action_flags;
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddU32(&tlv, 0u, (uint32_t)session_handle);
+    (void)SvTlvAddU32(&tlv, 1u, (uint32_t)action_flags);
+    SvHookPublishTlvWithCaller(kSvApiRmShutdown, kSvApiCatFile, 0u, (int32_t)res, &caller, aux,
+                               &tlv);
+    if (caller.trust_tier >= kSvCallerTrustApp) {
+      (void)SvRingPublishSecuritySignal(kSvSignalRansomwareRestartManager, kSvSeverityCritical, 95u,
+                                        caller.trust_tier, caller.caller_rva, aux,
+                                        "RmShutdown terminating file-locking processes", 45u);
+    }
+    SvReentrancyLeave(slot);
+  }
+  return res;
+}
+
+static DWORD WINAPI HookRmEndSession(_In_ DWORD session_handle) {
+  SvRmEndSessionFn orig = (SvRmEndSessionFn)g_orig_rm_end_session;
+  const void* ret_addr = _ReturnAddress();
+  const DWORD res = orig(session_handle);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddU32(&tlv, 0u, (uint32_t)session_handle);
+    SvHookPublishTlvWithCaller(kSvApiRmEndSession, kSvApiCatFile, 0u, (int32_t)res, &caller,
+                               (uint64_t)session_handle, &tlv);
+    SvReentrancyLeave(slot);
+  }
+  return res;
+}
+
+// ---------------------------------------------------------------------------
 // Catalog Registration Tables
 // ---------------------------------------------------------------------------
 
@@ -969,6 +1391,12 @@ static const SvHookSpec kSvFileRegNtdllSpecs[] = {
     {"NtDeleteFile", "ntdll!NtDeleteFile", (void*)HookNtDeleteFile, &g_orig_nt_delete_file, false},
     {"NtDeviceIoControlFile", "ntdll!NtDeviceIoControlFile", (void*)HookNtDeviceIoControlFile,
      &g_orig_nt_device_io_ctrl, false},
+    {"NtFsControlFile", "ntdll!NtFsControlFile", (void*)HookNtFsControlFile,
+     &g_orig_nt_fs_control_file, false},
+    {"NtCreateTransaction", "ntdll!NtCreateTransaction", (void*)HookNtCreateTransaction,
+     &g_orig_nt_create_transaction, false},
+    {"NtRollbackTransaction", "ntdll!NtRollbackTransaction", (void*)HookNtRollbackTransaction,
+     &g_orig_nt_rollback_transaction, false},
     {"NtCreateNamedPipeFile", "ntdll!NtCreateNamedPipeFile", (void*)HookNtCreateNamedPipeFile,
      &g_orig_nt_create_named_pipe, false},
     {"NtCreateMutant", "ntdll!NtCreateMutant", (void*)HookNtCreateMutant, &g_orig_nt_create_mutant,
@@ -994,6 +1422,7 @@ static const SvHookSpec kSvFileRegKernelSpecs[] = {
      &g_orig_move_file_w, false},
     {"CopyFileExW", "kernelbase!CopyFileExW", (void*)HookCopyFileExW, &g_orig_copy_file_ex_w,
      false},
+    {"CopyFile2", "kernelbase!CopyFile2", (void*)HookCopyFile2, &g_orig_copy_file2, false},
     {"SetFileAttributesW", "kernelbase!SetFileAttributesW", (void*)HookSetFileAttributesW,
      &g_orig_set_file_attrs_w, false},
     {"CreatePipe", "kernelbase!CreatePipe", (void*)HookCreatePipe, &g_orig_create_pipe, false},
@@ -1007,6 +1436,17 @@ static const SvHookSpec kSvFileRegKernelSpecs[] = {
      &g_orig_get_module_handle_w, false},
     {"GetProcAddress", "kernelbase!GetProcAddress", (void*)HookGetProcAddress,
      &g_orig_get_proc_address, false},
+};
+
+static const SvHookSpec kSvFileRegRstrtMgrSpecs[] = {
+    {"RmStartSession", "rstrtmgr!RmStartSession", (void*)HookRmStartSession,
+     &g_orig_rm_start_session, false},
+    {"RmRegisterResources", "rstrtmgr!RmRegisterResources", (void*)HookRmRegisterResources,
+     &g_orig_rm_register_resources, false},
+    {"RmGetList", "rstrtmgr!RmGetList", (void*)HookRmGetList, &g_orig_rm_get_list, false},
+    {"RmShutdown", "rstrtmgr!RmShutdown", (void*)HookRmShutdown, &g_orig_rm_shutdown, false},
+    {"RmEndSession", "rstrtmgr!RmEndSession", (void*)HookRmEndSession, &g_orig_rm_end_session,
+     false},
 };
 
 static const SvHookSpec kSvFileRegShell32Specs[] = {
@@ -1031,6 +1471,9 @@ _Use_decl_annotations_ void SvHooksFileRegGetSpecs(SvModuleId mod_id, const SvHo
   } else if (mod_id == kSvModKernelBase || mod_id == kSvModKernel32 || mod_id == kSvModAdvapi32) {
     *out_specs = kSvFileRegKernelSpecs;
     *out_count = sizeof(kSvFileRegKernelSpecs) / sizeof(kSvFileRegKernelSpecs[0]);
+  } else if (mod_id == kSvModRstrtMgr) {
+    *out_specs = kSvFileRegRstrtMgrSpecs;
+    *out_count = sizeof(kSvFileRegRstrtMgrSpecs) / sizeof(kSvFileRegRstrtMgrSpecs[0]);
   } else if (mod_id == kSvModShell32) {
     *out_specs = kSvFileRegShell32Specs;
     *out_count = sizeof(kSvFileRegShell32Specs) / sizeof(kSvFileRegShell32Specs[0]);

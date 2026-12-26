@@ -13,10 +13,12 @@
 #include "sv_atomics.h"
 #include "sv_caller.h"
 #include "sv_crt_runtime.h"
+#include "sv_hooks_go.h"
 #include "sv_ntapi.h"
 #include "sv_reentrancy.h"
 #include "sv_ring.h"
 #include "sv_seh.h"
+#include "sv_syscall_ic.h"
 #include "sv_trampoline.h"
 
 typedef struct SvModuleRange {
@@ -29,7 +31,16 @@ typedef struct SvModuleRange {
 enum {
   kSvMaxTrackedModules = 128u,
   kSvMaxDeferredHooks = 8u,
+  kSvMaxReloadCycleEntries = 64u,
+  kSvMaxReloadCyclesPerBasename = 32u,
+  kSvReloadBasenameMaxLen = 48u,
 };
+
+typedef struct SvReloadCycleEntry {
+  char basename[kSvReloadBasenameMaxLen];
+  uint16_t len;
+  uint16_t unload_count;
+} SvReloadCycleEntry;
 
 typedef struct SvDeferredHookItem {
   const SvHookSpec* spec;
@@ -43,11 +54,18 @@ static SvModuleRange g_core_modules[3];  // 0=ntdll, 1=kernel32, 2=kernelbase
 static PVOID g_etw_event_write_addr = NULL;
 static uint8_t g_etw_event_write_orig[8] = {0};
 static bool g_etw_snapshot_valid = false;
+static SvIntegrityGuardSlot g_etw_guard_slots[kSvMaxEtwGuardSlots];
+static volatile uint32_t g_etw_guard_slot_count = 0u;
+static SvIntegrityGuardSlot g_amsi_guard_slot = {0};
+static PVOID g_amsi_module_base = NULL;
+static volatile uint32_t g_amsi_guard_lock = 0u;
 static PVOID g_dll_notify_cookie = NULL;
 
 static volatile uint32_t g_batch_lock = 0u;
 static PVOID g_processed_bases[kSvMaxTrackedModules];
 static uint32_t g_processed_count = 0u;
+static SvReloadCycleEntry g_reload_cycles[kSvMaxReloadCycleEntries];
+static uint32_t g_reload_cycle_count = 0u;
 static volatile uint32_t g_event_counter_for_integrity = 0u;
 
 static void LockBatches(void) {
@@ -58,6 +76,52 @@ static void LockBatches(void) {
 
 static void UnlockBatches(void) {
   SvAtomicStoreU32(&g_batch_lock, 0u);
+}
+
+static void LockAmsiGuard(void) {
+  while (SvAtomicCompareExchangeU32(&g_amsi_guard_lock, 1u, 0u) != 0u) {
+    SvCpuRelax();
+  }
+}
+
+static void UnlockAmsiGuard(void) {
+  SvAtomicStoreU32(&g_amsi_guard_lock, 0u);
+}
+
+__declspec(noinline) static void SnapshotAmsiGuardSlotByBase(_In_opt_ PVOID amsi_base) {
+  if (amsi_base == NULL) {
+    return;
+  }
+  SvPeExportInfo exp = {0};
+  if (!SvPeGetExportInfo(amsi_base, &exp)) {
+    return;
+  }
+  PVOID fn = SvPeResolveExport(amsi_base, &exp, "AmsiScanBuffer");
+  uint8_t bytes[8] = {0};
+  if (fn == NULL || !SvSafeCopyBytes(bytes, fn, sizeof(bytes))) {
+    return;
+  }
+  LockAmsiGuard();
+  ++g_amsi_guard_slot.generation;
+  g_amsi_module_base = amsi_base;
+  g_amsi_guard_slot.name = "amsi!AmsiScanBuffer";
+  g_amsi_guard_slot.addr = fn;
+  memcpy(g_amsi_guard_slot.orig_bytes, bytes, sizeof(bytes));
+  g_amsi_guard_slot.valid = true;
+  UnlockAmsiGuard();
+}
+
+static void ClearAmsiGuardSlotIfMatch(_In_ PVOID unloaded_base) {
+  LockAmsiGuard();
+  if (g_amsi_module_base == unloaded_base) {
+    ++g_amsi_guard_slot.generation;
+    g_amsi_module_base = NULL;
+    g_amsi_guard_slot.name = NULL;
+    g_amsi_guard_slot.addr = NULL;
+    memset(g_amsi_guard_slot.orig_bytes, 0, sizeof(g_amsi_guard_slot.orig_bytes));
+    g_amsi_guard_slot.valid = false;
+  }
+  UnlockAmsiGuard();
 }
 
 static bool IsModuleAlreadyProcessedLocked(_In_ PVOID base) {
@@ -75,15 +139,67 @@ static void MarkModuleProcessedLocked(_In_ PVOID base) {
   }
 }
 
-static void UnmarkModuleProcessedLocked(_In_ PVOID base) {
+static bool UnmarkModuleProcessedLocked(_In_ PVOID base) {
   for (uint32_t i = 0u; i < g_processed_count; ++i) {
     if (g_processed_bases[i] == base) {
       g_processed_bases[i] = g_processed_bases[g_processed_count - 1u];
       g_processed_bases[g_processed_count - 1u] = NULL;
       --g_processed_count;
+      return true;
+    }
+  }
+  return false;
+}
+
+static uint32_t GetReloadCycleCountLocked(_In_reads_(len) const char* basename, _In_ size_t len) {
+  if (basename == NULL || len == 0u) {
+    return 0u;
+  }
+  const size_t eff_len = (len <= kSvReloadBasenameMaxLen) ? len : kSvReloadBasenameMaxLen;
+  for (uint32_t i = 0u; i < g_reload_cycle_count; ++i) {
+    if (SvAsciiEqualsIgnoreCase(g_reload_cycles[i].basename, g_reload_cycles[i].len, basename,
+                                eff_len)) {
+      return g_reload_cycles[i].unload_count;
+    }
+  }
+  return 0u;
+}
+
+static void IncrementReloadCycleCountLocked(_In_reads_(len) const char* basename, _In_ size_t len) {
+  if (basename == NULL || len == 0u) {
+    return;
+  }
+  const size_t eff_len = (len <= kSvReloadBasenameMaxLen) ? len : kSvReloadBasenameMaxLen;
+  for (uint32_t i = 0u; i < g_reload_cycle_count; ++i) {
+    if (SvAsciiEqualsIgnoreCase(g_reload_cycles[i].basename, g_reload_cycles[i].len, basename,
+                                eff_len)) {
+      if (g_reload_cycles[i].unload_count < 0xFFFFu) {
+        ++g_reload_cycles[i].unload_count;
+      }
       return;
     }
   }
+  if (g_reload_cycle_count < kSvMaxReloadCycleEntries) {
+    SvReloadCycleEntry* entry = &g_reload_cycles[g_reload_cycle_count++];
+    memcpy(entry->basename, basename, eff_len);
+    entry->len = (uint16_t)eff_len;
+    entry->unload_count = 1u;
+  }
+}
+
+static size_t ReadNotificationBasenameAscii(_In_opt_ PCUNICODE_STRING base_name_us,
+                                            _Out_writes_to_(out_cap, return) char* out_ascii,
+                                            _In_ size_t out_cap) {
+  if (base_name_us == NULL || out_ascii == NULL || out_cap == 0u) {
+    return 0u;
+  }
+  uint16_t wide_base[64] = {0};
+  size_t wide_chars = 0u;
+  if (!SvSafeReadUnicodeString(base_name_us, wide_base, 64u, &wide_chars, NULL) ||
+      wide_chars == 0u) {
+    return 0u;
+  }
+  return SvUtf16ToUtf8(wide_base, wide_chars, out_ascii, out_cap, NULL);
 }
 
 // ---------------------------------------------------------------------------
@@ -129,6 +245,10 @@ _Use_decl_annotations_ bool SvPeGetExportInfo(PVOID module_base, SvPeExportInfo*
     return false;
   }
   out_info->size_of_image = img_size;
+
+  if (nt.OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXPORT) {
+    return true;  // Valid PE image with no export data directory entry.
+  }
 
   const IMAGE_DATA_DIRECTORY exp_dd = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
   if (exp_dd.VirtualAddress == 0u || exp_dd.Size < sizeof(IMAGE_EXPORT_DIRECTORY) ||
@@ -186,9 +306,10 @@ static PVOID ResolveExportAtNameIndex(_In_ PVOID module_base, _In_ const SvPeExp
                                       _In_ uint32_t name_idx) {
   const uint8_t* base = (const uint8_t*)module_base;
   uint16_t ordinal = 0u;
-  const uint32_t ord_off = exp->addr_of_ordinals + (name_idx * (uint32_t)sizeof(uint16_t));
-  if (ord_off + sizeof(uint16_t) > exp->size_of_image ||
-      !SvSafeCopyBytes(&ordinal, base + ord_off, sizeof(ordinal))) {
+  const uint64_t ord_off =
+      (uint64_t)exp->addr_of_ordinals + ((uint64_t)name_idx * (uint64_t)sizeof(uint16_t));
+  if (ord_off + (uint64_t)sizeof(uint16_t) > (uint64_t)exp->size_of_image ||
+      !SvSafeCopyBytes(&ordinal, base + (uintptr_t)ord_off, sizeof(ordinal))) {
     return NULL;
   }
   if ((uint32_t)ordinal >= exp->num_functions) {
@@ -196,8 +317,10 @@ static PVOID ResolveExportAtNameIndex(_In_ PVOID module_base, _In_ const SvPeExp
   }
 
   uint32_t func_rva = 0u;
-  const uint32_t fn_off = exp->addr_of_functions + ((uint32_t)ordinal * (uint32_t)sizeof(uint32_t));
-  if (fn_off + sizeof(uint32_t) > exp->size_of_image || !SvSafeReadU32(base + fn_off, &func_rva)) {
+  const uint64_t fn_off =
+      (uint64_t)exp->addr_of_functions + ((uint64_t)ordinal * (uint64_t)sizeof(uint32_t));
+  if (fn_off + (uint64_t)sizeof(uint32_t) > (uint64_t)exp->size_of_image ||
+      !SvSafeReadU32(base + (uintptr_t)fn_off, &func_rva)) {
     return NULL;
   }
 
@@ -226,10 +349,11 @@ _Use_decl_annotations_ PVOID SvPeResolveExport(PVOID module_base, const SvPeExpo
   uint32_t hi = exp->num_names;
   while (lo < hi) {
     const uint32_t mid = lo + ((hi - lo) >> 1);
-    const uint32_t rva_off = exp->addr_of_names + (mid * (uint32_t)sizeof(uint32_t));
+    const uint64_t rva_off =
+        (uint64_t)exp->addr_of_names + ((uint64_t)mid * (uint64_t)sizeof(uint32_t));
     uint32_t name_rva = 0u;
-    if (rva_off + sizeof(uint32_t) > exp->size_of_image ||
-        !SvSafeReadU32(base + rva_off, &name_rva) || name_rva >= exp->size_of_image) {
+    if (rva_off + (uint64_t)sizeof(uint32_t) > (uint64_t)exp->size_of_image ||
+        !SvSafeReadU32(base + (uintptr_t)rva_off, &name_rva) || name_rva >= exp->size_of_image) {
       break;
     }
 
@@ -298,6 +422,18 @@ static const SvKnownModuleEntry kSvKnownModules[] = {
     {kSvModNss, "nss3.dll", 8u},
     {kSvModNss, "ssl3.dll", 8u},
     {kSvModNss, "nspr4.dll", 9u},
+    {kSvModRstrtMgr, "rstrtmgr.dll", 12u},
+    {kSvModVssApi, "vssapi.dll", 10u},
+    {kSvModVaultCli, "vaultcli.dll", 12u},
+    {kSvModSspiCli, "sspicli.dll", 11u},
+    {kSvModMsQuic, "msquic.dll", 10u},
+    {kSvModSetupApi, "setupapi.dll", 12u},
+    {kSvModPowrProf, "powrprof.dll", 12u},
+    {kSvModDxgi, "dxgi.dll", 8u},
+    {kSvModJscript9Legacy, "jscript9legacy.dll", 18u},
+    {kSvModJscript9, "jscript9.dll", 12u},
+    {kSvModJscript, "jscript.dll", 11u},
+    {kSvModVbscript, "vbscript.dll", 12u},
 };
 
 static SvModuleId MatchAsciiModuleName(_In_reads_(len) const char* name, _In_ size_t len) {
@@ -371,12 +507,34 @@ static void RecordCoreModuleIfRelevant(_In_ SvModuleId mod_id, _In_ PVOID module
     g_core_modules[0].name = "ntdll.dll";
     g_core_modules[0].name_len = 9u;
 
-    // Snapshot ntdll!EtwEventWrite original entry bytes for tamper detection.
-    PVOID etw_fn = SvPeResolveExport(module_base, exp, "EtwEventWrite");
-    if (etw_fn != NULL && SvSafeCopyBytes(g_etw_event_write_orig, etw_fn, 8u)) {
-      g_etw_event_write_addr = etw_fn;
-      g_etw_snapshot_valid = true;
+    // Snapshot initial 8-byte prologues of all 5 ntdll ETW exports for tamper detection.
+    static const char* const kEtwExportNames[kSvMaxEtwGuardSlots] = {
+        "EtwEventWrite",         "EtwEventWriteFull", "EtwEventWriteEx",
+        "EtwEventWriteTransfer", "NtTraceEvent",
+    };
+    static const char* const kEtwDisplayNames[kSvMaxEtwGuardSlots] = {
+        "ntdll!EtwEventWrite",         "ntdll!EtwEventWriteFull", "ntdll!EtwEventWriteEx",
+        "ntdll!EtwEventWriteTransfer", "ntdll!NtTraceEvent",
+    };
+
+    uint32_t captured = 0u;
+    for (uint32_t i = 0u; i < kSvMaxEtwGuardSlots; ++i) {
+      PVOID etw_fn = SvPeResolveExport(module_base, exp, kEtwExportNames[i]);
+      uint8_t bytes[8] = {0};
+      if (etw_fn != NULL && SvSafeCopyBytes(bytes, etw_fn, sizeof(bytes))) {
+        g_etw_guard_slots[captured].name = kEtwDisplayNames[i];
+        g_etw_guard_slots[captured].addr = etw_fn;
+        memcpy(g_etw_guard_slots[captured].orig_bytes, bytes, sizeof(bytes));
+        g_etw_guard_slots[captured].valid = true;
+        if (i == 0u) {
+          g_etw_event_write_addr = etw_fn;
+          memcpy(g_etw_event_write_orig, bytes, sizeof(bytes));
+          g_etw_snapshot_valid = true;
+        }
+        ++captured;
+      }
     }
+    SvAtomicStoreU32(&g_etw_guard_slot_count, captured);
   } else if (mod_id == kSvModKernel32 && g_core_modules[1].base == 0u) {
     g_core_modules[1].base = (uintptr_t)module_base;
     g_core_modules[1].size = exp->size_of_image;
@@ -450,7 +608,7 @@ static void StageSpecsForModuleLocked(_In_ SvModuleId mod_id, _In_ PVOID module_
 static bool IsPass1ImplementingModule(_In_ SvModuleId mod_id) {
   return mod_id == kSvModNtdll || mod_id == kSvModKernelBase || mod_id == kSvModSechost ||
          mod_id == kSvModCombase || mod_id == kSvModBcrypt || mod_id == kSvModNcrypt ||
-         mod_id == kSvModCryptsp;
+         mod_id == kSvModCryptsp || mod_id == kSvModSspiCli;
 }
 
 static VOID CALLBACK OnLdrDllNotification(_In_ ULONG notification_reason,
@@ -464,8 +622,17 @@ static VOID CALLBACK OnLdrDllNotification(_In_ ULONG notification_reason,
   if (notification_reason == kSvLdrDllNotificationReasonUnloaded) {
     PVOID unloaded_base = data->unloaded.dll_base;
     if (unloaded_base != NULL && unloaded_base != g_self_module_base) {
+      SvCallerInvalidateModule(unloaded_base);
+      SvSyscallIcNotifyModuleUnloaded(unloaded_base);
+      char unload_basename[kSvReloadBasenameMaxLen] = {0};
+      const size_t unload_name_len = ReadNotificationBasenameAscii(
+          data->unloaded.base_dll_name, unload_basename, sizeof(unload_basename));
       LockBatches();
-      UnmarkModuleProcessedLocked(unloaded_base);
+      ClearAmsiGuardSlotIfMatch(unloaded_base);
+      const bool was_hooked = UnmarkModuleProcessedLocked(unloaded_base);
+      if (was_hooked && unload_name_len > 0u) {
+        IncrementReloadCycleCountLocked(unload_basename, unload_name_len);
+      }
       SvTrampolineMarkModuleUnloaded(unloaded_base);
       SvRingUpdateHooksInstalledCount(SvTrampolineGetInstalledCount());
       UnlockBatches();
@@ -499,15 +666,37 @@ static VOID CALLBACK OnLdrDllNotification(_In_ ULONG notification_reason,
       (void)SvSafeReadUnicodeString(data->loaded.base_dll_name, wide_base, 64u, &wide_chars, NULL);
     }
 
+    char ascii_basename[kSvReloadBasenameMaxLen] = {0};
+    size_t ascii_basename_len = 0u;
+    if (wide_chars > 0u) {
+      ascii_basename_len =
+          SvUtf16ToUtf8(wide_base, wide_chars, ascii_basename, sizeof(ascii_basename), NULL);
+    } else if (exp.dll_name_len > 0u) {
+      ascii_basename_len =
+          (exp.dll_name_len <= sizeof(ascii_basename)) ? exp.dll_name_len : sizeof(ascii_basename);
+      memcpy(ascii_basename, exp.dll_name, ascii_basename_len);
+    }
+
+    if (ascii_basename_len > 0u) {
+      SvSyscallIcNotifyModuleLoaded(dll_base, exp.size_of_image, ascii_basename,
+                                    ascii_basename_len);
+    }
+
     const SvModuleId mod_id = IdentifyModule(dll_base, wide_base, wide_chars, &exp);
     if (mod_id != kSvModUnknown) {
       LockBatches();
-      if (!IsModuleAlreadyProcessedLocked(dll_base)) {
+      const bool reload_capped = (ascii_basename_len > 0u &&
+                                  GetReloadCycleCountLocked(ascii_basename, ascii_basename_len) >=
+                                      kSvMaxReloadCyclesPerBasename);
+      if (!reload_capped && !IsModuleAlreadyProcessedLocked(dll_base)) {
         MarkModuleProcessedLocked(dll_base);
         RecordCoreModuleIfRelevant(mod_id, dll_base, &exp);
         SvTrampolineBeginBatch();
         StageSpecsForModuleLocked(mod_id, dll_base, &exp, NULL, NULL);
         (void)SvTrampolineCommitBatch();
+        if (mod_id == kSvModAmsi) {
+          SnapshotAmsiGuardSlotByBase(dll_base);
+        }
         SvRingUpdateHooksInstalledCount(SvTrampolineGetInstalledCount());
       }
       UnlockBatches();
@@ -529,6 +718,7 @@ _Use_decl_annotations_ void SvModuleHooksSetSelfModule(PVOID module_base) {
     SvPeExportInfo self_exp = {0};
     if (SvPeGetExportInfo(module_base, &self_exp)) {
       SvCallerSetSelfModule(module_base, self_exp.size_of_image);
+      SvSyscallIcSetSelfModule(module_base, self_exp.size_of_image);
     }
   }
 }
@@ -586,6 +776,7 @@ _Use_decl_annotations_ NTSTATUS SvHooksInstallAll(uint32_t* out_installed_count)
   memset(deferred, 0, sizeof(deferred));
   uint32_t deferred_count = 0u;
   PVOID ntdll_base = NULL;
+  PVOID amsi_base = NULL;
 
   SvTrampolineBeginBatch();
 
@@ -645,6 +836,8 @@ _Use_decl_annotations_ NTSTATUS SvHooksInstallAll(uint32_t* out_installed_count)
         RecordCoreModuleIfRelevant(mod_id, dll_base, &exp);
         if (mod_id == kSvModNtdll && ntdll_base == NULL) {
           ntdll_base = dll_base;
+        } else if (mod_id == kSvModAmsi && amsi_base == NULL) {
+          amsi_base = dll_base;
         }
 
         StageSpecsForModuleLocked(mod_id, dll_base, &exp, deferred, &deferred_count);
@@ -663,6 +856,14 @@ _Use_decl_annotations_ NTSTATUS SvHooksInstallAll(uint32_t* out_installed_count)
   }
 
   NTSTATUS st = SvTrampolineCommitBatch();
+  if (amsi_base != NULL) {
+    SnapshotAmsiGuardSlotByBase(amsi_base);
+  }
+  SvTrampolineMarkInitialPhaseComplete();
+
+  // Attempt Go .gopclntab TLS/HTTP/Exec/Syscall hooking on the main EXE (no-op on non-Go/x86)
+  // while holding the batch lock so SvModuleInstallSingleDynamicHook cannot interleave g_in_batch.
+  (void)SvGoHooksTryInstallMainExe();
   UnlockBatches();
 
   // Register dynamic DLL load/unload notification outside batch lock.
@@ -759,6 +960,14 @@ _Use_decl_annotations_ bool SvModuleIsSystemCoreAddress(const void* addr, const 
   return false;
 }
 
+_Use_decl_annotations_ bool SvModuleIsNtdllAddress(const void* addr) {
+  if (addr == NULL || g_core_modules[0].base == 0u || g_core_modules[0].size == 0u) {
+    return false;
+  }
+  const uintptr_t va = (uintptr_t)addr;
+  return va >= g_core_modules[0].base && (va - g_core_modules[0].base) < g_core_modules[0].size;
+}
+
 _Use_decl_annotations_ bool SvModuleGetEtwEventWriteInfo(PVOID* out_addr,
                                                          uint8_t out_orig_bytes[8]) {
   if (out_addr == NULL || out_orig_bytes == NULL) {
@@ -772,6 +981,27 @@ _Use_decl_annotations_ bool SvModuleGetEtwEventWriteInfo(PVOID* out_addr,
   *out_addr = g_etw_event_write_addr;
   memcpy(out_orig_bytes, g_etw_event_write_orig, 8u);
   return true;
+}
+
+_Use_decl_annotations_ void SvModuleGetEtwGuardSlots(const SvIntegrityGuardSlot** out_slots,
+                                                     uint32_t* out_count) {
+  *out_slots = g_etw_guard_slots;
+  uint32_t count = SvAtomicLoadU32(&g_etw_guard_slot_count);
+  if (count > kSvMaxEtwGuardSlots) {
+    count = kSvMaxEtwGuardSlots;
+  }
+  *out_count = count;
+}
+
+_Use_decl_annotations_ bool SvModuleGetAmsiGuardSlot(SvIntegrityGuardSlot* out_slot) {
+  memset(out_slot, 0, sizeof(*out_slot));
+  LockAmsiGuard();
+  const bool valid = g_amsi_guard_slot.valid;
+  if (valid) {
+    *out_slot = g_amsi_guard_slot;
+  }
+  UnlockAmsiGuard();
+  return valid;
 }
 
 _Use_decl_annotations_ uint16_t SvHookReadWideToUtf8(const uint16_t* wide_ptr, char* out_buf,
@@ -950,6 +1180,23 @@ _Use_decl_annotations_ void SvHookPublishWithCaller(SvApiId api_id, SvApiCategor
   (void)SvRingPublishEvent(api_id, category, event_flags, ntstatus_or_ret, caller->trust_tier,
                            caller->caller_rva, aux_value, arg1, arg1_len, arg2, arg2_len,
                            eff_detail, eff_detail_len);
+
+  const uint32_t count = SvAtomicIncrementU32(&g_event_counter_for_integrity);
+  if ((count & 127u) == 0u) {
+    SvVerifyHookIntegrity(caller, false);
+  }
+}
+
+_Use_decl_annotations_ void SvHookPublishTlvWithCaller(
+    SvApiId api_id, SvApiCategory category, uint16_t event_flags, int32_t ntstatus_or_ret,
+    const SvCallerInfo* caller, uint64_t aux_value, const SvTlvBuilder* tlv) {
+  const void* eff_detail = (caller->module_len > 0u) ? caller->caller_module : NULL;
+  const uint16_t eff_detail_len = (caller->module_len > 0u) ? caller->module_len : 0u;
+  const uint16_t combined_flags = (uint16_t)(event_flags | tlv->flags | kSvEventFlagTlvPayload);
+
+  (void)SvRingPublishApiEventTlv(api_id, category, combined_flags, ntstatus_or_ret,
+                                 caller->trust_tier, caller->caller_rva, aux_value, tlv->buf,
+                                 tlv->len, eff_detail, eff_detail_len);
 
   const uint32_t count = SvAtomicIncrementU32(&g_event_counter_for_integrity);
   if ((count & 127u) == 0u) {

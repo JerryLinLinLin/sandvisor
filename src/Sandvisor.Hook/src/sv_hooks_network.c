@@ -8,20 +8,17 @@
 #include <sal.h>
 
 #include "../include/sv_hook_abi.h"
+#include "sv_atomics.h"
 #include "sv_caller.h"
 #include "sv_crt_runtime.h"
 #include "sv_module_hooks.h"
+#include "sv_ntapi.h"
 #include "sv_reentrancy.h"
 #include "sv_ring.h"
 #include "sv_seh.h"
+#include "sv_tlv_encoder.h"
 
-// Minimal binary-compatible Winsock2 / DNS prefixes (avoids <winsock2.h> header conflicts).
-typedef struct SvSockAddrPrefix {
-  uint16_t family;
-  uint16_t port_be;
-  uint8_t addr4[4];
-} SvSockAddrPrefix;
-
+// Minimal binary-compatible Winsock2 / DNS / MsQuic prefixes (avoids header conflicts).
 typedef struct SvWsaBuf {
   ULONG len;
   char* buf;
@@ -33,29 +30,18 @@ typedef struct SvDnsQueryRequestPrefix {
   WORD query_type;
 } SvDnsQueryRequestPrefix;
 
-static uint16_t Swap16(_In_ uint16_t v) {
-  return (uint16_t)((v >> 8) | ((v & 0xFFu) << 8));
-}
+typedef struct SvQuicBuffer {
+  uint32_t length;
+  uint8_t* buffer;
+} SvQuicBuffer;
 
-static uint16_t FormatSockAddrEndpoint(_In_opt_ const void* sockaddr_ptr, _In_ int namelen,
-                                       _Out_writes_bytes_to_(out_cap, return) char* out_buf,
-                                       _In_ size_t out_cap) {
-  if (sockaddr_ptr == NULL || namelen < (int)sizeof(SvSockAddrPrefix)) {
-    return 0u;
-  }
-  SvSockAddrPrefix sa = {0};
-  if (!SvSafeCopyBytes(&sa, sockaddr_ptr, sizeof(sa))) {
-    return 0u;
-  }
-  if (sa.family == 2u) {  // AF_INET
-    return (uint16_t)SvFormatIpv4Port(sa.addr4, Swap16(sa.port_be), out_buf, out_cap);
-  }
-  if (sa.family == 23u && out_cap >= 12u) {  // AF_INET6
-    memcpy(out_buf, "ipv6:", 5u);
-    return (uint16_t)(5u + SvFormatU32Dec(Swap16(sa.port_be), out_buf + 5, out_cap - 5u));
-  }
-  return 0u;
-}
+_Static_assert(sizeof(SvQuicBuffer) == (sizeof(void*) == 8u ? 16u : 8u),
+               "SvQuicBuffer layout must match MsQuic QUIC_BUFFER");
+
+enum {
+  kSvMsQuicApiVersion2 = 2u,
+  kSvMsQuicApiTableStreamSendIndex = 25u,
+};
 
 // ---------------------------------------------------------------------------
 // Function Pointer Typedefs & Slots (20 Network & DNS Hooks)
@@ -137,10 +123,48 @@ typedef LONG(WINAPI* SvDnsQueryWFn)(_In_ PCWSTR name, _In_ WORD type, _In_ DWORD
 typedef LONG(WINAPI* SvDnsQueryExFn)(_In_ const SvDnsQueryRequestPrefix* request,
                                      _Inout_ PVOID results, _Inout_opt_ PVOID cancel_handle);
 
+typedef BOOL(WINAPI* SvWinHttpWriteDataFn)(_In_ PVOID h_request, _In_opt_ LPCVOID buffer,
+                                           _In_ DWORD bytes_to_write, _Out_opt_ LPDWORD written);
+
+typedef BOOL(WINAPI* SvWinHttpReceiveResponseFn)(_In_ PVOID h_request, _In_opt_ LPVOID reserved);
+
+typedef BOOL(WINAPI* SvWinHttpQueryHeadersFn)(_In_ PVOID h_request, _In_ DWORD info_level,
+                                              _In_opt_ LPCWSTR header_name, _Out_opt_ LPVOID buffer,
+                                              _Inout_ LPDWORD buffer_len,
+                                              _Inout_opt_ LPDWORD index);
+
+typedef BOOL(WINAPI* SvWinHttpSetOptionFn)(_In_opt_ PVOID h_internet, _In_ DWORD option,
+                                           _In_opt_ LPVOID buffer, _In_ DWORD buffer_len);
+
+typedef PVOID(WINAPI* SvWinHttpWebSocketCompleteUpgradeFn)(_In_ PVOID h_request,
+                                                           _In_ DWORD_PTR context);
+
+typedef DWORD(WINAPI* SvWinHttpWebSocketSendFn)(_In_ PVOID h_websocket, _In_ DWORD buffer_type,
+                                                _In_opt_ PVOID buffer, _In_ DWORD buffer_len);
+
+typedef DWORD(WINAPI* SvWinHttpWebSocketReceiveFn)(_In_ PVOID h_websocket, _Out_ PVOID buffer,
+                                                   _In_ DWORD buffer_len, _Out_ DWORD* bytes_read,
+                                                   _Out_ DWORD* buffer_type);
+
+typedef LONG(__cdecl* SvMsQuicOpenVersionFn)(_In_ uint32_t version, _Out_ const void** quic_api);
+
+typedef LONG(__cdecl* SvMsQuicOpen2Fn)(_Out_ const void** quic_api);
+
+typedef LONG(__cdecl* SvMsQuicStreamSendFn)(_In_ PVOID stream, _In_opt_ const SvQuicBuffer* buffers,
+                                            _In_ uint32_t buffer_count, _In_ uint32_t flags,
+                                            _In_opt_ PVOID client_send_context);
+
 static void* g_orig_winhttp_connect = NULL;
 static void* g_orig_winhttp_open_request = NULL;
 static void* g_orig_winhttp_send_request = NULL;
 static void* g_orig_winhttp_read_data = NULL;
+static void* g_orig_winhttp_write_data = NULL;
+static void* g_orig_winhttp_receive_response = NULL;
+static void* g_orig_winhttp_query_headers = NULL;
+static void* g_orig_winhttp_set_option = NULL;
+static void* g_orig_winhttp_ws_complete_upgrade = NULL;
+static void* g_orig_winhttp_ws_send = NULL;
+static void* g_orig_winhttp_ws_receive = NULL;
 static void* g_orig_internet_connect_w = NULL;
 static void* g_orig_http_open_request_w = NULL;
 static void* g_orig_http_send_request_w = NULL;
@@ -157,6 +181,10 @@ static void* g_orig_getaddrinfo_a = NULL;
 static void* g_orig_getaddrinfo_w = NULL;
 static void* g_orig_dns_query_w = NULL;
 static void* g_orig_dns_query_ex = NULL;
+static void* g_orig_msquic_open_version = NULL;
+static void* g_orig_msquic_open2 = NULL;
+static void* g_orig_msquic_stream_send = NULL;
+static volatile uint32_t g_msquic_hook_in_progress = 0u;
 
 // ---------------------------------------------------------------------------
 // WinHTTP Hooks
@@ -409,8 +437,12 @@ static BOOL WINAPI HookHttpQueryInfoW(_In_ PVOID h_request, _In_ DWORD info_leve
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
     if (caller.trust_tier >= kSvCallerTrustApp) {
-      SvHookPublishWithCaller(kSvApiHttpQueryInfoW, kSvApiCatNetwork, 0u, 1, &caller,
-                              (uint64_t)info_level, NULL, 0u, NULL, 0u, NULL, 0u);
+      SvTlvBuilder tlv;
+      SvTlvInit(&tlv);
+      (void)SvTlvAddPtr(&tlv, 0u, h_request);
+      (void)SvTlvAddU32(&tlv, 1u, (uint32_t)info_level);
+      SvHookPublishTlvWithCaller(kSvApiHttpQueryInfoW, kSvApiCatNetwork, 0u, 1, &caller,
+                                 (uint64_t)info_level, &tlv);
     }
     SvReentrancyLeave(slot);
   }
@@ -430,12 +462,14 @@ static int WINAPI HookWsaConnect(_In_ UINT_PTR s, _In_ const void* name, _In_ in
 
   uint32_t slot = 0u;
   if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
-    char ep[48] = {0};
-    const uint16_t eplen = FormatSockAddrEndpoint(name, namelen, ep, sizeof(ep));
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
-    SvHookPublishWithCaller(kSvApiWsaConnect, kSvApiCatNetwork, 0u, (int32_t)res, &caller,
-                            (uint64_t)s, ep, eplen, NULL, 0u, NULL, 0u);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddU64(&tlv, 0u, (uint64_t)s);
+    (void)SvTlvAddSockAddr(&tlv, 1u, name, namelen);
+    SvHookPublishTlvWithCaller(kSvApiWsaConnect, kSvApiCatNetwork, 0u, (int32_t)res, &caller,
+                               (uint64_t)s, &tlv);
     SvReentrancyLeave(slot);
   }
   return res;
@@ -507,12 +541,14 @@ static int WINAPI HookSocketConnect(_In_ UINT_PTR s, _In_ const void* name, _In_
 
   uint32_t slot = 0u;
   if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
-    char ep[48] = {0};
-    const uint16_t eplen = FormatSockAddrEndpoint(name, namelen, ep, sizeof(ep));
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
-    SvHookPublishWithCaller(kSvApiSocketConnect, kSvApiCatNetwork, 0u, (int32_t)res, &caller,
-                            (uint64_t)s, ep, eplen, NULL, 0u, NULL, 0u);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddU64(&tlv, 0u, (uint64_t)s);
+    (void)SvTlvAddSockAddr(&tlv, 1u, name, namelen);
+    SvHookPublishTlvWithCaller(kSvApiSocketConnect, kSvApiCatNetwork, 0u, (int32_t)res, &caller,
+                               (uint64_t)s, &tlv);
     SvReentrancyLeave(slot);
   }
   return res;
@@ -656,6 +692,337 @@ static LONG WINAPI HookDnsQueryEx(_In_ const SvDnsQueryRequestPrefix* request,
 }
 
 // ---------------------------------------------------------------------------
+// Extended WinHTTP (WriteData, Headers, Options, WebSockets) & MsQuic Hooks
+// ---------------------------------------------------------------------------
+
+static BOOL WINAPI HookWinHttpWriteData(_In_ PVOID h_request, _In_opt_ LPCVOID buffer,
+                                        _In_ DWORD bytes_to_write, _Out_opt_ LPDWORD written) {
+  SvWinHttpWriteDataFn orig = (SvWinHttpWriteDataFn)g_orig_winhttp_write_data;
+  const void* ret_addr = _ReturnAddress();
+
+  uint8_t pre_body[160] = {0};
+  uint16_t cap_len = 0u;
+  uint32_t slot = 0u;
+  if (buffer != NULL && bytes_to_write > 0u && SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    const uint16_t to_copy = (bytes_to_write < (DWORD)sizeof(pre_body))
+                                 ? (uint16_t)bytes_to_write
+                                 : (uint16_t)sizeof(pre_body);
+    if (SvSafeCopyBytes(pre_body, buffer, to_copy)) {
+      cap_len = to_copy;
+    }
+    SvReentrancyLeave(slot);
+  }
+
+  const BOOL ok = orig(h_request, buffer, bytes_to_write, written);
+
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddPtr(&tlv, 0u, h_request);
+    if (bytes_to_write > 0u) {
+      (void)SvTlvAddBytesPreview(&tlv, 1u, pre_body, (uint32_t)bytes_to_write, cap_len);
+    }
+    SvHookPublishTlvWithCaller(kSvApiWinHttpWriteData, kSvApiCatNetwork, 0u, ok ? 1 : 0, &caller,
+                               (uint64_t)bytes_to_write, &tlv);
+    SvReentrancyLeave(slot);
+  }
+  return ok;
+}
+
+static BOOL WINAPI HookWinHttpReceiveResponse(_In_ PVOID h_request, _In_opt_ LPVOID reserved) {
+  SvWinHttpReceiveResponseFn orig = (SvWinHttpReceiveResponseFn)g_orig_winhttp_receive_response;
+  const void* ret_addr = _ReturnAddress();
+  const BOOL ok = orig(h_request, reserved);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddPtr(&tlv, 0u, h_request);
+    SvHookPublishTlvWithCaller(kSvApiWinHttpReceiveResponse, kSvApiCatNetwork, 0u, ok ? 1 : 0,
+                               &caller, (uint64_t)(uintptr_t)h_request, &tlv);
+    SvReentrancyLeave(slot);
+  }
+  return ok;
+}
+
+static BOOL WINAPI HookWinHttpQueryHeaders(_In_ PVOID h_request, _In_ DWORD info_level,
+                                           _In_opt_ LPCWSTR header_name, _Out_opt_ LPVOID buffer,
+                                           _Inout_ LPDWORD buffer_len, _Inout_opt_ LPDWORD index) {
+  SvWinHttpQueryHeadersFn orig = (SvWinHttpQueryHeadersFn)g_orig_winhttp_query_headers;
+  const void* ret_addr = _ReturnAddress();
+  const BOOL ok = orig(h_request, info_level, header_name, buffer, buffer_len, index);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    if (caller.trust_tier >= kSvCallerTrustApp) {
+      SvTlvBuilder tlv;
+      SvTlvInit(&tlv);
+      (void)SvTlvAddPtr(&tlv, 0u, h_request);
+      (void)SvTlvAddU32(&tlv, 1u, (uint32_t)info_level);
+      if (header_name != NULL) {
+        (void)SvTlvAddWideString(&tlv, 2u, (const uint16_t*)header_name, 128u);
+      }
+      SvHookPublishTlvWithCaller(kSvApiWinHttpQueryHeaders, kSvApiCatNetwork, 0u, ok ? 1 : 0,
+                                 &caller, (uint64_t)info_level, &tlv);
+    }
+    SvReentrancyLeave(slot);
+  }
+  return ok;
+}
+
+static BOOL WINAPI HookWinHttpSetOption(_In_opt_ PVOID h_internet, _In_ DWORD option,
+                                        _In_opt_ LPVOID buffer, _In_ DWORD buffer_len) {
+  SvWinHttpSetOptionFn orig = (SvWinHttpSetOptionFn)g_orig_winhttp_set_option;
+  const void* ret_addr = _ReturnAddress();
+  const BOOL ok = orig(h_internet, option, buffer, buffer_len);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    const bool notable_opt = (option == 31u || option == 38u || option == 45u || option == 84u ||
+                              option == 114u || option == 133u || option == 9u || option == 10u);
+    if (notable_opt || caller.trust_tier >= kSvCallerTrustApp) {
+      SvTlvBuilder tlv;
+      SvTlvInit(&tlv);
+      (void)SvTlvAddPtr(&tlv, 0u, h_internet);
+      (void)SvTlvAddU32(&tlv, 1u, (uint32_t)option);
+      (void)SvTlvAddU32(&tlv, 2u, (uint32_t)buffer_len);
+      SvHookPublishTlvWithCaller(kSvApiWinHttpSetOption, kSvApiCatNetwork, 0u, ok ? 1 : 0, &caller,
+                                 ((uint64_t)option << 32) | (uint64_t)buffer_len, &tlv);
+    }
+    SvReentrancyLeave(slot);
+  }
+  return ok;
+}
+
+static PVOID WINAPI HookWinHttpWebSocketCompleteUpgrade(_In_ PVOID h_request,
+                                                        _In_ DWORD_PTR context) {
+  SvWinHttpWebSocketCompleteUpgradeFn orig =
+      (SvWinHttpWebSocketCompleteUpgradeFn)g_orig_winhttp_ws_complete_upgrade;
+  const void* ret_addr = _ReturnAddress();
+  PVOID ws = orig(h_request, context);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddPtr(&tlv, 0u, h_request);
+    (void)SvTlvAddPtr(&tlv, 1u, ws);
+    SvHookPublishTlvWithCaller(kSvApiWinHttpWebSocketCompleteUpgrade, kSvApiCatNetwork, 0u,
+                               (ws != NULL) ? 1 : 0, &caller, (uint64_t)(uintptr_t)ws, &tlv);
+    SvReentrancyLeave(slot);
+  }
+  return ws;
+}
+
+static DWORD WINAPI HookWinHttpWebSocketSend(_In_ PVOID h_websocket, _In_ DWORD buffer_type,
+                                             _In_opt_ PVOID buffer, _In_ DWORD buffer_len) {
+  SvWinHttpWebSocketSendFn orig = (SvWinHttpWebSocketSendFn)g_orig_winhttp_ws_send;
+  const void* ret_addr = _ReturnAddress();
+
+  uint8_t pre_ws[160] = {0};
+  uint16_t cap_len = 0u;
+  uint32_t slot = 0u;
+  if (buffer != NULL && buffer_len > 0u && SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    const uint16_t to_copy =
+        (buffer_len < (DWORD)sizeof(pre_ws)) ? (uint16_t)buffer_len : (uint16_t)sizeof(pre_ws);
+    if (SvSafeCopyBytes(pre_ws, buffer, to_copy)) {
+      cap_len = to_copy;
+    }
+    SvReentrancyLeave(slot);
+  }
+
+  const DWORD res = orig(h_websocket, buffer_type, buffer, buffer_len);
+
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddPtr(&tlv, 0u, h_websocket);
+    (void)SvTlvAddU32(&tlv, 1u, (uint32_t)buffer_type);
+    if (buffer_len > 0u) {
+      (void)SvTlvAddBytesPreview(&tlv, 2u, pre_ws, (uint32_t)buffer_len, cap_len);
+    }
+    SvHookPublishTlvWithCaller(kSvApiWinHttpWebSocketSend, kSvApiCatNetwork, 0u, (int32_t)res,
+                               &caller, (uint64_t)buffer_len, &tlv);
+    SvReentrancyLeave(slot);
+  }
+  return res;
+}
+
+static DWORD WINAPI HookWinHttpWebSocketReceive(_In_ PVOID h_websocket, _Out_ PVOID buffer,
+                                                _In_ DWORD buffer_len, _Out_ DWORD* bytes_read,
+                                                _Out_ DWORD* buffer_type) {
+  SvWinHttpWebSocketReceiveFn orig = (SvWinHttpWebSocketReceiveFn)g_orig_winhttp_ws_receive;
+  const void* ret_addr = _ReturnAddress();
+  const DWORD res = orig(h_websocket, buffer, buffer_len, bytes_read, buffer_type);
+
+  uint32_t slot = 0u;
+  if (res == 0u && SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    uint32_t got = 0u;
+    uint32_t btype = 0u;
+    if (bytes_read != NULL) {
+      (void)SvSafeReadU32(bytes_read, &got);
+    }
+    if (buffer_type != NULL) {
+      (void)SvSafeReadU32(buffer_type, &btype);
+    }
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddPtr(&tlv, 0u, h_websocket);
+    (void)SvTlvAddU32(&tlv, 1u, btype);
+    if (buffer != NULL && got > 0u) {
+      (void)SvTlvAddBytesPreview(&tlv, 2u, buffer, got, 160u);
+    }
+    SvHookPublishTlvWithCaller(kSvApiWinHttpWebSocketReceive, kSvApiCatNetwork, 0u, (int32_t)res,
+                               &caller, (uint64_t)got, &tlv);
+    SvReentrancyLeave(slot);
+  }
+  return res;
+}
+
+static LONG __cdecl HookMsQuicStreamSend(_In_ PVOID stream, _In_opt_ const SvQuicBuffer* buffers,
+                                         _In_ uint32_t buffer_count, _In_ uint32_t flags,
+                                         _In_opt_ PVOID client_send_context) {
+  SvMsQuicStreamSendFn orig = (SvMsQuicStreamSendFn)SvAtomicLoadPtr(&g_orig_msquic_stream_send);
+  const void* ret_addr = _ReturnAddress();
+
+  uint8_t pre_quic[160] = {0};
+  uint32_t total_len = 0u;
+  uint16_t cap_len = 0u;
+  uint32_t slot = 0u;
+  if (buffers != NULL && buffer_count > 0u && SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    const uint32_t max_bufs = (buffer_count <= 8u) ? buffer_count : 8u;
+    for (uint32_t i = 0u; i < max_bufs; ++i) {
+      SvQuicBuffer qb = {0};
+      if (!SvSafeCopyBytes(&qb, &buffers[i], sizeof(qb))) {
+        break;
+      }
+      if (qb.length > 0u) {
+        if (cap_len == 0u && qb.buffer != NULL) {
+          const uint16_t to_copy = (qb.length < (uint32_t)sizeof(pre_quic))
+                                       ? (uint16_t)qb.length
+                                       : (uint16_t)sizeof(pre_quic);
+          if (SvSafeCopyBytes(pre_quic, qb.buffer, to_copy)) {
+            cap_len = to_copy;
+          }
+        }
+        if (qb.length <= (0xFFFFFFFFu - total_len)) {
+          total_len += qb.length;
+        } else {
+          total_len = 0xFFFFFFFFu;
+        }
+      }
+    }
+    SvReentrancyLeave(slot);
+  }
+
+  const LONG st = orig(stream, buffers, buffer_count, flags, client_send_context);
+
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddPtr(&tlv, 0u, stream);
+    (void)SvTlvAddU32(&tlv, 1u, flags);
+    if (total_len > 0u) {
+      (void)SvTlvAddBytesPreview(&tlv, 2u, pre_quic, total_len, cap_len);
+    }
+    SvHookPublishTlvWithCaller(kSvApiMsQuicStreamSend, kSvApiCatNetwork, 0u, (int32_t)st, &caller,
+                               (uint64_t)total_len, &tlv);
+    SvReentrancyLeave(slot);
+  }
+  return st;
+}
+
+static void InstallMsQuicStreamSendHook(_In_opt_ const void* table_ptr) {
+  if (table_ptr == NULL || SvAtomicLoadPtr(&g_orig_msquic_stream_send) != NULL) {
+    return;
+  }
+  if (SvAtomicCompareExchangeU32(&g_msquic_hook_in_progress, 1u, 0u) != 0u) {
+    return;
+  }
+  if (SvAtomicLoadPtr(&g_orig_msquic_stream_send) == NULL) {
+    const void* const* fn_table = (const void* const*)table_ptr;
+    PVOID stream_send_fn = NULL;
+    if (SvSafeReadPtr(&fn_table[kSvMsQuicApiTableStreamSendIndex], &stream_send_fn) &&
+        stream_send_fn != NULL) {
+      PVOID msquic_base = NULL;
+      if (RtlPcToFileHeader(stream_send_fn, &msquic_base) != NULL && msquic_base != NULL) {
+        (void)SvModuleInstallSingleDynamicHook("msquic!StreamSend", msquic_base, stream_send_fn,
+                                               (void*)HookMsQuicStreamSend,
+                                               &g_orig_msquic_stream_send);
+      }
+    }
+  }
+  SvAtomicStoreU32(&g_msquic_hook_in_progress, 0u);
+}
+
+static LONG __cdecl HookMsQuicOpenVersion(_In_ uint32_t version, _Out_ const void** quic_api) {
+  SvMsQuicOpenVersionFn orig = (SvMsQuicOpenVersionFn)g_orig_msquic_open_version;
+  const void* ret_addr = _ReturnAddress();
+  const LONG st = orig(version, quic_api);
+
+  PVOID table_ptr = NULL;
+  if (st == 0 && quic_api != NULL && SvSafeReadPtr((const void*)quic_api, &table_ptr) &&
+      table_ptr != NULL && version == kSvMsQuicApiVersion2) {
+    InstallMsQuicStreamSendHook(table_ptr);
+  }
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddU32(&tlv, 0u, version);
+    SvHookPublishTlvWithCaller(kSvApiMsQuicOpenVersion, kSvApiCatNetwork, 0u, (int32_t)st, &caller,
+                               (uint64_t)version, &tlv);
+    SvReentrancyLeave(slot);
+  }
+  return st;
+}
+
+static LONG __cdecl HookMsQuicOpen2(_Out_ const void** quic_api) {
+  SvMsQuicOpen2Fn orig = (SvMsQuicOpen2Fn)g_orig_msquic_open2;
+  const void* ret_addr = _ReturnAddress();
+  const LONG st = orig(quic_api);
+
+  PVOID table_ptr = NULL;
+  if (st == 0 && quic_api != NULL && SvSafeReadPtr((const void*)quic_api, &table_ptr) &&
+      table_ptr != NULL) {
+    InstallMsQuicStreamSendHook(table_ptr);
+  }
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddPtr(&tlv, 0u, table_ptr);
+    SvHookPublishTlvWithCaller(kSvApiMsQuicOpen2, kSvApiCatNetwork, 0u, (int32_t)st, &caller,
+                               (uint64_t)(uintptr_t)table_ptr, &tlv);
+    SvReentrancyLeave(slot);
+  }
+  return st;
+}
+
+// ---------------------------------------------------------------------------
 // Catalog Registration Tables
 // ---------------------------------------------------------------------------
 
@@ -668,6 +1035,26 @@ static const SvHookSpec kSvWinHttpSpecs[] = {
      &g_orig_winhttp_send_request, false},
     {"WinHttpReadData", "winhttp!WinHttpReadData", (void*)HookWinHttpReadData,
      &g_orig_winhttp_read_data, false},
+    {"WinHttpWriteData", "winhttp!WinHttpWriteData", (void*)HookWinHttpWriteData,
+     &g_orig_winhttp_write_data, false},
+    {"WinHttpReceiveResponse", "winhttp!WinHttpReceiveResponse", (void*)HookWinHttpReceiveResponse,
+     &g_orig_winhttp_receive_response, false},
+    {"WinHttpQueryHeaders", "winhttp!WinHttpQueryHeaders", (void*)HookWinHttpQueryHeaders,
+     &g_orig_winhttp_query_headers, false},
+    {"WinHttpSetOption", "winhttp!WinHttpSetOption", (void*)HookWinHttpSetOption,
+     &g_orig_winhttp_set_option, false},
+    {"WinHttpWebSocketCompleteUpgrade", "winhttp!WinHttpWebSocketCompleteUpgrade",
+     (void*)HookWinHttpWebSocketCompleteUpgrade, &g_orig_winhttp_ws_complete_upgrade, false},
+    {"WinHttpWebSocketSend", "winhttp!WinHttpWebSocketSend", (void*)HookWinHttpWebSocketSend,
+     &g_orig_winhttp_ws_send, false},
+    {"WinHttpWebSocketReceive", "winhttp!WinHttpWebSocketReceive",
+     (void*)HookWinHttpWebSocketReceive, &g_orig_winhttp_ws_receive, false},
+};
+
+static const SvHookSpec kSvMsQuicSpecs[] = {
+    {"MsQuicOpenVersion", "msquic!MsQuicOpenVersion", (void*)HookMsQuicOpenVersion,
+     &g_orig_msquic_open_version, false},
+    {"MsQuicOpen2", "msquic!MsQuicOpen2", (void*)HookMsQuicOpen2, &g_orig_msquic_open2, false},
 };
 
 static const SvHookSpec kSvWinInetSpecs[] = {
@@ -708,6 +1095,9 @@ _Use_decl_annotations_ void SvHooksNetworkGetSpecs(SvModuleId mod_id, const SvHo
   if (mod_id == kSvModWinHttp) {
     *out_specs = kSvWinHttpSpecs;
     *out_count = sizeof(kSvWinHttpSpecs) / sizeof(kSvWinHttpSpecs[0]);
+  } else if (mod_id == kSvModMsQuic) {
+    *out_specs = kSvMsQuicSpecs;
+    *out_count = sizeof(kSvMsQuicSpecs) / sizeof(kSvMsQuicSpecs[0]);
   } else if (mod_id == kSvModWinInet) {
     *out_specs = kSvWinInetSpecs;
     *out_count = sizeof(kSvWinInetSpecs) / sizeof(kSvWinInetSpecs[0]);

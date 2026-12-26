@@ -42,6 +42,8 @@ public sealed partial class KernelTelemetryCollector
 
     private const int MaxSecuritySignalQueueEntries = 4_000;
     private const int MaxHealthMetricQueueEntries = 512;
+    private const int MaxPendingMemoryArtifactChunks = 512;
+    private const long MaxPendingMemoryArtifactBytes = 32L * 1024 * 1024;
     private const int MaxPendingJoinEntries = 4_096;
     private const int MaxSignalDedupeEntries = 8_192;
     private const int ProbingCategoryScoreCap = 40;
@@ -148,10 +150,12 @@ public sealed partial class KernelTelemetryCollector
     private readonly AtomicPidBitmap _trackedPidBitmap = new();
     private readonly AutoResetEvent _correlatorWakeEvent = new(initialState: false);
     private readonly SemaphoreSlim _streamWakeup = new(0, 1);
+    private readonly SemaphoreSlim _urgentStreamWakeup = new(0, 1);
 
     private readonly Queue<TelemetryApiEvent> _apiEvents = new();
     private readonly Queue<TelemetrySecuritySignal> _securitySignals = new();
     private readonly Queue<TelemetryHealthMetric> _healthMetrics = new();
+    private readonly Queue<TelemetryMemoryArtifactChunk> _pendingMemoryArtifactChunks = new();
     private readonly HashSet<SignalDedupeKey> _hookSignalDedupe = [];
 
     // Correlator-owned single-threaded join & reverse-monitoring tables (never touched from ETW callbacks).
@@ -170,6 +174,8 @@ public sealed partial class KernelTelemetryCollector
     private int _correlatorWakePending;
     private int _urgentStreamPending;
     private int _pendingStreamEventsCount;
+    private int _pendingMemoryArtifactChunkCount;
+    private long _pendingMemoryArtifactBytes;
     private int _apiHookingEnabled;
     private int _killSwitchActive;
     private int _bulkSheddingActive;
@@ -193,7 +199,11 @@ public sealed partial class KernelTelemetryCollector
 
     internal bool HasUrgentStreamEvents => Volatile.Read(ref _urgentStreamPending) != 0;
 
+    internal bool HasPendingMemoryArtifactChunks => Volatile.Read(ref _pendingMemoryArtifactChunkCount) > 0;
+
     internal bool IsCorrelatorActive => Volatile.Read(ref _correlatorRunning) != 0;
+
+    internal long HookRingDroppedCount => Volatile.Read(ref _hookRingDropped);
 
     public void ConfigureReverseMonitoringIdentity(
         string? serviceName,
@@ -280,7 +290,7 @@ public sealed partial class KernelTelemetryCollector
 
         if (pending >= StreamFlushBatchSizeThreshold)
         {
-            SignalStreamWakeup();
+            SignalBulkStreamWakeup();
         }
     }
 
@@ -355,17 +365,108 @@ public sealed partial class KernelTelemetryCollector
         }
     }
 
-    internal async Task WaitForStreamDataAsync(TimeSpan timeout, CancellationToken cancellationToken)
+    internal void EnqueueMemoryArtifact(
+        string artifactId,
+        int processId,
+        ulong processStartKey,
+        string? processName,
+        ulong baseAddress,
+        uint reason,
+        string sha256Hex,
+        byte[] artifactBytes,
+        DateTimeOffset timestampUtc)
     {
-        if (Volatile.Read(ref _urgentStreamPending) != 0
-            || Volatile.Read(ref _pendingStreamEventsCount) >= StreamFlushBatchSizeThreshold)
+        if (Volatile.Read(ref _disposed) != 0
+            || !IsTelemetryEnabled
+            || string.IsNullOrWhiteSpace(artifactId)
+            || string.IsNullOrWhiteSpace(sha256Hex)
+            || artifactBytes is null
+            || artifactBytes.Length <= 0
+            || artifactBytes.Length > TelemetryStreamProtocol.MaxMemoryArtifactTotalBytes)
+        {
+            return;
+        }
+
+        int totalLen = artifactBytes.Length;
+        int chunkSize = TelemetryStreamProtocol.MaxMemoryArtifactChunkBytes;
+        int chunkCount = (totalLen + chunkSize - 1) / chunkSize;
+
+        bool queued = false;
+        lock (_stateLock)
+        {
+            if (_pendingMemoryArtifactChunks.Count + chunkCount <= MaxPendingMemoryArtifactChunks
+                && _pendingMemoryArtifactBytes + totalLen <= MaxPendingMemoryArtifactBytes)
+            {
+                for (int offset = 0; offset < totalLen; offset += chunkSize)
+                {
+                    int len = Math.Min(chunkSize, totalLen - offset);
+                    byte[] slice = new byte[len];
+                    Buffer.BlockCopy(artifactBytes, offset, slice, 0, len);
+                    _pendingMemoryArtifactChunks.Enqueue(new TelemetryMemoryArtifactChunk(
+                        ArtifactId: artifactId,
+                        ProcessId: processId,
+                        ProcessStartKey: processStartKey,
+                        BaseAddress: baseAddress,
+                        Reason: reason,
+                        Sha256Hex: sha256Hex,
+                        TotalLength: totalLen,
+                        ChunkOffset: offset,
+                        ChunkBytes: slice,
+                        ProcessName: processName,
+                        TimestampUtc: timestampUtc));
+                }
+
+                _pendingMemoryArtifactBytes += totalLen;
+                Volatile.Write(ref _pendingMemoryArtifactChunkCount, _pendingMemoryArtifactChunks.Count);
+                queued = true;
+            }
+        }
+
+        if (queued)
+        {
+            SignalBulkStreamWakeup();
+        }
+    }
+
+    internal bool TryDequeueMemoryArtifactChunk(out TelemetryMemoryArtifactChunk? chunk)
+    {
+        lock (_stateLock)
+        {
+            if (_pendingMemoryArtifactChunks.TryDequeue(out TelemetryMemoryArtifactChunk? next))
+            {
+                _pendingMemoryArtifactBytes = Math.Max(0L, _pendingMemoryArtifactBytes - next.ChunkBytes.Length);
+                Volatile.Write(ref _pendingMemoryArtifactChunkCount, _pendingMemoryArtifactChunks.Count);
+                chunk = next;
+                return true;
+            }
+
+            Volatile.Write(ref _pendingMemoryArtifactChunkCount, 0);
+            chunk = null;
+            return false;
+        }
+    }
+
+    internal async Task WaitForStreamDataAsync(
+        TimeSpan timeout,
+        bool criticalOnly,
+        CancellationToken cancellationToken)
+    {
+        if (Volatile.Read(ref _urgentStreamPending) != 0)
+        {
+            return;
+        }
+
+        if (!criticalOnly
+            && (Volatile.Read(ref _pendingStreamEventsCount) >= StreamFlushBatchSizeThreshold
+                || Volatile.Read(ref _pendingMemoryArtifactChunkCount) > 0))
         {
             return;
         }
 
         try
         {
-            _ = await _streamWakeup.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+            SemaphoreSlim gate = criticalOnly ? _urgentStreamWakeup : _streamWakeup;
+            _ = await gate.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
         }
         catch (ObjectDisposedException)
         {
@@ -627,11 +728,22 @@ public sealed partial class KernelTelemetryCollector
         }
     }
 
-    private void SignalStreamWakeup()
+    internal void SignalStreamWakeup()
+    {
+        ReleaseWakeupSemaphore(_streamWakeup);
+        ReleaseWakeupSemaphore(_urgentStreamWakeup);
+    }
+
+    private void SignalBulkStreamWakeup()
+    {
+        ReleaseWakeupSemaphore(_streamWakeup);
+    }
+
+    private static void ReleaseWakeupSemaphore(SemaphoreSlim semaphore)
     {
         try
         {
-            _ = _streamWakeup.Release();
+            _ = semaphore.Release();
         }
         catch (SemaphoreFullException)
         {
@@ -1084,6 +1196,7 @@ public sealed partial class KernelTelemetryCollector
                     untrackedParentStartKey,
                     untrackedCreatorPid,
                     untrackedCreationMethod,
+                    out _,
                     out _);
                 InspectTierACommandLine(
                     processId,
@@ -1709,6 +1822,13 @@ public sealed partial class KernelTelemetryCollector
         {
             return;
         }
+
+        InspectDotNetEtwTamperCommandLine(
+            processId,
+            processStartKey,
+            imageName,
+            commandLine,
+            timestampUtc);
 
         for (int i = 0; i < s_tamperCommandMarkers.Length; i++)
         {

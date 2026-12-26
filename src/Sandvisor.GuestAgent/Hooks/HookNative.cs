@@ -117,6 +117,17 @@ internal static unsafe partial class HookNative
         public nuint InheritedFromUniqueProcessId;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct ThreadBasicInformation
+    {
+        public int ExitStatus;
+        public nint TebBaseAddress;
+        public ClientId ClientId;
+        public nuint AffinityMask;
+        public int Priority;
+        public int BasePriority;
+    }
+
     [StructLayout(LayoutKind.Explicit, Size = 128)]
     internal struct ProcessTelemetryIdInformation
     {
@@ -160,9 +171,11 @@ internal static unsafe partial class HookNative
     internal const uint MemRelease = 0x00008000u;
     internal const uint MemImage = 0x01000000u;
 
+    internal const uint PageNoAccess = 0x01u;
     internal const uint PageReadOnly = 0x02u;
     internal const uint PageReadWrite = 0x04u;
     internal const uint PageExecuteRead = 0x20u;
+    internal const uint PageGuard = 0x100u;
 
     internal const uint FileMapRead = 0x0004u;
     internal const uint GenericRead = 0x80000000u;
@@ -174,9 +187,11 @@ internal static unsafe partial class HookNative
     internal const uint Synchronize = 0x00100000u;
 
     internal const uint ProcessAllAccess = 0x001FFFFFu;
+    internal const uint ProcessVmRead = 0x0010u;
     internal const uint ProcessDupHandle = 0x0040u;
     internal const uint ProcessQueryLimitedInformation = 0x1000u;
     internal const uint ThreadAllAccess = 0x001FFFFFu;
+    internal const uint ThreadQueryLimitedInformation = 0x0800u;
 
     internal const uint DuplicateCloseSource = 0x00000001u;
 
@@ -186,8 +201,10 @@ internal static unsafe partial class HookNative
     internal const int ProcessBasicInformationClass = 0;
     internal const int ProcessDynamicCodePolicy = 2;
     internal const int ProcessSignaturePolicy = 8;
+    internal const int ProcessWow64InformationClass = 26;
     internal const int ProcessProtectionInformationClass = 61;
     internal const int ProcessTelemetryIdInformationClass = 64;
+    internal const int ThreadBasicInformationClass = 0;
 
     internal const nuint CfgCallTargetValid = 0x00000001u;
 
@@ -229,6 +246,11 @@ internal static unsafe partial class HookNative
             if (sizeof(ProcessBasicInformation) != 48)
             {
                 throw new InvalidOperationException($"ProcessBasicInformation size mismatch: {sizeof(ProcessBasicInformation)}.");
+            }
+
+            if (sizeof(ThreadBasicInformation) != 48)
+            {
+                throw new InvalidOperationException($"ThreadBasicInformation size mismatch: {sizeof(ThreadBasicInformation)}.");
             }
         }
     }
@@ -321,6 +343,24 @@ internal static unsafe partial class HookNative
         nuint numberOfBytesToWrite,
         out nuint numberOfBytesWritten);
 
+    [LibraryImport("ntdll.dll", EntryPoint = "NtReadVirtualMemory")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial int NtReadVirtualMemory(
+        nint processHandle,
+        nint baseAddress,
+        void* buffer,
+        nuint numberOfBytesToRead,
+        out nuint numberOfBytesRead);
+
+    [LibraryImport("ntdll.dll", EntryPoint = "NtQueryInformationThread")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial int NtQueryInformationThread(
+        nint threadHandle,
+        int threadInformationClass,
+        void* threadInformation,
+        uint threadInformationLength,
+        out uint returnLength);
+
     [LibraryImport("ntdll.dll", EntryPoint = "NtFreeVirtualMemory")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial int NtFreeVirtualMemory(
@@ -412,6 +452,15 @@ internal static unsafe partial class HookNative
     [LibraryImport("kernel32.dll", EntryPoint = "GetProcessIdOfThread", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial uint GetProcessIdOfThread(nint threadHandle);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "QueryFullProcessImageNameW", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool QueryFullProcessImageNameW(
+        nint processHandle,
+        uint flags,
+        char* exeName,
+        ref uint size);
 
     [LibraryImport(
         "kernel32.dll",

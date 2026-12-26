@@ -805,9 +805,10 @@ public sealed partial class KernelTelemetryCollector
             parentProcessStartKey,
             creatorProcessId,
             creationMethod,
-            out _);
+            out _,
+            out string? effectiveCommandLine);
 
-        if (tracked && !string.IsNullOrWhiteSpace(commandLine))
+        if (tracked && !string.IsNullOrWhiteSpace(effectiveCommandLine))
         {
             string? imageName = !string.IsNullOrWhiteSpace(rawImagePath)
                 ? Path.GetFileName(rawImagePath.Trim())
@@ -816,7 +817,7 @@ public sealed partial class KernelTelemetryCollector
                 processId,
                 processStartKey,
                 imageName,
-                commandLine,
+                effectiveCommandLine,
                 startedAtUtc ?? DateTimeOffset.UtcNow);
         }
     }
@@ -974,18 +975,19 @@ public sealed partial class KernelTelemetryCollector
             parentProcessStartKey,
             creatorProcessId,
             creationMethod: null,
-            out ulong trackedInstanceKey);
+            out ulong trackedInstanceKey,
+            out string? effectiveCommandLine);
 
-        if (tracked && !string.IsNullOrWhiteSpace(commandLine))
+        if (tracked && !string.IsNullOrWhiteSpace(effectiveCommandLine))
         {
             InspectTierACommandLine(
                 processId,
                 processStartKey,
                 rawFileName,
-                commandLine,
+                effectiveCommandLine,
                 startedAt);
         }
-        else if (string.IsNullOrWhiteSpace(commandLine))
+        else if (string.IsNullOrWhiteSpace(effectiveCommandLine))
         {
             if (IsSysProcSessionActive)
             {
@@ -1036,9 +1038,11 @@ public sealed partial class KernelTelemetryCollector
         ulong parentProcessStartKey,
         int creatorProcessId,
         string? creationMethod,
-        out ulong trackedInstanceKey)
+        out ulong trackedInstanceKey,
+        out string? effectiveCommandLine)
     {
         trackedInstanceKey = 0ul;
+        effectiveCommandLine = commandLine;
         if (processId <= 0 || IsExcludedProcessId(processId) || !IsTelemetryEnabled)
         {
             return false;
@@ -1201,6 +1205,7 @@ public sealed partial class KernelTelemetryCollector
                 if (string.IsNullOrWhiteSpace(commandLine) && !string.IsNullOrWhiteSpace(hint.CommandLine))
                 {
                     commandLine = hint.CommandLine;
+                    effectiveCommandLine = commandLine;
                 }
             }
 

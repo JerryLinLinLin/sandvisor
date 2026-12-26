@@ -496,6 +496,10 @@ int wmain(int argc, wchar_t* argv[]) {
     }
   }
 
+  // Allow the consumer thread to finish draining the 8-thread TLV v2 ring-wrap burst
+  // before running single-call functional probes in stages 2..7.
+  Sleep(100u);
+
   // 2. Registry read-only check.
   ExerciseRegistryReadOnly();
 

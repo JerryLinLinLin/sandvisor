@@ -6,6 +6,7 @@
 
 #include <windows.h>
 
+#include <intrin.h>
 #include <sal.h>
 
 #include "../include/sv_hook_abi.h"
@@ -27,17 +28,46 @@ static uint32_t AlignUp8(_In_ uint32_t value) {
   return (value + 7u) & ~7u;
 }
 
-static bool IsPowerOfTwo(_In_ uint32_t value) {
-  return value >= 4096u && (value & (value - 1u)) == 0u;
+static bool IsValidRingCapacity(_In_ uint32_t value) {
+  return value >= kSvMinRingCapacityBytes && value <= kSvMaxRingCapacityBytes &&
+         (value & (value - 1u)) == 0u;
 }
 
 static HANDLE HandleFromU64(_In_ uint64_t raw) {
   return (HANDLE)(uintptr_t)raw;
 }
 
+static int64_t ComputeSyncWaitTicks(_In_ int64_t qpc_freq, _In_ uint32_t timeout_ms) {
+  if (qpc_freq <= 0) {
+    return (int64_t)__emulu(timeout_ms, 10000u);
+  }
+#if defined(_M_AMD64)
+  return (int64_t)(((uint64_t)qpc_freq * (uint64_t)timeout_ms) >> 10);
+#else
+  const uint32_t freq_lo = (uint32_t)(uint64_t)qpc_freq;
+  const uint32_t freq_hi = (uint32_t)((uint64_t)qpc_freq >> 32);
+  if (freq_hi == 0u) {
+    return (int64_t)(__emulu(freq_lo, timeout_ms) >> 10);
+  }
+  const uint32_t ticks_per_ms = (uint32_t)((uint64_t)qpc_freq >> 10);
+  return (int64_t)__emulu(ticks_per_ms, timeout_ms);
+#endif
+}
+
+// 3-tier MPSC ring priority watermarks (anti-ring-flooding starvation defense):
+// - Bulk API events yield at capacity - 48 KiB (or capacity - 16 KiB on 64 KiB rings).
+// - Inline forensic MemoryPayload dumps (<= 32 KiB) yield at capacity - 16 KiB.
+// - Critical SecuritySignals can always claim the final 16 KiB emergency lane.
+enum {
+  kSvSignalReservedHeadroomBytes = 16384u,
+  kSvApiReservedHeadroomBytes = 49152u,
+};
+
 // Reserves an 8-byte aligned record slot of `record_size` bytes in the MPSC ring,
 // emitting and committing a kSvRecordKindPadWrap frame if wrapping around the tail.
-static bool ReserveRingSlot(_In_ uint32_t record_size, _Out_ uint64_t* out_record_pos) {
+// `reserved_headroom` leaves space at the top of the ring for higher-priority records.
+static bool ReserveRingSlot(_In_ uint32_t record_size, _In_ uint32_t reserved_headroom,
+                            _Out_ uint64_t* out_record_pos) {
   *out_record_pos = 0u;
   if (g_data_header == NULL || g_ring_base == NULL || g_control_page == NULL ||
       record_size > g_ring_capacity) {
@@ -47,6 +77,9 @@ static bool ReserveRingSlot(_In_ uint32_t record_size, _Out_ uint64_t* out_recor
   const uint32_t capacity = g_ring_capacity;
   const uint32_t mask = g_ring_mask;
   const uint32_t min_pad_size = (uint32_t)sizeof(SvRingRecordHeader);
+  const uint64_t effective_limit = (reserved_headroom > 0u && reserved_headroom < capacity)
+                                       ? ((uint64_t)capacity - (uint64_t)reserved_headroom)
+                                       : (uint64_t)capacity;
 
   uint64_t pad_pos = 0u;
   uint32_t pad_size = 0u;
@@ -54,8 +87,12 @@ static bool ReserveRingSlot(_In_ uint32_t record_size, _Out_ uint64_t* out_recor
   bool reserved = false;
 
   for (uint32_t attempt = 0u; attempt < 64u; ++attempt) {
-    const uint64_t cur_reserve = SvAtomicLoadU64(&g_data_header->write_reserve);
     const uint64_t cur_read = SvAtomicLoadU64(&g_control_page->read_cursor);
+    const uint64_t cur_reserve = SvAtomicLoadU64(&g_data_header->write_reserve);
+    if (cur_reserve < cur_read) {
+      SvCpuRelax();
+      continue;
+    }
     const uint32_t offset = (uint32_t)(cur_reserve & (uint64_t)mask);
     const uint32_t tail_space = capacity - offset;
 
@@ -80,7 +117,7 @@ static bool ReserveRingSlot(_In_ uint32_t record_size, _Out_ uint64_t* out_recor
       new_reserve = record_pos + (uint64_t)record_size;
     }
 
-    if (new_reserve < cur_read || (new_reserve - cur_read) > (uint64_t)capacity) {
+    if (new_reserve < cur_read || (new_reserve - cur_read) > effective_limit) {
       (void)SvAtomicIncrementU64(&g_data_header->dropped_events);
       return false;
     }
@@ -150,7 +187,7 @@ _Use_decl_annotations_ NTSTATUS SvRingInit(const SvBootstrapBlock* block) {
   status = NtMapViewOfSection(data_sec, SV_NT_CURRENT_PROCESS, &data_view, 0u, 0u, NULL, &data_size,
                               kSvViewUnmap, 0u, PAGE_READWRITE);
   if (!NT_SUCCESS(status) || data_view == NULL ||
-      data_size < (SIZE_T)(kSvDataRingHeaderSizeBytes + 4096u)) {
+      data_size < (SIZE_T)(kSvDataRingHeaderSizeBytes + kSvMinRingCapacityBytes)) {
     if (data_view != NULL) {
       (void)NtUnmapViewOfSection(SV_NT_CURRENT_PROCESS, data_view);
     }
@@ -161,7 +198,7 @@ _Use_decl_annotations_ NTSTATUS SvRingInit(const SvBootstrapBlock* block) {
   SvDataRingHeader* data_hdr = (SvDataRingHeader*)data_view;
   const uint32_t capacity = data_hdr->ring_capacity;
   if (data_hdr->magic != kSvDataRingMagic || data_hdr->version != kSvHookAbiVersion ||
-      !IsPowerOfTwo(capacity) ||
+      !IsValidRingCapacity(capacity) ||
       data_size < (SIZE_T)kSvDataRingHeaderSizeBytes + (SIZE_T)capacity) {
     (void)NtUnmapViewOfSection(SV_NT_CURRENT_PROCESS, data_view);
     (void)NtUnmapViewOfSection(SV_NT_CURRENT_PROCESS, control_view);
@@ -169,6 +206,7 @@ _Use_decl_annotations_ NTSTATUS SvRingInit(const SvBootstrapBlock* block) {
   }
 
   data_hdr->target_arch = (sizeof(void*) == 8u) ? 64u : 32u;
+  SvAtomicStoreU64(&data_hdr->generated_abi_hash, kSvGeneratedAbiHash);
 
   g_control_page = ctrl;
   g_data_header = data_hdr;
@@ -209,37 +247,40 @@ uint32_t SvRingGetControlFlags(void) {
   return SvAtomicLoadU32(&g_control_page->flags);
 }
 
-_Use_decl_annotations_ bool SvRingPublishEvent(SvApiId api_id, SvApiCategory category,
-                                               uint16_t event_flags, int32_t ntstatus_or_ret,
-                                               uint32_t caller_trust_tier, uint32_t caller_rva,
-                                               uint64_t aux_value, const void* arg1,
-                                               uint16_t arg1_len, const void* arg2,
-                                               uint16_t arg2_len, const void* detail,
-                                               uint16_t detail_len) {
-  if (!SvRingIsCategoryEnabled(category) || g_data_header == NULL || g_ring_base == NULL) {
-    return false;
+uint32_t SvRingGetProfileTier(void) {
+  if (SvAtomicLoadU32(&g_ring_ready) == 0u || g_control_page == NULL) {
+    return 0u;
   }
+  return SvAtomicLoadU32(&g_control_page->profile_tier);
+}
 
-  uint16_t clamped_flags = event_flags;
-  if (arg1 == NULL) {
-    arg1_len = 0u;
-  } else if (arg1_len > kSvMaxArgBytes) {
-    arg1_len = kSvMaxArgBytes;
-    clamped_flags |= kSvEventFlagTruncated;
+uint32_t SvRingGetNoisePolicyFlags(void) {
+  if (SvAtomicLoadU32(&g_ring_ready) == 0u || g_control_page == NULL) {
+    return 0u;
   }
-  if (arg2 == NULL) {
-    arg2_len = 0u;
-  } else if (arg2_len > kSvMaxArgBytes) {
-    arg2_len = kSvMaxArgBytes;
-    clamped_flags |= kSvEventFlagTruncated;
-  }
-  if (detail == NULL) {
-    detail_len = 0u;
-  } else if (detail_len > kSvMaxArgBytes) {
-    detail_len = kSvMaxArgBytes;
-    clamped_flags |= kSvEventFlagTruncated;
-  }
+  return SvAtomicLoadU32(&g_control_page->noise_policy_flags);
+}
 
+uint32_t SvRingGetRateCapPerSec(void) {
+  if (SvAtomicLoadU32(&g_ring_ready) == 0u || g_control_page == NULL) {
+    return 0u;
+  }
+  return SvAtomicLoadU32(&g_control_page->hot_api_rate_cap_per_sec);
+}
+
+uint64_t SvRingGetHookGroupDisableMask(void) {
+  if (SvAtomicLoadU32(&g_ring_ready) == 0u || g_control_page == NULL) {
+    return 0u;
+  }
+  return SvAtomicLoadU64(&g_control_page->hook_group_disable_mask);
+}
+
+static bool PublishApiEventInternal(
+    _In_ SvApiId api_id, _In_ SvApiCategory category, _In_ uint16_t clamped_flags,
+    _In_ int32_t ntstatus_or_ret, _In_ uint32_t caller_trust_tier, _In_ uint32_t caller_rva,
+    _In_ uint64_t aux_value, _In_reads_bytes_opt_(arg1_len) const void* arg1,
+    _In_ uint16_t arg1_len, _In_reads_bytes_opt_(arg2_len) const void* arg2, _In_ uint16_t arg2_len,
+    _In_reads_bytes_opt_(detail_len) const void* detail, _In_ uint16_t detail_len) {
   const uint32_t raw_size = (uint32_t)sizeof(SvRingRecordHeader) +
                             (uint32_t)sizeof(SvApiEventRecord) + (uint32_t)arg1_len +
                             (uint32_t)arg2_len + (uint32_t)detail_len;
@@ -250,7 +291,10 @@ _Use_decl_annotations_ bool SvRingPublishEvent(SvApiId api_id, SvApiCategory cat
   }
 
   uint64_t record_pos = 0u;
-  if (!ReserveRingSlot(record_size, &record_pos)) {
+  const uint32_t api_headroom = (g_ring_capacity >= 131072u)
+                                    ? (uint32_t)kSvApiReservedHeadroomBytes
+                                    : (uint32_t)kSvSignalReservedHeadroomBytes;
+  if (!ReserveRingSlot(record_size, api_headroom, &record_pos)) {
     return false;
   }
 
@@ -311,6 +355,71 @@ _Use_decl_annotations_ bool SvRingPublishEvent(SvApiId api_id, SvApiCategory cat
   return true;
 }
 
+_Use_decl_annotations_ bool SvRingPublishEvent(SvApiId api_id, SvApiCategory category,
+                                               uint16_t event_flags, int32_t ntstatus_or_ret,
+                                               uint32_t caller_trust_tier, uint32_t caller_rva,
+                                               uint64_t aux_value, const void* arg1,
+                                               uint16_t arg1_len, const void* arg2,
+                                               uint16_t arg2_len, const void* detail,
+                                               uint16_t detail_len) {
+  if (!SvRingIsCategoryEnabled(category) || g_data_header == NULL || g_ring_base == NULL) {
+    return false;
+  }
+
+  uint16_t clamped_flags = event_flags;
+  if (arg1 == NULL) {
+    arg1_len = 0u;
+  } else if (arg1_len > kSvMaxArgBytes) {
+    arg1_len = kSvMaxArgBytes;
+    clamped_flags |= kSvEventFlagTruncated;
+  }
+  if (arg2 == NULL) {
+    arg2_len = 0u;
+  } else if (arg2_len > kSvMaxArgBytes) {
+    arg2_len = kSvMaxArgBytes;
+    clamped_flags |= kSvEventFlagTruncated;
+  }
+  if (detail == NULL) {
+    detail_len = 0u;
+  } else if (detail_len > kSvMaxArgBytes) {
+    detail_len = kSvMaxArgBytes;
+    clamped_flags |= kSvEventFlagTruncated;
+  }
+
+  return PublishApiEventInternal(api_id, category, clamped_flags, ntstatus_or_ret,
+                                 caller_trust_tier, caller_rva, aux_value, arg1, arg1_len, arg2,
+                                 arg2_len, detail, detail_len);
+}
+
+_Use_decl_annotations_ bool SvRingPublishApiEventTlv(SvApiId api_id, SvApiCategory category,
+                                                     uint16_t event_flags, int32_t ntstatus_or_ret,
+                                                     uint32_t caller_trust_tier,
+                                                     uint32_t caller_rva, uint64_t aux_value,
+                                                     const uint8_t* tlv_bytes, uint16_t tlv_len,
+                                                     const void* detail, uint16_t detail_len) {
+  if (!SvRingIsCategoryEnabled(category) || g_data_header == NULL || g_ring_base == NULL) {
+    return false;
+  }
+
+  uint16_t clamped_flags = (uint16_t)(event_flags | kSvEventFlagTlvPayload);
+  if (tlv_bytes == NULL) {
+    tlv_len = 0u;
+  } else if (tlv_len > kSvTlvMaxPayloadBytes) {
+    (void)SvAtomicIncrementU64(&g_data_header->dropped_events);
+    return false;
+  }
+  if (detail == NULL) {
+    detail_len = 0u;
+  } else if (detail_len > kSvMaxArgBytes) {
+    detail_len = kSvMaxArgBytes;
+    clamped_flags |= kSvEventFlagTruncated;
+  }
+
+  return PublishApiEventInternal(api_id, category, clamped_flags, ntstatus_or_ret,
+                                 caller_trust_tier, caller_rva, aux_value, tlv_bytes, tlv_len, NULL,
+                                 0u, detail, detail_len);
+}
+
 _Use_decl_annotations_ bool SvRingPublishMemoryPayload(SvMemoryPayloadReason reason,
                                                        uint64_t base_address, uint64_t region_size,
                                                        uint32_t target_pid,
@@ -322,10 +431,16 @@ _Use_decl_annotations_ bool SvRingPublishMemoryPayload(SvMemoryPayloadReason rea
     return false;
   }
 
-  // Enforce per-process snapshot budget atomically (max 4 snapshots per process).
+  // Enforce per-process snapshot budget atomically (uses ControlPage->max_memory_snapshots if set).
+  uint32_t max_snapshots = SvAtomicLoadU32(&g_control_page->max_memory_snapshots);
+  if (max_snapshots == 0u) {
+    max_snapshots = kSvMaxMemorySnapshotsPerProcess;
+  } else if (max_snapshots > 32u) {
+    max_snapshots = 32u;
+  }
   for (;;) {
     const uint32_t cur = SvAtomicLoadU32(&g_memory_snapshots_emitted);
-    if (cur >= kSvMaxMemorySnapshotsPerProcess) {
+    if (cur >= max_snapshots) {
       return false;
     }
     if (SvAtomicCompareExchangeU32(&g_memory_snapshots_emitted, cur + 1u, cur) == cur) {
@@ -333,21 +448,25 @@ _Use_decl_annotations_ bool SvRingPublishMemoryPayload(SvMemoryPayloadReason rea
     }
   }
 
+  const uint32_t max_chunk =
+      (g_ring_capacity < 131072u) ? 16384u : (uint32_t)kSvMaxMemoryPayloadChunkBytes;
   uint32_t cap_bytes = source_bytes;
-  if (cap_bytes > kSvMaxMemoryPayloadChunkBytes) {
-    cap_bytes = kSvMaxMemoryPayloadChunkBytes;
+  if (cap_bytes > max_chunk) {
+    cap_bytes = max_chunk;
   }
 
   const uint32_t raw_size =
       (uint32_t)sizeof(SvRingRecordHeader) + (uint32_t)sizeof(SvMemoryPayloadRecord) + cap_bytes;
   const uint32_t record_size = AlignUp8(raw_size);
   if (record_size > kSvMaxMemoryPayloadRecordBytes) {
+    (void)SvAtomicDecrementU32(&g_memory_snapshots_emitted);
     (void)SvAtomicIncrementU64(&g_data_header->dropped_events);
     return false;
   }
 
   uint64_t record_pos = 0u;
-  if (!ReserveRingSlot(record_size, &record_pos)) {
+  if (!ReserveRingSlot(record_size, kSvSignalReservedHeadroomBytes, &record_pos)) {
+    (void)SvAtomicDecrementU32(&g_memory_snapshots_emitted);
     return false;
   }
 
@@ -403,6 +522,111 @@ _Use_decl_annotations_ bool SvRingPublishMemoryPayload(SvMemoryPayloadReason rea
   return true;
 }
 
+_Use_decl_annotations_ bool SvRingRequestMemorySnapshot(uint32_t target_pid, uint64_t base_address,
+                                                        uint64_t region_size, uint32_t reason,
+                                                        uint32_t flags, uint64_t aux_handle,
+                                                        uint32_t sync_timeout_ms) {
+  if (!SvRingIsActive() || g_data_header == NULL || g_control_page == NULL) {
+    return false;
+  }
+
+  uint64_t capped_size = region_size;
+  if (capped_size > (uint64_t)kSvMaxMemorySnapshotBytes) {
+    capped_size = (uint64_t)kSvMaxMemorySnapshotBytes;
+  }
+
+  uint32_t ticket = SvAtomicIncrementU32(&g_data_header->snap_head_seq);
+  if (ticket == 0u) {
+    ticket = SvAtomicIncrementU32(&g_data_header->snap_head_seq);
+  }
+  const uint32_t start_idx = (ticket - 1u) & (kSvMemorySnapshotRingSlots - 1u);
+
+  uint32_t claimed_idx = kSvMemorySnapshotRingSlots;
+  uint64_t ready_seq = 0u;
+
+  for (uint32_t offset = 0u; offset < kSvMemorySnapshotRingSlots; ++offset) {
+    const uint32_t idx = (start_idx + offset) & (kSvMemorySnapshotRingSlots - 1u);
+    SvMemorySnapshotRequest* slot = &g_data_header->snap_slots[idx];
+
+    const uint64_t cur_seq = SvAtomicLoadU64(&slot->seq);
+    if ((cur_seq & 1ULL) != 0ULL) {
+      // Another producer thread is currently writing this slot.
+      continue;
+    }
+
+    if (cur_seq != 0ULL) {
+      const uint64_t worker_claimed = SvAtomicLoadU64(&g_control_page->snap_slot_claimed_seq[idx]);
+      if (worker_claimed != cur_seq) {
+        // Worker has not yet claimed the previous request in this slot.
+        continue;
+      }
+    }
+
+    const uint64_t writing_seq = cur_seq + 1ULL;
+    if (SvAtomicCompareExchangeU64(&slot->seq, writing_seq, cur_seq) == cur_seq) {
+      claimed_idx = idx;
+      ready_seq = cur_seq + 2ULL;
+      break;
+    }
+  }
+
+  if (claimed_idx >= kSvMemorySnapshotRingSlots) {
+    (void)SvAtomicIncrementU32(&g_data_header->snap_dropped);
+    return false;
+  }
+
+  LARGE_INTEGER sys_time = {0};
+  (void)NtQuerySystemTime(&sys_time);
+
+  SvMemorySnapshotRequest* slot = &g_data_header->snap_slots[claimed_idx];
+  slot->base_address = base_address;
+  slot->region_size = capped_size;
+  slot->aux_handle = aux_handle;
+  slot->target_pid = target_pid;
+  slot->reason = reason;
+  slot->flags = flags;
+  slot->caller_tid = SvGetCurrentThreadId();
+  slot->timestamp_filetime = (uint64_t)sys_time.QuadPart;
+  slot->reserved0 = (uint64_t)ticket;
+
+  // Release-store even ready_seq so MemorySnapshotWorker observes all fields before claiming.
+  SvAtomicStoreU64(&slot->seq, ready_seq);
+
+  if (g_data_ready_event != NULL) {
+    (void)NtSetEvent(g_data_ready_event, NULL);
+  }
+
+  if ((flags & kSvSnapFlagSyncWait) != 0u && sync_timeout_ms > 0u) {
+    const uint32_t capped_timeout = (sync_timeout_ms > kSvMaxSyncSnapshotTimeoutMs)
+                                        ? kSvMaxSyncSnapshotTimeoutMs
+                                        : sync_timeout_ms;
+    LARGE_INTEGER freq = {0};
+    LARGE_INTEGER start_qpc = {0};
+    (void)NtQueryPerformanceCounter(&start_qpc, &freq);
+    const int64_t timeout_ticks = ComputeSyncWaitTicks(freq.QuadPart, capped_timeout);
+
+    for (uint32_t step = 0u; step < 100u; ++step) {
+      if (SvAtomicLoadU32(&g_control_page->kill_switch) != 0u) {
+        break;
+      }
+      if (SvAtomicLoadU64(&g_control_page->snap_slot_done_seq[claimed_idx]) >= ready_seq) {
+        break;
+      }
+
+      LARGE_INTEGER now_qpc = {0};
+      (void)NtQueryPerformanceCounter(&now_qpc, NULL);
+      if ((now_qpc.QuadPart - start_qpc.QuadPart) >= timeout_ticks) {
+        break;
+      }
+
+      LARGE_INTEGER delay_2ms = {.QuadPart = -20000};
+      (void)NtDelayExecution(FALSE, &delay_2ms);
+    }
+  }
+
+  return true;
+}
+
 _Use_decl_annotations_ bool SvRingPublishSecuritySignal(SvSignalCode signal_code,
                                                         SvSignalSeverity severity, uint16_t score,
                                                         uint32_t caller_trust_tier,
@@ -427,7 +651,7 @@ _Use_decl_annotations_ bool SvRingPublishSecuritySignal(SvSignalCode signal_code
   }
 
   uint64_t record_pos = 0u;
-  if (!ReserveRingSlot(record_size, &record_pos)) {
+  if (!ReserveRingSlot(record_size, 0u, &record_pos)) {
     return false;
   }
 

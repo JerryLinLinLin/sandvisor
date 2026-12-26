@@ -13,6 +13,7 @@ public enum TelemetryStreamFrameKind : byte
     Control = 3,
     Heartbeat = 4,
     DyingGasp = 5,
+    MemoryArtifactChunk = 6,
 }
 
 [Flags]
@@ -34,12 +35,26 @@ public sealed record TelemetryStreamControlUpdate(
     bool ApiHookingEnabled,
     bool KillSwitchActive = false);
 
+public sealed record TelemetryMemoryArtifactChunk(
+    string ArtifactId,
+    int ProcessId,
+    ulong ProcessStartKey,
+    ulong BaseAddress,
+    uint Reason,
+    string Sha256Hex,
+    int TotalLength,
+    int ChunkOffset,
+    byte[] ChunkBytes,
+    string? ProcessName = null,
+    DateTimeOffset? TimestampUtc = null);
+
 public sealed record TelemetryStreamFrame(
     TelemetryStreamFrameKind Kind,
     TelemetryStreamBatchFlags Flags = TelemetryStreamBatchFlags.None,
     GuestTelemetryBatch? Batch = null,
     TelemetryStreamCreditAck? CreditAck = null,
-    TelemetryStreamControlUpdate? Control = null);
+    TelemetryStreamControlUpdate? Control = null,
+    TelemetryMemoryArtifactChunk? MemoryArtifactChunk = null);
 
 /// <summary>
 /// Native AOT-safe, zero-reflection, string-interned, DeflateFastest-compressed binary
@@ -60,6 +75,9 @@ public static class TelemetryStreamProtocol
     public const int MaxSignalsPerBatch = 4_000;
     public const int MaxHealthMetricsPerBatch = 512;
     public const int MaxIconsPerBatch = 256;
+    public const int MaxMemoryArtifactChunkBytes = 256 * 1024;
+    public const int MaxMemoryArtifactFrameBytes = MaxMemoryArtifactChunkBytes + 4096;
+    public const int MaxMemoryArtifactTotalBytes = 16 * 1024 * 1024;
 
     private const byte CompressionNone = 0;
     private const byte CompressionDeflate = 1;
@@ -194,6 +212,37 @@ public static class TelemetryStreamProtocol
                 return ms.ToArray();
             }
 
+            case TelemetryStreamFrameKind.MemoryArtifactChunk:
+            {
+                TelemetryMemoryArtifactChunk chunk = frame.MemoryArtifactChunk
+                    ?? throw new ArgumentException("MemoryArtifactChunk payload is required.", nameof(frame));
+                byte[] raw = EncodeMemoryArtifactChunkBinary(chunk);
+                if (raw.Length < CompressionThresholdBytes)
+                {
+                    byte[] wrapped = new byte[1 + raw.Length];
+                    wrapped[0] = CompressionNone;
+                    Buffer.BlockCopy(raw, 0, wrapped, 1, raw.Length);
+                    return wrapped;
+                }
+
+                using var ms = new MemoryStream(raw.Length / 2 + 32);
+                ms.WriteByte(CompressionDeflate);
+                using (var deflate = new DeflateStream(ms, CompressionLevel.Fastest, leaveOpen: true))
+                {
+                    deflate.Write(raw, 0, raw.Length);
+                }
+
+                if (ms.Length >= raw.Length + 1)
+                {
+                    byte[] wrapped = new byte[1 + raw.Length];
+                    wrapped[0] = CompressionNone;
+                    Buffer.BlockCopy(raw, 0, wrapped, 1, raw.Length);
+                    return wrapped;
+                }
+
+                return ms.ToArray();
+            }
+
             default:
                 throw new InvalidDataException($"Unknown telemetry stream frame kind {(byte)frame.Kind}.");
         }
@@ -254,7 +303,7 @@ public static class TelemetryStreamProtocol
                 }
                 else if (compression == CompressionDeflate)
                 {
-                    rented = DecompressBounded(payload[1..]);
+                    rented = DecompressBounded(payload[1..], MaxDecompressedFrameBytes);
                     rawSpan = rented;
                 }
                 else
@@ -266,12 +315,45 @@ public static class TelemetryStreamProtocol
                 return new TelemetryStreamFrame(kind, flags, Batch: batch);
             }
 
+            case TelemetryStreamFrameKind.MemoryArtifactChunk:
+            {
+                if (payload.Length < 1)
+                {
+                    throw new InvalidDataException("Empty memory artifact chunk frame.");
+                }
+
+                byte compression = payload[0];
+                ReadOnlySpan<byte> rawSpan;
+                byte[]? rented = null;
+                if (compression == CompressionNone)
+                {
+                    rawSpan = payload[1..];
+                    if (rawSpan.Length > MaxMemoryArtifactFrameBytes)
+                    {
+                        throw new InvalidDataException(
+                            $"Uncompressed memory artifact chunk frame exceeded hard limit {MaxMemoryArtifactFrameBytes} bytes.");
+                    }
+                }
+                else if (compression == CompressionDeflate)
+                {
+                    rented = DecompressBounded(payload[1..], MaxMemoryArtifactFrameBytes);
+                    rawSpan = rented;
+                }
+                else
+                {
+                    throw new InvalidDataException($"Unsupported telemetry compression mode {compression}.");
+                }
+
+                TelemetryMemoryArtifactChunk chunk = DecodeMemoryArtifactChunkBinary(rawSpan);
+                return new TelemetryStreamFrame(kind, MemoryArtifactChunk: chunk);
+            }
+
             default:
                 throw new InvalidDataException($"Unknown telemetry stream frame kind {(byte)kind}.");
         }
     }
 
-    private static byte[] DecompressBounded(ReadOnlySpan<byte> compressed)
+    private static byte[] DecompressBounded(ReadOnlySpan<byte> compressed, int maxDecompressedBytes)
     {
         using var input = new MemoryStream(compressed.ToArray(), writable: false);
         using var deflate = new DeflateStream(input, CompressionMode.Decompress);
@@ -287,10 +369,10 @@ public static class TelemetryStreamProtocol
             }
 
             total += read;
-            if (total > MaxDecompressedFrameBytes)
+            if (total > maxDecompressedBytes)
             {
                 throw new InvalidDataException(
-                    $"Decompressed telemetry frame exceeded hard limit {MaxDecompressedFrameBytes} bytes.");
+                    $"Decompressed telemetry frame exceeded hard limit {maxDecompressedBytes} bytes.");
             }
 
             output.Write(chunk, 0, read);
@@ -712,6 +794,169 @@ public static class TelemetryStreamProtocol
         return (batch, flags);
     }
 
+    private static byte[] EncodeMemoryArtifactChunkBinary(TelemetryMemoryArtifactChunk chunk)
+    {
+        if (string.IsNullOrWhiteSpace(chunk.ArtifactId) || chunk.ArtifactId.Length > 128)
+        {
+            throw new ArgumentException("Invalid memory artifact ID.", nameof(chunk));
+        }
+
+        if (string.IsNullOrWhiteSpace(chunk.Sha256Hex) || chunk.Sha256Hex.Length > 128)
+        {
+            throw new ArgumentException("Invalid memory artifact SHA-256.", nameof(chunk));
+        }
+
+        if (chunk.TotalLength <= 0 || chunk.TotalLength > MaxMemoryArtifactTotalBytes)
+        {
+            throw new ArgumentOutOfRangeException(nameof(chunk), "Memory artifact TotalLength out of bounds.");
+        }
+
+        byte[] chunkBytes = chunk.ChunkBytes ?? [];
+        if (chunkBytes.Length <= 0
+            || chunkBytes.Length > MaxMemoryArtifactChunkBytes
+            || chunk.ChunkOffset < 0
+            || chunk.ChunkOffset >= chunk.TotalLength
+            || (long)chunk.ChunkOffset + chunkBytes.Length > chunk.TotalLength)
+        {
+            throw new ArgumentOutOfRangeException(nameof(chunk), "Memory artifact chunk slice out of bounds.");
+        }
+
+        var writer = new ArrayBufferWriter<byte>(chunkBytes.Length + 192);
+        WriteLengthPrefixedUtf8(writer, chunk.ArtifactId, maxBytes: 128);
+        WriteInt32(writer, chunk.ProcessId);
+        WriteUInt64(writer, chunk.ProcessStartKey);
+        WriteUInt64(writer, chunk.BaseAddress);
+        WriteUInt32(writer, chunk.Reason);
+        WriteLengthPrefixedUtf8(writer, chunk.Sha256Hex, maxBytes: 128);
+        WriteInt32(writer, chunk.TotalLength);
+        WriteInt32(writer, chunk.ChunkOffset);
+        WriteInt32(writer, chunkBytes.Length);
+        if (chunkBytes.Length > 0)
+        {
+            Span<byte> dest = writer.GetSpan(chunkBytes.Length);
+            chunkBytes.CopyTo(dest);
+            writer.Advance(chunkBytes.Length);
+        }
+
+        if (chunk.ProcessName is null)
+        {
+            WriteInt32(writer, -1);
+        }
+        else
+        {
+            WriteLengthPrefixedUtf8(writer, chunk.ProcessName, maxBytes: 512);
+        }
+
+        WriteInt64(writer, chunk.TimestampUtc?.UtcTicks ?? 0L);
+        return writer.WrittenSpan.ToArray();
+    }
+
+    private static TelemetryMemoryArtifactChunk DecodeMemoryArtifactChunkBinary(ReadOnlySpan<byte> data)
+    {
+        var reader = new BinarySpanReader(data);
+
+        int artifactIdLen = reader.ReadBoundedCount(128, "memory_artifact_id");
+        if (artifactIdLen <= 0)
+        {
+            throw new InvalidDataException("Memory artifact chunk missing ArtifactId.");
+        }
+
+        string artifactId = Encoding.UTF8.GetString(reader.ReadBytes(artifactIdLen));
+        int processId = reader.ReadInt32();
+        ulong processStartKey = reader.ReadUInt64();
+        ulong baseAddress = reader.ReadUInt64();
+        uint reason = reader.ReadUInt32();
+
+        int shaLen = reader.ReadBoundedCount(128, "memory_artifact_sha256");
+        if (shaLen <= 0)
+        {
+            throw new InvalidDataException("Memory artifact chunk missing Sha256Hex.");
+        }
+
+        string sha256Hex = Encoding.UTF8.GetString(reader.ReadBytes(shaLen));
+        int totalLength = reader.ReadInt32();
+        if (totalLength <= 0 || totalLength > MaxMemoryArtifactTotalBytes)
+        {
+            throw new InvalidDataException($"Memory artifact TotalLength {totalLength} out of bounds.");
+        }
+
+        int chunkOffset = reader.ReadInt32();
+        if (chunkOffset < 0 || chunkOffset >= totalLength)
+        {
+            throw new InvalidDataException($"Memory artifact ChunkOffset {chunkOffset} out of bounds.");
+        }
+
+        int chunkLen = reader.ReadInt32();
+        if (chunkLen <= 0 || chunkLen > MaxMemoryArtifactChunkBytes)
+        {
+            throw new InvalidDataException($"Memory artifact chunk length {chunkLen} out of bounds.");
+        }
+
+        if ((long)chunkOffset + chunkLen > totalLength)
+        {
+            throw new InvalidDataException("Memory artifact chunk exceeds declared TotalLength.");
+        }
+
+        byte[] chunkBytes = reader.ReadBytes(chunkLen).ToArray();
+
+        int procNameLen = reader.ReadInt32();
+        string? processName;
+        if (procNameLen == -1)
+        {
+            processName = null;
+        }
+        else if (procNameLen < 0 || procNameLen > 512)
+        {
+            throw new InvalidDataException($"Memory artifact process name length {procNameLen} out of bounds.");
+        }
+        else
+        {
+            processName = procNameLen == 0
+                ? string.Empty
+                : Encoding.UTF8.GetString(reader.ReadBytes(procNameLen));
+        }
+
+        long rawTicks = reader.ReadInt64();
+        DateTimeOffset? timestampUtc = rawTicks == 0L ? null : FromUtcTicksClamped(rawTicks);
+
+        if (!reader.IsAtEnd)
+        {
+            throw new InvalidDataException("Trailing unread bytes in MemoryArtifactChunk.");
+        }
+
+        return new TelemetryMemoryArtifactChunk(
+            ArtifactId: artifactId,
+            ProcessId: processId,
+            ProcessStartKey: processStartKey,
+            BaseAddress: baseAddress,
+            Reason: reason,
+            Sha256Hex: sha256Hex,
+            TotalLength: totalLength,
+            ChunkOffset: chunkOffset,
+            ChunkBytes: chunkBytes,
+            ProcessName: processName,
+            TimestampUtc: timestampUtc);
+    }
+
+    private static void WriteLengthPrefixedUtf8(ArrayBufferWriter<byte> writer, string value, int maxBytes)
+    {
+        int byteCount = Encoding.UTF8.GetByteCount(value);
+        if (byteCount > maxBytes)
+        {
+            byteCount = maxBytes;
+        }
+
+        WriteInt32(writer, byteCount);
+        if (byteCount > 0)
+        {
+            byte[] utf8 = Encoding.UTF8.GetBytes(value);
+            int copyLen = Math.Min(utf8.Length, byteCount);
+            Span<byte> dest = writer.GetSpan(copyLen);
+            utf8.AsSpan(0, copyLen).CopyTo(dest);
+            writer.Advance(copyLen);
+        }
+    }
+
     private static DateTimeOffset FromUtcTicksClamped(long ticks)
     {
         if (ticks < DateTime.MinValue.Ticks || ticks > DateTime.MaxValue.Ticks)
@@ -797,6 +1042,8 @@ public static class TelemetryStreamProtocol
     {
         private readonly ReadOnlySpan<byte> _data = data;
         private int _offset = 0;
+
+        public readonly bool IsAtEnd => _offset == _data.Length;
 
         public byte ReadByte()
         {

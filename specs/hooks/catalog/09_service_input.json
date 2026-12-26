@@ -1,0 +1,196 @@
+{
+  "schema_version": 1,
+  "domain": "service_input",
+  "apis": [
+    {
+      "id": "0x0B01",
+      "symbol": "SetWindowsHookExW",
+      "api_name": "SetWindowsHookExW",
+      "module": "user32.dll",
+      "category": "Input",
+      "params": [
+        { "slot": 0, "label": "hookType", "wire_type": "I32", "format": "enum:WINDOWS_HOOK_TYPE" },
+        { "slot": 1, "label": "threadId", "wire_type": "U32" },
+        { "slot": 2, "label": "proc", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0B02",
+      "symbol": "GetAsyncKeyState",
+      "api_name": "GetAsyncKeyState",
+      "module": "user32.dll",
+      "category": "Input",
+      "params": [
+        { "slot": 0, "label": "vkey", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0B03",
+      "symbol": "GetClipboardData",
+      "api_name": "GetClipboardData",
+      "module": "user32.dll",
+      "category": "Input",
+      "params": [
+        { "slot": 0, "label": "format", "wire_type": "U32", "format": "enum:CLIPBOARD_FORMAT" }
+      ]
+    },
+    {
+      "id": "0x0B04",
+      "symbol": "SetClipboardData",
+      "api_name": "SetClipboardData",
+      "module": "user32.dll",
+      "category": "Input",
+      "params": [
+        { "slot": 0, "label": "format", "wire_type": "U32", "format": "enum:CLIPBOARD_FORMAT" },
+        { "slot": 1, "label": "mem", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0B05",
+      "symbol": "BitBlt",
+      "api_name": "BitBlt",
+      "module": "gdi32.dll",
+      "category": "Input",
+      "params": [
+        { "slot": 0, "label": "x", "wire_type": "I32" },
+        { "slot": 1, "label": "y", "wire_type": "I32" },
+        { "slot": 2, "label": "width", "wire_type": "I32" },
+        { "slot": 3, "label": "height", "wire_type": "I32" },
+        { "slot": 4, "label": "rop", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0C01",
+      "symbol": "OpenSCManagerW",
+      "api_name": "OpenSCManagerW",
+      "module": "advapi32.dll",
+      "category": "Service",
+      "params": [
+        { "slot": 0, "label": "machine", "wire_type": "Utf8" },
+        { "slot": 1, "label": "access", "wire_type": "U32", "format": "bitmask:SC_MANAGER_ACCESS" }
+      ]
+    },
+    {
+      "id": "0x0C02",
+      "symbol": "OpenServiceW",
+      "api_name": "OpenServiceW",
+      "module": "advapi32.dll",
+      "category": "Service",
+      "params": [
+        { "slot": 0, "label": "service", "wire_type": "Utf8" },
+        { "slot": 1, "label": "access", "wire_type": "U32", "format": "bitmask:SERVICE_ACCESS" }
+      ]
+    },
+    {
+      "id": "0x0C03",
+      "symbol": "CreateServiceW",
+      "api_name": "CreateServiceW",
+      "module": "advapi32.dll",
+      "category": "Service",
+      "params": [
+        { "slot": 0, "label": "service", "wire_type": "Utf8" },
+        { "slot": 1, "label": "binaryPath", "wire_type": "Utf8" },
+        { "slot": 2, "label": "startType", "wire_type": "U32", "format": "enum:SERVICE_START_TYPE" }
+      ]
+    },
+    {
+      "id": "0x0C04",
+      "symbol": "ChangeServiceConfigW",
+      "api_name": "ChangeServiceConfigW",
+      "module": "advapi32.dll",
+      "category": "Service",
+      "params": [
+        { "slot": 0, "label": "binaryPath", "wire_type": "Utf8" },
+        { "slot": 1, "label": "startType", "wire_type": "U32", "format": "enum:SERVICE_START_TYPE" }
+      ]
+    },
+    {
+      "id": "0x0C05",
+      "symbol": "StartServiceW",
+      "api_name": "StartServiceW",
+      "module": "advapi32.dll",
+      "category": "Service",
+      "params": [
+        { "slot": 0, "label": "service", "wire_type": "Ptr" },
+        { "slot": 1, "label": "numArgs", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x0C06",
+      "symbol": "DeleteService",
+      "api_name": "DeleteService",
+      "module": "advapi32.dll",
+      "category": "Service",
+      "params": [
+        { "slot": 0, "label": "service", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0C07",
+      "symbol": "ControlTraceW",
+      "api_name": "ControlTraceW",
+      "module": "advapi32.dll",
+      "category": "Service",
+      "params": [
+        { "slot": 0, "label": "instance", "wire_type": "Utf8" },
+        { "slot": 1, "label": "controlCode", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x0C08",
+      "symbol": "StopTraceW",
+      "api_name": "StopTraceW",
+      "module": "advapi32.dll",
+      "category": "Service",
+      "params": [
+        { "slot": 0, "label": "instance", "wire_type": "Utf8" },
+        { "slot": 1, "label": "traceHandle", "wire_type": "U64", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0C09",
+      "symbol": "CredEnumerateW",
+      "api_name": "CredEnumerateW",
+      "module": "advapi32.dll",
+      "category": "Service",
+      "params": [
+        { "slot": 0, "label": "filter", "wire_type": "Utf8" },
+        { "slot": 1, "label": "flags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0C0A",
+      "symbol": "ImpersonateLoggedOnUser",
+      "api_name": "ImpersonateLoggedOnUser",
+      "module": "advapi32.dll",
+      "category": "Service",
+      "params": [
+        { "slot": 0, "label": "token", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0C0B",
+      "symbol": "CreateProcessWithLogonW",
+      "api_name": "CreateProcessWithLogonW",
+      "module": "advapi32.dll",
+      "category": "Service",
+      "params": [
+        { "slot": 0, "label": "user", "wire_type": "Utf8" },
+        { "slot": 1, "label": "cmdLine", "wire_type": "Utf8" },
+        { "slot": 2, "label": "logonFlags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0C0C",
+      "symbol": "CreateProcessAsUserW",
+      "api_name": "CreateProcessAsUserW",
+      "module": "advapi32.dll",
+      "category": "Service",
+      "params": [
+        { "slot": 0, "label": "app", "wire_type": "Utf8" },
+        { "slot": 1, "label": "cmdLine", "wire_type": "Utf8" },
+        { "slot": 2, "label": "creationFlags", "wire_type": "U32", "format": "hex" }
+      ]
+    }
+  ]
+}

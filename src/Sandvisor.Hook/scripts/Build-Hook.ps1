@@ -7,6 +7,8 @@ param(
 
     [switch]$Clean,
 
+    [switch]$Regen,
+
     [switch]$SkipVerify
 )
 
@@ -14,12 +16,30 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $HookRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$RepoRoot = (Resolve-Path (Join-Path $HookRoot "..\..")).Path
+$HookGenProj = Join-Path $RepoRoot "tools\Sandvisor.HookGen\Sandvisor.HookGen.csproj"
 $SrcDir = Join-Path $HookRoot "src"
 $IncDir = Join-Path $HookRoot "include"
 $ZydisDir = Join-Path $HookRoot "third_party\zydis"
 $TestsDir = Join-Path $HookRoot "tests"
 $OutDir = Join-Path $HookRoot "out\$Configuration"
 $ObjRoot = Join-Path $HookRoot "out\obj\$Configuration"
+
+if (Test-Path $HookGenProj) {
+    if ($Regen) {
+        Write-Host "==> [HookGen] Regenerating ABI metadata from specs/hooks/..." -ForegroundColor Cyan
+        & dotnet run --project $HookGenProj -- --generate
+        if ($LASTEXITCODE -ne 0) {
+            throw "Sandvisor.HookGen --generate failed with exit code $LASTEXITCODE."
+        }
+    } elseif (-not $SkipVerify) {
+        Write-Host "==> [HookGen] Checking generated metadata parity..." -ForegroundColor Cyan
+        & dotnet run --project $HookGenProj -- --check
+        if ($LASTEXITCODE -ne 0) {
+            throw "Sandvisor.HookGen --check failed (run Build-Hook.ps1 -Regen or dotnet run --project tools/Sandvisor.HookGen -- --generate)."
+        }
+    }
+}
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 New-Item -ItemType Directory -Force -Path $ObjRoot | Out-Null
@@ -60,10 +80,66 @@ function Invoke-VsDevCmd {
     }
 }
 
+function Find-RawPatternInBytes {
+    param(
+        [byte[]]$Bytes,
+        [string]$Pattern,
+        [bool]$IgnoreCase
+    )
+
+    $comparison = if ($IgnoreCase) {
+        [System.StringComparison]::OrdinalIgnoreCase
+    } else {
+        [System.StringComparison]::Ordinal
+    }
+
+    # 1. Exact/case-insensitive single-byte ASCII scan across entire binary.
+    $latin1 = [System.Text.Encoding]::Latin1.GetString($Bytes)
+    if ($latin1.IndexOf($Pattern, $comparison) -ge 0) {
+        return "ASCII"
+    }
+
+    # 2. UTF-16LE scan at both even and odd byte alignments.
+    $patternLower = $Pattern.ToLowerInvariant()
+    $patLen = $Pattern.Length
+    $byteLen = $patLen * 2
+    if ($Bytes.Length -ge $byteLen) {
+        for ($offset = 0; $offset -le ($Bytes.Length - $byteLen); $offset++) {
+            $matched = $true
+            for ($c = 0; $c -lt $patLen; $c++) {
+                $lo = $Bytes[$offset + ($c * 2)]
+                $hi = $Bytes[$offset + ($c * 2) + 1]
+                if ($hi -ne 0) {
+                    $matched = $false
+                    break
+                }
+                if ($IgnoreCase) {
+                    $ch = if ($lo -ge 65 -and $lo -le 90) { $lo + 32 } else { $lo }
+                    if ($ch -ne [int][char]$patternLower[$c]) {
+                        $matched = $false
+                        break
+                    }
+                } else {
+                    if ($lo -ne [int][char]$Pattern[$c]) {
+                        $matched = $false
+                        break
+                    }
+                }
+            }
+            if ($matched) {
+                return "UTF-16LE"
+            }
+        }
+    }
+
+    return $null
+}
+
 function Verify-HookDllPe {
     param(
         [string]$VcVarsBat,
         [string]$DllPath,
+        [string]$MapPath,
         [ValidateSet("x64", "x86")]
         [string]$Arch,
         [ValidateSet("Release", "Debug")]
@@ -75,6 +151,13 @@ function Verify-HookDllPe {
     $importsOut = Join-Path $ObjRoot ("dumpbin_imports_" + $Arch + ".txt")
     $headersOut = Join-Path $ObjRoot ("dumpbin_headers_" + $Arch + ".txt")
     $loadcfgOut = Join-Path $ObjRoot ("dumpbin_loadconfig_" + $Arch + ".txt")
+    $disasmOut = Join-Path $ObjRoot ("dumpbin_disasm_" + $Arch + ".txt")
+
+    $disasmCmdLine = if ($Arch -eq "x64" -and $BuildConfig -eq "Release") {
+        "dumpbin /nologo /disasm `"$DllPath`" > `"$disasmOut`"`r`nif errorlevel 1 exit /b 1"
+    } else {
+        ""
+    }
 
     $cmdBody = @"
 @echo off
@@ -86,6 +169,7 @@ dumpbin /nologo /headers "$DllPath" > "$headersOut"
 if errorlevel 1 exit /b 1
 dumpbin /nologo /loadconfig "$DllPath" > "$loadcfgOut"
 if errorlevel 1 exit /b 1
+$disasmCmdLine
 "@
     [System.IO.File]::WriteAllText($tempCmd, $cmdBody, [System.Text.Encoding]::ASCII)
     & cmd.exe /c "`"$tempCmd`""
@@ -124,17 +208,56 @@ if errorlevel 1 exit /b 1
         throw "[$Arch PE Gate FAIL] Missing CFG instrumentation / FID table in load config."
     }
     if ($Arch -eq "x64") {
-        if ($loadcfgText -notmatch 'EH Continuation table present' -or
-            $loadcfgText -notmatch 'Guard EH Continuation Table') {
-            throw "[$Arch PE Gate FAIL] Missing x64 Guard EH Continuation table in load config."
+        if ($loadcfgText -cnotmatch 'EH Continuation table present' -or
+            $loadcfgText -cnotmatch '(?m)^[ \t]*0*([1-9A-Fa-f][0-9A-Fa-f]*)[ \t]+Guard EH continuation table[ \t]*\r?$' -or
+            $loadcfgText -cnotmatch '(?m)^[ \t]*0*([1-9A-Fa-f][0-9A-Fa-f]*)[ \t]+Guard EH continuation count[ \t]*\r?$') {
+            throw "[$Arch PE Gate FAIL] Missing non-zero x64 Guard EH continuation table/count in load config."
         }
     } else {
-        if ($loadcfgText -notmatch 'Safe Exception Handler Table') {
-            throw "[$Arch PE Gate FAIL] Missing x86 Safe Exception Handler Table in load config."
+        if ($loadcfgText -cnotmatch '(?m)^[ \t]*0*([1-9A-Fa-f][0-9A-Fa-f]*)[ \t]+Safe Exception Handler Table[ \t]*\r?$' -or
+            $loadcfgText -cnotmatch '(?m)^[ \t]*0*([1-9A-Fa-f][0-9A-Fa-f]*)[ \t]+Safe Exception Handler Count[ \t]*\r?$') {
+            throw "[$Arch PE Gate FAIL] Missing non-zero x86 Safe Exception Handler Table/Count in load config."
         }
     }
 
-    # 4. In Release builds, verify zero RSDS / .pdb / Sandvisor PDB strings in PE headers.
+    # 4. Binary PE structural checks: TLS Directory RVA == 0 and zero RWX/WX sections.
+    $dllBytes = [System.IO.File]::ReadAllBytes($DllPath)
+    $sizeBytes = $dllBytes.Length
+    if ($sizeBytes -lt 0x100) {
+        throw "[$Arch PE Gate FAIL] DLL is unexpectedly small ($sizeBytes bytes)."
+    }
+    $eLfanew = [System.BitConverter]::ToInt32($dllBytes, 0x3C)
+    $peSig = [System.BitConverter]::ToUInt32($dllBytes, $eLfanew)
+    if ($peSig -ne 0x00004550) {
+        throw "[$Arch PE Gate FAIL] Invalid PE signature at e_lfanew=$eLfanew."
+    }
+    $numSections = [System.BitConverter]::ToUInt16($dllBytes, $eLfanew + 6)
+    $sizeOfOptHeader = [System.BitConverter]::ToUInt16($dllBytes, $eLfanew + 20)
+    $optOff = $eLfanew + 24
+    $optMagic = [System.BitConverter]::ToUInt16($dllBytes, $optOff)
+    $dataDirOff = if ($optMagic -eq 0x020B) { $optOff + 112 } elseif ($optMagic -eq 0x010B) { $optOff + 96 } else {
+        throw "[$Arch PE Gate FAIL] Unknown OptionalHeader Magic 0x$($optMagic.ToString('X4'))."
+    }
+    $tlsDirOff = $dataDirOff + (9 * 8)  # IMAGE_DIRECTORY_ENTRY_TLS = 9
+    $tlsRva = [System.BitConverter]::ToUInt32($dllBytes, $tlsDirOff)
+    $tlsSize = [System.BitConverter]::ToUInt32($dllBytes, $tlsDirOff + 4)
+    if ($tlsRva -ne 0 -or $tlsSize -ne 0) {
+        throw "[$Arch PE Gate FAIL] Non-zero TLS Directory detected (RVA=0x$($tlsRva.ToString('X8')), Size=$tlsSize). Static TLS is forbidden."
+    }
+
+    $secTableOff = $optOff + $sizeOfOptHeader
+    for ($s = 0; $s -lt $numSections; $s++) {
+        $secOff = $secTableOff + ($s * 40)
+        $secName = [System.Text.Encoding]::ASCII.GetString($dllBytes, $secOff, 8).TrimEnd([char]0)
+        $secChars = [System.BitConverter]::ToUInt32($dllBytes, $secOff + 36)
+        $isExec = ($secChars -band 0x20000000) -ne 0
+        $isWrite = ($secChars -band 0x80000000) -ne 0
+        if ($isExec -and $isWrite) {
+            throw "[$Arch PE Gate FAIL] Writable+Executable (RWX/WX) section '$secName' detected (Characteristics=0x$($secChars.ToString('X8')))."
+        }
+    }
+
+    # 5. Tier-1 Release static gates: zero __chkstk/_alloca_probe in MAP, raw-binary forensic scan, and size ceiling.
     if ($BuildConfig -eq "Release") {
         $headersWithoutBanner = ($headersText -replace '(?m)^Dump of file .*$', '')
         if ($headersWithoutBanner -match '\bRSDS\b' -or
@@ -142,10 +265,186 @@ if errorlevel 1 exit /b 1
             $headersWithoutBanner -match '(?i)Sandvisor') {
             throw "[$Arch PE Gate FAIL] Release DLL headers still contain RSDS or Sandvisor PDB debug strings."
         }
+
+        if ([string]::IsNullOrWhiteSpace($MapPath) -or -not (Test-Path $MapPath)) {
+            throw "[$Arch PE Gate FAIL] Expected linker MAP file not found at '$MapPath'."
+        }
+        $mapText = Get-Content -Raw $MapPath
+        $stackProbeMatches = @([regex]::Matches($mapText, '(?mi)^.*(?:__chkstk|_chkstk|_alloca_probe\w*).*$') |
+            ForEach-Object { $_.Value.Trim() })
+        if ($stackProbeMatches.Count -gt 0) {
+            throw "[$Arch PE Gate FAIL] Stack probe (__chkstk / _alloca_probe) survived /OPT:REF in Release MAP:`n$($stackProbeMatches -join "`n")"
+        }
+
+        $forbiddenRawPatterns = @(
+            @{ Pattern = "RSDS"; IgnoreCase = $false },
+            @{ Pattern = "NB10"; IgnoreCase = $false },
+            @{ Pattern = ".pdb"; IgnoreCase = $true },
+            @{ Pattern = "\worktrees\"; IgnoreCase = $true },
+            @{ Pattern = "\Users\"; IgnoreCase = $true }
+        )
+        foreach ($entry in $forbiddenRawPatterns) {
+            $hitKind = Find-RawPatternInBytes -Bytes $dllBytes -Pattern $entry.Pattern -IgnoreCase $entry.IgnoreCase
+            if ($null -ne $hitKind) {
+                throw "[$Arch PE Gate FAIL] Raw-binary scan found forbidden $hitKind pattern '$($entry.Pattern)' in Release DLL."
+            }
+        }
+
+        $maxBytes = if ($Arch -eq "x64") { 780 * 1024 } else { 640 * 1024 }
+        if ($sizeBytes -gt $maxBytes) {
+            throw "[$Arch PE Gate FAIL] Release DLL size ($sizeBytes bytes) exceeds ceiling ($maxBytes bytes)."
+        }
+
+        if ($Arch -eq "x64") {
+            # 6. Tier-1 .gfids gate: SvInstrumentationCallbackStub MUST appear in Guard CF Function Table
+            #    so ntoskrnl!NtSetInformationProcess(40) accepts it on CFG-enforced processes.
+            $stubMapMatch = [regex]::Match(
+                $mapText,
+                '(?m)^\s*0001:[0-9A-Fa-f]+\s+SvInstrumentationCallbackStub\s+([0-9A-Fa-f]{8,16})\b'
+            )
+            if (-not $stubMapMatch.Success) {
+                throw "[$Arch PE Gate FAIL] SvInstrumentationCallbackStub not found in Release MAP file."
+            }
+            $stubVa = [System.Convert]::ToUInt64($stubMapMatch.Groups[1].Value, 16)
+
+            $gfidsTableMatch = [regex]::Match(
+                $loadcfgText,
+                '(?s)Guard CF Function Table\s+Address\s+-+\s+(.*?)(\r?\n\r?\n|\z)'
+            )
+            if (-not $gfidsTableMatch.Success) {
+                throw "[$Arch PE Gate FAIL] Could not locate Guard CF Function Table in dumpbin /loadconfig."
+            }
+            $gfidsSet = New-Object 'System.Collections.Generic.HashSet[UInt64]'
+            foreach ($addrMatch in [regex]::Matches($gfidsTableMatch.Groups[1].Value, '(?m)^\s*([0-9A-Fa-f]{8,16})\b')) {
+                [void]$gfidsSet.Add([System.Convert]::ToUInt64($addrMatch.Groups[1].Value, 16))
+            }
+            if (-not $gfidsSet.Contains($stubVa)) {
+                throw ("[$Arch PE Gate FAIL] SvInstrumentationCallbackStub (VA=0x{0:X16}) is missing from Guard CF Function Table (.gfids)." -f $stubVa)
+            }
+
+            # 7. Tier-1 dumpbin /disasm gate: ZERO CFG indirect tail-calls (`jmp qword ptr [__guard_dispatch_icall_fptr]`)
+            #    inside ANY HookNt* function so ProcessInstrumentationCallback always observes [orig_rsp] inside Sandvisor.Hook.
+            $cfgDispatchVas = New-Object 'System.Collections.Generic.HashSet[UInt64]'
+            foreach ($dispMatch in [regex]::Matches(
+                $loadcfgText,
+                '(?m)^\s*([0-9A-Fa-f]{8,16})\s+Guard (?:CF|XFG) address of dispatch(?:-table)?-function pointer\b'
+            )) {
+                $va = [System.Convert]::ToUInt64($dispMatch.Groups[1].Value, 16)
+                if ($va -ne 0) {
+                    [void]$cfgDispatchVas.Add($va)
+                }
+            }
+            $cfgNopVas = New-Object 'System.Collections.Generic.HashSet[UInt64]'
+            foreach ($nopMatch in [regex]::Matches(
+                $mapText,
+                '(?m)^\s*0001:[0-9A-Fa-f]+\s+_guard_(?:xfg_)?dispatch_icall_nop\s+([0-9A-Fa-f]{8,16})\b'
+            )) {
+                [void]$cfgNopVas.Add([System.Convert]::ToUInt64($nopMatch.Groups[1].Value, 16))
+            }
+            if ($cfgDispatchVas.Count -eq 0) {
+                throw "[$Arch PE Gate FAIL] Could not resolve Guard CF dispatch-function pointer VA from loadconfig."
+            }
+
+            # Build sorted list of all section-0001 (.text) symbols from MAP to bound each HookNt* function.
+            $codeSyms = New-Object 'System.Collections.Generic.List[PSObject]'
+            foreach ($symMatch in [regex]::Matches(
+                $mapText,
+                '(?m)^\s*0001:[0-9A-Fa-f]+\s+(\S+)\s+([0-9A-Fa-f]{8,16})\b'
+            )) {
+                $codeSyms.Add([PSCustomObject]@{
+                    Name = $symMatch.Groups[1].Value
+                    Va   = [System.Convert]::ToUInt64($symMatch.Groups[2].Value, 16)
+                })
+            }
+            $sortedSyms = @($codeSyms | Sort-Object Va -Unique)
+            $hookNtRanges = New-Object 'System.Collections.Generic.List[PSObject]'
+            for ($i = 0; $i -lt $sortedSyms.Count; $i++) {
+                if ($sortedSyms[$i].Name -match '^HookNt[A-Za-z0-9_]+$') {
+                    $startVa = $sortedSyms[$i].Va
+                    $endVa = if (($i + 1) -lt $sortedSyms.Count) {
+                        $sortedSyms[$i + 1].Va
+                    } else {
+                        $startVa + 0x4000UL
+                    }
+                    $hookNtRanges.Add([PSCustomObject]@{
+                        Name    = $sortedSyms[$i].Name
+                        StartVa = $startVa
+                        EndVa   = $endVa
+                    })
+                }
+            }
+            if ($hookNtRanges.Count -eq 0) {
+                throw "[$Arch PE Gate FAIL] No HookNt* symbols found in Release MAP file for tail-call audit."
+            }
+
+            if (-not (Test-Path $disasmOut)) {
+                throw "[$Arch PE Gate FAIL] Expected dumpbin /disasm output not found at '$disasmOut'."
+            }
+            $violations = New-Object 'System.Collections.Generic.List[string]'
+            $rangeIdx = 0
+            $rangeCount = $hookNtRanges.Count
+            $insRegex = [regex]'^\s*([0-9A-Fa-f]{8,16}):\s+[0-9A-Fa-f ]+\s+jmp\s+(.*)$'
+            $ptrRegex = [regex]'qword ptr \[([0-9A-Fa-f]+)h\]'
+            $directRegex = [regex]'^([0-9A-Fa-f]+)\b'
+
+            $reader = [System.IO.StreamReader]::new($disasmOut)
+            try {
+                while ($null -ne ($line = $reader.ReadLine())) {
+                    $m = $insRegex.Match($line)
+                    if (-not $m.Success) {
+                        continue
+                    }
+                    $insVa = [System.Convert]::ToUInt64($m.Groups[1].Value, 16)
+                    while ($rangeIdx -lt $rangeCount -and $insVa -ge $hookNtRanges[$rangeIdx].EndVa) {
+                        $rangeIdx++
+                    }
+                    if ($rangeIdx -ge $rangeCount) {
+                        break
+                    }
+                    $curRange = $hookNtRanges[$rangeIdx]
+                    if ($insVa -lt $curRange.StartVa) {
+                        continue
+                    }
+
+                    $operand = $m.Groups[2].Value.Trim()
+                    $isCfgTailCall = $false
+                    if ($operand -match '__guard_(?:xfg_)?dispatch_icall') {
+                        $isCfgTailCall = $true
+                    } else {
+                        $pm = $ptrRegex.Match($operand)
+                        if ($pm.Success) {
+                            $targetPtrVa = [System.Convert]::ToUInt64($pm.Groups[1].Value, 16)
+                            if ($cfgDispatchVas.Contains($targetPtrVa)) {
+                                $isCfgTailCall = $true
+                            }
+                        } else {
+                            $dm = $directRegex.Match($operand)
+                            if ($dm.Success) {
+                                $targetCodeVa = [System.Convert]::ToUInt64($dm.Groups[1].Value, 16)
+                                if ($cfgNopVas.Contains($targetCodeVa)) {
+                                    $isCfgTailCall = $true
+                                }
+                            }
+                        }
+                    }
+
+                    if ($isCfgTailCall) {
+                        $violations.Add(("{0} @ 0x{1:X16}: {2}" -f $curRange.Name, $insVa, $line.Trim()))
+                    }
+                }
+            } finally {
+                $reader.Dispose()
+            }
+
+            if ($violations.Count -gt 0) {
+                throw "[$Arch PE Gate FAIL] CFG indirect tail-call(s) detected inside HookNt* function(s):`n$($violations -join "`n")"
+            }
+
+            Write-Host ("    PASS [$Arch IC Gates]: .gfids(SvInstrumentationCallbackStub=0x{0:X16})=OK, HookNt* audited={1} (0 CFG indirect tail-calls)." -f $stubVa, $hookNtRanges.Count) -ForegroundColor Green
+        }
     }
 
-    $sizeBytes = (Get-Item $DllPath).Length
-    Write-Host ("    PASS [$Arch]: size={0:N0} bytes, imports=[{1}], headers/loadconfig verified." -f $sizeBytes, ($importedDlls -join ", ")) -ForegroundColor Green
+    Write-Host ("    PASS [$Arch]: size={0:N0} bytes ({1:N1} KiB), imports=[{2}], TLS=0, RWX=0, MAP/raw-binary gates verified." -f $sizeBytes, ($sizeBytes / 1024.0), ($importedDlls -join ", ")) -ForegroundColor Green
 }
 
 $vsPath = Find-VisualStudioPath
@@ -156,6 +455,8 @@ $ownSources = @(
     "sv_crt_runtime.c",
     "sv_seh.c",
     "sv_reentrancy.c",
+    "sv_rate_limit.c",
+    "sv_tlv_encoder.c",
     "sv_ring.c",
     "sv_caller.c",
     "sv_trampoline.c",
@@ -166,6 +467,8 @@ $ownSources = @(
     "sv_hooks_network.c",
     "sv_hooks_evasion_unhook.c",
     "sv_hooks_script_com.c",
+    "sv_hooks_go.c",
+    "sv_syscall_ic.c",
     "sv_main.c"
 )
 
@@ -176,8 +479,10 @@ foreach ($arch in @("x64", "x86")) {
 
     $dllOut = Join-Path $OutDir "Sandvisor.Hook.$arch.dll"
     $pdbOut = Join-Path $OutDir "Sandvisor.Hook.$arch.pdb"
+    $mapOut = Join-Path $archObjDir "Sandvisor.Hook.$arch.map"
     $defFile = Join-Path $SrcDir "ntdll_rt_$arch.def"
     $rtLib = Join-Path $archObjDir "ntdll_rt_$arch.lib"
+    $chkstkLib = Join-Path $archObjDir "chkstk_$arch.lib"
     $asmFile = Join-Path $SrcDir "sv_rt_$arch.asm"
     $asmObj = Join-Path $archObjDir "sv_rt_$arch.obj"
     $zydisObj = Join-Path $archObjDir "Zydis.obj"
@@ -194,19 +499,30 @@ foreach ($arch in @("x64", "x86")) {
     }
     $libMachine = if ($arch -eq "x64") { "X64" } else { "X86" }
     $asmCmd = if ($arch -eq "x64") {
-        "ml64.exe /nologo /c /Fo`"$asmObj`" `"$asmFile`""
+        "ml64.exe /nologo /c /guard:ehcont /Fo`"$asmObj`" `"$asmFile`""
     } else {
         "ml.exe /nologo /c /safeseh /Fo`"$asmObj`" `"$asmFile`""
     }
 
     $lines = New-Object System.Collections.Generic.List[string]
-    # 1. Generate minimal ntdll runtime import lib (__C_specific_handler / _except_handler4_common).
+    # 1. Generate minimal ntdll runtime import lib (__C_specific_handler / _except_handler4_common)
+    #    and wrap chkstk.obj in a static archive so link.exe pulls it ONLY if a function frame >= 4 KiB
+    #    actually references __chkstk / _alloca_probe (enforced zero in Release by the MAP gate).
     $lines.Add("lib.exe /NOLOGO /MACHINE:$libMachine /DEF:`"$defFile`" /OUT:`"$rtLib`"")
     $lines.Add("if errorlevel 1 exit /b 1")
+    $lines.Add("lib.exe /NOLOGO /MACHINE:$libMachine /OUT:`"$chkstkLib`" `"%VCToolsInstallDir%lib\$arch\chkstk.obj`"")
+    $lines.Add("if errorlevel 1 exit /b 1")
 
-    # 2. Assemble MASM runtime stub.
+    # 2. Assemble MASM runtime stub (+ x64 Go register-ABI observer stub).
     $lines.Add($asmCmd)
     $lines.Add("if errorlevel 1 exit /b 1")
+    $goAsmObj = $null
+    if ($arch -eq "x64") {
+        $goAsmFile = Join-Path $SrcDir "sv_go_x64.asm"
+        $goAsmObj = Join-Path $archObjDir "sv_go_x64.obj"
+        $lines.Add("ml64.exe /nologo /c /guard:ehcont /Fo`"$goAsmObj`" `"$goAsmFile`"")
+        $lines.Add("if errorlevel 1 exit /b 1")
+    }
 
     # 3. Compile unmodified amalgamated Zydis.c separately (NO ZYDIS_DISABLE_* macros; /OPT:REF dead-strips unused tables).
     $zydisSrc = Join-Path $ZydisDir "Zydis.c"
@@ -222,6 +538,9 @@ foreach ($arch in @("x64", "x86")) {
     # 4. Compile all Sandvisor.Hook C17 sources with full strict /W4 /WX /analyze flags.
     $objList = New-Object System.Collections.Generic.List[string]
     $objList.Add("`"$asmObj`"")
+    if ($null -ne $goAsmObj) {
+        $objList.Add("`"$goAsmObj`"")
+    }
     $objList.Add("`"$zydisObj`"")
 
     foreach ($src in $ownSources) {
@@ -250,7 +569,7 @@ foreach ($arch in @("x64", "x86")) {
     } else {
         $debugLinkFlags = "/DEBUG:FULL /PDB:`"$pdbOut`""
     }
-    $lines.Add("link.exe /NOLOGO /DLL /NODEFAULTLIB /ENTRY:SvDllEntry /DYNAMICBASE /NXCOMPAT /GUARD:CF /CETCOMPAT /INCREMENTAL:NO $debugLinkFlags $archLinkFlags $cfgLinkFlags /OUT:`"$dllOut`" $joinedObjs `"%VCToolsInstallDir%lib\$arch\chkstk.obj`" ntdll.lib `"$rtLib`"")
+    $lines.Add("link.exe /NOLOGO /DLL /NODEFAULTLIB /ENTRY:SvDllEntry /DYNAMICBASE /NXCOMPAT /GUARD:CF /CETCOMPAT /INCREMENTAL:NO /MAP:`"$mapOut`" $debugLinkFlags $archLinkFlags $cfgLinkFlags /OUT:`"$dllOut`" $joinedObjs `"$chkstkLib`" ntdll.lib `"$rtLib`"")
     $lines.Add("if errorlevel 1 exit /b 1")
 
     # 6. Optional native verification targets (x64 & x86), mock OpenSSL/NSS DLLs, and injector (x64).
@@ -279,6 +598,18 @@ foreach ($arch in @("x64", "x86")) {
         $lines.Add("link.exe /NOLOGO /DYNAMICBASE /NXCOMPAT /GUARD:CF /CETCOMPAT /INCREMENTAL:NO /DEBUG:FULL $testArchLink /OUT:`"$targetExe`" `"$targetObj`" kernel32.lib user32.lib advapi32.lib")
         $lines.Add("if errorlevel 1 exit /b 1")
 
+        $optAExe = Join-Path $OutDir "sv_test_option_a_$arch.exe"
+        $optAObj = Join-Path $archObjDir "sv_test_option_a.obj"
+        $optALibs = if ($arch -eq "x64") {
+            "kernel32.lib user32.lib advapi32.lib ole32.lib oleaut32.lib mincore.lib"
+        } else {
+            "kernel32.lib user32.lib advapi32.lib ole32.lib oleaut32.lib"
+        }
+        $lines.Add("cl.exe /nologo /c /std:c17 /TC /W4 /WX /GS /guard:cf $ehContCl /utf-8 /DWIN32_LEAN_AND_MEAN /external:anglebrackets /external:W0 $testOpt /Fo`"$optAObj`" `"$TestsDir\sv_test_option_a.c`"")
+        $lines.Add("if errorlevel 1 exit /b 1")
+        $lines.Add("link.exe /NOLOGO /DYNAMICBASE /NXCOMPAT /GUARD:CF /CETCOMPAT /INCREMENTAL:NO /DEBUG:FULL $testArchLink /OUT:`"$optAExe`" `"$optAObj`" $optALibs")
+        $lines.Add("if errorlevel 1 exit /b 1")
+
         if ($arch -eq "x64") {
             $injExe = Join-Path $OutDir "sv_poc_injector.exe"
             $injObj = Join-Path $archObjDir "sv_poc_injector.obj"
@@ -292,7 +623,7 @@ foreach ($arch in @("x64", "x86")) {
     Invoke-VsDevCmd -VcVarsBat $vcVars -BatchBody ($lines -join "`r`n") -Label "hook-$arch-$Configuration"
 
     if (-not $SkipVerify) {
-        Verify-HookDllPe -VcVarsBat $vcVars -DllPath $dllOut -Arch $arch -BuildConfig $Configuration
+        Verify-HookDllPe -VcVarsBat $vcVars -DllPath $dllOut -MapPath $mapOut -Arch $arch -BuildConfig $Configuration
     }
 }
 

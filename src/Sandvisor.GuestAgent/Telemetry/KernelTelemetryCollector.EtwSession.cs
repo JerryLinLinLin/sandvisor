@@ -4,6 +4,7 @@ using System.Net;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
+using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 
 namespace Sandvisor.GuestAgent.Services;
@@ -74,8 +75,16 @@ public sealed partial class KernelTelemetryCollector
     private const ulong KeywordAuditApiCallsAll = 0ul;
     private const ulong KeywordSystemProcessGeneral = 0x1ul;
     private const ulong KeywordEventTracingWatchdog = 0x10ul | 0x20ul; // ETW_KEYWORD_SESSION | ETW_KEYWORD_PROVIDER
+    // User-Mode Runtime ETW (NOT Kernel ETW): Microsoft-Windows-DotNETRuntime LoaderKeyword (0x8).
+    private const ulong KeywordDotNetRuntimeLoader = 0x8ul;
 
     private const uint RegCreatedNewKeyDisposition = 1u;
+    private const uint MemCommitState = 0x1000u;
+    private const uint PageNoAccessProtect = 0x01u;
+    private const uint PageGuardProtect = 0x100u;
+    private const int PebProcessParametersOffset64 = 0x20;
+    private const int ProcessParametersEnvironmentOffset64 = 0x80;
+    private const int MaxProcessEnvironmentInspectBytes = 65536;
 
     private static readonly Guid s_kernelProcessProviderId = new("22FB2CD6-0E7B-422B-A0C7-2FAD1FD0E716");
     private static readonly Guid s_kernelFileProviderId = new("EDD08927-9CC4-4E65-B970-C2560FB5C289");
@@ -91,6 +100,8 @@ public sealed partial class KernelTelemetryCollector
     private static readonly Guid s_systemProcessProviderId = new("151F55DC-467D-471F-83B5-5F889D46FF66");
     private static readonly Guid s_classicProcessGuid = new("3D6FA8D0-FE05-11D0-9DDA-00C04FD7BA7C");
     private static readonly Guid s_kernelEventTracingProviderId = new("B675EC37-BDB6-4648-BC92-F3FDC74D3CA2");
+    // User-Mode Runtime ETW (NOT Kernel ETW): Microsoft-Windows-DotNETRuntime (verified on Win11 26H2).
+    private static readonly Guid s_dotNetRuntimeProviderId = new("E13C0D23-CCBC-4E12-931B-D9CC2EEE27E4");
 
     private static ReadOnlySpan<ushort> KernelProcessEventIds => [1, 2, 3];
     private static ReadOnlySpan<ushort> KernelFileEventIds => [10, 11, 12, 16, 26, 27, 30];
@@ -104,6 +115,8 @@ public sealed partial class KernelTelemetryCollector
     private static ReadOnlySpan<ushort> AppModelRuntimeEventIds => [1];
     private static ReadOnlySpan<ushort> KernelAuditApiCallsEventIds => [2, 5, 6];
     private static ReadOnlySpan<ushort> KernelEventTracingEventIds => [11, 12, 15, 17];
+    // User-Mode Runtime ETW (NOT Kernel ETW): ModuleLoad (152) only (153 is ModuleUnload).
+    private static ReadOnlySpan<ushort> DotNetRuntimeEventIds => [152];
 
     private EtwUnmanagedRingBuffer? _criticalRing;
     private EtwUnmanagedRingBuffer? _sysProcRing;
@@ -321,6 +334,18 @@ public sealed partial class KernelTelemetryCollector
             KeywordAuditApiCallsAll,
             KernelAuditApiCallsEventIds,
             optionalProvider: true,
+            enableProperty: EventEnablePropertyProcessStartKey);
+
+        // User-Mode Runtime ETW (NOT Kernel ETW): Microsoft-Windows-DotNETRuntime LoaderKeyword (0x8)
+        // at Informational level (4), filtered to ModuleLoad (152) to correlate in-memory .NET
+        // assembly loads without ModuleUnload (153) or high-volume JIT/GC noise.
+        EnableProviderWithEventFilterBestEffort(
+            sessionHandle,
+            s_dotNetRuntimeProviderId,
+            KeywordDotNetRuntimeLoader,
+            DotNetRuntimeEventIds,
+            optionalProvider: true,
+            level: TraceLevelInformation,
             enableProperty: EventEnablePropertyProcessStartKey);
     }
 
@@ -1138,6 +1163,15 @@ public sealed partial class KernelTelemetryCollector
             return;
         }
 
+        // User-Mode Runtime ETW (NOT Kernel ETW): pre-filter untracked processes in ~15 ns
+        // so unrelated OS .NET module loads never contend for Critical ring slots.
+        if (context.Kind == EtwSessionKind.Critical
+            && record->EventHeader.ProviderId == s_dotNetRuntimeProviderId
+            && !collector._trackedPidBitmap.Contains(unchecked((int)rawPid)))
+        {
+            return;
+        }
+
         ushort eventId = record->EventHeader.EventDescriptor.Id;
         byte version = record->EventHeader.EventDescriptor.Version;
         bool wakeCorrelatorImmediately = context.Kind == EtwSessionKind.Watchdog;
@@ -1273,6 +1307,11 @@ public sealed partial class KernelTelemetryCollector
         {
             HandleAuditApiCallsEvent(eventId, version, headerPid, header.ProcessStartKey, payload, rawTimestamp);
         }
+        else if (providerId == s_dotNetRuntimeProviderId)
+        {
+            // User-Mode Runtime ETW (NOT Kernel ETW): correlate in-memory .NET module loads.
+            HandleDotNetRuntimeEvent(eventId, headerPid, header.ProcessStartKey, payload, rawTimestamp);
+        }
     }
 
     private void HandleKernelProcessEvent(
@@ -1359,6 +1398,17 @@ public sealed partial class KernelTelemetryCollector
                     parentProcessStartKey,
                     creatorProcessId,
                     rawTimestamp);
+
+                if (processId > 4
+                    && !IsExcludedProcessId(processId)
+                    && _trackedPidSet.ContainsKey(processId))
+                {
+                    InspectTrackedProcessDotNetEtwTamper(
+                        processId,
+                        processStartKey,
+                        imageName,
+                        rawTimestamp);
+                }
             }
             finally
             {
@@ -2202,6 +2252,235 @@ public sealed partial class KernelTelemetryCollector
             praid);
     }
 
+    /// <summary>
+    /// Parses User-Mode Runtime ETW (NOT Kernel ETW) events from
+    /// <c>Microsoft-Windows-DotNETRuntime</c> (<c>{E13C0D23-CCBC-4E12-931B-D9CC2EEE27E4}</c>):
+    /// <c>ModuleLoad</c> (152).
+    /// </summary>
+    internal void HandleDotNetRuntimeEvent(
+        ushort eventId,
+        int headerPid,
+        ulong processStartKey,
+        ReadOnlySpan<byte> payload,
+        long rawTimestamp)
+    {
+        if (eventId != 152
+            || headerPid <= 4
+            || IsExcludedProcessId(headerPid)
+            || !_trackedPidSet.ContainsKey(headerPid))
+        {
+            return;
+        }
+
+        // Verified TDH manifest layout across v0/v1/v2 on Win11 26H2:
+        // ModuleID (8) + AssemblyID (8) + ModuleFlags (4) + Reserved1 (4) + ModuleILPath (UnicodeString).
+        var reader = new EtwPayloadReader(payload);
+        if (!reader.TryReadUInt64(out ulong moduleId)
+            || !reader.TryReadUInt64(out ulong assemblyId)
+            || !reader.TryReadUInt32(out uint moduleFlags)
+            || !reader.TryReadUInt32(out _))
+        {
+            return;
+        }
+
+        _ = reader.TryReadUnicodeString(out string moduleIlPath);
+
+        // Disk-backed modules carry a full path containing '\'; fileless Assembly.Load(byte[])
+        // modules report an empty path or bare module name with no directory separator.
+        if (!string.IsNullOrWhiteSpace(moduleIlPath) && moduleIlPath.Contains('\\'))
+        {
+            return;
+        }
+
+        string trimmedPath = moduleIlPath.Trim();
+        if (string.Equals(
+                trimmedPath,
+                "Anonymously Hosted DynamicMethods Assembly",
+                StringComparison.OrdinalIgnoreCase)
+            || string.Equals(
+                trimmedPath,
+                "RefEmit_InMemoryManifestModule",
+                StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        string displayPath = string.IsNullOrEmpty(trimmedPath) ? "<in-memory>" : trimmedPath;
+        DateTimeOffset timestamp = ConvertFileTimeTimestamp(rawTimestamp);
+        string? processName = ResolveProcessName(headerPid);
+        ulong effectiveStartKey = processStartKey != 0ul
+            ? processStartKey
+            : ResolveActiveStartKey(headerPid);
+
+        const string ApiName = "DotNetModuleLoad";
+        string argsSummary = string.Create(
+            CultureInfo.InvariantCulture,
+            $"moduleId=0x{moduleId:X}, assemblyId=0x{assemblyId:X}, flags=0x{moduleFlags:X}, ilPath={displayPath}");
+
+        RecordApiEvent(new TelemetryApiEvent(
+            Sequence: 0,
+            TimestampUtc: timestamp,
+            ApiId: 0u,
+            Category: "Script",
+            ApiName: ApiName,
+            ModuleName: "Microsoft-Windows-DotNETRuntime",
+            ArgumentsSummary: argsSummary,
+            ReturnStatus: "0x00000000",
+            ProcessName: processName,
+            ProcessId: headerPid,
+            ThreadId: 0,
+            ProcessStartKey: effectiveStartKey,
+            CallerTrustTier: 1u,
+            CallerModule: "UserModeDotNETRuntimeETW",
+            Flags: 0u,
+            Detail: "User-Mode .NET Runtime ETW in-memory module load",
+            Source: TelemetrySource.LiveKernel));
+
+        EmitTierASignal(
+            headerPid,
+            effectiveStartKey,
+            processName,
+            signalCode: "DotNetInMemoryAssembly",
+            category: "Script",
+            severity: TelemetrySignalSeverity.High,
+            score: 82,
+            summary: "Tracked process loaded an in-memory .NET module without a disk path (User-Mode DotNETRuntime ETW).",
+            detail: string.Create(
+                CultureInfo.InvariantCulture,
+                $"EventId={eventId}, ModuleID=0x{moduleId:X}, AssemblyID=0x{assemblyId:X}, ModuleFlags=0x{moduleFlags:X}, ModuleILPath={displayPath}"),
+            timestamp,
+            isUrgent: false);
+    }
+
+    private void InspectTrackedProcessDotNetEtwTamper(
+        int processId,
+        ulong processStartKey,
+        string? imageName,
+        long rawTimestamp)
+    {
+        DateTimeOffset timestamp = ConvertFileTimeTimestamp(rawTimestamp);
+        if (TryDetectDotNetEtwTamperInProcessEnvironment(processId, out string? matchedEnvEntry)
+            && !string.IsNullOrEmpty(matchedEnvEntry))
+        {
+            EmitDotNetEtwTamperedSignal(
+                processId,
+                processStartKey,
+                imageName,
+                detail: string.Concat("ProcessEnvironment=", matchedEnvEntry),
+                timestamp);
+        }
+    }
+
+    private static unsafe bool TryDetectDotNetEtwTamperInProcessEnvironment(
+        int processId,
+        out string? matchedEntry)
+    {
+        matchedEntry = null;
+        if (sizeof(nint) != 8 || processId <= 4)
+        {
+            return false;
+        }
+
+        using SafeKernelHandle processHandle = GuestSystemNative.OpenProcess(
+            GuestSystemNative.ProcessQueryLimitedInformation | GuestSystemNative.ProcessVmRead,
+            inheritHandle: false,
+            (uint)processId);
+        if (processHandle.IsInvalid)
+        {
+            return false;
+        }
+
+        EtwNative.ProcessBasicInformation pbi = default;
+        int ntStatus = GuestSystemNative.NtQueryInformationProcess(
+            processHandle,
+            0,
+            &pbi,
+            (uint)sizeof(EtwNative.ProcessBasicInformation),
+            out _);
+        if (ntStatus < 0 || pbi.PebBaseAddress == nint.Zero)
+        {
+            return false;
+        }
+
+        nint processParametersPtr = nint.Zero;
+        if (!EtwNative.ReadProcessMemory(
+            processHandle,
+            pbi.PebBaseAddress + PebProcessParametersOffset64,
+            &processParametersPtr,
+            (nuint)sizeof(nint),
+            out nuint ppBytesRead)
+            || ppBytesRead != (nuint)sizeof(nint)
+            || processParametersPtr == nint.Zero)
+        {
+            return false;
+        }
+
+        nint envPtr = nint.Zero;
+        if (!EtwNative.ReadProcessMemory(
+            processHandle,
+            processParametersPtr + ProcessParametersEnvironmentOffset64,
+            &envPtr,
+            (nuint)sizeof(nint),
+            out nuint envPtrRead)
+            || envPtrRead != (nuint)sizeof(nint)
+            || envPtr == nint.Zero)
+        {
+            return false;
+        }
+
+        EtwNative.MemoryBasicInformation mbi = default;
+        nuint queryLen = EtwNative.VirtualQueryEx(
+            processHandle,
+            envPtr,
+            out mbi,
+            (nuint)sizeof(EtwNative.MemoryBasicInformation));
+        if (queryLen == 0u
+            || mbi.State != MemCommitState
+            || (mbi.Protect & PageGuardProtect) != 0u
+            || (mbi.Protect & 0xFFu) == PageNoAccessProtect)
+        {
+            return false;
+        }
+
+        nuint envAddr = (nuint)envPtr;
+        nuint regionBase = (nuint)mbi.BaseAddress;
+        nuint regionEnd = regionBase + mbi.RegionSize;
+        if (envAddr < regionBase || envAddr >= regionEnd)
+        {
+            return false;
+        }
+
+        int bytesToRead = (int)Math.Min(regionEnd - envAddr, (nuint)MaxProcessEnvironmentInspectBytes);
+        if (bytesToRead < sizeof(char) * 4)
+        {
+            return false;
+        }
+
+        byte* buffer = (byte*)NativeMemory.Alloc((nuint)bytesToRead);
+        try
+        {
+            if (!EtwNative.ReadProcessMemory(
+                processHandle,
+                envPtr,
+                buffer,
+                (nuint)bytesToRead,
+                out nuint actualRead)
+                || actualRead < sizeof(char) * 4)
+            {
+                return false;
+            }
+
+            int alignedBytes = (int)(actualRead & ~(nuint)1u);
+            ReadOnlySpan<char> envChars = MemoryMarshal.Cast<byte, char>(
+                new ReadOnlySpan<byte>(buffer, alignedBytes));
+            return TryFindDotNetEtwTamperInEnvironmentBlock(envChars, out matchedEntry);
+        }
+        finally
+        {
+            NativeMemory.Free(buffer);
+        }
+    }
+
     private static unsafe void VerifyEtwNativeStructSizes()
     {
         if (sizeof(EtwNative.WnodeHeader) != 48)
@@ -2264,6 +2543,16 @@ public sealed partial class KernelTelemetryCollector
             if (sizeof(EtwNative.EventTraceLogfileW) != 448)
             {
                 throw new InvalidOperationException($"EventTraceLogfileW size mismatch: {sizeof(EtwNative.EventTraceLogfileW)} != 448.");
+            }
+
+            if (sizeof(EtwNative.ProcessBasicInformation) != 48)
+            {
+                throw new InvalidOperationException($"ProcessBasicInformation size mismatch: {sizeof(EtwNative.ProcessBasicInformation)} != 48.");
+            }
+
+            if (sizeof(EtwNative.MemoryBasicInformation) != 48)
+            {
+                throw new InvalidOperationException($"MemoryBasicInformation size mismatch: {sizeof(EtwNative.MemoryBasicInformation)} != 48.");
             }
         }
     }
@@ -2684,6 +2973,32 @@ internal static unsafe partial class EtwNative
         public nint Context;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct ProcessBasicInformation
+    {
+        public nint ExitStatus;
+        public nint PebBaseAddress;
+        public nuint AffinityMask;
+        public nint BasePriority;
+        public nuint UniqueProcessId;
+        public nuint InheritedFromUniqueProcessId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct MemoryBasicInformation
+    {
+        public nint BaseAddress;
+        public nint AllocationBase;
+        public uint AllocationProtect;
+        public ushort PartitionId;
+        public ushort ReservedPadding;
+        public nuint RegionSize;
+        public uint State;
+        public uint Protect;
+        public uint Type;
+        public uint TrailingPadding;
+    }
+
     [LibraryImport("advapi32.dll", EntryPoint = "StartTraceW", StringMarshalling = StringMarshalling.Utf16)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial uint StartTraceW(
@@ -2735,4 +3050,22 @@ internal static unsafe partial class EtwNative
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static partial bool SetThreadPriority(nint threadHandle, int priority);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "ReadProcessMemory", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool ReadProcessMemory(
+        SafeKernelHandle processHandle,
+        nint baseAddress,
+        void* buffer,
+        nuint size,
+        out nuint numberOfBytesRead);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "VirtualQueryEx", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial nuint VirtualQueryEx(
+        SafeKernelHandle processHandle,
+        nint address,
+        out MemoryBasicInformation buffer,
+        nuint length);
 }

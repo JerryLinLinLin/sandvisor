@@ -37,6 +37,17 @@ static inline uint32_t SvAtomicExchangeU32(_Inout_ volatile uint32_t* ptr, _In_ 
   return (uint32_t)_InterlockedExchange((volatile LONG*)ptr, (LONG)value);
 }
 
+static inline uint8_t SvAtomicCompareExchangeU8(_Inout_ volatile uint8_t* ptr, _In_ uint8_t desired,
+                                                _In_ uint8_t expected) {
+  return (uint8_t)_InterlockedCompareExchange8((volatile char*)ptr, (char)desired, (char)expected);
+}
+
+static inline uint16_t SvAtomicCompareExchangeU16(_Inout_ volatile uint16_t* ptr,
+                                                  _In_ uint16_t desired, _In_ uint16_t expected) {
+  return (uint16_t)_InterlockedCompareExchange16((volatile short*)ptr, (short)desired,
+                                                 (short)expected);
+}
+
 static inline uint32_t SvAtomicCompareExchangeU32(_Inout_ volatile uint32_t* ptr,
                                                   _In_ uint32_t desired, _In_ uint32_t expected) {
   return (uint32_t)_InterlockedCompareExchange((volatile LONG*)ptr, (LONG)desired, (LONG)expected);
@@ -90,6 +101,15 @@ static inline uint64_t SvAtomicCompareExchangeU64(_Inout_ volatile uint64_t* ptr
   return (uint64_t)_InterlockedCompareExchange64((volatile LONG64*)ptr, (LONG64)desired,
                                                  (LONG64)expected);
 }
+
+#if defined(_M_AMD64)
+static inline bool SvAtomicCompareExchange128(_Inout_ volatile int64_t* ptr_16b_aligned,
+                                              _In_ int64_t desired_high, _In_ int64_t desired_low,
+                                              _Inout_updates_(2) int64_t expected_low_high[2]) {
+  return _InterlockedCompareExchange128((volatile LONG64*)ptr_16b_aligned, desired_high,
+                                        desired_low, (LONG64*)expected_low_high) != 0;
+}
+#endif
 
 static inline uint64_t SvAtomicIncrementU64(_Inout_ volatile uint64_t* ptr) {
   return (uint64_t)InterlockedIncrement64((volatile LONG64*)ptr);

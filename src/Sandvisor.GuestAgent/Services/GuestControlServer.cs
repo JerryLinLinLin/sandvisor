@@ -3061,12 +3061,14 @@ public sealed class GuestControlServer : IAsyncDisposable
                         int grant = Math.Max(0, ack.GrantedCredits);
                         if (grant > 0)
                         {
+                            int updatedCredits;
                             while (true)
                             {
                                 int current = Volatile.Read(ref availableCredits);
                                 int next = Math.Min(TelemetryStreamProtocol.DefaultMaxCredits, current + grant);
                                 if (Interlocked.CompareExchange(ref availableCredits, next, current) == current)
                                 {
+                                    updatedCredits = next;
                                     break;
                                 }
                             }
@@ -3080,6 +3082,11 @@ public sealed class GuestControlServer : IAsyncDisposable
                             }
                             catch (ObjectDisposedException)
                             {
+                            }
+
+                            if (updatedCredits > TelemetryStreamProtocol.ReservedCriticalCredits)
+                            {
+                                _telemetryCollector.SignalStreamWakeup();
                             }
                         }
                     }
@@ -3138,18 +3145,9 @@ public sealed class GuestControlServer : IAsyncDisposable
                 // Always preserve ReservedCriticalCredits (1) exclusively for SecuritySignals / Process / DyingGasp frames.
                 bool criticalOnly = credits <= TelemetryStreamProtocol.ReservedCriticalCredits;
 
-                if (!criticalOnly)
-                {
-                    await _telemetryCollector
-                        .WaitForStreamDataAsync(flushInterval, streamCts.Token)
-                        .ConfigureAwait(false);
-                }
-                else if (!_telemetryCollector.HasUrgentStreamEvents)
-                {
-                    await _telemetryCollector
-                        .WaitForStreamDataAsync(flushInterval, streamCts.Token)
-                        .ConfigureAwait(false);
-                }
+                await _telemetryCollector
+                    .WaitForStreamDataAsync(flushInterval, criticalOnly, streamCts.Token)
+                    .ConfigureAwait(false);
 
                 int[]? activeJobPids = null;
                 lock (_processLock)
@@ -3173,6 +3171,8 @@ public sealed class GuestControlServer : IAsyncDisposable
                 }
 
                 criticalOnly = credits <= TelemetryStreamProtocol.ReservedCriticalCredits;
+
+                bool sentAnyFrame = false;
 
                 if (_telemetryCollector.TryBuildStreamBatch(
                     sentEventSeq,
@@ -3204,8 +3204,33 @@ public sealed class GuestControlServer : IAsyncDisposable
                     sentSignalSeq = nextSignalSeq;
                     sentProcessRev = nextProcRev;
                     lastWriteTimestamp = Stopwatch.GetTimestamp();
+                    sentAnyFrame = true;
                 }
-                else if (Stopwatch.GetElapsedTime(lastWriteTimestamp) >= heartbeatInterval)
+
+                // Stream chunked out-of-process memory capture artifacts (<= 256 KiB per frame,
+                // interleaved max 4 chunks/turn so batches and critical signals are never starved).
+                if (!criticalOnly)
+                {
+                    for (int chunkTurn = 0; chunkTurn < 4; chunkTurn++)
+                    {
+                        if (!_telemetryCollector.TryDequeueMemoryArtifactChunk(out TelemetryMemoryArtifactChunk? artifactChunk)
+                            || artifactChunk is null)
+                        {
+                            break;
+                        }
+
+                        await TelemetryStreamProtocol.WriteFrameAsync(
+                            stream,
+                            new TelemetryStreamFrame(
+                                TelemetryStreamFrameKind.MemoryArtifactChunk,
+                                MemoryArtifactChunk: artifactChunk),
+                            streamCts.Token).ConfigureAwait(false);
+                        lastWriteTimestamp = Stopwatch.GetTimestamp();
+                        sentAnyFrame = true;
+                    }
+                }
+
+                if (!sentAnyFrame && Stopwatch.GetElapsedTime(lastWriteTimestamp) >= heartbeatInterval)
                 {
                     await TelemetryStreamProtocol.WriteFrameAsync(
                         stream,
@@ -5788,7 +5813,7 @@ public sealed partial class KernelTelemetryCollector
 
         if (pending >= StreamFlushBatchSizeThreshold)
         {
-            SignalStreamWakeup();
+            SignalBulkStreamWakeup();
         }
     }
 }

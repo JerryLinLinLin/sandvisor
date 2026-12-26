@@ -12,6 +12,8 @@
 #include "sv_ntapi.h"
 #include "sv_reentrancy.h"
 #include "sv_ring.h"
+#include "sv_syscall_ic.h"
+#include "sv_tlv_encoder.h"
 #include "sv_trampoline.h"
 
 static volatile uint32_t g_hook_initialized = 0u;
@@ -61,15 +63,23 @@ __declspec(dllexport) NTSTATUS NTAPI SvHookInit(_Inout_ SvBootstrapBlock* block)
 
   uint32_t installed_count = 0u;
   status = SvHooksInstallAll(&installed_count);
+  if (NT_SUCCESS(status)) {
+    (void)SvSyscallIcInit();
+  }
   SvRingSetInitResult(status, installed_count);
   block->out_status = (int32_t)status;
 
   if (NT_SUCCESS(status)) {
-    const uint64_t arch_and_hooks =
-        ((uint64_t)(sizeof(void*) == 8u ? 64u : 32u) << 32) | (uint64_t)installed_count;
-    (void)SvRingPublishEvent(kSvApiHookInitialized, kSvApiCatLifecycle, (uint16_t)kSvEventFlagNone,
-                             (int32_t)STATUS_SUCCESS, (uint32_t)kSvCallerTrustSystemUi, 0u,
-                             arch_and_hooks, "Sandvisor.Hook", 14u, NULL, 0u, NULL, 0u);
+    const uint32_t arch = (sizeof(void*) == 8u) ? 64u : 32u;
+    const uint64_t arch_and_hooks = ((uint64_t)arch << 32) | (uint64_t)installed_count;
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddU32(&tlv, 0u, arch);
+    (void)SvTlvAddU32(&tlv, 1u, installed_count);
+    (void)SvTlvAddUtf8(&tlv, 2u, "Sandvisor.Hook", 14u);
+    (void)SvRingPublishApiEventTlv(kSvApiHookInitialized, kSvApiCatLifecycle, tlv.flags,
+                                   (int32_t)STATUS_SUCCESS, (uint32_t)kSvCallerTrustSystemUi, 0u,
+                                   arch_and_hooks, tlv.buf, tlv.len, NULL, 0u);
   }
 
   return status;

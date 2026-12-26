@@ -54,6 +54,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         public bool CanExtract;
         public TelemetrySource Source;
         public bool IsFromDiskScan;
+        public bool IsHostVerified;
     }
 
     internal const long DefaultMaxStorageBytes = 1024L * 1024L * 1024L;
@@ -864,6 +865,76 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         }
     }
 
+    public void InsertHostMemoryCaptureEvent(
+        TelemetryFileEvent ev,
+        long maxStorageBytes = DefaultMaxStorageBytes)
+    {
+        ArgumentNullException.ThrowIfNull(ev);
+
+        long estimatedBytes = 0;
+        lock (_syncLock)
+        {
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
+
+            using (SqliteTransaction tx = _connection.BeginTransaction())
+            {
+                long globalSeq = Interlocked.Increment(ref _globalSequence);
+                string action = TruncateNonNull(ev.Action, MaxCreationMethodChars);
+                string path = TruncateNonNull(ev.Path, MaxPathChars);
+                string? procName = TruncateNullable(ev.ProcessName, MaxImageNameChars);
+                string? sha256 = TruncateNullable(ev.Sha256, MaxCreationMethodChars);
+
+                SqliteCommand cmd = _insertFileEventCmd!;
+                cmd.Transaction = tx;
+                try
+                {
+                    cmd.Parameters[0].Value = globalSeq;
+                    cmd.Parameters[1].Value = FormatUtc(ev.TimestampUtc);
+                    cmd.Parameters[2].Value = action;
+                    cmd.Parameters[3].Value = path;
+                    cmd.Parameters[4].Value = ToDbValue(procName);
+                    cmd.Parameters[5].Value = ev.ProcessId;
+                    cmd.Parameters[6].Value = ev.SizeBytes;
+                    cmd.Parameters[7].Value = ToDbValue(sha256);
+                    cmd.Parameters[8].Value = ev.CanExtract ? 1 : 0;
+                    cmd.Parameters[9].Value = (int)ev.Source;
+                    cmd.ExecuteNonQuery();
+                }
+                finally
+                {
+                    cmd.Transaction = null;
+                }
+
+                Dictionary<string, CoalescedArtifactMutation>? artifactMutations = null;
+                CoalesceLiveArtifactMutation(
+                    ref artifactMutations,
+                    action,
+                    path,
+                    ev.TimestampUtc,
+                    ev.SizeBytes,
+                    sha256,
+                    procName,
+                    ev.ProcessId,
+                    ev.CanExtract,
+                    ev.Source,
+                    globalSeq,
+                    isHostVerified: true);
+                if (artifactMutations is { Count: > 0 })
+                {
+                    FlushCoalescedArtifactMutationsLocked(tx, artifactMutations);
+                }
+
+                UpsertMetaLocked(tx, MetaKeyGlobalSequence, globalSeq.ToString(CultureInfo.InvariantCulture));
+                tx.Commit();
+                estimatedBytes = 128L + action.Length + path.Length + (procName?.Length ?? 0) + (sha256?.Length ?? 0);
+            }
+
+            _insertsSinceQuotaCheck++;
+            _bytesSinceQuotaCheck += estimatedBytes;
+            EnforceRollingQuotaIfDueLocked(maxStorageBytes);
+        }
+    }
+
     public void MergeGuestBatch(
         string? sandboxName,
         GuestTelemetryBatch batch,
@@ -1121,7 +1192,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             using (SqliteCommand deleteCmd = _connection.CreateCommand())
             {
                 deleteCmd.Transaction = tx;
-                deleteCmd.CommandText = "DELETE FROM artifacts WHERE is_from_disk_scan = 1 AND source = 2;";
+                deleteCmd.CommandText = "DELETE FROM artifacts WHERE is_from_disk_scan = 1 AND source = 2 AND is_host_verified = 0;";
                 deleteCmd.ExecuteNonQuery();
             }
 
@@ -1323,7 +1394,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                     process_id INTEGER NOT NULL,
                     can_extract INTEGER NOT NULL,
                     source INTEGER NOT NULL,
-                    is_from_disk_scan INTEGER NOT NULL
+                    is_from_disk_scan INTEGER NOT NULL,
+                    is_host_verified INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_artifacts_can_extract ON artifacts(can_extract);
                 CREATE INDEX IF NOT EXISTS idx_artifacts_is_from_disk_scan ON artifacts(is_from_disk_scan);
@@ -1443,6 +1515,37 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         }
 
         UpgradeCopiedInFilesTableIfMissingSha256Locked();
+        UpgradeArtifactsTableIfMissingHostVerifiedLocked();
+    }
+
+    private void UpgradeArtifactsTableIfMissingHostVerifiedLocked()
+    {
+        bool hasHostVerified = false;
+        using (SqliteCommand cmd = _connection.CreateCommand())
+        {
+            cmd.CommandText = "PRAGMA table_info(artifacts);";
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                if (string.Equals(reader.GetString(1), "is_host_verified", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasHostVerified = true;
+                    break;
+                }
+            }
+        }
+
+        if (hasHostVerified)
+        {
+            return;
+        }
+
+        using SqliteTransaction tx = _connection.BeginTransaction();
+        using SqliteCommand alterCmd = _connection.CreateCommand();
+        alterCmd.Transaction = tx;
+        alterCmd.CommandText = "ALTER TABLE artifacts ADD COLUMN is_host_verified INTEGER NOT NULL DEFAULT 0;";
+        alterCmd.ExecuteNonQuery();
+        tx.Commit();
     }
 
     private void UpgradeCopiedInFilesTableIfMissingSha256Locked()
@@ -1966,7 +2069,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         _insertFileEventCmd.Prepare();
 
         _deleteArtifactCmd = _connection.CreateCommand();
-        _deleteArtifactCmd.CommandText = "DELETE FROM artifacts WHERE normalized_path = @path;";
+        _deleteArtifactCmd.CommandText = "DELETE FROM artifacts WHERE normalized_path = @path AND is_host_verified = 0;";
         _deleteArtifactCmd.Parameters.Add("@path", SqliteType.Text);
         _deleteArtifactCmd.Prepare();
 
@@ -1975,15 +2078,16 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             INSERT INTO artifacts (
                 normalized_path, file_name, initial_action, first_sequence, latest_sequence,
                 last_write_utc, size_bytes, sha256, process_name, process_id, can_extract,
-                source, is_from_disk_scan)
+                source, is_from_disk_scan, is_host_verified)
             VALUES (
                 @path, @fileName, @initialAction, @firstSeq, @latestSeq,
                 @lastWrite, @sizeBytes, @sha256, @procName, @pid, @canExtract,
-                @source, @isFromDiskScan)
+                @source, @isFromDiskScan, @isHostVerified)
             ON CONFLICT(normalized_path) DO UPDATE SET
+                initial_action = CASE WHEN excluded.is_host_verified = 1 THEN excluded.initial_action ELSE artifacts.initial_action END,
                 latest_sequence = CASE WHEN excluded.latest_sequence > artifacts.latest_sequence THEN excluded.latest_sequence ELSE artifacts.latest_sequence END,
                 last_write_utc = CASE WHEN excluded.last_write_utc >= artifacts.last_write_utc THEN excluded.last_write_utc ELSE artifacts.last_write_utc END,
-                size_bytes = CASE WHEN excluded.size_bytes > 0 THEN excluded.size_bytes ELSE artifacts.size_bytes END,
+                size_bytes = CASE WHEN excluded.is_host_verified = 1 OR excluded.size_bytes > 0 THEN excluded.size_bytes ELSE artifacts.size_bytes END,
                 sha256 = CASE
                     WHEN excluded.sha256 IS NOT NULL AND length(trim(excluded.sha256)) > 0 THEN excluded.sha256
                     WHEN @clearShaOnWrite = 1 THEN NULL
@@ -2003,7 +2107,9 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 END,
                 can_extract = CASE WHEN artifacts.can_extract <> 0 OR excluded.can_extract <> 0 THEN 1 ELSE 0 END,
                 source = excluded.source,
-                is_from_disk_scan = CASE WHEN artifacts.is_from_disk_scan <> 0 OR excluded.is_from_disk_scan <> 0 THEN 1 ELSE 0 END;
+                is_from_disk_scan = CASE WHEN artifacts.is_from_disk_scan <> 0 OR excluded.is_from_disk_scan <> 0 THEN 1 ELSE 0 END,
+                is_host_verified = CASE WHEN artifacts.is_host_verified <> 0 OR excluded.is_host_verified <> 0 THEN 1 ELSE 0 END
+            WHERE artifacts.is_host_verified = 0 OR excluded.is_host_verified = 1;
             """;
         _upsertLiveArtifactCmd.Parameters.Add("@path", SqliteType.Text);
         _upsertLiveArtifactCmd.Parameters.Add("@fileName", SqliteType.Text);
@@ -2020,6 +2126,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         _upsertLiveArtifactCmd.Parameters.Add("@isFromDiskScan", SqliteType.Integer);
         _upsertLiveArtifactCmd.Parameters.Add("@clearShaOnWrite", SqliteType.Integer);
         _upsertLiveArtifactCmd.Parameters.Add("@incomingGenericDiskDiff", SqliteType.Integer);
+        _upsertLiveArtifactCmd.Parameters.Add("@isHostVerified", SqliteType.Integer);
         _upsertLiveArtifactCmd.Prepare();
 
         _insertRegistryEventCmd = _connection.CreateCommand();
@@ -2559,7 +2666,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                     ev.ProcessId,
                     ev.CanExtract,
                     clampedSource,
-                    globalSeq);
+                    globalSeq,
+                    isHostVerified: false);
 
                 inserted++;
                 estimatedBatchBytes += 128L + action.Length + path.Length + (procName?.Length ?? 0) + (sha256?.Length ?? 0);
@@ -2589,7 +2697,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         int processId,
         bool canExtract,
         TelemetrySource source,
-        long sequence)
+        long sequence,
+        bool isHostVerified)
     {
         if (!TryNormalizeConcreteDrivePath(rawPath, out string normalizedPath))
         {
@@ -2604,6 +2713,10 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             {
                 delEntry = new CoalescedArtifactMutation();
                 mutations[normalizedPath] = delEntry;
+            }
+            else if (delEntry.IsHostVerified && !isHostVerified)
+            {
+                return;
             }
 
             delEntry.IsDeleted = true;
@@ -2660,8 +2773,14 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 CanExtract = canExtract,
                 Source = source,
                 IsFromDiskScan = source == TelemetrySource.DiskDiff,
+                IsHostVerified = isHostVerified,
             };
             mutations[normalizedPath] = entry;
+            return;
+        }
+
+        if (entry.IsHostVerified && !isHostVerified)
+        {
             return;
         }
 
@@ -2703,6 +2822,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         entry.CanExtract |= canExtract;
         entry.Source = source;
         entry.IsFromDiskScan |= source == TelemetrySource.DiskDiff;
+        entry.IsHostVerified |= isHostVerified;
     }
 
     private void FlushCoalescedArtifactMutationsLocked(
@@ -2749,6 +2869,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 upsertCmd.Parameters[12].Value = m.IsFromDiskScan ? 1 : 0;
                 upsertCmd.Parameters[13].Value = m.ClearShaOnWrite ? 1 : 0;
                 upsertCmd.Parameters[14].Value = m.IncomingGenericDiskDiff ? 1 : 0;
+                upsertCmd.Parameters[15].Value = m.IsHostVerified ? 1 : 0;
                 upsertCmd.ExecuteNonQuery();
             }
         }
@@ -3345,7 +3466,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 can_extract = @canExtract,
                 source = @source,
                 is_from_disk_scan = @isFromDiskScan
-            WHERE normalized_path = @path;
+            WHERE normalized_path = @path AND is_host_verified = 0;
             """;
 
         cmd.Parameters.AddWithValue("@path", normalizedPath);

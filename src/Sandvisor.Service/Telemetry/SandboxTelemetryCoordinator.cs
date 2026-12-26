@@ -68,8 +68,68 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         string Sha256,
         DateTimeOffset TimestampUtc);
 
+    internal sealed record MemoryArtifactIngestResult(
+        string HostFilePath,
+        string Sha256Hex,
+        long WrittenBytes,
+        bool IsPe,
+        bool Is64Bit,
+        bool IsDotNet,
+        bool WasUnmapped,
+        int SectionCount);
+
+    private sealed class InFlightMemoryArtifact : IDisposable
+    {
+        public required string ArtifactId;
+        public required int ProcessId;
+        public required ulong ProcessStartKey;
+        public required string? ProcessName;
+        public required ulong BaseAddress;
+        public required uint Reason;
+        public required string ExpectedSha256Hex;
+        public required int TotalLength;
+        public required MemoryStream Stream;
+        public required DateTimeOffset TimestampUtc;
+        public required long LastActivityTimestamp;
+
+        public void Dispose() => Stream.Dispose();
+    }
+
+    private sealed class SandboxMemoryArtifactState
+    {
+        public Lock SyncRoot { get; } = new();
+        public Dictionary<string, InFlightMemoryArtifact> InFlight { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> CompletedSha256 { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public int CompletedCount;
+        public long CompletedBytes;
+        public int AttemptCount;
+        public long IngestedChunkBytes;
+
+        public void ClearInFlight()
+        {
+            lock (SyncRoot)
+            {
+                foreach (InFlightMemoryArtifact entry in InFlight.Values)
+                {
+                    entry.Dispose();
+                }
+
+                InFlight.Clear();
+            }
+        }
+    }
+
     private const string ArtifactsDirectoryName = "artifacts";
     private const string DumpsDirectoryName = "dumps";
+    private const string MemoryCapturesDirectoryName = "memcaptures";
+    private const int MaxHostMemoryArtifactBytes = TelemetryStreamProtocol.MaxMemoryArtifactTotalBytes;
+    private const int MaxHostMemoryArtifactsPerSandbox = 64;
+    private const long MaxHostMemoryArtifactTotalBytesPerSandbox = 128L * 1024 * 1024;
+    private const long MaxHostMemoryArtifactIngestedBytesPerSandbox = 256L * 1024 * 1024;
+    private const int MaxHostMemoryArtifactAttemptsPerSandbox = 128;
+    private const int MaxInFlightMemoryArtifactsPerSandbox = 4;
+    private const int MinNonFinalMemoryArtifactChunkBytes = 4096;
+    private const int InitialMemoryArtifactStreamCapacityBytes = 64 * 1024;
     private const int MinStorageMb = 64;
     private const int MaxStorageMb = 16384;
     private const int CopyBufferSizeBytes = 65536;
@@ -83,6 +143,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
     private const long MinHostFreeDiskReserveBytes = 1024L * 1024 * 1024;
 
     private static readonly TimeSpan s_memoryDumpTransferTimeout = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan s_inFlightMemoryArtifactTtl = TimeSpan.FromSeconds(30);
 
     private static readonly TimeSpan s_defaultIdleDatabaseTimeout = TimeSpan.FromSeconds(90);
     private static readonly UTF8Encoding s_utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
@@ -103,6 +164,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
     private readonly ConcurrentDictionary<string, SessionPollCursor> _pollCursors =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _activeStreamSandboxIds =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, SandboxMemoryArtifactState> _memoryArtifactStates =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly Lock _idleTimerLock = new();
     private readonly Timer _idleEvictionTimer;
@@ -233,6 +296,9 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
                 _pollGates.TryRemove(trimmedId, out _);
                 _pollCursors.TryRemove(trimmedId, out _);
+                ClearMemoryArtifactState(trimmedId);
+
+                TryDeleteSandboxMemoryCapturesDirectory(trimmedId);
                 return;
             }
         }
@@ -249,6 +315,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         while (true)
         {
             SandboxDbSlot? slot;
+            bool missingDbWithoutSlot = false;
             lock (_dbMapLock)
             {
                 if (Volatile.Read(ref _disposed) != 0)
@@ -261,17 +328,25 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     string dbPath = SandboxTelemetryDatabase.GetDatabasePath(_configStore.DataRootPath, trimmedId);
                     if (!File.Exists(dbPath))
                     {
-                        _pollGates.TryRemove(trimmedId, out _);
-                        _pollCursors.TryRemove(trimmedId, out _);
-                        return;
+                        missingDbWithoutSlot = true;
                     }
-
-                    slot = new SandboxDbSlot();
-                    _dbSlots[trimmedId] = slot;
+                    else
+                    {
+                        slot = new SandboxDbSlot();
+                        _dbSlots[trimmedId] = slot;
+                    }
                 }
             }
 
-            lock (slot.SyncRoot)
+            if (missingDbWithoutSlot)
+            {
+                _pollGates.TryRemove(trimmedId, out _);
+                _pollCursors.TryRemove(trimmedId, out _);
+                ClearMemoryArtifactState(trimmedId);
+                return;
+            }
+
+            lock (slot!.SyncRoot)
             {
                 if (slot.IsRetired)
                 {
@@ -295,6 +370,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                         Monitor.PulseAll(slot.SyncRoot);
                         _pollGates.TryRemove(trimmedId, out _);
                         _pollCursors.TryRemove(trimmedId, out _);
+                        ClearMemoryArtifactState(trimmedId);
                         return;
                     }
 
@@ -328,6 +404,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 Monitor.PulseAll(slot.SyncRoot);
                 _pollGates.TryRemove(trimmedId, out _);
                 _pollCursors.TryRemove(trimmedId, out _);
+                ClearMemoryArtifactState(trimmedId);
+
                 return;
             }
         }
@@ -697,6 +775,18 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     continue;
                 }
 
+                if (frame.Kind == TelemetryStreamFrameKind.MemoryArtifactChunk
+                    && frame.MemoryArtifactChunk is not null)
+                {
+                    _ = IngestMemoryArtifactChunkInternal(
+                        trimmedId,
+                        effectiveName,
+                        frame.MemoryArtifactChunk,
+                        effectiveOwnerSid,
+                        preOpenGuard: IsStreamStillActive);
+                    continue;
+                }
+
                 if ((frame.Kind == TelemetryStreamFrameKind.Batch || frame.Kind == TelemetryStreamFrameKind.DyingGasp)
                     && frame.Batch is not null)
                 {
@@ -780,6 +870,10 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         finally
         {
             _activeStreamSandboxIds.TryRemove(trimmedId, out _);
+            if (_memoryArtifactStates.TryGetValue(trimmedId, out SandboxMemoryArtifactState? artifactState))
+            {
+                artifactState.ClearInFlight();
+            }
         }
     }
 
@@ -1028,6 +1122,440 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         {
             return false;
         }
+    }
+
+    internal MemoryArtifactIngestResult? IngestMemoryArtifactChunk(
+        string sandboxId,
+        string sandboxName,
+        TelemetryMemoryArtifactChunk chunk,
+        string? ownerSid = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sandboxId);
+        ArgumentNullException.ThrowIfNull(chunk);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        string trimmedId = sandboxId.Trim();
+        string effectiveName = string.IsNullOrWhiteSpace(sandboxName) ? trimmedId : sandboxName.Trim();
+        return IngestMemoryArtifactChunkInternal(trimmedId, effectiveName, chunk, ownerSid, preOpenGuard: null);
+    }
+
+    internal string GetSandboxMemoryCapturesDirectoryPath(string sandboxId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sandboxId);
+        return Path.Combine(
+            Path.GetFullPath(_configStore.DataRootPath),
+            "telemetry",
+            MemoryCapturesDirectoryName,
+            SandboxTelemetryDatabase.SanitizeId(sandboxId));
+    }
+
+    private MemoryArtifactIngestResult? IngestMemoryArtifactChunkInternal(
+        string sandboxId,
+        string sandboxName,
+        TelemetryMemoryArtifactChunk chunk,
+        string? ownerSid,
+        Func<bool>? preOpenGuard)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return null;
+        }
+
+        if (chunk.TotalLength <= 0
+            || chunk.TotalLength > MaxHostMemoryArtifactBytes
+            || chunk.ChunkOffset < 0
+            || chunk.ChunkBytes is null
+            || chunk.ChunkBytes.Length <= 0
+            || chunk.ChunkBytes.Length > TelemetryStreamProtocol.MaxMemoryArtifactChunkBytes
+            || (long)chunk.ChunkOffset + chunk.ChunkBytes.Length > chunk.TotalLength
+            || !IsValidSha256Hex(chunk.Sha256Hex))
+        {
+            return null;
+        }
+
+        bool isFinalChunk = (long)chunk.ChunkOffset + chunk.ChunkBytes.Length == chunk.TotalLength;
+        if (!isFinalChunk && chunk.ChunkBytes.Length < MinNonFinalMemoryArtifactChunkBytes)
+        {
+            return null;
+        }
+
+        string safeArtifactId = SanitizeHexOrAlnumId(chunk.ArtifactId);
+        if (safeArtifactId.Length == 0)
+        {
+            return null;
+        }
+
+        SandboxMemoryArtifactState state = _memoryArtifactStates.GetOrAdd(
+            sandboxId,
+            static _ => new SandboxMemoryArtifactState());
+
+        long nowTimestamp = Stopwatch.GetTimestamp();
+        InFlightMemoryArtifact? completed = null;
+        lock (state.SyncRoot)
+        {
+            PurgeExpiredInFlightLocked(state, nowTimestamp);
+
+            if (state.CompletedSha256.Contains(chunk.Sha256Hex))
+            {
+                if (state.InFlight.Remove(safeArtifactId, out InFlightMemoryArtifact? duplicateEntry))
+                {
+                    duplicateEntry.Dispose();
+                }
+
+                return null;
+            }
+
+            if (state.CompletedCount >= MaxHostMemoryArtifactsPerSandbox
+                || state.CompletedBytes + chunk.TotalLength > MaxHostMemoryArtifactTotalBytesPerSandbox
+                || state.IngestedChunkBytes + chunk.ChunkBytes.Length > MaxHostMemoryArtifactIngestedBytesPerSandbox)
+            {
+                if (state.InFlight.Remove(safeArtifactId, out InFlightMemoryArtifact? overQuotaEntry))
+                {
+                    overQuotaEntry.Dispose();
+                }
+
+                return null;
+            }
+
+            if (!state.InFlight.TryGetValue(safeArtifactId, out InFlightMemoryArtifact? entry))
+            {
+                if (chunk.ChunkOffset != 0)
+                {
+                    return null;
+                }
+
+                if (state.AttemptCount >= MaxHostMemoryArtifactAttemptsPerSandbox
+                    || state.InFlight.Count >= MaxInFlightMemoryArtifactsPerSandbox)
+                {
+                    return null;
+                }
+
+                state.AttemptCount++;
+                entry = new InFlightMemoryArtifact
+                {
+                    ArtifactId = safeArtifactId,
+                    ProcessId = chunk.ProcessId,
+                    ProcessStartKey = chunk.ProcessStartKey,
+                    ProcessName = chunk.ProcessName,
+                    BaseAddress = chunk.BaseAddress,
+                    Reason = chunk.Reason,
+                    ExpectedSha256Hex = chunk.Sha256Hex,
+                    TotalLength = chunk.TotalLength,
+                    Stream = new MemoryStream(Math.Min(chunk.TotalLength, InitialMemoryArtifactStreamCapacityBytes)),
+                    TimestampUtc = chunk.TimestampUtc ?? DateTimeOffset.UtcNow,
+                    LastActivityTimestamp = nowTimestamp,
+                };
+                state.InFlight[safeArtifactId] = entry;
+            }
+            else
+            {
+                if (entry.TotalLength != chunk.TotalLength
+                    || !string.Equals(entry.ExpectedSha256Hex, chunk.Sha256Hex, StringComparison.OrdinalIgnoreCase)
+                    || chunk.ChunkOffset != entry.Stream.Length
+                    || entry.Stream.Length + chunk.ChunkBytes.Length > entry.TotalLength)
+                {
+                    _ = state.InFlight.Remove(safeArtifactId);
+                    entry.Dispose();
+                    return null;
+                }
+            }
+
+            entry.Stream.Write(chunk.ChunkBytes, 0, chunk.ChunkBytes.Length);
+            state.IngestedChunkBytes += chunk.ChunkBytes.Length;
+            entry.LastActivityTimestamp = nowTimestamp;
+
+            if (entry.Stream.Length == entry.TotalLength)
+            {
+                _ = state.InFlight.Remove(safeArtifactId);
+                completed = entry;
+            }
+        }
+
+        if (completed is null)
+        {
+            return null;
+        }
+
+        byte[] rawBytes;
+        using (completed)
+        {
+            rawBytes = completed.Stream.ToArray();
+        }
+
+        string actualRawSha256 = Convert.ToHexStringLower(SHA256.HashData(rawBytes));
+        if (!string.Equals(actualRawSha256, completed.ExpectedSha256Hex, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        PeUnmapResult unmapped = PeMemoryUnmapper.TryUnmap(rawBytes);
+        byte[] finalBytes = unmapped.Bytes;
+        string finalSha256 = unmapped.WasUnmapped
+            ? Convert.ToHexStringLower(SHA256.HashData(finalBytes))
+            : actualRawSha256;
+
+        if ((preOpenGuard is not null && !preOpenGuard()) || !HasSufficientTelemetryDiskSpace())
+        {
+            return null;
+        }
+
+        lock (state.SyncRoot)
+        {
+            if (state.CompletedCount >= MaxHostMemoryArtifactsPerSandbox
+                || state.CompletedBytes + finalBytes.Length > MaxHostMemoryArtifactTotalBytesPerSandbox
+                || !state.CompletedSha256.Add(actualRawSha256))
+            {
+                return null;
+            }
+
+            state.CompletedCount++;
+            state.CompletedBytes += finalBytes.Length;
+        }
+
+        string captureDir = GetSandboxMemoryCapturesDirectoryPath(sandboxId);
+        string? hostFilePath = TryWriteHostMemoryCaptureFile(
+            captureDir,
+            completed.ProcessId,
+            completed.Reason,
+            completed.BaseAddress,
+            completed.ArtifactId,
+            finalSha256,
+            unmapped.IsPe,
+            finalBytes);
+        if (string.IsNullOrWhiteSpace(hostFilePath))
+        {
+            RollbackCompletedMemoryArtifactQuota(state, actualRawSha256, finalBytes.Length);
+            return null;
+        }
+
+        var fileEvent = new TelemetryFileEvent(
+            Sequence: 0,
+            TimestampUtc: completed.TimestampUtc,
+            Action: "MemoryCapture",
+            Path: hostFilePath,
+            ProcessName: completed.ProcessName,
+            ProcessId: completed.ProcessId,
+            SizeBytes: finalBytes.Length,
+            Sha256: finalSha256,
+            CanExtract: true,
+            Source: TelemetrySource.UserApiHook);
+
+        bool persisted = TryExecuteWithDatabase(
+            sandboxId,
+            sandboxName,
+            createIfMissing: true,
+            preOpenGuard: preOpenGuard,
+            db =>
+            {
+                db.InsertHostMemoryCaptureEvent(fileEvent, Volatile.Read(ref _maxStorageBytes));
+                return true;
+            },
+            out _,
+            ownerSid: ownerSid);
+        if (!persisted)
+        {
+            TryDeleteFileBestEffort(hostFilePath);
+            RollbackCompletedMemoryArtifactQuota(state, actualRawSha256, finalBytes.Length);
+            return null;
+        }
+
+        return new MemoryArtifactIngestResult(
+            HostFilePath: hostFilePath,
+            Sha256Hex: finalSha256,
+            WrittenBytes: finalBytes.Length,
+            IsPe: unmapped.IsPe,
+            Is64Bit: unmapped.Is64Bit,
+            IsDotNet: unmapped.IsDotNet,
+            WasUnmapped: unmapped.WasUnmapped,
+            SectionCount: unmapped.SectionCount);
+    }
+
+    private static void PurgeExpiredInFlightLocked(SandboxMemoryArtifactState state, long nowTimestamp)
+    {
+        if (state.InFlight.Count == 0)
+        {
+            return;
+        }
+
+        List<string>? expiredKeys = null;
+        foreach (KeyValuePair<string, InFlightMemoryArtifact> pair in state.InFlight)
+        {
+            if (Stopwatch.GetElapsedTime(pair.Value.LastActivityTimestamp, nowTimestamp) >= s_inFlightMemoryArtifactTtl)
+            {
+                expiredKeys ??= [];
+                expiredKeys.Add(pair.Key);
+            }
+        }
+
+        if (expiredKeys is null)
+        {
+            return;
+        }
+
+        for (int i = 0; i < expiredKeys.Count; i++)
+        {
+            if (state.InFlight.Remove(expiredKeys[i], out InFlightMemoryArtifact? expired))
+            {
+                expired.Dispose();
+            }
+        }
+    }
+
+    private static void RollbackCompletedMemoryArtifactQuota(
+        SandboxMemoryArtifactState state,
+        string rawSha256,
+        int finalBytesLength)
+    {
+        lock (state.SyncRoot)
+        {
+            _ = state.CompletedSha256.Remove(rawSha256);
+            state.CompletedCount = Math.Max(0, state.CompletedCount - 1);
+            state.CompletedBytes = Math.Max(0L, state.CompletedBytes - finalBytesLength);
+        }
+    }
+
+    private static void TryDeleteFileBestEffort(string filePath)
+    {
+        try
+        {
+            if (File.Exists(filePath))
+            {
+                File.Delete(filePath);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            // Best-effort cleanup of unpersisted host capture file.
+        }
+    }
+
+    private static string? TryWriteHostMemoryCaptureFile(
+        string captureDir,
+        int processId,
+        uint reason,
+        ulong baseAddress,
+        string safeArtifactId,
+        string finalSha256,
+        bool isPe,
+        byte[] content)
+    {
+        try
+        {
+            DirectoryInfo dirInfo = Directory.CreateDirectory(captureDir);
+            if ((dirInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                return null;
+            }
+
+            string reasonTag = FormatMemoryCaptureReasonTag(reason);
+            string shortId = safeArtifactId.Length > 12 ? safeArtifactId[..12] : safeArtifactId;
+            string shortSha = finalSha256.Length > 8 ? finalSha256[..8] : finalSha256;
+            string ext = isPe ? ".pe.bin" : ".bin";
+            string fileName = string.Create(
+                CultureInfo.InvariantCulture,
+                $"mem_pid{Math.Max(0, processId)}_{reasonTag}_0x{baseAddress:X}_{shortId}_{shortSha}{ext}");
+            string fullPath = Path.Combine(captureDir, fileName);
+            if (!ResourceIdValidator.IsPathWithinDirectory(fullPath, captureDir))
+            {
+                return null;
+            }
+
+            if (File.Exists(fullPath) && (File.GetAttributes(fullPath) & FileAttributes.ReparsePoint) != 0)
+            {
+                return null;
+            }
+
+            using (var fs = new FileStream(fullPath, FileMode.Create, FileAccess.Write, FileShare.Read))
+            {
+                fs.Write(content, 0, content.Length);
+            }
+
+            return fullPath;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return null;
+        }
+    }
+
+    private void ClearMemoryArtifactState(string sandboxId)
+    {
+        if (_memoryArtifactStates.TryRemove(sandboxId, out SandboxMemoryArtifactState? removedArtifactState))
+        {
+            removedArtifactState.ClearInFlight();
+        }
+    }
+
+    private void TryDeleteSandboxMemoryCapturesDirectory(string sandboxId)
+    {
+        try
+        {
+            string dir = GetSandboxMemoryCapturesDirectoryPath(sandboxId);
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Best-effort cleanup on sandbox deletion.
+        }
+    }
+
+    private static string FormatMemoryCaptureReasonTag(uint reason)
+    {
+        return reason switch
+        {
+            1u => "rw2rx",
+            2u => "remotepe",
+            3u => "hollowed",
+            4u => "hollowdiff",
+            5u => "ghosting",
+            6u => "dotnetpe",
+            7u => "amsi",
+            8u => "earlycascade",
+            _ => "memcap",
+        };
+    }
+
+    private static bool IsValidSha256Hex(string? value)
+    {
+        if (string.IsNullOrEmpty(value) || value.Length != 64)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < value.Length; i++)
+        {
+            if (!Uri.IsHexDigit(value[i]))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static string SanitizeHexOrAlnumId(string? rawId)
+    {
+        if (string.IsNullOrWhiteSpace(rawId))
+        {
+            return string.Empty;
+        }
+
+        int maxLen = Math.Min(rawId.Length, 64);
+        Span<char> buf = stackalloc char[maxLen];
+        int written = 0;
+        for (int i = 0; i < rawId.Length && written < maxLen; i++)
+        {
+            char c = rawId[i];
+            if (char.IsAsciiLetterOrDigit(c) || c is '-' or '_')
+            {
+                buf[written++] = c;
+            }
+        }
+
+        return written == 0 ? string.Empty : new string(buf[..written]);
     }
 
     internal void MergeGuestBatch(
@@ -1792,131 +2320,57 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             try
             {
                 long remainingBatchBytes = MaxArtifactBatchBytes;
-                if (isRunning)
+                string dataRootPath = Path.GetFullPath(_configStore.DataRootPath);
+                string telemetryDirPath = Path.Combine(dataRootPath, "telemetry");
+                string allMemoryCapturesRoot = Path.Combine(telemetryDirPath, MemoryCapturesDirectoryName);
+                string captureDir = GetSandboxMemoryCapturesDirectoryPath(trimmedId);
+
+                List<(int Index, string GuestPath)> guestOnlyPaths = [];
+
+                // Classify and handle host-staged memcaptures/ directly on the host (for BOTH running
+                // and stopped sandboxes) and NEVER forward any _dataRootPath / memcaptures path to
+                // the guest control client or offline VHDX volume mapper.
+                for (int i = 0; i < requestedGuestPaths.Count; i++)
                 {
-                    for (int i = 0; i < requestedGuestPaths.Count; i++)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    string candidatePath = requestedGuestPaths[i];
+
+                    if (ResourceIdValidator.IsPathWithinDirectory(candidatePath, captureDir))
                     {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        string guestPath = requestedGuestPaths[i];
                         if (stagedArtifacts.Count >= MaxArtifactExtractCount)
                         {
-                            RecordSkippedEntry($"{guestPath} (Exceeded artifact item limit)");
+                            RecordSkippedEntry($"{candidatePath} (Exceeded artifact item limit)");
                             continue;
                         }
 
                         if (remainingBatchBytes <= 0)
                         {
-                            RecordSkippedEntry($"{guestPath} (Exceeded artifact batch size limit)");
-                            continue;
-                        }
-
-                        string stagedFile = Path.Combine(stagingDir, $"item-{i:D4}.bin");
-
-                        try
-                        {
-                            long perFileLimit = Math.Min(MaxArtifactFileBytes, remainingBatchBytes);
-                            await _guestControlClient
-                                .ReadFileAsync(
-                                    runningSession!.RuntimeVmId,
-                                    guestPath,
-                                    stagedFile,
-                                    maxBytes: perFileLimit,
-                                    cancellationToken: cancellationToken)
-                                .ConfigureAwait(false);
-
-                            StagedArtifact artifact = await BuildStagedArtifactMetadataAsync(
-                                guestPath,
-                                stagedFile,
-                                DateTimeOffset.UtcNow,
-                                cancellationToken).ConfigureAwait(false);
-                            long chargedBytes = Math.Max(MinArtifactBudgetChargeBytes, artifact.SizeBytes);
-                            remainingBatchBytes = Math.Max(0L, remainingBatchBytes - chargedBytes);
-                            stagedArtifacts.Add(artifact);
-                        }
-                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                        {
-                            throw;
-                        }
-                        catch (Exception ex) when (ex is IOException
-                            or InvalidDataException
-                            or TimeoutException
-                            or InvalidOperationException
-                            or UnauthorizedAccessException
-                            or ArgumentException
-                            or NotSupportedException
-                            or PathTooLongException)
-                        {
-                            LogArtifactExtractionSkipped(_logger, trimmedId, guestPath, ex);
-                            RecordSkippedEntry($"{guestPath} ({ex.Message})");
-                        }
-                    }
-                }
-                else
-                {
-                    string activeVhdxPath = profile?.ActiveVhdxPath ?? string.Empty;
-                    if (string.IsNullOrWhiteSpace(activeVhdxPath)
-                        || !ResourceIdValidator.IsPathWithinDirectory(activeVhdxPath, _configStore.DataRootPath))
-                    {
-                        return new IpcResponse(
-                            requestId,
-                            Success: false,
-                            ErrorMessage: SandvisorLocalizer.Get("ServiceErr.NoExtractableArtifacts"));
-                    }
-
-                    using IOfflineVolumeMount mountedVolume = await _openOfflineVolumeAsync(activeVhdxPath, cancellationToken)
-                        .ConfigureAwait(false);
-
-                    string normalizedVolumeRoot = Path.GetFullPath(mountedVolume.VolumeRootPath);
-                    string fullVolumeRoot = Path.EndsInDirectorySeparator(normalizedVolumeRoot)
-                        ? normalizedVolumeRoot
-                        : normalizedVolumeRoot + Path.DirectorySeparatorChar;
-
-                    for (int i = 0; i < requestedGuestPaths.Count; i++)
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        string guestPath = requestedGuestPaths[i];
-                        if (stagedArtifacts.Count >= MaxArtifactExtractCount)
-                        {
-                            RecordSkippedEntry($"{guestPath} (Exceeded artifact item limit)");
+                            RecordSkippedEntry($"{candidatePath} (Exceeded artifact batch size limit)");
                             continue;
                         }
 
                         try
                         {
-                            string? resolvedSourcePath = TryMapGuestPathIntoVolume(fullVolumeRoot, guestPath);
-                            if (string.IsNullOrWhiteSpace(resolvedSourcePath))
+                            if (!TryValidateHostMemoryCaptureFile(
+                                telemetryDirPath,
+                                allMemoryCapturesRoot,
+                                captureDir,
+                                candidatePath,
+                                out string? verifiedHostPath,
+                                out string? rejectionReason))
                             {
-                                RecordSkippedEntry($"{guestPath} (Not found on offline disk)");
-                                continue;
-                            }
-
-                            string relativeTargetPath = resolvedSourcePath[fullVolumeRoot.Length..];
-                            if (VhdxOfflineDiffer.ContainsReparsePointInRelativePath(fullVolumeRoot, relativeTargetPath))
-                            {
-                                RecordSkippedEntry($"{guestPath} (Blocked reparse point)");
-                                continue;
-                            }
-
-                            if (!File.Exists(resolvedSourcePath))
-                            {
-                                RecordSkippedEntry($"{guestPath} (Not found on offline disk)");
-                                continue;
-                            }
-
-                            if (remainingBatchBytes <= 0)
-                            {
-                                RecordSkippedEntry($"{guestPath} (Exceeded artifact batch size limit)");
+                                RecordSkippedEntry($"{candidatePath} ({rejectionReason})");
                                 continue;
                             }
 
                             string stagedFile = Path.Combine(stagingDir, $"item-{i:D4}.bin");
-                            DateTime lastWriteUtc = File.GetLastWriteTimeUtc(resolvedSourcePath);
+                            DateTime lastWriteUtc = File.GetLastWriteTimeUtc(verifiedHostPath!);
                             long perFileLimit = Math.Min(MaxArtifactFileBytes, remainingBatchBytes);
-                            await CopyFileAsync(resolvedSourcePath, stagedFile, perFileLimit, cancellationToken)
+                            await CopyFileAsync(verifiedHostPath!, stagedFile, perFileLimit, cancellationToken)
                                 .ConfigureAwait(false);
 
                             StagedArtifact artifact = await BuildStagedArtifactMetadataAsync(
-                                guestPath,
+                                candidatePath,
                                 stagedFile,
                                 new DateTimeOffset(DateTime.SpecifyKind(lastWriteUtc, DateTimeKind.Utc)),
                                 cancellationToken).ConfigureAwait(false);
@@ -1934,8 +2388,180 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                             or NotSupportedException
                             or PathTooLongException)
                         {
-                            LogArtifactExtractionSkipped(_logger, trimmedId, guestPath, ex);
-                            RecordSkippedEntry($"{guestPath} ({ex.Message})");
+                            LogArtifactExtractionSkipped(_logger, trimmedId, candidatePath, ex);
+                            RecordSkippedEntry($"{candidatePath} ({ex.Message})");
+                        }
+
+                        continue;
+                    }
+
+                    if (ResourceIdValidator.IsPathWithinDirectory(candidatePath, dataRootPath)
+                        || ResourceIdValidator.IsPathWithinDirectory(candidatePath, allMemoryCapturesRoot))
+                    {
+                        RecordSkippedEntry($"{candidatePath} (Blocked host data path)");
+                        continue;
+                    }
+
+                    guestOnlyPaths.Add((i, candidatePath));
+                }
+
+                if (guestOnlyPaths.Count > 0)
+                {
+                    if (isRunning)
+                    {
+                        for (int idx = 0; idx < guestOnlyPaths.Count; idx++)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            (int i, string guestPath) = guestOnlyPaths[idx];
+                            if (stagedArtifacts.Count >= MaxArtifactExtractCount)
+                            {
+                                RecordSkippedEntry($"{guestPath} (Exceeded artifact item limit)");
+                                continue;
+                            }
+
+                            if (remainingBatchBytes <= 0)
+                            {
+                                RecordSkippedEntry($"{guestPath} (Exceeded artifact batch size limit)");
+                                continue;
+                            }
+
+                            string stagedFile = Path.Combine(stagingDir, $"item-{i:D4}.bin");
+
+                            try
+                            {
+                                long perFileLimit = Math.Min(MaxArtifactFileBytes, remainingBatchBytes);
+                                await _guestControlClient
+                                    .ReadFileAsync(
+                                        runningSession!.RuntimeVmId,
+                                        guestPath,
+                                        stagedFile,
+                                        maxBytes: perFileLimit,
+                                        cancellationToken: cancellationToken)
+                                    .ConfigureAwait(false);
+
+                                StagedArtifact artifact = await BuildStagedArtifactMetadataAsync(
+                                    guestPath,
+                                    stagedFile,
+                                    DateTimeOffset.UtcNow,
+                                    cancellationToken).ConfigureAwait(false);
+                                long chargedBytes = Math.Max(MinArtifactBudgetChargeBytes, artifact.SizeBytes);
+                                remainingBatchBytes = Math.Max(0L, remainingBatchBytes - chargedBytes);
+                                stagedArtifacts.Add(artifact);
+                            }
+                            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                            {
+                                throw;
+                            }
+                            catch (Exception ex) when (ex is IOException
+                                or InvalidDataException
+                                or TimeoutException
+                                or InvalidOperationException
+                                or UnauthorizedAccessException
+                                or ArgumentException
+                                or NotSupportedException
+                                or PathTooLongException)
+                            {
+                                LogArtifactExtractionSkipped(_logger, trimmedId, guestPath, ex);
+                                RecordSkippedEntry($"{guestPath} ({ex.Message})");
+                            }
+                        }
+                    }
+                    else
+                    {
+                        string activeVhdxPath = profile?.ActiveVhdxPath ?? string.Empty;
+                        if (string.IsNullOrWhiteSpace(activeVhdxPath)
+                            || !ResourceIdValidator.IsPathWithinDirectory(activeVhdxPath, _configStore.DataRootPath))
+                        {
+                            if (stagedArtifacts.Count == 0)
+                            {
+                                return new IpcResponse(
+                                    requestId,
+                                    Success: false,
+                                    ErrorMessage: SandvisorLocalizer.Get("ServiceErr.NoExtractableArtifacts"));
+                            }
+
+                            for (int idx = 0; idx < guestOnlyPaths.Count; idx++)
+                            {
+                                RecordSkippedEntry($"{guestOnlyPaths[idx].GuestPath} (Offline disk unavailable)");
+                            }
+                        }
+                        else
+                        {
+                            using IOfflineVolumeMount mountedVolume = await _openOfflineVolumeAsync(activeVhdxPath, cancellationToken)
+                                .ConfigureAwait(false);
+
+                            string normalizedVolumeRoot = Path.GetFullPath(mountedVolume.VolumeRootPath);
+                            string fullVolumeRoot = Path.EndsInDirectorySeparator(normalizedVolumeRoot)
+                                ? normalizedVolumeRoot
+                                : normalizedVolumeRoot + Path.DirectorySeparatorChar;
+
+                            for (int idx = 0; idx < guestOnlyPaths.Count; idx++)
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                (int i, string guestPath) = guestOnlyPaths[idx];
+                                if (stagedArtifacts.Count >= MaxArtifactExtractCount)
+                                {
+                                    RecordSkippedEntry($"{guestPath} (Exceeded artifact item limit)");
+                                    continue;
+                                }
+
+                                try
+                                {
+                                    string? resolvedSourcePath = TryMapGuestPathIntoVolume(fullVolumeRoot, guestPath);
+                                    if (string.IsNullOrWhiteSpace(resolvedSourcePath))
+                                    {
+                                        RecordSkippedEntry($"{guestPath} (Not found on offline disk)");
+                                        continue;
+                                    }
+
+                                    string relativeTargetPath = resolvedSourcePath[fullVolumeRoot.Length..];
+                                    if (VhdxOfflineDiffer.ContainsReparsePointInRelativePath(fullVolumeRoot, relativeTargetPath))
+                                    {
+                                        RecordSkippedEntry($"{guestPath} (Blocked reparse point)");
+                                        continue;
+                                    }
+
+                                    if (!File.Exists(resolvedSourcePath))
+                                    {
+                                        RecordSkippedEntry($"{guestPath} (Not found on offline disk)");
+                                        continue;
+                                    }
+
+                                    if (remainingBatchBytes <= 0)
+                                    {
+                                        RecordSkippedEntry($"{guestPath} (Exceeded artifact batch size limit)");
+                                        continue;
+                                    }
+
+                                    string stagedFile = Path.Combine(stagingDir, $"item-{i:D4}.bin");
+                                    DateTime lastWriteUtc = File.GetLastWriteTimeUtc(resolvedSourcePath);
+                                    long perFileLimit = Math.Min(MaxArtifactFileBytes, remainingBatchBytes);
+                                    await CopyFileAsync(resolvedSourcePath, stagedFile, perFileLimit, cancellationToken)
+                                        .ConfigureAwait(false);
+
+                                    StagedArtifact artifact = await BuildStagedArtifactMetadataAsync(
+                                        guestPath,
+                                        stagedFile,
+                                        new DateTimeOffset(DateTime.SpecifyKind(lastWriteUtc, DateTimeKind.Utc)),
+                                        cancellationToken).ConfigureAwait(false);
+                                    long chargedBytes = Math.Max(MinArtifactBudgetChargeBytes, artifact.SizeBytes);
+                                    remainingBatchBytes = Math.Max(0L, remainingBatchBytes - chargedBytes);
+                                    stagedArtifacts.Add(artifact);
+                                }
+                                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                                {
+                                    throw;
+                                }
+                                catch (Exception ex) when (ex is IOException
+                                    or UnauthorizedAccessException
+                                    or ArgumentException
+                                    or NotSupportedException
+                                    or PathTooLongException)
+                                {
+                                    LogArtifactExtractionSkipped(_logger, trimmedId, guestPath, ex);
+                                    RecordSkippedEntry($"{guestPath} ({ex.Message})");
+                                }
+                            }
                         }
                     }
                 }
@@ -2254,6 +2880,90 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         // calls may still execute finally { pollGate.Release(); }. SemaphoreSlim without
         // AvailableWaitHandle allocates no OS kernel wait handles.
         _pollGates.Clear();
+
+        foreach (SandboxMemoryArtifactState artifactState in _memoryArtifactStates.Values)
+        {
+            artifactState.ClearInFlight();
+        }
+
+        _memoryArtifactStates.Clear();
+    }
+
+    private static bool TryValidateHostMemoryCaptureFile(
+        string telemetryDirPath,
+        string allMemoryCapturesRoot,
+        string captureDir,
+        string candidatePath,
+        out string? verifiedHostPath,
+        out string? rejectionReason)
+    {
+        verifiedHostPath = null;
+        rejectionReason = null;
+
+        if (candidatePath.IndexOf(':', 2) >= 0)
+        {
+            rejectionReason = "Blocked NTFS alternate data stream";
+            return false;
+        }
+
+        string fullCandidate = Path.GetFullPath(candidatePath);
+        string fullCaptureDir = Path.GetFullPath(captureDir);
+        if (!ResourceIdValidator.IsPathWithinDirectory(fullCandidate, fullCaptureDir))
+        {
+            rejectionReason = "Blocked host data path";
+            return false;
+        }
+
+        if (!Directory.Exists(fullCaptureDir))
+        {
+            rejectionReason = "Host memory capture directory not found";
+            return false;
+        }
+
+        if (HasReparsePointAttribute(telemetryDirPath)
+            || HasReparsePointAttribute(allMemoryCapturesRoot)
+            || HasReparsePointAttribute(fullCaptureDir))
+        {
+            rejectionReason = "Blocked reparse point";
+            return false;
+        }
+
+        string captureRootPrefix = Path.EndsInDirectorySeparator(fullCaptureDir)
+            ? fullCaptureDir
+            : fullCaptureDir + Path.DirectorySeparatorChar;
+        string relativeTargetPath = fullCandidate[captureRootPrefix.Length..];
+        if (VhdxOfflineDiffer.ContainsReparsePointInRelativePath(captureRootPrefix, relativeTargetPath))
+        {
+            rejectionReason = "Blocked reparse point";
+            return false;
+        }
+
+        if (!File.Exists(fullCandidate))
+        {
+            rejectionReason = "Host memory capture file not found";
+            return false;
+        }
+
+        if ((File.GetAttributes(fullCandidate) & FileAttributes.ReparsePoint) != 0)
+        {
+            rejectionReason = "Blocked reparse point";
+            return false;
+        }
+
+        verifiedHostPath = fullCandidate;
+        return true;
+    }
+
+    private static bool HasReparsePointAttribute(string path)
+    {
+        try
+        {
+            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return false;
+        }
     }
 
     private static void WaitForActiveUsersDrainedLocked(SandboxDbSlot slot)

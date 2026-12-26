@@ -34,6 +34,18 @@ bool SvRingIsCategoryEnabled(_In_ SvApiCategory category);
 // Returns ControlPage->flags (0 if not initialized).
 uint32_t SvRingGetControlFlags(void);
 
+// Returns ControlPage->profile_tier (0=Core if not initialized).
+uint32_t SvRingGetProfileTier(void);
+
+// Returns ControlPage->noise_policy_flags (0 if not initialized).
+uint32_t SvRingGetNoisePolicyFlags(void);
+
+// Returns ControlPage->hot_api_rate_cap_per_sec (0 if not initialized or unlimited).
+uint32_t SvRingGetRateCapPerSec(void);
+
+// Returns ControlPage->hook_group_disable_mask (0 if not initialized).
+uint64_t SvRingGetHookGroupDisableMask(void);
+
 // Publishes an API event into the MPSC ring without blocking.
 // Increments dropped_events and returns false if the ring is full or inactive.
 bool SvRingPublishEvent(_In_ SvApiId api_id, _In_ SvApiCategory category, _In_ uint16_t event_flags,
@@ -44,6 +56,17 @@ bool SvRingPublishEvent(_In_ SvApiId api_id, _In_ SvApiCategory category, _In_ u
                         _In_reads_bytes_opt_(detail_len) const void* detail,
                         _In_ uint16_t detail_len);
 
+// Publishes a Compact Binary TLV v2 API event (event_flags |= kSvEventFlagTlvPayload,
+// arg1_len = tlv_len <= kSvTlvMaxPayloadBytes, arg2_len = 0, detail_len = caller_module_len).
+bool SvRingPublishApiEventTlv(_In_ SvApiId api_id, _In_ SvApiCategory category,
+                              _In_ uint16_t event_flags, _In_ int32_t ntstatus_or_ret,
+                              _In_ uint32_t caller_trust_tier, _In_ uint32_t caller_rva,
+                              _In_ uint64_t aux_value,
+                              _In_reads_bytes_opt_(tlv_len) const uint8_t* tlv_bytes,
+                              _In_ uint16_t tlv_len,
+                              _In_reads_bytes_opt_(detail_len) const void* detail,
+                              _In_ uint16_t detail_len);
+
 // Publishes a bounded raw memory payload extraction snapshot (<= 32 KiB, capped at
 // kSvMaxMemorySnapshotsPerProcess per process). Copies directly from source_ptr via
 // SEH-protected 512-byte chunks so callers never need large stack buffers.
@@ -51,6 +74,15 @@ bool SvRingPublishMemoryPayload(_In_ SvMemoryPayloadReason reason, _In_ uint64_t
                                 _In_ uint64_t region_size, _In_ uint32_t target_pid,
                                 _In_ uint32_t caller_trust_tier, _In_ uint32_t caller_rva,
                                 _In_opt_ const void* source_ptr, _In_ uint32_t source_bytes);
+
+// Lock-free enqueue of an out-of-process memory snapshot request (up to 16 MiB) into the
+// 8-slot SvMemorySnapshotRing. When (flags & kSvSnapFlagSyncWait) != 0 and sync_timeout_ms > 0,
+// performs a bounded Fail-Open wait (capped at kSvMaxSyncSnapshotTimeoutMs = 150 ms) for
+// MemorySnapshotWorker completion before returning.
+bool SvRingRequestMemorySnapshot(_In_ uint32_t target_pid, _In_ uint64_t base_address,
+                                 _In_ uint64_t region_size, _In_ uint32_t reason,
+                                 _In_ uint32_t flags, _In_ uint64_t aux_handle,
+                                 _In_ uint32_t sync_timeout_ms);
 
 // Publishes a high-confidence Tier B security/anti-evasion/unhook signal record.
 bool SvRingPublishSecuritySignal(_In_ SvSignalCode signal_code, _In_ SvSignalSeverity severity,

@@ -17,6 +17,7 @@
 #include "sv_reentrancy.h"
 #include "sv_ring.h"
 #include "sv_seh.h"
+#include "sv_tlv_encoder.h"
 
 // Minimal Windows CNG / CAPI / DPAPI structs (zero header/import dependencies).
 typedef struct SvBCryptBuffer {
@@ -36,19 +37,131 @@ typedef struct SvCryptoBlob {
   BYTE* pbData;
 } SvCryptoBlob;
 
+typedef struct SvSecBuffer {
+  uint32_t cb_buffer;
+  uint32_t buffer_type;
+  void* pv_buffer;
+} SvSecBuffer;
+
+typedef struct SvSecBufferDesc {
+  uint32_t ul_version;
+  uint32_t c_buffers;
+  SvSecBuffer* p_buffers;
+} SvSecBufferDesc;
+
+_Static_assert(sizeof(SvSecBuffer) == (sizeof(void*) == 8u ? 16u : 12u),
+               "SvSecBuffer layout must match SSPI SecBuffer");
+_Static_assert(offsetof(SvSecBuffer, pv_buffer) == 8u, "SvSecBuffer.pv_buffer offset must be 8");
+_Static_assert(sizeof(SvSecBufferDesc) == (sizeof(void*) == 8u ? 16u : 12u),
+               "SvSecBufferDesc layout must match SSPI SecBufferDesc");
+_Static_assert(offsetof(SvSecBufferDesc, p_buffers) == 8u,
+               "SvSecBufferDesc.p_buffers offset must be 8");
+
 enum {
   kSvKdfTlsPrfLabel = 0x0Cu,
   kSvKdfTlsPrfSeed = 0x0Du,
   kSvKdfHkdfInfo = 0x14u,
   kSvSslCtrlSetTlsextHostname = 55,
   kSvTlsStateSlots = 64u,
+  kSvRootCertStoreSlots = 16u,
+  kSvSecBufferData = 1u,
+  kSvSecBufferTypeMask = 0x0FFFFFFFu,
+  kSvCertSystemStoreRelocateFlag = 0x80000000u,
+  kSvNCryptUnprotectNoDecryptFlag = 0x00000001u,
 };
+
+static volatile uint64_t g_root_cert_stores[kSvRootCertStoreSlots];
+static volatile uint32_t g_root_cert_store_cursor = 0u;
+
+static bool IsTrustedRootStoreName(_In_reads_(len) const char* name, _In_ size_t len) {
+  return SvAsciiEqualsIgnoreCase(name, len, "Root", 4u) ||
+         SvAsciiEqualsIgnoreCase(name, len, "AuthRoot", 8u) ||
+         SvAsciiEqualsIgnoreCase(name, len, "TrustedPublisher", 16u);
+}
+
+static void RecordRootCertStoreHandle(_In_opt_ PVOID store) {
+  if (store == NULL) {
+    return;
+  }
+  const uint64_t raw = (uint64_t)(uintptr_t)store;
+  for (uint32_t i = 0u; i < kSvRootCertStoreSlots; ++i) {
+    if (SvAtomicLoadU64(&g_root_cert_stores[i]) == raw) {
+      return;
+    }
+  }
+  const uint32_t idx =
+      (SvAtomicIncrementU32(&g_root_cert_store_cursor) - 1u) & (kSvRootCertStoreSlots - 1u);
+  SvAtomicStoreU64(&g_root_cert_stores[idx], raw);
+}
+
+static void RemoveRootCertStoreHandle(_In_opt_ PVOID store) {
+  if (store == NULL) {
+    return;
+  }
+  const uint64_t raw = (uint64_t)(uintptr_t)store;
+  for (uint32_t i = 0u; i < kSvRootCertStoreSlots; ++i) {
+    if (SvAtomicLoadU64(&g_root_cert_stores[i]) == raw) {
+      (void)SvAtomicCompareExchangeU64(&g_root_cert_stores[i], 0u, raw);
+    }
+  }
+}
+
+static bool IsTrackedRootCertStoreHandle(_In_opt_ PVOID store) {
+  if (store == NULL) {
+    return false;
+  }
+  const uint64_t raw = (uint64_t)(uintptr_t)store;
+  for (uint32_t i = 0u; i < kSvRootCertStoreSlots; ++i) {
+    if (SvAtomicLoadU64(&g_root_cert_stores[i]) == raw) {
+      return true;
+    }
+  }
+  return false;
+}
+
+_Success_(return) static bool FindSecBufferData(_In_opt_ const SvSecBufferDesc* desc_ptr,
+                                                _Outptr_result_maybenull_ const void** out_ptr,
+                                                _Out_ uint32_t* out_len) {
+  *out_ptr = NULL;
+  *out_len = 0u;
+  if (desc_ptr == NULL) {
+    return false;
+  }
+  SvSecBufferDesc desc = {0};
+  if (!SvSafeCopyBytes(&desc, desc_ptr, sizeof(desc)) || desc.p_buffers == NULL ||
+      desc.c_buffers == 0u) {
+    return false;
+  }
+  const uint32_t max_bufs = (desc.c_buffers <= 16u) ? desc.c_buffers : 16u;
+  for (uint32_t i = 0u; i < max_bufs; ++i) {
+    SvSecBuffer buf = {0};
+    if (!SvSafeCopyBytes(&buf, &desc.p_buffers[i], sizeof(buf))) {
+      return false;
+    }
+    if ((buf.buffer_type & kSvSecBufferTypeMask) == kSvSecBufferData && buf.pv_buffer != NULL &&
+        buf.cb_buffer > 0u) {
+      *out_ptr = buf.pv_buffer;
+      *out_len = buf.cb_buffer;
+      return true;
+    }
+  }
+  return false;
+}
+
+__declspec(noinline) static bool IsCryptoCallbackUnbackedExec(_In_opt_ const void* addr) {
+  if (addr == NULL) {
+    return false;
+  }
+  SvCallerInfo info = {0};
+  SvClassifyCallerAddressNoWalk(addr, &info);
+  return info.trust_tier == kSvCallerTrustUnbackedExec;
+}
 
 // Lock-free per-TID TLS 1.3 ClientRandom stash (zero __declspec(thread)!).
 typedef struct SvTlsRandomSlot {
   volatile uint32_t tid;
   volatile uint32_t seq;
-  char client_random_hex[64];
+  uint8_t client_random[32];
 } SvTlsRandomSlot;
 
 static SvTlsRandomSlot g_tls_random_table[kSvTlsStateSlots];
@@ -60,12 +173,12 @@ static void StashTls13ClientRandom(_In_ uint32_t tid, _In_reads_bytes_(32) const
   const uint32_t idx = (tid ^ (tid >> 6)) & (kSvTlsStateSlots - 1u);
   SvTlsRandomSlot* s = &g_tls_random_table[idx];
   SvAtomicStoreU32(&s->tid, 0u);  // Mark updating
-  (void)SvHexEncode(cr, 32u, s->client_random_hex, sizeof(s->client_random_hex));
+  memcpy(s->client_random, cr, 32u);
   SvAtomicStoreU32(&s->tid, tid);
 }
 
 _Success_(return) static bool LoadTls13ClientRandom(_In_ uint32_t tid,
-                                                    _Out_writes_bytes_(64) char out_hex[64]) {
+                                                    _Out_writes_bytes_(32) uint8_t out_cr[32]) {
   if (tid == 0u) {
     return false;
   }
@@ -74,7 +187,7 @@ _Success_(return) static bool LoadTls13ClientRandom(_In_ uint32_t tid,
   if (SvAtomicLoadU32(&s->tid) != tid) {
     return false;
   }
-  memcpy(out_hex, s->client_random_hex, 64u);
+  memcpy(out_cr, s->client_random, 32u);
   return (SvAtomicLoadU32(&s->tid) == tid);
 }
 
@@ -192,6 +305,58 @@ typedef int(__cdecl* SvPk11CryptFn)(_In_ void* sym_key, _In_ uint32_t mechanism,
                                     _Out_ uint32_t* out_len, _In_ uint32_t max_out,
                                     _In_ const uint8_t* data, _In_ uint32_t data_len);
 
+// Windows Schannel (sspicli.dll), Vault (vaultcli.dll), DPAPI-NG (ncrypt.dll),
+// Credential Manager (sechost.dll / advapi32.dll), CertEnum (crypt32.dll).
+typedef LONG(WINAPI* SvEncryptMessageFn)(_In_ PVOID ph_context, _In_ ULONG f_qop,
+                                         _Inout_ SvSecBufferDesc* p_message,
+                                         _In_ ULONG message_seq_no);
+
+typedef LONG(WINAPI* SvDecryptMessageFn)(_In_ PVOID ph_context, _Inout_ SvSecBufferDesc* p_message,
+                                         _In_ ULONG message_seq_no, _Out_opt_ PULONG pf_qop);
+
+typedef LONG(WINAPI* SvInitializeSecurityContextWFn)(
+    _In_opt_ PVOID ph_credential, _In_opt_ PVOID ph_context, _In_opt_ LPCWSTR target_name,
+    _In_ ULONG f_context_req, _In_ ULONG reserved1, _In_ ULONG target_data_rep,
+    _In_opt_ SvSecBufferDesc* p_input, _In_ ULONG reserved2, _Inout_opt_ PVOID ph_new_context,
+    _Inout_opt_ SvSecBufferDesc* p_output, _Out_ PULONG pf_context_attr,
+    _Out_opt_ PLARGE_INTEGER pts_expiry);
+
+typedef DWORD(WINAPI* SvVaultOpenVaultFn)(_In_ const GUID* vault_guid, _In_ DWORD flags,
+                                          _Out_ PVOID* vault_handle);
+
+typedef DWORD(WINAPI* SvVaultEnumerateVaultsFn)(_In_ DWORD flags, _Out_ DWORD* count,
+                                                _Out_ GUID** vaults);
+
+typedef DWORD(WINAPI* SvVaultEnumerateItemsFn)(_In_ PVOID vault_handle, _In_ DWORD flags,
+                                               _Out_ DWORD* count, _Out_ PVOID* items);
+
+typedef DWORD(WINAPI* SvVaultGetItemFn)(_In_ PVOID vault_handle, _In_ const GUID* schema_id,
+                                        _In_opt_ PVOID resource, _In_opt_ PVOID identity,
+                                        _In_opt_ PVOID package_sid, _In_opt_ HWND hwnd_owner,
+                                        _In_ DWORD flags, _Out_ PVOID* item);
+
+typedef LONG(WINAPI* SvNCryptUnprotectSecretFn)(_Out_opt_ PVOID* ph_descriptor, _In_ DWORD flags,
+                                                _In_ const BYTE* protected_blob,
+                                                _In_ ULONG cb_protected_blob,
+                                                _In_opt_ const void* mem_para, _In_opt_ HWND hwnd,
+                                                _Out_ BYTE** ppb_data, _Out_ ULONG* pcb_data);
+
+typedef LONG(WINAPI* SvNCryptProtectSecretFn)(_In_ PVOID h_descriptor, _In_ DWORD flags,
+                                              _In_ const BYTE* data, _In_ ULONG cb_data,
+                                              _In_opt_ const void* mem_para, _In_opt_ HWND hwnd,
+                                              _Out_ BYTE** ppb_protected_blob,
+                                              _Out_ ULONG* pcb_protected_blob);
+
+typedef BOOL(WINAPI* SvCredReadWFn)(_In_ LPCWSTR target_name, _In_ DWORD type, _In_ DWORD flags,
+                                    _Out_ PVOID* credential);
+
+typedef BOOL(WINAPI* SvCredReadDomainCredentialsWFn)(_In_ const void* target_info, _In_ DWORD flags,
+                                                     _Out_ DWORD* count, _Out_ PVOID* credentials);
+
+typedef BOOL(WINAPI* SvCertEnumSystemStoreFn)(_In_ DWORD flags,
+                                              _In_opt_ PVOID system_store_location_para,
+                                              _Inout_opt_ PVOID arg, _In_ PVOID pfn_enum);
+
 static void* g_orig_bcrypt_hash_data = NULL;
 static void* g_orig_bcrypt_key_derivation = NULL;
 static void* g_orig_bcrypt_derive_key = NULL;
@@ -229,6 +394,19 @@ static void* g_orig_pr_recv = NULL;
 static void* g_orig_ssl_import_fd = NULL;
 static void* g_orig_pk11_encrypt = NULL;
 static void* g_orig_pk11_decrypt = NULL;
+
+static void* g_orig_encrypt_message = NULL;
+static void* g_orig_decrypt_message = NULL;
+static void* g_orig_init_sec_ctx_w = NULL;
+static void* g_orig_vault_open_vault = NULL;
+static void* g_orig_vault_enum_vaults = NULL;
+static void* g_orig_vault_enum_items = NULL;
+static void* g_orig_vault_get_item = NULL;
+static void* g_orig_ncrypt_unprotect_secret = NULL;
+static void* g_orig_ncrypt_protect_secret = NULL;
+static void* g_orig_cred_read_w = NULL;
+static void* g_orig_cred_read_domain_w = NULL;
+static void* g_orig_cert_enum_sys_store = NULL;
 
 // ---------------------------------------------------------------------------
 // Windows Schannel TLS 1.2 & 1.3 Key Derivation + CNG Hooks (bcrypt.dll)
@@ -298,8 +476,7 @@ static NTSTATUS WINAPI HookBCryptKeyDerivation(_In_ PVOID h_key,
       }
     }
 
-    const char* nss_label = NULL;
-    size_t nss_label_len = 0u;
+    uint8_t tls_label_id = 0u;
     if (param_list != NULL && (derived_len == 32u || derived_len == 48u)) {
       SvBCryptBufferDesc desc = {0};
       if (SvSafeCopyBytes(&desc, param_list, sizeof(desc)) && desc.pBuffers != NULL &&
@@ -320,20 +497,15 @@ static NTSTATUS WINAPI HookBCryptKeyDerivation(_In_ PVOID h_key,
                 const char* logical = (const char*)(info + 9);
                 const uint32_t log_len = label_len - 6u;
                 if (log_len == 12u && memcmp(logical, "c hs traffic", 12u) == 0) {
-                  nss_label = "CLIENT_HANDSHAKE_TRAFFIC_SECRET";
-                  nss_label_len = 31u;
+                  tls_label_id = 2u;  // CLIENT_HANDSHAKE_TRAFFIC_SECRET
                 } else if (log_len == 12u && memcmp(logical, "s hs traffic", 12u) == 0) {
-                  nss_label = "SERVER_HANDSHAKE_TRAFFIC_SECRET";
-                  nss_label_len = 31u;
+                  tls_label_id = 3u;  // SERVER_HANDSHAKE_TRAFFIC_SECRET
                 } else if (log_len == 12u && memcmp(logical, "c ap traffic", 12u) == 0) {
-                  nss_label = "CLIENT_TRAFFIC_SECRET_0";
-                  nss_label_len = 23u;
+                  tls_label_id = 4u;  // CLIENT_TRAFFIC_SECRET_0
                 } else if (log_len == 12u && memcmp(logical, "s ap traffic", 12u) == 0) {
-                  nss_label = "SERVER_TRAFFIC_SECRET_0";
-                  nss_label_len = 23u;
+                  tls_label_id = 5u;  // SERVER_TRAFFIC_SECRET_0
                 } else if (log_len == 10u && memcmp(logical, "exp master", 10u) == 0) {
-                  nss_label = "EXPORTER_SECRET";
-                  nss_label_len = 15u;
+                  tls_label_id = 6u;  // EXPORTER_SECRET
                 }
               }
             }
@@ -346,34 +518,27 @@ static NTSTATUS WINAPI HookBCryptKeyDerivation(_In_ PVOID h_key,
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
 
-    if (nss_label != NULL && derived_key != NULL) {
+    if (tls_label_id != 0u && derived_key != NULL) {
       uint8_t secret_raw[48] = {0};
       if (SvSafeCopyBytes(secret_raw, derived_key, derived_len)) {
-        char keylog[224] = {0};
-        size_t pos = 0u;
-        memcpy(keylog + pos, nss_label, nss_label_len);
-        pos += nss_label_len;
-        keylog[pos++] = ' ';
-        char cr_hex[64] = {0};
-        if (LoadTls13ClientRandom(SvGetCurrentThreadId(), cr_hex)) {
-          memcpy(keylog + pos, cr_hex, 64u);
-          pos += 64u;
-        } else {
-          keylog[pos++] = '0';
-        }
-        keylog[pos++] = ' ';
-        if (pos < sizeof(keylog)) {
-          pos += SvHexEncode(secret_raw, derived_len, keylog + pos, sizeof(keylog) - pos);
-        }
-
-        SvHookPublishWithCaller(kSvApiBCryptKeyDerivation, kSvApiCatCryptoTls,
-                                (uint16_t)kSvEventFlagTlsSecretCaptured, (int32_t)status, &caller,
-                                (uint64_t)derived_len, nss_label, (uint16_t)nss_label_len, keylog,
-                                (uint16_t)pos, NULL, 0u);
+        uint8_t cr_raw[32] = {0};
+        (void)LoadTls13ClientRandom(SvGetCurrentThreadId(), cr_raw);
+        SvTlvBuilder tlv;
+        SvTlvInit(&tlv);
+        (void)SvTlvAddPtr(&tlv, 0u, h_key);
+        (void)SvTlvAddU32(&tlv, 1u, derived_len);
+        (void)SvTlvAddTlsSecret(&tlv, 2u, tls_label_id, cr_raw, secret_raw, (uint8_t)derived_len);
+        SvHookPublishTlvWithCaller(kSvApiBCryptKeyDerivation, kSvApiCatCryptoTls,
+                                   (uint16_t)kSvEventFlagTlsSecretCaptured, (int32_t)status,
+                                   &caller, (uint64_t)derived_len, &tlv);
       }
     } else if (caller.trust_tier >= kSvCallerTrustApp) {
-      SvHookPublishWithCaller(kSvApiBCryptKeyDerivation, kSvApiCatCryptoTls, 0u, (int32_t)status,
-                              &caller, (uint64_t)derived_len, NULL, 0u, NULL, 0u, NULL, 0u);
+      SvTlvBuilder tlv;
+      SvTlvInit(&tlv);
+      (void)SvTlvAddPtr(&tlv, 0u, h_key);
+      (void)SvTlvAddU32(&tlv, 1u, derived_len);
+      SvHookPublishTlvWithCaller(kSvApiBCryptKeyDerivation, kSvApiCatCryptoTls, 0u, (int32_t)status,
+                                 &caller, (uint64_t)derived_len, &tlv);
     }
     SvReentrancyLeave(slot);
   }
@@ -847,6 +1012,13 @@ static PVOID WINAPI HookCertOpenSystemStoreW(_In_ ULONG_PTR h_prov,
     char store_name[96] = {0};
     const uint16_t slen = SvHookReadWideToUtf8((const uint16_t*)subsystem_protocol, store_name,
                                                sizeof(store_name), NULL);
+    if (store != NULL) {
+      if (slen > 0u && IsTrustedRootStoreName(store_name, slen)) {
+        RecordRootCertStoreHandle(store);
+      } else {
+        RemoveRootCertStoreHandle(store);
+      }
+    }
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
     SvHookPublishWithCaller(kSvApiCertOpenSystemStoreW, kSvApiCatCryptoTls, 0u,
@@ -870,13 +1042,19 @@ static BOOL WINAPI HookCertAddEncodedCertificateToStore(
   if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
-    SvHookPublishWithCaller(kSvApiCertAddEncodedCertificateToStore, kSvApiCatCryptoTls, 0u,
-                            ok ? 1 : 0, &caller, (uint64_t)cb_cert_encoded, NULL, 0u, NULL, 0u,
-                            NULL, 0u);
-    if (ok && caller.trust_tier >= kSvCallerTrustApp) {
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddPtr(&tlv, 0u, cert_store);
+    (void)SvTlvAddU32(&tlv, 1u, (uint32_t)encoding_type);
+    (void)SvTlvAddU32(&tlv, 2u, (uint32_t)cb_cert_encoded);
+    (void)SvTlvAddU32(&tlv, 3u, (uint32_t)add_disposition);
+    SvHookPublishTlvWithCaller(kSvApiCertAddEncodedCertificateToStore, kSvApiCatCryptoTls, 0u,
+                               ok ? 1 : 0, &caller, (uint64_t)cb_cert_encoded, &tlv);
+    if (ok && caller.trust_tier >= kSvCallerTrustApp && IsTrackedRootCertStoreHandle(cert_store)) {
       (void)SvRingPublishSecuritySignal(
           kSvSignalRogueRootCertInstall, kSvSeverityHigh, 85u, caller.trust_tier, caller.caller_rva,
-          (uint64_t)cb_cert_encoded, "CertAddEncodedCertificateToStore called by app", 46u);
+          (uint64_t)cb_cert_encoded, "CertAddEncodedCertificateToStore into trusted root store",
+          56u);
     }
     SvReentrancyLeave(slot);
   }
@@ -984,8 +1162,11 @@ static int __cdecl HookSslConnect(_In_ void* ssl) {
   if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
-    SvHookPublishWithCaller(kSvApiOpenSslConnect, kSvApiCatCryptoTls, 0u, (int32_t)res, &caller,
-                            (uint64_t)(uintptr_t)ssl, NULL, 0u, NULL, 0u, NULL, 0u);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddPtr(&tlv, 0u, ssl);
+    SvHookPublishTlvWithCaller(kSvApiOpenSslConnect, kSvApiCatCryptoTls, 0u, (int32_t)res, &caller,
+                               (uint64_t)(uintptr_t)ssl, &tlv);
     SvReentrancyLeave(slot);
   }
   return res;
@@ -1182,8 +1363,12 @@ static void* __cdecl HookSslImportFd(_In_opt_ void* model, _In_ void* fd) {
   if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
-    SvHookPublishWithCaller(kSvApiNssSslImportFd, kSvApiCatCryptoTls, 0u, (res != NULL) ? 1 : 0,
-                            &caller, (uint64_t)(uintptr_t)fd, NULL, 0u, NULL, 0u, NULL, 0u);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddPtr(&tlv, 0u, model);
+    (void)SvTlvAddPtr(&tlv, 1u, fd);
+    SvHookPublishTlvWithCaller(kSvApiNssSslImportFd, kSvApiCatCryptoTls, 0u, (res != NULL) ? 1 : 0,
+                               &caller, (uint64_t)(uintptr_t)fd, &tlv);
     SvReentrancyLeave(slot);
   }
   return res;
@@ -1240,6 +1425,404 @@ static int __cdecl HookPk11Decrypt(_In_ void* sym_key, _In_ uint32_t mechanism,
 }
 
 // ---------------------------------------------------------------------------
+// Schannel Plaintext (sspicli), Vault (vaultcli), DPAPI-NG, CredRead & CertEnum
+// ---------------------------------------------------------------------------
+
+static LONG WINAPI HookEncryptMessage(_In_ PVOID ph_context, _In_ ULONG f_qop,
+                                      _Inout_ SvSecBufferDesc* p_message,
+                                      _In_ ULONG message_seq_no) {
+  SvEncryptMessageFn orig = (SvEncryptMessageFn)g_orig_encrypt_message;
+  const void* ret_addr = _ReturnAddress();
+
+  // Capture SECBUFFER_DATA plaintext BEFORE orig() encrypts buffers in place.
+  uint8_t pre_plain[160] = {0};
+  uint32_t plain_total_len = 0u;
+  uint16_t plain_cap_len = 0u;
+  uint32_t slot = 0u;
+  if (p_message != NULL && SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    const void* data_ptr = NULL;
+    uint32_t data_len = 0u;
+    if (FindSecBufferData(p_message, &data_ptr, &data_len) && data_ptr != NULL && data_len > 0u) {
+      plain_total_len = data_len;
+      const uint16_t to_copy = (data_len < (uint32_t)sizeof(pre_plain))
+                                   ? (uint16_t)data_len
+                                   : (uint16_t)sizeof(pre_plain);
+      if (SvSafeCopyBytes(pre_plain, data_ptr, to_copy)) {
+        plain_cap_len = to_copy;
+      }
+    }
+    SvReentrancyLeave(slot);
+  }
+
+  const LONG st = orig(ph_context, f_qop, p_message, message_seq_no);
+
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddPtr(&tlv, 0u, ph_context);
+    if (plain_total_len > 0u) {
+      (void)SvTlvAddBytesPreview(&tlv, 1u, pre_plain, plain_total_len, plain_cap_len);
+    }
+    SvHookPublishTlvWithCaller(kSvApiEncryptMessage, kSvApiCatCryptoTls, 0u, (int32_t)st, &caller,
+                               (uint64_t)plain_total_len, &tlv);
+    SvReentrancyLeave(slot);
+  }
+  return st;
+}
+
+static LONG WINAPI HookDecryptMessage(_In_ PVOID ph_context, _Inout_ SvSecBufferDesc* p_message,
+                                      _In_ ULONG message_seq_no, _Out_opt_ PULONG pf_qop) {
+  SvDecryptMessageFn orig = (SvDecryptMessageFn)g_orig_decrypt_message;
+  const void* ret_addr = _ReturnAddress();
+  const LONG st = orig(ph_context, p_message, message_seq_no, pf_qop);
+
+  uint32_t slot = 0u;
+  if (st == 0 && p_message != NULL && SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    const void* data_ptr = NULL;
+    uint32_t data_len = 0u;
+    (void)FindSecBufferData(p_message, &data_ptr, &data_len);
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddPtr(&tlv, 0u, ph_context);
+    if (data_ptr != NULL && data_len > 0u) {
+      (void)SvTlvAddBytesPreview(&tlv, 1u, data_ptr, data_len, 160u);
+    }
+    SvHookPublishTlvWithCaller(kSvApiDecryptMessage, kSvApiCatCryptoTls, 0u, (int32_t)st, &caller,
+                               (uint64_t)data_len, &tlv);
+    SvReentrancyLeave(slot);
+  }
+  return st;
+}
+
+static LONG WINAPI HookInitializeSecurityContextW(
+    _In_opt_ PVOID ph_credential, _In_opt_ PVOID ph_context, _In_opt_ LPCWSTR target_name,
+    _In_ ULONG f_context_req, _In_ ULONG reserved1, _In_ ULONG target_data_rep,
+    _In_opt_ SvSecBufferDesc* p_input, _In_ ULONG reserved2, _Inout_opt_ PVOID ph_new_context,
+    _Inout_opt_ SvSecBufferDesc* p_output, _Out_ PULONG pf_context_attr,
+    _Out_opt_ PLARGE_INTEGER pts_expiry) {
+  SvInitializeSecurityContextWFn orig = (SvInitializeSecurityContextWFn)g_orig_init_sec_ctx_w;
+  const void* ret_addr = _ReturnAddress();
+  const LONG st =
+      orig(ph_credential, ph_context, target_name, f_context_req, reserved1, target_data_rep,
+           p_input, reserved2, ph_new_context, p_output, pf_context_attr, pts_expiry);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    if (target_name != NULL || caller.trust_tier >= kSvCallerTrustApp) {
+      SvTlvBuilder tlv;
+      SvTlvInit(&tlv);
+      if (target_name != NULL) {
+        (void)SvTlvAddWideString(&tlv, 0u, (const uint16_t*)target_name, 160u);
+      }
+      (void)SvTlvAddU32(&tlv, 1u, (uint32_t)f_context_req);
+      SvHookPublishTlvWithCaller(kSvApiInitializeSecurityContextW, kSvApiCatCryptoTls, 0u,
+                                 (int32_t)st, &caller, (uint64_t)f_context_req, &tlv);
+    }
+    SvReentrancyLeave(slot);
+  }
+  return st;
+}
+
+static DWORD WINAPI HookVaultOpenVault(_In_ const GUID* vault_guid, _In_ DWORD flags,
+                                       _Out_ PVOID* vault_handle) {
+  SvVaultOpenVaultFn orig = (SvVaultOpenVaultFn)g_orig_vault_open_vault;
+  const void* ret_addr = _ReturnAddress();
+  const DWORD res = orig(vault_guid, flags, vault_handle);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    if (vault_guid != NULL) {
+      GUID g = {0};
+      if (SvSafeCopyBytes(&g, vault_guid, sizeof(g))) {
+        (void)SvTlvAddGuid(&tlv, 0u, &g);
+      }
+    }
+    (void)SvTlvAddU32(&tlv, 1u, (uint32_t)flags);
+    SvHookPublishTlvWithCaller(kSvApiVaultOpenVault, kSvApiCatCryptoTls, 0u, (int32_t)res, &caller,
+                               (uint64_t)flags, &tlv);
+    SvReentrancyLeave(slot);
+  }
+  return res;
+}
+
+static DWORD WINAPI HookVaultEnumerateVaults(_In_ DWORD flags, _Out_ DWORD* count,
+                                             _Out_ GUID** vaults) {
+  SvVaultEnumerateVaultsFn orig = (SvVaultEnumerateVaultsFn)g_orig_vault_enum_vaults;
+  const void* ret_addr = _ReturnAddress();
+  const DWORD res = orig(flags, count, vaults);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    uint32_t cnt = 0u;
+    if (res == 0u && count != NULL) {
+      (void)SvSafeReadU32(count, &cnt);
+    }
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddU32(&tlv, 0u, (uint32_t)flags);
+    (void)SvTlvAddU32(&tlv, 1u, cnt);
+    SvHookPublishTlvWithCaller(kSvApiVaultEnumerateVaults, kSvApiCatCryptoTls, 0u, (int32_t)res,
+                               &caller, (uint64_t)cnt, &tlv);
+    if (res == 0u && cnt > 0u && caller.trust_tier >= kSvCallerTrustApp) {
+      (void)SvRingPublishSecuritySignal(kSvSignalCredentialDump, kSvSeverityCritical, 90u,
+                                        caller.trust_tier, caller.caller_rva, (uint64_t)cnt,
+                                        "VaultEnumerateVaults credential enumeration", 43u);
+    }
+    SvReentrancyLeave(slot);
+  }
+  return res;
+}
+
+static DWORD WINAPI HookVaultEnumerateItems(_In_ PVOID vault_handle, _In_ DWORD flags,
+                                            _Out_ DWORD* count, _Out_ PVOID* items) {
+  SvVaultEnumerateItemsFn orig = (SvVaultEnumerateItemsFn)g_orig_vault_enum_items;
+  const void* ret_addr = _ReturnAddress();
+  const DWORD res = orig(vault_handle, flags, count, items);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    uint32_t cnt = 0u;
+    if (res == 0u && count != NULL) {
+      (void)SvSafeReadU32(count, &cnt);
+    }
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddPtr(&tlv, 0u, vault_handle);
+    (void)SvTlvAddU32(&tlv, 1u, (uint32_t)flags);
+    (void)SvTlvAddU32(&tlv, 2u, cnt);
+    SvHookPublishTlvWithCaller(kSvApiVaultEnumerateItems, kSvApiCatCryptoTls, 0u, (int32_t)res,
+                               &caller, (uint64_t)cnt, &tlv);
+    if (res == 0u && cnt > 0u && caller.trust_tier >= kSvCallerTrustApp) {
+      (void)SvRingPublishSecuritySignal(kSvSignalCredentialDump, kSvSeverityCritical, 92u,
+                                        caller.trust_tier, caller.caller_rva, (uint64_t)cnt,
+                                        "VaultEnumerateItems credential enumeration", 42u);
+    }
+    SvReentrancyLeave(slot);
+  }
+  return res;
+}
+
+static DWORD WINAPI HookVaultGetItem(_In_ PVOID vault_handle, _In_ const GUID* schema_id,
+                                     _In_opt_ PVOID resource, _In_opt_ PVOID identity,
+                                     _In_opt_ PVOID package_sid, _In_opt_ HWND hwnd_owner,
+                                     _In_ DWORD flags, _Out_ PVOID* item) {
+  SvVaultGetItemFn orig = (SvVaultGetItemFn)g_orig_vault_get_item;
+  const void* ret_addr = _ReturnAddress();
+  const DWORD res =
+      orig(vault_handle, schema_id, resource, identity, package_sid, hwnd_owner, flags, item);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddPtr(&tlv, 0u, vault_handle);
+    if (schema_id != NULL) {
+      GUID g = {0};
+      if (SvSafeCopyBytes(&g, schema_id, sizeof(g))) {
+        (void)SvTlvAddGuid(&tlv, 1u, &g);
+      }
+    }
+    SvHookPublishTlvWithCaller(kSvApiVaultGetItem, kSvApiCatCryptoTls, 0u, (int32_t)res, &caller,
+                               (uint64_t)flags, &tlv);
+    if (res == 0u && caller.trust_tier >= kSvCallerTrustApp) {
+      (void)SvRingPublishSecuritySignal(kSvSignalCredentialDump, kSvSeverityCritical, 95u,
+                                        caller.trust_tier, caller.caller_rva, (uint64_t)flags,
+                                        "VaultGetItem credential extraction", 34u);
+    }
+    SvReentrancyLeave(slot);
+  }
+  return res;
+}
+
+static LONG WINAPI HookNCryptUnprotectSecret(_Out_opt_ PVOID* ph_descriptor, _In_ DWORD flags,
+                                             _In_ const BYTE* protected_blob,
+                                             _In_ ULONG cb_protected_blob,
+                                             _In_opt_ const void* mem_para, _In_opt_ HWND hwnd,
+                                             _Out_ BYTE** ppb_data, _Out_ ULONG* pcb_data) {
+  SvNCryptUnprotectSecretFn orig = (SvNCryptUnprotectSecretFn)g_orig_ncrypt_unprotect_secret;
+  const void* ret_addr = _ReturnAddress();
+  const LONG st = orig(ph_descriptor, flags, protected_blob, cb_protected_blob, mem_para, hwnd,
+                       ppb_data, pcb_data);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    PVOID dec_ptr = NULL;
+    uint32_t dec_len = 0u;
+    if (st == 0 && ppb_data != NULL && pcb_data != NULL) {
+      (void)SvSafeReadPtr((const void*)ppb_data, &dec_ptr);
+      (void)SvSafeReadU32(pcb_data, &dec_len);
+    }
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    if (dec_ptr != NULL && dec_len > 0u) {
+      (void)SvTlvAddBytesPreview(&tlv, 0u, dec_ptr, dec_len, 160u);
+    }
+    (void)SvTlvAddU32(&tlv, 1u, (uint32_t)flags);
+    SvHookPublishTlvWithCaller(kSvApiNCryptUnprotectSecret, kSvApiCatCryptoTls, 0u, (int32_t)st,
+                               &caller, (uint64_t)dec_len, &tlv);
+    if (st == 0 && (flags & kSvNCryptUnprotectNoDecryptFlag) == 0u &&
+        caller.trust_tier >= kSvCallerTrustApp) {
+      (void)SvRingPublishSecuritySignal(kSvSignalCredentialDump, kSvSeverityHigh, 88u,
+                                        caller.trust_tier, caller.caller_rva, (uint64_t)dec_len,
+                                        "NCryptUnprotectSecret DPAPI-NG decryption", 41u);
+    }
+    SvReentrancyLeave(slot);
+  }
+  return st;
+}
+
+static LONG WINAPI HookNCryptProtectSecret(_In_ PVOID h_descriptor, _In_ DWORD flags,
+                                           _In_ const BYTE* data, _In_ ULONG cb_data,
+                                           _In_opt_ const void* mem_para, _In_opt_ HWND hwnd,
+                                           _Out_ BYTE** ppb_protected_blob,
+                                           _Out_ ULONG* pcb_protected_blob) {
+  SvNCryptProtectSecretFn orig = (SvNCryptProtectSecretFn)g_orig_ncrypt_protect_secret;
+  const void* ret_addr = _ReturnAddress();
+  const LONG st = orig(h_descriptor, flags, data, cb_data, mem_para, hwnd, ppb_protected_blob,
+                       pcb_protected_blob);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddPtr(&tlv, 0u, h_descriptor);
+    (void)SvTlvAddU32(&tlv, 1u, (uint32_t)cb_data);
+    (void)SvTlvAddU32(&tlv, 2u, (uint32_t)flags);
+    SvHookPublishTlvWithCaller(kSvApiNCryptProtectSecret, kSvApiCatCryptoTls, 0u, (int32_t)st,
+                               &caller, (uint64_t)cb_data, &tlv);
+    SvReentrancyLeave(slot);
+  }
+  return st;
+}
+
+static BOOL WINAPI HookCredReadW(_In_ LPCWSTR target_name, _In_ DWORD type, _In_ DWORD flags,
+                                 _Out_ PVOID* credential) {
+  SvCredReadWFn orig = (SvCredReadWFn)g_orig_cred_read_w;
+  const void* ret_addr = _ReturnAddress();
+  const BOOL ok = orig(target_name, type, flags, credential);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddWideString(&tlv, 0u, (const uint16_t*)target_name, 160u);
+    (void)SvTlvAddU32(&tlv, 1u, (uint32_t)type);
+    SvHookPublishTlvWithCaller(kSvApiCredReadW, kSvApiCatCryptoTls, 0u, ok ? 1 : 0, &caller,
+                               (uint64_t)type, &tlv);
+    SvReentrancyLeave(slot);
+  }
+  return ok;
+}
+
+static BOOL WINAPI HookCredReadDomainCredentialsW(_In_ const void* target_info, _In_ DWORD flags,
+                                                  _Out_ DWORD* count, _Out_ PVOID* credentials) {
+  SvCredReadDomainCredentialsWFn orig = (SvCredReadDomainCredentialsWFn)g_orig_cred_read_domain_w;
+  const void* ret_addr = _ReturnAddress();
+  const BOOL ok = orig(target_info, flags, count, credentials);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    uint32_t cnt = 0u;
+    if (ok && count != NULL) {
+      (void)SvSafeReadU32(count, &cnt);
+    }
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    if (target_info != NULL) {
+      PVOID target_name_ptr = NULL;
+      if (SvSafeReadPtr(target_info, &target_name_ptr) && target_name_ptr != NULL) {
+        (void)SvTlvAddWideString(&tlv, 0u, (const uint16_t*)target_name_ptr, 160u);
+      }
+    }
+    (void)SvTlvAddU32(&tlv, 1u, (uint32_t)flags);
+    (void)SvTlvAddU32(&tlv, 2u, cnt);
+    SvHookPublishTlvWithCaller(kSvApiCredReadDomainCredentialsW, kSvApiCatCryptoTls, 0u, ok ? 1 : 0,
+                               &caller, (uint64_t)cnt, &tlv);
+    if (ok && caller.trust_tier >= kSvCallerTrustApp) {
+      (void)SvRingPublishSecuritySignal(kSvSignalCredentialDump, kSvSeverityHigh, 88u,
+                                        caller.trust_tier, caller.caller_rva, (uint64_t)cnt,
+                                        "CredReadDomainCredentialsW domain credential access", 51u);
+    }
+    SvReentrancyLeave(slot);
+  }
+  return ok;
+}
+
+static BOOL WINAPI HookCertEnumSystemStore(_In_ DWORD flags,
+                                           _In_opt_ PVOID system_store_location_para,
+                                           _Inout_opt_ PVOID arg, _In_ PVOID pfn_enum) {
+  SvCertEnumSystemStoreFn orig = (SvCertEnumSystemStoreFn)g_orig_cert_enum_sys_store;
+  const void* ret_addr = _ReturnAddress();
+
+  bool published_pre = false;
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    const bool unbacked_cb = IsCryptoCallbackUnbackedExec(pfn_enum);
+    if (unbacked_cb) {
+      SvCallerInfo caller = {0};
+      SvClassifyCallerAddress(ret_addr, &caller);
+      SvTlvBuilder tlv;
+      SvTlvInit(&tlv);
+      (void)SvTlvAddU32(&tlv, 0u, (uint32_t)flags);
+      if (system_store_location_para != NULL && (flags & kSvCertSystemStoreRelocateFlag) == 0u) {
+        (void)SvTlvAddWideString(&tlv, 1u, (const uint16_t*)system_store_location_para, 128u);
+      }
+      SvHookPublishTlvWithCaller(kSvApiCertEnumSystemStore, kSvApiCatCryptoTls, 0u, 0, &caller,
+                                 (uint64_t)(uintptr_t)pfn_enum, &tlv);
+      (void)SvRingPublishSecuritySignal(
+          kSvSignalRwToRxUnpack, kSvSeverityHigh, 90u, caller.trust_tier, caller.caller_rva,
+          (uint64_t)(uintptr_t)pfn_enum, "CertEnumSystemStore with unbacked executable callback",
+          53u);
+      published_pre = true;
+    }
+    SvReentrancyLeave(slot);
+  }
+
+  const BOOL ok = orig(flags, system_store_location_para, arg, pfn_enum);
+
+  if (!published_pre && SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    if (caller.trust_tier >= kSvCallerTrustApp) {
+      SvTlvBuilder tlv;
+      SvTlvInit(&tlv);
+      (void)SvTlvAddU32(&tlv, 0u, (uint32_t)flags);
+      if (system_store_location_para != NULL && (flags & kSvCertSystemStoreRelocateFlag) == 0u) {
+        (void)SvTlvAddWideString(&tlv, 1u, (const uint16_t*)system_store_location_para, 128u);
+      }
+      SvHookPublishTlvWithCaller(kSvApiCertEnumSystemStore, kSvApiCatCryptoTls, 0u, ok ? 1 : 0,
+                                 &caller, (uint64_t)flags, &tlv);
+    }
+    SvReentrancyLeave(slot);
+  }
+  return ok;
+}
+
+// ---------------------------------------------------------------------------
 // Catalog Registration Tables
 // ---------------------------------------------------------------------------
 
@@ -1267,6 +1850,10 @@ static const SvHookSpec kSvNcryptSpecs[] = {
      false},
     {"NCryptDecrypt", "ncrypt!NCryptDecrypt", (void*)HookNCryptDecrypt, &g_orig_ncrypt_decrypt,
      false},
+    {"NCryptUnprotectSecret", "ncrypt!NCryptUnprotectSecret", (void*)HookNCryptUnprotectSecret,
+     &g_orig_ncrypt_unprotect_secret, false},
+    {"NCryptProtectSecret", "ncrypt!NCryptProtectSecret", (void*)HookNCryptProtectSecret,
+     &g_orig_ncrypt_protect_secret, false},
 };
 
 static const SvHookSpec kSvCrypt32Specs[] = {
@@ -1278,6 +1865,8 @@ static const SvHookSpec kSvCrypt32Specs[] = {
      &g_orig_cert_open_sys_store_w, false},
     {"CertAddEncodedCertificateToStore", "crypt32!CertAddEncodedCertificateToStore",
      (void*)HookCertAddEncodedCertificateToStore, &g_orig_cert_add_encoded_cert, false},
+    {"CertEnumSystemStore", "crypt32!CertEnumSystemStore", (void*)HookCertEnumSystemStore,
+     &g_orig_cert_enum_sys_store, false},
 };
 
 static const SvHookSpec kSvCapiSpecs[] = {
@@ -1289,6 +1878,48 @@ static const SvHookSpec kSvCapiSpecs[] = {
      false},
     {"CryptImportKey", "cryptsp!CryptImportKey", (void*)HookCryptImportKey,
      &g_orig_crypt_import_key, false},
+};
+
+static const SvHookSpec kSvSechostCredSpecs[] = {
+    {"CredReadW", "sechost!CredReadW", (void*)HookCredReadW, &g_orig_cred_read_w, false},
+    {"CredReadDomainCredentialsW", "sechost!CredReadDomainCredentialsW",
+     (void*)HookCredReadDomainCredentialsW, &g_orig_cred_read_domain_w, false},
+};
+
+static const SvHookSpec kSvAdvapiCryptoSpecs[] = {
+    {"CryptEncrypt", "advapi32!CryptEncrypt", (void*)HookCryptEncrypt, &g_orig_crypt_encrypt,
+     false},
+    {"CryptDecrypt", "advapi32!CryptDecrypt", (void*)HookCryptDecrypt, &g_orig_crypt_decrypt,
+     false},
+    {"CryptAcquireContextW", "advapi32!CryptAcquireContextW", (void*)HookCryptAcquireContextW,
+     &g_orig_crypt_acquire_ctx_w, false},
+    {"CryptHashData", "advapi32!CryptHashData", (void*)HookCryptHashData, &g_orig_crypt_hash_data,
+     false},
+    {"CryptImportKey", "advapi32!CryptImportKey", (void*)HookCryptImportKey,
+     &g_orig_crypt_import_key, false},
+    {"CredReadW", "advapi32!CredReadW", (void*)HookCredReadW, &g_orig_cred_read_w, false},
+    {"CredReadDomainCredentialsW", "advapi32!CredReadDomainCredentialsW",
+     (void*)HookCredReadDomainCredentialsW, &g_orig_cred_read_domain_w, false},
+};
+
+static const SvHookSpec kSvSspiCliSpecs[] = {
+    {"EncryptMessage", "sspicli!EncryptMessage", (void*)HookEncryptMessage, &g_orig_encrypt_message,
+     false},
+    {"DecryptMessage", "sspicli!DecryptMessage", (void*)HookDecryptMessage, &g_orig_decrypt_message,
+     false},
+    {"InitializeSecurityContextW", "sspicli!InitializeSecurityContextW",
+     (void*)HookInitializeSecurityContextW, &g_orig_init_sec_ctx_w, false},
+};
+
+static const SvHookSpec kSvVaultCliSpecs[] = {
+    {"VaultOpenVault", "vaultcli!VaultOpenVault", (void*)HookVaultOpenVault,
+     &g_orig_vault_open_vault, false},
+    {"VaultEnumerateVaults", "vaultcli!VaultEnumerateVaults", (void*)HookVaultEnumerateVaults,
+     &g_orig_vault_enum_vaults, false},
+    {"VaultEnumerateItems", "vaultcli!VaultEnumerateItems", (void*)HookVaultEnumerateItems,
+     &g_orig_vault_enum_items, false},
+    {"VaultGetItem", "vaultcli!VaultGetItem", (void*)HookVaultGetItem, &g_orig_vault_get_item,
+     false},
 };
 
 static const SvHookSpec kSvOpenSslSpecs[] = {
@@ -1330,9 +1961,21 @@ _Use_decl_annotations_ void SvHooksCryptoTlsGetSpecs(SvModuleId mod_id,
   } else if (mod_id == kSvModCrypt32) {
     *out_specs = kSvCrypt32Specs;
     *out_count = sizeof(kSvCrypt32Specs) / sizeof(kSvCrypt32Specs[0]);
-  } else if (mod_id == kSvModCryptsp || mod_id == kSvModAdvapi32) {
+  } else if (mod_id == kSvModCryptsp) {
     *out_specs = kSvCapiSpecs;
     *out_count = sizeof(kSvCapiSpecs) / sizeof(kSvCapiSpecs[0]);
+  } else if (mod_id == kSvModSechost) {
+    *out_specs = kSvSechostCredSpecs;
+    *out_count = sizeof(kSvSechostCredSpecs) / sizeof(kSvSechostCredSpecs[0]);
+  } else if (mod_id == kSvModAdvapi32) {
+    *out_specs = kSvAdvapiCryptoSpecs;
+    *out_count = sizeof(kSvAdvapiCryptoSpecs) / sizeof(kSvAdvapiCryptoSpecs[0]);
+  } else if (mod_id == kSvModSspiCli) {
+    *out_specs = kSvSspiCliSpecs;
+    *out_count = sizeof(kSvSspiCliSpecs) / sizeof(kSvSspiCliSpecs[0]);
+  } else if (mod_id == kSvModVaultCli) {
+    *out_specs = kSvVaultCliSpecs;
+    *out_count = sizeof(kSvVaultCliSpecs) / sizeof(kSvVaultCliSpecs[0]);
   } else if (mod_id == kSvModOpenSsl) {
     *out_specs = kSvOpenSslSpecs;
     *out_count = sizeof(kSvOpenSslSpecs) / sizeof(kSvOpenSslSpecs[0]);

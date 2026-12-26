@@ -5,6 +5,8 @@
 .model flat
 
 EXTERN ___security_cookie:DWORD
+EXTERN ___guard_check_icall_fptr:DWORD
+EXTERN _SvClrCompileMethodCoreClrX86@28:PROC
 
 .code
 
@@ -172,5 +174,56 @@ sv_udiv_shift_q:
     pop ebx
     ret 16
 __aulldiv ENDP
+
+; x86 CoreCLR ICorJitCompiler::compileMethod __thiscall detour bridge.
+; Entry:
+;   ECX      = this_ptr
+;   [esp+00] = caller return address (ret_addr)
+;   [esp+04] = comp_hnd
+;   [esp+08] = method_info
+;   [esp+12] = flags
+;   [esp+16] = entry_address
+;   [esp+20] = native_size_of_code
+; Preserves EBX, ESI, EDI, EBP; cleans 20 bytes (ret 14h).
+ALIGN 16
+PUBLIC _SvClrCompileMethodThiscallX86
+_SvClrCompileMethodThiscallX86 PROC
+    push ebp
+    mov ebp, esp
+    push dword ptr [ebp+4]      ; arg7: ret_addr
+    push dword ptr [ebp+24]     ; arg6: native_size_of_code
+    push dword ptr [ebp+20]     ; arg5: entry_address
+    push dword ptr [ebp+16]     ; arg4: flags
+    push dword ptr [ebp+12]     ; arg3: method_info
+    push dword ptr [ebp+8]      ; arg2: comp_hnd
+    push ecx                    ; arg1: this_ptr
+    call _SvClrCompileMethodCoreClrX86@28
+    pop ebp
+    ret 14h
+_SvClrCompileMethodThiscallX86 ENDP
+
+; int __stdcall SvCallThiscall5X86(void* fn, void* this_ptr, void* comp_hnd,
+;                                  void* method_info, unsigned int flags,
+;                                  uint8_t** entry_address, uint32_t* native_size_of_code)
+; CFG-safe indirect __thiscall invocation of original CoreCLR compileMethod trampoline.
+; Preserves EBX, ESI, EDI, EBP; cleans 28 bytes (ret 1Ch).
+ALIGN 16
+PUBLIC _SvCallThiscall5X86@28
+_SvCallThiscall5X86@28 PROC
+    push ebp
+    mov ebp, esp
+    mov ecx, dword ptr [ebp+8]  ; fn target for CFG validation
+    call dword ptr [___guard_check_icall_fptr]
+    push dword ptr [ebp+32]     ; native_size_of_code
+    push dword ptr [ebp+28]     ; entry_address
+    push dword ptr [ebp+24]     ; flags
+    push dword ptr [ebp+20]     ; method_info
+    push dword ptr [ebp+16]     ; comp_hnd
+    mov eax, dword ptr [ebp+8]  ; fn
+    mov ecx, dword ptr [ebp+12] ; this_ptr
+    call eax
+    pop ebp
+    ret 1Ch
+_SvCallThiscall5X86@28 ENDP
 
 END

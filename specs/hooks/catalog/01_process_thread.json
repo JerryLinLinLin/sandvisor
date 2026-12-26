@@ -1,0 +1,736 @@
+{
+  "schema_version": 1,
+  "domain": "process_thread",
+  "apis": [
+    {
+      "id": "0x0001",
+      "symbol": "HookInitialized",
+      "api_name": "HookInitialized",
+      "module": "Sandvisor.Hook",
+      "category": "Lifecycle",
+      "params": [
+        { "slot": 0, "label": "arch", "wire_type": "U32" },
+        { "slot": 1, "label": "hooks", "wire_type": "U32" },
+        { "slot": 2, "label": "module", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0002",
+      "symbol": "HookDegraded",
+      "api_name": "HookDegraded",
+      "module": "Sandvisor.Hook",
+      "category": "Lifecycle",
+      "params": [
+        { "slot": 0, "label": "reason", "wire_type": "Utf8" },
+        { "slot": 1, "label": "status", "wire_type": "NtStatus" }
+      ]
+    },
+    {
+      "id": "0x0101",
+      "symbol": "NtCreateUserProcess",
+      "api_name": "NtCreateUserProcess",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "image", "wire_type": "Utf8" },
+        { "slot": 1, "label": "childPid", "wire_type": "U32" },
+        { "slot": 2, "label": "childTid", "wire_type": "U32" },
+        { "slot": 3, "label": "processFlags", "wire_type": "U32", "format": "hex" },
+        { "slot": 4, "label": "threadFlags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0102",
+      "symbol": "CreateProcessInternalW",
+      "api_name": "CreateProcessInternalW",
+      "module": "kernelbase.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "app", "wire_type": "Utf8" },
+        { "slot": 1, "label": "cmdLine", "wire_type": "Utf8" },
+        { "slot": 2, "label": "childPid", "wire_type": "U32" },
+        { "slot": 3, "label": "creationFlags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0103",
+      "symbol": "NtOpenProcess",
+      "api_name": "NtOpenProcess",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "targetPid", "wire_type": "U32" },
+        { "slot": 1, "label": "access", "wire_type": "U32", "format": "bitmask:PROCESS_ACCESS" }
+      ]
+    },
+    {
+      "id": "0x0104",
+      "symbol": "NtTerminateProcess",
+      "api_name": "NtTerminateProcess",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "exitStatus", "wire_type": "NtStatus" }
+      ]
+    },
+    {
+      "id": "0x0105",
+      "symbol": "NtSetContextThread",
+      "api_name": "NtSetContextThread",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "tid", "wire_type": "U32" },
+        { "slot": 2, "label": "rip", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0106",
+      "symbol": "RtlWow64SetThreadContext",
+      "api_name": "RtlWow64SetThreadContext",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "tid", "wire_type": "U32" },
+        { "slot": 2, "label": "eip", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0107",
+      "symbol": "NtQueueApcThread",
+      "api_name": "NtQueueApcThread",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "tid", "wire_type": "U32" },
+        { "slot": 2, "label": "apcRoutine", "wire_type": "Ptr" },
+        { "slot": 3, "label": "arg1", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0108",
+      "symbol": "NtQueueApcThreadEx",
+      "api_name": "NtQueueApcThreadEx",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "tid", "wire_type": "U32" },
+        { "slot": 2, "label": "apcRoutine", "wire_type": "Ptr" },
+        { "slot": 3, "label": "reserveHandle", "wire_type": "Ptr" },
+        { "slot": 4, "label": "arg1", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0109",
+      "symbol": "NtResumeThread",
+      "api_name": "NtResumeThread",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "tid", "wire_type": "U32" },
+        { "slot": 2, "label": "prevSuspendCount", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x010A",
+      "symbol": "NtCreateThreadEx",
+      "api_name": "NtCreateThreadEx",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "startRoutine", "wire_type": "Ptr" },
+        { "slot": 2, "label": "argument", "wire_type": "Ptr" },
+        { "slot": 3, "label": "createFlags", "wire_type": "U32", "format": "hex" },
+        { "slot": 4, "label": "access", "wire_type": "U32", "format": "bitmask:THREAD_ACCESS" }
+      ]
+    },
+    {
+      "id": "0x010B",
+      "symbol": "NtSuspendThread",
+      "api_name": "NtSuspendThread",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "tid", "wire_type": "U32" },
+        { "slot": 2, "label": "prevSuspendCount", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x010C",
+      "symbol": "NtDuplicateObject",
+      "api_name": "NtDuplicateObject",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "src", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "srcHandle", "wire_type": "Ptr" },
+        { "slot": 2, "label": "dst", "wire_type": "HandlePid" },
+        { "slot": 3, "label": "access", "wire_type": "U32", "format": "hex" },
+        { "slot": 4, "label": "options", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x010D",
+      "symbol": "NtAdjustPrivilegesToken",
+      "api_name": "NtAdjustPrivilegesToken",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "token", "wire_type": "Ptr" },
+        { "slot": 1, "label": "disableAll", "wire_type": "U32", "format": "bool" },
+        { "slot": 2, "label": "privCount", "wire_type": "U32" },
+        { "slot": 3, "label": "firstLuid", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x010E",
+      "symbol": "TpAllocWork",
+      "api_name": "TpAllocWork",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "callback", "wire_type": "Ptr" },
+        { "slot": 1, "label": "context", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x010F",
+      "symbol": "TpPostWork",
+      "api_name": "TpPostWork",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "work", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0110",
+      "symbol": "TpAllocTimer",
+      "api_name": "TpAllocTimer",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "callback", "wire_type": "Ptr" },
+        { "slot": 1, "label": "context", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0111",
+      "symbol": "TpAllocWait",
+      "api_name": "TpAllocWait",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "callback", "wire_type": "Ptr" },
+        { "slot": 1, "label": "context", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0112",
+      "symbol": "WriteProcessMemory",
+      "api_name": "WriteProcessMemory",
+      "module": "kernel32.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "base", "wire_type": "Ptr" },
+        { "slot": 2, "label": "size", "wire_type": "U64", "format": "size" }
+      ]
+    },
+    {
+      "id": "0x0113",
+      "symbol": "VirtualAllocEx",
+      "api_name": "VirtualAllocEx",
+      "module": "kernel32.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "base", "wire_type": "Ptr" },
+        { "slot": 2, "label": "size", "wire_type": "U64", "format": "size" },
+        { "slot": 3, "label": "allocType", "wire_type": "U32", "format": "bitmask:MEM_ALLOC_TYPE" },
+        { "slot": 4, "label": "protect", "wire_type": "U32", "format": "bitmask:PAGE_PROTECT" }
+      ]
+    },
+    {
+      "id": "0x0114",
+      "symbol": "CreateRemoteThread",
+      "api_name": "CreateRemoteThread",
+      "module": "kernel32.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "startAddr", "wire_type": "Ptr" },
+        { "slot": 2, "label": "param", "wire_type": "Ptr" },
+        { "slot": 3, "label": "creationFlags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0115",
+      "symbol": "CreateRemoteThreadEx",
+      "api_name": "CreateRemoteThreadEx",
+      "module": "kernel32.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "startAddr", "wire_type": "Ptr" },
+        { "slot": 2, "label": "param", "wire_type": "Ptr" },
+        { "slot": 3, "label": "creationFlags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0116",
+      "symbol": "CreateToolhelp32Snapshot",
+      "api_name": "CreateToolhelp32Snapshot",
+      "module": "kernel32.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "flags", "wire_type": "U32", "format": "bitmask:TOOLHELP_FLAGS" },
+        { "slot": 1, "label": "pid", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x0117",
+      "symbol": "OpenProcessToken",
+      "api_name": "OpenProcessToken",
+      "module": "advapi32.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "access", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0118",
+      "symbol": "LookupPrivilegeValueW",
+      "api_name": "LookupPrivilegeValueW",
+      "module": "advapi32.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "name", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0119",
+      "symbol": "NtQueryInformationWorkerFactory",
+      "api_name": "NtQueryInformationWorkerFactory",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "workerFactory", "wire_type": "Ptr" },
+        { "slot": 1, "label": "infoClass", "wire_type": "U32" },
+        { "slot": 2, "label": "length", "wire_type": "U32", "format": "size" }
+      ]
+    },
+    {
+      "id": "0x011A",
+      "symbol": "NtSetInformationWorkerFactory",
+      "api_name": "NtSetInformationWorkerFactory",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "workerFactory", "wire_type": "Ptr" },
+        { "slot": 1, "label": "infoClass", "wire_type": "U32" },
+        { "slot": 2, "label": "length", "wire_type": "U32", "format": "size" }
+      ]
+    },
+    {
+      "id": "0x011B",
+      "symbol": "NtSetIoCompletion",
+      "api_name": "NtSetIoCompletion",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "ioCompletion", "wire_type": "Ptr" },
+        { "slot": 1, "label": "keyContext", "wire_type": "Ptr" },
+        { "slot": 2, "label": "apcContext", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x011C",
+      "symbol": "NtSetIoCompletionEx",
+      "api_name": "NtSetIoCompletionEx",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "ioCompletion", "wire_type": "Ptr" },
+        { "slot": 1, "label": "reserveHandle", "wire_type": "Ptr" },
+        { "slot": 2, "label": "keyContext", "wire_type": "Ptr" },
+        { "slot": 3, "label": "apcContext", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x011D",
+      "symbol": "NtCreateWaitCompletionPacket",
+      "api_name": "NtCreateWaitCompletionPacket",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "access", "wire_type": "U32", "format": "hex" },
+        { "slot": 1, "label": "packetHandle", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x011E",
+      "symbol": "NtAssociateWaitCompletionPacket",
+      "api_name": "NtAssociateWaitCompletionPacket",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "waitPacket", "wire_type": "Ptr" },
+        { "slot": 1, "label": "ioCompletion", "wire_type": "Ptr" },
+        { "slot": 2, "label": "targetObject", "wire_type": "Ptr" },
+        { "slot": 3, "label": "keyContext", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x011F",
+      "symbol": "NtAlpcCreatePort",
+      "api_name": "NtAlpcCreatePort",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "name", "wire_type": "Utf8" },
+        { "slot": 1, "label": "portHandle", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0120",
+      "symbol": "NtAlpcSetInformation",
+      "api_name": "NtAlpcSetInformation",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "portHandle", "wire_type": "Ptr" },
+        { "slot": 1, "label": "infoClass", "wire_type": "U32" },
+        { "slot": 2, "label": "length", "wire_type": "U32", "format": "size" }
+      ]
+    },
+    {
+      "id": "0x0121",
+      "symbol": "NtAlpcConnectPort",
+      "api_name": "NtAlpcConnectPort",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "portName", "wire_type": "Utf8" },
+        { "slot": 1, "label": "portHandle", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0122",
+      "symbol": "NtCreateJobObject",
+      "api_name": "NtCreateJobObject",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "name", "wire_type": "Utf8" },
+        { "slot": 1, "label": "access", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0123",
+      "symbol": "NtSetInformationJobObject",
+      "api_name": "NtSetInformationJobObject",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "jobHandle", "wire_type": "Ptr" },
+        { "slot": 1, "label": "infoClass", "wire_type": "U32" },
+        { "slot": 2, "label": "length", "wire_type": "U32", "format": "size" }
+      ]
+    },
+    {
+      "id": "0x0124",
+      "symbol": "NtAssignProcessToJobObject",
+      "api_name": "NtAssignProcessToJobObject",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "jobHandle", "wire_type": "Ptr" },
+        { "slot": 1, "label": "target", "wire_type": "HandlePid" }
+      ]
+    },
+    {
+      "id": "0x0125",
+      "symbol": "NtCreateTimer2",
+      "api_name": "NtCreateTimer2",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "timerHandle", "wire_type": "Ptr" },
+        { "slot": 1, "label": "attributes", "wire_type": "U32", "format": "hex" },
+        { "slot": 2, "label": "access", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0126",
+      "symbol": "NtSetTimer2",
+      "api_name": "NtSetTimer2",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "timerHandle", "wire_type": "Ptr" },
+        { "slot": 1, "label": "dueTime", "wire_type": "I64", "format": "duration_100ns" },
+        { "slot": 2, "label": "period", "wire_type": "I64", "format": "duration_100ns" }
+      ]
+    },
+    {
+      "id": "0x0127",
+      "symbol": "TpAllocIoCompletion",
+      "api_name": "TpAllocIoCompletion",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "fileHandle", "wire_type": "Ptr" },
+        { "slot": 1, "label": "callback", "wire_type": "Ptr" },
+        { "slot": 2, "label": "context", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0128",
+      "symbol": "TpAllocAlpcCompletion",
+      "api_name": "TpAllocAlpcCompletion",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "alpcPort", "wire_type": "Ptr" },
+        { "slot": 1, "label": "callback", "wire_type": "Ptr" },
+        { "slot": 2, "label": "context", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0129",
+      "symbol": "TpAllocAlpcCompletionEx",
+      "api_name": "TpAllocAlpcCompletionEx",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "alpcPort", "wire_type": "Ptr" },
+        { "slot": 1, "label": "callback", "wire_type": "Ptr" },
+        { "slot": 2, "label": "context", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x012A",
+      "symbol": "TpAllocJobNotification",
+      "api_name": "TpAllocJobNotification",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "jobHandle", "wire_type": "Ptr" },
+        { "slot": 1, "label": "callback", "wire_type": "Ptr" },
+        { "slot": 2, "label": "context", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x012B",
+      "symbol": "NtOpenThread",
+      "api_name": "NtOpenThread",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "targetPid", "wire_type": "U32" },
+        { "slot": 1, "label": "targetTid", "wire_type": "U32" },
+        { "slot": 2, "label": "access", "wire_type": "U32", "format": "bitmask:THREAD_ACCESS" }
+      ]
+    },
+    {
+      "id": "0x012C",
+      "symbol": "NtGetContextThread",
+      "api_name": "NtGetContextThread",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "tid", "wire_type": "U32" },
+        { "slot": 2, "label": "contextFlags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x012D",
+      "symbol": "NtCreateProcessEx",
+      "api_name": "NtCreateProcessEx",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "parent", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "section", "wire_type": "Ptr" },
+        { "slot": 2, "label": "flags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x012E",
+      "symbol": "NtCreateProcess",
+      "api_name": "NtCreateProcess",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "parent", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "section", "wire_type": "Ptr" },
+        { "slot": 2, "label": "access", "wire_type": "U32", "format": "bitmask:PROCESS_ACCESS" }
+      ]
+    },
+    {
+      "id": "0x012F",
+      "symbol": "NtQueueApcThreadEx2",
+      "api_name": "NtQueueApcThreadEx2",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "tid", "wire_type": "U32" },
+        { "slot": 2, "label": "apcFlags", "wire_type": "U32", "format": "hex" },
+        { "slot": 3, "label": "apcRoutine", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0130",
+      "symbol": "NtContinue",
+      "api_name": "NtContinue",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "rip", "wire_type": "Ptr" },
+        { "slot": 1, "label": "testAlert", "wire_type": "U32", "format": "bool" }
+      ]
+    },
+    {
+      "id": "0x0131",
+      "symbol": "NtContinueEx",
+      "api_name": "NtContinueEx",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "rip", "wire_type": "Ptr" },
+        { "slot": 1, "label": "continueArg", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0132",
+      "symbol": "NtTestAlert",
+      "api_name": "NtTestAlert",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "tid", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x0133",
+      "symbol": "NtAlertResumeThread",
+      "api_name": "NtAlertResumeThread",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "tid", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x0134",
+      "symbol": "NtDebugActiveProcess",
+      "api_name": "NtDebugActiveProcess",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "debugObject", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0135",
+      "symbol": "NtCreateProcessStateChange",
+      "api_name": "NtCreateProcessStateChange",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "access", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0136",
+      "symbol": "NtChangeProcessState",
+      "api_name": "NtChangeProcessState",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "stateChangeHandle", "wire_type": "Ptr" },
+        { "slot": 1, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 2, "label": "stateType", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x0137",
+      "symbol": "RtlEncodeSystemPointer",
+      "api_name": "RtlEncodeSystemPointer",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "ptr", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0138",
+      "symbol": "NtLoadDriver",
+      "api_name": "NtLoadDriver",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "driverServiceName", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0139",
+      "symbol": "NtSetInformationProcess",
+      "api_name": "NtSetInformationProcess",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "infoClass", "wire_type": "U32", "format": "enum:PROCESS_INFO_CLASS" },
+        { "slot": 2, "label": "length", "wire_type": "U32", "format": "size" }
+      ]
+    },
+    {
+      "id": "0x013A",
+      "symbol": "CreateFiber",
+      "api_name": "CreateFiber",
+      "module": "kernelbase.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "stackSize", "wire_type": "U64", "format": "size" },
+        { "slot": 1, "label": "startAddr", "wire_type": "Ptr" },
+        { "slot": 2, "label": "param", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x013B",
+      "symbol": "SwitchToFiber",
+      "api_name": "SwitchToFiber",
+      "module": "kernelbase.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "fiber", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x013C",
+      "symbol": "ConvertThreadToFiber",
+      "api_name": "ConvertThreadToFiber",
+      "module": "kernelbase.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "param", "wire_type": "Ptr" }
+      ]
+    }
+  ]
+}

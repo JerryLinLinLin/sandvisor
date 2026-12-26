@@ -131,6 +131,58 @@ jobs:
           restore-keys: |
             nuget-win-
 
+      - name: Verify HookGen Generated Metadata Parity (Fallback)
+        if: steps.check-ci.outputs.already_passed != 'true'
+        run: dotnet run --project tools/Sandvisor.HookGen/Sandvisor.HookGen.csproj -c Release -- --check
+
+      - name: Build & Verify Sandvisor.Hook (Fallback)
+        if: steps.check-ci.outputs.already_passed != 'true'
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\src\Sandvisor.Hook\scripts\Build-Hook.ps1 -Configuration Release -BuildTests
+          if ($LASTEXITCODE -ne 0) {
+            throw "Build-Hook.ps1 failed with exit code $LASTEXITCODE."
+          }
+
+          $hookOut = (Resolve-Path -LiteralPath 'src\Sandvisor.Hook\out\Release').Path
+          $injector = Join-Path -Path $hookOut -ChildPath 'sv_poc_injector.exe'
+          $targetX64 = Join-Path -Path $hookOut -ChildPath 'sv_poc_target_x64.exe'
+          $targetX86 = Join-Path -Path $hookOut -ChildPath 'sv_poc_target_x86.exe'
+
+          Write-Host '==> [Hook CI 1/5] Untrusted ring fuzz suite'
+          & $injector --fuzz-only
+          if ($LASTEXITCODE -ne 0) {
+            throw "Hook ring fuzz suite failed with exit code $LASTEXITCODE."
+          }
+
+          Write-Host '==> [Hook CI 2/5] x64 full hook & grandchild verification'
+          & $injector $targetX64
+          if ($LASTEXITCODE -ne 0) {
+            throw "Hook x64 verification failed with exit code $LASTEXITCODE."
+          }
+
+          Write-Host '==> [Hook CI 3/5] x64 + CFG-strict verification'
+          & $injector $targetX64 --cfg
+          if ($LASTEXITCODE -ne 0) {
+            throw "Hook x64 CFG verification failed with exit code $LASTEXITCODE."
+          }
+
+          Write-Host '==> [Hook CI 4/5] x86 WoW64 full hook & grandchild verification'
+          & $injector $targetX86
+          if ($LASTEXITCODE -ne 0) {
+            throw "Hook x86 WoW64 verification failed with exit code $LASTEXITCODE."
+          }
+
+          Write-Host '==> [Hook CI 5/5] x64 + ACG Fail-Open verification'
+          & $injector $targetX64 --acg
+          if ($LASTEXITCODE -ne 0) {
+            throw "Hook ACG Fail-Open verification failed with exit code $LASTEXITCODE."
+          }
+
       - name: Build & Run Regression Suite (Fallback)
         if: steps.check-ci.outputs.already_passed != 'true'
         shell: pwsh

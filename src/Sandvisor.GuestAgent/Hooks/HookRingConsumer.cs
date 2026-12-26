@@ -21,9 +21,14 @@ namespace Sandvisor.GuestAgent.Hooks;
 internal sealed unsafe class HookRingConsumer : IDisposable
 {
     private const int SweepIntervalMs = 15;
+    private const int FastDrainSweepIntervalMs = 2;
     private const int MaxActiveHookSessions = 128;
-    private const int MaxRecordsPerPidPerTick = 4096;
-    private const int MaxBytesPerPidPerTick = 1024 * 1024;
+    private const int DefaultMaxRecordsPerPidPerTick = 4096;
+    private const int FastDrainMaxRecordsPerPidPerTick = 8192;
+    private const int DefaultMaxBytesPerPidPerTick = 1024 * 1024;
+    private const int FastDrainMaxBytesPerPidPerTick = 2 * 1024 * 1024;
+    private const int CursorPublishIntervalRecords = 64;
+    private const int CursorPublishIntervalBytes = 64 * 1024;
     private const int MaxMemoryPayloadFiles = 16;
     private const long MaxMemoryPayloadTotalBytes = 4L * 1024 * 1024;
     private const int CircuitBreakerCrashThreshold = 3;
@@ -34,11 +39,13 @@ internal sealed unsafe class HookRingConsumer : IDisposable
     private const uint StatusHeapCorruption = 0xC0000374u;
 
     private static readonly TimeSpan s_circuitBreakerWindow = TimeSpan.FromSeconds(10);
+    private static readonly long s_fastDrainCooldownTicks = Stopwatch.Frequency * 2L;
 
     private readonly KernelTelemetryCollector _telemetryCollector;
     private readonly ApiHookInjector _injector;
     private readonly Func<bool> _canInjectNewProcesses;
     private readonly Action<string> _onCircuitBreakerTripped;
+    private readonly Action? _onSnapshotRequestPending;
     private readonly string _memoryCaptureDirectory;
     private readonly ILogger? _logger;
 
@@ -64,7 +71,8 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         Func<bool> canInjectNewProcesses,
         Action<string> onCircuitBreakerTripped,
         string? memoryCaptureDirectory = null,
-        ILogger? logger = null)
+        ILogger? logger = null,
+        Action? onSnapshotRequestPending = null)
     {
         ArgumentNullException.ThrowIfNull(telemetryCollector);
         ArgumentNullException.ThrowIfNull(injector);
@@ -75,6 +83,7 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         _injector = injector;
         _canInjectNewProcesses = canInjectNewProcesses;
         _onCircuitBreakerTripped = onCircuitBreakerTripped;
+        _onSnapshotRequestPending = onSnapshotRequestPending;
         _memoryCaptureDirectory = string.IsNullOrWhiteSpace(memoryCaptureDirectory)
             ? Path.Combine(Path.GetTempPath(), "sv_mempayloads")
             : Path.GetFullPath(memoryCaptureDirectory.Trim());
@@ -129,6 +138,23 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         }
     }
 
+    public void CopyActiveSessionsWithRef(List<HookedProcessSession> destination)
+    {
+        ArgumentNullException.ThrowIfNull(destination);
+
+        lock (_sessionsLock)
+        {
+            for (int i = 0; i < _sessions.Count; i++)
+            {
+                HookedProcessSession session = _sessions[i];
+                if (!session.IsDisposed && session.TryAddRef())
+                {
+                    destination.Add(session);
+                }
+            }
+        }
+    }
+
     public void RegisterSession(HookedProcessSession session)
     {
         ArgumentNullException.ThrowIfNull(session);
@@ -180,6 +206,7 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         }
 
         SignalWake();
+        _onSnapshotRequestPending?.Invoke();
     }
 
     public void SetAllSessionsKillSwitch(bool active)
@@ -251,52 +278,81 @@ internal sealed unsafe class HookRingConsumer : IDisposable
             Volatile.Write(ref _wakePending, 0);
 
             snapshot.Clear();
-            lock (_sessionsLock)
-            {
-                snapshot.AddRange(_sessions);
-            }
+            CopyActiveSessionsWithRef(snapshot);
 
             bool moreWorkPending = false;
+            bool anyFastDrain = false;
+            long nowTicks = Stopwatch.GetTimestamp();
             toRemove.Clear();
 
             for (int i = 0; i < snapshot.Count; i++)
             {
                 HookedProcessSession session = snapshot[i];
-                if (session.IsDisposed)
+                try
                 {
-                    toRemove.Add(session);
-                    continue;
-                }
+                    if (session.IsDisposed)
+                    {
+                        toRemove.Add(session);
+                        continue;
+                    }
 
-                bool hitBudget = DrainSessionRing(session, out bool tampered);
-                moreWorkPending |= hitBudget;
+                    // Wake the decoupled MemorySnapshotWorker immediately if any new 8-slot snapshot
+                    // request arrived on this session BEFORE spending budget draining the MPSC ring.
+                    SvDataRingHeader* snapHdr = session.DataRingHeader;
+                    if (snapHdr is not null)
+                    {
+                        uint snapHeadSeq = Volatile.Read(ref snapHdr->SnapHeadSeq);
+                        if (snapHeadSeq != session.LastSnapHeadSeqObserved)
+                        {
+                            session.LastSnapHeadSeqObserved = snapHeadSeq;
+                            _onSnapshotRequestPending?.Invoke();
+                        }
+                    }
 
-                ReportDroppedEventsDelta(session);
+                    bool isFastDrain = session.FastDrainUntilTimestamp > nowTicks;
+                    bool hitBudget = DrainSessionRing(session, isFastDrain, out bool tampered, out bool pressureDetected);
+                    moreWorkPending |= hitBudget;
 
-                if (tampered)
-                {
-                    HandleTamperedSession(session);
-                    toRemove.Add(session);
-                    continue;
-                }
+                    bool droppedIncreased = ReportDroppedEventsDelta(session);
+                    if (pressureDetected || droppedIncreased)
+                    {
+                        session.FastDrainUntilTimestamp = nowTicks + s_fastDrainCooldownTicks;
+                        anyFastDrain = true;
+                    }
+                    else if (isFastDrain)
+                    {
+                        anyFastDrain = true;
+                    }
 
-                ServiceChildInjectSlot(session);
-
-                if (IsSessionProcessExited(session, out uint exitCode))
-                {
-                    // Final drain on process exit so tail events are captured.
-                    _ = DrainSessionRing(session, out bool tailTampered);
-                    ReportDroppedEventsDelta(session);
-                    if (tailTampered)
+                    if (tampered)
                     {
                         HandleTamperedSession(session);
-                    }
-                    else
-                    {
-                        EvaluateProcessExitForCircuitBreaker(session.Pid, exitCode);
+                        toRemove.Add(session);
+                        continue;
                     }
 
-                    toRemove.Add(session);
+                    ServiceChildInjectSlot(session);
+
+                    if (IsSessionProcessExited(session, out uint exitCode))
+                    {
+                        // Final drain on process exit so tail events are captured.
+                        _ = DrainSessionRing(session, isFastDrain: true, out bool tailTampered, out _);
+                        _ = ReportDroppedEventsDelta(session);
+                        if (tailTampered)
+                        {
+                            HandleTamperedSession(session);
+                        }
+                        else
+                        {
+                            EvaluateProcessExitForCircuitBreaker(session.Pid, exitCode);
+                        }
+
+                        toRemove.Add(session);
+                    }
+                }
+                finally
+                {
+                    session.ReleaseRef();
                 }
             }
 
@@ -318,20 +374,28 @@ internal sealed unsafe class HookRingConsumer : IDisposable
 
             if (!moreWorkPending && Volatile.Read(ref _stopRequested) == 0)
             {
-                _ = _wakeEvent.WaitOne(SweepIntervalMs);
+                _ = _wakeEvent.WaitOne(anyFastDrain ? FastDrainSweepIntervalMs : SweepIntervalMs);
             }
         }
     }
 
-    private bool DrainSessionRing(HookedProcessSession session, out bool tampered)
+    private bool DrainSessionRing(
+        HookedProcessSession session,
+        bool isFastDrain,
+        out bool tampered,
+        out bool pressureDetected)
     {
         tampered = false;
+        pressureDetected = false;
         SvDataRingHeader* header = session.DataRingHeader;
         SvControlPage* control = session.ControlPage;
         byte* ringBase = session.RingPayloadBase;
         uint capacity = session.RingCapacity;
 
-        if (header is null || control is null || ringBase is null || capacity < 4096u || (capacity & (capacity - 1u)) != 0u)
+        if (header is null
+            || control is null
+            || ringBase is null
+            || !ApiHookInjector.IsValidRingCapacity(capacity))
         {
             tampered = true;
             return false;
@@ -342,11 +406,29 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         Thread.MemoryBarrier();
 
         ulong cursor = session.ReadCursor;
+        if (writeReserve > cursor)
+        {
+            ulong initialUnread = writeReserve - cursor;
+            if (initialUnread <= capacity && initialUnread > (capacity >> 1))
+            {
+                pressureDetected = true;
+            }
+        }
+
+        int maxRecords = (isFastDrain || pressureDetected)
+            ? FastDrainMaxRecordsPerPidPerTick
+            : DefaultMaxRecordsPerPidPerTick;
+        int maxBytes = (isFastDrain || pressureDetected)
+            ? FastDrainMaxBytesPerPidPerTick
+            : DefaultMaxBytesPerPidPerTick;
+
         int recordsProcessed = 0;
         int bytesProcessed = 0;
+        int recordsSincePublish = 0;
+        int bytesSincePublish = 0;
         bool hitBudget = false;
 
-        while (recordsProcessed < MaxRecordsPerPidPerTick && bytesProcessed < MaxBytesPerPidPerTick)
+        while (recordsProcessed < maxRecords && bytesProcessed < maxBytes)
         {
             if (cursor >= writeReserve)
             {
@@ -408,6 +490,18 @@ internal sealed unsafe class HookRingConsumer : IDisposable
                 cursor = nextCursor;
                 recordsProcessed++;
                 bytesProcessed += (int)hdrCopy.TotalSize;
+                recordsSincePublish++;
+                bytesSincePublish += (int)hdrCopy.TotalSize;
+                if (recordsSincePublish >= CursorPublishIntervalRecords
+                    || bytesSincePublish >= CursorPublishIntervalBytes)
+                {
+                    session.ReadCursor = cursor;
+                    Thread.MemoryBarrier();
+                    Volatile.Write(ref control->ReadCursor, cursor);
+                    recordsSincePublish = 0;
+                    bytesSincePublish = 0;
+                }
+
                 continue;
             }
 
@@ -467,9 +561,20 @@ internal sealed unsafe class HookRingConsumer : IDisposable
             cursor = nextCursor;
             recordsProcessed++;
             bytesProcessed += (int)hdrCopy.TotalSize;
+            recordsSincePublish++;
+            bytesSincePublish += (int)hdrCopy.TotalSize;
+            if (recordsSincePublish >= CursorPublishIntervalRecords
+                || bytesSincePublish >= CursorPublishIntervalBytes)
+            {
+                session.ReadCursor = cursor;
+                Thread.MemoryBarrier();
+                Volatile.Write(ref control->ReadCursor, cursor);
+                recordsSincePublish = 0;
+                bytesSincePublish = 0;
+            }
         }
 
-        if (!tampered && cursor < writeReserve && (recordsProcessed >= MaxRecordsPerPidPerTick || bytesProcessed >= MaxBytesPerPidPerTick))
+        if (!tampered && cursor < writeReserve && (recordsProcessed >= maxRecords || bytesProcessed >= maxBytes))
         {
             hitBudget = true;
         }
@@ -495,15 +600,54 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         }
 
         int pos = headerBytes + bodyBytes;
-        string? arg1 = DecodeBoundedUtf8(frame.Slice(pos, rec.Arg1Len));
+        ReadOnlySpan<byte> arg1Span = frame.Slice(pos, rec.Arg1Len);
         pos += rec.Arg1Len;
-        string? arg2 = DecodeBoundedUtf8(frame.Slice(pos, rec.Arg2Len));
+        ReadOnlySpan<byte> arg2Span = frame.Slice(pos, rec.Arg2Len);
         pos += rec.Arg2Len;
         string? detail = DecodeBoundedUtf8(frame.Slice(pos, rec.DetailLen));
 
         (string apiName, string moduleName) = HookAbiMetadata.ResolveApiMetadata((SvApiId)rec.ApiId);
         string category = HookAbiMetadata.FormatCategory((SvApiCategory)rec.Category);
-        string? argsSummary = CombineArgumentsSummary(arg1, arg2);
+        string? argsSummary;
+        if ((rec.EventFlags & HookAbiConstants.EventFlagTlvPayload) != 0)
+        {
+            SvDataRingHeader* ringHeader = session.DataRingHeader;
+            ulong ringAbiHash = ringHeader is not null
+                ? Volatile.Read(ref ringHeader->GeneratedAbiHash)
+                : 0UL;
+            if (ringAbiHash != HookMetadataGenerated.GeneratedAbiHash)
+            {
+                if (!session.AbiHashMismatchLogged)
+                {
+                    session.AbiHashMismatchLogged = true;
+                    if (_logger is not null)
+                    {
+                        HookRingConsumerLog.AbiHashMismatch(
+                            _logger,
+                            session.Pid,
+                            ringAbiHash,
+                            HookMetadataGenerated.GeneratedAbiHash);
+                    }
+                }
+
+                argsSummary = null;
+            }
+            else if (HookMetadataGenerated.TryFormatTlvSummary(rec.ApiId, arg1Span, out string tlvSummary))
+            {
+                argsSummary = tlvSummary;
+            }
+            else
+            {
+                argsSummary = null;
+            }
+        }
+        else
+        {
+            string? arg1 = DecodeBoundedUtf8(arg1Span);
+            string? arg2 = DecodeBoundedUtf8(arg2Span);
+            argsSummary = CombineArgumentsSummary(arg1, arg2);
+        }
+
         string returnStatus = string.Create(CultureInfo.InvariantCulture, $"0x{unchecked((uint)rec.NtStatusOrRet):X8}");
         string? callerModule = FormatCallerModule(rec.CallerTrustTier, rec.CallerRva);
         DateTimeOffset timestamp = ConvertFileTimeUtc(rec.TimestampFileTime);
@@ -939,7 +1083,9 @@ internal sealed unsafe class HookRingConsumer : IDisposable
                 HookInjectionResult result = _injector.TryInjectSuspendedProcess(
                     unchecked((int)childPid),
                     childProcHandle.DangerousGetHandle(),
-                    childThreadHandle.DangerousGetHandle());
+                    childThreadHandle.DangerousGetHandle(),
+                    isRootProcess: false,
+                    activeSessionCount: ActiveSessionCount);
                 if (result.Status == HookInjectionStatus.Injected && result.Session is not null)
                 {
                     RegisterSession(result.Session);
@@ -1106,12 +1252,12 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         }
     }
 
-    private void ReportDroppedEventsDelta(HookedProcessSession session)
+    private bool ReportDroppedEventsDelta(HookedProcessSession session)
     {
         SvDataRingHeader* header = session.DataRingHeader;
         if (header is null)
         {
-            return;
+            return false;
         }
 
         ulong currentDropped = Volatile.Read(ref header->DroppedEvents);
@@ -1120,7 +1266,10 @@ internal sealed unsafe class HookRingConsumer : IDisposable
             ulong delta = currentDropped - session.LastReportedDroppedEvents;
             session.LastReportedDroppedEvents = currentDropped;
             _telemetryCollector.RecordHookRingDropped(delta > long.MaxValue ? long.MaxValue : (long)delta);
+            return true;
         }
+
+        return false;
     }
 
     private void HandleTamperedSession(HookedProcessSession session)
@@ -1356,4 +1505,10 @@ internal static partial class HookRingConsumerLog
         Level = LogLevel.Warning,
         Message = "Rejected tampered ChildInjectSlot handoff from parent PID {ParentPid} targeting PID {ChildPid}: {Detail}")]
     internal static partial void ChildSlotTampered(ILogger logger, int parentPid, uint childPid, string detail);
+
+    [LoggerMessage(
+        EventId = 6304,
+        Level = LogLevel.Warning,
+        Message = "Skipped TLV v2 decoding for PID {Pid} due to GeneratedAbiHash mismatch (ring=0x{RingAbiHash:X16}, expected=0x{ExpectedAbiHash:X16}).")]
+    internal static partial void AbiHashMismatch(ILogger logger, int pid, ulong ringAbiHash, ulong expectedAbiHash);
 }

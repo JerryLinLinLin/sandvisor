@@ -34,7 +34,7 @@ jobs:
           PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          CODE_REGEX='^(src/|tests/|scripts/|Sandvisor\.slnx$|Directory\.Build\.props$|Directory\.Packages\.props$|\.editorconfig$|THIRD-PARTY-NOTICES\.txt$|\.github/workflows/(ci|release)\.yml$)'
+          CODE_REGEX='^(src/|tests/|scripts/|specs/|tools/|Sandvisor\.slnx$|Directory\.Build\.props$|Directory\.Packages\.props$|\.editorconfig$|THIRD-PARTY-NOTICES\.txt$|\.github/workflows/(ci|release)\.yml$)'
 
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
@@ -191,6 +191,9 @@ jobs:
           }
 
           exit 0
+
+      - name: Verify HookGen Generated Metadata Parity
+        run: dotnet run --project tools/Sandvisor.HookGen/Sandvisor.HookGen.csproj -c Release --no-restore -- --check
 
       - name: Build & Verify Sandvisor.Hook (x64 & x86 Native C17)
         shell: pwsh

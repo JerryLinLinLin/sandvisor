@@ -27,8 +27,11 @@ typedef struct SvCallerInfo {
 // Records Sandvisor.Hook's own image range so stack walking never blames self frames.
 void SvCallerSetSelfModule(_In_opt_ const void* module_base, _In_ size_t image_size);
 
-// Classifies return_address provenance using NtQueryVirtualMemory, skipping
-// ntdll/kernelbase/kernel32 forwarding thunks safely when applicable.
+// Invalidates any cached caller image entry matching module_base (called on DLL unload).
+void SvCallerInvalidateModule(_In_opt_ const void* module_base);
+
+// Classifies return_address provenance using a lock-free 32-entry caller image cache
+// with NtQueryVirtualMemory fallback, skipping forwarding OS thunks safely when applicable.
 void SvClassifyCallerAddress(_In_opt_ const void* return_address, _Out_ SvCallerInfo* out_info);
 
 // Classifies return_address directly without stack walking (safe inside JIT/CLR callbacks).

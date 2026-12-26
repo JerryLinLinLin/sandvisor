@@ -17,43 +17,60 @@ extern "C" {
 //
 // Properties:
 // - Strict W^X: trampoline slabs are allocated PAGE_READWRITE, flipped to
-//   PAGE_EXECUTE_READ once per batch, and never flipped back to RW.
+//   PAGE_EXECUTE_READ once per batch, and never flipped back to RW or freed mid-process.
+// - Tiered slabs: 16 KiB slabs during initial startup batch, 4 KiB slabs (capped at 64 / 256 KiB)
+//   for post-init lazy DLL batches.
 // - CET Shadow Stack safe: zero `call $+0; pop` and zero `push/ret` jumps.
-// - CFG safe: 16-byte-aligned trampoline entries registered via
+// - CFG safe: 16-byte-aligned trampoline entries registered in batches (up to 64/call) via
 //   NtSetInformationVirtualMemory(VmCfgCallTargetInformation).
-// - Preserves ntdll!Nt* SSN prefix (+8 on x64, +5 on x86) when target is an
-//   unpatched syscall stub.
+// - Supports same-page -5 hotpatch cave (EB F9) + lock-free chaining when EB F9 is present.
+// - Preserves ntdll!Nt* SSN prefix (+8 on x64, +5 on x86) when target is an unpatched syscall
+//   stub, and enforces strict 16-byte aligned LOCK CMPXCHG16B on x64 14-byte far jumps.
 // - Records original and expected patched 16-byte snapshots for unhook checks.
 
 enum {
-  kSvMaxInstalledHooks = 256u,
+  kSvMaxInstalledHooks = 1024u,
 };
 
+typedef enum SvHookSlotState {
+  kSvHookStateFree = 0u,
+  kSvHookStateActive = 1u,
+  kSvHookStateUnloaded = 2u,
+} SvHookSlotState;
+
 typedef struct SvHookEntry {
+  volatile uint32_t seq;    // Per-slot seqlock: even = stable, odd = writer active
+  volatile uint32_t state;  // SvHookSlotState: 0=Free, 1=Active, 2=Unloaded
   void* target_addr;
   void* patch_addr;
   void* detour_addr;
   void* trampoline_addr;
   void* module_base;
   void** orig_slot;
-  uint32_t patch_len;
-  uint32_t stolen_len;
-  uint32_t ssn_prefix_len;
-  uint32_t is_critical;
-  volatile uint32_t active;
+  const char* name;
+  uint16_t patch_len;
+  uint16_t stolen_len;
+  uint8_t ssn_prefix_len;
+  uint8_t is_critical;
+  uint8_t is_hotpatch;
+  uint8_t verify_len;
   uint8_t original_bytes[16];
   uint8_t expected_bytes[16];
-  const char* name;
 } SvHookEntry;
 
 NTSTATUS SvTrampolineEngineInit(void);
+
+// Transitions slab allocation from 16 KiB initial startup slabs to 4 KiB lazy slabs
+// (capped at 64 lazy slabs / 256 KiB per process).
+void SvTrampolineMarkInitialPhaseComplete(void);
 
 // Begins a hook installation batch sharing one RW slab transitioned one-way RW -> RX
 // (permanently immutable) on SvTrampolineCommitBatch.
 void SvTrampolineBeginBatch(void);
 
 // Finalizes all hooks queued since SvTrampolineBeginBatch: freezes slabs one-way
-// RW -> RX, registers CFG call targets, and atomically patches target prologues.
+// RW -> RX, registers CFG call targets in batches, and atomically patches target prologues
+// with page-coalesced NtProtectVirtualMemory.
 NTSTATUS SvTrampolineCommitBatch(void);
 
 // Installs (or stages if inside a batch) an inline hook on target_addr
@@ -65,8 +82,8 @@ _Success_(NT_SUCCESS(return)) NTSTATUS
                         _In_ void* target_addr, _In_ void* detour_addr,
                         _Outptr_ void** out_trampoline);
 
-// Marks all hooks belonging to module_base inactive upon DLL unload and atomically
-// clears each hook's *orig_slot = NULL so reloaded DLLs are cleanly re-hooked.
+// Marks all hooks belonging to module_base unloaded upon DLL unload, atomically
+// clears each hook's *orig_slot = NULL, and makes their slots recyclable.
 void SvTrampolineMarkModuleUnloaded(_In_opt_ void* module_base);
 
 // Verifies installed hook prologues against expected_bytes.

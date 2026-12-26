@@ -1,0 +1,427 @@
+{
+  "schema_version": 1,
+  "enums": {
+    "PAGE_PROTECT": {
+      "kind": "bitmask",
+      "entries": [
+        { "name": "PAGE_NOACCESS", "value": "0x00000001" },
+        { "name": "PAGE_READONLY", "value": "0x00000002" },
+        { "name": "PAGE_READWRITE", "value": "0x00000004" },
+        { "name": "PAGE_WRITECOPY", "value": "0x00000008" },
+        { "name": "PAGE_EXECUTE", "value": "0x00000010" },
+        { "name": "PAGE_EXECUTE_READ", "value": "0x00000020" },
+        { "name": "PAGE_EXECUTE_READWRITE", "value": "0x00000040" },
+        { "name": "PAGE_EXECUTE_WRITECOPY", "value": "0x00000080" },
+        { "name": "PAGE_GUARD", "value": "0x00000100" },
+        { "name": "PAGE_NOCACHE", "value": "0x00000200" },
+        { "name": "PAGE_WRITECOMBINE", "value": "0x00000400" },
+        { "name": "PAGE_TARGETS_INVALID", "value": "0x40000000" }
+      ]
+    },
+    "MEM_ALLOC_TYPE": {
+      "kind": "bitmask",
+      "entries": [
+        { "name": "MEM_COMMIT", "value": "0x00001000" },
+        { "name": "MEM_RESERVE", "value": "0x00002000" },
+        { "name": "MEM_DECOMMIT", "value": "0x00004000" },
+        { "name": "MEM_RELEASE", "value": "0x00008000" },
+        { "name": "MEM_RESET", "value": "0x00080000" },
+        { "name": "MEM_TOP_DOWN", "value": "0x00100000" },
+        { "name": "MEM_WRITE_WATCH", "value": "0x00200000" },
+        { "name": "MEM_PHYSICAL", "value": "0x00400000" },
+        { "name": "MEM_RESET_UNDO", "value": "0x01000000" },
+        { "name": "MEM_LARGE_PAGES", "value": "0x20000000" }
+      ]
+    },
+    "SECTION_ALLOC_ATTRS": {
+      "kind": "bitmask",
+      "entries": [
+        { "name": "SEC_COMMIT", "value": "0x08000000" },
+        { "name": "SEC_IMAGE", "value": "0x01000000" },
+        { "name": "SEC_IMAGE_NO_EXECUTE", "value": "0x11000000" },
+        { "name": "SEC_RESERVE", "value": "0x04000000" },
+        { "name": "SEC_NOCACHE", "value": "0x10000000" },
+        { "name": "SEC_WRITECOMBINE", "value": "0x40000000" },
+        { "name": "SEC_LARGE_PAGES", "value": "0x80000000" }
+      ]
+    },
+    "FILE_ATTRIBUTES": {
+      "kind": "bitmask",
+      "entries": [
+        { "name": "FILE_ATTRIBUTE_READONLY", "value": "0x00000001" },
+        { "name": "FILE_ATTRIBUTE_HIDDEN", "value": "0x00000002" },
+        { "name": "FILE_ATTRIBUTE_SYSTEM", "value": "0x00000004" },
+        { "name": "FILE_ATTRIBUTE_DIRECTORY", "value": "0x00000010" },
+        { "name": "FILE_ATTRIBUTE_ARCHIVE", "value": "0x00000020" },
+        { "name": "FILE_ATTRIBUTE_DEVICE", "value": "0x00000040" },
+        { "name": "FILE_ATTRIBUTE_NORMAL", "value": "0x00000080" },
+        { "name": "FILE_ATTRIBUTE_TEMPORARY", "value": "0x00000100" },
+        { "name": "FILE_ATTRIBUTE_SPARSE_FILE", "value": "0x00000200" },
+        { "name": "FILE_ATTRIBUTE_REPARSE_POINT", "value": "0x00000400" },
+        { "name": "FILE_ATTRIBUTE_COMPRESSED", "value": "0x00000800" },
+        { "name": "FILE_ATTRIBUTE_OFFLINE", "value": "0x00001000" },
+        { "name": "FILE_ATTRIBUTE_NOT_CONTENT_INDEXED", "value": "0x00002000" },
+        { "name": "FILE_ATTRIBUTE_ENCRYPTED", "value": "0x00004000" }
+      ]
+    },
+    "FILE_ACCESS_MASK": {
+      "kind": "bitmask",
+      "entries": [
+        { "name": "FILE_ALL_ACCESS", "value": "0x001F01FF" },
+        { "name": "GENERIC_READ", "value": "0x80000000" },
+        { "name": "GENERIC_WRITE", "value": "0x40000000" },
+        { "name": "GENERIC_EXECUTE", "value": "0x20000000" },
+        { "name": "GENERIC_ALL", "value": "0x10000000" },
+        { "name": "MAXIMUM_ALLOWED", "value": "0x02000000" },
+        { "name": "DELETE", "value": "0x00010000" },
+        { "name": "READ_CONTROL", "value": "0x00020000" },
+        { "name": "WRITE_DAC", "value": "0x00040000" },
+        { "name": "WRITE_OWNER", "value": "0x00080000" },
+        { "name": "SYNCHRONIZE", "value": "0x00100000" },
+        { "name": "FILE_READ_DATA", "value": "0x00000001" },
+        { "name": "FILE_WRITE_DATA", "value": "0x00000002" },
+        { "name": "FILE_APPEND_DATA", "value": "0x00000004" },
+        { "name": "FILE_READ_EA", "value": "0x00000008" },
+        { "name": "FILE_WRITE_EA", "value": "0x00000010" },
+        { "name": "FILE_EXECUTE", "value": "0x00000020" },
+        { "name": "FILE_DELETE_CHILD", "value": "0x00000040" },
+        { "name": "FILE_READ_ATTRIBUTES", "value": "0x00000080" },
+        { "name": "FILE_WRITE_ATTRIBUTES", "value": "0x00000100" }
+      ]
+    },
+    "FILE_SHARE_MODE": {
+      "kind": "bitmask",
+      "entries": [
+        { "name": "FILE_SHARE_READ", "value": "0x00000001" },
+        { "name": "FILE_SHARE_WRITE", "value": "0x00000002" },
+        { "name": "FILE_SHARE_DELETE", "value": "0x00000004" }
+      ]
+    },
+    "FILE_CREATE_DISPOSITION": {
+      "kind": "enum",
+      "entries": [
+        { "name": "FILE_SUPERSEDE", "value": "0" },
+        { "name": "FILE_OPEN", "value": "1" },
+        { "name": "FILE_CREATE", "value": "2" },
+        { "name": "FILE_OPEN_IF", "value": "3" },
+        { "name": "FILE_OVERWRITE", "value": "4" },
+        { "name": "FILE_OVERWRITE_IF", "value": "5" }
+      ]
+    },
+    "FILE_INFO_CLASS": {
+      "kind": "enum",
+      "entries": [
+        { "name": "FileBasicInformation", "value": "4" },
+        { "name": "FileRenameInformation", "value": "10" },
+        { "name": "FileLinkInformation", "value": "11" },
+        { "name": "FileDispositionInformation", "value": "13" },
+        { "name": "FileEndOfFileInformation", "value": "20" },
+        { "name": "FileDispositionInformationEx", "value": "64" },
+        { "name": "FileRenameInformationEx", "value": "65" }
+      ]
+    },
+    "PROCESS_ACCESS": {
+      "kind": "bitmask",
+      "entries": [
+        { "name": "PROCESS_ALL_ACCESS", "value": "0x001FFFFF" },
+        { "name": "PROCESS_ALL_ACCESS_XP", "value": "0x001F0FFF" },
+        { "name": "PROCESS_TERMINATE", "value": "0x00000001" },
+        { "name": "PROCESS_CREATE_THREAD", "value": "0x00000002" },
+        { "name": "PROCESS_SET_SESSIONID", "value": "0x00000004" },
+        { "name": "PROCESS_VM_OPERATION", "value": "0x00000008" },
+        { "name": "PROCESS_VM_READ", "value": "0x00000010" },
+        { "name": "PROCESS_VM_WRITE", "value": "0x00000020" },
+        { "name": "PROCESS_DUP_HANDLE", "value": "0x00000040" },
+        { "name": "PROCESS_CREATE_PROCESS", "value": "0x00000080" },
+        { "name": "PROCESS_SET_QUOTA", "value": "0x00000100" },
+        { "name": "PROCESS_SET_INFORMATION", "value": "0x00000200" },
+        { "name": "PROCESS_QUERY_INFORMATION", "value": "0x00000400" },
+        { "name": "PROCESS_SUSPEND_RESUME", "value": "0x00000800" },
+        { "name": "PROCESS_QUERY_LIMITED_INFORMATION", "value": "0x00001000" },
+        { "name": "DELETE", "value": "0x00010000" },
+        { "name": "READ_CONTROL", "value": "0x00020000" },
+        { "name": "WRITE_DAC", "value": "0x00040000" },
+        { "name": "WRITE_OWNER", "value": "0x00080000" },
+        { "name": "SYNCHRONIZE", "value": "0x00100000" },
+        { "name": "MAXIMUM_ALLOWED", "value": "0x02000000" }
+      ]
+    },
+    "THREAD_ACCESS": {
+      "kind": "bitmask",
+      "entries": [
+        { "name": "THREAD_ALL_ACCESS", "value": "0x001FFFFF" },
+        { "name": "THREAD_TERMINATE", "value": "0x00000001" },
+        { "name": "THREAD_SUSPEND_RESUME", "value": "0x00000002" },
+        { "name": "THREAD_ALERT", "value": "0x00000004" },
+        { "name": "THREAD_GET_CONTEXT", "value": "0x00000008" },
+        { "name": "THREAD_SET_CONTEXT", "value": "0x00000010" },
+        { "name": "THREAD_SET_INFORMATION", "value": "0x00000020" },
+        { "name": "THREAD_QUERY_INFORMATION", "value": "0x00000040" },
+        { "name": "THREAD_SET_THREAD_TOKEN", "value": "0x00000080" },
+        { "name": "THREAD_IMPERSONATE", "value": "0x00000100" },
+        { "name": "THREAD_DIRECT_IMPERSONATION", "value": "0x00000200" },
+        { "name": "THREAD_SET_LIMITED_INFORMATION", "value": "0x00000400" },
+        { "name": "THREAD_QUERY_LIMITED_INFORMATION", "value": "0x00000800" },
+        { "name": "DELETE", "value": "0x00010000" },
+        { "name": "SYNCHRONIZE", "value": "0x00100000" },
+        { "name": "MAXIMUM_ALLOWED", "value": "0x02000000" }
+      ]
+    },
+    "TOOLHELP_FLAGS": {
+      "kind": "bitmask",
+      "entries": [
+        { "name": "TH32CS_SNAPHEAPLIST", "value": "0x00000001" },
+        { "name": "TH32CS_SNAPPROCESS", "value": "0x00000002" },
+        { "name": "TH32CS_SNAPTHREAD", "value": "0x00000004" },
+        { "name": "TH32CS_SNAPMODULE", "value": "0x00000008" },
+        { "name": "TH32CS_SNAPMODULE32", "value": "0x00000010" },
+        { "name": "TH32CS_INHERIT", "value": "0x80000000" }
+      ]
+    },
+    "REG_VALUE_TYPE": {
+      "kind": "enum",
+      "entries": [
+        { "name": "REG_NONE", "value": "0" },
+        { "name": "REG_SZ", "value": "1" },
+        { "name": "REG_EXPAND_SZ", "value": "2" },
+        { "name": "REG_BINARY", "value": "3" },
+        { "name": "REG_DWORD", "value": "4" },
+        { "name": "REG_DWORD_BIG_ENDIAN", "value": "5" },
+        { "name": "REG_LINK", "value": "6" },
+        { "name": "REG_MULTI_SZ", "value": "7" },
+        { "name": "REG_RESOURCE_LIST", "value": "8" },
+        { "name": "REG_FULL_RESOURCE_DESCRIPTOR", "value": "9" },
+        { "name": "REG_RESOURCE_REQUIREMENTS_LIST", "value": "10" },
+        { "name": "REG_QWORD", "value": "11" }
+      ]
+    },
+    "SYSTEM_METRICS": {
+      "kind": "enum",
+      "entries": [
+        { "name": "SM_CXSCREEN", "value": "0" },
+        { "name": "SM_CYSCREEN", "value": "1" },
+        { "name": "SM_CXFULLSCREEN", "value": "16" },
+        { "name": "SM_CYFULLSCREEN", "value": "17" },
+        { "name": "SM_DEBUG", "value": "22" },
+        { "name": "SM_CMOUSEBUTTONS", "value": "43" },
+        { "name": "SM_CLEANBOOT", "value": "67" },
+        { "name": "SM_CXVIRTUALSCREEN", "value": "78" },
+        { "name": "SM_CYVIRTUALSCREEN", "value": "79" },
+        { "name": "SM_CMONITORS", "value": "80" },
+        { "name": "SM_REMOTESESSION", "value": "0x1000" },
+        { "name": "SM_SHUTTINGDOWN", "value": "0x2000" },
+        { "name": "SM_REMOTECONTROL", "value": "0x2001" },
+        { "name": "SM_CONVERTIBLESLATEMODE", "value": "0x2003" }
+      ]
+    },
+    "SYSTEM_INFO_CLASS": {
+      "kind": "enum",
+      "entries": [
+        { "name": "SystemBasicInformation", "value": "0" },
+        { "name": "SystemPerformanceInformation", "value": "2" },
+        { "name": "SystemTimeOfDayInformation", "value": "3" },
+        { "name": "SystemProcessInformation", "value": "5" },
+        { "name": "SystemProcessorPerformanceInformation", "value": "8" },
+        { "name": "SystemModuleInformation", "value": "11" },
+        { "name": "SystemHandleInformation", "value": "16" },
+        { "name": "SystemKernelDebuggerInformation", "value": "35" },
+        { "name": "SystemExtendedHandleInformation", "value": "64" },
+        { "name": "SystemFirmwareTableInformation", "value": "76" },
+        { "name": "SystemCodeIntegrityInformation", "value": "103" },
+        { "name": "SystemPolicyInformation", "value": "123" },
+        { "name": "SystemKernelDebuggerInformationEx", "value": "149" },
+        { "name": "SystemSecureBootInformation", "value": "196" }
+      ]
+    },
+    "PROCESS_INFO_CLASS": {
+      "kind": "enum",
+      "entries": [
+        { "name": "ProcessBasicInformation", "value": "0" },
+        { "name": "ProcessDebugPort", "value": "7" },
+        { "name": "ProcessWow64Information", "value": "26" },
+        { "name": "ProcessImageFileName", "value": "27" },
+        { "name": "ProcessBreakOnTermination", "value": "29" },
+        { "name": "ProcessDebugObjectHandle", "value": "30" },
+        { "name": "ProcessDebugFlags", "value": "31" },
+        { "name": "ProcessCookie", "value": "36" },
+        { "name": "ProcessInstrumentationCallback", "value": "40" },
+        { "name": "ProcessImageFileNameWin32", "value": "43" },
+        { "name": "ProcessMitigationPolicy", "value": "52" },
+        { "name": "ProcessCommandLineInformation", "value": "60" }
+      ]
+    },
+    "THREAD_INFO_CLASS": {
+      "kind": "enum",
+      "entries": [
+        { "name": "ThreadBasicInformation", "value": "0" },
+        { "name": "ThreadImpersonationToken", "value": "5" },
+        { "name": "ThreadQuerySetWin32StartAddress", "value": "9" },
+        { "name": "ThreadHideFromDebugger", "value": "17" },
+        { "name": "ThreadBreakOnTermination", "value": "25" },
+        { "name": "ThreadNameInformation", "value": "38" }
+      ]
+    },
+    "FSCTL_CODE": {
+      "kind": "enum",
+      "entries": [
+        { "name": "FSCTL_SET_COMPRESSION", "value": "0x00090010" },
+        { "name": "FSCTL_LOCK_VOLUME", "value": "0x00090018" },
+        { "name": "FSCTL_UNLOCK_VOLUME", "value": "0x0009001C" },
+        { "name": "FSCTL_DISMOUNT_VOLUME", "value": "0x00090020" },
+        { "name": "FSCTL_GET_RETRIEVAL_POINTERS", "value": "0x0009003C" },
+        { "name": "FSCTL_SET_REPARSE_POINT", "value": "0x000900A4" },
+        { "name": "FSCTL_GET_REPARSE_POINT", "value": "0x000900A8" },
+        { "name": "FSCTL_DELETE_REPARSE_POINT", "value": "0x000900AC" },
+        { "name": "FSCTL_SET_SPARSE", "value": "0x000900C4" },
+        { "name": "FSCTL_SET_ZERO_DATA", "value": "0x000900C8" },
+        { "name": "FSCTL_SET_ENCRYPTION", "value": "0x000900D7" },
+        { "name": "FSCTL_DELETE_USN_JOURNAL", "value": "0x000900EB" },
+        { "name": "FSCTL_QUERY_USN_JOURNAL", "value": "0x000900F4" }
+      ]
+    },
+    "OBJECT_INFO_CLASS": {
+      "kind": "enum",
+      "entries": [
+        { "name": "ObjectBasicInformation", "value": "0" },
+        { "name": "ObjectNameInformation", "value": "1" },
+        { "name": "ObjectTypeInformation", "value": "2" },
+        { "name": "ObjectTypesInformation", "value": "3" },
+        { "name": "ObjectHandleFlagInformation", "value": "4" }
+      ]
+    },
+    "WINHTTP_OPTION": {
+      "kind": "enum",
+      "entries": [
+        { "name": "WINHTTP_OPTION_CONNECT_TIMEOUT", "value": "3" },
+        { "name": "WINHTTP_OPTION_SEND_TIMEOUT", "value": "5" },
+        { "name": "WINHTTP_OPTION_RECEIVE_TIMEOUT", "value": "6" },
+        { "name": "WINHTTP_OPTION_USERNAME", "value": "9" },
+        { "name": "WINHTTP_OPTION_PASSWORD", "value": "10" },
+        { "name": "WINHTTP_OPTION_SECURITY_FLAGS", "value": "31" },
+        { "name": "WINHTTP_OPTION_PROXY", "value": "38" },
+        { "name": "WINHTTP_OPTION_USER_AGENT", "value": "45" },
+        { "name": "WINHTTP_OPTION_REDIRECT_POLICY", "value": "77" },
+        { "name": "WINHTTP_OPTION_SECURE_PROTOCOLS", "value": "84" },
+        { "name": "WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET", "value": "114" },
+        { "name": "WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL", "value": "133" }
+      ]
+    },
+    "SC_MANAGER_ACCESS": {
+      "kind": "bitmask",
+      "entries": [
+        { "name": "SC_MANAGER_ALL_ACCESS", "value": "0x000F003F" },
+        { "name": "SC_MANAGER_CONNECT", "value": "0x00000001" },
+        { "name": "SC_MANAGER_CREATE_SERVICE", "value": "0x00000002" },
+        { "name": "SC_MANAGER_ENUMERATE_SERVICE", "value": "0x00000004" },
+        { "name": "SC_MANAGER_LOCK", "value": "0x00000008" },
+        { "name": "SC_MANAGER_QUERY_LOCK_STATUS", "value": "0x00000010" },
+        { "name": "SC_MANAGER_MODIFY_BOOT_CONFIG", "value": "0x00000020" },
+        { "name": "DELETE", "value": "0x00010000" },
+        { "name": "READ_CONTROL", "value": "0x00020000" },
+        { "name": "WRITE_DAC", "value": "0x00040000" },
+        { "name": "WRITE_OWNER", "value": "0x00080000" },
+        { "name": "MAXIMUM_ALLOWED", "value": "0x02000000" },
+        { "name": "GENERIC_ALL", "value": "0x10000000" },
+        { "name": "GENERIC_EXECUTE", "value": "0x20000000" },
+        { "name": "GENERIC_WRITE", "value": "0x40000000" },
+        { "name": "GENERIC_READ", "value": "0x80000000" }
+      ]
+    },
+    "SERVICE_ACCESS": {
+      "kind": "bitmask",
+      "entries": [
+        { "name": "SERVICE_ALL_ACCESS", "value": "0x000F01FF" },
+        { "name": "SERVICE_QUERY_CONFIG", "value": "0x00000001" },
+        { "name": "SERVICE_CHANGE_CONFIG", "value": "0x00000002" },
+        { "name": "SERVICE_QUERY_STATUS", "value": "0x00000004" },
+        { "name": "SERVICE_ENUMERATE_DEPENDENTS", "value": "0x00000008" },
+        { "name": "SERVICE_START", "value": "0x00000010" },
+        { "name": "SERVICE_STOP", "value": "0x00000020" },
+        { "name": "SERVICE_PAUSE_CONTINUE", "value": "0x00000040" },
+        { "name": "SERVICE_INTERROGATE", "value": "0x00000080" },
+        { "name": "SERVICE_USER_DEFINED_CONTROL", "value": "0x00000100" },
+        { "name": "DELETE", "value": "0x00010000" },
+        { "name": "READ_CONTROL", "value": "0x00020000" },
+        { "name": "WRITE_DAC", "value": "0x00040000" },
+        { "name": "WRITE_OWNER", "value": "0x00080000" },
+        { "name": "MAXIMUM_ALLOWED", "value": "0x02000000" },
+        { "name": "GENERIC_ALL", "value": "0x10000000" },
+        { "name": "GENERIC_EXECUTE", "value": "0x20000000" },
+        { "name": "GENERIC_WRITE", "value": "0x40000000" },
+        { "name": "GENERIC_READ", "value": "0x80000000" }
+      ]
+    },
+    "SERVICE_START_TYPE": {
+      "kind": "enum",
+      "entries": [
+        { "name": "SERVICE_BOOT_START", "value": "0" },
+        { "name": "SERVICE_SYSTEM_START", "value": "1" },
+        { "name": "SERVICE_AUTO_START", "value": "2" },
+        { "name": "SERVICE_DEMAND_START", "value": "3" },
+        { "name": "SERVICE_DISABLED", "value": "4" }
+      ]
+    },
+    "FIRMWARE_PROVIDER": {
+      "kind": "enum",
+      "entries": [
+        { "name": "ACPI", "value": "0x41435049" },
+        { "name": "FIRM", "value": "0x4649524D" },
+        { "name": "RSMB", "value": "0x52534D42" }
+      ]
+    },
+    "TLS_SECRET_LABEL": {
+      "kind": "enum",
+      "entries": [
+        { "name": "CLIENT_RANDOM", "value": "1" },
+        { "name": "CLIENT_HANDSHAKE_TRAFFIC_SECRET", "value": "2" },
+        { "name": "SERVER_HANDSHAKE_TRAFFIC_SECRET", "value": "3" },
+        { "name": "CLIENT_TRAFFIC_SECRET_0", "value": "4" },
+        { "name": "SERVER_TRAFFIC_SECRET_0", "value": "5" },
+        { "name": "EXPORTER_SECRET", "value": "6" },
+        { "name": "CLIENT_EARLY_TRAFFIC_SECRET", "value": "7" },
+        { "name": "EARLY_EXPORTER_SECRET", "value": "8" }
+      ]
+    },
+    "WINDOWS_HOOK_TYPE": {
+      "kind": "enum",
+      "entries": [
+        { "name": "WH_MSGFILTER", "value": "0xFFFFFFFF" },
+        { "name": "WH_JOURNALRECORD", "value": "0" },
+        { "name": "WH_JOURNALPLAYBACK", "value": "1" },
+        { "name": "WH_KEYBOARD", "value": "2" },
+        { "name": "WH_GETMESSAGE", "value": "3" },
+        { "name": "WH_CALLWNDPROC", "value": "4" },
+        { "name": "WH_CBT", "value": "5" },
+        { "name": "WH_SYSMSGFILTER", "value": "6" },
+        { "name": "WH_MOUSE", "value": "7" },
+        { "name": "WH_DEBUG", "value": "9" },
+        { "name": "WH_SHELL", "value": "10" },
+        { "name": "WH_FOREGROUNDIDLE", "value": "11" },
+        { "name": "WH_CALLWNDPROCRET", "value": "12" },
+        { "name": "WH_KEYBOARD_LL", "value": "13" },
+        { "name": "WH_MOUSE_LL", "value": "14" }
+      ]
+    },
+    "CLIPBOARD_FORMAT": {
+      "kind": "enum",
+      "entries": [
+        { "name": "CF_TEXT", "value": "1" },
+        { "name": "CF_BITMAP", "value": "2" },
+        { "name": "CF_OEMTEXT", "value": "7" },
+        { "name": "CF_DIB", "value": "8" },
+        { "name": "CF_UNICODETEXT", "value": "13" },
+        { "name": "CF_HDROP", "value": "15" }
+      ]
+    },
+    "COMPRESSION_FORMAT": {
+      "kind": "enum",
+      "entries": [
+        { "name": "COMPRESSION_FORMAT_NONE", "value": "0" },
+        { "name": "COMPRESSION_FORMAT_DEFAULT", "value": "1" },
+        { "name": "COMPRESSION_FORMAT_LZNT1", "value": "2" },
+        { "name": "COMPRESSION_FORMAT_XPRESS", "value": "3" },
+        { "name": "COMPRESSION_FORMAT_XPRESS_HUFF", "value": "4" }
+      ]
+    }
+  }
+}

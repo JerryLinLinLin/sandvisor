@@ -31,6 +31,7 @@ internal sealed unsafe class HookedProcessSession : IDisposable
 
     private RegisteredWaitHandle? _registeredDataWait;
     private RegisteredWaitHandle? _registeredExitWait;
+    private int _refCount = 1;
     private int _disposed;
 
     public HookedProcessSession(
@@ -77,7 +78,15 @@ internal sealed unsafe class HookedProcessSession : IDisposable
 
     public uint LastChildSeqHandled { get; set; }
 
+    public uint LastSnapHeadSeqObserved { get; set; }
+
+    public int SnapshotAttemptCount { get; set; }
+
+    public long FastDrainUntilTimestamp { get; set; }
+
     public bool IsTampered { get; set; }
+
+    public bool AbiHashMismatchLogged { get; set; }
 
     public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
@@ -122,6 +131,31 @@ internal sealed unsafe class HookedProcessSession : IDisposable
         }
     }
 
+    public bool TryAddRef()
+    {
+        while (true)
+        {
+            int current = Volatile.Read(ref _refCount);
+            if (current <= 0)
+            {
+                return false;
+            }
+
+            if (Interlocked.CompareExchange(ref _refCount, current + 1, current) == current)
+            {
+                return true;
+            }
+        }
+    }
+
+    public void ReleaseRef()
+    {
+        if (Interlocked.Decrement(ref _refCount) == 0)
+        {
+            ReleaseHandlesCore();
+        }
+    }
+
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
@@ -140,14 +174,19 @@ internal sealed unsafe class HookedProcessSession : IDisposable
             Volatile.Write(ref ctrl->KillSwitch, 1u);
         }
 
-        // Synchronously unregister ThreadPool wait registrations BEFORE disposing wait wrappers or
-        // underlying OS kernel handles so WaitForMultipleObjects never observes a closed handle.
+        // Synchronously unregister ThreadPool wait registrations BEFORE releasing the owner ref
+        // so WaitForMultipleObjects never observes a closed handle.
         RegisteredWaitHandle? dataWait = Interlocked.Exchange(ref _registeredDataWait, null);
         UnregisterWaitSynchronously(dataWait);
 
         RegisteredWaitHandle? exitWait = Interlocked.Exchange(ref _registeredExitWait, null);
         UnregisterWaitSynchronously(exitWait);
 
+        ReleaseRef();
+    }
+
+    private void ReleaseHandlesCore()
+    {
         _dataReadyWaitHandle.Dispose();
         _processExitWaitHandle.Dispose();
         _dataViewHandle.Dispose();
@@ -186,6 +225,7 @@ internal sealed unsafe class ApiHookInjector
     private const uint DynamicCodeProhibitBit = 0x00000001u;
     private const uint BinarySignatureMicrosoftOrStoreMask = 0x00000003u;
     private const byte PsProtectedTypeMask = 0x07;
+    private const int HighSessionCountStepDownThreshold = 48;
 
     private static readonly Lock s_wow64ExportCacheLock = new();
     private static uint s_cachedWow64LdrLoadDllRva;
@@ -207,7 +247,9 @@ internal sealed unsafe class ApiHookInjector
         int pid,
         nint processHandle,
         nint threadHandle,
-        uint enabledCategoriesMask = HookAbiConstants.CategoryMaskAll)
+        uint enabledCategoriesMask = HookAbiConstants.CategoryMaskAll,
+        bool isRootProcess = true,
+        int activeSessionCount = 0)
     {
         if (pid <= 4
             || pid == Environment.ProcessId
@@ -333,10 +375,11 @@ internal sealed unsafe class ApiHookInjector
                 }
             }
 
-            // 2. Create unnamed ControlSection (4 KiB), DataSection (4 KiB + 1 MiB), and events.
-            const uint RingCap = HookAbiConstants.DefaultRingCapacityBytes;
+            // 2. Create unnamed ControlSection (4 KiB), adaptive DataSection (4 KiB + ring), and events.
+            string? targetImagePath = TryQueryProcessImageName(processHandle);
+            uint ringCap = SelectRingCapacityBytes(isRootProcess, targetImagePath, activeSessionCount);
             long ctrlSectionBytes = HookAbiConstants.ControlPageSizeBytes;
-            long dataSectionBytes = HookAbiConstants.DataRingHeaderSizeBytes + RingCap;
+            long dataSectionBytes = HookAbiConstants.DataRingHeaderSizeBytes + ringCap;
 
             ntStatus = HookNative.NtCreateSection(
                 out nint rawCtrlSec,
@@ -413,12 +456,20 @@ internal sealed unsafe class ApiHookInjector
             ctrlPtr->Magic = HookAbiConstants.ControlPageMagic;
             ctrlPtr->Version = HookAbiConstants.HookAbiVersion;
             ctrlPtr->TargetPid = (uint)pid;
-            ctrlPtr->Flags = HookAbiConstants.ControlFlagEnableUser32Hook;
+            ctrlPtr->Flags = isWow64
+                ? HookAbiConstants.ControlFlagEnableUser32Hook
+                : HookAbiConstants.ControlFlagEnableUser32Hook | HookAbiConstants.ControlFlagEnableSyscallInstrumentation;
             ctrlPtr->ProcessStartKey = processStartKey;
             ctrlPtr->ReadCursor = 0ul;
             ctrlPtr->KillSwitch = 0u;
             ctrlPtr->EnabledCategoriesMask = enabledCategoriesMask;
             ctrlPtr->LastInjectAckSeq = 0u;
+            ctrlPtr->Reserved0 = 0u;
+            ctrlPtr->ProfileTier = (uint)SvHookProfileTier.Balanced;
+            ctrlPtr->NoisePolicyFlags = HookAbiConstants.NoisePolicyDefault;
+            ctrlPtr->HotApiRateCapPerSec = HookAbiConstants.DefaultHotApiRateCapPerSec;
+            ctrlPtr->MaxMemorySnapshots = HookAbiConstants.DefaultMaxMemorySnapshots;
+            ctrlPtr->HookGroupDisableMask = 0ul;
 
             nint dataInitBase = nint.Zero;
             nuint dataInitSize = (nuint)dataSectionBytes;
@@ -444,7 +495,7 @@ internal sealed unsafe class ApiHookInjector
                 NativeMemory.Clear(dataInitHdr, (nuint)HookAbiConstants.DataRingHeaderSizeBytes);
                 dataInitHdr->Magic = HookAbiConstants.DataRingMagic;
                 dataInitHdr->Version = HookAbiConstants.HookAbiVersion;
-                dataInitHdr->RingCapacity = RingCap;
+                dataInitHdr->RingCapacity = ringCap;
                 dataInitHdr->TargetArch = isWow64 ? 32u : 64u;
             }
             finally
@@ -535,13 +586,17 @@ internal sealed unsafe class ApiHookInjector
                 return new HookInjectionResult(HookInjectionStatus.Failed, null, $"NtWriteVirtualMemory(block)=0x{unchecked((uint)ntStatus):X8}");
             }
 
-            // Duplicate a local handle to monitor process exit and duplicate child handles for ChildInjectSlot.
+            // Duplicate a local handle to monitor process exit, read target memory out-of-process,
+            // and duplicate child/thread handles for ChildInjectSlot and MemorySnapshotWorker.
             if (!HookNative.DuplicateHandle(
                 self,
                 processHandle,
                 self,
                 out nint rawDupProc,
-                HookNative.ProcessQueryLimitedInformation | HookNative.ProcessDupHandle | HookNative.Synchronize,
+                HookNative.ProcessQueryLimitedInformation
+                    | HookNative.ProcessVmRead
+                    | HookNative.ProcessDupHandle
+                    | HookNative.Synchronize,
                 inheritHandle: false,
                 0u))
             {
@@ -564,7 +619,7 @@ internal sealed unsafe class ApiHookInjector
                 pid,
                 isWow64,
                 processStartKey,
-                RingCap,
+                ringCap,
                 dupProcessHandle,
                 ctrlSecHandle,
                 dataSecHandle,
@@ -602,6 +657,76 @@ internal sealed unsafe class ApiHookInjector
                 ctrlSecHandle?.Dispose();
             }
         }
+    }
+
+    internal static uint SelectRingCapacityBytes(
+        bool isRootProcess,
+        string? processImagePath,
+        int activeSessionCount)
+    {
+        uint selected;
+        if (isRootProcess || IsHighThroughputProcess(processImagePath))
+        {
+            selected = HookAbiConstants.DefaultRingCapacityBytes;
+        }
+        else if (activeSessionCount > HighSessionCountStepDownThreshold)
+        {
+            selected = HookAbiConstants.ChildSteppedDownRingCapacityBytes;
+        }
+        else
+        {
+            selected = HookAbiConstants.ChildDefaultRingCapacityBytes;
+        }
+
+        return IsValidRingCapacity(selected) ? selected : HookAbiConstants.DefaultRingCapacityBytes;
+    }
+
+    internal static bool IsValidRingCapacity(uint capacity)
+    {
+        return capacity >= (uint)HookAbiConstants.MinRingCapacityBytes
+            && capacity <= (uint)HookAbiConstants.MaxRingCapacityBytes
+            && (capacity & (capacity - 1u)) == 0u;
+    }
+
+    private static bool IsHighThroughputProcess(string? processImagePath)
+    {
+        if (string.IsNullOrWhiteSpace(processImagePath))
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> span = processImagePath.AsSpan().Trim();
+        int lastSep = span.LastIndexOfAny('\\', '/');
+        ReadOnlySpan<char> fileName = lastSep >= 0 ? span[(lastSep + 1)..] : span;
+        if (fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            fileName = fileName[..^4];
+        }
+
+        return fileName.Equals("powershell", StringComparison.OrdinalIgnoreCase)
+            || fileName.Equals("pwsh", StringComparison.OrdinalIgnoreCase)
+            || fileName.Equals("wscript", StringComparison.OrdinalIgnoreCase)
+            || fileName.Equals("cscript", StringComparison.OrdinalIgnoreCase)
+            || fileName.Equals("mshta", StringComparison.OrdinalIgnoreCase)
+            || fileName.Equals("cmd", StringComparison.OrdinalIgnoreCase)
+            || fileName.Equals("chrome", StringComparison.OrdinalIgnoreCase)
+            || fileName.Equals("msedge", StringComparison.OrdinalIgnoreCase)
+            || fileName.Equals("firefox", StringComparison.OrdinalIgnoreCase)
+            || fileName.Equals("dotnet", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? TryQueryProcessImageName(nint processHandle)
+    {
+        char* nameBuf = stackalloc char[HookAbiConstants.BootstrapMaxPathChars];
+        uint size = HookAbiConstants.BootstrapMaxPathChars;
+        if (!HookNative.QueryFullProcessImageNameW(processHandle, 0u, nameBuf, ref size)
+            || size == 0u
+            || size >= HookAbiConstants.BootstrapMaxPathChars)
+        {
+            return null;
+        }
+
+        return new string(nameBuf, 0, (int)size);
     }
 
     private static bool ShouldFailOpenSkip(nint processHandle, out string reason)

@@ -60,6 +60,7 @@ typedef BOOL(WINAPI* InjIsWow64Process2Fn)(HANDLE process, USHORT* process_machi
 
 typedef struct InjStats {
   uint64_t total_events;
+  uint64_t tlv_events;
   uint64_t pad_wraps;
   uint64_t memory_payloads;
   uint64_t memory_payload_mz_verified;
@@ -443,6 +444,19 @@ static size_t BuildApcBootstrapStubX86(uint8_t out_code[256]) {
 // Zero-Trust MPSC Ring Consumer (strictly PAGE_READONLY on DataRing)
 // ---------------------------------------------------------------------------
 
+static bool ContainsAsciiBytes(const uint8_t* haystack, size_t haystack_len, const char* needle) {
+  const size_t needle_len = strlen(needle);
+  if (haystack == NULL || needle_len == 0u || haystack_len < needle_len) {
+    return false;
+  }
+  for (size_t i = 0u; i + needle_len <= haystack_len; ++i) {
+    if (memcmp(haystack + i, needle, needle_len) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool ValidateAndConsumeRecord(const uint8_t* ring_view, uint32_t ring_capacity,
                                      uint64_t* io_cursor, uint64_t write_reserve_snapshot,
                                      InjStats* stats, bool* out_tampered) {
@@ -616,15 +630,12 @@ static bool ValidateAndConsumeRecord(const uint8_t* ring_view, uint32_t ring_cap
     return false;
   }
 
-  const char* arg1 =
-      (const char*)(private_frame + sizeof(SvRingRecordHeader) + sizeof(SvApiEventRecord));
-  char arg1_z[kSvMaxArgBytes + 1u] = {0};
-  if (rec->arg1_len > 0u && rec->arg1_len <= kSvMaxArgBytes) {
-    memcpy(arg1_z, arg1, rec->arg1_len);
-    arg1_z[rec->arg1_len] = '\0';
-  }
+  const uint8_t* arg1_bytes = private_frame + sizeof(SvRingRecordHeader) + sizeof(SvApiEventRecord);
 
   stats->total_events++;
+  if ((rec->event_flags & kSvEventFlagTlvPayload) != 0u) {
+    stats->tlv_events++;
+  }
   if (rec->category == (uint16_t)kSvApiCatRegistry) {
     stats->registry_events++;
   }
@@ -635,7 +646,8 @@ static bool ValidateAndConsumeRecord(const uint8_t* ring_view, uint32_t ring_cap
       break;
     case kSvApiNtCreateFile:
       stats->nt_create_file_events++;
-      if (rec->arg1_len > 0u && strstr(arg1_z, "sv_grandchild_probe_marker") != NULL) {
+      if (rec->arg1_len > 0u &&
+          ContainsAsciiBytes(arg1_bytes, rec->arg1_len, "sv_grandchild_probe_marker")) {
         stats->saw_grandchild_marker = true;
       }
       break;
@@ -662,7 +674,8 @@ static bool ValidateAndConsumeRecord(const uint8_t* ring_view, uint32_t ring_cap
       break;
     case kSvApiOpenSslSetSni:
       stats->openssl_sni_events++;
-      if (strstr(arg1_z, "api.sandvisor.test") != NULL) {
+      if (rec->arg1_len > 0u &&
+          ContainsAsciiBytes(arg1_bytes, rec->arg1_len, "api.sandvisor.test")) {
         stats->saw_openssl_sni_value = true;
       }
       break;
@@ -1453,6 +1466,9 @@ int wmain(int argc, wchar_t* argv[]) {
       (root->data_hdr_view != NULL) ? root->data_hdr_view->dropped_events : 0u;
   const uint32_t root_hooks =
       (root->data_hdr_view != NULL) ? root->data_hdr_view->hooks_installed_count : 0u;
+  const uint64_t root_abi_hash =
+      (root->data_hdr_view != NULL) ? root->data_hdr_view->generated_abi_hash : 0u;
+  const bool abi_hash_match = (root_abi_hash == kSvGeneratedAbiHash);
   if (root_exit != 0u && root->h_process != NULL && root->remote_block != NULL) {
     SvBootstrapBlock dbg_blk = {0};
     SIZE_T rd = 0u;
@@ -1468,7 +1484,8 @@ int wmain(int argc, wchar_t* argv[]) {
 
   printf(
       "\n=== Sandvisor.Hook Phase 3/4 Verification Summary (%s%s) ===\n"
-      "Root PID=%lu Exit=%lu ActiveHooks=%u TotalEvents=%llu MemPayloads=%llu(MZ=%llu) "
+      "Root PID=%lu Exit=%lu ActiveHooks=%u AbiHash=0x%016llX(match=%d) TotalEvents=%llu "
+      "TlvEvents=%llu MemPayloads=%llu(MZ=%llu) "
       "Signals=%llu PadWraps=%llu Dropped=%llu Tamper=%llu\n"
       "  Process:  HookInit=%llu NtCreateUserProcess=%llu CreateProcessInternalW=%llu "
       "NtResumeThread=%llu\n"
@@ -1484,7 +1501,9 @@ int wmain(int argc, wchar_t* argv[]) {
       "GetSystemMetrics=%llu SawMarker=%d\n",
       root->is_wow64 ? "x86-WoW64" : "x64", enable_cfg ? " + CFG-STRICT" : "",
       (unsigned long)root->pid, (unsigned long)root_exit, root_hooks,
-      (unsigned long long)root->stats.total_events, (unsigned long long)root->stats.memory_payloads,
+      (unsigned long long)root_abi_hash, (int)abi_hash_match,
+      (unsigned long long)root->stats.total_events, (unsigned long long)root->stats.tlv_events,
+      (unsigned long long)root->stats.memory_payloads,
       (unsigned long long)root->stats.memory_payload_mz_verified,
       (unsigned long long)root->stats.security_signals, (unsigned long long)root->stats.pad_wraps,
       (unsigned long long)root_dropped, (unsigned long long)root->stats.ring_tamper_rejects,
@@ -1522,9 +1541,10 @@ int wmain(int argc, wchar_t* argv[]) {
       (int)gc_totals.saw_grandchild_marker);
 
   const bool all_pass =
-      (root_exit == 0u) && (root->stats.ring_tamper_rejects == 0u) &&
-      (root->stats.hook_init_events >= 1u) && (root->stats.nt_create_file_events >= 1000u) &&
-      (root->stats.registry_events >= 1u) && (root->stats.nt_protect_vm_events >= 100u) &&
+      (root_exit == 0u) && abi_hash_match && (root->stats.tlv_events >= 100u) &&
+      (root->stats.ring_tamper_rejects == 0u) && (root->stats.hook_init_events >= 1u) &&
+      (root->stats.nt_create_file_events >= 1000u) && (root->stats.registry_events >= 1u) &&
+      (root->stats.nt_protect_vm_events >= 100u) &&
       (root->stats.memory_payload_mz_verified >= 1u) && (root->stats.sig_rw_to_rx >= 1u) &&
       (root->stats.cng_hash_events >= 1u) && (root->stats.cng_gen_key_events >= 1u) &&
       (root->stats.cng_encrypt_events >= 1u) && (root->stats.openssl_sni_events >= 1u) &&

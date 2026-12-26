@@ -1,0 +1,433 @@
+{
+  "schema_version": 1,
+  "domain": "file_registry",
+  "apis": [
+    {
+      "id": "0x0201",
+      "symbol": "NtCreateFile",
+      "api_name": "NtCreateFile",
+      "module": "ntdll.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "path", "wire_type": "Utf8" },
+        { "slot": 1, "label": "access", "wire_type": "U32", "format": "bitmask:FILE_ACCESS_MASK" },
+        { "slot": 2, "label": "share", "wire_type": "U32", "format": "bitmask:FILE_SHARE_MODE" },
+        { "slot": 3, "label": "disposition", "wire_type": "U32", "format": "enum:FILE_CREATE_DISPOSITION" },
+        { "slot": 4, "label": "attrs", "wire_type": "U32", "format": "bitmask:FILE_ATTRIBUTES" }
+      ]
+    },
+    {
+      "id": "0x0202",
+      "symbol": "NtOpenFile",
+      "api_name": "NtOpenFile",
+      "module": "ntdll.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "path", "wire_type": "Utf8" },
+        { "slot": 1, "label": "access", "wire_type": "U32", "format": "bitmask:FILE_ACCESS_MASK" },
+        { "slot": 2, "label": "share", "wire_type": "U32", "format": "bitmask:FILE_SHARE_MODE" }
+      ]
+    },
+    {
+      "id": "0x0203",
+      "symbol": "NtSetInformationFile",
+      "api_name": "NtSetInformationFile",
+      "module": "ntdll.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "fileHandle", "wire_type": "Ptr" },
+        { "slot": 1, "label": "infoClass", "wire_type": "U32", "format": "enum:FILE_INFO_CLASS" },
+        { "slot": 2, "label": "length", "wire_type": "U32", "format": "size" }
+      ]
+    },
+    {
+      "id": "0x0204",
+      "symbol": "NtDeleteFile",
+      "api_name": "NtDeleteFile",
+      "module": "ntdll.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "path", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0205",
+      "symbol": "NtDeviceIoControlFile",
+      "api_name": "NtDeviceIoControlFile",
+      "module": "ntdll.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "fileHandle", "wire_type": "Ptr" },
+        { "slot": 1, "label": "ioctl", "wire_type": "U32", "format": "hex" },
+        { "slot": 2, "label": "inLen", "wire_type": "U32", "format": "size" },
+        { "slot": 3, "label": "outLen", "wire_type": "U32", "format": "size" }
+      ]
+    },
+    {
+      "id": "0x0206",
+      "symbol": "NtCreateNamedPipeFile",
+      "api_name": "NtCreateNamedPipeFile",
+      "module": "ntdll.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "pipeName", "wire_type": "Utf8" },
+        { "slot": 1, "label": "access", "wire_type": "U32", "format": "bitmask:FILE_ACCESS_MASK" }
+      ]
+    },
+    {
+      "id": "0x0207",
+      "symbol": "NtCreateMutant",
+      "api_name": "NtCreateMutant",
+      "module": "ntdll.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "name", "wire_type": "Utf8" },
+        { "slot": 1, "label": "initialOwner", "wire_type": "U32", "format": "bool" }
+      ]
+    },
+    {
+      "id": "0x0208",
+      "symbol": "NtOpenMutant",
+      "api_name": "NtOpenMutant",
+      "module": "ntdll.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "name", "wire_type": "Utf8" },
+        { "slot": 1, "label": "access", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0209",
+      "symbol": "DeleteFileW",
+      "api_name": "DeleteFileW",
+      "module": "kernel32.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "path", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x020A",
+      "symbol": "MoveFileWithProgressW",
+      "api_name": "MoveFileWithProgressW",
+      "module": "kernel32.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "src", "wire_type": "Utf8" },
+        { "slot": 1, "label": "dst", "wire_type": "Utf8" },
+        { "slot": 2, "label": "flags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x020B",
+      "symbol": "CopyFileExW",
+      "api_name": "CopyFileExW",
+      "module": "kernel32.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "src", "wire_type": "Utf8" },
+        { "slot": 1, "label": "dst", "wire_type": "Utf8" },
+        { "slot": 2, "label": "flags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x020C",
+      "symbol": "SetFileAttributesW",
+      "api_name": "SetFileAttributesW",
+      "module": "kernel32.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "path", "wire_type": "Utf8" },
+        { "slot": 1, "label": "attrs", "wire_type": "U32", "format": "bitmask:FILE_ATTRIBUTES" }
+      ]
+    },
+    {
+      "id": "0x020D",
+      "symbol": "CreatePipe",
+      "api_name": "CreatePipe",
+      "module": "kernel32.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "size", "wire_type": "U32", "format": "size" },
+        { "slot": 1, "label": "readPipe", "wire_type": "Ptr" },
+        { "slot": 2, "label": "writePipe", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x020E",
+      "symbol": "LoadLibraryExW",
+      "api_name": "LoadLibraryExW",
+      "module": "kernelbase.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "path", "wire_type": "Utf8" },
+        { "slot": 1, "label": "flags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x020F",
+      "symbol": "GetModuleHandleW",
+      "api_name": "GetModuleHandleW",
+      "module": "kernel32.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "module", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0210",
+      "symbol": "GetProcAddress",
+      "api_name": "GetProcAddress",
+      "module": "kernel32.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "procName", "wire_type": "Utf8" },
+        { "slot": 1, "label": "ordinal", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x0211",
+      "symbol": "ShellExecuteExW",
+      "api_name": "ShellExecuteExW",
+      "module": "shell32.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "file", "wire_type": "Utf8" },
+        { "slot": 1, "label": "params", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0212",
+      "symbol": "UrlDownloadToFileW",
+      "api_name": "URLDownloadToFileW",
+      "module": "urlmon.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "url", "wire_type": "Utf8" },
+        { "slot": 1, "label": "file", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0213",
+      "symbol": "ShGetSpecialFolderPathW",
+      "api_name": "SHGetSpecialFolderPathW",
+      "module": "shell32.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "path", "wire_type": "Utf8" },
+        { "slot": 1, "label": "csidl", "wire_type": "I32" }
+      ]
+    },
+    {
+      "id": "0x0214",
+      "symbol": "NtCreateTransaction",
+      "api_name": "NtCreateTransaction",
+      "module": "ntdll.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "description", "wire_type": "Utf8" },
+        { "slot": 1, "label": "access", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0215",
+      "symbol": "NtRollbackTransaction",
+      "api_name": "NtRollbackTransaction",
+      "module": "ntdll.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "txHandle", "wire_type": "Ptr" },
+        { "slot": 1, "label": "wait", "wire_type": "U32", "format": "bool" }
+      ]
+    },
+    {
+      "id": "0x0216",
+      "symbol": "RmStartSession",
+      "api_name": "RmStartSession",
+      "module": "rstrtmgr.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "sessionHandle", "wire_type": "U32" },
+        { "slot": 1, "label": "sessionKey", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0217",
+      "symbol": "RmRegisterResources",
+      "api_name": "RmRegisterResources",
+      "module": "rstrtmgr.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "sessionHandle", "wire_type": "U32" },
+        { "slot": 1, "label": "fileCount", "wire_type": "U32" },
+        { "slot": 2, "label": "firstFile", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0218",
+      "symbol": "RmGetList",
+      "api_name": "RmGetList",
+      "module": "rstrtmgr.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "sessionHandle", "wire_type": "U32" },
+        { "slot": 1, "label": "procCount", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x0219",
+      "symbol": "RmShutdown",
+      "api_name": "RmShutdown",
+      "module": "rstrtmgr.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "sessionHandle", "wire_type": "U32" },
+        { "slot": 1, "label": "actionFlags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x021A",
+      "symbol": "RmEndSession",
+      "api_name": "RmEndSession",
+      "module": "rstrtmgr.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "sessionHandle", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x021B",
+      "symbol": "CreateVssBackupComponentsInternal",
+      "api_name": "CreateVssBackupComponentsInternal",
+      "module": "vssapi.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "instance", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x021C",
+      "symbol": "VssDeleteSnapshots",
+      "api_name": "VssDeleteSnapshots",
+      "module": "vssapi.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "snapshotId", "wire_type": "Guid" },
+        { "slot": 1, "label": "objectType", "wire_type": "U32" },
+        { "slot": 2, "label": "forceDelete", "wire_type": "U32", "format": "bool" }
+      ]
+    },
+    {
+      "id": "0x021D",
+      "symbol": "NtFsControlFile",
+      "api_name": "NtFsControlFile",
+      "module": "ntdll.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "fileHandle", "wire_type": "Ptr" },
+        { "slot": 1, "label": "fsctl", "wire_type": "U32", "format": "enum:FSCTL_CODE" },
+        { "slot": 2, "label": "inLen", "wire_type": "U32", "format": "size" },
+        { "slot": 3, "label": "outLen", "wire_type": "U32", "format": "size" }
+      ]
+    },
+    {
+      "id": "0x021E",
+      "symbol": "CopyFile2",
+      "api_name": "CopyFile2",
+      "module": "kernelbase.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "src", "wire_type": "Utf8" },
+        { "slot": 1, "label": "dst", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0301",
+      "symbol": "NtCreateKey",
+      "api_name": "NtCreateKey",
+      "module": "ntdll.dll",
+      "category": "Registry",
+      "params": [
+        { "slot": 0, "label": "keyPath", "wire_type": "Utf8" },
+        { "slot": 1, "label": "access", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0302",
+      "symbol": "NtOpenKey",
+      "api_name": "NtOpenKey",
+      "module": "ntdll.dll",
+      "category": "Registry",
+      "params": [
+        { "slot": 0, "label": "keyPath", "wire_type": "Utf8" },
+        { "slot": 1, "label": "access", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0303",
+      "symbol": "NtOpenKeyEx",
+      "api_name": "NtOpenKeyEx",
+      "module": "ntdll.dll",
+      "category": "Registry",
+      "params": [
+        { "slot": 0, "label": "keyPath", "wire_type": "Utf8" },
+        { "slot": 1, "label": "access", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0304",
+      "symbol": "NtSetValueKey",
+      "api_name": "NtSetValueKey",
+      "module": "ntdll.dll",
+      "category": "Registry",
+      "params": [
+        { "slot": 0, "label": "valueName", "wire_type": "Utf8" },
+        { "slot": 1, "label": "type", "wire_type": "U32", "format": "enum:REG_VALUE_TYPE" },
+        { "slot": 2, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    },
+    {
+      "id": "0x0305",
+      "symbol": "NtDeleteValueKey",
+      "api_name": "NtDeleteValueKey",
+      "module": "ntdll.dll",
+      "category": "Registry",
+      "params": [
+        { "slot": 0, "label": "valueName", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x0306",
+      "symbol": "NtDeleteKey",
+      "api_name": "NtDeleteKey",
+      "module": "ntdll.dll",
+      "category": "Registry",
+      "params": [
+        { "slot": 0, "label": "keyHandle", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0307",
+      "symbol": "RegOpenKeyExW",
+      "api_name": "RegOpenKeyExW",
+      "module": "advapi32.dll",
+      "category": "Registry",
+      "params": [
+        { "slot": 0, "label": "subKey", "wire_type": "Utf8" },
+        { "slot": 1, "label": "access", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0308",
+      "symbol": "RegSetValueExW",
+      "api_name": "RegSetValueExW",
+      "module": "advapi32.dll",
+      "category": "Registry",
+      "params": [
+        { "slot": 0, "label": "valueName", "wire_type": "Utf8" },
+        { "slot": 1, "label": "type", "wire_type": "U32", "format": "enum:REG_VALUE_TYPE" },
+        { "slot": 2, "label": "data", "wire_type": "BytesPreview" }
+      ]
+    }
+  ]
+}

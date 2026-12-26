@@ -632,6 +632,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         SignalStreamWakeup();
         _activeZeroWakeup.Dispose();
         _streamWakeup.Dispose();
+        _urgentStreamWakeup.Dispose();
         _correlatorWakeEvent.Dispose();
     }
 
@@ -834,7 +835,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
 
         if (pending >= StreamFlushBatchSizeThreshold)
         {
-            SignalStreamWakeup();
+            SignalBulkStreamWakeup();
         }
     }
 
@@ -894,7 +895,17 @@ public sealed partial class KernelTelemetryCollector : IDisposable
 
         if (pending >= StreamFlushBatchSizeThreshold)
         {
-            SignalStreamWakeup();
+            SignalBulkStreamWakeup();
+        }
+
+        if (string.Equals(action, "SetValue", StringComparison.Ordinal))
+        {
+            InspectDotNetEtwTamperRegistryValue(
+                processId,
+                normalizedKey,
+                valueName,
+                valueData,
+                timestamp);
         }
     }
 
@@ -942,7 +953,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
 
         if (pending >= StreamFlushBatchSizeThreshold)
         {
-            SignalStreamWakeup();
+            SignalBulkStreamWakeup();
         }
     }
 
@@ -974,6 +985,273 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         {
             _dnsCache[addresses[i]] = cleanDomain;
         }
+    }
+
+    private static readonly string[] s_dotNetEtwTamperEnvNames =
+    [
+        "COMPlus_ETWEnabled",
+        "DOTNET_EnableDiagnostics",
+        "COMPlus_EnableDiagnostics",
+    ];
+
+    internal static bool TryFindDotNetEtwTamperInEnvironmentBlock(
+        ReadOnlySpan<char> envBlock,
+        out string? matchedEntry)
+    {
+        matchedEntry = null;
+        int pos = 0;
+        while (pos < envBlock.Length)
+        {
+            int relEnd = envBlock[pos..].IndexOf('\0');
+            if (relEnd == 0)
+            {
+                // Double-NUL marks end of Windows environment block.
+                break;
+            }
+
+            ReadOnlySpan<char> entry = relEnd > 0
+                ? envBlock.Slice(pos, relEnd)
+                : envBlock[pos..];
+            pos = relEnd > 0 ? pos + relEnd + 1 : envBlock.Length;
+
+            int eq = entry.IndexOf('=');
+            if (eq <= 0 || eq + 1 >= entry.Length)
+            {
+                continue;
+            }
+
+            ReadOnlySpan<char> key = entry[..eq].Trim();
+            ReadOnlySpan<char> val = entry[(eq + 1)..].Trim();
+            if (!IsDotNetEtwDisableValue(val))
+            {
+                continue;
+            }
+
+            for (int i = 0; i < s_dotNetEtwTamperEnvNames.Length; i++)
+            {
+                if (key.Equals(s_dotNetEtwTamperEnvNames[i].AsSpan(), StringComparison.OrdinalIgnoreCase))
+                {
+                    matchedEntry = new string(entry.Length > 256 ? entry[..256] : entry);
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    internal void InspectDotNetEtwTamperCommandLine(
+        int processId,
+        ulong processStartKey,
+        string? imageName,
+        string? commandLine,
+        DateTimeOffset timestampUtc)
+    {
+        if (processId <= 4
+            || IsExcludedProcessId(processId)
+            || string.IsNullOrWhiteSpace(commandLine))
+        {
+            return;
+        }
+
+        ReadOnlySpan<char> cmdSpan = commandLine.AsSpan();
+        for (int i = 0; i < s_dotNetEtwTamperEnvNames.Length; i++)
+        {
+            ReadOnlySpan<char> varName = s_dotNetEtwTamperEnvNames[i].AsSpan();
+            int searchStart = 0;
+            while (searchStart < cmdSpan.Length)
+            {
+                int relIdx = cmdSpan[searchStart..].IndexOf(varName, StringComparison.OrdinalIgnoreCase);
+                if (relIdx < 0)
+                {
+                    break;
+                }
+
+                int idx = searchStart + relIdx;
+                int afterName = idx + varName.Length;
+                searchStart = afterName;
+
+                // Require left and right identifier boundaries so prefixes/suffixes like
+                // MY_COMPlus_ETWEnabled=0 do not false-positive.
+                if (idx > 0 && (char.IsAsciiLetterOrDigit(cmdSpan[idx - 1]) || cmdSpan[idx - 1] == '_'))
+                {
+                    continue;
+                }
+
+                if (afterName < cmdSpan.Length
+                    && (char.IsAsciiLetterOrDigit(cmdSpan[afterName]) || cmdSpan[afterName] == '_'))
+                {
+                    continue;
+                }
+
+                ReadOnlySpan<char> tail = cmdSpan[afterName..];
+
+                // Skip optional closing quote ('"' / '\''), whitespace, optional separator ('=', ',', ':'),
+                // whitespace, and optional opening quote ('"' / '\'').
+                if (!tail.IsEmpty && tail[0] is '"' or '\'')
+                {
+                    tail = tail[1..];
+                }
+
+                tail = tail.TrimStart();
+                if (!tail.IsEmpty && tail[0] is '=' or ',' or ':')
+                {
+                    tail = tail[1..].TrimStart();
+                }
+
+                if (!tail.IsEmpty && tail[0] is '"' or '\'')
+                {
+                    tail = tail[1..];
+                }
+
+                if (tail.IsEmpty)
+                {
+                    continue;
+                }
+
+                int tokenEnd = 0;
+                while (tokenEnd < tail.Length
+                    && !char.IsWhiteSpace(tail[tokenEnd])
+                    && tail[tokenEnd] is not ('"' or '\'' or '&' or '|' or ';' or ')' or '}' or ',' or '\r' or '\n'))
+                {
+                    tokenEnd++;
+                }
+
+                if (tokenEnd == 0)
+                {
+                    continue;
+                }
+
+                if (IsDotNetEtwDisableValue(tail[..tokenEnd]))
+                {
+                    EmitDotNetEtwTamperedSignal(
+                        processId,
+                        processStartKey,
+                        imageName,
+                        detail: commandLine.Length > 512 ? commandLine[..512] : commandLine,
+                        timestampUtc);
+                    return;
+                }
+            }
+        }
+    }
+
+    internal void InspectDotNetEtwTamperRegistryValue(
+        int processId,
+        string normalizedKeyPath,
+        string? valueName,
+        string? valueData,
+        DateTimeOffset timestampUtc)
+    {
+        if (processId <= 4
+            || IsExcludedProcessId(processId)
+            || string.IsNullOrWhiteSpace(valueName)
+            || string.IsNullOrWhiteSpace(valueData)
+            || !IsDotNetEtwDisableValue(valueData.AsSpan().Trim()))
+        {
+            return;
+        }
+
+        string trimmedName = valueName.Trim();
+        bool matched = false;
+        for (int i = 0; i < s_dotNetEtwTamperEnvNames.Length; i++)
+        {
+            if (string.Equals(trimmedName, s_dotNetEtwTamperEnvNames[i], StringComparison.OrdinalIgnoreCase))
+            {
+                matched = true;
+                break;
+            }
+        }
+
+        if (!matched
+            && string.Equals(trimmedName, "ETWEnabled", StringComparison.OrdinalIgnoreCase)
+            && normalizedKeyPath.Contains(".NETFramework", StringComparison.OrdinalIgnoreCase))
+        {
+            matched = true;
+        }
+
+        if (matched)
+        {
+            ulong startKey = ResolveActiveStartKey(processId);
+            EmitDotNetEtwTamperedSignal(
+                processId,
+                startKey,
+                imageName: null,
+                detail: string.Concat(normalizedKeyPath, "\\", trimmedName, "=", valueData.Trim()),
+                timestampUtc);
+        }
+    }
+
+    private void EmitDotNetEtwTamperedSignal(
+        int processId,
+        ulong processStartKey,
+        string? imageName,
+        string detail,
+        DateTimeOffset timestampUtc)
+    {
+        EmitTierASignal(
+            processId,
+            processStartKey,
+            imageName ?? ResolveProcessName(processId),
+            signalCode: "DotNetEtwTampered",
+            category: "Integrity",
+            severity: TelemetrySignalSeverity.Critical,
+            score: 92,
+            summary: "Detected tampering of .NET CLR ETW telemetry configuration.",
+            detail: detail,
+            timestampUtc,
+            isUrgent: true);
+    }
+
+    private static bool IsDotNetEtwDisableValue(ReadOnlySpan<char> value)
+    {
+        ReadOnlySpan<char> token = value.Trim();
+
+        while (token.Length > 0 && token[0] is '"' or '\'')
+        {
+            token = token[1..].TrimStart();
+        }
+
+        while (token.Length > 0 && token[^1] is '"' or '\'')
+        {
+            token = token[..^1].TrimEnd();
+        }
+
+        // Strip optional trailing parenthetical such as REG_DWORD/REG_QWORD "0x00000000 (0)".
+        int spaceIdx = token.IndexOf(' ');
+        if (spaceIdx >= 0)
+        {
+            token = token[..spaceIdx].TrimEnd("\"'".AsSpan());
+        }
+
+        if (token.IsEmpty)
+        {
+            return false;
+        }
+
+        if (token.Equals("false".AsSpan(), StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (token.Length >= 2 && token[0] == '0' && (token[1] is 'x' or 'X'))
+        {
+            token = token[2..];
+            if (token.IsEmpty)
+            {
+                return false;
+            }
+        }
+
+        for (int i = 0; i < token.Length; i++)
+        {
+            if (token[i] != '0')
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static int CompareProcessRecordOrder(TelemetryProcessRecord left, TelemetryProcessRecord right)
