@@ -29,7 +29,7 @@
   </defs>
 
   <rect width="1080" height="548" fill="#FFFFFF"/>
-  <text x="40" y="38" class="f h1">Figure 11  Headless CLI Execution, File Copy, and Multi-Sandbox GUI Automation</text>
+  <text x="40" y="38" class="f h1">Headless CLI Execution, File Copy, and Multi-Sandbox GUI Automation</text>
 
   <!-- Left Zone: Host Automation & Service Control Plane -->
   <rect x="40" y="60" width="404" height="456" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
@@ -99,7 +99,7 @@
   <use href="#i-click" x="708" y="324" width="18" height="18" class="ic" stroke="#0071E3"/>
   <text x="734" y="337" class="f node">Interactive GUI Helper</text>
   <text x="678" y="361" class="f meta">UI Automation Tree, Screenshots &amp; Input</text>
-  <text x="678" y="378" class="f meta">Standard Token (TokenUIAccess = 0, No UAC)</text>
+  <text x="678" y="378" class="f meta">User/High-IL Token (TokenUIAccess = 0, No UAC)</text>
 
   <!-- Node 6: One-Shot Guest UAC Worker -->
   <rect x="664" y="414" width="356" height="84" rx="8" fill="#1D1D1F" stroke="#0071E3" stroke-width="1.2"/>
@@ -107,7 +107,7 @@
   <use href="#i-shield" x="708" y="434" width="18" height="18" class="ic" stroke="#0071E3"/>
   <text x="734" y="447" class="f node-inv">One-Shot Guest UAC Worker</text>
   <text x="678" y="471" class="f meta-inv">Privilege-Purged SYSTEM + UIAccess (consent.exe)</text>
-  <text x="678" y="487" class="f meta-inv">Default &amp; Winlogon Desktops, --hwnd Swap Guard</text>
+  <text x="678" y="487" class="f meta-inv">Default &amp; Winlogon Desktops, Window-Handle Swap Guard</text>
 
   <!-- Cross-Boundary HvSocket Connector rendered above zones so both arrowheads stay crisp -->
   <path d="M 428 311 L 578 311 L 578 138 L 622 138" fill="none" stroke="#0071E3" stroke-width="1.8" marker-start="url(#a-blue)" marker-end="url(#a-blue)"/>

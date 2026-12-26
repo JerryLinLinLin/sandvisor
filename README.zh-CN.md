@@ -40,10 +40,10 @@
     <td width="50%" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-native-windows-dark.png">
-        <img src="docs/images/feature-native-windows-light.png" alt="沙盒应用以带彩色隔离边框的原生窗口直接运行在 Windows 11 主机桌面，与本机应用并排共存">
+        <img src="docs/images/feature-native-windows-light.png" alt="沙盒应用以带彩色隔离边框的原生窗口直接运行在 Windows 11 本机桌面，与本机应用并排共存">
       </picture>
       <p><strong>原生桌面窗口与应用多开</strong></p>
-      <p>沙盒内的应用直接以原生窗口运行在主机桌面上，与本机软件并排使用。在多个独立沙盒中同时运行同一款软件，即可实现应用多开与多账号并行，数据互不干扰。支持跨多显示器拖拽、高 DPI 清晰缩放、Alt+Tab 切换与 UAC 权限弹窗；彩色隔离边框与顶部标识让你一眼区分本机窗口与各个沙盒。</p>
+      <p>沙盒内的应用直接以原生窗口运行在本机桌面上，与本机软件并排使用。在多个独立沙盒中同时运行同一款软件，即可实现应用多开与多账号并行，数据互不干扰。支持跨多显示器拖拽、高 DPI 清晰缩放、Alt+Tab 切换与 UAC 权限弹窗；彩色隔离边框与顶部标识让你一眼区分本机窗口与各个沙盒。</p>
     </td>
   </tr>
   <tr>
@@ -160,7 +160,7 @@ sandvisor skill install --detected
 
 ## 相关文档
 
-- [技术架构说明](docs/architecture.zh-CN.md)：了解系统设计、虚拟化隔离、磁盘分层、窗口显示与行为监视架构。
+- [技术架构说明](docs/architecture/README.zh-CN.md)：多章节工程架构文档，涵盖虚拟化隔离、磁盘分层、窗口显示、可选深度 API 追踪与零信任取证。
 - [功能全景清单](docs/feature-list.zh-CN.md)：查看全部功能列表与典型使用场景。
 - [开发与构建指南](DEVELOPMENT.zh-CN.md)：了解本地环境配置、从源码构建、运行测试、打包安装包及新增界面语言。
 
