@@ -609,7 +609,7 @@
                   </Grid>
                 </Border>
 
-                <!-- Disable Windows Security (SmartScreen + Microsoft Defender real-time protection, opt-in) -->
+                <!-- Disable Windows Security (SmartScreen + Microsoft Defender real-time protection, default ON) -->
                 <Border x:Name="DefaultDisableWindowsSecurityRow"
                         Classes="PropRow"
                         IsVisible="{Binding Search.ShowDefaultDisableWindowsSecurity}">

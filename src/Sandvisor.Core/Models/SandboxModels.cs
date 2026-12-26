@@ -436,7 +436,7 @@ public sealed record SandvisorGlobalSettings(
     FileDeliveryMode HomeFileDeliveryMode = FileDeliveryMode.Auto,
     int MaxActivityStorageMb = 1024,
     bool EnableApiHooking = false,
-    bool DefaultDisableWindowsSecurity = false,
+    bool DefaultDisableWindowsSecurity = true,
     bool TemplateTrimBackgroundServices = true,
     bool TemplateDisableSmartAppControl = true);
 

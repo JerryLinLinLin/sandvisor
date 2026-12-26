@@ -188,7 +188,7 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         // Performance & Windows Security settings keys expose accurate defaults and per-user mutability via CLI.
         (int winSecGetExit, string winSecGetOut, _) = await InvokeCliAsync(["settings", "get", "default-disable-windows-security", "--json"], MakeEnv);
         Assert.Equal(0, winSecGetExit);
-        Assert.Contains("\"value\": \"false\"", winSecGetOut, StringComparison.Ordinal);
+        Assert.Contains("\"value\": \"true\"", winSecGetOut, StringComparison.Ordinal);
 
         (int trimGetExit, string trimGetOut, _) = await InvokeCliAsync(["settings", "get", "template-trim-background-services", "--json"], MakeEnv);
         Assert.Equal(0, trimGetExit);
@@ -198,12 +198,12 @@ public sealed class CliIntegrationTests : IAsyncDisposable
         Assert.Equal(0, sacGetExit);
         Assert.Contains("\"value\": \"true\"", sacGetOut, StringComparison.Ordinal);
 
-        (int winSecSetOnExit, _, string winSecSetOnErr) = await InvokeCliAsync(["settings", "set", "default-disable-windows-security", "true"], MakeEnv);
-        Assert.Equal(0, winSecSetOnExit);
-        Assert.True(string.IsNullOrWhiteSpace(winSecSetOnErr), winSecSetOnErr);
+        (int winSecSetOffExit, _, string winSecSetOffErr) = await InvokeCliAsync(["settings", "set", "default-disable-windows-security", "false"], MakeEnv);
+        Assert.Equal(0, winSecSetOffExit);
+        Assert.True(string.IsNullOrWhiteSpace(winSecSetOffErr), winSecSetOffErr);
         SandvisorStateDocument afterWinSecState = await fixture.ConfigStore.GetStateAsync(ct);
-        Assert.True(afterWinSecState.GetEffectiveSettingsForUser(ProcessTokenHelper.GetCurrentUserSid()).DefaultDisableWindowsSecurity);
-        Assert.Equal(0, (await InvokeCliAsync(["settings", "set", "default-disable-windows-security", "false"], MakeEnv)).ExitCode);
+        Assert.False(afterWinSecState.GetEffectiveSettingsForUser(ProcessTokenHelper.GetCurrentUserSid()).DefaultDisableWindowsSecurity);
+        Assert.Equal(0, (await InvokeCliAsync(["settings", "set", "default-disable-windows-security", "true"], MakeEnv)).ExitCode);
 
         // 3. sandbox create inherits state.Settings defaults (cpu, network=air-gapped) and supports name resolution.
         (int createExit, string createOut, string createErr) = await InvokeCliAsync(

@@ -452,7 +452,7 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
         SandvisorGlobalSettings prePerfSettings = await harness.ConfigStore.GetSettingsAsync(ct);
         Assert.True(prePerfSettings.TemplateTrimBackgroundServices);
         Assert.True(prePerfSettings.TemplateDisableSmartAppControl);
-        Assert.False(prePerfSettings.DefaultDisableWindowsSecurity);
+        Assert.True(prePerfSettings.DefaultDisableWindowsSecurity);
 
         IpcResponse deniedTemplateTrimChange = await harness.Orchestrator.HandleRequestAsync(
             new IpcRequest(
@@ -478,25 +478,25 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
             new IpcRequest(
                 Guid.NewGuid().ToString("N"),
                 IpcCommandNames.UpdateSettings,
-                Settings: prePerfSettings with { DefaultDisableWindowsSecurity = true }),
+                Settings: prePerfSettings with { DefaultDisableWindowsSecurity = false }),
             userACaller,
             ct);
         Assert.True(allowedUserWinSecChange.Success, allowedUserWinSecChange.ErrorMessage);
-        Assert.True(allowedUserWinSecChange.State!.Settings.DefaultDisableWindowsSecurity);
+        Assert.False(allowedUserWinSecChange.State!.Settings.DefaultDisableWindowsSecurity);
         SandvisorStateDocument persistedAfterUserWinSec = await harness.ConfigStore.GetStateAsync(ct);
-        Assert.False(persistedAfterUserWinSec.Settings.DefaultDisableWindowsSecurity);
-        Assert.True(persistedAfterUserWinSec.GetEffectiveSettingsForUser(UserASid).DefaultDisableWindowsSecurity);
-        Assert.False(persistedAfterUserWinSec.GetEffectiveSettingsForUser(UserBSid).DefaultDisableWindowsSecurity);
+        Assert.True(persistedAfterUserWinSec.Settings.DefaultDisableWindowsSecurity);
+        Assert.False(persistedAfterUserWinSec.GetEffectiveSettingsForUser(UserASid).DefaultDisableWindowsSecurity);
+        Assert.True(persistedAfterUserWinSec.GetEffectiveSettingsForUser(UserBSid).DefaultDisableWindowsSecurity);
         Assert.False(SandboxOrchestrator.HasStandbyTargetSettingChanged(
             prePerfSettings,
-            prePerfSettings with { DefaultDisableWindowsSecurity = true }));
+            prePerfSettings with { DefaultDisableWindowsSecurity = false }));
 
-        // Restore User A's DefaultDisableWindowsSecurity override back to default (false) and verify Admin can update template flags.
+        // Restore User A's DefaultDisableWindowsSecurity override back to default (true) and verify Admin can update template flags.
         IpcResponse restoreUserWinSec = await harness.Orchestrator.HandleRequestAsync(
             new IpcRequest(
                 Guid.NewGuid().ToString("N"),
                 IpcCommandNames.UpdateSettings,
-                Settings: prePerfSettings with { DefaultDisableWindowsSecurity = false }),
+                Settings: prePerfSettings with { DefaultDisableWindowsSecurity = true }),
             userACaller,
             ct);
         Assert.True(restoreUserWinSec.Success, restoreUserWinSec.ErrorMessage);
@@ -524,12 +524,12 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
             ct);
         Assert.True(restoreAdminTemplateOpt.Success, restoreAdminTemplateOpt.ErrorMessage);
 
-        // Legacy state.json payloads without the new fields deserialize to safe defaults.
+        // Legacy state.json payloads without the new fields deserialize to safe performance defaults.
         SandvisorGlobalSettings? legacyPerfDefaults = System.Text.Json.JsonSerializer.Deserialize(
             """{"dataRootPath":"C:\\ProgramData\\Sandvisor"}""",
             SandvisorStateJsonContext.Default.SandvisorGlobalSettings);
         Assert.NotNull(legacyPerfDefaults);
-        Assert.False(legacyPerfDefaults.DefaultDisableWindowsSecurity);
+        Assert.True(legacyPerfDefaults.DefaultDisableWindowsSecurity);
         Assert.True(legacyPerfDefaults.TemplateTrimBackgroundServices);
         Assert.True(legacyPerfDefaults.TemplateDisableSmartAppControl);
 

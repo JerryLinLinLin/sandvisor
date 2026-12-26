@@ -1242,7 +1242,7 @@
   "Agent.InspectorTamperedBanner": "偵測到沙盒內監控元件疑似遭到竄改，主機端已保存的記錄與網路隔離仍正常生效。",
   "Agent.InspectorViewTamperEvents": "檢視竄改記錄",
   "Settings.DefaultDisableWindowsSecurityLabel": "關閉 Windows 安全性防護",
-  "Tip.SettingsDefaultDisableWindowsSecurity": "Windows 安全性防護預設保持開啟。開啟此開關後會在新沙盒內關閉 SmartScreen 篩選與 Microsoft Defender 即時保護，可加快安裝檔與應用程式首次啟動速度，並避免樣本分析時遭自動隔離。關閉 Defender 即時保護需使用新建的軟體範本。",
+  "Tip.SettingsDefaultDisableWindowsSecurity": "在新沙盒內關閉 SmartScreen 篩選與 Microsoft Defender 即時保護，加快安裝檔與應用程式首次啟動速度並避免樣本分析時遭自動隔離。本機仍受 Hyper-V 硬體隔離保護。關閉 Defender 即時保護需使用新建的軟體範本。",
   "Settings.TemplateTrimBackgroundServicesLabel": "精簡背景服務與自動更新",
   "Tip.SettingsTemplateTrimBackgroundServices": "建立新範本時停用非必要系統服務、排程工作、系統遙測以及 Windows、市集與 Edge 背景自動更新，降低待機 CPU 與記憶體佔用。仍支援手動安裝軟體。",
   "Settings.TemplateDisableSmartAppControlLabel": "關閉 Smart App Control",

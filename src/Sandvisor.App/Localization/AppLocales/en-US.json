@@ -1242,7 +1242,7 @@
   "Agent.InspectorTamperedBanner": "Monitoring inside this sandbox may have been tampered with. Host-verified records and network isolation remain intact.",
   "Agent.InspectorViewTamperEvents": "View tamper events",
   "Settings.DefaultDisableWindowsSecurityLabel": "Disable Windows Security",
-  "Tip.SettingsDefaultDisableWindowsSecurity": "Windows Security stays on by default. Turning this on disables SmartScreen and Microsoft Defender real-time protection inside new sandboxes for faster app launches and unobstructed sample analysis. Disabling Defender requires a newly created template.",
+  "Tip.SettingsDefaultDisableWindowsSecurity": "Disables SmartScreen and Microsoft Defender real-time protection inside new sandboxes for faster app launches and unobstructed sample analysis. Your PC remains protected by Hyper-V hardware isolation. Disabling Defender requires a newly created template.",
   "Settings.TemplateTrimBackgroundServicesLabel": "Trim background services & auto-updates",
   "Tip.SettingsTemplateTrimBackgroundServices": "Disables non-essential Windows services, scheduled tasks, telemetry, and Windows, Store, and Edge background auto-updates when creating new templates to reduce idle CPU and memory usage. Manual installs still work.",
   "Settings.TemplateDisableSmartAppControlLabel": "Disable Smart App Control",

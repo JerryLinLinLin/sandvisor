@@ -175,7 +175,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             SelectedDefaultClipboard = ClipboardOptions[0];
             DefaultBorderAccentHex = "#0066CC";
             ProcessExitGracePeriodSeconds = 30;
-            DefaultDisableWindowsSecurity = false;
+            DefaultDisableWindowsSecurity = true;
             TemplateCpuOption = CpuOptions[1];
             TemplateMemoryGbOption = MemoryGbOptions[1];
             TemplateNetworkMode = NetworkIsolationMode.InternetOnly;

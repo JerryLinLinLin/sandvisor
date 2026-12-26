@@ -2131,9 +2131,9 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             ToggleButton trimToggle = Assert.IsType<ToggleButton>(settingsView.FindControl<ToggleButton>("TemplateTrimBackgroundServicesToggle"));
             ToggleButton sacToggle = Assert.IsType<ToggleButton>(settingsView.FindControl<ToggleButton>("TemplateDisableSmartAppControlToggle"));
 
-            // 1. Safe defaults: Windows Security stays ON (toggle OFF), template optimizations ON.
-            Assert.False(viewModel.Settings.DefaultDisableWindowsSecurity);
-            Assert.Equal(false, winSecToggle.IsChecked);
+            // 1. Performance defaults: Disable Windows Security ON, template optimizations ON.
+            Assert.True(viewModel.Settings.DefaultDisableWindowsSecurity);
+            Assert.Equal(true, winSecToggle.IsChecked);
             Assert.True(viewModel.Settings.TemplateTrimBackgroundServices);
             Assert.Equal(true, trimToggle.IsChecked);
             Assert.True(viewModel.Settings.TemplateDisableSmartAppControl);
@@ -2176,29 +2176,31 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
                 PumpUi(window);
             }
 
-            // 2. Non-admin toggles Disable Windows Security ON -> persists without elevation.
-            viewModel.Settings.DefaultDisableWindowsSecurity = true;
+            // 2. Non-admin toggles Disable Windows Security OFF -> persists without elevation.
+            viewModel.Settings.DefaultDisableWindowsSecurity = false;
             await viewModel.Settings.WaitForPendingSaveAsync();
             PumpUi(window);
 
-            Assert.True(backend.CurrentState.Settings.DefaultDisableWindowsSecurity);
-            Assert.Equal(true, winSecToggle.IsChecked);
+            Assert.False(backend.CurrentState.Settings.DefaultDisableWindowsSecurity);
+            Assert.Equal(false, winSecToggle.IsChecked);
 
             if (!string.IsNullOrWhiteSpace(captureDir))
             {
-                CaptureIfRequested(window, captureDir, "ui-perf-settings-winsec-on-zh-light.png");
+                CaptureIfRequested(window, captureDir, "ui-perf-settings-winsec-off-zh-light.png");
                 global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
                 PumpUi(window);
-                CaptureIfRequested(window, captureDir, "ui-perf-settings-winsec-on-zh-dark.png");
+                CaptureIfRequested(window, captureDir, "ui-perf-settings-winsec-off-zh-dark.png");
 
-                // Also capture English Light + Dark and compact 820x560 width to check zero text truncation.
+                // Restore default ON and capture English Light + Dark and compact 820x560 width to verify zero text truncation.
+                viewModel.Settings.DefaultDisableWindowsSecurity = true;
+                await viewModel.Settings.WaitForPendingSaveAsync();
                 SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
                 global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
                 PumpUi(window);
-                CaptureIfRequested(window, captureDir, "ui-perf-settings-winsec-on-en-light.png");
+                CaptureIfRequested(window, captureDir, "ui-perf-settings-default-en-light.png");
                 global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
                 PumpUi(window);
-                CaptureIfRequested(window, captureDir, "ui-perf-settings-winsec-on-en-dark.png");
+                CaptureIfRequested(window, captureDir, "ui-perf-settings-default-en-dark.png");
 
                 double origWidth = window.Width;
                 double origHeight = window.Height;
@@ -2206,10 +2208,13 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
                 window.Height = 560;
                 global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
                 PumpUi(window);
-                CaptureIfRequested(window, captureDir, "ui-perf-settings-winsec-on-en-compact-light.png", minWidth: 800, minHeight: 540);
+                CaptureIfRequested(window, captureDir, "ui-perf-settings-default-en-compact-light.png", minWidth: 800, minHeight: 540);
                 window.Width = origWidth;
                 window.Height = origHeight;
                 SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+                PumpUi(window);
+                viewModel.Settings.DefaultDisableWindowsSecurity = false;
+                await viewModel.Settings.WaitForPendingSaveAsync();
                 PumpUi(window);
             }
 
@@ -2246,14 +2251,14 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             PumpUi(window);
             Assert.True(viewModel.Settings.TemplateTrimBackgroundServices);
             Assert.True(backend.CurrentState.Settings.TemplateTrimBackgroundServices);
-            Assert.True(viewModel.Settings.DefaultDisableWindowsSecurity);
+            Assert.False(viewModel.Settings.DefaultDisableWindowsSecurity);
 
             viewModel.Settings.TemplateDisableSmartAppControl = false;
             await viewModel.Settings.WaitForPendingSaveAsync();
             PumpUi(window);
             Assert.True(viewModel.Settings.TemplateDisableSmartAppControl);
             Assert.True(backend.CurrentState.Settings.TemplateDisableSmartAppControl);
-            Assert.True(viewModel.Settings.DefaultDisableWindowsSecurity);
+            Assert.False(viewModel.Settings.DefaultDisableWindowsSecurity);
 
             // 5. Elevated admin can toggle both Template Defaults optimization switches and persist them.
             backend.HasAdminAccess = true;
