@@ -1365,10 +1365,10 @@ internal sealed class GuestCommandExecutor : IAsyncDisposable
 
         try
         {
-            string pipeTag = Guid.NewGuid().ToString("N");
-            stdinPipe = CreateOverlappedPipePair($@"\\.\pipe\svexec-{pipeTag}-in", PipeDirection.Out, pipeSddl);
-            stdoutPipe = CreateOverlappedPipePair($@"\\.\pipe\svexec-{pipeTag}-out", PipeDirection.In, pipeSddl);
-            stderrPipe = CreateOverlappedPipePair($@"\\.\pipe\svexec-{pipeTag}-err", PipeDirection.In, pipeSddl);
+            string pipeTag = Guid.NewGuid().ToString("N")[..12];
+            stdinPipe = CreateOverlappedPipePair($@"\\.\pipe\msipc.io.{pipeTag}.0", PipeDirection.Out, pipeSddl);
+            stdoutPipe = CreateOverlappedPipePair($@"\\.\pipe\msipc.io.{pipeTag}.1", PipeDirection.In, pipeSddl);
+            stderrPipe = CreateOverlappedPipePair($@"\\.\pipe\msipc.io.{pipeTag}.2", PipeDirection.In, pipeSddl);
 
             (processHandle, threadHandle, int pid) = SpawnSuspendedProcess(
                 logonCtx.PrimaryToken,

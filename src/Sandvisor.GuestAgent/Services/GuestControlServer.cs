@@ -352,10 +352,18 @@ public sealed class GuestControlServer : IAsyncDisposable
         string? agentDir = !string.IsNullOrWhiteSpace(Environment.ProcessPath)
             ? Path.GetDirectoryName(Environment.ProcessPath)
             : null;
-        _telemetryCollector.ConfigureReverseMonitoringIdentity(_serviceName, _railTrackerPipeName, agentDir);
+        string? vpnDir = !string.IsNullOrWhiteSpace(_vpnExecutablePathForAcl)
+            ? Path.GetDirectoryName(Path.GetFullPath(_vpnExecutablePathForAcl.Trim().Trim('"')))
+            : null;
+        _telemetryCollector.ConfigureReverseMonitoringIdentity(
+            _serviceName,
+            _railTrackerPipeName,
+            agentDir,
+            guestVpnDirectory: vpnDir);
         _pathInspector = new GuestPathInspector(
             guestAgentExecutablePath: Environment.ProcessPath,
             guestVpnExecutablePath: _vpnExecutablePathForAcl);
+        _pathInspector.AddExcludedInfrastructureDirectory(_apiHookManager.ActiveHookStagingDirectory);
         _commandExecutor = new GuestCommandExecutor(
             _telemetryCollector,
             _pathInspector,
@@ -2950,7 +2958,11 @@ public sealed class GuestControlServer : IAsyncDisposable
                 binaryBytes,
                 request.FileOffset,
                 request.IsFinalChunk,
-                request.ExpectedSha256);
+                request.ExpectedSha256,
+                request.HookStagingDirectory,
+                request.HookStagedFileName);
+
+            _pathInspector.AddExcludedInfrastructureDirectory(_apiHookManager.ActiveHookStagingDirectory);
 
             if (staged is null)
             {
@@ -2966,6 +2978,14 @@ public sealed class GuestControlServer : IAsyncDisposable
                 ResolvedGuestPath: staged.StagedPath,
                 FileSha256: staged.Sha256,
                 TotalFileBytes: staged.SizeBytes);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: ex.Message,
+                ErrorCode: IpcErrorCodes.AccessDenied);
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidDataException)
         {

@@ -161,6 +161,8 @@ typedef NTSTATUS(NTAPI* SvLdrRegisterDllNotificationFn)(
 
 typedef NTSTATUS(NTAPI* SvLdrUnregisterDllNotificationFn)(_In_ PVOID cookie);
 
+typedef NTSTATUS(NTAPI* SvLdrAddRefDllFn)(_In_ ULONG flags, _In_ PVOID dll_handle);
+
 // ntdll.lib imported functions.
 NTSYSAPI NTSTATUS NTAPI LdrDisableThreadCalloutsForDll(_In_ PVOID dll_handle);
 
@@ -249,6 +251,9 @@ NTSYSAPI NTSTATUS NTAPI NtMapViewOfSection(_In_ HANDLE section_handle, _In_ HAND
 
 NTSYSAPI NTSTATUS NTAPI NtUnmapViewOfSection(_In_ HANDLE process_handle,
                                              _In_opt_ PVOID base_address);
+
+NTSYSAPI NTSTATUS NTAPI NtCompareObjects(_In_ HANDLE first_object_handle,
+                                         _In_ HANDLE second_object_handle);
 
 NTSYSAPI NTSTATUS NTAPI NtSetEvent(_In_ HANDLE event_handle, _Out_opt_ PLONG previous_state);
 

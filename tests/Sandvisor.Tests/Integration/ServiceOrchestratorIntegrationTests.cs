@@ -1931,10 +1931,24 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             GuestVpnAdapterName: diffLayout.GuestVpnAdapterName,
             GuestWinFspInstallDirectory: diffLayout.GuestWinFspInstallDirectory,
             GuestComputerName: diffLayout.GuestComputerName);
-        Assert.Empty(GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(null, diffBaseImage));
+        IReadOnlyList<string> baseOnlyExclusions =
+            GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(null, diffBaseImage);
+        Assert.Equal([@"ProgramData\Microsoft\Windows\SysCacheHook\"], baseOnlyExclusions);
+
+        string randomizedHookDir = GuestEnvironmentLayoutGenerator.GenerateHookStagingDirectory();
+        Assert.True(GuestEnvironmentLayoutGenerator.IsValidHookStagingDirectory(randomizedHookDir));
+        (string derivedHookX64, string derivedHookX86) =
+            GuestEnvironmentLayoutGenerator.DeriveHookFileNames(randomizedHookDir);
+        Assert.EndsWith(".dll", derivedHookX64, StringComparison.OrdinalIgnoreCase);
+        Assert.EndsWith(".dll", derivedHookX86, StringComparison.OrdinalIgnoreCase);
+        Assert.True(derivedHookX64.Length <= 23 && derivedHookX86.Length <= 23);
+
         IReadOnlyList<string> infraExclusions =
-            GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(diffTemplate, diffBaseImage);
-        Assert.Equal(3, infraExclusions.Count);
+            GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(
+                diffTemplate,
+                diffBaseImage,
+                randomizedHookDir);
+        Assert.Equal(5, infraExclusions.Count);
 
         string noisyAgentRelPath = GuestEnvironmentLayoutGenerator.ToRelativeVolumePath(diffLayout.GuestAgentExecutablePath);
         string noisyVpnRelPath = GuestEnvironmentLayoutGenerator.ToRelativeVolumePath(diffLayout.GuestVpnTunnelExecutablePath);
@@ -1942,6 +1956,15 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
             GuestEnvironmentLayoutGenerator.ToRelativeVolumePath(diffLayout.GuestWinFspInstallDirectory),
             "bin",
             "winfsp-x64.dll");
+        string noisyHookRelPath = Path.Combine(
+            GuestEnvironmentLayoutGenerator.ToRelativeVolumePath(randomizedHookDir),
+            derivedHookX64);
+        string noisyLegacyHookRelPath = Path.Combine(
+            "ProgramData",
+            "Microsoft",
+            "Windows",
+            "SysCacheHook",
+            "Sandvisor.Hook.x64.dll");
         string noisyDefenderRelPath = Path.Combine("ProgramData", "Microsoft", "Windows Defender", "scan.dat");
         string noisyWebCacheRelPath = Path.Combine("Users", "admin", "AppData", "Local", "Microsoft", "Windows", "WebCache", "V01.log");
         string noisyEtlRelPath = Path.Combine("Windows", "Temp", "trace.etl");
@@ -1960,10 +1983,12 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         byte[] settingsBytes = "[agent]\nmode=isolated\n"u8.ToArray();
         await WriteTestBytesAsync(Path.Combine(activeRoot, createdProgramDataRelPath), settingsBytes, baselineTimestamp.AddMinutes(7), ct);
 
-        // Seed noisy files (including randomized GuestAgent, VPN, and WinFsp directories) that must be dynamically excluded.
+        // Seed noisy files (including randomized GuestAgent, VPN, WinFsp, and Hook staging directories) that must be dynamically excluded.
         await WriteTestFileAsync(Path.Combine(activeRoot, noisyAgentRelPath), "guest helper", baselineTimestamp.AddMinutes(8), ct);
         await WriteTestFileAsync(Path.Combine(activeRoot, noisyVpnRelPath), "vpn tunnel", baselineTimestamp.AddMinutes(8), ct);
         await WriteTestFileAsync(Path.Combine(activeRoot, noisyWinFspRelPath), "winfsp driver", baselineTimestamp.AddMinutes(8), ct);
+        await WriteTestFileAsync(Path.Combine(activeRoot, noisyHookRelPath), "randomized hook dll", baselineTimestamp.AddMinutes(8), ct);
+        await WriteTestFileAsync(Path.Combine(activeRoot, noisyLegacyHookRelPath), "legacy hook dll", baselineTimestamp.AddMinutes(8), ct);
         await WriteTestFileAsync(Path.Combine(activeRoot, noisyDefenderRelPath), "defender cache", baselineTimestamp.AddMinutes(8), ct);
         await WriteTestFileAsync(Path.Combine(activeRoot, noisyWebCacheRelPath), "webcache", baselineTimestamp.AddMinutes(8), ct);
         await WriteTestFileAsync(Path.Combine(activeRoot, noisyEtlRelPath), "etl trace", baselineTimestamp.AddMinutes(8), ct);
@@ -2034,6 +2059,8 @@ public sealed partial class ServiceOrchestratorIntegrationTests : IAsyncDisposab
         Assert.DoesNotContain(diff.Files, f => f.Path.Contains(diffLayout.GuestAgentFileName, StringComparison.OrdinalIgnoreCase));
         Assert.DoesNotContain(diff.Files, f => f.Path.Contains(diffLayout.GuestVpnTunnelFileName, StringComparison.OrdinalIgnoreCase));
         Assert.DoesNotContain(diff.Files, f => f.Path.Contains("winfsp-x64.dll", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(diff.Files, f => f.Path.Contains(derivedHookX64, StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(diff.Files, f => f.Path.Contains("SysCacheHook", StringComparison.OrdinalIgnoreCase));
         Assert.DoesNotContain(diff.Files, f => f.Path.Contains("Windows Defender", StringComparison.OrdinalIgnoreCase));
         Assert.DoesNotContain(diff.Files, f => f.Path.Contains("WebCache", StringComparison.OrdinalIgnoreCase));
         Assert.DoesNotContain(diff.Files, f => f.Path.EndsWith(".etl", StringComparison.OrdinalIgnoreCase));

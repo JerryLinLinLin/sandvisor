@@ -87,6 +87,15 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
         if (!string.IsNullOrWhiteSpace(_defaultTunnelExecutablePath))
         {
             _telemetryCollector?.AddExcludedInfraProcessName(Path.GetFileName(_defaultTunnelExecutablePath));
+            string? vpnDir = Path.GetDirectoryName(_defaultTunnelExecutablePath);
+            if (!string.IsNullOrWhiteSpace(vpnDir))
+            {
+                _telemetryCollector?.ConfigureReverseMonitoringIdentity(
+                    serviceName: null,
+                    railTrackerPipeName: null,
+                    agentDirectory: null,
+                    guestVpnDirectory: vpnDir);
+            }
         }
     }
 
@@ -263,6 +272,11 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
                     }
 
                     _telemetryCollector?.AddExcludedInfraProcessName(Path.GetFileName(resolvedTunnelExe));
+                    _telemetryCollector?.ConfigureReverseMonitoringIdentity(
+                        serviceName: null,
+                        railTrackerPipeName: null,
+                        agentDirectory: null,
+                        guestVpnDirectory: runtimeDir);
                     LaunchTunnelProcessLocked(resolvedTunnelExe, configPath, runtimeDir);
 
                     (int v4IfIndex, int? v6IfIndex) = await WaitForWintunAdapterAsync(
@@ -514,6 +528,7 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
                 jobTracker.AssignProcess(pid);
                 Volatile.Write(ref _authorizedTunnelPid, pid);
                 _telemetryCollector?.AddExcludedInfraPid(pid);
+                _telemetryCollector?.SetProtectedInfraPid(pid);
 
                 if (GuestSystemNative.ResumeThread(threadHandle) == uint.MaxValue)
                 {
@@ -533,6 +548,7 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
                 if (!resumed)
                 {
                     Volatile.Write(ref _authorizedTunnelPid, 0);
+                    _telemetryCollector?.ClearProtectedInfraPid(pid);
                     _telemetryCollector?.RemoveExcludedInfraPid(pid);
                     _ = GuestSystemNative.TerminateProcess(processHandle, 1);
                     processHandle.Dispose();
@@ -556,6 +572,7 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
             _ = Interlocked.CompareExchange(ref _authorizedTunnelPid, 0, processId);
         }
 
+        _telemetryCollector?.ClearProtectedInfraPid(processId);
         _telemetryCollector?.RemoveExcludedInfraPid(processId);
     }
 
@@ -1242,6 +1259,7 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
         int previousPid = Interlocked.Exchange(ref _authorizedTunnelPid, 0);
         if (previousPid > 0)
         {
+            _telemetryCollector?.ClearProtectedInfraPid(previousPid);
             _telemetryCollector?.RemoveExcludedInfraPid(previousPid);
         }
 

@@ -4,6 +4,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include <windows.h>
+
 #include <sal.h>
 
 #ifdef __cplusplus
@@ -15,6 +17,10 @@ extern "C" {
 // LdrDisableThreadCalloutsForDll and Early-Bird safety).
 
 void SvReentrancyInit(void);
+
+// Arms one-shot release of the APC bootstrap shellcode page on the next hook entry
+// by `init_tid` (strictly after `init_tid` has returned out of the stub).
+void SvArmPendingFreeStub(_In_opt_ PVOID stub_base, _In_ uint32_t init_tid);
 
 // Attempts to enter a hook scope for the current thread.
 // Returns true and writes the claimed slot index to *out_slot if the thread

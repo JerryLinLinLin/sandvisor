@@ -18,6 +18,8 @@ enum {
 // Fixed open-addressed table of active hooked TIDs (0 == free slot).
 static volatile uint32_t g_active_tids[kSvReentrancyTableSize];
 static volatile uint32_t g_max_probe_dist = 1u;
+static void* volatile g_pending_free_stub = NULL;
+static volatile uint32_t g_pending_free_stub_tid = 0u;
 
 static uint32_t HashTid(_In_ uint32_t tid) {
   uint32_t x = tid;
@@ -46,6 +48,17 @@ void SvReentrancyInit(void) {
     SvAtomicStoreU32(&g_active_tids[i], 0u);
   }
   SvAtomicStoreU32(&g_max_probe_dist, 1u);
+  SvAtomicStorePtr(&g_pending_free_stub, NULL);
+  SvAtomicStoreU32(&g_pending_free_stub_tid, 0u);
+}
+
+_Use_decl_annotations_ void SvArmPendingFreeStub(PVOID stub_base, uint32_t init_tid) {
+  if (stub_base == NULL || init_tid == 0u) {
+    return;
+  }
+  SvAtomicStoreU32(&g_pending_free_stub_tid, init_tid);
+  SvAtomicMemoryBarrier();
+  SvAtomicStorePtr(&g_pending_free_stub, stub_base);
 }
 
 _Use_decl_annotations_ bool SvReentrancyEnter(uint32_t* out_slot) {
@@ -87,6 +100,17 @@ _Use_decl_annotations_ bool SvReentrancyEnter(uint32_t* out_slot) {
     if (SvAtomicCompareExchangeU32(&g_active_tids[idx], tid, 0u) == 0u) {
       RecordMaxProbeDist(d + 1u);
       *out_slot = idx;
+
+      // Release the one-shot APC bootstrap shellcode page ONLY AFTER this thread owns its
+      // re-entrancy slot (so NtFreeVirtualMemory never recurses into hooks) and ONLY on the
+      // originating init thread (proving it has already returned out of the bootstrap stub).
+      PVOID pending_stub = SvAtomicLoadPtr(&g_pending_free_stub);
+      if (pending_stub != NULL && tid == SvAtomicLoadU32(&g_pending_free_stub_tid)) {
+        if (SvAtomicCompareExchangePtr(&g_pending_free_stub, NULL, pending_stub) == pending_stub) {
+          SIZE_T zero_size = 0u;
+          (void)NtFreeVirtualMemory(SV_NT_CURRENT_PROCESS, &pending_stub, &zero_size, MEM_RELEASE);
+        }
+      }
       return true;
     }
   }

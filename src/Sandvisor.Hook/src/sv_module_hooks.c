@@ -50,6 +50,7 @@ typedef struct SvDeferredHookItem {
 } SvDeferredHookItem;
 
 static PVOID g_self_module_base = NULL;
+static size_t g_self_module_size = 0u;
 static SvModuleRange g_core_modules[3];  // 0=ntdll, 1=kernel32, 2=kernelbase
 static PVOID g_etw_event_write_addr = NULL;
 static uint8_t g_etw_event_write_orig[8] = {0};
@@ -714,12 +715,32 @@ static VOID CALLBACK OnLdrDllNotification(_In_ ULONG notification_reason,
 
 _Use_decl_annotations_ void SvModuleHooksSetSelfModule(PVOID module_base) {
   g_self_module_base = module_base;
+  g_self_module_size = 0u;
   if (module_base != NULL) {
     SvPeExportInfo self_exp = {0};
     if (SvPeGetExportInfo(module_base, &self_exp)) {
+      g_self_module_size = self_exp.size_of_image;
       SvCallerSetSelfModule(module_base, self_exp.size_of_image);
       SvSyscallIcSetSelfModule(module_base, self_exp.size_of_image);
     }
+  }
+}
+
+_Use_decl_annotations_ PVOID SvModuleHooksGetSelfModule(void) {
+  return g_self_module_base;
+}
+
+_Use_decl_annotations_ void SvModuleHooksGetSelfRange(uintptr_t* start, uintptr_t* end) {
+  *start = 0u;
+  *end = 0u;
+  if (g_self_module_base == NULL || g_self_module_size == 0u) {
+    return;
+  }
+  const uintptr_t base = (uintptr_t)g_self_module_base;
+  const uintptr_t limit = base + (uintptr_t)g_self_module_size;
+  if (limit > base) {
+    *start = base;
+    *end = limit;
   }
 }
 

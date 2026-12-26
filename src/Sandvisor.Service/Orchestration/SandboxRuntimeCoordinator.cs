@@ -988,9 +988,23 @@ internal sealed partial class SandboxRuntimeCoordinator
             return true;
         }
 
+        if (effectiveEnabled && !session.IsGuestAgentUpToDate)
+        {
+            LogHookBinaryDeploySkippedOutdatedAgent(_logger, session.SandboxId, "live-toggle");
+            session.IsApiHookingEnabled = false;
+            return false;
+        }
+
         if (effectiveEnabled)
         {
-            await DeployHookBinariesBestEffortAsync(session.RuntimeVmId, session.SandboxId, cancellationToken)
+            string hookStagingDirectory = await ResolveOrAssignHookStagingDirectoryForSessionAsync(
+                session,
+                cancellationToken).ConfigureAwait(false);
+            await DeployHookBinariesBestEffortAsync(
+                    session.RuntimeVmId,
+                    session.SandboxId,
+                    hookStagingDirectory,
+                    cancellationToken)
                 .ConfigureAwait(false);
         }
 
@@ -2822,12 +2836,14 @@ internal sealed partial class SandboxRuntimeCoordinator
                         ownerSid: restartedSession.OwnerSid);
 
                     SandvisorStateDocument updatedState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+                    SandboxProfile latestProfile = updatedState.Sandboxes.FirstOrDefault(
+                        s => string.Equals(s.Id, profile.Id, StringComparison.OrdinalIgnoreCase)) ?? profile;
                     return new IpcResponse(
                         RequestId: requestId,
                         Success: true,
                         State: updatedState,
                         LaunchedSandbox: restartedSession.ToRunningInfo(launchDescriptor),
-                        Sandbox: profile,
+                        Sandbox: latestProfile,
                         WarningMessage: CombineWarningMessages(restartGpuWarning, restartVpnWarning));
                 }
             }
@@ -5322,10 +5338,35 @@ internal sealed partial class SandboxRuntimeCoordinator
                     plannedDirectoryCopies,
                     plannedVirtualMounts);
 
+            string? hookStagingDirectory = string.IsNullOrWhiteSpace(profile.HookStagingDirectory)
+                ? null
+                : profile.HookStagingDirectory.Trim();
             if (initialApiHookingEnabled)
             {
-                await DeployHookBinariesBestEffortAsync(vmGuid, profile.Id, cancellationToken)
-                    .ConfigureAwait(false);
+                if (!guestAgentUpToDate)
+                {
+                    LogHookBinaryDeploySkippedOutdatedAgent(_logger, profile.Id, "startup");
+                    initialApiHookingEnabled = false;
+                }
+                else
+                {
+                    hookStagingDirectory = await ResolveOrAssignHookStagingDirectoryAsync(
+                        profile,
+                        session: null,
+                        cancellationToken).ConfigureAwait(false);
+                    if (profile.LifecycleMode == LifecycleMode.Persistent
+                        && !string.Equals(profile.HookStagingDirectory, hookStagingDirectory, StringComparison.Ordinal))
+                    {
+                        profile = profile with { HookStagingDirectory = hookStagingDirectory };
+                    }
+
+                    await DeployHookBinariesBestEffortAsync(
+                            vmGuid,
+                            profile.Id,
+                            hookStagingDirectory,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                }
             }
 
             _ = await _guestControlClient.ConfigureTelemetryAsync(
@@ -5558,6 +5599,8 @@ internal sealed partial class SandboxRuntimeCoordinator
             session.LastKnownAgentInstanceId = initialAgentInstanceId;
             session.TrackInteractiveShellChildren = trackInteractiveShellChildren;
             session.VirtualPlan9Server = virtualPlan9Server;
+            session.IsGuestAgentUpToDate = guestAgentUpToDate;
+            session.HookStagingDirectory = hookStagingDirectory;
             if (!isTemplateMaintenance)
             {
                 session.BaselineGuestNetworkSequence = _getMaxGuestNetworkSequence?.Invoke(profile.Id) ?? 0L;
@@ -8588,8 +8631,23 @@ internal sealed partial class SandboxRuntimeCoordinator
                 bool effectiveApiHooking = session.IsTelemetryEnabled && session.IsApiHookingEnabled;
                 if (effectiveApiHooking)
                 {
-                    await DeployHookBinariesBestEffortAsync(session.RuntimeVmId, session.SandboxId, cancellationToken)
-                        .ConfigureAwait(false);
+                    if (!session.IsGuestAgentUpToDate)
+                    {
+                        LogHookBinaryDeploySkippedOutdatedAgent(_logger, session.SandboxId, "resync");
+                        effectiveApiHooking = false;
+                    }
+                    else
+                    {
+                        string hookStagingDirectory = await ResolveOrAssignHookStagingDirectoryForSessionAsync(
+                            session,
+                            cancellationToken).ConfigureAwait(false);
+                        await DeployHookBinariesBestEffortAsync(
+                                session.RuntimeVmId,
+                                session.SandboxId,
+                                hookStagingDirectory,
+                                cancellationToken)
+                            .ConfigureAwait(false);
+                    }
                 }
 
                 IReadOnlyList<string> watchPaths = session.GetWatchLaunchPathsSnapshot();
@@ -8910,9 +8968,97 @@ internal sealed partial class SandboxRuntimeCoordinator
         ("x86", SandvisorConstants.HookX86DllFileName),
     ];
 
+    internal async Task<string> ResolveOrAssignHookStagingDirectoryAsync(
+        SandboxProfile profile,
+        ActiveSandboxSession? session,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+
+        if (profile.LifecycleMode == LifecycleMode.Persistent)
+        {
+            if (!string.IsNullOrWhiteSpace(profile.HookStagingDirectory))
+            {
+                string existingDir = profile.HookStagingDirectory.Trim();
+                session?.HookStagingDirectory = existingDir;
+                return existingDir;
+            }
+
+            if (session is not null && !string.IsNullOrWhiteSpace(session.HookStagingDirectory))
+            {
+                return session.HookStagingDirectory;
+            }
+
+            string generated = GuestEnvironmentLayoutGenerator.GenerateHookStagingDirectory();
+            string resolved = generated;
+            try
+            {
+                SandboxProfile updated = await _configStore
+                    .UpdateSandboxAsync(
+                        profile.Id,
+                        p => string.IsNullOrWhiteSpace(p.HookStagingDirectory)
+                            ? p with { HookStagingDirectory = generated }
+                            : p,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(updated.HookStagingDirectory))
+                {
+                    resolved = updated.HookStagingDirectory.Trim();
+                }
+            }
+            catch (KeyNotFoundException)
+            {
+                // Sandbox profile may have been deleted concurrently or is transient.
+            }
+
+            session?.HookStagingDirectory = resolved;
+            return resolved;
+        }
+
+        if (session is not null && !string.IsNullOrWhiteSpace(session.HookStagingDirectory))
+        {
+            return session.HookStagingDirectory;
+        }
+
+        string ephemeralDir = !string.IsNullOrWhiteSpace(profile.HookStagingDirectory)
+            ? profile.HookStagingDirectory.Trim()
+            : GuestEnvironmentLayoutGenerator.GenerateHookStagingDirectory();
+        session?.HookStagingDirectory = ephemeralDir;
+        return ephemeralDir;
+    }
+
+    private async Task<string> ResolveOrAssignHookStagingDirectoryForSessionAsync(
+        ActiveSandboxSession session,
+        CancellationToken cancellationToken)
+    {
+        if (!string.IsNullOrWhiteSpace(session.HookStagingDirectory))
+        {
+            return session.HookStagingDirectory;
+        }
+
+        if (session.LifecycleMode == LifecycleMode.Persistent)
+        {
+            SandboxProfile? persistedProfile = await _configStore
+                .GetSandboxAsync(session.SandboxId, cancellationToken)
+                .ConfigureAwait(false);
+            if (persistedProfile is not null)
+            {
+                return await ResolveOrAssignHookStagingDirectoryAsync(
+                    persistedProfile,
+                    session,
+                    cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        string generated = GuestEnvironmentLayoutGenerator.GenerateHookStagingDirectory();
+        session.HookStagingDirectory = generated;
+        return generated;
+    }
+
     internal async Task DeployHookBinariesBestEffortAsync(
         Guid runtimeVmId,
         string sandboxId,
+        string? hookStagingDirectory,
         CancellationToken cancellationToken)
     {
         if (runtimeVmId == Guid.Empty)
@@ -8920,10 +9066,19 @@ internal sealed partial class SandboxRuntimeCoordinator
             return;
         }
 
+        string resolvedStagingDir = string.IsNullOrWhiteSpace(hookStagingDirectory)
+            ? GuestEnvironmentLayoutGenerator.GenerateHookStagingDirectory()
+            : hookStagingDirectory.Trim();
+        (string x64FileName, string x86FileName) =
+            GuestEnvironmentLayoutGenerator.DeriveHookFileNames(resolvedStagingDir);
+
         for (int i = 0; i < s_hookBinaryTargets.Length; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             (string arch, string fileName) = s_hookBinaryTargets[i];
+            string stagedFileName = string.Equals(arch, "x64", StringComparison.Ordinal)
+                ? x64FileName
+                : x86FileName;
 
             string? hostDllPath = TryLocateHostHookBinary(fileName);
             if (string.IsNullOrWhiteSpace(hostDllPath))
@@ -8940,11 +9095,20 @@ internal sealed partial class SandboxRuntimeCoordinator
                 }
 
                 byte[] rawBytes = await File.ReadAllBytesAsync(fullPath, cancellationToken).ConfigureAwait(false);
-                byte[] strippedBytes = PeAuthenticodeStripper.StripToBytes(rawBytes);
+                byte[] strippedBytes = PeAuthenticodeStripper.StripAndPatchExportNameToBytes(
+                    rawBytes,
+                    stagedFileName);
                 string strippedSha256 = Convert.ToHexStringLower(SHA256.HashData(strippedBytes));
 
                 bool deployed = await _guestControlClient
-                    .DeployHookBinaryAsync(runtimeVmId, arch, strippedBytes, strippedSha256, cancellationToken)
+                    .DeployHookBinaryAsync(
+                        runtimeVmId,
+                        arch,
+                        strippedBytes,
+                        strippedSha256,
+                        hookStagingDirectory: resolvedStagingDir,
+                        hookStagedFileName: stagedFileName,
+                        cancellationToken: cancellationToken)
                     .ConfigureAwait(false);
                 if (deployed)
                 {
@@ -9350,8 +9514,21 @@ internal sealed partial class SandboxRuntimeCoordinator
                 .TryGetExpectedHostAgentSha256Async(CancellationToken.None)
                 .ConfigureAwait(false);
             string guestAgentServiceName = BaseImageBuilder.ResolveGuestAgentServiceName(session.Template, session.BaseImage);
+            string? hookStagingDirectory = session.HookStagingDirectory;
+            if (string.IsNullOrWhiteSpace(hookStagingDirectory)
+                && session.LifecycleMode == LifecycleMode.Persistent)
+            {
+                SandboxProfile? persistedProfile = await _configStore
+                    .GetSandboxAsync(session.SandboxId, CancellationToken.None)
+                    .ConfigureAwait(false);
+                hookStagingDirectory = persistedProfile?.HookStagingDirectory;
+            }
+
             IReadOnlyList<string> exclusionPrefixes =
-                GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(session.Template, session.BaseImage);
+                GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(
+                    session.Template,
+                    session.BaseImage,
+                    hookStagingDirectory);
             Dictionary<string, CopiedInBaselineEntry>? copiedInBaselineFiles =
                 _tryGetCopiedInBaselineFiles?.Invoke(session.SandboxId);
 
@@ -10550,4 +10727,13 @@ internal sealed partial class SandboxRuntimeCoordinator
         string sandboxId,
         string step,
         Exception exception);
+
+    [LoggerMessage(
+        EventId = 2060,
+        Level = LogLevel.Warning,
+        Message = "Skipped API hook binary deployment during {Phase} for sandbox {SandboxId} because GuestAgent is outdated and has not been hot-updated.")]
+    private static partial void LogHookBinaryDeploySkippedOutdatedAgent(
+        ILogger logger,
+        string sandboxId,
+        string phase);
 }

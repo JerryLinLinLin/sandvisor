@@ -111,8 +111,8 @@ _Use_decl_annotations_ void SvVerifyHookIntegrity(const SvCallerInfo* caller, bo
     if (force || tampered != prev) {
       SvAtomicStoreU32(&g_last_reported_tampered_hooks, tampered);
       SvRingIncrementUnhookDetected();
-      const char* detail = (tampered_name != NULL) ? tampered_name : "ntdll hook tampered";
-      const uint16_t dlen = (uint16_t)SvAsciiLen(detail, 64u);
+      const char* detail = tampered_name;
+      const uint16_t dlen = (detail != NULL) ? (uint16_t)SvAsciiLen(detail, 64u) : 0u;
       (void)SvRingPublishEvent(kSvApiUnhookIntegrityViolation, kSvApiCatUnhook,
                                (uint16_t)kSvEventFlagUnhookSuspicious, (int32_t)tampered,
                                caller->trust_tier, caller->caller_rva, (uint64_t)tampered, detail,
@@ -500,9 +500,23 @@ static NTSTATUS NTAPI HookNtQuerySystemInformation(_In_ ULONG info_class, _Out_ 
       SvHookPublishTlvWithCaller(kSvApiNtQuerySystemInformation, kSvApiCatAntiEvasion, 0u,
                                  (int32_t)status, &caller, (uint64_t)info_class, &tlv);
       if (info_class == 35u) {
-        (void)SvRingPublishSecuritySignal(
-            kSvSignalAntiDebugQuery, kSvSeverityHigh, 80u, caller.trust_tier, caller.caller_rva,
-            (uint64_t)info_class, "SystemKernelDebuggerInformation", 31u);
+        (void)SvRingPublishSecuritySignal(kSvSignalAntiDebugQuery, kSvSeverityHigh, 80u,
+                                          caller.trust_tier, caller.caller_rva,
+                                          (uint64_t)info_class, NULL, 0u);
+      } else if (info_class == 76u && info != NULL && length >= 16u &&
+                 caller.trust_tier >= kSvCallerTrustApp) {
+        uint32_t provider_sig = 0u;
+        if (SvSafeReadU32(info, &provider_sig) &&
+            (provider_sig == 0x52534D42u || provider_sig == 0x41435049u)) {
+          char sig_ascii[4];
+          sig_ascii[0] = (char)((provider_sig >> 24) & 0xFFu);
+          sig_ascii[1] = (char)((provider_sig >> 16) & 0xFFu);
+          sig_ascii[2] = (char)((provider_sig >> 8) & 0xFFu);
+          sig_ascii[3] = (char)(provider_sig & 0xFFu);
+          (void)SvRingPublishSecuritySignal(
+              kSvSignalAntiVmFirmware, kSvSeverityHigh, 85u, caller.trust_tier, caller.caller_rva,
+              ((uint64_t)provider_sig << 32) | (uint64_t)info_class, sig_ascii, 4u);
+        }
       }
     }
   }
@@ -537,7 +551,7 @@ static NTSTATUS NTAPI HookNtQueryInformationProcess(_In_ HANDLE proc, _In_ ULONG
     if (caller.trust_tier >= kSvCallerTrustApp) {
       (void)SvRingPublishSecuritySignal(kSvSignalAntiDebugQuery, kSvSeverityHigh, 85u,
                                         caller.trust_tier, caller.caller_rva, (uint64_t)info_class,
-                                        "NtQueryInformationProcess anti-debug", 36u);
+                                        NULL, 0u);
     }
   }
   SvReentrancyLeave(slot);
@@ -573,7 +587,7 @@ static NTSTATUS NTAPI HookNtSetInformationThread(_In_ HANDLE thread, _In_ ULONG 
     if (info_class == 17u) {
       (void)SvRingPublishSecuritySignal(kSvSignalAntiDebugHideThread, kSvSeverityCritical, 95u,
                                         caller.trust_tier, caller.caller_rva, (uint64_t)info_class,
-                                        "ThreadHideFromDebugger", 22u);
+                                        NULL, 0u);
     }
   }
   SvReentrancyLeave(slot);
@@ -606,8 +620,7 @@ static NTSTATUS NTAPI HookNtDelayExecution(_In_ BOOLEAN alertable,
                                abs_100ns, &tlv);
     if (li.QuadPart <= -300000000LL && caller.trust_tier >= kSvCallerTrustApp) {
       (void)SvRingPublishSecuritySignal(kSvSignalEvasiveLongSleep, kSvSeverityMedium, 75u,
-                                        caller.trust_tier, caller.caller_rva, abs_100ns,
-                                        "EvasiveLongSleep (>=30s)", 24u);
+                                        caller.trust_tier, caller.caller_rva, abs_100ns, NULL, 0u);
     }
   }
   SvReentrancyLeave(slot);
@@ -669,8 +682,7 @@ static BOOL WINAPI HookIsDebuggerPresent(void) {
       SvHookPublishTlvWithCaller(kSvApiIsDebuggerPresent, kSvApiCatAntiEvasion, 0u, present ? 1 : 0,
                                  &caller, 0u, &tlv);
       (void)SvRingPublishSecuritySignal(kSvSignalAntiDebugQuery, kSvSeverityMedium, 70u,
-                                        caller.trust_tier, caller.caller_rva, 0u,
-                                        "IsDebuggerPresent", 17u);
+                                        caller.trust_tier, caller.caller_rva, 0u, NULL, 0u);
     }
     SvReentrancyLeave(slot);
   }
@@ -699,8 +711,7 @@ static BOOL WINAPI HookCheckRemoteDebuggerPresent(_In_ HANDLE process, _Out_ PBO
       SvHookPublishTlvWithCaller(kSvApiCheckRemoteDebuggerPresent, kSvApiCatAntiEvasion, 0u,
                                  ok ? 1 : 0, &caller, 0u, &tlv);
       (void)SvRingPublishSecuritySignal(kSvSignalAntiDebugQuery, kSvSeverityHigh, 80u,
-                                        caller.trust_tier, caller.caller_rva, 0u,
-                                        "CheckRemoteDebuggerPresent", 26u);
+                                        caller.trust_tier, caller.caller_rva, 0u, NULL, 0u);
     }
     SvReentrancyLeave(slot);
   }
@@ -889,9 +900,9 @@ static int WINAPI HookGetSystemMetrics(_In_ int index) {
     }
 
     if (is_rdp && caller.trust_tier >= kSvCallerTrustApp) {
-      (void)SvRingPublishSecuritySignal(
-          kSvSignalAntiRdpProbe, kSvSeverityHigh, 85u, caller.trust_tier, caller.caller_rva,
-          (uint64_t)(uint32_t)index, "GetSystemMetrics(SM_REMOTESESSION)", 34u);
+      (void)SvRingPublishSecuritySignal(kSvSignalAntiRdpProbe, kSvSeverityHigh, 85u,
+                                        caller.trust_tier, caller.caller_rva,
+                                        (uint64_t)(uint32_t)index, NULL, 0u);
       SvVerifyHookIntegrity(&caller, true);
     }
     SvReentrancyLeave(slot);
@@ -1042,8 +1053,7 @@ static HHOOK WINAPI HookSetWindowsHookExW(_In_ int id_hook, _In_ HOOKPROC fn,
     if ((id_hook == 13 || id_hook == 14 || id_hook == 2) &&
         caller.trust_tier >= kSvCallerTrustApp) {
       (void)SvRingPublishSecuritySignal(kSvSignalKeyloggerOrHook, kSvSeverityHigh, 85u,
-                                        caller.trust_tier, caller.caller_rva, aux,
-                                        "SetWindowsHookExW keyboard/mouse hook", 37u);
+                                        caller.trust_tier, caller.caller_rva, aux, NULL, 0u);
     }
     SvReentrancyLeave(slot);
   }
@@ -1136,8 +1146,7 @@ static BOOL WINAPI HookBitBlt(_In_ HDC hdc, _In_ int x, _In_ int y, _In_ int cx,
       SvHookPublishTlvWithCaller(kSvApiBitBlt, kSvApiCatInput, 0u, ok ? 1 : 0, &caller, aux, &tlv);
       if (cx >= 320 && cy >= 200) {
         (void)SvRingPublishSecuritySignal(kSvSignalScreenCapture, kSvSeverityMedium, 70u,
-                                          caller.trust_tier, caller.caller_rva, aux,
-                                          "BitBlt screen capture", 21u);
+                                          caller.trust_tier, caller.caller_rva, aux, NULL, 0u);
       }
     }
     SvReentrancyLeave(slot);
@@ -1166,7 +1175,7 @@ static BOOL WINAPI HookWtsQuerySessionInformationW(_In_ HANDLE server, _In_ DWOR
     if (caller.trust_tier >= kSvCallerTrustApp) {
       (void)SvRingPublishSecuritySignal(kSvSignalAntiRdpProbe, kSvSeverityHigh, 80u,
                                         caller.trust_tier, caller.caller_rva, (uint64_t)info_class,
-                                        "WTSQuerySessionInformationW", 27u);
+                                        NULL, 0u);
     }
     SvReentrancyLeave(slot);
   }
@@ -1193,7 +1202,7 @@ static ULONG WINAPI HookGetAdaptersAddresses(_In_ ULONG family, _In_ ULONG flags
                                  &caller, ((uint64_t)family << 32) | (uint64_t)flags, &tlv);
       (void)SvRingPublishSecuritySignal(kSvSignalAntiVmAdapterProbe, kSvSeverityLow, 55u,
                                         caller.trust_tier, caller.caller_rva, (uint64_t)family,
-                                        "GetAdaptersAddresses", 20u);
+                                        NULL, 0u);
     }
     SvReentrancyLeave(slot);
   }
@@ -1405,8 +1414,8 @@ static BOOL WINAPI HookCredEnumerateW(_In_opt_ LPCWSTR filter, _In_ DWORD flags,
                             (uint64_t)flags, flt, flen, NULL, 0u, NULL, 0u);
     if (caller.trust_tier >= kSvCallerTrustApp) {
       (void)SvRingPublishSecuritySignal(kSvSignalCredentialDump, kSvSeverityHigh, 85u,
-                                        caller.trust_tier, caller.caller_rva, (uint64_t)flags,
-                                        "CredEnumerateW", 14u);
+                                        caller.trust_tier, caller.caller_rva, (uint64_t)flags, NULL,
+                                        0u);
     }
     SvReentrancyLeave(slot);
   }
@@ -1537,7 +1546,7 @@ static NTSTATUS NTAPI HookNtQueryLicenseValue(_In_ PUNICODE_STRING value_name,
     if (is_vm_detect) {
       (void)SvRingPublishSecuritySignal(kSvSignalAntiVmRootDevice, kSvSeverityHigh, 88u,
                                         caller.trust_tier, caller.caller_rva, (uint64_t)val_type,
-                                        "NtQueryLicenseValue(Kernel-VMDetection-Private)", 47u);
+                                        name_ascii, name_ascii_len);
     }
   }
   SvReentrancyLeave(slot);
@@ -1582,12 +1591,9 @@ static NTSTATUS NTAPI HookNtQueryObject(_In_opt_ HANDLE handle, _In_ ULONG info_
         }
       }
       if (is_debug_type) {
-        (void)SvRingPublishSecuritySignal(
-            kSvSignalAntiDebugQuery, kSvSeverityHigh, 82u, caller.trust_tier, caller.caller_rva,
-            (uint64_t)info_class,
-            (info_class == kSvObjectTypesInformationClass) ? "NtQueryObject(ObjectTypesInformation)"
-                                                           : "NtQueryObject(DebugObject)",
-            (info_class == kSvObjectTypesInformationClass) ? 37u : 26u);
+        (void)SvRingPublishSecuritySignal(kSvSignalAntiDebugQuery, kSvSeverityHigh, 82u,
+                                          caller.trust_tier, caller.caller_rva,
+                                          (uint64_t)info_class, NULL, 0u);
       }
     }
   }
@@ -1901,9 +1907,9 @@ static BOOL WINAPI HookEnumWindows(_In_ PVOID enum_func, _In_ LPARAM l_param) {
       SvHookPublishTlvWithCaller(kSvApiEnumWindows, kSvApiCatAntiEvasion, 0u, 1, &caller,
                                  (uint64_t)(uintptr_t)enum_func, &tlv);
       if (unbacked_cb) {
-        (void)SvRingPublishSecuritySignal(
-            kSvSignalRwToRxUnpack, kSvSeverityHigh, 90u, caller.trust_tier, caller.caller_rva,
-            (uint64_t)(uintptr_t)enum_func, "EnumWindows with unbacked executable callback", 45u);
+        (void)SvRingPublishSecuritySignal(kSvSignalRwToRxUnpack, kSvSeverityHigh, 90u,
+                                          caller.trust_tier, caller.caller_rva,
+                                          (uint64_t)(uintptr_t)enum_func, NULL, 0u);
       }
     }
     SvReentrancyLeave(slot);

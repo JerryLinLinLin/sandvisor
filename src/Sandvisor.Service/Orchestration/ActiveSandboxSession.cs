@@ -102,7 +102,9 @@ internal sealed class ActiveSandboxSession
     private bool _hasPendingHardwareRestart;
     private int _isTelemetryEnabled;
     private int _isApiHookingEnabled;
+    private int _isGuestAgentUpToDate;
     private int _isForensicHoldActive;
+    private string? _hookStagingDirectory;
     private int _supportsTelemetryStream;
     private int _isTelemetryStreamActive;
     private long _hostNetworkObservedCount;
@@ -349,6 +351,18 @@ internal sealed class ActiveSandboxSession
     {
         get => Volatile.Read(ref _isApiHookingEnabled) != 0;
         set => Volatile.Write(ref _isApiHookingEnabled, value ? 1 : 0);
+    }
+
+    public string? HookStagingDirectory
+    {
+        get => Volatile.Read(ref _hookStagingDirectory);
+        set => Volatile.Write(ref _hookStagingDirectory, string.IsNullOrWhiteSpace(value) ? null : value.Trim());
+    }
+
+    public bool IsGuestAgentUpToDate
+    {
+        get => Volatile.Read(ref _isGuestAgentUpToDate) != 0;
+        set => Volatile.Write(ref _isGuestAgentUpToDate, value ? 1 : 0);
     }
 
     public bool IsForensicHoldActive

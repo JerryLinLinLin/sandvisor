@@ -1632,7 +1632,8 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
 
             IReadOnlyList<string> excludedPrefixes = GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(
                 session.Template,
-                session.BaseImage);
+                session.BaseImage,
+                session.HookStagingDirectory);
 
             return await _guestControl.ScanInstalledSoftwareAsync(
                 session.RuntimeVmId,

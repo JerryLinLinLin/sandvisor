@@ -9,6 +9,7 @@
 #include <winternl.h>
 
 #include "../include/sv_hook_abi.h"
+#include "sv_atomics.h"
 #include "sv_caller.h"
 #include "sv_crt_runtime.h"
 #include "sv_module_hooks.h"
@@ -62,6 +63,36 @@ __declspec(noinline) static bool IsCallbackUnbackedExec(_In_opt_ const void* add
   SvCallerInfo info = {0};
   SvClassifyCallerAddressNoWalk(addr, &info);
   return info.trust_tier == kSvCallerTrustUnbackedExec;
+}
+
+static volatile uint32_t g_unbacked_ntdll_open_signaled = 0u;
+
+static bool AsciiEndsWithPathSuffixIgnoreCase(_In_reads_(len) const char* path, _In_ size_t len,
+                                              _In_reads_(suffix_len) const char* suffix,
+                                              _In_ size_t suffix_len) {
+  if (path == NULL || suffix == NULL || len < suffix_len) {
+    return false;
+  }
+  const size_t start = len - suffix_len;
+  for (size_t i = 0u; i < suffix_len; ++i) {
+    char a = path[start + i];
+    const char b = suffix[i];
+    if (a == '/') {
+      a = '\\';
+    }
+    if (a >= 'A' && a <= 'Z') {
+      a = (char)(a + ('a' - 'A'));
+    }
+    if (a != b) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool IsDiskNtdllReadPath(_In_reads_(len) const char* path, _In_ size_t len) {
+  return AsciiEndsWithPathSuffixIgnoreCase(path, len, "\\system32\\ntdll.dll", 19u) ||
+         AsciiEndsWithPathSuffixIgnoreCase(path, len, "\\syswow64\\ntdll.dll", 19u);
 }
 
 static bool IsRootDeviceAntiVmProbe(_In_reads_(len) const char* path, _In_ size_t len) {
@@ -327,6 +358,16 @@ static NTSTATUS NTAPI HookNtCreateFile(_Out_ PHANDLE file_handle, _In_ ACCESS_MA
                                       caller.trust_tier, caller.caller_rva, aux, path_ascii,
                                       path_ascii_len);
   }
+  if ((desired_access & (FILE_READ_DATA | GENERIC_READ | GENERIC_EXECUTE | GENERIC_ALL |
+                         FILE_EXECUTE | MAXIMUM_ALLOWED)) != 0u &&
+      caller.trust_tier == kSvCallerTrustUnbackedExec && path_ascii != NULL &&
+      path_ascii_len > 0u && IsDiskNtdllReadPath(path_ascii, path_ascii_len) &&
+      SvAtomicCompareExchangeU32(&g_unbacked_ntdll_open_signaled, 1u, 0u) == 0u) {
+    SvRingIncrementUnhookDetected();
+    (void)SvRingPublishSecuritySignal(kSvSignalKnownDllsNtdllOpen, kSvSeverityHigh, 90u,
+                                      caller.trust_tier, caller.caller_rva,
+                                      (uint64_t)desired_access, path_ascii, path_ascii_len);
+  }
 
   SvReentrancyLeave(slot);
   return status;
@@ -363,6 +404,16 @@ static NTSTATUS NTAPI HookNtOpenFile(_Out_ PHANDLE file_handle, _In_ ACCESS_MASK
                             (uint64_t)desired_access, utf8_path, utf8_len, NULL, 0u, NULL, 0u);
     if (is_root_probe) {
       (void)SvRingPublishSecuritySignal(kSvSignalAntiVmRootDevice, kSvSeverityHigh, 85u,
+                                        caller.trust_tier, caller.caller_rva,
+                                        (uint64_t)desired_access, utf8_path, utf8_len);
+    }
+    if ((desired_access & (FILE_READ_DATA | GENERIC_READ | GENERIC_EXECUTE | GENERIC_ALL |
+                           FILE_EXECUTE | MAXIMUM_ALLOWED)) != 0u &&
+        caller.trust_tier == kSvCallerTrustUnbackedExec && utf8_len > 0u &&
+        IsDiskNtdllReadPath(utf8_path, utf8_len) &&
+        SvAtomicCompareExchangeU32(&g_unbacked_ntdll_open_signaled, 1u, 0u) == 0u) {
+      SvRingIncrementUnhookDetected();
+      (void)SvRingPublishSecuritySignal(kSvSignalKnownDllsNtdllOpen, kSvSeverityHigh, 90u,
                                         caller.trust_tier, caller.caller_rva,
                                         (uint64_t)desired_access, utf8_path, utf8_len);
     }
@@ -1216,10 +1267,9 @@ static HRESULT WINAPI HookCopyFile2(_In_ PCWSTR existing_file, _In_ PCWSTR new_f
     if (callback_fn != NULL && IsCallbackUnbackedExec(callback_fn)) {
       SvCallerInfo caller = {0};
       SvClassifyCallerAddress(ret_addr, &caller);
-      (void)SvRingPublishSecuritySignal(
-          kSvSignalRwToRxUnpack, kSvSeverityHigh, 88u, caller.trust_tier, caller.caller_rva,
-          (uint64_t)(uintptr_t)callback_fn, "CopyFile2 with unbacked executable progress callback",
-          52u);
+      (void)SvRingPublishSecuritySignal(kSvSignalRwToRxUnpack, kSvSeverityHigh, 88u,
+                                        caller.trust_tier, caller.caller_rva,
+                                        (uint64_t)(uintptr_t)callback_fn, NULL, 0u);
     }
     SvReentrancyLeave(slot);
   }
@@ -1295,8 +1345,7 @@ static DWORD WINAPI HookRmRegisterResources(_In_ DWORD session_handle, _In_ UINT
                                aux, &tlv);
     if (res == 0u && num_files > 0u && caller.trust_tier >= kSvCallerTrustApp) {
       (void)SvRingPublishSecuritySignal(kSvSignalRansomwareRestartManager, kSvSeverityMedium, 65u,
-                                        caller.trust_tier, caller.caller_rva, aux,
-                                        "RmRegisterResources registering locked files", 44u);
+                                        caller.trust_tier, caller.caller_rva, aux, NULL, 0u);
     }
     SvReentrancyLeave(slot);
   }
@@ -1352,8 +1401,7 @@ static DWORD WINAPI HookRmShutdown(_In_ DWORD session_handle, _In_ ULONG action_
                                &tlv);
     if (caller.trust_tier >= kSvCallerTrustApp) {
       (void)SvRingPublishSecuritySignal(kSvSignalRansomwareRestartManager, kSvSeverityCritical, 95u,
-                                        caller.trust_tier, caller.caller_rva, aux,
-                                        "RmShutdown terminating file-locking processes", 45u);
+                                        caller.trust_tier, caller.caller_rva, aux, NULL, 0u);
     }
     SvReentrancyLeave(slot);
   }

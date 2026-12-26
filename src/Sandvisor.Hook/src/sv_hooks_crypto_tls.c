@@ -1051,10 +1051,9 @@ static BOOL WINAPI HookCertAddEncodedCertificateToStore(
     SvHookPublishTlvWithCaller(kSvApiCertAddEncodedCertificateToStore, kSvApiCatCryptoTls, 0u,
                                ok ? 1 : 0, &caller, (uint64_t)cb_cert_encoded, &tlv);
     if (ok && caller.trust_tier >= kSvCallerTrustApp && IsTrackedRootCertStoreHandle(cert_store)) {
-      (void)SvRingPublishSecuritySignal(
-          kSvSignalRogueRootCertInstall, kSvSeverityHigh, 85u, caller.trust_tier, caller.caller_rva,
-          (uint64_t)cb_cert_encoded, "CertAddEncodedCertificateToStore into trusted root store",
-          56u);
+      (void)SvRingPublishSecuritySignal(kSvSignalRogueRootCertInstall, kSvSeverityHigh, 85u,
+                                        caller.trust_tier, caller.caller_rva,
+                                        (uint64_t)cb_cert_encoded, NULL, 0u);
     }
     SvReentrancyLeave(slot);
   }
@@ -1577,8 +1576,8 @@ static DWORD WINAPI HookVaultEnumerateVaults(_In_ DWORD flags, _Out_ DWORD* coun
                                &caller, (uint64_t)cnt, &tlv);
     if (res == 0u && cnt > 0u && caller.trust_tier >= kSvCallerTrustApp) {
       (void)SvRingPublishSecuritySignal(kSvSignalCredentialDump, kSvSeverityCritical, 90u,
-                                        caller.trust_tier, caller.caller_rva, (uint64_t)cnt,
-                                        "VaultEnumerateVaults credential enumeration", 43u);
+                                        caller.trust_tier, caller.caller_rva, (uint64_t)cnt, NULL,
+                                        0u);
     }
     SvReentrancyLeave(slot);
   }
@@ -1608,8 +1607,8 @@ static DWORD WINAPI HookVaultEnumerateItems(_In_ PVOID vault_handle, _In_ DWORD 
                                &caller, (uint64_t)cnt, &tlv);
     if (res == 0u && cnt > 0u && caller.trust_tier >= kSvCallerTrustApp) {
       (void)SvRingPublishSecuritySignal(kSvSignalCredentialDump, kSvSeverityCritical, 92u,
-                                        caller.trust_tier, caller.caller_rva, (uint64_t)cnt,
-                                        "VaultEnumerateItems credential enumeration", 42u);
+                                        caller.trust_tier, caller.caller_rva, (uint64_t)cnt, NULL,
+                                        0u);
     }
     SvReentrancyLeave(slot);
   }
@@ -1642,8 +1641,8 @@ static DWORD WINAPI HookVaultGetItem(_In_ PVOID vault_handle, _In_ const GUID* s
                                (uint64_t)flags, &tlv);
     if (res == 0u && caller.trust_tier >= kSvCallerTrustApp) {
       (void)SvRingPublishSecuritySignal(kSvSignalCredentialDump, kSvSeverityCritical, 95u,
-                                        caller.trust_tier, caller.caller_rva, (uint64_t)flags,
-                                        "VaultGetItem credential extraction", 34u);
+                                        caller.trust_tier, caller.caller_rva, (uint64_t)flags, NULL,
+                                        0u);
     }
     SvReentrancyLeave(slot);
   }
@@ -1682,7 +1681,7 @@ static LONG WINAPI HookNCryptUnprotectSecret(_Out_opt_ PVOID* ph_descriptor, _In
         caller.trust_tier >= kSvCallerTrustApp) {
       (void)SvRingPublishSecuritySignal(kSvSignalCredentialDump, kSvSeverityHigh, 88u,
                                         caller.trust_tier, caller.caller_rva, (uint64_t)dec_len,
-                                        "NCryptUnprotectSecret DPAPI-NG decryption", 41u);
+                                        NULL, 0u);
     }
     SvReentrancyLeave(slot);
   }
@@ -1764,8 +1763,8 @@ static BOOL WINAPI HookCredReadDomainCredentialsW(_In_ const void* target_info, 
                                &caller, (uint64_t)cnt, &tlv);
     if (ok && caller.trust_tier >= kSvCallerTrustApp) {
       (void)SvRingPublishSecuritySignal(kSvSignalCredentialDump, kSvSeverityHigh, 88u,
-                                        caller.trust_tier, caller.caller_rva, (uint64_t)cnt,
-                                        "CredReadDomainCredentialsW domain credential access", 51u);
+                                        caller.trust_tier, caller.caller_rva, (uint64_t)cnt, NULL,
+                                        0u);
     }
     SvReentrancyLeave(slot);
   }
@@ -1793,10 +1792,9 @@ static BOOL WINAPI HookCertEnumSystemStore(_In_ DWORD flags,
       }
       SvHookPublishTlvWithCaller(kSvApiCertEnumSystemStore, kSvApiCatCryptoTls, 0u, 0, &caller,
                                  (uint64_t)(uintptr_t)pfn_enum, &tlv);
-      (void)SvRingPublishSecuritySignal(
-          kSvSignalRwToRxUnpack, kSvSeverityHigh, 90u, caller.trust_tier, caller.caller_rva,
-          (uint64_t)(uintptr_t)pfn_enum, "CertEnumSystemStore with unbacked executable callback",
-          53u);
+      (void)SvRingPublishSecuritySignal(kSvSignalRwToRxUnpack, kSvSeverityHigh, 90u,
+                                        caller.trust_tier, caller.caller_rva,
+                                        (uint64_t)(uintptr_t)pfn_enum, NULL, 0u);
       published_pre = true;
     }
     SvReentrancyLeave(slot);

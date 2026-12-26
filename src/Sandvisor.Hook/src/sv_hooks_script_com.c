@@ -1013,10 +1013,9 @@ __declspec(noinline) static bool TryFindAndDumpDotNetPe(_In_ const uint8_t* il_c
 
   // Emit High (82) DotNetInMemoryAssembly signal + extract assembly bytes (<= 32 KiB inline,
   // > 32 KiB up to 16 MiB asynchronously via SvMemorySnapshotRing).
-  static const char kDetail[] = "In-memory .NET PE assembly (Assembly.Load)";
   (void)SvRingPublishSecuritySignal(kSvSignalDotNetInMemoryAssembly, kSvSeverityHigh, 82u,
                                     caller->trust_tier, caller->caller_rva, (uint64_t)found_size,
-                                    kDetail, (uint16_t)(sizeof(kDetail) - 1u));
+                                    NULL, 0u);
 
   return PublishOrEnqueueMemoryPayload(kSvMemReasonDotNetAssembly, (const void*)found_base,
                                        found_size, SvGetCurrentProcessId(), caller);
@@ -1168,11 +1167,10 @@ __declspec(noinline) static HRESULT CommonHookVssDeleteSnapshots(
   if (SvRingIsActive() && SvReentrancyEnter(&rslot)) {
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
-    static const char kVssDetail[] = "IVssBackupComponents::DeleteSnapshots";
     (void)SvRingPublishSecuritySignal(
         kSvSignalVssShadowCopyDelete, kSvSeverityCritical, 95u, caller.trust_tier,
         caller.caller_rva, ((uint64_t)(uint32_t)source_object_type << 1) | (force_delete ? 1u : 0u),
-        kVssDetail, (uint16_t)(sizeof(kVssDetail) - 1u));
+        NULL, 0u);
     SvReentrancyLeave(rslot);
   }
 
@@ -1284,10 +1282,9 @@ __declspec(noinline) static HRESULT CommonHookWbemExecQuery(
     SvHookPublishTlvWithCaller(kSvApiWbemExecQuery, kSvApiCatComWmi, 0u, (int32_t)hr, &caller,
                                (uint64_t)(uint32_t)flags, &tlv);
 
-    static const char kSigDetail[] = "IWbemServices::ExecQuery";
-    (void)SvRingPublishSecuritySignal(
-        kSvSignalComWmiLateralOrExec, kSvSeverityHigh, 85u, caller.trust_tier, caller.caller_rva,
-        (uint64_t)(uint32_t)flags, kSigDetail, (uint16_t)(sizeof(kSigDetail) - 1u));
+    (void)SvRingPublishSecuritySignal(kSvSignalComWmiLateralOrExec, kSvSeverityHigh, 85u,
+                                      caller.trust_tier, caller.caller_rva,
+                                      (uint64_t)(uint32_t)flags, NULL, 0u);
     SvReentrancyLeave(rslot);
   }
   return hr;
@@ -1340,10 +1337,9 @@ __declspec(noinline) static HRESULT CommonHookWbemExecMethod(
     SvHookPublishTlvWithCaller(kSvApiWbemExecMethod, kSvApiCatComWmi, 0u, (int32_t)hr, &caller,
                                (uint64_t)(uint32_t)flags, &tlv);
 
-    static const char kSigDetail[] = "IWbemServices::ExecMethod";
-    (void)SvRingPublishSecuritySignal(
-        kSvSignalComWmiLateralOrExec, kSvSeverityHigh, 88u, caller.trust_tier, caller.caller_rva,
-        (uint64_t)(uint32_t)flags, kSigDetail, (uint16_t)(sizeof(kSigDetail) - 1u));
+    (void)SvRingPublishSecuritySignal(kSvSignalComWmiLateralOrExec, kSvSeverityHigh, 88u,
+                                      caller.trust_tier, caller.caller_rva,
+                                      (uint64_t)(uint32_t)flags, NULL, 0u);
     SvReentrancyLeave(rslot);
   }
   return hr;
@@ -1678,18 +1674,16 @@ __declspec(noinline) static void EmitComClsidSignals(_In_ const GUID* clsid, _In
                                                      _In_ const SvCallerInfo* caller,
                                                      _In_ bool has_remote_server) {
   if (IsChromiumAbeClsid(clsid)) {
-    static const char kAbeDetail[] = "Chromium/Edge/Brave App-Bound Encryption IElevator CLSID";
     (void)SvRingPublishSecuritySignal(kSvSignalChromiumAbeAttempt, kSvSeverityCritical, 92u,
                                       caller->trust_tier, caller->caller_rva, (uint64_t)cls_context,
-                                      kAbeDetail, (uint16_t)(sizeof(kAbeDetail) - 1u));
+                                      NULL, 0u);
     return;
   }
 
   if (GuidEquals(clsid, &kSvClsidTaskScheduler)) {
-    static const char kTaskDetail[] = "CLSID_TaskScheduler";
     (void)SvRingPublishSecuritySignal(kSvSignalComTaskScheduler, kSvSeverityHigh, 78u,
                                       caller->trust_tier, caller->caller_rva, (uint64_t)cls_context,
-                                      kTaskDetail, (uint16_t)(sizeof(kTaskDetail) - 1u));
+                                      NULL, 0u);
     return;
   }
 
@@ -1698,40 +1692,34 @@ __declspec(noinline) static void EmitComClsidSignals(_In_ const GUID* clsid, _In
       GuidEquals(clsid, &kSvClsidShellLink) || GuidEquals(clsid, &kSvClsidShellWindows);
   if (is_wbem || is_shell || has_remote_server) {
     char guid_str[40] = {0};
-    const char* detail = has_remote_server ? "DCOM remote CoCreateInstanceEx"
-                                           : (is_wbem ? "CLSID_WbemLocator"
-                                                      : (is_shell ? "CLSID_ShellObject" : NULL));
-    uint16_t dlen = (detail != NULL) ? (uint16_t)SvAsciiLen(detail, 48u) : 0u;
-    if (dlen == 0u) {
-      dlen = (uint16_t)SvFormatGuid(clsid, guid_str, sizeof(guid_str));
-      detail = guid_str;
-    }
+    const uint16_t dlen = (uint16_t)SvFormatGuid(clsid, guid_str, sizeof(guid_str));
     const SvSignalSeverity sev =
         (has_remote_server || is_wbem) ? kSvSeverityHigh : kSvSeverityMedium;
     const uint16_t score = has_remote_server ? 88u : (is_wbem ? 85u : 70u);
     (void)SvRingPublishSecuritySignal(kSvSignalComWmiLateralOrExec, sev, score, caller->trust_tier,
-                                      caller->caller_rva, (uint64_t)cls_context, detail, dlen);
+                                      caller->caller_rva, (uint64_t)cls_context,
+                                      (dlen > 0u) ? guid_str : NULL, dlen);
   }
 }
 
 static const char* GetKnownClsidTag(_In_ const GUID* clsid) {
   if (GuidEquals(clsid, &kSvClsidWbemLocator)) {
-    return "CLSID_WbemLocator";
+    return "wbem";
   }
   if (GuidEquals(clsid, &kSvClsidTaskScheduler)) {
-    return "CLSID_TaskScheduler";
+    return "task";
   }
   if (IsChromiumAbeClsid(clsid)) {
-    return "CLSID_ChromiumIElevator";
+    return "elev";
   }
   if (GuidEquals(clsid, &kSvClsidJScript)) {
-    return "CLSID_JScript";
+    return "js";
   }
   if (GuidEquals(clsid, &kSvClsidVBScript)) {
-    return "CLSID_VBScript";
+    return "vbs";
   }
   if (GuidEquals(clsid, &kSvClsidShellLink) || GuidEquals(clsid, &kSvClsidShellWindows)) {
-    return "CLSID_ShellObject";
+    return "shell";
   }
   return NULL;
 }
@@ -1876,10 +1864,8 @@ static HRESULT WINAPI HookCoGetObject(_In_ LPCWSTR name, _In_opt_ PVOID bind_opt
                                  &tlv);
 
       if (suspicious) {
-        static const char kMonikerDetail[] = "Suspicious COM moniker via CoGetObject";
         (void)SvRingPublishSecuritySignal(kSvSignalComWmiLateralOrExec, kSvSeverityHigh, 85u,
-                                          caller.trust_tier, caller.caller_rva, 0u, kMonikerDetail,
-                                          (uint16_t)(sizeof(kMonikerDetail) - 1u));
+                                          caller.trust_tier, caller.caller_rva, 0u, NULL, 0u);
       }
     }
     SvReentrancyLeave(slot);
@@ -2011,8 +1997,7 @@ static BOOL WINAPI HookMiniDumpWriteDump(_In_ HANDLE process, _In_ DWORD process
     SvHookPublishTlvWithCaller(kSvApiMiniDumpWriteDump, kSvApiCatComWmi, 0u, ok ? 1 : 0, &caller,
                                aux, &tlv);
     (void)SvRingPublishSecuritySignal(kSvSignalCredentialDump, kSvSeverityCritical, 95u,
-                                      caller.trust_tier, caller.caller_rva, aux,
-                                      "MiniDumpWriteDump process memory dump", 37u);
+                                      caller.trust_tier, caller.caller_rva, aux, NULL, 0u);
     SvReentrancyLeave(slot);
   }
   return ok;

@@ -566,7 +566,9 @@ public sealed record GuestControlRequest(
     GuestSoftwareScanRequest? SoftwareScan = null,
     GuiCommandRequest? GuiCommand = null,
     bool? EnableApiHooking = null,
-    string? HookArchitecture = null);
+    string? HookArchitecture = null,
+    string? HookStagingDirectory = null,
+    string? HookStagedFileName = null);
 
 public sealed record GuestControlResponse(
     string RequestId,

@@ -5,10 +5,10 @@ namespace Sandvisor.GuestAgent.Hooks;
 
 internal static class HookAbiConstants
 {
-    public const uint HookAbiVersion = 1u;
-    public const uint ControlPageMagic = 0x53564350u; // 'SVCP'
-    public const uint DataRingMagic = 0x53564452u; // 'SVDR'
-    public const uint BootstrapMagic = 0x53564253u; // 'SVBS'
+    public const uint HookAbiVersion = 2u;
+    public const uint ControlPageMagic = 0x8A3F1C92u;
+    public const uint DataRingMagic = 0xB4D17E29u;
+    public const uint BootstrapMagic = 0xE71A54C3u;
 
     public const int ControlPageSizeBytes = 4096;
     public const int DataRingHeaderSizeBytes = 4096;
@@ -264,7 +264,8 @@ internal unsafe struct SvBootstrapBlock
     [FieldOffset(64)] public ulong OutModuleBase;
     [FieldOffset(72)] public int OutStatus;
     [FieldOffset(76)] public uint DllPathLengthBytes;
-    [FieldOffset(80)] public fixed byte InitExportName[32];
+    [FieldOffset(80)] public ulong SelfStubBase;
+    [FieldOffset(88)] public fixed byte ReservedPad[24];
     [FieldOffset(112)] public fixed ushort DllPathBuf[HookAbiConstants.BootstrapMaxPathChars];
     [FieldOffset(632)] public uint ReservedTail;
 }
@@ -363,7 +364,8 @@ internal static unsafe class HookAbiMetadata
         if ((byte*)&blk.ControlSectionHandle - (byte*)&blk != 16
             || (byte*)&blk.FnLdrLoadDll - (byte*)&blk != 48
             || (byte*)&blk.OutModuleBase - (byte*)&blk != 64
-            || blk.InitExportName - (byte*)&blk != 80
+            || (byte*)&blk.SelfStubBase - (byte*)&blk != 80
+            || blk.ReservedPad - (byte*)&blk != 88
             || (byte*)blk.DllPathBuf - (byte*)&blk != 112)
         {
             throw new InvalidOperationException("SvBootstrapBlock field offset mismatch.");

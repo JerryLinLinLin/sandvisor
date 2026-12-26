@@ -729,7 +729,7 @@ internal sealed class GuestGuiBroker : IAsyncDisposable
         bool isElevated = elevatedToken is not null;
         using SafeKernelHandle launchToken = elevatedToken ?? GuestUserLogonCache.DuplicateAsPrimaryToken(rawUserToken);
 
-        string pipeName = CreateRandomPipeName("msipc.gui");
+        string pipeName = CreateRandomPipeName("msipc.disp");
         NamedPipeServerStream pipe = CreateStrictSingleInstancePipe(pipeName, userSid);
         ProcessTreeJobTracker? jobTracker = null;
         SafeKernelHandle? processHandle = null;
@@ -983,7 +983,7 @@ internal sealed class GuestGuiBroker : IAsyncDisposable
         }
 
         using SafeKernelHandle systemSessionToken = CreateSystemSessionUiAccessToken(activeSession.SessionId);
-        string pipeName = CreateRandomPipeName("msipc.guiuac");
+        string pipeName = CreateRandomPipeName("nt.broker");
         NamedPipeServerStream? pipe = null;
         ProcessTreeJobTracker? jobTracker = null;
         SafeKernelHandle? workerHandle = null;
@@ -1546,7 +1546,7 @@ internal sealed class GuestGuiBroker : IAsyncDisposable
             throw new InvalidOperationException("Unable to locate GuestAgent executable path for Session N launcher.");
         }
 
-        string resultPipeName = CreateRandomPipeName("msipc.guilaunch");
+        string resultPipeName = CreateRandomPipeName("sys.coord");
         using NamedPipeServerStream resultPipe = CreateStrictSingleInstancePipe(resultPipeName, userSid);
 
         var sb = new StringBuilder();
@@ -2329,7 +2329,7 @@ internal sealed class GuestGuiBroker : IAsyncDisposable
 
     private static string CreateRandomPipeName(string prefix)
     {
-        Span<byte> random = stackalloc byte[16];
+        Span<byte> random = stackalloc byte[8];
         RandomNumberGenerator.Fill(random);
         return $"{prefix}.{Convert.ToHexStringLower(random)}";
     }
