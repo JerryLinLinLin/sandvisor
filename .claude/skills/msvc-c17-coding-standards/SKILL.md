@@ -97,7 +97,7 @@ Because C17 has no namespaces and the DLL is injected into arbitrary host proces
 
 ### `DllMain` & Loader Lock Safety
 
-- `DllMain` executes under the OS Loader Lock. Keep `SvDllMain` minimal, non-blocking, and infallible: always return `TRUE` (even if telemetry initialization fails, degrade to passive no-op rather than crashing the target process).
+- `DllMain` executes under the OS Loader Lock. Keep `SvDllMain` minimal, non-blocking, and infallible: for normal unsigned guest images always return `TRUE` (even if telemetry initialization later fails, degrade to passive no-op rather than crashing the target process). The sole intentional fail-closed exception is rejecting images that still carry an embedded Authenticode Security Directory (`DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY]` non-zero) or invalid self PE headers on `DLL_PROCESS_ATTACH`, returning `FALSE` so `LdrLoadDll` immediately fails and unmaps the signed binary.
 - On `DLL_PROCESS_ATTACH`: call `LdrDisableThreadCalloutsForDll(instance)` immediately.
 - **Strictly forbidden inside `DllMain`**: calling `LoadLibrary`/`LdrLoadDll`/`FreeLibrary`, creating or joining threads, waiting on events/mutexes/pipes/locks held by arbitrary threads, invoking `kernel32`/`user32`/COM/UCRT, or performing blocking I/O.
 - On `DLL_PROCESS_DETACH`: when `reserved != NULL` (process termination), return `TRUE` immediately — never unhook, free heap memory, or synchronize with other threads during process teardown.

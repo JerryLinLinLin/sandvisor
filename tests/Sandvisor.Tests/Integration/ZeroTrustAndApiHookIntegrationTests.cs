@@ -3856,7 +3856,330 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         BinaryPrimitives.WriteUInt32LittleEndian(signed.AsSpan(rawPe.Length, 4), FakeCertSize);
         BinaryPrimitives.WriteUInt16LittleEndian(signed.AsSpan(rawPe.Length + 4, 2), 0x0200);
         BinaryPrimitives.WriteUInt16LittleEndian(signed.AsSpan(rawPe.Length + 6, 2), 0x0002);
+        RecomputePeCheckSumInPlace(signed, optOffset + 64);
         return signed;
+    }
+
+    private static byte[] BuildWithModifiedSecurityDirectory(
+        byte[] rawPe,
+        bool isPe32Plus,
+        uint securityDirOffsetValue,
+        uint securityDirSizeValue)
+    {
+        byte[] copy = (byte[])rawPe.Clone();
+        int peOffset = BinaryPrimitives.ReadInt32LittleEndian(copy.AsSpan(0x3C, 4));
+        int optOffset = peOffset + 24;
+        int secDirOffset = optOffset + (isPe32Plus ? 112 : 96) + (4 * 8);
+        BinaryPrimitives.WriteUInt32LittleEndian(copy.AsSpan(secDirOffset, 4), securityDirOffsetValue);
+        BinaryPrimitives.WriteUInt32LittleEndian(copy.AsSpan(secDirOffset + 4, 4), securityDirSizeValue);
+        RecomputePeCheckSumInPlace(copy, optOffset + 64);
+        return copy;
+    }
+
+    private static void RecomputePeCheckSumInPlace(byte[] peBytes, int checkSumOffset)
+    {
+        peBytes.AsSpan(checkSumOffset, sizeof(uint)).Clear();
+        uint newCheckSum = PeAuthenticodeStripper.ComputePeCheckSum(peBytes, checkSumOffset);
+        BinaryPrimitives.WriteUInt32LittleEndian(peBytes.AsSpan(checkSumOffset, sizeof(uint)), newCheckSum);
+    }
+
+    private static async Task<(int ExitCode, string StdOut, string StdErr)> RunHookProbeExeAsync(
+        string exePath,
+        string arguments,
+        string workingDirectory,
+        CancellationToken ct)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = exePath,
+            Arguments = arguments,
+            WorkingDirectory = workingDirectory,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+
+        using Process proc = Process.Start(psi)
+            ?? throw new InvalidOperationException($"Failed to start probe process '{exePath}'.");
+        try
+        {
+            Task<string> stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
+            Task<string> stderrTask = proc.StandardError.ReadToEndAsync(ct);
+            await proc.WaitForExitAsync(ct).WaitAsync(TimeSpan.FromSeconds(15), ct);
+            string stdout = await stdoutTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            string stderr = await stderrTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            return (proc.ExitCode, stdout, stderr);
+        }
+        finally
+        {
+            if (!proc.HasExited)
+            {
+                try
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+                catch (InvalidOperationException)
+                {
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task SignedHookDllsRefuseLoadAndInitUntilAuthenticodeStrippedForX64AndX86()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string hookReleaseDir = LocateHookReleaseDirectory();
+
+        string hookX64Src = Path.Combine(hookReleaseDir, SandvisorConstants.HookX64DllFileName);
+        string hookX86Src = Path.Combine(hookReleaseDir, SandvisorConstants.HookX86DllFileName);
+        string targetX64Src = Path.Combine(hookReleaseDir, "sv_poc_target_x64.exe");
+        string targetX86Src = Path.Combine(hookReleaseDir, "sv_poc_target_x86.exe");
+
+        Assert.True(File.Exists(hookX64Src), $"Missing {hookX64Src}");
+        Assert.True(File.Exists(hookX86Src), $"Missing {hookX86Src}");
+        Assert.True(File.Exists(targetX64Src), $"Missing {targetX64Src}");
+        Assert.True(File.Exists(targetX86Src), $"Missing {targetX86Src}");
+
+        string workspace = CreateTempWorkspace("SandvisorSignedHookSelfRefusal");
+        string workDir = Path.Combine(workspace, "work");
+        Directory.CreateDirectory(workDir);
+
+        string targetX64Path = CopyInto(targetX64Src, workDir);
+        string targetX86Path = CopyInto(targetX86Src, workDir);
+
+        (string Arch, bool IsPe32Plus, string HookSrc, string TargetExe)[] matrix =
+        [
+            ("x64", true, hookX64Src, targetX64Path),
+            ("x86", false, hookX86Src, targetX86Path),
+        ];
+
+        foreach ((string arch, bool isPe32Plus, string hookSrc, string targetExe) in matrix)
+        {
+            byte[] unsignedBytes = await File.ReadAllBytesAsync(hookSrc, ct);
+            byte[] signedBytes = AppendSyntheticAuthenticodeTable(unsignedBytes, isPe32Plus);
+            byte[] halfAddrOnlyBytes = BuildWithModifiedSecurityDirectory(
+                unsignedBytes,
+                isPe32Plus,
+                securityDirOffsetValue: (uint)unsignedBytes.Length,
+                securityDirSizeValue: 0u);
+            byte[] halfSizeOnlyBytes = BuildWithModifiedSecurityDirectory(
+                unsignedBytes,
+                isPe32Plus,
+                securityDirOffsetValue: 0u,
+                securityDirSizeValue: 64u);
+
+            string signedPath = Path.Combine(workDir, $"signed_hook_{arch}.dll");
+            string halfAddrPath = Path.Combine(workDir, $"half_addr_hook_{arch}.dll");
+            string halfSizePath = Path.Combine(workDir, $"half_size_hook_{arch}.dll");
+            string unsignedPath = Path.Combine(workDir, $"unsigned_hook_{arch}.dll");
+            await File.WriteAllBytesAsync(signedPath, signedBytes, ct);
+            await File.WriteAllBytesAsync(halfAddrPath, halfAddrOnlyBytes, ct);
+            await File.WriteAllBytesAsync(halfSizePath, halfSizeOnlyBytes, ct);
+            await File.WriteAllBytesAsync(unsignedPath, unsignedBytes, ct);
+
+            // 1. Signed DLL must fail DLL_PROCESS_ATTACH with exact ERROR_DLL_INIT_FAILED (1114)
+            //    and be unmapped immediately by the OS loader.
+            (int signedLoadExit, string signedLoadOut, string signedLoadErr) =
+                await RunHookProbeExeAsync(targetExe, $"--load-probe \"{signedPath}\"", workDir, ct);
+            Assert.Equal(1, signedLoadExit);
+            Assert.Contains(
+                "LOAD_PROBE status=FAILED err=1114 still_mapped=0",
+                signedLoadOut,
+                StringComparison.Ordinal);
+            Assert.True(string.IsNullOrWhiteSpace(signedLoadErr), $"[{arch}] Unexpected stderr: {signedLoadErr}");
+
+            // 2. Half-populated DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY] must also fail closed.
+            foreach ((string label, string candidatePath) in new[]
+            {
+                ("va-only", halfAddrPath),
+                ("size-only", halfSizePath),
+            })
+            {
+                (int halfExit, string halfOut, _) =
+                    await RunHookProbeExeAsync(targetExe, $"--load-probe \"{candidatePath}\"", workDir, ct);
+                Assert.Equal(1, halfExit);
+                Assert.Contains(
+                    "LOAD_PROBE status=FAILED err=1114 still_mapped=0",
+                    halfOut,
+                    StringComparison.Ordinal);
+                Assert.True(
+                    halfOut.Contains("still_mapped=0", StringComparison.Ordinal),
+                    $"[{arch}/{label}] Expected loader unmap.");
+            }
+
+            // 3. Bypassing DllMain via DONT_RESOLVE_DLL_REFERENCES + invoking @1 (SvHookInit) must
+            //    return STATUS_ACCESS_DENIED (0xC0000022) cleanly without touching unresolved IAT entries.
+            foreach ((string label, string candidatePath) in new[]
+            {
+                ("signed", signedPath),
+                ("unsigned-no-attach", unsignedPath),
+            })
+            {
+                (int drExit, string drOut, string drErr) =
+                    await RunHookProbeExeAsync(targetExe, $"--dont-resolve-probe \"{candidatePath}\"", workDir, ct);
+                Assert.Equal(0, drExit);
+                Assert.Contains(
+                    "DONT_RESOLVE_PROBE status=OK ntstatus_null=0xC0000022 ntstatus_valid=0xC0000022",
+                    drOut,
+                    StringComparison.Ordinal);
+                Assert.True(
+                    string.IsNullOrWhiteSpace(drErr),
+                    $"[{arch}/{label}] Unexpected stderr: {drErr}");
+            }
+
+            // 4. Fail-Open Early-Bird APC safety: even if a signed copy is staged directly into
+            //    GuestApiHookManager, the target process exits cleanly with code 0 and emits zero hook events.
+            (uint signedApcExit, List<TelemetryApiEvent> signedApcEvents) =
+                await RunSingleGrandchildEarlyBirdInjectionAsync(
+                    arch,
+                    targetExe,
+                    workDir,
+                    Path.Combine(workspace, $"signed-apc-{arch}"),
+                    signedBytes,
+                    ct);
+            Assert.Equal(0u, signedApcExit);
+            Assert.Empty(signedApcEvents);
+
+            // 5. Post-strip recovery: PeAuthenticodeStripper.StripAndPatchExportNameToBytes clears
+            //    DataDirectory[4] and restores full LoadLibraryW + Early-Bird APC hook functionality.
+            string neutralName = $"dxgi_core_{arch}.dll";
+            byte[] strippedBytes = PeAuthenticodeStripper.StripAndPatchExportNameToBytes(signedBytes, neutralName);
+            string strippedPath = Path.Combine(workDir, neutralName);
+            await File.WriteAllBytesAsync(strippedPath, strippedBytes, ct);
+
+            (int strippedLoadExit, string strippedLoadOut, _) =
+                await RunHookProbeExeAsync(targetExe, $"--load-probe \"{strippedPath}\"", workDir, ct);
+            Assert.Equal(0, strippedLoadExit);
+            Assert.Contains(
+                "LOAD_PROBE status=LOADED err=0",
+                strippedLoadOut,
+                StringComparison.Ordinal);
+
+            (uint strippedApcExit, List<TelemetryApiEvent> strippedApcEvents) =
+                await RunSingleGrandchildEarlyBirdInjectionAsync(
+                    arch,
+                    targetExe,
+                    workDir,
+                    Path.Combine(workspace, $"stripped-apc-{arch}"),
+                    strippedBytes,
+                    ct);
+            Assert.Equal(0u, strippedApcExit);
+            Assert.Contains(strippedApcEvents, e => e.ApiName == "HookInitialized");
+            Assert.Contains(
+                strippedApcEvents,
+                e => e.ApiName != "HookInitialized"
+                    && (e.ApiName.Contains("CreateFile", StringComparison.OrdinalIgnoreCase)
+                        || e.ApiName.Contains("Virtual", StringComparison.OrdinalIgnoreCase)
+                        || e.ApiName.Contains("GetSystemMetrics", StringComparison.OrdinalIgnoreCase)));
+        }
+    }
+
+    private async Task<(uint ExitCode, List<TelemetryApiEvent> TargetApiEvents)>
+        RunSingleGrandchildEarlyBirdInjectionAsync(
+            string architecture,
+            string targetExePath,
+            string workingDirectory,
+            string runDir,
+            byte[] hookDllBytes,
+            CancellationToken ct)
+    {
+        Directory.CreateDirectory(runDir);
+        using var collector = new KernelTelemetryCollector(
+            sessionName: $"SandvisorSignedRefusal_{architecture}_{Guid.NewGuid():N}",
+            enableEtwSession: false);
+        collector.SetTelemetryEnabled(true);
+
+        using var hookManager = new GuestApiHookManager(
+            collector,
+            logger: null,
+            hookStagingDirectory: Path.Combine(runDir, "hooks"),
+            localFallbackDirectory: null,
+            memoryCaptureDirectory: Path.Combine(runDir, "memcap"));
+
+        _ = hookManager.StageHookBinary(
+            architecture,
+            hookDllBytes,
+            Convert.ToHexStringLower(SHA256.HashData(hookDllBytes)));
+        hookManager.SetEnabled(true);
+
+        StartupInfoW si = new() { Cb = (uint)Marshal.SizeOf<StartupInfoW>() };
+        bool created = CreateProcessW(
+            applicationName: targetExePath,
+            commandLine: $"\"{targetExePath}\" --grandchild",
+            processAttributes: nint.Zero,
+            threadAttributes: nint.Zero,
+            inheritHandles: false,
+            creationFlags: CreateSuspendedFlag | CreateNoWindowFlag,
+            environment: nint.Zero,
+            currentDirectory: workingDirectory,
+            startupInfo: ref si,
+            out ProcessInformation pi);
+        int createErr = Marshal.GetLastPInvokeError();
+        Assert.True(created, $"CreateProcessW({architecture}) failed with Win32 error {createErr}.");
+
+        using var procHandle = new SafeKernelHandle(pi.ProcessHandle, ownsHandle: true);
+        using var threadHandle = new SafeKernelHandle(pi.ThreadHandle, ownsHandle: true);
+        int targetPid = unchecked((int)pi.ProcessId);
+
+        collector.RegisterTrackedRootProcess(targetPid, targetExePath, $"\"{targetExePath}\" --grandchild");
+
+        bool resumed = false;
+        bool exited = false;
+        try
+        {
+            HookInjectionResult injection = hookManager.TryInjectSuspendedProcess(
+                targetPid,
+                pi.ProcessHandle,
+                pi.ThreadHandle);
+            Assert.Equal(HookInjectionStatus.Injected, injection.Status);
+
+            uint prevSuspend = ResumeThread(pi.ThreadHandle);
+            Assert.NotEqual(0xFFFF_FFFFu, prevSuspend);
+            resumed = true;
+
+            uint waitRes = WaitForSingleObject(pi.ProcessHandle, 15_000u);
+            exited = waitRes == WaitObject0;
+            Assert.Equal(WaitObject0, waitRes);
+            Assert.True(GetExitCodeProcess(pi.ProcessHandle, out uint exitCode));
+
+            DateTimeOffset drainDeadline = DateTimeOffset.UtcNow.AddSeconds(8);
+            while (hookManager.ActiveSessionCount > 0 && DateTimeOffset.UtcNow < drainDeadline)
+            {
+                await Task.Delay(25, ct);
+            }
+
+            Assert.Equal(0, hookManager.ActiveSessionCount);
+
+            List<TelemetryApiEvent> observed = [];
+            long cursor = 0;
+            while (true)
+            {
+                GuestTelemetryBatch batch = collector.DrainOrGetSince(cursor);
+                if (batch.ApiEvents is { Count: > 0 })
+                {
+                    observed.AddRange(batch.ApiEvents.Where(e => e.ProcessId == targetPid));
+                }
+
+                if (batch.LastSequence <= cursor)
+                {
+                    break;
+                }
+
+                cursor = batch.LastSequence;
+            }
+
+            return (exitCode, observed);
+        }
+        finally
+        {
+            if (!resumed || !exited)
+            {
+                _ = TerminateProcess(pi.ProcessHandle, 1u);
+                _ = WaitForSingleObject(pi.ProcessHandle, 2_000u);
+            }
+        }
     }
 
     [Fact]

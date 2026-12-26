@@ -535,6 +535,76 @@ jobs:
             }
           }
 
+          # Hard post-sign gate: verify signed Sandvisor.Hook.{x64,x86}.dll expose an EOF Security Directory
+          # compatible with PeAuthenticodeStripper AND self-refuse LoadLibraryW with ERROR_DLL_INIT_FAILED (1114).
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+
+          public static class ReleaseHookLoadProbeGate
+          {
+              [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+              private static extern IntPtr LoadLibraryW(string lpLibFileName);
+
+              [DllImport("kernel32.dll", SetLastError = true)]
+              private static extern bool FreeLibrary(IntPtr hLibModule);
+
+              public static int ProbeLoadError(string path)
+              {
+                  IntPtr handle = LoadLibraryW(path);
+                  if (handle != IntPtr.Zero)
+                  {
+                      FreeLibrary(handle);
+                      return 0;
+                  }
+                  return Marshal.GetLastWin32Error();
+              }
+          }
+          "@
+
+          foreach ($hookSpec in @(
+            @{ Name = 'Sandvisor.Hook.x64.dll'; IsPe32Plus = $true },
+            @{ Name = 'Sandvisor.Hook.x86.dll'; IsPe32Plus = $false }
+          )) {
+            $hookPath = Join-Path -Path $payloadDir -ChildPath $hookSpec.Name
+            $hookBytes = [System.IO.File]::ReadAllBytes($hookPath)
+            $peOff = [System.BitConverter]::ToInt32($hookBytes, 0x3C)
+            $optOff = $peOff + 24
+            $secDirOff = $optOff + $(if ($hookSpec.IsPe32Plus) { 112 } else { 96 }) + (4 * 8)
+            $certOff = [System.BitConverter]::ToUInt32($hookBytes, $secDirOff)
+            $certSize = [System.BitConverter]::ToUInt32($hookBytes, $secDirOff + 4)
+            if ($certOff -eq 0 -or $certSize -eq 0 -or ([long]$certOff + [long]$certSize) -ne $hookBytes.LongLength) {
+              throw "Post-sign PE Security Directory check failed for '$($hookSpec.Name)': offset=$certOff, size=$certSize, fileLength=$($hookBytes.LongLength)."
+            }
+
+            if ($hookSpec.IsPe32Plus) {
+              $loadErr = [ReleaseHookLoadProbeGate]::ProbeLoadError($hookPath)
+            } else {
+              $ps32 = Join-Path -Path $env:SystemRoot -ChildPath 'SysWOW64\WindowsPowerShell\v1.0\powershell.exe'
+              if (-not (Test-Path -LiteralPath $ps32 -PathType Leaf)) {
+                throw "32-bit Windows PowerShell not found at '$ps32' for signed x86 hook self-refusal check."
+              }
+              $probeCs = 'using System; using System.Runtime.InteropServices; public static class HookProbeX86 { [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern IntPtr LoadLibraryW(string p); [DllImport("kernel32.dll", SetLastError = true)] private static extern bool FreeLibrary(IntPtr h); public static int Probe(string p) { IntPtr h = LoadLibraryW(p); if (h != IntPtr.Zero) { FreeLibrary(h); return 0; } return Marshal.GetLastWin32Error(); } }'
+              $probeScript = "param([string]`$DllPath)`nAdd-Type -TypeDefinition '$probeCs'`n[Console]::WriteLine([HookProbeX86]::Probe(`$DllPath))"
+              $probeFile = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'probe_signed_hook_x86.ps1'
+              [System.IO.File]::WriteAllText($probeFile, $probeScript, [System.Text.UTF8Encoding]::new($false))
+              try {
+                $rawOut = (& $ps32 -NoProfile -ExecutionPolicy Bypass -File $probeFile -DllPath $hookPath | Out-String).Trim()
+                if ($LASTEXITCODE -ne 0 -or $rawOut -notmatch '^\d+$') {
+                  throw "32-bit signed hook load probe failed for '$($hookSpec.Name)' (exit=$LASTEXITCODE, output='$rawOut')."
+                }
+                $loadErr = [int]$rawOut
+              } finally {
+                Remove-Item -LiteralPath $probeFile -Force -ErrorAction SilentlyContinue
+              }
+            }
+
+            if ($loadErr -ne 1114) {
+              throw "Signed '$($hookSpec.Name)' failed self-refusal LoadLibraryW gate: expected Win32 error 1114 (ERROR_DLL_INIT_FAILED), got $loadErr."
+            }
+            Write-Host "  [HOOK-GATE] $($hookSpec.Name) | SecDir=0x$($certOff.ToString('X'))+$certSize (EOF) | LoadLibraryW=ERROR_DLL_INIT_FAILED (1114)"
+          }
+
           # Hard post-sign gate: verify signed hev-socks5-tunnel.exe Authenticode SHA-256 matches IpcProtocol.cs constant
           $ipcProtocolText = Get-Content -LiteralPath 'src\Sandvisor.Core\Models\IpcProtocol.cs' -Raw -Encoding UTF8
           if ($ipcProtocolText -notmatch 'HevSocks5TunnelExpectedPeAuthenticodeSha256\s*=\s*"([0-9a-fA-F]{64})"') {

@@ -23,6 +23,10 @@
 #include <string.h>
 #include <winternl.h>
 
+#include "../include/sv_hook_abi.h"
+
+typedef NTSTATUS(NTAPI* TargetSvHookInitFn)(SvBootstrapBlock* block);
+
 typedef NTSTATUS(NTAPI* TargetNtCreateFileFn)(PHANDLE file_handle, ACCESS_MASK desired_access,
                                               POBJECT_ATTRIBUTES object_attributes,
                                               PIO_STATUS_BLOCK io_status_block,
@@ -582,10 +586,73 @@ static int RunStealthProbeMode(const wchar_t* hook_dll_name, DWORD target_pid) {
   return 0;
 }
 
+static int RunLoadProbeMode(const wchar_t* dll_path) {
+  if (dll_path == NULL || dll_path[0] == L'\0') {
+    return 20;
+  }
+
+  SetLastError(0u);
+  HMODULE mod = LoadLibraryW(dll_path);
+  const DWORD err = GetLastError();
+  if (mod != NULL) {
+    printf("LOAD_PROBE status=LOADED err=0 still_mapped=1\n");
+    fflush(stdout);
+    (void)FreeLibrary(mod);
+    return 0;
+  }
+
+  const wchar_t* slash = wcsrchr(dll_path, L'\\');
+  const wchar_t* basename = (slash != NULL && slash[1] != L'\0') ? (slash + 1) : dll_path;
+  const BOOL still_mapped =
+      (GetModuleHandleW(dll_path) != NULL) || (GetModuleHandleW(basename) != NULL);
+  printf("LOAD_PROBE status=FAILED err=%lu still_mapped=%u\n", (unsigned long)err,
+         still_mapped ? 1u : 0u);
+  fflush(stdout);
+  return 1;
+}
+
+static int RunDontResolveProbeMode(const wchar_t* dll_path) {
+  if (dll_path == NULL || dll_path[0] == L'\0') {
+    return 21;
+  }
+
+  SetLastError(0u);
+  HMODULE mod = LoadLibraryExW(dll_path, NULL, DONT_RESOLVE_DLL_REFERENCES);
+  if (mod == NULL) {
+    printf("DONT_RESOLVE_PROBE status=LOAD_FAILED err=%lu\n", (unsigned long)GetLastError());
+    fflush(stdout);
+    return 22;
+  }
+
+  FARPROC proc = GetProcAddress(mod, MAKEINTRESOURCEA(1));
+  if (proc == NULL) {
+    printf("DONT_RESOLVE_PROBE status=GETPROC_FAILED err=%lu\n", (unsigned long)GetLastError());
+    fflush(stdout);
+    (void)FreeLibrary(mod);
+    return 23;
+  }
+
+  TargetSvHookInitFn fn_init = (TargetSvHookInitFn)(void*)proc;
+  const NTSTATUS st_null = fn_init(NULL);
+  SvBootstrapBlock valid_block = {0};
+  valid_block.magic = kSvBootstrapMagic;
+  valid_block.version = kSvHookAbiVersion;
+  valid_block.struct_size = (uint32_t)sizeof(SvBootstrapBlock);
+  const NTSTATUS st_valid = fn_init(&valid_block);
+  (void)FreeLibrary(mod);
+
+  printf("DONT_RESOLVE_PROBE status=OK ntstatus_null=0x%08lX ntstatus_valid=0x%08lX\n",
+         (unsigned long)(uint32_t)st_null, (unsigned long)(uint32_t)st_valid);
+  fflush(stdout);
+  return 0;
+}
+
 int wmain(int argc, wchar_t* argv[]) {
   bool is_grandchild = false;
   bool quick_mode = false;
   const wchar_t* stealth_hook_dll = NULL;
+  const wchar_t* load_probe_dll = NULL;
+  const wchar_t* dont_resolve_probe_dll = NULL;
   DWORD stealth_target_pid = 0u;
   for (int i = 1; i < argc; ++i) {
     if (wcscmp(argv[i], L"--grandchild") == 0) {
@@ -594,6 +661,10 @@ int wmain(int argc, wchar_t* argv[]) {
       quick_mode = true;
     } else if (wcscmp(argv[i], L"--stealth-probe") == 0 && (i + 1) < argc) {
       stealth_hook_dll = argv[++i];
+    } else if (wcscmp(argv[i], L"--load-probe") == 0 && (i + 1) < argc) {
+      load_probe_dll = argv[++i];
+    } else if (wcscmp(argv[i], L"--dont-resolve-probe") == 0 && (i + 1) < argc) {
+      dont_resolve_probe_dll = argv[++i];
     } else if (wcscmp(argv[i], L"--target-pid") == 0 && (i + 1) < argc) {
       stealth_target_pid = (DWORD)wcstoul(argv[++i], NULL, 10);
     }
@@ -601,6 +672,12 @@ int wmain(int argc, wchar_t* argv[]) {
 
   if (is_grandchild) {
     return RunGrandchildMode();
+  }
+  if (load_probe_dll != NULL) {
+    return RunLoadProbeMode(load_probe_dll);
+  }
+  if (dont_resolve_probe_dll != NULL) {
+    return RunDontResolveProbeMode(dont_resolve_probe_dll);
   }
   if (stealth_hook_dll != NULL) {
     return RunStealthProbeMode(stealth_hook_dll, stealth_target_pid);
