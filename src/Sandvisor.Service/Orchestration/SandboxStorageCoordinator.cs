@@ -3891,31 +3891,11 @@ internal sealed partial class SandboxStorageCoordinator
         return -1;
     }
 
-    private static BaseImageRecord? FindBaseImage(SandvisorStateDocument state, string baseImageId)
-    {
-        for (int i = 0; i < state.BaseImages.Count; i++)
-        {
-            if (string.Equals(state.BaseImages[i].Id, baseImageId, StringComparison.OrdinalIgnoreCase))
-            {
-                return state.BaseImages[i];
-            }
-        }
+    private static BaseImageRecord? FindBaseImage(SandvisorStateDocument state, string baseImageId) =>
+        ServiceRequestHelpers.FindBaseImage(state, baseImageId);
 
-        return null;
-    }
-
-    private static SoftwareTemplateRecord? FindTemplate(SandvisorStateDocument state, string templateId)
-    {
-        for (int i = 0; i < state.Templates.Count; i++)
-        {
-            if (string.Equals(state.Templates[i].Id, templateId, StringComparison.OrdinalIgnoreCase))
-            {
-                return state.Templates[i];
-            }
-        }
-
-        return null;
-    }
+    private static SoftwareTemplateRecord? FindTemplate(SandvisorStateDocument state, string templateId) =>
+        ServiceRequestHelpers.FindTemplate(state, templateId);
 
     private async Task DeleteStoppedSandboxResourcesAsync(
         SandboxProfile profile,
@@ -4001,32 +3981,14 @@ internal sealed partial class SandboxStorageCoordinator
             && ResourceIdValidator.IsPathWithinDirectory(path, _configStore.DataRootPath);
     }
 
-    private static IpcResponse InvalidResourceNameResponse(string requestId)
-    {
-        return new IpcResponse(
-            requestId,
-            Success: false,
-            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.InvalidResourceName", ResourceNameValidator.MaxLength),
-            ErrorCode: IpcErrorCodes.InvalidArgument);
-    }
+    private static IpcResponse InvalidResourceNameResponse(string requestId) =>
+        ServiceRequestHelpers.InvalidResourceNameResponse(requestId);
 
-    private static IpcResponse ElevationRequiredResponse(string requestId)
-    {
-        return new IpcResponse(
-            RequestId: requestId,
-            Success: false,
-            ErrorMessage: SandvisorLocalizer.Get("ServiceErr.ElevationRequired"),
-            ErrorCode: IpcErrorCodes.ElevationRequired);
-    }
+    private static IpcResponse ElevationRequiredResponse(string requestId) =>
+        ServiceRequestHelpers.ElevationRequiredResponse(requestId);
 
-    private static IpcResponse InvalidResourceIdResponse(string requestId, string id)
-    {
-        return new IpcResponse(
-            RequestId: requestId,
-            Success: false,
-            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.InvalidResourceId", id),
-            ErrorCode: IpcErrorCodes.AccessDenied);
-    }
+    private static IpcResponse InvalidResourceIdResponse(string requestId, string id) =>
+        ServiceRequestHelpers.InvalidResourceIdResponse(requestId, id);
 
     private List<string> CollectRunningDependentNames(
         IReadOnlyList<SoftwareTemplateRecord> dependentTemplates,
@@ -4074,50 +4036,11 @@ internal sealed partial class SandboxStorageCoordinator
     private static SoftwareTemplateRecord? ResolveTemplate(
         SandvisorStateDocument state,
         string? requestedTemplateId,
-        string? callerSid = null)
-    {
-        if (!string.IsNullOrWhiteSpace(requestedTemplateId))
-        {
-            return FindTemplate(state, requestedTemplateId);
-        }
+        string? callerSid = null) =>
+        ServiceRequestHelpers.ResolveTemplate(state, requestedTemplateId, callerSid);
 
-        IReadOnlyList<SoftwareTemplateRecord> compatibleSealed =
-            GuestEnvironmentCompatibility.GetCompatibleSealedTemplates(state);
-        if (compatibleSealed.Count == 0)
-        {
-            return null;
-        }
-
-        SandvisorGlobalSettings effectiveSettings = state.GetEffectiveSettingsForUser(callerSid);
-        if (!string.IsNullOrWhiteSpace(effectiveSettings.DefaultTemplateId))
-        {
-            for (int i = 0; i < compatibleSealed.Count; i++)
-            {
-                if (string.Equals(
-                    compatibleSealed[i].Id,
-                    effectiveSettings.DefaultTemplateId,
-                    StringComparison.OrdinalIgnoreCase))
-                {
-                    return compatibleSealed[i];
-                }
-            }
-        }
-
-        return compatibleSealed[0];
-    }
-
-    private static SandboxProfile? FindSandbox(SandvisorStateDocument state, string sandboxId)
-    {
-        for (int i = 0; i < state.Sandboxes.Count; i++)
-        {
-            if (string.Equals(state.Sandboxes[i].Id, sandboxId, StringComparison.OrdinalIgnoreCase))
-            {
-                return state.Sandboxes[i];
-            }
-        }
-
-        return null;
-    }
+    private static SandboxProfile? FindSandbox(SandvisorStateDocument state, string sandboxId) =>
+        ServiceRequestHelpers.FindSandbox(state, sandboxId);
 
     [LoggerMessage(
         EventId = 2202,

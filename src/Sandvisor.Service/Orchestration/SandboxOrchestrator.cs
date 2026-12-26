@@ -112,7 +112,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             hostRemediationExecutor: null,
             systemPowerMonitor: null,
             guestControlClient: null,
-            templateSoftwareExecutionDriver: null)
+            templateSoftwareExecutionDriver: null,
+            gpuDriverCacheManager: null)
     {
     }
 
@@ -133,7 +134,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         IHostRemediationExecutor? hostRemediationExecutor = null,
         SystemPowerMonitor? systemPowerMonitor = null,
         GuestControlClient? guestControlClient = null,
-        ITemplateSoftwareExecutionDriver? templateSoftwareExecutionDriver = null)
+        ITemplateSoftwareExecutionDriver? templateSoftwareExecutionDriver = null,
+        GpuDriverCacheManager? gpuDriverCacheManager = null)
         : this(
             configStore,
             hcsComputeManager,
@@ -151,7 +153,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             hostRemediationExecutor,
             systemPowerMonitor,
             guestControlClient,
-            templateSoftwareExecutionDriver)
+            templateSoftwareExecutionDriver,
+            gpuDriverCacheManager)
     {
     }
 
@@ -172,7 +175,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         IHostRemediationExecutor? hostRemediationExecutor,
         SystemPowerMonitor? systemPowerMonitor,
         GuestControlClient? guestControlClient,
-        ITemplateSoftwareExecutionDriver? templateSoftwareExecutionDriver)
+        ITemplateSoftwareExecutionDriver? templateSoftwareExecutionDriver,
+        GpuDriverCacheManager? gpuDriverCacheManager)
     {
         ArgumentNullException.ThrowIfNull(configStore);
         ArgumentNullException.ThrowIfNull(hcsComputeManager);
@@ -222,6 +226,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             _logger,
             _orchestratorCts.Token,
             _activityLog);
+        var offlineDiffer = new VhdxOfflineDiffer();
         _runtimeCoordinator = new SandboxRuntimeCoordinator(
             _configStore,
             _hcsComputeManager,
@@ -231,7 +236,9 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             _guestControlClient,
             _logger,
             activityLog: _activityLog,
-            isEffectiveAdmin: c => _adminLeases.IsEffectiveAdmin(c, touchLease: false));
+            isEffectiveAdmin: c => _adminLeases.IsEffectiveAdmin(c, touchLease: false),
+            gpuDriverCacheManager: gpuDriverCacheManager,
+            vhdxOfflineDiffer: offlineDiffer);
         _storageCoordinator = new SandboxStorageCoordinator(
             _configStore,
             _vhdxManager,
@@ -248,7 +255,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             _configStore,
             _guestControlClient,
             _runtimeCoordinator,
-            new VhdxOfflineDiffer(),
+            offlineDiffer,
             _activityLog,
             logger: _logger,
             isEffectiveAdmin: c => _adminLeases.IsEffectiveAdmin(c, touchLease: false));
@@ -2079,43 +2086,13 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             CultureInfo.InvariantCulture,
             $"Sandvisor-Diagnostics-{DateTime.Now:yyyyMMdd-HHmmss}.zip");
 
-        if (string.IsNullOrWhiteSpace(requestedPath))
-        {
-            if (caller.IsElevatedAdmin)
-            {
-                return (Path.Combine(dataRootPath, DiagnosticsDirectoryName, defaultFileName), WriteAsCaller: false);
-            }
-
-            string callerDir = HostEnvironmentService.ResolveCallerDefaultExportDirectory(caller);
-            return (Path.Combine(callerDir, defaultFileName), WriteAsCaller: true);
-        }
-
-        string cleaned = requestedPath.Trim().Trim('"');
-        if (string.IsNullOrWhiteSpace(cleaned))
-        {
-            if (caller.IsElevatedAdmin)
-            {
-                return (Path.Combine(dataRootPath, DiagnosticsDirectoryName, defaultFileName), WriteAsCaller: false);
-            }
-
-            string callerDir = HostEnvironmentService.ResolveCallerDefaultExportDirectory(caller);
-            return (Path.Combine(callerDir, defaultFileName), WriteAsCaller: true);
-        }
-
-        string fullPath = SafeHostFileAccess.ValidateCallerHostPathSyntax(cleaned);
-        bool endsWithSeparator = cleaned.EndsWith(Path.DirectorySeparatorChar)
-            || cleaned.EndsWith(Path.AltDirectorySeparatorChar);
-        bool lacksZipExtension = !string.Equals(
-            Path.GetExtension(fullPath),
-            ".zip",
-            StringComparison.OrdinalIgnoreCase);
-        bool isExistingDirectory = ProcessTokenHelper.RunAsCaller(caller, () => Directory.Exists(fullPath));
-
-        string resolvedPath = isExistingDirectory || endsWithSeparator || lacksZipExtension
-            ? Path.Combine(fullPath, defaultFileName)
-            : fullPath;
-
-        return (resolvedPath, WriteAsCaller: true);
+        return ServiceRequestHelpers.ResolveCallerExportOutputPath(
+            dataRootPath,
+            DiagnosticsDirectoryName,
+            defaultFileName,
+            expectedExtension: ".zip",
+            requestedPath,
+            caller);
     }
 
     private static bool IsPassiveReadOnlyCommand(string? command)

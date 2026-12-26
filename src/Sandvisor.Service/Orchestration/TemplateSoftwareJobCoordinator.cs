@@ -1418,18 +1418,8 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
         return value.Length <= maxChars ? value : value[..maxChars];
     }
 
-    private static SoftwareTemplateRecord? FindTemplate(SandvisorStateDocument state, string templateId)
-    {
-        for (int i = 0; i < state.Templates.Count; i++)
-        {
-            if (string.Equals(state.Templates[i].Id, templateId, StringComparison.OrdinalIgnoreCase))
-            {
-                return state.Templates[i];
-            }
-        }
-
-        return null;
-    }
+    private static SoftwareTemplateRecord? FindTemplate(SandvisorStateDocument state, string templateId) =>
+        ServiceRequestHelpers.FindTemplate(state, templateId);
 
     private sealed class LiveTemplateSoftwareExecutionDriver : ITemplateSoftwareExecutionDriver
     {

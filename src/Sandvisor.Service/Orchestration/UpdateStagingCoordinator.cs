@@ -67,7 +67,8 @@ public sealed partial class UpdateStagingCoordinator : IDisposable
         {
             // Fail closed: only allow unsigned dev override when the running binary is confirmed unsigned.
             bool serviceIsSignedOrUnverified = !string.IsNullOrWhiteSpace(_serviceExecutablePath)
-                && AuthenticodeVerifier.GetBinarySignatureState(_serviceExecutablePath) != BinarySignatureState.ConfirmedUnsigned;
+                && ServiceSelfIdentity.GetBinarySignatureStateCachedForSelf(_serviceExecutablePath)
+                    != BinarySignatureState.ConfirmedUnsigned;
             _allowUnsignedDevOverride = !serviceIsSignedOrUnverified
                 && string.Equals(
                     Environment.GetEnvironmentVariable(UpdateCoordinator.DevAllowUnsignedEnvVar),

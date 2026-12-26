@@ -3875,43 +3875,13 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             CultureInfo.InvariantCulture,
             $"Sandvisor-Artifacts-{safeName}-{DateTime.Now:yyyyMMdd-HHmmss}.zip");
 
-        if (string.IsNullOrWhiteSpace(requestedPath))
-        {
-            if (caller.IsElevatedAdmin)
-            {
-                return (Path.Combine(dataRootPath, ArtifactsDirectoryName, defaultFileName), WriteAsCaller: false);
-            }
-
-            string callerDir = HostEnvironmentService.ResolveCallerDefaultExportDirectory(caller);
-            return (Path.Combine(callerDir, defaultFileName), WriteAsCaller: true);
-        }
-
-        string cleaned = requestedPath.Trim().Trim('"');
-        if (string.IsNullOrWhiteSpace(cleaned))
-        {
-            if (caller.IsElevatedAdmin)
-            {
-                return (Path.Combine(dataRootPath, ArtifactsDirectoryName, defaultFileName), WriteAsCaller: false);
-            }
-
-            string callerDir = HostEnvironmentService.ResolveCallerDefaultExportDirectory(caller);
-            return (Path.Combine(callerDir, defaultFileName), WriteAsCaller: true);
-        }
-
-        string fullPath = SafeHostFileAccess.ValidateCallerHostPathSyntax(cleaned);
-        bool endsWithSeparator = cleaned.EndsWith(Path.DirectorySeparatorChar)
-            || cleaned.EndsWith(Path.AltDirectorySeparatorChar);
-        bool lacksZipExtension = !string.Equals(
-            Path.GetExtension(fullPath),
-            ".zip",
-            StringComparison.OrdinalIgnoreCase);
-        bool isExistingDirectory = ProcessTokenHelper.RunAsCaller(caller, () => Directory.Exists(fullPath));
-
-        string resolvedPath = isExistingDirectory || endsWithSeparator || lacksZipExtension
-            ? Path.Combine(fullPath, defaultFileName)
-            : fullPath;
-
-        return (resolvedPath, WriteAsCaller: true);
+        return ServiceRequestHelpers.ResolveCallerExportOutputPath(
+            dataRootPath,
+            ArtifactsDirectoryName,
+            defaultFileName,
+            expectedExtension: ".zip",
+            requestedPath,
+            caller);
     }
 
     private static (string OutputPath, bool WriteAsCaller) ResolveMemoryDumpOutputPath(
@@ -3926,43 +3896,13 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             CultureInfo.InvariantCulture,
             $"Sandvisor-Dump-{safeName}-PID{processId}-{DateTime.Now:yyyyMMdd-HHmmss}.dmp");
 
-        if (string.IsNullOrWhiteSpace(requestedPath))
-        {
-            if (caller.IsElevatedAdmin)
-            {
-                return (Path.Combine(dataRootPath, DumpsDirectoryName, defaultFileName), WriteAsCaller: false);
-            }
-
-            string callerDir = HostEnvironmentService.ResolveCallerDefaultExportDirectory(caller);
-            return (Path.Combine(callerDir, defaultFileName), WriteAsCaller: true);
-        }
-
-        string cleaned = requestedPath.Trim().Trim('"');
-        if (string.IsNullOrWhiteSpace(cleaned))
-        {
-            if (caller.IsElevatedAdmin)
-            {
-                return (Path.Combine(dataRootPath, DumpsDirectoryName, defaultFileName), WriteAsCaller: false);
-            }
-
-            string callerDir = HostEnvironmentService.ResolveCallerDefaultExportDirectory(caller);
-            return (Path.Combine(callerDir, defaultFileName), WriteAsCaller: true);
-        }
-
-        string fullPath = SafeHostFileAccess.ValidateCallerHostPathSyntax(cleaned);
-        bool endsWithSeparator = cleaned.EndsWith(Path.DirectorySeparatorChar)
-            || cleaned.EndsWith(Path.AltDirectorySeparatorChar);
-        bool lacksDumpExtension = !string.Equals(
-            Path.GetExtension(fullPath),
-            ".dmp",
-            StringComparison.OrdinalIgnoreCase);
-        bool isExistingDirectory = ProcessTokenHelper.RunAsCaller(caller, () => Directory.Exists(fullPath));
-
-        string resolvedPath = isExistingDirectory || endsWithSeparator || lacksDumpExtension
-            ? Path.Combine(fullPath, defaultFileName)
-            : fullPath;
-
-        return (resolvedPath, WriteAsCaller: true);
+        return ServiceRequestHelpers.ResolveCallerExportOutputPath(
+            dataRootPath,
+            DumpsDirectoryName,
+            defaultFileName,
+            expectedExtension: ".dmp",
+            requestedPath,
+            caller);
     }
 
     private static void TryDeleteCallerFileBestEffort(CallerIdentityInfo caller, string filePath)

@@ -382,74 +382,15 @@ internal sealed partial class GuestSessionPrimer
         string? serviceSignerThumbprint,
         bool selfSignatureVerificationFailed)
     {
-        if (string.IsNullOrWhiteSpace(serviceImagePath) || selfSignatureVerificationFailed)
+        if (selfSignatureVerificationFailed)
         {
             return null;
         }
 
-        string fullServicePath;
-        try
-        {
-            fullServicePath = Path.GetFullPath(serviceImagePath);
-        }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
-        {
-            return null;
-        }
-
-        string? serviceDir = Path.GetDirectoryName(fullServicePath);
-        if (string.IsNullOrEmpty(serviceDir))
-        {
-            return null;
-        }
-
-        string siblingAppPath = Path.Combine(serviceDir, AppExecutableName);
-        if (!string.IsNullOrEmpty(serviceSignerThumbprint))
-        {
-            if (!File.Exists(siblingAppPath))
-            {
-                return null;
-            }
-
-            (bool allowed, _) = AuthenticodeVerifier.EvaluateClientAccess(
-                siblingAppPath,
-                fullServicePath,
-                serviceSignerThumbprint,
-                s_allowedPrimeExecutables,
-                selfSignatureVerificationFailed: false);
-            return allowed ? siblingAppPath : null;
-        }
-
-        // Unsigned local development build: prefer exact sibling, then exact matching
-        // src\Sandvisor.App\bin\<relSubpath>\Sandvisor.App.exe (never cross-launch Debug from Release).
-        if (File.Exists(siblingAppPath))
-        {
-            return siblingAppPath;
-        }
-
-        const string ServiceBinMarker = @"\src\Sandvisor.Service\bin\";
-        int markerIndex = serviceDir.IndexOf(ServiceBinMarker, StringComparison.OrdinalIgnoreCase);
-        if (markerIndex > 0)
-        {
-            string repoRoot = serviceDir[..markerIndex];
-            string relativeSubpath = serviceDir[(markerIndex + ServiceBinMarker.Length)..];
-            if (!string.IsNullOrWhiteSpace(relativeSubpath))
-            {
-                string devAppCandidate = Path.Combine(
-                    repoRoot,
-                    "src",
-                    "Sandvisor.App",
-                    "bin",
-                    relativeSubpath,
-                    AppExecutableName);
-                if (File.Exists(devAppCandidate))
-                {
-                    return Path.GetFullPath(devAppCandidate);
-                }
-            }
-        }
-
-        return null;
+        return ServiceSelfIdentity.TryResolveTrustedAppExecutable(
+            serviceImagePath,
+            serviceSignerThumbprint,
+            s_allowedPrimeExecutables);
     }
 
     private async Task<bool> WaitForExternalRdpLogonAsync(

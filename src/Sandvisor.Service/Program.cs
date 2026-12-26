@@ -184,12 +184,21 @@ internal static partial class Program
                         diagnosticSink: sp.GetRequiredService<Sandvisor.Core.Diagnostics.IDiagnosticSink>()));
                     services.AddSingleton(sp => new HcnNetworkManager(
                         diagnosticSink: sp.GetRequiredService<Sandvisor.Core.Diagnostics.IDiagnosticSink>()));
+                    services.AddSingleton(sp => new GpuDriverCacheManager(
+                        sp.GetRequiredService<SandvisorConfigStore>().CacheDirectory,
+                        sp.GetRequiredService<VhdxManager>(),
+                        sp.GetRequiredService<Sandvisor.Core.Diagnostics.IDiagnosticSink>()));
+                    services.AddSingleton(sp => new GuestControlClient(
+                        sp.GetRequiredService<ILogger<GuestControlClient>>()));
                     services.AddSingleton(sp => new WarmStandbyPool(
                         sp.GetRequiredService<SandvisorConfigStore>(),
                         sp.GetRequiredService<HcsComputeManager>(),
                         sp.GetRequiredService<HcnNetworkManager>(),
                         sp.GetRequiredService<VhdxManager>(),
-                        sp.GetRequiredService<ILogger<WarmStandbyPool>>()));
+                        sp.GetRequiredService<ILogger<WarmStandbyPool>>(),
+                        isHostEnvironmentReady: null,
+                        guestControlClient: sp.GetRequiredService<GuestControlClient>(),
+                        gpuDriverCacheManager: sp.GetRequiredService<GpuDriverCacheManager>()));
                     services.AddSingleton(sp => new SandboxOrchestrator(
                         sp.GetRequiredService<SandvisorConfigStore>(),
                         sp.GetRequiredService<HcsComputeManager>(),
@@ -197,10 +206,13 @@ internal static partial class Program
                         sp.GetRequiredService<VhdxManager>(),
                         sp.GetRequiredService<BaseImageBuilder>(),
                         sp.GetRequiredService<WarmStandbyPool>(),
-                        sp.GetRequiredService<ILogger<SandboxOrchestrator>>(),
+                        templateProvisioningHook: null,
+                        logger: sp.GetRequiredService<ILogger<SandboxOrchestrator>>(),
                         ownsDependencies: false,
                         onDebugLogLevelChanged: fileLoggerProvider.SetDebugEnabled,
-                        onBeforeDiagnosticsExport: fileLoggerProvider.Flush));
+                        onBeforeDiagnosticsExport: fileLoggerProvider.Flush,
+                        guestControlClient: sp.GetRequiredService<GuestControlClient>(),
+                        gpuDriverCacheManager: sp.GetRequiredService<GpuDriverCacheManager>()));
                     services.AddSingleton(sp => new NamedPipeIpcServer(
                         sp.GetRequiredService<SandboxOrchestrator>(),
                         options.PipeName,

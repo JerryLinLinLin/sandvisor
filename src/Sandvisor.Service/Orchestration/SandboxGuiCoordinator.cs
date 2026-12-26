@@ -357,98 +357,32 @@ internal sealed class SandboxGuiCoordinator
             ErrorCode: IpcErrorCodes.Timeout);
     }
 
-    private async Task<(ActiveSandboxSession? Session, IpcResponse? Error)> TryResolveAuthorizedRunningSessionAsync(
+    private Task<(ActiveSandboxSession? Session, IpcResponse? Error)> TryResolveAuthorizedRunningSessionAsync(
         string requestId,
         string sandboxId,
         CallerIdentityInfo caller,
-        CancellationToken cancellationToken)
-    {
-        if (!_runtimeCoordinator.TryGetRunningSession(sandboxId, out ActiveSandboxSession? session) || session is null)
-        {
-            SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
-            SandboxProfile? persisted = null;
-            for (int i = 0; i < state.Sandboxes.Count; i++)
-            {
-                if (string.Equals(state.Sandboxes[i].Id, sandboxId, StringComparison.OrdinalIgnoreCase))
-                {
-                    persisted = state.Sandboxes[i];
-                    break;
-                }
-            }
-
-            if (persisted is not null)
-            {
-                if (!HostEnvironmentService.IsCallerAuthorizedForResource(caller, persisted.OwnerSid, _isEffectiveAdmin(caller)))
-                {
-                    return (null, new IpcResponse(
-                        requestId,
-                        Success: false,
-                        ErrorMessage: SandvisorLocalizer.Get("ServiceErr.ElevationRequired"),
-                        ErrorCode: IpcErrorCodes.ElevationRequired));
-                }
-
-                return (null, new IpcResponse(
-                    requestId,
-                    Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotRunning", persisted.Name),
-                    ErrorCode: IpcErrorCodes.PreconditionFailed));
-            }
-
-            return (null, new IpcResponse(
-                requestId,
-                Success: false,
-                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", sandboxId),
-                ErrorCode: IpcErrorCodes.NotFound));
-        }
-
-        if (!_runtimeCoordinator.IsAuthorizedForSessionInternal(caller, session))
-        {
-            if (!_isEffectiveAdmin(caller))
-            {
-                return (null, new IpcResponse(
-                    requestId,
-                    Success: false,
-                    ErrorMessage: SandvisorLocalizer.Get("ServiceErr.ElevationRequired"),
-                    ErrorCode: IpcErrorCodes.ElevationRequired));
-            }
-
-            return (null, new IpcResponse(
-                requestId,
-                Success: false,
-                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.AccessDenied"),
-                ErrorCode: IpcErrorCodes.AccessDenied));
-        }
-
-        if (session.AgentHealth != GuestAgentHealth.Healthy)
-        {
-            return (null, new IpcResponse(
-                requestId,
-                Success: false,
-                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.GuestAgentUnresponsive", session.Name),
-                ErrorCode: IpcErrorCodes.PreconditionFailed));
-        }
-
-        return (session, null);
-    }
+        CancellationToken cancellationToken) =>
+        ServiceRequestHelpers.TryResolveAuthorizedRunningSessionAsync(
+            _configStore,
+            _runtimeCoordinator,
+            _isEffectiveAdmin,
+            requestId,
+            sandboxId,
+            caller,
+            validateResourceId: false,
+            cancellationToken);
 
     private async Task<IpcResponse?> EnsureAuthenticatedGuiChannelAsync(
         string requestId,
         ActiveSandboxSession session,
         CancellationToken cancellationToken)
     {
-        if (!_guestControlClient.HasVmSessionKey(session.RuntimeVmId))
+        IpcResponse? keyError = await ServiceRequestHelpers
+            .EnsureVmSessionKeyBootstrappedAsync(_guestControlClient, requestId, session, cancellationToken)
+            .ConfigureAwait(false);
+        if (keyError is not null)
         {
-            byte[]? bootstrapped = await _guestControlClient
-                .TryBootstrapSessionKeyAsync(session.RuntimeVmId, cancellationToken)
-                .ConfigureAwait(false);
-            if (bootstrapped is null && !_guestControlClient.HasVmSessionKey(session.RuntimeVmId))
-            {
-                return new IpcResponse(
-                    requestId,
-                    Success: false,
-                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.GuestSessionKeyRequired", session.Name),
-                    ErrorCode: IpcErrorCodes.PreconditionFailed);
-            }
+            return keyError;
         }
 
         bool? cachedSupport = session.TryGetCachedSupportsGuiAutomation();

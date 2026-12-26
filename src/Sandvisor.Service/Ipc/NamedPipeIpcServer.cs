@@ -125,27 +125,10 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
         {
             _serviceSignerThumbprint = serviceSignerThumbprint;
         }
-        else if (!string.IsNullOrWhiteSpace(_serviceImagePath)
-            && AdminSessionLeaseManager.IsSandvisorServiceBinary(_serviceImagePath))
+        else
         {
-            if (signerResolver is not null)
-            {
-                _serviceSignerThumbprint = signerResolver(_serviceImagePath);
-            }
-            else
-            {
-                BinarySignatureState selfState = AuthenticodeVerifier.GetBinarySignatureState(
-                    _serviceImagePath,
-                    out string? selfThumbprint);
-                if (selfState == BinarySignatureState.VerifiedSigned)
-                {
-                    _serviceSignerThumbprint = selfThumbprint;
-                }
-                else if (selfState == BinarySignatureState.VerificationError)
-                {
-                    _selfSignatureVerificationFailed = true;
-                }
-            }
+            (_serviceSignerThumbprint, _selfSignatureVerificationFailed) =
+                ServiceSelfIdentity.ResolveServiceSigner(_serviceImagePath, signerResolver);
         }
     }
 

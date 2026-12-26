@@ -1490,4 +1490,148 @@ public sealed class WarmStandbyPoolIntegrationTests : ServiceOrchestratorTestBas
             processorCount: 4,
             memoryLimitMb: 4096));
     }
+
+    [Fact]
+    public async Task SharedGuestControlClientRetainsVmSessionKeyOnClaimAndEvictsOnInvalidationOrUnexpectedExit()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ConfigStore.EnsureDirectoryStructure();
+
+        string baseVhdx = Path.Combine(ConfigStore.BaseImagesDirectory, "base-standby-kvm.vhdx");
+        string tplVhdx = Path.Combine(ConfigStore.TemplatesDirectory, "tpl-standby-kvm.vhdx");
+        await File.WriteAllBytesAsync(baseVhdx, [1, 2, 3, 4], ct);
+        await File.WriteAllBytesAsync(tplVhdx, [5, 6, 7, 8], ct);
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var baseRecord = new BaseImageRecord(
+            Id: "base-standby-kvm",
+            Name: "Win11 Kvm Base",
+            EditionName: "Windows 11 Pro",
+            VhdxPath: baseVhdx,
+            VirtualSizeBytes: 64L * 1024 * 1024 * 1024,
+            FileSizeBytes: 4,
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: string.Empty,
+            CreatedAtUtc: now,
+            GuestEnvironmentVersion: GuestEnvironmentCompatibility.CurrentBaseImageFormatVersion);
+        var templateRecord = new SoftwareTemplateRecord(
+            Id: "tpl-standby-kvm",
+            Name: "Kvm Template",
+            Description: "Shared GuestControlClient K_vm lifecycle verification",
+            BaseImageId: baseRecord.Id,
+            VhdxPath: tplVhdx,
+            InstalledSoftware: [],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: now,
+            UpdatedAtUtc: now,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion);
+
+        await ConfigStore.UpsertBaseImageAsync(baseRecord, ct);
+        await ConfigStore.UpsertTemplateAsync(templateRecord, ct);
+        SandvisorGlobalSettings settings = await ConfigStore.GetSettingsAsync(ct);
+        await ConfigStore.UpdateSettingsAsync(
+            settings with
+            {
+                EnableWarmStandby = true,
+                DefaultTemplateId = templateRecord.Id,
+                DefaultNetworkMode = NetworkIsolationMode.AirGapped,
+                DefaultGpuMode = GpuMode.Disabled,
+                DefaultProcessorCount = 4,
+                DefaultMemoryLimitMb = 4096,
+            },
+            ct);
+
+        var sharedGuestClient = new GuestControlClient();
+        var exitHolders = new ConcurrentDictionary<Guid, TaskCompletionSource<string?>>();
+        int seq = 0;
+
+        await using var pool = new WarmStandbyPool(
+            ConfigStore,
+            new HcsComputeManager(),
+            new HcnNetworkManager(),
+            new VhdxManager(),
+            guestControlClient: sharedGuestClient)
+        {
+            PostClaimCooldown = TimeSpan.FromMilliseconds(10),
+            RetryBackoffDelays = [],
+            CustomPauseVmAsync = (_, _) => Task.CompletedTask,
+            CustomResumeVmAsync = (_, _) => Task.CompletedTask,
+            CustomTeardownVmAsync = _ => Task.CompletedTask,
+            CustomWaitForStandbyExitAsync = async (handle, token) =>
+            {
+                TaskCompletionSource<string?> tcs = exitHolders.GetOrAdd(
+                    handle.RuntimeVmId,
+                    static _ => new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously));
+                return await tcs.Task.WaitAsync(token);
+            },
+            CustomReplenishBootAsync = (ctx, _) =>
+            {
+                int current = Interlocked.Increment(ref seq);
+                Guid vmId = Guid.NewGuid();
+                byte[] sessionKey = new byte[HvSocketChannelAuth.SessionKeyBytes];
+                sessionKey[0] = (byte)current;
+                sharedGuestClient.RegisterVmSessionKey(vmId, sessionKey);
+                exitHolders.TryAdd(vmId, new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously));
+
+                string diffPath = Path.Combine(ConfigStore.EphemeralDirectory, $"standby-kvm-{current}.vhdx");
+                var handle = new ActiveVmHandle(
+                    computeSystemId: $"standby-kvm-{current}",
+                    runtimeVmId: vmId,
+                    systemHandle: new SafeHcsSystemHandle(new nint(current + 300), ownsHandle: false),
+                    templateId: ctx.Template.Id,
+                    templateName: ctx.Template.Name,
+                    baseImageId: ctx.BaseImage.Id,
+                    guestUsername: SandvisorConstants.DefaultGuestUsername,
+                    protectedPasswordBase64: string.Empty,
+                    ephemeralVhdxPath: diffPath,
+                    vmgsPath: Path.ChangeExtension(diffPath, ".vmgs"),
+                    networkEndpoint: null,
+                    networkMode: ctx.NetworkMode,
+                    seedPlan9Share: null,
+                    bootedAtUtc: DateTimeOffset.UtcNow,
+                    guestAgentReady: true,
+                    templateVhdxPath: ctx.Template.VhdxPath,
+                    gpuMode: ctx.GpuMode,
+                    hasGpuPv: false,
+                    processorCount: ctx.ProcessorCount,
+                    memoryLimitMb: ctx.MemoryLimitMb,
+                    guestAgentInstanceId: $"agent-kvm-{current}",
+                    guestAgentUpToDate: true);
+                return Task.FromResult(handle);
+            },
+        };
+
+        // 1. Parked standby retains K_vm in shared GuestControlClient across park AND claim handoff.
+        await pool.ReconcileAsync(ct);
+        await WaitForConditionAsync(() => pool.GetStatus().Ready, TimeSpan.FromSeconds(5), ct);
+
+        ActiveVmHandle? claimed = await pool.TryClaimStandbyAsync(
+            templateRecord.Id,
+            NetworkIsolationMode.AirGapped,
+            GpuMode.Disabled,
+            processorCount: 4,
+            memoryLimitMb: 4096,
+            cancellationToken: ct);
+        Assert.NotNull(claimed);
+        Assert.True(sharedGuestClient.HasVmSessionKey(claimed.RuntimeVmId));
+
+        // 2. Evicting/invalidating a parked standby must purge K_vm even when CustomTeardownVmAsync is set.
+        await WaitForConditionAsync(() => pool.GetStatus().Ready && Volatile.Read(ref seq) >= 2, TimeSpan.FromSeconds(5), ct);
+        Guid evictedVmId = exitHolders.Keys.First(id => id != claimed.RuntimeVmId);
+        Assert.True(sharedGuestClient.HasVmSessionKey(evictedVmId));
+
+        await pool.InvalidateTemplateAsync(templateRecord.Id, ct);
+        Assert.False(sharedGuestClient.HasVmSessionKey(evictedVmId));
+        Assert.True(sharedGuestClient.HasVmSessionKey(claimed.RuntimeVmId));
+
+        // 3. Unexpected standby VM exit must also purge K_vm cleanly from the shared GuestControlClient.
+        await pool.ReconcileAsync(ct);
+        await WaitForConditionAsync(() => pool.GetStatus().Ready && Volatile.Read(ref seq) >= 3, TimeSpan.FromSeconds(5), ct);
+        Guid crashedVmId = exitHolders.Keys.First(id => id != claimed.RuntimeVmId && id != evictedVmId);
+        Assert.True(sharedGuestClient.HasVmSessionKey(crashedVmId));
+
+        exitHolders[crashedVmId].TrySetResult("SimulatedUnexpectedExit");
+        await WaitForConditionAsync(() => !sharedGuestClient.HasVmSessionKey(crashedVmId), TimeSpan.FromSeconds(5), ct);
+        Assert.False(sharedGuestClient.HasVmSessionKey(crashedVmId));
+    }
 }
