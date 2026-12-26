@@ -2,6 +2,8 @@ using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Text;
 using Microsoft.Data.Sqlite;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Software;
@@ -19,11 +21,16 @@ public sealed class WingetIndexReader : IDisposable
     public const string DefaultSourceMsixUrl = "https://cdn.winget.microsoft.com/cache/source2.msix";
     public const long MaxMsixDownloadBytes = 128L * 1024 * 1024;
     public const long MaxExtractedDbBytes = 256L * 1024 * 1024;
+    public const long MaxVersionDataBytes = 512L * 1024;
+    public const long MaxManifestYamlBytes = 512L * 1024;
+    private const int MaxCachedManifestFiles = 256;
     private const int MaxRedirects = 5;
     private const string IndexDbEntryPath = "Public/index.db";
     private const string CachedDbFileName = "index.db";
     private const string CachedEtagFileName = "source2.etag";
+    private const string ManifestCacheSubDir = "manifests";
     private static readonly TimeSpan s_defaultCacheTtl = TimeSpan.FromHours(24);
+    private static readonly TimeSpan s_manifestCacheTtl = TimeSpan.FromDays(7);
     private static readonly Lock s_sqliteInitLock = new();
     private static bool s_sqliteInitialized;
 
@@ -51,6 +58,8 @@ public sealed class WingetIndexReader : IDisposable
     }
 
     public string IndexDbPath => Path.Combine(_cacheDirectory, CachedDbFileName);
+
+    public string ManifestCacheDirectory => Path.Combine(_cacheDirectory, ManifestCacheSubDir);
 
     public bool HasCachedIndex => File.Exists(IndexDbPath);
 
@@ -192,6 +201,225 @@ public sealed class WingetIndexReader : IDisposable
         return await Task.Run(
             () => QueryLatestVersionsSync(IndexDbPath, validIds, cancellationToken),
             cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<WingetIndexPackageRecord?> LookupPackageRecordAsync(
+        string wingetId,
+        bool allowNetworkIndexRefresh = true,
+        CancellationToken cancellationToken = default)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || !WingetIdValidator.TryNormalize(wingetId, out string normalized))
+        {
+            return null;
+        }
+
+        bool ready = allowNetworkIndexRefresh
+            ? await EnsureIndexAvailableAsync(forceRefresh: false, cancellationToken).ConfigureAwait(false)
+            : File.Exists(IndexDbPath);
+        if (!ready)
+        {
+            return null;
+        }
+
+        return await Task.Run(
+            () => QueryPackageRecordSync(IndexDbPath, normalized),
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<WingetPackageDetails?> FetchPackageDetailsAsync(
+        string wingetId,
+        string preferredLanguage,
+        bool allowNetwork = true,
+        CancellationToken cancellationToken = default)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || !WingetIdValidator.TryNormalize(wingetId, out string normalized))
+        {
+            return null;
+        }
+
+        WingetIndexPackageRecord? record = await LookupPackageRecordAsync(
+            normalized,
+            allowNetworkIndexRefresh: allowNetwork,
+            cancellationToken).ConfigureAwait(false);
+
+        if (record is null)
+        {
+            return null;
+        }
+
+        string? manifestWebUrl = WingetMergedManifestParser.BuildGitHubManifestUrl(record.WingetId, record.LatestVersion);
+
+        if (string.IsNullOrWhiteSpace(record.PackageHashHex)
+            || !CatalogFeedClient.IsValidSha256Hex(record.PackageHashHex))
+        {
+            return new WingetPackageDetails(
+                WingetId: record.WingetId,
+                PackageName: record.Name,
+                PackageVersion: record.LatestVersion,
+                Publisher: record.Publisher,
+                ManifestWebUrl: manifestWebUrl,
+                Tags: []);
+        }
+
+        string hashHex = record.PackageHashHex.Trim().ToLowerInvariant();
+        string? cachedYaml = TryReadCachedManifestYaml(record.WingetId, hashHex);
+        if (!string.IsNullOrWhiteSpace(cachedYaml))
+        {
+            return WingetMergedManifestParser.ParseMergedManifest(
+                cachedYaml,
+                preferredLanguage,
+                record.WingetId,
+                manifestWebUrl);
+        }
+
+        if (!allowNetwork)
+        {
+            return new WingetPackageDetails(
+                WingetId: record.WingetId,
+                PackageName: record.Name,
+                PackageVersion: record.LatestVersion,
+                Publisher: record.Publisher,
+                ManifestWebUrl: manifestWebUrl,
+                Tags: []);
+        }
+
+        Uri cdnBaseUri = GetCdnCacheBaseUri();
+        using HttpClient client = CreateEphemeralHttpClient(TimeSpan.FromSeconds(20));
+
+        string versionDataRelative = $"packages/{Uri.EscapeDataString(record.WingetId)}/{hashHex[..8]}/versionData.mszyml";
+        var versionDataUri = new Uri(cdnBaseUri, versionDataRelative);
+        ValidateAllowedUri(versionDataUri);
+
+        byte[] versionDataCompressed = await DownloadBoundedVerifiedBytesAsync(
+            client,
+            versionDataUri,
+            MaxVersionDataBytes,
+            expectedSha256Hex: hashHex,
+            cancellationToken).ConfigureAwait(false);
+
+        byte[] versionDataBytes = CabinetDecompressor.DecompressMszip(
+            versionDataCompressed,
+            maxUncompressedBytes: CabinetDecompressor.DefaultMaxUncompressedBytes);
+        string versionDataYaml = Encoding.UTF8.GetString(versionDataBytes);
+
+        if (!WingetMergedManifestParser.TryExtractVersionManifestRef(
+                versionDataYaml,
+                record.LatestVersion,
+                out WingetMergedManifestParser.VersionManifestReference? manifestRef)
+            || manifestRef is null)
+        {
+            throw new InvalidDataException($"WinGet versionData.mszyml for '{record.WingetId}' contained no valid manifest entry.");
+        }
+
+        string encodedManifestPath = WingetMergedManifestParser.BuildPercentEncodedRelativePath(manifestRef.RelativePath);
+        var manifestUri = new Uri(cdnBaseUri, encodedManifestPath);
+        ValidateAllowedUri(manifestUri);
+
+        byte[] manifestBytes = await DownloadBoundedVerifiedBytesAsync(
+            client,
+            manifestUri,
+            MaxManifestYamlBytes,
+            expectedSha256Hex: manifestRef.Sha256Hex,
+            cancellationToken).ConfigureAwait(false);
+
+        string manifestYaml = Encoding.UTF8.GetString(manifestBytes);
+        TryPersistCachedManifestYaml(record.WingetId, hashHex, manifestBytes);
+
+        string? resolvedGitHubUrl = WingetMergedManifestParser.BuildGitHubManifestUrl(
+            record.WingetId,
+            manifestRef.Version,
+            manifestRef.RelativePath);
+
+        return WingetMergedManifestParser.ParseMergedManifest(
+            manifestYaml,
+            preferredLanguage,
+            record.WingetId,
+            resolvedGitHubUrl);
+    }
+
+    internal static WingetIndexPackageRecord? QueryPackageRecordSync(string dbPath, string normalizedWingetId)
+    {
+        EnsureSqliteInitialized();
+        using SqliteConnection connection = OpenReadOnlyConnection(dbPath);
+        IndexSchemaKind schema = DetectSchemaKind(connection);
+        if (schema == IndexSchemaKind.Unknown)
+        {
+            return null;
+        }
+
+        if (schema == IndexSchemaKind.V2Packages)
+        {
+            HashSet<string> columns = GetTableColumns(connection, "packages");
+            string versionCol = columns.Contains("latest_version")
+                ? "latest_version"
+                : (columns.Contains("version") ? "version" : "NULL");
+            string monikerCol = columns.Contains("moniker") ? "moniker" : "NULL";
+            string publisherCol = columns.Contains("publisher") ? "publisher" : "NULL";
+            string hashExpr = columns.Contains("hash")
+                ? "CASE WHEN typeof(hash) = 'blob' THEN lower(hex(hash)) WHEN typeof(hash) = 'text' THEN lower(hash) ELSE NULL END"
+                : "NULL";
+
+            using SqliteCommand cmd = connection.CreateCommand();
+            cmd.CommandText =
+                $"SELECT id, name, {versionCol}, {monikerCol}, {publisherCol}, {hashExpr} "
+                + "FROM packages WHERE LOWER(id) = LOWER(@id) LIMIT 1;";
+            cmd.Parameters.AddWithValue("@id", normalizedWingetId);
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            if (!reader.Read())
+            {
+                return null;
+            }
+
+            string id = reader.IsDBNull(0) ? normalizedWingetId : reader.GetString(0).Trim();
+            string name = reader.IsDBNull(1) ? id : reader.GetString(1).Trim();
+            string? ver = reader.IsDBNull(2) ? null : reader.GetString(2).Trim();
+            string? moniker = reader.IsDBNull(3) ? null : reader.GetString(3).Trim();
+            string? publisher = reader.IsDBNull(4) ? null : reader.GetString(4).Trim();
+            string? hashHex = reader.IsDBNull(5) ? null : reader.GetString(5).Trim();
+            return new WingetIndexPackageRecord(id, name, ver, moniker, publisher, hashHex);
+        }
+
+        using (SqliteCommand cmd = connection.CreateCommand())
+        {
+            cmd.CommandText =
+                "SELECT i.id, n.name, v.version "
+                + "FROM manifest m "
+                + "JOIN ids i ON m.id = i.rowid "
+                + "JOIN names n ON m.name = n.rowid "
+                + "JOIN versions v ON m.version = v.rowid "
+                + "WHERE LOWER(i.id) = LOWER(@id);";
+            cmd.Parameters.AddWithValue("@id", normalizedWingetId);
+
+            string? foundId = null;
+            string? foundName = null;
+            string? bestVersion = null;
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                if (!reader.IsDBNull(0))
+                {
+                    foundId = reader.GetString(0).Trim();
+                }
+
+                if (!reader.IsDBNull(1))
+                {
+                    foundName = reader.GetString(1).Trim();
+                }
+
+                if (!reader.IsDBNull(2))
+                {
+                    string candidate = reader.GetString(2).Trim();
+                    if (bestVersion is null || WingetVersionComparer.IsUpdateAvailable(bestVersion, candidate))
+                    {
+                        bestVersion = candidate;
+                    }
+                }
+            }
+
+            return foundId is null
+                ? null
+                : new WingetIndexPackageRecord(foundId, foundName ?? foundId, bestVersion);
+        }
     }
 
     internal static IReadOnlyList<WingetCommunityPackage> QuerySearchSync(
@@ -545,10 +773,28 @@ public sealed class WingetIndexReader : IDisposable
 
     private async Task DownloadAndExtractIndexLockedAsync(CancellationToken cancellationToken)
     {
+        if (CatalogFeedClient.IsReparsePoint(_cacheDirectory))
+        {
+            throw new IOException("Refusing to write WinGet index cache through a reparse point.");
+        }
+
         Directory.CreateDirectory(_cacheDirectory);
 
         string etagPath = Path.Combine(_cacheDirectory, CachedEtagFileName);
-        string? previousETag = File.Exists(etagPath) ? File.ReadAllText(etagPath).Trim() : null;
+        if (CatalogFeedClient.IsReparsePoint(IndexDbPath) || CatalogFeedClient.IsReparsePoint(etagPath))
+        {
+            throw new IOException("Refusing to access WinGet index cache files through a reparse point.");
+        }
+
+        string? previousETag = null;
+        if (File.Exists(etagPath))
+        {
+            var etagInfo = new FileInfo(etagPath);
+            if (etagInfo.Exists && etagInfo.Length > 0 && etagInfo.Length <= 512)
+            {
+                previousETag = File.ReadAllText(etagPath).Trim();
+            }
+        }
 
         var sourceUri = new Uri(_sourceMsixUrl, UriKind.Absolute);
         ValidateAllowedUri(sourceUri);
@@ -583,6 +829,7 @@ public sealed class WingetIndexReader : IDisposable
         // Preserve .msix extension so WinVerifyTrust (AppxSip.dll) verifies Authenticode signatures.
         string tempMsixPath = Path.Combine(_cacheDirectory, $"source2.{Guid.NewGuid():N}.msix");
         string tempDbPath = Path.Combine(_cacheDirectory, $"index.{Guid.NewGuid():N}.db.tmp");
+        string? tempEtagPath = null;
 
         try
         {
@@ -623,20 +870,35 @@ public sealed class WingetIndexReader : IDisposable
             }
 
             ExtractIndexDbWithCap(tempMsixPath, tempDbPath);
+            if (CatalogFeedClient.IsReparsePoint(IndexDbPath))
+            {
+                throw new IOException("Refusing to replace WinGet index database through a reparse point.");
+            }
+
             File.Move(tempDbPath, IndexDbPath, overwrite: true);
 
             string? newETag = response.Headers.ETag?.ToString();
-            if (!string.IsNullOrWhiteSpace(newETag))
+            if (!string.IsNullOrWhiteSpace(newETag) && newETag.Length <= 512)
             {
-                string tempEtag = etagPath + $".{Guid.NewGuid():N}.tmp";
-                File.WriteAllText(tempEtag, newETag.Trim());
-                File.Move(tempEtag, etagPath, overwrite: true);
+                if (CatalogFeedClient.IsReparsePoint(etagPath))
+                {
+                    throw new IOException("Refusing to write WinGet index ETag through a reparse point.");
+                }
+
+                tempEtagPath = etagPath + $".{Guid.NewGuid():N}.tmp";
+                File.WriteAllText(tempEtagPath, newETag.Trim());
+                File.Move(tempEtagPath, etagPath, overwrite: true);
+                tempEtagPath = null;
             }
         }
         finally
         {
             TryDeleteBestEffort(tempMsixPath);
             TryDeleteBestEffort(tempDbPath);
+            if (tempEtagPath is not null)
+            {
+                TryDeleteBestEffort(tempEtagPath);
+            }
         }
     }
 
@@ -758,7 +1020,180 @@ public sealed class WingetIndexReader : IDisposable
         throw new HttpRequestException("Exceeded maximum redirect hops downloading WinGet index.");
     }
 
-    private static HttpClient CreateEphemeralHttpClient()
+    private Uri GetCdnCacheBaseUri()
+    {
+        var sourceUri = new Uri(_sourceMsixUrl, UriKind.Absolute);
+        ValidateAllowedUri(sourceUri);
+        string absolute = sourceUri.AbsoluteUri;
+        int lastSlash = absolute.LastIndexOf('/');
+        string dirUri = lastSlash > 0 ? absolute[..(lastSlash + 1)] : absolute + "/";
+        return new Uri(dirUri, UriKind.Absolute);
+    }
+
+    private async Task<byte[]> DownloadBoundedVerifiedBytesAsync(
+        HttpClient client,
+        Uri uri,
+        long maxBytes,
+        string expectedSha256Hex,
+        CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+        using HttpResponseMessage response = await SendWithValidatedRedirectsAsync(
+            client,
+            request,
+            cancellationToken).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+
+        if (response.Content.Headers.ContentLength is long declared && declared > maxBytes)
+        {
+            throw new InvalidDataException($"WinGet CDN resource '{uri}' exceeded allowed limit ({declared} bytes).");
+        }
+
+        await using Stream stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var ms = new MemoryStream();
+        byte[] buffer = new byte[16384];
+        long total = 0;
+        while (true)
+        {
+            int read = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            if (read == 0)
+            {
+                break;
+            }
+
+            total += read;
+            if (total > maxBytes)
+            {
+                throw new InvalidDataException($"WinGet CDN resource '{uri}' exceeded maximum size of {maxBytes} bytes.");
+            }
+
+            ms.Write(buffer, 0, read);
+        }
+
+        byte[] payload = ms.ToArray();
+        string actualSha = Convert.ToHexStringLower(SHA256.HashData(payload));
+        if (!string.Equals(actualSha, expectedSha256Hex, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidDataException(
+                $"WinGet CDN payload SHA-256 mismatch for '{uri}' (expected '{expectedSha256Hex}', actual '{actualSha}').");
+        }
+
+        return payload;
+    }
+
+    private string? TryReadCachedManifestYaml(string wingetId, string hashHex)
+    {
+        if (CatalogFeedClient.IsReparsePoint(_cacheDirectory)
+            || CatalogFeedClient.IsReparsePoint(ManifestCacheDirectory))
+        {
+            return null;
+        }
+
+        string path = BuildManifestCachePath(wingetId, hashHex);
+        if (!File.Exists(path) || CatalogFeedClient.IsReparsePoint(path))
+        {
+            return null;
+        }
+
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists
+                || info.Length <= 0
+                || info.Length > MaxManifestYamlBytes
+                || (DateTime.UtcNow - info.LastWriteTimeUtc) > s_manifestCacheTtl)
+            {
+                return null;
+            }
+
+            return File.ReadAllText(path, Encoding.UTF8);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private void TryPersistCachedManifestYaml(string wingetId, string hashHex, byte[] manifestBytes)
+    {
+        if (manifestBytes.Length == 0
+            || manifestBytes.Length > MaxManifestYamlBytes
+            || CatalogFeedClient.IsReparsePoint(_cacheDirectory))
+        {
+            return;
+        }
+
+        string? tempPath = null;
+        try
+        {
+            Directory.CreateDirectory(ManifestCacheDirectory);
+            if (CatalogFeedClient.IsReparsePoint(ManifestCacheDirectory))
+            {
+                return;
+            }
+
+            string finalPath = BuildManifestCachePath(wingetId, hashHex);
+            if (CatalogFeedClient.IsReparsePoint(finalPath))
+            {
+                return;
+            }
+
+            tempPath = finalPath + $".{Guid.NewGuid():N}.tmp";
+            File.WriteAllBytes(tempPath, manifestBytes);
+            File.Move(tempPath, finalPath, overwrite: true);
+            tempPath = null;
+
+            PruneManifestCacheBestEffort();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+        finally
+        {
+            if (tempPath is not null)
+            {
+                TryDeleteBestEffort(tempPath);
+            }
+        }
+    }
+
+    private void PruneManifestCacheBestEffort()
+    {
+        try
+        {
+            var files = new DirectoryInfo(ManifestCacheDirectory).GetFiles("*.yaml");
+            if (files.Length <= MaxCachedManifestFiles)
+            {
+                return;
+            }
+
+            Array.Sort(files, static (a, b) => a.LastWriteTimeUtc.CompareTo(b.LastWriteTimeUtc));
+            int removeCount = files.Length - MaxCachedManifestFiles;
+            for (int i = 0; i < removeCount; i++)
+            {
+                TryDeleteBestEffort(files[i].FullName);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private string BuildManifestCachePath(string wingetId, string hashHex)
+    {
+        string safeKey = WingetIdValidator.SanitizeIconKey(wingetId);
+        if (string.IsNullOrEmpty(safeKey))
+        {
+            safeKey = "pkg";
+        }
+
+        string shortHash = hashHex.Length >= 16 ? hashHex[..16] : hashHex;
+        return Path.Combine(ManifestCacheDirectory, $"{safeKey}_{shortHash}.yaml");
+    }
+
+    private static HttpClient CreateEphemeralHttpClient() => CreateEphemeralHttpClient(TimeSpan.FromMinutes(3));
+
+    private static HttpClient CreateEphemeralHttpClient(TimeSpan timeout)
     {
         var handler = new SocketsHttpHandler
         {
@@ -772,7 +1207,7 @@ public sealed class WingetIndexReader : IDisposable
 
         var client = new HttpClient(handler, disposeHandler: true)
         {
-            Timeout = TimeSpan.FromMinutes(3),
+            Timeout = timeout,
         };
         client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("Sandvisor", "1.0"));
         return client;

@@ -1082,7 +1082,7 @@
       <ContentControl x:Name="TemplateSoftwareModalHost"
                       HorizontalAlignment="Stretch"
                       VerticalAlignment="Stretch"
-                      MaxWidth="920"
+                      MaxWidth="1000"
                       MaxHeight="660" />
     </Border>
 

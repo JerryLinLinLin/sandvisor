@@ -808,7 +808,15 @@ public sealed partial class MainWindow : Window
 
             if (_viewModel.IsTemplateSoftwareModalOpen)
             {
-                _viewModel.CloseTemplateSoftwareModal();
+                if (_viewModel.TemplateSoftwareModal.IsDetailDrawerOpen)
+                {
+                    _viewModel.TemplateSoftwareModal.CloseDetailDrawerCommand.Execute(null);
+                }
+                else
+                {
+                    _viewModel.CloseTemplateSoftwareModal();
+                }
+
                 e.Handled = true;
                 return;
             }
