@@ -84,6 +84,95 @@ public sealed partial class OnboardingBuildStepItem : ObservableObject
     {
         OnPropertyChanged(nameof(DisplayText));
     }
+
+    /// <summary>
+    /// Reconciles an observable build-step collection in place from <paramref name="progress"/>,
+    /// rendering strictly completed steps followed by the single active step (never future unreached steps).
+    /// </summary>
+    public static void SyncFromProgress(
+        ObservableCollection<OnboardingBuildStepItem> target,
+        BuildProgressInfo progress)
+    {
+        ArgumentNullException.ThrowIfNull(progress);
+        SyncFromSteps(
+            target,
+            progress.CompletedSteps,
+            progress.IsCompleted,
+            progress.StageKey,
+            progress.StageArgs,
+            progress.Stage);
+    }
+
+    public static void SyncFromProgress(
+        ObservableCollection<OnboardingBuildStepItem> target,
+        HostRemediationProgress progress)
+    {
+        ArgumentNullException.ThrowIfNull(progress);
+        SyncFromSteps(
+            target,
+            progress.CompletedSteps,
+            progress.IsCompleted,
+            progress.StageKey,
+            progress.StageArgs,
+            progress.Stage);
+    }
+
+    private static void SyncFromSteps(
+        ObservableCollection<OnboardingBuildStepItem> target,
+        IReadOnlyList<BuildStepProgress>? completedSteps,
+        bool isCompleted,
+        string? stageKey,
+        IReadOnlyList<string>? stageArgs,
+        string stage)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+
+        List<(string? Key, IReadOnlyList<string>? Args, string Fallback, bool IsCompleted)> desired = [];
+        HashSet<string> completedKeys = new(StringComparer.OrdinalIgnoreCase);
+
+        if (completedSteps is { Count: > 0 })
+        {
+            for (int i = 0; i < completedSteps.Count; i++)
+            {
+                BuildStepProgress step = completedSteps[i];
+                if (!string.IsNullOrWhiteSpace(step.StepKey))
+                {
+                    completedKeys.Add(step.StepKey);
+                }
+
+                desired.Add((step.StepKey, step.Args, step.Label, true));
+            }
+        }
+
+        if (!isCompleted
+            && (!string.IsNullOrWhiteSpace(stageKey) || !string.IsNullOrWhiteSpace(stage)))
+        {
+            bool alreadyCompleted = !string.IsNullOrWhiteSpace(stageKey)
+                && completedKeys.Contains(stageKey);
+            if (!alreadyCompleted)
+            {
+                desired.Add((stageKey, stageArgs, stage, false));
+            }
+        }
+
+        while (target.Count > desired.Count)
+        {
+            target.RemoveAt(target.Count - 1);
+        }
+
+        for (int i = 0; i < desired.Count; i++)
+        {
+            (string? key, IReadOnlyList<string>? args, string fallback, bool itemCompleted) = desired[i];
+            if (i < target.Count)
+            {
+                target[i].Update(key, args, fallback, itemCompleted);
+            }
+            else
+            {
+                target.Add(new OnboardingBuildStepItem(key, args, fallback, itemCompleted));
+            }
+        }
+    }
 }
 
 public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
@@ -1000,52 +1089,7 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
     {
         EnvRemediationPercent = Math.Clamp(progress.PercentComplete, 0, 100);
 
-        List<(string? Key, IReadOnlyList<string>? Args, string Fallback, bool IsCompleted)> desired = [];
-        HashSet<string> completedKeys = new(StringComparer.OrdinalIgnoreCase);
-
-        if (progress.CompletedSteps is { Count: > 0 } completedSteps)
-        {
-            for (int i = 0; i < completedSteps.Count; i++)
-            {
-                BuildStepProgress step = completedSteps[i];
-                if (!string.IsNullOrWhiteSpace(step.StepKey))
-                {
-                    completedKeys.Add(step.StepKey);
-                }
-
-                desired.Add((step.StepKey, step.Args, step.Label, true));
-            }
-        }
-
-        // Progressive checklist invariant: render ONLY completed steps + the ONE active step.
-        if (!progress.IsCompleted
-            && (!string.IsNullOrWhiteSpace(progress.StageKey) || !string.IsNullOrWhiteSpace(progress.Stage)))
-        {
-            bool alreadyCompleted = !string.IsNullOrWhiteSpace(progress.StageKey)
-                && completedKeys.Contains(progress.StageKey);
-            if (!alreadyCompleted)
-            {
-                desired.Add((progress.StageKey, progress.StageArgs, progress.Stage, false));
-            }
-        }
-
-        for (int i = 0; i < desired.Count; i++)
-        {
-            (string? key, IReadOnlyList<string>? args, string fallback, bool isCompleted) = desired[i];
-            if (i < EnvRemediationSteps.Count)
-            {
-                EnvRemediationSteps[i].Update(key, args, fallback, isCompleted);
-            }
-            else
-            {
-                EnvRemediationSteps.Add(new OnboardingBuildStepItem(key, args, fallback, isCompleted));
-            }
-        }
-
-        while (EnvRemediationSteps.Count > desired.Count)
-        {
-            EnvRemediationSteps.RemoveAt(EnvRemediationSteps.Count - 1);
-        }
+        OnboardingBuildStepItem.SyncFromProgress(EnvRemediationSteps, progress);
     }
 
     public void SyncFromState(
@@ -2255,54 +2299,7 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
     public void ApplyBuildProgress(BuildProgressInfo progress)
     {
         BuildProgressPercent = Math.Clamp(progress.PercentComplete, 0, 100);
-
-        List<(string? Key, IReadOnlyList<string>? Args, string Fallback, bool IsCompleted)> desired = [];
-        HashSet<string> completedKeys = new(StringComparer.OrdinalIgnoreCase);
-
-        if (progress.CompletedSteps is { Count: > 0 } completedSteps)
-        {
-            for (int i = 0; i < completedSteps.Count; i++)
-            {
-                BuildStepProgress step = completedSteps[i];
-                if (!string.IsNullOrWhiteSpace(step.StepKey))
-                {
-                    completedKeys.Add(step.StepKey);
-                }
-
-                desired.Add((step.StepKey, step.Args, step.Label, true));
-            }
-        }
-
-        // Progressive checklist invariant: render ONLY completed steps + the ONE active step.
-        // Never list future unreached steps!
-        if (!progress.IsCompleted
-            && (!string.IsNullOrWhiteSpace(progress.StageKey) || !string.IsNullOrWhiteSpace(progress.Stage)))
-        {
-            bool alreadyCompleted = !string.IsNullOrWhiteSpace(progress.StageKey)
-                && completedKeys.Contains(progress.StageKey);
-            if (!alreadyCompleted)
-            {
-                desired.Add((progress.StageKey, progress.StageArgs, progress.Stage, false));
-            }
-        }
-
-        for (int i = 0; i < desired.Count; i++)
-        {
-            (string? key, IReadOnlyList<string>? args, string fallback, bool isCompleted) = desired[i];
-            if (i < BuildSteps.Count)
-            {
-                BuildSteps[i].Update(key, args, fallback, isCompleted);
-            }
-            else
-            {
-                BuildSteps.Add(new OnboardingBuildStepItem(key, args, fallback, isCompleted));
-            }
-        }
-
-        while (BuildSteps.Count > desired.Count)
-        {
-            BuildSteps.RemoveAt(BuildSteps.Count - 1);
-        }
+        OnboardingBuildStepItem.SyncFromProgress(BuildSteps, progress);
     }
 
     public void ApplyTemplateBuildProgress(BuildProgressInfo progress)
@@ -2319,51 +2316,7 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
             progress.StageArgs,
             progress.Stage);
 
-        List<(string? Key, IReadOnlyList<string>? Args, string Fallback, bool IsCompleted)> desired = [];
-        HashSet<string> completedKeys = new(StringComparer.OrdinalIgnoreCase);
-
-        if (progress.CompletedSteps is { Count: > 0 } completedSteps)
-        {
-            for (int i = 0; i < completedSteps.Count; i++)
-            {
-                BuildStepProgress step = completedSteps[i];
-                if (!string.IsNullOrWhiteSpace(step.StepKey))
-                {
-                    completedKeys.Add(step.StepKey);
-                }
-
-                desired.Add((step.StepKey, step.Args, step.Label, true));
-            }
-        }
-
-        if (!progress.IsCompleted
-            && (!string.IsNullOrWhiteSpace(progress.StageKey) || !string.IsNullOrWhiteSpace(progress.Stage)))
-        {
-            bool alreadyCompleted = !string.IsNullOrWhiteSpace(progress.StageKey)
-                && completedKeys.Contains(progress.StageKey);
-            if (!alreadyCompleted)
-            {
-                desired.Add((progress.StageKey, progress.StageArgs, progress.Stage, false));
-            }
-        }
-
-        for (int i = 0; i < desired.Count; i++)
-        {
-            (string? key, IReadOnlyList<string>? args, string fallback, bool isCompleted) = desired[i];
-            if (i < TemplateBuildSteps.Count)
-            {
-                TemplateBuildSteps[i].Update(key, args, fallback, isCompleted);
-            }
-            else
-            {
-                TemplateBuildSteps.Add(new OnboardingBuildStepItem(key, args, fallback, isCompleted));
-            }
-        }
-
-        while (TemplateBuildSteps.Count > desired.Count)
-        {
-            TemplateBuildSteps.RemoveAt(TemplateBuildSteps.Count - 1);
-        }
+        OnboardingBuildStepItem.SyncFromProgress(TemplateBuildSteps, progress);
 
         OnPropertyChanged(nameof(HasTemplateBuildSteps));
         OnPropertyChanged(nameof(ShowTemplateBuildProgress));

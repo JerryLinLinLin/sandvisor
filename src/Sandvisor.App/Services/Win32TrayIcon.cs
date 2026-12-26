@@ -1,6 +1,9 @@
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using Sandvisor.App.Interop;
+using static Sandvisor.App.Interop.DwmAndShellNative;
+using static Sandvisor.App.Interop.User32;
 
 namespace Sandvisor.App.Services;
 
@@ -771,45 +774,12 @@ public sealed partial class Win32TrayIcon : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct Win32Point
-    {
-        public int X;
-        public int Y;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Win32Rect
-    {
-        public int Left;
-        public int Top;
-        public int Right;
-        public int Bottom;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
     private struct NotifyIconIdentifier
     {
         public uint CbSize;
         public nint Hwnd;
         public uint UId;
         public Guid GuidItem;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private unsafe struct WndClassExW
-    {
-        public uint Size;
-        public uint Style;
-        public delegate* unmanaged[Stdcall]<nint, uint, nuint, nint, nint> WndProc;
-        public int ClassExtra;
-        public int WindowExtra;
-        public nint Instance;
-        public nint Icon;
-        public nint Cursor;
-        public nint Background;
-        public char* MenuName;
-        public char* ClassName;
-        public nint IconSmall;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -841,66 +811,9 @@ public sealed partial class Win32TrayIcon : IDisposable
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial int ShellNotifyIconGetRect(in NotifyIconIdentifier identifier, out Win32Rect iconLocation);
 
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nuint SetTimer(nint hWnd, nuint nIDEvent, uint uElapse, nint lpTimerFunc);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool KillTimer(nint hWnd, nuint uIDEvent);
-
-    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial ushort RegisterClassExW(in WndClassExW lpwcx);
-
-    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint CreateWindowExW(
-        uint dwExStyle,
-        string lpClassName,
-        string lpWindowName,
-        uint dwStyle,
-        int x,
-        int y,
-        int nWidth,
-        int nHeight,
-        nint hWndParent,
-        nint hMenu,
-        nint hInstance,
-        nint lpParam);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool DestroyWindow(nint hWnd);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint DefWindowProcW(nint hWnd, uint msg, nuint wParam, nint lParam);
-
     [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial uint RegisterWindowMessageW(string lpString);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool GetCursorPos(out Win32Point lpPoint);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool PostMessageW(nint hWnd, uint msg, nuint wParam, nint lParam);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool SetForegroundWindow(nint hWnd);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial int GetSystemMetrics(int nIndex);
 
     [LibraryImport("user32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -918,13 +831,4 @@ public sealed partial class Win32TrayIcon : IDisposable
     [LibraryImport("user32.dll", EntryPoint = "LoadImageW", StringMarshalling = StringMarshalling.Utf16)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial nint LoadImageByPathW(nint hInst, string name, uint type, int cx, int cy, uint fuLoad);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool DestroyIcon(nint hIcon);
-
-    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint GetModuleHandleW(string? lpModuleName);
 }

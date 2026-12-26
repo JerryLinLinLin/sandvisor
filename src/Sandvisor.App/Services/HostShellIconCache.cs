@@ -7,6 +7,9 @@ using Avalonia;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
 using Microsoft.Win32.SafeHandles;
+using static Sandvisor.App.Interop.DwmAndShellNative;
+using static Sandvisor.App.Interop.Gdi32;
+using static Sandvisor.App.Interop.User32;
 
 namespace Sandvisor.App.Services;
 
@@ -613,14 +616,6 @@ public sealed partial class HostShellIconCache : IDisposable
         }
     }
 
-    [LibraryImport("ole32.dll", EntryPoint = "CoInitializeEx")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial int CoInitializeEx(nint reserved, uint coInit);
-
-    [LibraryImport("ole32.dll", EntryPoint = "CoUninitialize")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial void CoUninitialize();
-
     [LibraryImport("shell32.dll", EntryPoint = "SHGetFileInfoW", StringMarshalling = StringMarshalling.Utf16)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static unsafe partial nuint SHGetFileInfoW(
@@ -630,23 +625,10 @@ public sealed partial class HostShellIconCache : IDisposable
         uint fileInfoBytes,
         uint flags);
 
-    [LibraryImport("user32.dll", EntryPoint = "DestroyIcon")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool DestroyIcon(nint hIcon);
-
     [LibraryImport("user32.dll", EntryPoint = "GetIconInfo")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool GetIconInfo(nint hIcon, out IconInfo iconInfo);
-
-    [LibraryImport("user32.dll", EntryPoint = "GetDC")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint GetDC(nint windowHandle);
-
-    [LibraryImport("user32.dll", EntryPoint = "ReleaseDC")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial int ReleaseDC(nint windowHandle, nint deviceContext);
 
     [LibraryImport("gdi32.dll", EntryPoint = "GetObjectW")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -662,9 +644,4 @@ public sealed partial class HostShellIconCache : IDisposable
         void* bits,
         ref BitmapInfo bitmapInfo,
         uint usage);
-
-    [LibraryImport("gdi32.dll", EntryPoint = "DeleteObject")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool DeleteObject(nint gdiObject);
 }

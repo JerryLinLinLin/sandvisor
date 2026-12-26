@@ -11,6 +11,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 using MSTSCLib;
+using Sandvisor.App.Interop;
 using Sandvisor.App.Localization;
 using Sandvisor.App.Rail;
 using Sandvisor.App.Services;
@@ -2892,7 +2893,7 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
             virtualRight: 1920,
             virtualBottom: 1080,
             dpi: 96,
-            out SandboxBorderManager.Rect clamped,
+            out Win32Rect clamped,
             out bool showBadgeOversized,
             out _));
         Assert.Equal(0, clamped.Left);

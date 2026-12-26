@@ -92,14 +92,6 @@ internal static partial class WinRtNotificationInterop
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     public static partial int CoRevokeClassObject(uint dwRegister);
 
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    public static partial nint GetForegroundWindow();
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    public static partial uint GetWindowThreadProcessId(nint hWnd, out uint lpdwProcessId);
-
     public static unsafe string HStringToManagedString(nint hstring)
     {
         if (hstring == nint.Zero)

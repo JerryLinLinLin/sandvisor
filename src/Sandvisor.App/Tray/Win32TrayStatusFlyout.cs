@@ -3,10 +3,14 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
+using Sandvisor.App.Interop;
 using Sandvisor.App.Localization;
 using Sandvisor.App.Services;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
+using static Sandvisor.App.Interop.DwmAndShellNative;
+using static Sandvisor.App.Interop.Gdi32;
+using static Sandvisor.App.Interop.User32;
 
 namespace Sandvisor.App.Tray;
 
@@ -2680,75 +2684,6 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
     // ---------- Win32 Interop Structs & Declarations ----------
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct Win32Point
-    {
-        public int X;
-        public int Y;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Win32Size
-    {
-        public int Width;
-        public int Height;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Win32Rect
-    {
-        public int Left;
-        public int Top;
-        public int Right;
-        public int Bottom;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MonitorInfo
-    {
-        public uint Size;
-        public Win32Rect Monitor;
-        public Win32Rect WorkArea;
-        public uint Flags;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct TrackMouseEventStruct
-    {
-        public uint Size;
-        public uint Flags;
-        public nint HwndTrack;
-        public uint HoverTime;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private unsafe struct PaintStruct
-    {
-        public nint Hdc;
-        public int Erase;
-        public Win32Rect PaintRect;
-        public int Restore;
-        public int IncUpdate;
-        public fixed byte Reserved[32];
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private unsafe struct WndClassExW
-    {
-        public uint Size;
-        public uint Style;
-        public delegate* unmanaged[Stdcall]<nint, uint, nuint, nint, nint> WndProc;
-        public int ClassExtra;
-        public int WindowExtra;
-        public nint Instance;
-        public nint Icon;
-        public nint Cursor;
-        public nint Background;
-        public char* MenuName;
-        public char* ClassName;
-        public nint IconSmall;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
     private struct BitmapInfoHeader
     {
         public uint Size;
@@ -2771,143 +2706,9 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
         public uint Color0;
     }
 
-    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial ushort RegisterClassExW(in WndClassExW lpwcx);
-
-    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint CreateWindowExW(
-        uint dwExStyle,
-        string lpClassName,
-        string lpWindowName,
-        uint dwStyle,
-        int x,
-        int y,
-        int nWidth,
-        int nHeight,
-        nint hWndParent,
-        nint hMenu,
-        nint hInstance,
-        nint lpParam);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool DestroyWindow(nint hWnd);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint DefWindowProcW(nint hWnd, uint msg, nuint wParam, nint lParam);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint GetWindowLongPtrW(nint hWnd, int nIndex);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint SetWindowLongPtrW(nint hWnd, int nIndex, nint dwNewLong);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool ShowWindow(nint hWnd, int nCmdShow);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool SetForegroundWindow(nint hWnd);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool SetWindowPos(
-        nint hWnd,
-        nint hWndInsertAfter,
-        int x,
-        int y,
-        int cx,
-        int cy,
-        uint uFlags);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool InvalidateRect(nint hWnd, nint lpRect, [MarshalAs(UnmanagedType.Bool)] bool erase);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint BeginPaint(nint hWnd, out PaintStruct lpPaint);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool EndPaint(nint hWnd, in PaintStruct lpPaint);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint GetDC(nint hWnd);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial int ReleaseDC(nint hWnd, nint hDc);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial int FillRect(nint hDc, in Win32Rect lprc, nint hbr);
-
-    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial int DrawTextW(
-        nint hDc,
-        string lpchText,
-        int cchText,
-        ref Win32Rect lprc,
-        uint format);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool TrackMouseEvent(ref TrackMouseEventStruct lpEventTrack);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool GetCursorPos(out Win32Point lpPoint);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nuint SetTimer(nint hWnd, nuint nIDEvent, uint uElapse, nint lpTimerFunc);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool KillTimer(nint hWnd, nuint uIDEvent);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint LoadCursorW(nint hInstance, nint lpCursorName);
-
     [LibraryImport("user32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial nint SetCursor(nint hCursor);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint MonitorFromPoint(Win32Point pt, uint dwFlags);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool GetMonitorInfoW(nint hMonitor, ref MonitorInfo lpmi);
-
-    [LibraryImport("user32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial uint GetDpiForWindow(nint hwnd);
-
-    [LibraryImport("shcore.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial int GetDpiForMonitor(nint hmonitor, int dpiType, out uint dpiX, out uint dpiY);
 
     [LibraryImport("gdi32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -2941,60 +2742,4 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
         int x1,
         int y1,
         uint rop);
-
-    [LibraryImport("gdi32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint CreateSolidBrush(uint color);
-
-    [LibraryImport("gdi32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint SelectObject(nint hDc, nint h);
-
-    [LibraryImport("gdi32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool DeleteObject(nint ho);
-
-    [LibraryImport("gdi32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial int SetBkMode(nint hDc, int mode);
-
-    [LibraryImport("gdi32.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial uint SetTextColor(nint hDc, uint color);
-
-    [LibraryImport("gdi32.dll", StringMarshalling = StringMarshalling.Utf16)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint CreateFontW(
-        int cHeight,
-        int cWidth,
-        int cEscapement,
-        int cOrientation,
-        int cWeight,
-        uint bItalic,
-        uint bUnderline,
-        uint bStrikeOut,
-        uint iCharSet,
-        uint iOutPrecision,
-        uint iClipPrecision,
-        uint iQuality,
-        uint iPitchAndFamily,
-        string pszFaceName);
-
-    [LibraryImport("gdi32.dll", StringMarshalling = StringMarshalling.Utf16)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool GetTextExtentPoint32W(nint hDc, string lpString, int c, out Win32Size lpSize);
-
-    [LibraryImport("dwmapi.dll")]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static unsafe partial int DwmSetWindowAttribute(
-        nint hwnd,
-        int dwAttribute,
-        void* pvAttribute,
-        int cbAttribute);
-
-    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial nint GetModuleHandleW(string? lpModuleName);
 }

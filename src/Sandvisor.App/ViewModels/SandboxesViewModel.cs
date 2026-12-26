@@ -84,8 +84,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     private readonly Action _openNewSandboxWizard;
     private readonly Action<string> _openInInspector;
     private readonly Func<Task>? _requestAdminViewAsync;
-    private readonly SemaphoreSlim _saveLock = new(1, 1);
-    private readonly object _autoSaveSync = new();
+    private readonly CoalescedAutoSaver _autoSaver;
 
     private SandboxProfile? _lastLoadedProfile;
     private TemplateOptionItem? _confirmedTemplateOption;
@@ -99,13 +98,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     private bool _vpnAdaptersLoaded;
     private IReadOnlyList<string> _cachedPhysicalAdapters = [];
     private IReadOnlyList<HostVpnAdapterInfo> _cachedVpnAdapters = [];
-    private CancellationTokenSource? _debounceCts;
-    private Task _debounceTask = Task.CompletedTask;
-    private Task _saveLoopTask = Task.CompletedTask;
-    private bool _saveLoopRunning;
-    private bool _resaveRequested;
-    private string? _pendingApplyingMessage;
-    private bool _disposed;
+    private volatile bool _disposed;
     private TelemetrySummaryResponse? _lastStatusSummary;
     private readonly ProcessIconCache _iconCache = new();
     private readonly Dictionary<string, SandboxBusyAction> _busyBySandboxId = new(StringComparer.OrdinalIgnoreCase);
@@ -138,6 +131,20 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         _openNewSandboxWizard = openNewSandboxWizard;
         _openInInspector = openInInspector;
         _requestAdminViewAsync = requestAdminViewAsync;
+        _autoSaver = new CoalescedAutoSaver(
+            persistAsync: context => PersistSandboxSnapshotAsync(
+                string.IsNullOrWhiteSpace(context) ? Loc.Instance.SandboxesApplyingSettings : context),
+            onError: ex =>
+            {
+                AppDiagnostics.Error("Sandboxes", "Failed while saving sandbox profile changes.", ex);
+                RunOnUiThread(() =>
+                {
+                    IsApplyingSettings = false;
+                    ApplyingSettingsText = string.Empty;
+                    ShowToast(Loc.Instance.DialogErrorTitle, ex.Message, ToastSeverity.Error);
+                });
+            },
+            getDebounceDelayMs: () => AutoSaveDebounceDelayMs);
 
         NetworkEditor = new NetworkConfigEditorViewModel(
             includeBasicModes: true,
@@ -1184,58 +1191,18 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(SnapshotNamePlaceholder));
     }
 
-    public async Task WaitForPendingSaveAsync()
-    {
-        while (true)
-        {
-            Task debounceTask;
-            Task saveTask;
-            lock (_autoSaveSync)
-            {
-                debounceTask = _debounceTask;
-                saveTask = _saveLoopTask;
-                if (debounceTask.IsCompleted
-                    && saveTask.IsCompleted
-                    && !_saveLoopRunning
-                    && !_resaveRequested
-                    && _debounceCts is null)
-                {
-                    return;
-                }
-            }
-
-            await debounceTask;
-            await saveTask;
-        }
-    }
-
-    private int _activeSaveLockUsers;
+    public Task WaitForPendingSaveAsync() => _autoSaver.WaitForPendingSaveAsync();
 
     public void Dispose()
     {
-        bool disposeLockNow;
-        lock (_autoSaveSync)
+        if (_disposed)
         {
-            if (_disposed)
-            {
-                return;
-            }
-
-            _disposed = true;
-            _debounceCts?.Cancel();
-            _debounceCts?.Dispose();
-            _debounceCts = null;
-            _resaveRequested = false;
-            disposeLockNow = _activeSaveLockUsers == 0;
+            return;
         }
 
+        _disposed = true;
+        _autoSaver.Dispose();
         NetworkEditor.ConfigurationChanged -= OnNetworkEditorConfigurationChanged;
-
-        if (disposeLockNow)
-        {
-            _saveLock.Dispose();
-        }
-
         _iconCache.Dispose();
     }
 
@@ -2428,16 +2395,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         }
     }
 
-    private bool HasPendingAutoSave
-    {
-        get
-        {
-            lock (_autoSaveSync)
-            {
-                return _debounceCts is not null || _saveLoopRunning || _resaveRequested;
-            }
-        }
-    }
+    private bool HasPendingAutoSave => _autoSaver.HasPending;
 
     private bool CanAutoSaveSelected => SelectedSandboxItem is { IsBusy: false, IsOutdated: false } item
         && (item.IsPersistentProfile || item.IsRunning);
@@ -2453,140 +2411,10 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             return;
         }
 
-        lock (_autoSaveSync)
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            _pendingApplyingMessage = applyingMessage;
-
-            if (debounce && AutoSaveDebounceDelayMs > 0)
-            {
-                _debounceCts?.Cancel();
-                _debounceCts?.Dispose();
-                var cts = new CancellationTokenSource();
-                _debounceCts = cts;
-                _debounceTask = RunDebounceAsync(cts);
-                return;
-            }
-
-            if (_debounceCts is not null)
-            {
-                _debounceCts.Cancel();
-                _debounceCts.Dispose();
-                _debounceCts = null;
-            }
-
-            EnqueueSaveLoopLocked();
-        }
+        _autoSaver.Trigger(debounce, applyingMessage);
     }
 
-    private void CancelPendingDebounce()
-    {
-        lock (_autoSaveSync)
-        {
-            if (_debounceCts is not null)
-            {
-                _debounceCts.Cancel();
-                _debounceCts.Dispose();
-                _debounceCts = null;
-            }
-        }
-    }
-
-    private void EnqueueSaveLoopLocked()
-    {
-        _resaveRequested = true;
-        if (!_saveLoopRunning)
-        {
-            _saveLoopRunning = true;
-            _activeSaveLockUsers++;
-            _saveLoopTask = RunCoalescedSaveLoopAsync();
-        }
-    }
-
-    private async Task RunDebounceAsync(CancellationTokenSource cts)
-    {
-        try
-        {
-            await Task.Delay(AutoSaveDebounceDelayMs, cts.Token);
-        }
-        catch (OperationCanceledException)
-        {
-            return;
-        }
-
-        lock (_autoSaveSync)
-        {
-            if (!ReferenceEquals(_debounceCts, cts) || _disposed)
-            {
-                return;
-            }
-
-            _debounceCts = null;
-            cts.Dispose();
-            EnqueueSaveLoopLocked();
-        }
-    }
-
-    private async Task RunCoalescedSaveLoopAsync()
-    {
-        await _saveLock.WaitAsync();
-        try
-        {
-            while (true)
-            {
-                string applyingMessage;
-                lock (_autoSaveSync)
-                {
-                    if (!_resaveRequested || _disposed)
-                    {
-                        _saveLoopRunning = false;
-                        return;
-                    }
-
-                    _resaveRequested = false;
-                    applyingMessage = string.IsNullOrWhiteSpace(_pendingApplyingMessage)
-                        ? Loc.Instance.SandboxesApplyingSettings
-                        : _pendingApplyingMessage;
-                }
-
-                await PersistSandboxSnapshotAsync(applyingMessage);
-            }
-        }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
-        {
-            AppDiagnostics.Error("Sandboxes", "Failed while saving sandbox profile changes.", ex);
-            lock (_autoSaveSync)
-            {
-                _saveLoopRunning = false;
-            }
-
-            RunOnUiThread(() =>
-            {
-                IsApplyingSettings = false;
-                ApplyingSettingsText = string.Empty;
-                ShowToast(Loc.Instance.DialogErrorTitle, ex.Message, ToastSeverity.Error);
-            });
-        }
-        finally
-        {
-            _saveLock.Release();
-            bool shouldDisposeLock;
-            lock (_autoSaveSync)
-            {
-                _activeSaveLockUsers--;
-                shouldDisposeLock = _disposed && _activeSaveLockUsers == 0;
-            }
-
-            if (shouldDisposeLock)
-            {
-                _saveLock.Dispose();
-            }
-        }
-    }
+    private void CancelPendingDebounce() => _autoSaver.CancelPendingDebounce();
 
     public async Task<bool> RenameSelectedSandboxAsync(string newName)
     {
@@ -2606,29 +2434,9 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             return true;
         }
 
-        lock (_autoSaveSync)
-        {
-            if (_disposed)
-            {
-                return false;
-            }
-
-            _activeSaveLockUsers++;
-        }
-
         string targetSandboxId = selected.Id;
-        bool renamed = false;
-        await _saveLock.WaitAsync();
-        try
+        bool renamed = await _autoSaver.ExecuteSerializedAsync(async () =>
         {
-            lock (_autoSaveSync)
-            {
-                if (_disposed)
-                {
-                    return false;
-                }
-            }
-
             SandboxListItemViewModel? current = FindListItem(targetSandboxId);
             if (current is null || current.IsBusy || current.IsOutdated)
             {
@@ -2677,36 +2485,12 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                     Loc.FormatApp("Common.RenamedStatus", savedProfile.Name));
             });
 
-            renamed = true;
-        }
-        finally
+            return true;
+        }, disposedResult: false);
+
+        if (renamed && !_disposed)
         {
-            _saveLock.Release();
-            bool shouldDisposeLock;
-            lock (_autoSaveSync)
-            {
-                _activeSaveLockUsers--;
-                shouldDisposeLock = _disposed && _activeSaveLockUsers == 0;
-            }
-
-            if (shouldDisposeLock)
-            {
-                _saveLock.Dispose();
-            }
-        }
-
-        if (renamed)
-        {
-            bool isDisposed;
-            lock (_autoSaveSync)
-            {
-                isDisposed = _disposed;
-            }
-
-            if (!isDisposed)
-            {
-                await _refreshStateAsync();
-            }
+            await _refreshStateAsync();
         }
 
         return renamed;
@@ -2770,13 +2554,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 HandleAutoSaveFeedback(response, savedProfile.Name);
             });
 
-            bool morePending;
-            lock (_autoSaveSync)
-            {
-                morePending = _resaveRequested || _debounceCts is not null || _disposed;
-            }
-
-            if (!morePending)
+            if (!_autoSaver.HasQueuedWork && !_disposed)
             {
                 await _refreshStateAsync();
             }

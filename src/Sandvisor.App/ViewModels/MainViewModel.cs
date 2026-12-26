@@ -50,8 +50,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private string? _homeLaunchCardOwnerOperationId;
     private int _activeLaunchCount;
     private bool _allowHomeCopyProgressUpdates;
-    private readonly object _activationBatchSync = new();
-    private PendingActivationBatch? _pendingActivationBatch;
+    private readonly ActivationPathBatcher<(ActivationBatchKind Kind, LifecycleMode? Lifecycle, FileDeliveryMode? Delivery)> _activationBatcher;
     private bool _homeDefaultsInitialized;
     private bool _isApplyingHomeSettingsFromState;
     private SandvisorGlobalSettings? _lastAppliedHomeSettings;
@@ -91,6 +90,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _railController = railController ?? new OutOfProcessRailController();
         _nativeNotifications = nativeNotifications;
         _contextMenuService = contextMenuService ?? new ModernContextMenuService();
+        _activationBatcher = new ActivationPathBatcher<(ActivationBatchKind Kind, LifecycleMode? Lifecycle, FileDeliveryMode? Delivery)>(
+            getDelayMs: () => ActivationBatchDelayMs,
+            executeBatchAsync: (key, paths) => ExecuteActivationBatchCoreAsync(
+                key.Kind,
+                paths is List<string> list ? list : [.. paths],
+                key.Lifecycle,
+                key.Delivery,
+                CancellationToken.None),
+            shouldAbort: () => _disposed);
 
         HomeClipboardOptions =
         [
@@ -2407,17 +2415,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        lock (_activationBatchSync)
-        {
-            _disposed = true;
-            if (_pendingActivationBatch is { Sealed: false } pending)
-            {
-                pending.Sealed = true;
-                pending.DelayCts.Cancel();
-                pending.Completion.TrySetCanceled();
-                _pendingActivationBatch = null;
-            }
-        }
+        _disposed = true;
+        _activationBatcher.Dispose();
 
         _backend.ConnectionStateChanged -= OnBackendConnectionStateChanged;
         _railController.WindowCountChanged -= OnRailWindowCountChanged;
@@ -3274,7 +3273,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
         string targetDisplayLabel = FormatLaunchTargetDisplayLabel(normalizedPaths);
         string launchToastTag = $"launch-{Interlocked.Increment(ref _launchNotificationCounter)}";
-        using var launchProgressToast = new NativeLaunchProgressSession(
+        using var launchProgressToast = new LaunchProgressToastSession(
             _nativeNotifications,
             launchToastTag,
             LaunchToastGroup,
@@ -3772,125 +3771,53 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         return false;
     }
 
-    private async Task MonitorLaunchPhaseAsync(
+    private Task MonitorLaunchPhaseAsync(
         string operationId,
         bool hasFilesToCopy,
         bool isVpnNetwork,
         bool ownsHomeLaunchCard,
-        NativeLaunchProgressSession launchProgressToast,
+        LaunchProgressToastSession launchProgressToast,
         CancellationToken cancellationToken)
     {
-        long lastSampleTimestamp = 0;
-        long lastSampleBytes = 0;
-        bool hasCopySample = false;
-        bool hadActiveCopyProgress = false;
-        double? lastSpeedBps = null;
-
-        try
-        {
-            while (!cancellationToken.IsCancellationRequested)
+        return LaunchProgressMonitor.MonitorAsync(
+            _backend,
+            operationId,
+            trackCopyProgress: hasFilesToCopy,
+            pollInterval: TimeSpan.FromMilliseconds(250),
+            onCopyProgress: sample =>
             {
-                await Task.Delay(250, cancellationToken);
-                IpcResponse status = await _backend.SendAsync(
-                    new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
-                    cancellationToken);
-
-                if (!status.Success)
+                if (ownsHomeLaunchCard)
                 {
-                    continue;
-                }
-
-                CopyProgressInfo? matchedCopy = null;
-                if (hasFilesToCopy && status.ActiveCopyOperations is { Count: > 0 } ops)
-                {
-                    for (int i = 0; i < ops.Count; i++)
+                    AdvanceHomeLaunchToCopying();
+                    RunOnUiThread(() =>
                     {
-                        if (string.Equals(ops[i].OperationId, operationId, StringComparison.OrdinalIgnoreCase)
-                            && !ops[i].IsCompleted
-                            && !ops[i].IsCanceled)
+                        if (!IsHomeLaunching
+                            || !_allowHomeCopyProgressUpdates
+                            || cancellationToken.IsCancellationRequested)
                         {
-                            matchedCopy = ops[i];
-                            break;
+                            return;
                         }
-                    }
+
+                        IsHomeCopyProgressActive = true;
+                        IsHomeCopyIndeterminate = sample.IsIndeterminate;
+                        HomeCopyProgressPercent = sample.Percent;
+                        HomeCopyProgressSummaryText = sample.StatusSummary;
+                        HomeCopyProgressCompactSummaryText = sample.CompactSummary;
+                    });
                 }
 
-                if (matchedCopy is not null)
+                launchProgressToast.UpdateCopyProgress(sample.Percent, sample.StatusSummary, sample.IsIndeterminate);
+            },
+            onCopyCleared: () =>
+            {
+                if (ownsHomeLaunchCard)
                 {
-                    if (ownsHomeLaunchCard)
-                    {
-                        AdvanceHomeLaunchToCopying();
-                    }
-
-                    long now = Stopwatch.GetTimestamp();
-                    if (!hasCopySample)
-                    {
-                        hasCopySample = true;
-                        lastSampleTimestamp = now;
-                        lastSampleBytes = matchedCopy.BytesCopied;
-                        lastSpeedBps = null;
-                    }
-                    else
-                    {
-                        double elapsedSeconds = Stopwatch.GetElapsedTime(lastSampleTimestamp, now).TotalSeconds;
-                        if (elapsedSeconds >= 0.4 && matchedCopy.BytesCopied > lastSampleBytes)
-                        {
-                            lastSpeedBps = (matchedCopy.BytesCopied - lastSampleBytes) / elapsedSeconds;
-                            lastSampleTimestamp = now;
-                            lastSampleBytes = matchedCopy.BytesCopied;
-                        }
-                        else if (elapsedSeconds >= 2.0 && matchedCopy.BytesCopied <= lastSampleBytes)
-                        {
-                            lastSpeedBps = null;
-                        }
-                    }
-
-                    bool indeterminate = CopyProgressFormatter.IsIndeterminate(matchedCopy);
-                    double percent = CopyProgressFormatter.ComputePercent(matchedCopy);
-                    string summary = CopyProgressFormatter.FormatStatusSummary(matchedCopy, lastSpeedBps);
-                    string compactSummary = CopyProgressFormatter.FormatCompactSummary(matchedCopy);
-
-                    hadActiveCopyProgress = true;
-                    if (ownsHomeLaunchCard)
-                    {
-                        RunOnUiThread(() =>
-                        {
-                            if (!IsHomeLaunching
-                                || !_allowHomeCopyProgressUpdates
-                                || cancellationToken.IsCancellationRequested)
-                            {
-                                return;
-                            }
-
-                            IsHomeCopyProgressActive = true;
-                            IsHomeCopyIndeterminate = indeterminate;
-                            HomeCopyProgressPercent = percent;
-                            HomeCopyProgressSummaryText = summary;
-                            HomeCopyProgressCompactSummaryText = compactSummary;
-                        });
-                    }
-
-                    launchProgressToast.UpdateCopyProgress(percent, summary, indeterminate);
-                    continue;
+                    ClearHomeCopyProgress(clearCancellable: false, closeCopyPhase: false);
                 }
-
-                if (hadActiveCopyProgress)
-                {
-                    hadActiveCopyProgress = false;
-                    hasCopySample = false;
-                    lastSpeedBps = null;
-                    if (ownsHomeLaunchCard)
-                    {
-                        ClearHomeCopyProgress(clearCancellable: false, closeCopyPhase: false);
-                    }
-                }
-
-                if (string.IsNullOrWhiteSpace(status.ActiveLaunchPhase))
-                {
-                    continue;
-                }
-
-                if (hasFilesToCopy && string.Equals(status.ActiveLaunchPhase, "Copying", StringComparison.OrdinalIgnoreCase))
+            },
+            onLaunchPhase: phase =>
+            {
+                if (hasFilesToCopy && string.Equals(phase, "Copying", StringComparison.OrdinalIgnoreCase))
                 {
                     if (ownsHomeLaunchCard)
                     {
@@ -3900,7 +3827,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                     launchProgressToast.AdvanceToCopying();
                 }
                 else if ((isVpnNetwork || Volatile.Read(ref _activeLaunchCount) <= 1)
-                    && string.Equals(status.ActiveLaunchPhase, "ConfiguringVpn", StringComparison.OrdinalIgnoreCase))
+                    && string.Equals(phase, "ConfiguringVpn", StringComparison.OrdinalIgnoreCase))
                 {
                     if (ownsHomeLaunchCard)
                     {
@@ -3909,15 +3836,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
                     launchProgressToast.AdvanceToConfiguringVpn();
                 }
-            }
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException)
-        {
-            AppDiagnostics.Debug("Launch", $"Launch phase monitor stopped: {ex.Message}");
-        }
+            },
+            logCategory: "Launch",
+            cancellationToken: cancellationToken);
     }
 
     private void CompleteHomeLaunchSteps()
@@ -4019,7 +3940,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         DeviceRedirectionSettings redirection,
         DateTimeOffset launchStartedUtc,
         CancellationToken cancellationToken,
-        NativeLaunchProgressSession? progressSession = null)
+        LaunchProgressToastSession? progressSession = null)
     {
         if (launched.LocalRdpTunnelPort <= 0)
         {
@@ -4288,7 +4209,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HasHostInstallWarning));
     }
 
-    private async Task EnqueueBatchedActivationAsync(
+    private Task EnqueueBatchedActivationAsync(
         ActivationBatchKind kind,
         List<string> rawPaths,
         CancellationToken cancellationToken,
@@ -4297,148 +4218,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         if (rawPaths.Count == 0)
         {
-            return;
+            return Task.CompletedTask;
         }
 
         if (ActivationBatchDelayMs <= 0)
         {
-            await ExecuteActivationBatchCoreAsync(kind, rawPaths, chooseLifecycle, chooseDelivery, cancellationToken);
-            return;
+            return ExecuteActivationBatchCoreAsync(kind, rawPaths, chooseLifecycle, chooseDelivery, cancellationToken);
         }
 
-        PendingActivationBatch batch;
-        CancellationTokenSource delayCts;
-        CancellationToken delayToken;
-        PendingActivationBatch? previousToFlush = null;
-
-        lock (_activationBatchSync)
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            if (_pendingActivationBatch is { Sealed: false } existing)
-            {
-                if (existing.Kind == kind
-                    && existing.ChooseLifecycle == chooseLifecycle
-                    && existing.ChooseDelivery == chooseDelivery)
-                {
-                    batch = existing;
-                    CancellationTokenSource oldCts = batch.DelayCts;
-                    delayCts = new CancellationTokenSource();
-                    delayToken = delayCts.Token;
-                    batch.DelayCts = delayCts;
-                    oldCts.Cancel();
-                }
-                else
-                {
-                    existing.Sealed = true;
-                    existing.DelayCts.Cancel();
-                    previousToFlush = existing;
-
-                    delayCts = new CancellationTokenSource();
-                    delayToken = delayCts.Token;
-                    batch = new PendingActivationBatch
-                    {
-                        Kind = kind,
-                        ChooseLifecycle = chooseLifecycle,
-                        ChooseDelivery = chooseDelivery,
-                        DelayCts = delayCts,
-                    };
-                    _pendingActivationBatch = batch;
-                }
-            }
-            else
-            {
-                delayCts = new CancellationTokenSource();
-                delayToken = delayCts.Token;
-                batch = new PendingActivationBatch
-                {
-                    Kind = kind,
-                    ChooseLifecycle = chooseLifecycle,
-                    ChooseDelivery = chooseDelivery,
-                    DelayCts = delayCts,
-                };
-                _pendingActivationBatch = batch;
-            }
-
-            for (int i = 0; i < rawPaths.Count; i++)
-            {
-                string candidate = rawPaths[i];
-                if (!string.IsNullOrWhiteSpace(candidate) && batch.SeenPaths.Add(candidate))
-                {
-                    batch.Paths.Add(candidate);
-                }
-            }
-        }
-
-        if (previousToFlush is not null)
-        {
-            _ = ExecuteSealedBatchAsync(previousToFlush);
-        }
-
-        _ = FlushActivationBatchAfterDelayAsync(batch, delayCts, ActivationBatchDelayMs, delayToken);
-        await batch.Completion.Task.WaitAsync(cancellationToken);
-    }
-
-    private async Task FlushActivationBatchAfterDelayAsync(
-        PendingActivationBatch batch,
-        CancellationTokenSource delayCts,
-        int delayMs,
-        CancellationToken delayToken)
-    {
-        bool shouldExecute = false;
-        try
-        {
-            await Task.Delay(delayMs, delayToken);
-            lock (_activationBatchSync)
-            {
-                if (!_disposed && !batch.Sealed && ReferenceEquals(batch.DelayCts, delayCts))
-                {
-                    batch.Sealed = true;
-                    if (ReferenceEquals(_pendingActivationBatch, batch))
-                    {
-                        _pendingActivationBatch = null;
-                    }
-
-                    shouldExecute = true;
-                }
-            }
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        finally
-        {
-            lock (_activationBatchSync)
-            {
-                delayCts.Dispose();
-            }
-        }
-
-        if (shouldExecute)
-        {
-            await ExecuteSealedBatchAsync(batch);
-        }
-    }
-
-    private async Task ExecuteSealedBatchAsync(PendingActivationBatch batch)
-    {
-        try
-        {
-            await ExecuteActivationBatchCoreAsync(
-                batch.Kind,
-                batch.Paths,
-                batch.ChooseLifecycle,
-                batch.ChooseDelivery,
-                CancellationToken.None);
-            batch.Completion.TrySetResult();
-        }
-        catch (Exception ex)
-        {
-            batch.Completion.TrySetException(ex);
-        }
+        return _activationBatcher.EnqueueAsync((kind, chooseLifecycle, chooseDelivery), rawPaths, cancellationToken);
     }
 
     private async Task ExecuteActivationBatchCoreAsync(
@@ -5917,331 +5705,5 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         RunMapReadOnly,
         RunCopyEphemeral,
         Choose,
-    }
-
-    private sealed class PendingActivationBatch
-    {
-        public required ActivationBatchKind Kind { get; init; }
-
-        public LifecycleMode? ChooseLifecycle { get; init; }
-
-        public FileDeliveryMode? ChooseDelivery { get; init; }
-
-        public List<string> Paths { get; } = [];
-
-        public HashSet<string> SeenPaths { get; } = new(StringComparer.OrdinalIgnoreCase);
-
-        public required CancellationTokenSource DelayCts { get; set; }
-
-        public TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        public bool Sealed { get; set; }
-    }
-
-    private sealed class NativeLaunchProgressSession : IDisposable
-    {
-        private readonly INativeNotificationService? _notifications;
-        private readonly string _tag;
-        private readonly string _group;
-        private readonly string _targetLabel;
-        private readonly bool _hasFilesToCopy;
-        private readonly bool _isTargetAlreadyRunning;
-        private readonly string? _cancelOperationId;
-        private readonly Lock _sync = new();
-
-        private int _totalSteps;
-        private int _highestStepIndex;
-        private uint _sequenceNumber;
-        private string? _currentStepKey;
-        private bool _hasShownInitialToast;
-        private bool _isFinalized;
-
-        public NativeLaunchProgressSession(
-            INativeNotificationService? notifications,
-            string tag,
-            string group,
-            string targetLabel,
-            bool hasFilesToCopy,
-            bool isVpnNetwork,
-            bool isTargetAlreadyRunning,
-            string? cancelOperationId = null)
-        {
-            _notifications = notifications;
-            _tag = tag;
-            _group = group;
-            _targetLabel = targetLabel;
-            _hasFilesToCopy = hasFilesToCopy;
-            _isTargetAlreadyRunning = isTargetAlreadyRunning;
-            _cancelOperationId = cancelOperationId;
-            _totalSteps = isTargetAlreadyRunning && hasFilesToCopy
-                ? 2
-                : 2 + (hasFilesToCopy ? 1 : 0) + (isVpnNetwork ? 1 : 0);
-        }
-
-        public bool HasShownProgressToast
-        {
-            get
-            {
-                lock (_sync)
-                {
-                    return _hasShownInitialToast;
-                }
-            }
-        }
-
-        public void Start()
-        {
-            if (_isTargetAlreadyRunning && _hasFilesToCopy)
-            {
-                AdvanceToStep("Home.LaunchStepCopying", stepIndex: 1, reserveFinalStep: true);
-            }
-            else
-            {
-                AdvanceToStep("Home.LaunchStepPreparing", stepIndex: 1, reserveFinalStep: true);
-            }
-        }
-
-        public void AdvanceToCopying()
-        {
-            int stepIndex = _isTargetAlreadyRunning ? 1 : 2;
-            AdvanceToStep("Home.LaunchStepCopying", stepIndex, reserveFinalStep: true);
-        }
-
-        public void UpdateCopyProgress(double percent, string statusSummary, bool isIndeterminate)
-        {
-            lock (_sync)
-            {
-                if (_notifications is null || _isFinalized)
-                {
-                    return;
-                }
-
-                double progressFraction = isIndeterminate ? 0.0 : Math.Clamp(0.20 + (percent / 100.0 * 0.65), 0.20, 0.85);
-                string valueString = isIndeterminate ? string.Empty : $"{(int)Math.Round(percent)}%";
-
-                if (!_hasShownInitialToast)
-                {
-                    if (_notifications.IsMainWindowFocused)
-                    {
-                        return;
-                    }
-
-                    _hasShownInitialToast = true;
-                    _sequenceNumber = 1;
-                    _notifications.ShowProgress(
-                        _tag,
-                        _group,
-                        Loc.Instance.NotifyStartingTitle,
-                        _targetLabel,
-                        statusSummary,
-                        progressFraction,
-                        valueString,
-                        isIndeterminate: isIndeterminate,
-                        cancelActionLabel: !string.IsNullOrWhiteSpace(_cancelOperationId) ? Loc.Instance.CommonCancel : null,
-                        cancelOperationId: _cancelOperationId);
-                }
-                else
-                {
-                    _sequenceNumber++;
-                    _notifications.UpdateProgress(
-                        _tag,
-                        _group,
-                        _sequenceNumber,
-                        statusSummary,
-                        progressFraction,
-                        valueString,
-                        isIndeterminate: isIndeterminate);
-                }
-            }
-        }
-
-        public void AdvanceToConfiguringVpn()
-        {
-            int stepIndex = 2 + (_hasFilesToCopy ? 1 : 0);
-            AdvanceToStep("Home.LaunchStepVpn", stepIndex, reserveFinalStep: true);
-        }
-
-        public void AdvanceToLaunching()
-        {
-            lock (_sync)
-            {
-                AdvanceToStepLocked("Home.LaunchStepLaunching", _totalSteps, reserveFinalStep: false);
-            }
-        }
-
-        public void Complete(string sandboxIdToOpen, string? warningMessage)
-        {
-            lock (_sync)
-            {
-                if (_notifications is null || _isFinalized)
-                {
-                    return;
-                }
-
-                _isFinalized = true;
-                if (!string.IsNullOrWhiteSpace(warningMessage))
-                {
-                    _notifications.Show(
-                        Loc.Instance.NotifyStartedTitle,
-                        $"{_targetLabel} — {warningMessage}",
-                        NativeNotificationSeverity.Warning,
-                        sandboxIdToOpen: sandboxIdToOpen,
-                        tag: _tag,
-                        group: _group);
-                }
-                else
-                {
-                    _notifications.Show(
-                        Loc.Instance.NotifyStartedTitle,
-                        _targetLabel,
-                        NativeNotificationSeverity.Info,
-                        sandboxIdToOpen: sandboxIdToOpen,
-                        tag: _tag,
-                        group: _group);
-                }
-            }
-        }
-
-        public void Fail(string errorMessage)
-        {
-            lock (_sync)
-            {
-                if (_notifications is null || _isFinalized)
-                {
-                    return;
-                }
-
-                _isFinalized = true;
-                _notifications.Show(
-                    Loc.Instance.NotifyFailedTitle,
-                    errorMessage,
-                    NativeNotificationSeverity.Error,
-                    tag: _tag,
-                    group: _group);
-            }
-        }
-
-        public void Cancel()
-        {
-            lock (_sync)
-            {
-                if (_notifications is null || _isFinalized)
-                {
-                    return;
-                }
-
-                _isFinalized = true;
-                if (_hasShownInitialToast)
-                {
-                    _notifications.Remove(_tag, _group);
-                }
-            }
-        }
-
-        public void Dispose()
-        {
-            Cancel();
-        }
-
-        private void AdvanceToStep(string stepKey, int stepIndex, bool reserveFinalStep)
-        {
-            lock (_sync)
-            {
-                AdvanceToStepLocked(stepKey, stepIndex, reserveFinalStep);
-            }
-        }
-
-        private void AdvanceToStepLocked(string stepKey, int stepIndex, bool reserveFinalStep)
-        {
-            if (_notifications is null || _isFinalized)
-            {
-                return;
-            }
-
-            if (string.Equals(_currentStepKey, stepKey, StringComparison.Ordinal))
-            {
-                return;
-            }
-
-            if (reserveFinalStep && stepIndex <= _highestStepIndex)
-            {
-                return;
-            }
-
-            int minimumTotal = reserveFinalStep ? stepIndex + 1 : stepIndex;
-            if (_totalSteps < minimumTotal)
-            {
-                _totalSteps = minimumTotal;
-            }
-
-            if (stepIndex > _highestStepIndex)
-            {
-                _highestStepIndex = stepIndex;
-            }
-
-            _currentStepKey = stepKey;
-
-            double progressValue = ComputeProgressFraction(stepIndex, _totalSteps);
-            string valueString = $"{stepIndex}/{_totalSteps}";
-            string statusText = Loc.GetApp(stepKey);
-
-            if (!_hasShownInitialToast)
-            {
-                if (_notifications.IsMainWindowFocused)
-                {
-                    return;
-                }
-
-                _hasShownInitialToast = true;
-                _sequenceNumber = 1;
-                _notifications.ShowProgress(
-                    _tag,
-                    _group,
-                    Loc.Instance.NotifyStartingTitle,
-                    _targetLabel,
-                    statusText,
-                    progressValue,
-                    valueString,
-                    cancelActionLabel: !string.IsNullOrWhiteSpace(_cancelOperationId) ? Loc.Instance.CommonCancel : null,
-                    cancelOperationId: _cancelOperationId);
-            }
-            else
-            {
-                _sequenceNumber++;
-                _notifications.UpdateProgress(
-                    _tag,
-                    _group,
-                    _sequenceNumber,
-                    statusText,
-                    progressValue,
-                    valueString);
-            }
-        }
-
-        private static double ComputeProgressFraction(int stepIndex, int totalSteps)
-        {
-            if (totalSteps <= 1)
-            {
-                return 0.85;
-            }
-
-            if (stepIndex >= totalSteps)
-            {
-                return 0.85;
-            }
-
-            return totalSteps switch
-            {
-                2 => 0.30,
-                3 => stepIndex == 1 ? 0.20 : 0.55,
-                4 => stepIndex switch
-                {
-                    1 => 0.15,
-                    2 => 0.40,
-                    _ => 0.65,
-                },
-                _ => Math.Clamp((double)stepIndex / (totalSteps + 0.5), 0.15, 0.85),
-            };
-        }
     }
 }
