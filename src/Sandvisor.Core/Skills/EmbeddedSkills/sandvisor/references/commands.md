@@ -68,7 +68,7 @@ All commands use `sandvisor` and support global flags anywhere before `--`:
   - Config flags: `--cpu <n>`, `--memory-mb <mb>`, `--overcommit`/`--no-overcommit`, `--cold-discard`/`--no-cold-discard`, `--gpu disabled|default|specific`, `--gpu-device <path>`, `--network ...`, `--vpn-adapter ...`, `--bridge-adapter ...`, `--clipboard ...`, `--audio`/`--no-audio`, `--mic`/`--no-mic`, `--printers`/`--no-printers`, `--com-ports`/`--no-com-ports`, `--monitoring`/`--no-monitoring`, `--api-hook`/`--no-api-hook`, `--border-color <#RRGGBB>`, `--pin`/`--no-pin`, `--add-share <ro|rw|copy>:<host-path>` (repeatable), `--confirm-drive-root-rw`
 - `sandvisor sandbox update <id-or-name> [config flags + --remove-share <id-or-path>]` `[Owner or Admin]`
   - Live-only subset applies to running ephemeral (`eph-*`) sandboxes; non-live changes exit `6`.
-- `sandvisor sandbox delete <id-or-name> [--yes]` `[Owner or Admin]`
+- `sandvisor sandbox delete <id-or-name> [--keep-telemetry] [--yes]` `[Owner or Admin]`
 - `sandvisor sandbox start <id-or-name> [--no-attach] [--network ...] [--vpn-adapter ...] [--bridge-adapter ...] [--api-hook|--no-api-hook]` `[Owner or Admin]`
 - `sandvisor sandbox launch [--template <id-or-name>] [--network ...] [--monitoring|--no-monitoring] [--api-hook|--no-api-hook] [--no-attach] [path...]` `[Owner or Admin]`
 - `sandvisor sandbox stop <id-or-name>` *(alias: `stop`)* `[Owner or Admin]`
@@ -107,6 +107,7 @@ All commands use `sandvisor` and support global flags anywhere before `--`:
 
 ## Behavior Telemetry & Forensics (`telemetry`)
 
+- `sandvisor telemetry list [--archived-only] [--running-only]` `[Standard User]`
 - `sandvisor telemetry summary <sandbox-id-or-name> [--include-graph] [--include-icons]` `[Owner or Admin]`
 - `sandvisor telemetry query <sandbox-id-or-name> --tab processes|artifacts|files|registry|network|api [--page N] [--page-size N] [--search text] [--filter field:op:value] [--logic and|or] [--sort col] [--desc] [--include-icons]` `[Owner or Admin]`
 - `sandvisor telemetry api <sandbox-id-or-name> [--category <cat>] [--flagged] [--pid N] [--search text] [--page N] [--page-size N]` `[Owner or Admin]`
@@ -115,6 +116,9 @@ All commands use `sandvisor` and support global flags anywhere before `--`:
 - `sandvisor telemetry scan <sandbox-id-or-name>` `[Owner or Admin]`
 - `sandvisor telemetry extract <sandbox-id-or-name> [--path <guest-path>...] [-o|--output <zip-path>]` `[Owner or Admin]`
 - `sandvisor telemetry dump-memory <sandbox-id-or-name> --pid <guest-pid> [-o|--output <dmp-path>]` `[Owner or Admin]`
+- `sandvisor telemetry export <sandbox-id-or-name>... [--format html|json|zip] [-o|--output <path>]` `[Owner or Admin]`
+- `sandvisor telemetry rename <sandbox-id-or-name> --name <new-name>` *(archived history only)* `[Owner or Admin]`
+- `sandvisor telemetry delete <sandbox-id-or-name>... [--yes]` `[Owner or Admin]`
 
 ## Software Templates (`template`) & Base Images (`image`)
 

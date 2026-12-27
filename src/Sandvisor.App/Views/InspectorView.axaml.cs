@@ -31,6 +31,7 @@ public sealed partial class InspectorView : UserControl
         RegistryTableHost.SizeChanged += (_, e) => AutoFitTable(InspectorTab.Registry, e.NewSize.Width);
         NetworkTableHost.SizeChanged += (_, e) => AutoFitTable(InspectorTab.Network, e.NewSize.Width);
         ApiTableHost.SizeChanged += (_, e) => AutoFitTable(InspectorTab.Api, e.NewSize.Width);
+        SizeChanged += (_, e) => UpdateCompactTopBar(e.NewSize.Width);
 
         AddHandler(PointerPressedEvent, OnInspectorPointerPressed, RoutingStrategies.Tunnel);
         AddHandler(InspectorColumnHeader.FilterClickEvent, OnColumnHeaderFilterClick);
@@ -59,6 +60,7 @@ public sealed partial class InspectorView : UserControl
         {
             _wiredViewModel.CopyTextToClipboardAsync = null;
             _wiredViewModel.ScrollToTableRowRequested -= OnScrollToTableRowRequested;
+            _wiredViewModel.DetailInlineRenameStarted -= OnDetailInlineRenameStarted;
             _wiredViewModel = null;
         }
 
@@ -67,6 +69,7 @@ public sealed partial class InspectorView : UserControl
             _wiredViewModel = vm;
             vm.CopyTextToClipboardAsync = CopyTextAsync;
             vm.ScrollToTableRowRequested += OnScrollToTableRowRequested;
+            vm.DetailInlineRenameStarted += OnDetailInlineRenameStarted;
             vm.UpdateGraphZoom(BehaviorGraphControl.ZoomScale);
 
             AutoFitTable(InspectorTab.ProcessTree, ProcessTableHost.Bounds.Width);
@@ -75,6 +78,15 @@ public sealed partial class InspectorView : UserControl
             AutoFitTable(InspectorTab.Registry, RegistryTableHost.Bounds.Width);
             AutoFitTable(InspectorTab.Network, NetworkTableHost.Bounds.Width);
             AutoFitTable(InspectorTab.Api, ApiTableHost.Bounds.Width);
+            UpdateCompactTopBar(Bounds.Width);
+        }
+    }
+
+    private void UpdateCompactTopBar(double width)
+    {
+        if (DataContext is InspectorViewModel vm && width > 0)
+        {
+            vm.IsCompactDetailTopBar = width < 880.0;
         }
     }
 
@@ -150,6 +162,42 @@ public sealed partial class InspectorView : UserControl
         {
             vm.CloseColumnFilterPopoverCommand.Execute(null);
             e.Handled = true;
+        }
+    }
+
+    private void OnDetailInlineRenameStarted()
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            InspectorDetailRenameBox.Focus();
+            InspectorDetailRenameBox.SelectAll();
+        }, DispatcherPriority.Input);
+    }
+
+    private void OnDetailRenameKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (DataContext is not InspectorViewModel vm)
+        {
+            return;
+        }
+
+        if (e.Key == Key.Enter)
+        {
+            e.Handled = true;
+            vm.CommitDetailArchivedRenameCommand.Execute(null);
+        }
+        else if (e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            vm.CancelDetailArchivedRenameCommand.Execute(null);
+        }
+    }
+
+    private void OnDetailRenameLostFocus(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is InspectorViewModel { IsRenamingDetailArchived: true } vm)
+        {
+            vm.CommitDetailArchivedRenameCommand.Execute(null);
         }
     }
 

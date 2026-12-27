@@ -107,6 +107,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
     public event Action? ActivityStatusChanged;
 
+    public event Action<string>? SandboxDeletedWithKeepTelemetry;
+
     public SandboxesViewModel(
         ISandvisorBackendClient backend,
         IRailSessionController railController,
@@ -2294,7 +2296,9 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             close: _closeDialog,
             isPrimaryDanger: true,
             cancelLabel: Loc.Instance.CommonCancel,
-            onPrimaryAsync: () => DeleteSelectedConfirmedAsync(id, name)));
+            checkboxLabel: Loc.Instance.DialogDeleteSandboxKeepTelemetry,
+            initialCheckboxChecked: false,
+            onPrimaryWithCheckboxAsync: keepTelemetry => DeleteSelectedConfirmedAsync(id, name, keepTelemetry)));
     }
 
     private async Task RestartSandboxAsync(string sandboxId, string sandboxName)
@@ -2409,15 +2413,19 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         }
     }
 
-    private async Task DeleteSelectedConfirmedAsync(string id, string name)
+    private async Task DeleteSelectedConfirmedAsync(string id, string name, bool keepTelemetry = false)
     {
         SetSandboxBusy(id, SandboxBusyAction.Deleting);
         try
         {
-            AppDiagnostics.Info("Sandboxes", $"Deleting sandbox '{id}' ({name}).");
+            AppDiagnostics.Info("Sandboxes", $"Deleting sandbox '{id}' ({name}), keepTelemetry={keepTelemetry}.");
             await _railController.DisconnectSandboxAsync(id);
             IpcResponse response = await _backend.SendAsync(
-                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.DeleteSandbox, SandboxId: id));
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommands.DeleteSandbox,
+                    SandboxId: id,
+                    KeepTelemetry: keepTelemetry ? true : null));
 
             if (!response.Success)
             {
@@ -2431,6 +2439,11 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 SelectedSandboxItem = null;
                 _lastLoadedProfile = null;
                 ClearPendingRestartNotice();
+            }
+
+            if (keepTelemetry)
+            {
+                SandboxDeletedWithKeepTelemetry?.Invoke(id);
             }
 
             ShowToast(Loc.Instance.SandboxesDelete, Loc.FormatApp("Sandboxes.DeletedStatus", name));

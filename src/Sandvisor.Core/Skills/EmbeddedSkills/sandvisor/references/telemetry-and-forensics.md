@@ -54,3 +54,10 @@ Repeatable; combine with `--logic and` (default) or `--logic or`. Split strictly
    sandvisor telemetry query <id> --tab artifacts --filter extractable:eq:true --json
    sandvisor telemetry extract <id> -o "C:\Temp\artifacts.zip" --json
    ```
+5. Inspect, export, rename, or clean up archived ephemeral/deleted sandbox histories (ephemeral traces and host-verified memory captures remain queryable after VM teardown within the `max-ephemeral-history` cap; persistent sandboxes also retain history when deleted with `sandbox delete --keep-telemetry`):
+   ```powershell
+   sandvisor telemetry list --archived-only --json
+   sandvisor telemetry export <id> --format html -o "C:\Temp\report.html" --json
+   sandvisor telemetry rename <id> --name "Invoice Macro Trace" --json
+   sandvisor telemetry delete <id> --yes --json
+   ```

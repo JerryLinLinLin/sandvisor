@@ -6,7 +6,21 @@ namespace Sandvisor.Cli.Commands;
 
 internal static class TelemetryCommand
 {
-    private static readonly string[] s_subcommands = ["summary", "query", "api", "signals", "events", "scan", "extract", "dump-memory"];
+    private static readonly string[] s_subcommands =
+    [
+        "list",
+        "summary",
+        "query",
+        "api",
+        "signals",
+        "events",
+        "scan",
+        "extract",
+        "dump-memory",
+        "rename",
+        "delete",
+        "export",
+    ];
 
     private static readonly HashSet<string> s_processFilterFields = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -144,6 +158,7 @@ internal static class TelemetryCommand
 
         return sub switch
         {
+            "list" or "ls" => await HandleListAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
             "summary" => await HandleSummaryAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
             "query" => await HandleQueryAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
             "api" => await HandleApiAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
@@ -152,8 +167,357 @@ internal static class TelemetryCommand
             "scan" => await HandleScanAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
             "extract" => await HandleExtractAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
             "dump-memory" => await HandleDumpMemoryAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
+            "rename" => await HandleRenameAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
+            "delete" or "rm" => await HandleDeleteAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
+            "export" => await HandleExportAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
             _ => throw UnknownSubcommand(sub),
         };
+    }
+
+    private static async Task<int> HandleListAsync(
+        CliContext ctx,
+        string[] args,
+        CancellationToken cancellationToken)
+    {
+        const string Cmd = "telemetry list";
+        CliOptionSpec[] specs =
+        [
+            new("archived"),
+            new("running"),
+            new("stopped"),
+        ];
+
+        ParsedCommandArgs parsed = CliArgumentParser.Parse(args, specs, Cmd);
+        if (parsed.Positionals.Count > 0)
+        {
+            throw CliException.Usage($"Unexpected argument '{parsed.Positionals[0]}'.", command: Cmd);
+        }
+
+        bool archivedOnly = parsed.HasFlag("archived");
+        bool runningOnly = parsed.HasFlag("running");
+        bool stoppedOnly = parsed.HasFlag("stopped");
+        if (runningOnly && (stoppedOnly || archivedOnly))
+        {
+            throw CliException.Usage(
+                "Option '--running' cannot be combined with '--stopped' or '--archived'.",
+                command: Cmd);
+        }
+
+        IpcResponse status = await ResourceResolver.FetchStatusAsync(ctx.Ipc, Cmd, cancellationToken).ConfigureAwait(false);
+        var runningIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        IReadOnlyList<RunningSandboxInfo> runningList = status.RunningSandboxes ?? [];
+        for (int i = 0; i < runningList.Count; i++)
+        {
+            runningIds.Add(runningList[i].SandboxId);
+        }
+
+        IpcResponse response = await ctx.Ipc.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetTelemetryOverview),
+            Cmd,
+            cancellationToken).ConfigureAwait(false);
+        if (!response.Success || response.TelemetryOverview?.Items is null)
+        {
+            throw CliException.FromIpcResponse(response, "Failed to list behavior telemetry records.", Cmd);
+        }
+
+        IReadOnlyList<TelemetrySandboxOverviewItem> overviewItems = response.TelemetryOverview.Items;
+        var filtered = new List<TelemetrySandboxOverviewItem>(overviewItems.Count);
+        for (int i = 0; i < overviewItems.Count; i++)
+        {
+            TelemetrySandboxOverviewItem item = overviewItems[i];
+            bool isRunning = runningIds.Contains(item.SandboxId);
+            if (runningOnly && !isRunning)
+            {
+                continue;
+            }
+
+            if (stoppedOnly && isRunning)
+            {
+                continue;
+            }
+
+            if (archivedOnly && !item.IsArchived)
+            {
+                continue;
+            }
+
+            filtered.Add(item);
+        }
+
+        var dto = new CliTelemetryListDto(filtered, filtered.Count);
+        if (ctx.Output.IsJson)
+        {
+            ctx.Output.WriteJsonSuccess(Cmd, dto, CliJsonContext.Default.CliTelemetryListDto);
+            return CliExitCodes.Success;
+        }
+
+        if (ctx.Output.IsQuiet)
+        {
+            for (int i = 0; i < filtered.Count; i++)
+            {
+                ctx.Output.Stdout.WriteLine(filtered[i].SandboxId);
+            }
+
+            return CliExitCodes.Success;
+        }
+
+        if (filtered.Count == 0)
+        {
+            ctx.Output.Stdout.WriteLine("No behavior telemetry records found.");
+            return CliExitCodes.Success;
+        }
+
+        var rows = new List<string[]>(filtered.Count);
+        for (int i = 0; i < filtered.Count; i++)
+        {
+            TelemetrySandboxOverviewItem item = filtered[i];
+            bool isRunning = runningIds.Contains(item.SandboxId);
+            string stateCol = isRunning ? "running" : (item.IsArchived ? "archived" : "stopped");
+            string modeCol = item.LifecycleMode.ToString().ToLowerInvariant();
+            rows.Add(
+            [
+                item.SandboxId,
+                string.IsNullOrWhiteSpace(item.SandboxName) ? item.SandboxId : item.SandboxName,
+                stateCol,
+                modeCol,
+                item.ProcessCount.ToString(CultureInfo.InvariantCulture),
+                item.ArtifactCount.ToString(CultureInfo.InvariantCulture),
+                CliTextFormatter.FormatBytes(item.StorageSizeBytes),
+                CliTextFormatter.FormatTimestamp(item.LastEventUtc ?? item.ArchivedAtUtc),
+            ]);
+        }
+
+        CliTextFormatter.WriteTable(
+            ctx.Output.Stdout,
+            ["ID", "NAME", "STATE", "MODE", "PROCS", "ARTIFACTS", "STORAGE", "LAST EVENT"],
+            rows);
+        return CliExitCodes.Success;
+    }
+
+    private static async Task<int> HandleDeleteAsync(
+        CliContext ctx,
+        string[] args,
+        CancellationToken cancellationToken)
+    {
+        const string Cmd = "telemetry delete";
+        CliOptionSpec[] specs =
+        [
+            new("yes", ShortName: "y"),
+        ];
+
+        ParsedCommandArgs parsed = CliArgumentParser.Parse(args, specs, Cmd);
+        if (parsed.Positionals.Count == 0)
+        {
+            throw CliException.Usage(
+                "Usage: sandvisor telemetry delete <sandbox-id-or-name>... [--yes]",
+                command: Cmd);
+        }
+
+        var ids = new List<string>(parsed.Positionals.Count);
+        for (int i = 0; i < parsed.Positionals.Count; i++)
+        {
+            string resolved = await ResourceResolver.ResolveTelemetrySandboxIdAsync(
+                parsed.Positionals[i],
+                ctx.Ipc,
+                Cmd,
+                cancellationToken).ConfigureAwait(false);
+            ids.Add(resolved);
+        }
+
+        string targetLabel = ids.Count == 1
+            ? $"behavior telemetry record '{ids[0]}'"
+            : $"{ids.Count} behavior telemetry records";
+        ctx.Output.EnsureConfirmed(parsed.HasFlag("yes"), $"permanently deleting {targetLabel}", Cmd);
+
+        IpcResponse response = await ctx.Ipc.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.DeleteSandboxTelemetry,
+                DeleteTelemetry: new DeleteTelemetryRequest(ids)),
+            Cmd,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!response.Success || response.DeleteTelemetryResult is null)
+        {
+            throw CliException.FromIpcResponse(response, "Failed to delete behavior telemetry records.", Cmd);
+        }
+
+        DeleteTelemetryResult result = response.DeleteTelemetryResult;
+        if (ctx.Output.IsJson)
+        {
+            ctx.Output.WriteJsonSuccess(Cmd, result, CliJsonContext.Default.DeleteTelemetryResult);
+            return CliExitCodes.Success;
+        }
+
+        if (ctx.Output.IsQuiet)
+        {
+            for (int i = 0; i < result.DeletedSandboxIds.Count; i++)
+            {
+                ctx.Output.Stdout.WriteLine(result.DeletedSandboxIds[i]);
+            }
+
+            for (int i = 0; i < result.ClearedSandboxIds.Count; i++)
+            {
+                ctx.Output.Stdout.WriteLine(result.ClearedSandboxIds[i]);
+            }
+
+            return CliExitCodes.Success;
+        }
+
+        ctx.Output.Stdout.WriteLine(string.Create(
+            CultureInfo.InvariantCulture,
+            $"Deleted {result.DeletedSandboxIds.Count} archived record(s), cleared {result.ClearedSandboxIds.Count} sandbox log(s), skipped {result.SkippedSandboxIds.Count} (freed {CliTextFormatter.FormatBytes(result.FreedBytes)})."));
+        return CliExitCodes.Success;
+    }
+
+    private static async Task<int> HandleRenameAsync(
+        CliContext ctx,
+        string[] args,
+        CancellationToken cancellationToken)
+    {
+        const string Cmd = "telemetry rename";
+        ParsedCommandArgs parsed = CliArgumentParser.Parse(args, [], Cmd);
+        if (parsed.Positionals.Count != 2)
+        {
+            throw CliException.Usage(
+                "Usage: sandvisor telemetry rename <sandbox-id-or-name> <new-name>",
+                command: Cmd);
+        }
+
+        string sandboxId = await ResourceResolver.ResolveTelemetrySandboxIdAsync(
+            parsed.Positionals[0],
+            ctx.Ipc,
+            Cmd,
+            cancellationToken).ConfigureAwait(false);
+        string newName = parsed.Positionals[1].Trim();
+        if (string.IsNullOrWhiteSpace(newName))
+        {
+            throw CliException.Usage("New name cannot be empty.", command: Cmd);
+        }
+
+        IpcResponse response = await ctx.Ipc.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.RenameSandboxTelemetry,
+                SandboxId: sandboxId,
+                RenameTelemetry: new RenameTelemetryRequest(sandboxId, newName)),
+            Cmd,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!response.Success)
+        {
+            throw CliException.FromIpcResponse(response, $"Failed to rename behavior record '{sandboxId}'.", Cmd);
+        }
+
+        var dto = new CliTelemetryRenameDto(sandboxId, newName);
+        if (ctx.Output.IsJson)
+        {
+            ctx.Output.WriteJsonSuccess(Cmd, dto, CliJsonContext.Default.CliTelemetryRenameDto);
+            return CliExitCodes.Success;
+        }
+
+        if (ctx.Output.IsQuiet)
+        {
+            ctx.Output.Stdout.WriteLine(sandboxId);
+            return CliExitCodes.Success;
+        }
+
+        ctx.Output.Stdout.WriteLine($"Renamed behavior record {sandboxId} to '{newName}'.");
+        return CliExitCodes.Success;
+    }
+
+    private static async Task<int> HandleExportAsync(
+        CliContext ctx,
+        string[] args,
+        CancellationToken cancellationToken)
+    {
+        const string Cmd = "telemetry export";
+        CliOptionSpec[] specs =
+        [
+            new("format", ExpectsValue: true),
+            new("output", ShortName: "o", ExpectsValue: true),
+        ];
+
+        ParsedCommandArgs parsed = CliArgumentParser.Parse(args, specs, Cmd);
+        if (parsed.Positionals.Count == 0)
+        {
+            throw CliException.Usage(
+                "Usage: sandvisor telemetry export <sandbox-id-or-name>... [--format <html|json|zip>] [-o|--output <path>]",
+                command: Cmd);
+        }
+
+        string? rawFormat = parsed.GetValue("format")?.Trim().ToLowerInvariant();
+        string effectiveFormat;
+        if (parsed.Positionals.Count > 1)
+        {
+            if (!string.IsNullOrEmpty(rawFormat) && rawFormat != "zip")
+            {
+                throw CliException.Usage(
+                    "Exporting multiple sandboxes always produces a ZIP bundle (--format zip).",
+                    command: Cmd);
+            }
+
+            effectiveFormat = "zip";
+        }
+        else
+        {
+            effectiveFormat = string.IsNullOrEmpty(rawFormat) ? "html" : rawFormat;
+            if (effectiveFormat is not ("html" or "json" or "zip"))
+            {
+                throw CliException.Usage(
+                    $"Invalid --format value '{rawFormat}'. Valid values: html, json, zip.",
+                    command: Cmd);
+            }
+        }
+
+        string? rawOutput = parsed.GetValue("output");
+        string? normalizedOutput = !string.IsNullOrWhiteSpace(rawOutput)
+            ? CliPathHelper.NormalizeLocalHostPath(rawOutput, ctx.Env.CurrentDirectory, "--output", Cmd)
+            : null;
+
+        var ids = new List<string>(parsed.Positionals.Count);
+        for (int i = 0; i < parsed.Positionals.Count; i++)
+        {
+            string resolved = await ResourceResolver.ResolveTelemetrySandboxIdAsync(
+                parsed.Positionals[i],
+                ctx.Ipc,
+                Cmd,
+                cancellationToken).ConfigureAwait(false);
+            ids.Add(resolved);
+        }
+
+        IpcResponse response = await ctx.Ipc.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.ExportBehaviorReport,
+                ExportBehaviorReport: new ExportBehaviorReportRequest(
+                    SandboxIds: ids,
+                    OutputPath: normalizedOutput,
+                    Format: effectiveFormat)),
+            Cmd,
+            cancellationToken,
+            defaultTimeout: TimeSpan.FromMinutes(5)).ConfigureAwait(false);
+
+        if (!response.Success || string.IsNullOrWhiteSpace(response.ExportedReportPath))
+        {
+            throw CliException.FromIpcResponse(response, "Failed to export behavior report.", Cmd);
+        }
+
+        var dto = new CliBehaviorReportExportDto(ids, effectiveFormat, response.ExportedReportPath);
+        if (ctx.Output.IsJson)
+        {
+            ctx.Output.WriteJsonSuccess(Cmd, dto, CliJsonContext.Default.CliBehaviorReportExportDto);
+            return CliExitCodes.Success;
+        }
+
+        if (ctx.Output.IsQuiet)
+        {
+            ctx.Output.Stdout.WriteLine(response.ExportedReportPath);
+            return CliExitCodes.Success;
+        }
+
+        ctx.Output.Stdout.WriteLine($"Exported behavior report to: {response.ExportedReportPath}");
+        return CliExitCodes.Success;
     }
 
     private static async Task<int> HandleSummaryAsync(
@@ -175,7 +539,7 @@ internal static class TelemetryCommand
                 command: "telemetry summary");
         }
 
-        string sandboxId = await ResourceResolver.ResolveSandboxIdForDirectCommandAsync(
+        string sandboxId = await ResourceResolver.ResolveTelemetrySandboxIdAsync(
             parsed.Positionals[0],
             ctx.Ipc,
             "telemetry summary",
@@ -223,7 +587,11 @@ internal static class TelemetryCommand
             ApiCount: s.ApiCount,
             SecuritySignalCount: s.SecuritySignalCount,
             SecuritySignals: s.SecuritySignals,
-            LatestHealthMetrics: s.LatestHealthMetrics);
+            LatestHealthMetrics: s.LatestHealthMetrics,
+            IsArchived: s.IsArchived,
+            HasDisk: s.HasDisk,
+            LifecycleMode: s.LifecycleMode,
+            TotalStorageBytes: s.TotalStorageBytes);
 
         if (ctx.Output.IsJson)
         {
@@ -240,7 +608,8 @@ internal static class TelemetryCommand
         CliTextFormatter.WriteKeyValues(ctx.Output.Stdout,
         [
             ("Sandbox", $"{s.SandboxName} ({s.SandboxId})"),
-            ("Running", s.IsRunning ? "yes" : "no"),
+            ("State", s.IsRunning ? "running" : (s.IsArchived ? "archived" : "stopped")),
+            ("Disk", s.HasDisk ? "present" : "destroyed"),
             ("Monitoring", s.IsMonitoringEnabled ? "enabled" : "disabled"),
             ("Agent Health", s.AgentHealth.ToString()),
             ("Last Sequence", s.LastSequence.ToString(CultureInfo.InvariantCulture)),
@@ -253,7 +622,7 @@ internal static class TelemetryCommand
             ("Security Signals", s.SecuritySignalCount.ToString(CultureInfo.InvariantCulture)),
             ("Extractable", s.HasExtractableArtifacts ? "yes" : "no"),
             ("Offline Scan", s.HasOfflineScan ? CliTextFormatter.FormatTimestamp(s.LastOfflineScanUtc) : (s.CanOfflineScan ? "available" : "unavailable")),
-            ("Database Size", CliTextFormatter.FormatBytes(s.DatabaseSizeBytes)),
+            ("Storage Size", CliTextFormatter.FormatBytes(s.TotalStorageBytes > 0 ? s.TotalStorageBytes : s.DatabaseSizeBytes)),
         ]);
         return CliExitCodes.Success;
     }
@@ -421,7 +790,7 @@ internal static class TelemetryCommand
         string? sortColumn = rawSort is not null ? ValidateAndMapSortColumn(rawSort, tab) : null;
         bool includeIcons = parsed.HasFlag("include-icons");
 
-        string sandboxId = await ResourceResolver.ResolveSandboxIdForDirectCommandAsync(
+        string sandboxId = await ResourceResolver.ResolveTelemetrySandboxIdAsync(
             parsed.Positionals[0],
             ctx.Ipc,
             commandName,
@@ -513,7 +882,7 @@ internal static class TelemetryCommand
 
         int? pidFilter = parsed.GetInt("pid", 1, int.MaxValue, Cmd);
 
-        string sandboxId = await ResourceResolver.ResolveSandboxIdForDirectCommandAsync(
+        string sandboxId = await ResourceResolver.ResolveTelemetrySandboxIdAsync(
             parsed.Positionals[0],
             ctx.Ipc,
             Cmd,
@@ -634,7 +1003,7 @@ internal static class TelemetryCommand
         long? afterSeq = parsed.GetLong("after-seq", 0, long.MaxValue, "telemetry events");
         bool includeIcons = parsed.HasFlag("include-icons");
 
-        string sandboxId = await ResourceResolver.ResolveSandboxIdForDirectCommandAsync(
+        string sandboxId = await ResourceResolver.ResolveTelemetrySandboxIdAsync(
             parsed.Positionals[0],
             ctx.Ipc,
             "telemetry events",
@@ -670,7 +1039,7 @@ internal static class TelemetryCommand
                 command: "telemetry scan");
         }
 
-        string sandboxId = await ResourceResolver.ResolveSandboxIdForDirectCommandAsync(
+        string sandboxId = await ResourceResolver.ResolveTelemetrySandboxIdAsync(
             parsed.Positionals[0],
             ctx.Ipc,
             "telemetry scan",
@@ -735,7 +1104,7 @@ internal static class TelemetryCommand
             ? CliPathHelper.NormalizeLocalHostPath(rawOutput, ctx.Env.CurrentDirectory, "--output", "telemetry extract")
             : null;
 
-        string sandboxId = await ResourceResolver.ResolveSandboxIdForDirectCommandAsync(
+        string sandboxId = await ResourceResolver.ResolveTelemetrySandboxIdAsync(
             parsed.Positionals[0],
             ctx.Ipc,
             "telemetry extract",

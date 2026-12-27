@@ -417,5 +417,10 @@
   "Activity.SandboxRebootLoopStoppedDetail": "该沙盒短时间内连续重启次数过多，已自动停止",
   "Activity.SandboxGuestCrashed": "{0} 意外停止",
   "Activity.SandboxGuestCrashedDetail": "沙盒内的 Windows 系统发生崩溃或严重错误",
-  "Activity.RebootPlan9ShareSkipped": "重启 {1} 后已跳过不可用的共享文件夹“{0}”"
+  "Activity.RebootPlan9ShareSkipped": "重启 {1} 后已跳过不可用的共享文件夹“{0}”",
+  "ServiceErr.InvalidArgument": "请求参数无效。",
+  "ServiceErr.OfflineScanDiskDestroyed": "该沙盒磁盘已销毁，无法执行离线扫描。",
+  "ServiceErr.RenameTelemetryArchivedOnly": "现有沙盒请在“沙盒”页面中重命名。",
+  "Activity.TelemetryHistoryDeleted": "已清理 {0} 条行为记录",
+  "Activity.BehaviorReportExported": "已导出行为报告（{0}）"
 }

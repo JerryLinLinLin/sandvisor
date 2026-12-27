@@ -284,6 +284,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 _pollGates.TryRemove(trimmedId, out _);
                 _pollCursors.TryRemove(trimmedId, out _);
                 ClearMemoryArtifactState(trimmedId);
+                _archivedOverviewCache.TryRemove(trimmedId, out _);
 
                 TryDeleteSandboxMemoryCapturesDirectory(trimmedId);
                 return;
@@ -363,7 +364,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                             return;
                         }
 
-                        slot.Database = OpenOrRecoverDatabaseLocked(trimmedId, trimmedId, dbPath, ownerSid: null);
+                        slot.Database = OpenOrRecoverDatabaseLocked(trimmedId, trimmedId, dbPath, ownerSid: null, out _);
                     }
 
                     try
@@ -1371,6 +1372,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     return true;
                 },
                 out _);
+            _archivedOverviewCache.TryRemove(trimmedId, out _);
         }
         catch (Exception ex) when (ex is SqliteException or IOException or UnauthorizedAccessException or InvalidOperationException)
         {
@@ -1432,9 +1434,10 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             await PollRunningSessionAsync(runningSession, cancellationToken).ConfigureAwait(false);
         }
 
-        bool canOfflineScan = !isRunning
-            && !string.IsNullOrWhiteSpace(profile?.ActiveVhdxPath)
-            && File.Exists(profile.ActiveVhdxPath);
+        bool hasDiskBacking = isRunning
+            || (!string.IsNullOrWhiteSpace(profile?.ActiveVhdxPath) && File.Exists(profile.ActiveVhdxPath));
+        bool canOfflineScan = !isRunning && hasDiskBacking;
+        bool isArchived = !isRunning && profile is null;
         bool isMonitoringEnabled = isRunning
             ? runningSession!.IsTelemetryEnabled
             : profile?.EnableBehaviorMonitoring
@@ -1450,10 +1453,12 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             db => db.BuildSnapshot(
                 knownName ?? db.SandboxName,
                 isRunning,
-                isMonitoringEnabled,
+                isArchived ? db.IsMonitoringEnabledMeta : isMonitoringEnabled,
                 canOfflineScan,
                 afterSequence,
-                agentHealth),
+                agentHealth,
+                isArchived: isArchived,
+                hasDiskBacking: hasDiskBacking),
             out SandboxTelemetrySnapshot snapshot,
             ownerSid: runningSession?.OwnerSid ?? profile?.OwnerSid);
 
@@ -1484,7 +1489,9 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 ProcessIconsBase64: null,
                 DatabaseSizeBytes: 0,
                 IsMonitoringEnabled: isMonitoringEnabled,
-                AgentHealth: agentHealth);
+                AgentHealth: agentHealth,
+                IsArchived: isArchived,
+                HasDisk: hasDiskBacking);
         }
 
         return new IpcResponse(
@@ -1546,15 +1553,18 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             await PollRunningSessionAsync(runningSession, cancellationToken).ConfigureAwait(false);
         }
 
-        bool canOfflineScan = !isRunning
-            && !string.IsNullOrWhiteSpace(profile?.ActiveVhdxPath)
-            && File.Exists(profile.ActiveVhdxPath);
+        bool hasDiskBacking = isRunning
+            || (!string.IsNullOrWhiteSpace(profile?.ActiveVhdxPath) && File.Exists(profile.ActiveVhdxPath));
+        bool canOfflineScan = !isRunning && hasDiskBacking;
+        bool isArchived = !isRunning && profile is null;
         bool isMonitoringEnabled = isRunning
             ? runningSession!.IsTelemetryEnabled
             : profile?.EnableBehaviorMonitoring
                 ?? (await _configStore.GetSettingsAsync(cancellationToken).ConfigureAwait(false)).EnableBehaviorMonitoring;
         string? knownName = runningSession?.Name ?? profile?.Name;
         GuestAgentHealth agentHealth = runningSession?.AgentHealth ?? GuestAgentHealth.Healthy;
+        LifecycleMode? knownLifecycle = runningSession?.LifecycleMode ?? profile?.LifecycleMode;
+        long memBytes = ComputeSandboxMemoryCapturesBytes(trimmedId);
 
         bool hasDb = TryExecuteWithDatabase(
             trimmedId,
@@ -1564,9 +1574,13 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             db => db.GetSummary(
                 knownName ?? db.SandboxName,
                 isRunning,
-                isMonitoringEnabled,
+                isArchived ? db.IsMonitoringEnabledMeta : isMonitoringEnabled,
                 canOfflineScan,
-                agentHealth),
+                agentHealth,
+                isArchived: isArchived,
+                lifecycleModeOverride: knownLifecycle,
+                hasDiskBacking: hasDiskBacking,
+                extraStorageBytes: memBytes),
             out TelemetrySummaryResponse summary,
             ownerSid: runningSession?.OwnerSid ?? profile?.OwnerSid);
 
@@ -1601,7 +1615,11 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 GraphFiles: [],
                 GraphRegistry: [],
                 GraphNetwork: [],
-                AgentHealth: agentHealth);
+                AgentHealth: agentHealth,
+                IsArchived: isArchived,
+                LifecycleMode: knownLifecycle ?? LifecycleMode.Persistent,
+                HasDisk: hasDiskBacking,
+                TotalStorageBytes: memBytes);
         }
 
         return new IpcResponse(
@@ -1643,12 +1661,23 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             }
 
             bool includePrimaryIcon = string.IsNullOrWhiteSpace(running.LaunchTargetPath);
+            long memBytes = ComputeSandboxMemoryCapturesBytes(running.SandboxId);
             bool hasDb = TryExecuteWithDatabase(
                 running.SandboxId,
                 running.Name,
                 createIfMissing: false,
                 preOpenGuard: null,
-                db => db.GetOverviewItem(running.IsTelemetryEnabled, includePrimaryIcon),
+                db => db.GetOverviewItem(
+                    running.IsTelemetryEnabled,
+                    includePrimaryIcon,
+                    hasDiskBacking: true,
+                    extraStorageBytes: memBytes,
+                    sandboxNameOverride: running.Name,
+                    isArchived: false,
+                    lifecycleModeOverride: running.LifecycleMode,
+                    launchTargetPathOverride: running.LaunchTargetPath,
+                    launchTargetIsDirectoryOverride: running.LaunchTargetIsDirectory == true,
+                    startedAtUtcOverride: running.StartedAtUtc),
                 out TelemetrySandboxOverviewItem item,
                 ownerSid: null);
 
@@ -1661,7 +1690,15 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     ArtifactCount: 0,
                     ExtractableArtifactCount: 0,
                     PersistenceCount: 0,
-                    BlockedNetworkCount: 0));
+                    BlockedNetworkCount: 0,
+                    SandboxName: running.Name,
+                    IsArchived: false,
+                    LifecycleMode: running.LifecycleMode,
+                    HasDisk: true,
+                    StorageSizeBytes: memBytes,
+                    LaunchTargetPath: running.LaunchTargetPath,
+                    LaunchTargetIsDirectory: running.LaunchTargetIsDirectory == true,
+                    StartedAtUtc: running.StartedAtUtc));
         }
 
         for (int i = 0; i < state.Sandboxes.Count; i++)
@@ -1676,12 +1713,24 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
             bool isMonitoringEnabled = profile.EnableBehaviorMonitoring ?? state.Settings.EnableBehaviorMonitoring;
             bool includePrimaryIcon = string.IsNullOrWhiteSpace(profile.LaunchTargetPath);
+            bool hasDisk = !string.IsNullOrWhiteSpace(profile.ActiveVhdxPath) && File.Exists(profile.ActiveVhdxPath);
+            long memBytes = ComputeSandboxMemoryCapturesBytes(profile.Id);
             bool hasDb = TryExecuteWithDatabase(
                 profile.Id,
                 profile.Name,
                 createIfMissing: false,
                 preOpenGuard: null,
-                db => db.GetOverviewItem(isMonitoringEnabled, includePrimaryIcon),
+                db => db.GetOverviewItem(
+                    isMonitoringEnabled,
+                    includePrimaryIcon,
+                    hasDiskBacking: hasDisk,
+                    extraStorageBytes: memBytes,
+                    sandboxNameOverride: profile.Name,
+                    isArchived: false,
+                    lifecycleModeOverride: profile.LifecycleMode,
+                    launchTargetPathOverride: profile.LaunchTargetPath,
+                    launchTargetIsDirectoryOverride: profile.LaunchTargetIsDirectory == true,
+                    startedAtUtcOverride: profile.CreatedAtUtc),
                 out TelemetrySandboxOverviewItem item,
                 ownerSid: profile.OwnerSid);
 
@@ -1694,8 +1743,18 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     ArtifactCount: 0,
                     ExtractableArtifactCount: 0,
                     PersistenceCount: 0,
-                    BlockedNetworkCount: 0));
+                    BlockedNetworkCount: 0,
+                    SandboxName: profile.Name,
+                    IsArchived: false,
+                    LifecycleMode: profile.LifecycleMode,
+                    HasDisk: hasDisk,
+                    StorageSizeBytes: memBytes,
+                    LaunchTargetPath: profile.LaunchTargetPath,
+                    LaunchTargetIsDirectory: profile.LaunchTargetIsDirectory == true,
+                    StartedAtUtc: profile.CreatedAtUtc));
         }
+
+        AppendArchivedOverviewItems(caller, seen, items);
 
         return new IpcResponse(
             RequestId: requestId,
@@ -1756,13 +1815,15 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             await PollRunningSessionAsync(runningSession, cancellationToken).ConfigureAwait(false);
         }
 
+        bool hasDiskBacking = isRunning
+            || (!string.IsNullOrWhiteSpace(profile?.ActiveVhdxPath) && File.Exists(profile.ActiveVhdxPath));
         long queryStartedAt = Stopwatch.GetTimestamp();
         bool hasDb = TryExecuteWithDatabase(
             trimmedId,
             profile?.Name,
             createIfMissing: false,
             preOpenGuard: null,
-            db => db.QueryPage(queryRequest),
+            db => db.QueryPage(queryRequest, hasDiskBacking),
             out TelemetryPageResponse pageResponse,
             ownerSid: runningSession?.OwnerSid ?? profile?.OwnerSid);
         if (hasDb && _logger.IsEnabled(LogLevel.Debug))
@@ -1896,7 +1957,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         Func<bool>? preOpenGuard,
         Func<SandboxTelemetryDatabase, T> action,
         out T result,
-        string? ownerSid = null)
+        string? ownerSid = null,
+        bool releaseIfIdleAfter = false)
     {
         string trimmedId = sandboxId.Trim();
         while (true)
@@ -1964,7 +2026,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                         return false;
                     }
 
-                    slot.Database = OpenOrRecoverDatabaseLocked(trimmedId, fallbackName ?? trimmedId, dbPath, ownerSid);
+                    slot.Database = OpenOrRecoverDatabaseLocked(trimmedId, fallbackName ?? trimmedId, dbPath, ownerSid, out _);
                 }
 
                 db = slot.Database;
@@ -1977,7 +2039,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             {
                 result = action(db);
                 Volatile.Write(ref slot.LastAccessedTimestamp, Stopwatch.GetTimestamp());
-                if (!_runtime.IsRunning(trimmedId))
+                if (!releaseIfIdleAfter && !_runtime.IsRunning(trimmedId))
                 {
                     ScheduleIdleEvictionIfNeeded(IdleDatabaseTimeout);
                 }
@@ -2043,7 +2105,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
                 result = action(recoveredDb!);
                 Volatile.Write(ref slot.LastAccessedTimestamp, Stopwatch.GetTimestamp());
-                if (!_runtime.IsRunning(trimmedId))
+                if (!releaseIfIdleAfter && !_runtime.IsRunning(trimmedId))
                 {
                     ScheduleIdleEvictionIfNeeded(IdleDatabaseTimeout);
                 }
@@ -2054,13 +2116,37 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             {
                 if (!activeUserReleased)
                 {
+                    bool scheduleDeferredEviction = false;
                     lock (slot.SyncRoot)
                     {
                         slot.ActiveUsers--;
+                        if (releaseIfIdleAfter)
+                        {
+                            if (slot.ActiveUsers == 0
+                                && !slot.IsClosing
+                                && !slot.IsRetired
+                                && slot.Database is not null
+                                && !_runtime.IsRunning(trimmedId))
+                            {
+                                slot.Database.Dispose();
+                                slot.Database = null;
+                                RetireEmptySlotLocked(trimmedId, slot);
+                            }
+                            else if (slot.ActiveUsers > 0 && !_runtime.IsRunning(trimmedId))
+                            {
+                                scheduleDeferredEviction = true;
+                            }
+                        }
+
                         if (slot.ActiveUsers == 0)
                         {
                             Monitor.PulseAll(slot.SyncRoot);
                         }
+                    }
+
+                    if (scheduleDeferredEviction)
+                    {
+                        ScheduleIdleEvictionIfNeeded(IdleDatabaseTimeout);
                     }
                 }
             }
@@ -2071,14 +2157,17 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         string sandboxId,
         string sandboxName,
         string dbPath,
-        string? ownerSid)
+        string? ownerSid,
+        out bool quarantined)
     {
+        quarantined = false;
         try
         {
             return new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath, _logger);
         }
         catch (SqliteException ex) when (SqliteDatabaseSupport.IsCorruptionError(ex))
         {
+            quarantined = true;
             string quarantinedPath = SqliteDatabaseSupport.QuarantineDatabaseFiles(dbPath);
             RecordTelemetryDatabaseQuarantined(sandboxId, sandboxName, dbPath, quarantinedPath, ex, ownerSid);
             return new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath, _logger);

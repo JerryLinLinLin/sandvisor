@@ -467,7 +467,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             Assert.True(searchHeader.IsEffectivelyVisible);
             Assert.False(emptyState.IsEffectivelyVisible);
             Assert.False(viewModel.Settings.HasSearchQuery);
-            Assert.Equal(37, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(38, viewModel.Settings.Search.MatchCount);
 
             if (!string.IsNullOrWhiteSpace(captureDir))
             {
@@ -573,7 +573,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             PumpUi(window);
             Assert.False(viewModel.Settings.HasSearchQuery);
             Assert.False(emptyState.IsEffectivelyVisible);
-            Assert.Equal(37, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(38, viewModel.Settings.Search.MatchCount);
             Assert.True(viewModel.Settings.Search.IsGeneralFirstVisible);
 
             // Ctrl+F focuses the search input cleanly.
@@ -769,7 +769,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(37, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(38, viewModel.Settings.Search.MatchCount);
 
             // 3. Privacy Policy button opens exact Policy 10.5.1 repository PRIVACY.md URL.
             string? openedUrl = null;
@@ -1384,7 +1384,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(37, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(38, viewModel.Settings.Search.MatchCount);
 
             // 3. Direct "Update all (1)" updates outdated Antigravity in place and shows a properly formatted Status Toast.
             await viewModel.Settings.UpdateAllAgentSkillsCommand.ExecuteAsync(null);
@@ -1920,7 +1920,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(37, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(38, viewModel.Settings.Search.MatchCount);
 
             if (!string.IsNullOrWhiteSpace(captureDir))
             {
@@ -2242,7 +2242,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(37, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(38, viewModel.Settings.Search.MatchCount);
 
             // 4. Non-admin edits to Template Defaults optimization toggles hit ElevationRequired and revert cleanly,
             //    while keeping the user's DefaultDisableWindowsSecurity preference intact.

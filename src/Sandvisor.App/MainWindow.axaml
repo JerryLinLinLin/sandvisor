@@ -895,9 +895,17 @@
                      LineHeight="20"
                      Foreground="{DynamicResource InkSecondaryBrush}"
                      TextWrapping="Wrap"
-                     Margin="0,0,0,10" />
+                     Margin="0,0,0,4" />
+          <CheckBox x:Name="DialogOptionCheckBox"
+                    IsVisible="{Binding HasCheckbox}"
+                    IsChecked="{Binding IsCheckboxChecked, Mode=TwoWay}"
+                    Content="{Binding CheckboxLabel}"
+                    FontSize="13"
+                    Foreground="{DynamicResource InkBrush}"
+                    Margin="0,2,0,8" />
           <StackPanel Orientation="Horizontal"
                       HorizontalAlignment="Right"
+                      Margin="0,4,0,0"
                       Spacing="8">
             <Button Classes="BtnQuiet"
                     IsVisible="{Binding HasCancel}"

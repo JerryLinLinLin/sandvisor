@@ -25,6 +25,19 @@ internal sealed record PersistentTelemetryWatchSeed(
     IReadOnlyList<string> WatchServiceNames,
     IReadOnlyList<string> WatchScheduledTaskNames);
 
+internal sealed record TelemetryArchiveMetadata(
+    string SandboxId,
+    string SandboxName,
+    LifecycleMode LifecycleMode,
+    string? OwnerSid,
+    string? TemplateName,
+    string? LaunchTargetPath,
+    bool LaunchTargetIsDirectory,
+    DateTimeOffset? StartedAtUtc,
+    DateTimeOffset ArchivedAtUtc,
+    bool IsMonitoringEnabled,
+    bool IsForensicHold = false);
+
 internal sealed partial class SandboxTelemetryDatabase : IDisposable
 {
     private sealed record LegacyProcessRow(
@@ -101,7 +114,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     private const double QuotaTriggerRatio = 0.95;
     private const double QuotaPruneFraction = 0.15;
 
-    private const int CurrentSchemaVersionNumber = 5;
+    internal const int CurrentSchemaVersionNumber = 5;
     private const string CurrentSchemaVersion = "5";
     private const string MetaKeySchemaVersion = "schema_version";
     private const string MetaKeySandboxName = "sandbox_name";
@@ -115,6 +128,15 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     private const string MetaKeyOwnerSid = "owner_sid";
     private const string MetaKeyCurrentBootSeq = "current_boot_seq";
     private const string MetaKeyBootInstanceScope = "boot_instance_scope";
+    private const string MetaKeyLifecycleMode = "lifecycle_mode";
+    private const string MetaKeyIsArchived = "is_archived";
+    private const string MetaKeyArchivedAtUtc = "archived_at_utc";
+    private const string MetaKeyStartedAtUtc = "started_at_utc";
+    private const string MetaKeyTemplateName = "template_name";
+    private const string MetaKeyLaunchTargetPath = "launch_target_path";
+    private const string MetaKeyLaunchTargetIsDirectory = "launch_target_is_directory";
+    private const string MetaKeyIsMonitoringEnabled = "is_monitoring_enabled";
+    private const string MetaKeyIsForensicHold = "is_forensic_hold";
     private const int MaxPersistentWatchPaths = 256;
     private const int MaxPersistentWatchServices = 64;
     private const int MaxPersistentWatchTasks = 64;
@@ -193,6 +215,15 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     private long _globalSequence;
     private int _hasOfflineScanFlag;
     private long _lastOfflineScanUtcTicks;
+    private int _lifecycleModeValue;
+    private int _isArchivedFlag;
+    private long _archivedAtUtcTicks;
+    private long _startedAtUtcTicks;
+    private string? _templateName;
+    private string? _launchTargetPath;
+    private int _launchTargetIsDirectoryFlag;
+    private int _isMonitoringEnabledMetaFlag = 1;
+    private int _isForensicHoldFlag;
     private int _insertsSinceQuotaCheck;
     private long _bytesSinceQuotaCheck;
     private DateTimeOffset _lastQuotaCheckUtc = DateTimeOffset.MinValue;
@@ -290,6 +321,38 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     public string DbPath { get; }
 
     public string SandboxName => Volatile.Read(ref _sandboxName);
+
+    public LifecycleMode LifecycleMode => (LifecycleMode)Volatile.Read(ref _lifecycleModeValue);
+
+    public bool IsArchived => Volatile.Read(ref _isArchivedFlag) != 0;
+
+    public bool IsForensicHold => Volatile.Read(ref _isForensicHoldFlag) != 0;
+
+    public DateTimeOffset? ArchivedAtUtc
+    {
+        get
+        {
+            long ticks = Volatile.Read(ref _archivedAtUtcTicks);
+            return ticks > 0 ? FromUtcTicks(ticks) : null;
+        }
+    }
+
+    public DateTimeOffset? StartedAtUtc
+    {
+        get
+        {
+            long ticks = Volatile.Read(ref _startedAtUtcTicks);
+            return ticks > 0 ? FromUtcTicks(ticks) : null;
+        }
+    }
+
+    public string? TemplateName => Volatile.Read(ref _templateName);
+
+    public string? LaunchTargetPath => Volatile.Read(ref _launchTargetPath);
+
+    public bool LaunchTargetIsDirectory => Volatile.Read(ref _launchTargetIsDirectoryFlag) != 0;
+
+    public bool IsMonitoringEnabledMeta => Volatile.Read(ref _isMonitoringEnabledMetaFlag) != 0;
 
     internal long LastGuestSequence
     {
@@ -396,7 +459,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
     internal const int MaxCopiedInBaselineRows = 50_000;
 
-    internal static void DeleteDatabaseFiles(string dbPath)
+    internal static void DeleteActiveDatabaseFilesOnly(string dbPath)
     {
         if (string.IsNullOrWhiteSpace(dbPath))
         {
@@ -407,7 +470,45 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         SqliteDatabaseSupport.TryDeleteFileWithRetry(fullPath);
         SqliteDatabaseSupport.TryDeleteFileWithRetry(fullPath + "-wal");
         SqliteDatabaseSupport.TryDeleteFileWithRetry(fullPath + "-shm");
+    }
 
+    internal static bool HasQuarantinedDatabaseFiles(string dbPath)
+    {
+        if (string.IsNullOrWhiteSpace(dbPath))
+        {
+            return false;
+        }
+
+        string fullPath = Path.GetFullPath(dbPath);
+        string? parentDir = Path.GetDirectoryName(fullPath);
+        string dbFileName = Path.GetFileName(fullPath);
+        if (string.IsNullOrWhiteSpace(parentDir)
+            || string.IsNullOrWhiteSpace(dbFileName)
+            || !Directory.Exists(parentDir))
+        {
+            return false;
+        }
+
+        try
+        {
+            return Directory.EnumerateFiles(parentDir, $"{dbFileName}.corrupt-*", SearchOption.TopDirectoryOnly).Any();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    internal static void DeleteDatabaseFiles(string dbPath)
+    {
+        if (string.IsNullOrWhiteSpace(dbPath))
+        {
+            return;
+        }
+
+        DeleteActiveDatabaseFilesOnly(dbPath);
+
+        string fullPath = Path.GetFullPath(dbPath);
         string? parentDir = Path.GetDirectoryName(fullPath);
         string dbFileName = Path.GetFileName(fullPath);
         if (!string.IsNullOrWhiteSpace(parentDir)
@@ -517,6 +618,107 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
             tx.Commit();
             return updated;
+        }
+    }
+
+    public bool HasAnyRecordedTelemetry()
+    {
+        lock (_readLock)
+        {
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
+
+            return ExecuteReadScalarLongLocked("""
+                SELECT CASE
+                    WHEN EXISTS(SELECT 1 FROM processes LIMIT 1)
+                      OR EXISTS(SELECT 1 FROM artifacts LIMIT 1)
+                      OR EXISTS(SELECT 1 FROM file_events LIMIT 1)
+                      OR EXISTS(SELECT 1 FROM registry_events LIMIT 1)
+                      OR EXISTS(SELECT 1 FROM network_events LIMIT 1)
+                      OR EXISTS(SELECT 1 FROM api_events LIMIT 1)
+                      OR EXISTS(SELECT 1 FROM security_signals LIMIT 1)
+                    THEN 1 ELSE 0
+                END;
+                """) != 0;
+        }
+    }
+
+    public void MarkArchived(TelemetryArchiveMetadata metadata)
+    {
+        ArgumentNullException.ThrowIfNull(metadata);
+
+        lock (_syncLock)
+        {
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
+
+            string effectiveName = string.IsNullOrWhiteSpace(metadata.SandboxName)
+                ? _sandboxName
+                : metadata.SandboxName.Trim();
+            string? effectiveOwnerSid = !string.IsNullOrWhiteSpace(metadata.OwnerSid)
+                ? metadata.OwnerSid.Trim()
+                : _ownerSid;
+            string? templateName = string.IsNullOrWhiteSpace(metadata.TemplateName)
+                ? _templateName
+                : metadata.TemplateName.Trim();
+            string? launchTargetPath = string.IsNullOrWhiteSpace(metadata.LaunchTargetPath)
+                ? _launchTargetPath
+                : metadata.LaunchTargetPath.Trim();
+            DateTimeOffset archivedAtUtc = metadata.ArchivedAtUtc.ToUniversalTime();
+            DateTimeOffset? startedAtUtc = metadata.StartedAtUtc?.ToUniversalTime() ?? StartedAtUtc;
+
+            Volatile.Write(ref _sandboxName, effectiveName);
+            _ownerSid = effectiveOwnerSid;
+            Volatile.Write(ref _lifecycleModeValue, (int)metadata.LifecycleMode);
+            Volatile.Write(ref _isArchivedFlag, 1);
+            Volatile.Write(ref _archivedAtUtcTicks, archivedAtUtc.UtcTicks);
+            if (startedAtUtc.HasValue)
+            {
+                Volatile.Write(ref _startedAtUtcTicks, startedAtUtc.Value.UtcTicks);
+            }
+
+            Volatile.Write(ref _templateName, templateName);
+            Volatile.Write(ref _launchTargetPath, launchTargetPath);
+            Volatile.Write(ref _launchTargetIsDirectoryFlag, metadata.LaunchTargetIsDirectory ? 1 : 0);
+            Volatile.Write(ref _isMonitoringEnabledMetaFlag, metadata.IsMonitoringEnabled ? 1 : 0);
+            if (metadata.IsForensicHold)
+            {
+                Volatile.Write(ref _isForensicHoldFlag, 1);
+            }
+
+            using SqliteTransaction tx = _connection.BeginTransaction();
+            _ = MarkRunningProcessesExitedLocked(tx, archivedAtUtc);
+            UpsertMetaLocked(tx, MetaKeySandboxName, effectiveName);
+            if (!string.IsNullOrWhiteSpace(effectiveOwnerSid))
+            {
+                UpsertMetaLocked(tx, MetaKeyOwnerSid, effectiveOwnerSid);
+            }
+
+            UpsertMetaLocked(tx, MetaKeyLifecycleMode, metadata.LifecycleMode.ToString());
+            UpsertMetaLocked(tx, MetaKeyIsArchived, "1");
+            UpsertMetaLocked(tx, MetaKeyArchivedAtUtc, FormatUtc(archivedAtUtc));
+            if (startedAtUtc.HasValue)
+            {
+                UpsertMetaLocked(tx, MetaKeyStartedAtUtc, FormatUtc(startedAtUtc.Value));
+            }
+
+            if (!string.IsNullOrWhiteSpace(templateName))
+            {
+                UpsertMetaLocked(tx, MetaKeyTemplateName, templateName);
+            }
+
+            if (!string.IsNullOrWhiteSpace(launchTargetPath))
+            {
+                UpsertMetaLocked(tx, MetaKeyLaunchTargetPath, launchTargetPath);
+            }
+
+            UpsertMetaLocked(tx, MetaKeyLaunchTargetIsDirectory, metadata.LaunchTargetIsDirectory ? "1" : "0");
+            UpsertMetaLocked(tx, MetaKeyIsMonitoringEnabled, metadata.IsMonitoringEnabled ? "1" : "0");
+            if (metadata.IsForensicHold || IsForensicHold)
+            {
+                UpsertMetaLocked(tx, MetaKeyIsForensicHold, "1");
+            }
+
+            UpsertMetaLocked(tx, MetaKeyGlobalSequence, CurrentGlobalSequence.ToString(CultureInfo.InvariantCulture));
+            tx.Commit();
         }
     }
 
@@ -2688,6 +2890,73 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             _ownerSid = storedOwnerSid.Trim();
         }
 
+        LifecycleMode defaultLifecycle = SandboxId.StartsWith("eph-", StringComparison.OrdinalIgnoreCase)
+            ? LifecycleMode.Ephemeral
+            : LifecycleMode.Persistent;
+        if (meta.TryGetValue(MetaKeyLifecycleMode, out string? storedLifecycle)
+            && Enum.TryParse(storedLifecycle, ignoreCase: true, out LifecycleMode parsedLifecycle))
+        {
+            Volatile.Write(ref _lifecycleModeValue, (int)parsedLifecycle);
+        }
+        else
+        {
+            Volatile.Write(ref _lifecycleModeValue, (int)defaultLifecycle);
+        }
+
+        if (meta.TryGetValue(MetaKeyIsArchived, out string? storedArchived))
+        {
+            bool archived = string.Equals(storedArchived, "1", StringComparison.Ordinal)
+                || string.Equals(storedArchived, "true", StringComparison.OrdinalIgnoreCase);
+            Volatile.Write(ref _isArchivedFlag, archived ? 1 : 0);
+        }
+
+        if (meta.TryGetValue(MetaKeyArchivedAtUtc, out string? storedArchivedAt)
+            && !string.IsNullOrWhiteSpace(storedArchivedAt)
+            && DateTimeOffset.TryParse(storedArchivedAt, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTimeOffset parsedArchivedAt))
+        {
+            Volatile.Write(ref _archivedAtUtcTicks, parsedArchivedAt.UtcTicks);
+        }
+
+        if (meta.TryGetValue(MetaKeyStartedAtUtc, out string? storedStartedAt)
+            && !string.IsNullOrWhiteSpace(storedStartedAt)
+            && DateTimeOffset.TryParse(storedStartedAt, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTimeOffset parsedStartedAt))
+        {
+            Volatile.Write(ref _startedAtUtcTicks, parsedStartedAt.UtcTicks);
+        }
+
+        if (meta.TryGetValue(MetaKeyTemplateName, out string? storedTemplateName)
+            && !string.IsNullOrWhiteSpace(storedTemplateName))
+        {
+            Volatile.Write(ref _templateName, storedTemplateName.Trim());
+        }
+
+        if (meta.TryGetValue(MetaKeyLaunchTargetPath, out string? storedLaunchPath)
+            && !string.IsNullOrWhiteSpace(storedLaunchPath))
+        {
+            Volatile.Write(ref _launchTargetPath, storedLaunchPath.Trim());
+        }
+
+        if (meta.TryGetValue(MetaKeyLaunchTargetIsDirectory, out string? storedLaunchIsDir))
+        {
+            bool isDir = string.Equals(storedLaunchIsDir, "1", StringComparison.Ordinal)
+                || string.Equals(storedLaunchIsDir, "true", StringComparison.OrdinalIgnoreCase);
+            Volatile.Write(ref _launchTargetIsDirectoryFlag, isDir ? 1 : 0);
+        }
+
+        if (meta.TryGetValue(MetaKeyIsMonitoringEnabled, out string? storedMonitoringEnabled))
+        {
+            bool enabled = string.Equals(storedMonitoringEnabled, "1", StringComparison.Ordinal)
+                || string.Equals(storedMonitoringEnabled, "true", StringComparison.OrdinalIgnoreCase);
+            Volatile.Write(ref _isMonitoringEnabledMetaFlag, enabled ? 1 : 0);
+        }
+
+        if (meta.TryGetValue(MetaKeyIsForensicHold, out string? storedForensicHold))
+        {
+            bool hold = string.Equals(storedForensicHold, "1", StringComparison.Ordinal)
+                || string.Equals(storedForensicHold, "true", StringComparison.OrdinalIgnoreCase);
+            Volatile.Write(ref _isForensicHoldFlag, hold ? 1 : 0);
+        }
+
         int existingSchemaVersion = 0;
         bool hasStoredSchemaVersion = meta.TryGetValue(MetaKeySchemaVersion, out string? schemaVersion)
             && !string.IsNullOrWhiteSpace(schemaVersion)
@@ -4259,7 +4528,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         cmd.CommandText = """
             SELECT normalized_path, file_name, initial_action, first_sequence, latest_sequence,
                    last_write_utc, size_bytes, sha256, process_name, process_id, can_extract,
-                   source, is_from_disk_scan
+                   source, is_from_disk_scan, is_host_verified
             FROM artifacts
             WHERE normalized_path = @path
             LIMIT 1;

@@ -1217,6 +1217,34 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string SettingsTemplateDisableSmartAppControlLabel => GetApp("Settings.TemplateDisableSmartAppControlLabel");
     public string TipSettingsTemplateDisableSmartAppControl => GetApp("Tip.SettingsTemplateDisableSmartAppControl");
 
+    public string DialogDeleteSandboxKeepTelemetry => GetApp("Dialog.DeleteSandboxKeepTelemetry");
+    public string SettingsMaxRetainedEphemeralTelemetryLabel => GetApp("Settings.MaxRetainedEphemeralTelemetryLabel");
+    public string TipSettingsMaxRetainedEphemeralTelemetry => GetApp("Tip.SettingsMaxRetainedEphemeralTelemetry");
+    public string SettingsEphemeralRetentionNone => GetApp("Settings.EphemeralRetentionNone");
+    public string SettingsEphemeralRetentionUnlimited => GetApp("Settings.EphemeralRetentionUnlimited");
+    public string InspectorStatusArchived => GetApp("Inspector.StatusArchived");
+    public string InspectorOfflineScanDiskDestroyedTooltip => GetApp("Inspector.OfflineScanDiskDestroyedTooltip");
+    public string InspectorExportMemoryCapturesTooltip => GetApp("Inspector.ExportMemoryCapturesTooltip");
+    public string InspectorNoExtractableDiskDestroyedTooltip => GetApp("Inspector.NoExtractableDiskDestroyedTooltip");
+    public string InspectorArtifactDiskDestroyedTooltip => GetApp("Inspector.ArtifactDiskDestroyedTooltip");
+    public string InspectorEditButton => GetApp("Inspector.EditButton");
+    public string InspectorEditDoneButton => GetApp("Inspector.EditDoneButton");
+    public string InspectorEditSelectAll => GetApp("Inspector.EditSelectAll");
+    public string InspectorEditDeselectAll => GetApp("Inspector.EditDeselectAll");
+    public string InspectorEditExtractButton => GetApp("Inspector.EditExtractButton");
+    public string InspectorExtractSelectedTooltip => GetApp("Inspector.ExtractSelectedTooltip");
+    public string InspectorEditClearSelectionTooltip => GetApp("Inspector.EditClearSelectionTooltip");
+    public string InspectorExportReportButton => GetApp("Inspector.ExportReportButton");
+    public string InspectorExportReportTitle => GetApp("Inspector.ExportReportTitle");
+    public string InspectorMenuOpen => GetApp("Inspector.MenuOpen");
+    public string InspectorMenuExtractArtifacts => GetApp("Inspector.MenuExtractArtifacts");
+    public string InspectorMenuRename => GetApp("Inspector.MenuRename");
+    public string InspectorClearRecordAction => GetApp("Inspector.ClearRecordAction");
+    public string InspectorDeleteRecordTooltip => GetApp("Inspector.DeleteRecordTooltip");
+    public string InspectorClearRecordTooltip => GetApp("Inspector.ClearRecordTooltip");
+    public string InspectorDeleteConfirmTitle => GetApp("Inspector.DeleteConfirmTitle");
+    public string InspectorClearConfirmTitle => GetApp("Inspector.ClearConfirmTitle");
+
     public static bool HasAppKey(string? key) => AppStrings.HasKey(key);
 
     public static string GetApp(string key) => AppStrings.Get(key);

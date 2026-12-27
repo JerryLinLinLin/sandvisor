@@ -305,6 +305,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             _telemetryCoordinator.RecordHostNetworkEvent,
             _telemetryCoordinator.RecordHostSecuritySignal);
         _runtimeCoordinator.AttachTelemetryCleanup(_telemetryCoordinator.DeleteSandboxTelemetry);
+        _runtimeCoordinator.AttachTelemetryArchive(_telemetryCoordinator.ArchiveSandboxTelemetry);
         _runtimeCoordinator.AttachTelemetrySessionLifecycleHooks(
             _telemetryCoordinator.MarkSandboxStopped,
             _telemetryCoordinator.NotifyAgentRestarted,
@@ -312,6 +313,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         _runtimeCoordinator.AttachTelemetryCopiedInFilesHook(_telemetryCoordinator.RecordCopiedInFiles);
         _runtimeCoordinator.AttachBackgroundDiskMutationHook(InvalidateVhdxSizeCache);
         _storageCoordinator.AttachTelemetryCleanup(_telemetryCoordinator.DeleteSandboxTelemetry);
+        _storageCoordinator.AttachTelemetryArchive(_telemetryCoordinator.ArchiveSandboxTelemetry);
         _storageCoordinator.AttachTelemetryRename(_telemetryCoordinator.UpdateSandboxName);
         _execCoordinator = new SandboxExecCoordinator(
             _configStore,
@@ -389,6 +391,9 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         _runtimeCoordinator.SetDefaultApiHookingEnabled(
             state.Settings.EnableBehaviorMonitoring && state.Settings.EnableApiHooking);
         _telemetryCoordinator.SetMaxTelemetryStorageMb(state.Settings.MaxTelemetryStorageMb);
+        _telemetryCoordinator.SetMaxRetainedEphemeralTelemetryCount(
+            state.Settings.MaxRetainedEphemeralTelemetryCount,
+            enforceQuota: false);
 
         // Expire any stale boot-session reboot marker left over from a previous OS boot before evaluating prerequisites.
         _ = HostPrerequisiteEvaluator.HasActiveRebootPendingMarker(
@@ -424,6 +429,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 _logger,
                 cancellationToken).ConfigureAwait(false);
 
+            _telemetryCoordinator.ReconcileUnclosedEphemeralDatabasesOnStartup();
+
             _ = _hcnNetworkManager.TryStartWfpNetEventAudit(_runtimeCoordinator.OnHostWfpBlockedPacket);
 
             InitializeSystemPowerMonitor();
@@ -452,6 +459,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             {
                 LogNonElevatedStartup(_logger);
             }
+
+            _telemetryCoordinator.ReconcileUnclosedEphemeralDatabasesOnStartup();
         }
 
         LogOrchestratorInitialized(_logger, _configStore.DataRootPath, state.Sandboxes.Count, state.Templates.Count);
@@ -606,7 +615,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 "RENAMESANDBOX" =>
                     await _storageCoordinator.HandleRenameSandboxAsync(requestId, request.SandboxId, request.Name, caller, cancellationToken).ConfigureAwait(false),
                 "DELETESANDBOX" =>
-                    await _storageCoordinator.HandleDeleteSandboxAsync(requestId, request.SandboxId, caller, cancellationToken).ConfigureAwait(false),
+                    await _storageCoordinator.HandleDeleteSandboxAsync(requestId, request.SandboxId, caller, cancellationToken, keepTelemetry: request.KeepTelemetry == true).ConfigureAwait(false),
                 "LAUNCHSANDBOX" =>
                     await _runtimeCoordinator.HandleLaunchSandboxAsync(requestId, request.Launch, caller, cancellationToken).ConfigureAwait(false),
                 "STOPSANDBOX" =>
@@ -653,6 +662,12 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                     await _telemetryCoordinator.HandleExtractArtifactsAsync(requestId, request.ExtractArtifacts, caller, cancellationToken).ConfigureAwait(false),
                 "DUMPPROCESSMEMORY" =>
                     await _telemetryCoordinator.HandleDumpProcessMemoryAsync(requestId, request.DumpProcessMemory, caller, cancellationToken).ConfigureAwait(false),
+                "DELETESANDBOXTELEMETRY" =>
+                    await _telemetryCoordinator.HandleDeleteSandboxTelemetryAsync(requestId, request.DeleteTelemetry, caller, cancellationToken).ConfigureAwait(false),
+                "RENAMESANDBOXTELEMETRY" =>
+                    await _telemetryCoordinator.HandleRenameSandboxTelemetryAsync(requestId, request.RenameTelemetry, caller, cancellationToken).ConfigureAwait(false),
+                "EXPORTBEHAVIORREPORT" =>
+                    await _telemetryCoordinator.HandleExportBehaviorReportAsync(requestId, request.ExportBehaviorReport, caller, cancellationToken).ConfigureAwait(false),
                 "STAGEVERIFIEDUPDATEPACKAGE" =>
                     await _updateStagingCoordinator.HandleStageVerifiedUpdatePackageAsync(requestId, request.StageUpdatePackage, caller, cancellationToken).ConfigureAwait(false),
                 "CANCELLAUNCHOPERATION" =>
@@ -1461,6 +1476,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         _runtimeCoordinator.SetDefaultApiHookingEnabled(
             updated.EnableBehaviorMonitoring && updated.EnableApiHooking);
         _telemetryCoordinator.SetMaxTelemetryStorageMb(updated.MaxTelemetryStorageMb);
+        _telemetryCoordinator.SetMaxRetainedEphemeralTelemetryCount(updated.MaxRetainedEphemeralTelemetryCount);
         _activityLog.SetMaxStorageMb(updated.MaxActivityStorageMb);
         await _runtimeCoordinator.SyncRunningSessionsDebugLoggingAsync(isDebug, cancellationToken).ConfigureAwait(false);
 
@@ -1650,6 +1666,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 incoming.LogLevel?.Trim() ?? string.Empty,
                 StringComparison.OrdinalIgnoreCase)
             || current.MaxTelemetryStorageMb != incoming.MaxTelemetryStorageMb
+            || current.MaxRetainedEphemeralTelemetryCount != incoming.MaxRetainedEphemeralTelemetryCount
             || current.MaxActivityStorageMb != incoming.MaxActivityStorageMb
             || current.EnableBehaviorMonitoring != incoming.EnableBehaviorMonitoring
             || current.EnableApiHooking != incoming.EnableApiHooking

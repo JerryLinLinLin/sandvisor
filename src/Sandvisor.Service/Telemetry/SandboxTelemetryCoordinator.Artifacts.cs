@@ -82,6 +82,20 @@ internal sealed partial class SandboxTelemetryCoordinator
             SandboxProfile? profile = ServiceRequestHelpers.FindSandbox(stateDoc, trimmedId);
             if (profile is null)
             {
+                if (TryGetDatabaseOwnerSid(trimmedId, out string? dbOwnerSid))
+                {
+                    if (caller is not null && !IsAuthorizedForSandbox(caller, dbOwnerSid))
+                    {
+                        return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+                    }
+
+                    return new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: SandvisorLocalizer.Get("ServiceErr.OfflineScanDiskDestroyed"),
+                        ErrorCode: IpcErrorCodes.PreconditionFailed);
+                }
+
                 return new IpcResponse(
                     requestId,
                     Success: false,
@@ -299,6 +313,8 @@ internal sealed partial class SandboxTelemetryCoordinator
             }
 
             string? knownName = runningSession?.Name ?? profile?.Name;
+            bool hasDiskBacking = isRunning
+                || (!string.IsNullOrWhiteSpace(profile?.ActiveVhdxPath) && File.Exists(profile.ActiveVhdxPath));
             bool hasDb = TryExecuteWithDatabase(
                 trimmedId,
                 knownName,
@@ -306,7 +322,7 @@ internal sealed partial class SandboxTelemetryCoordinator
                 preOpenGuard: null,
                 db => (
                     SandboxName: db.SandboxName,
-                    Paths: ResolveArtifactGuestPaths(extractRequest.GuestPaths, db)),
+                    Paths: ResolveArtifactGuestPaths(extractRequest.GuestPaths, db, hasDiskBacking)),
                 out (string SandboxName, List<string> Paths) dbArtifactInfo,
                 ownerSid: runningSession?.OwnerSid ?? profile?.OwnerSid);
 
@@ -325,7 +341,7 @@ internal sealed partial class SandboxTelemetryCoordinator
 
             List<string> requestedGuestPaths = hasDb
                 ? dbArtifactInfo.Paths
-                : ResolveArtifactGuestPaths(extractRequest.GuestPaths, db: null);
+                : ResolveArtifactGuestPaths(extractRequest.GuestPaths, db: null, hasDiskBacking);
             if (requestedGuestPaths.Count == 0)
             {
                 return new IpcResponse(
@@ -525,14 +541,16 @@ internal sealed partial class SandboxTelemetryCoordinator
                     {
                         string activeVhdxPath = profile?.ActiveVhdxPath ?? string.Empty;
                         if (string.IsNullOrWhiteSpace(activeVhdxPath)
-                            || !ResourceIdValidator.IsPathWithinDirectory(activeVhdxPath, _configStore.DataRootPath))
+                            || !ResourceIdValidator.IsPathWithinDirectory(activeVhdxPath, _configStore.DataRootPath)
+                            || !File.Exists(activeVhdxPath))
                         {
                             if (stagedArtifacts.Count == 0)
                             {
                                 return new IpcResponse(
                                     requestId,
                                     Success: false,
-                                    ErrorMessage: SandvisorLocalizer.Get("ServiceErr.NoExtractableArtifacts"));
+                                    ErrorMessage: SandvisorLocalizer.Get("ServiceErr.NoExtractableArtifacts"),
+                                    ErrorCode: IpcErrorCodes.PreconditionFailed);
                             }
 
                             for (int idx = 0; idx < guestOnlyPaths.Count; idx++)
@@ -902,7 +920,8 @@ internal sealed partial class SandboxTelemetryCoordinator
 
     private static List<string> ResolveArtifactGuestPaths(
         IReadOnlyList<string>? explicitGuestPaths,
-        SandboxTelemetryDatabase? db)
+        SandboxTelemetryDatabase? db,
+        bool hasDiskBacking = true)
     {
         List<string> paths = [];
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -933,7 +952,7 @@ internal sealed partial class SandboxTelemetryCoordinator
             return paths;
         }
 
-        List<string> dbPaths = db.GetExtractableArtifactPaths(maxCandidates);
+        List<string> dbPaths = db.GetExtractableArtifactPaths(maxCandidates, hasDiskBacking);
         for (int i = 0; i < dbPaths.Count && paths.Count < maxCandidates; i++)
         {
             string cleaned = dbPaths[i].Trim();

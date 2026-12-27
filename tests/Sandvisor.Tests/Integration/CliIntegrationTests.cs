@@ -2231,4 +2231,158 @@ public sealed class CliIntegrationTests : IAsyncDisposable
             await orchestrator.DisposeAsync();
         }
     }
+
+    [Fact]
+    public async Task TelemetryHistoryCliCommandsAndKeepTelemetryDeleteWorkOverRealNamedPipeAsync()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string workspace = Path.Combine(Path.GetTempPath(), $"SandvisorCliHistory_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+        string dataRoot = Path.Combine(workspace, "data");
+        string pipeName = $"SandvisorTestCliHistory_{Guid.NewGuid():N}";
+        string exportHtml = Path.Combine(workspace, "cli-report.html");
+
+        try
+        {
+            await using RealCliServiceFixture fixture = await CreateRealServiceFixtureAsync(dataRoot, pipeName, ct);
+            string ownerSid = ProcessTokenHelper.GetCurrentUserSid();
+            DateTimeOffset t0 = DateTimeOffset.UtcNow.AddMinutes(-5);
+
+            // Seed one archived ephemeral record.
+            string ephId = "eph-a1b2c3d4";
+            string ephDbPath = SandboxTelemetryDatabase.GetDatabasePath(dataRoot, ephId);
+            using (var db = new SandboxTelemetryDatabase(ephId, "UnknownSetup.exe", ephDbPath))
+            {
+                db.MergeGuestBatch("UnknownSetup.exe", new GuestTelemetryBatch(
+                    LastSequence: 1,
+                    Processes: [new TelemetryProcessRecord(1234, 100, "UnknownSetup.exe", @"C:\UnknownSetup.exe", null, t0, t0.AddSeconds(20), 0, true, false)],
+                    Files: [],
+                    Registry: [],
+                    Network: []), ownerSid: ownerSid);
+                db.MarkArchived(new TelemetryArchiveMetadata(
+                    ephId, "UnknownSetup.exe", LifecycleMode.Ephemeral, ownerSid, "Default", null, false, t0, t0.AddSeconds(20), true, false));
+            }
+
+            // Seed one persistent sandbox to verify `sandbox delete --keep-telemetry`.
+            string persistId = "sbx-11223344";
+            string persistVhdx = Path.Combine(dataRoot, "sandboxes", persistId, "active.vhdx");
+            Directory.CreateDirectory(Path.GetDirectoryName(persistVhdx)!);
+            await File.WriteAllBytesAsync(persistVhdx, [0x01], ct);
+            await fixture.ConfigStore.UpsertSandboxAsync(new SandboxProfile(
+                Id: persistId,
+                Name: "CliKeepBox",
+                TemplateId: "tpl-1",
+                LifecycleMode: LifecycleMode.Persistent,
+                ActiveVhdxPath: persistVhdx,
+                SavedStateFilePath: null,
+                Resources: new ResourceQuotaSettings(),
+                Gpu: new GpuSettings(GpuMode.Disabled),
+                Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+                Redirection: new DeviceRedirectionSettings(),
+                SharedFolders: [],
+                Snapshots: [],
+                BorderAccentHex: "#0066CC",
+                PinnedOnHome: false,
+                CreatedAtUtc: t0,
+                LastUsedAtUtc: t0,
+                OwnerSid: ownerSid), ct);
+            string persistDbPath = SandboxTelemetryDatabase.GetDatabasePath(dataRoot, persistId);
+            using (var pdb = new SandboxTelemetryDatabase(persistId, "CliKeepBox", persistDbPath))
+            {
+                pdb.MergeGuestBatch("CliKeepBox", new GuestTelemetryBatch(
+                    LastSequence: 1,
+                    Processes: [new TelemetryProcessRecord(2000, 100, "demo.exe", @"C:\demo.exe", null, t0, t0.AddSeconds(5), 0, true, false)],
+                    Files: [],
+                    Registry: [],
+                    Network: []), ownerSid: ownerSid);
+            }
+
+            CliRuntimeEnvironment MakeEnv(StringWriter stdout, StringWriter stderr) => new(
+                pipeName: pipeName,
+                stdout: stdout,
+                stderr: stderr,
+                isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                userProfileDirectory: Path.Combine(workspace, "profile"),
+                currentDirectory: workspace,
+                getEnvironmentVariable: static _ => null);
+
+            // 1. telemetry list --archived --json
+            (int listExit, string listOut, string listErr) = await InvokeCliAsync(["telemetry", "list", "--archived", "--json"], MakeEnv);
+            Assert.Equal(CliExitCodes.Success, listExit);
+            Assert.True(string.IsNullOrWhiteSpace(listErr), listErr);
+            using (JsonDocument listDoc = JsonDocument.Parse(listOut))
+            {
+                JsonElement items = listDoc.RootElement.GetProperty("data").GetProperty("items");
+                Assert.Equal(1, items.GetArrayLength());
+                Assert.Equal(ephId, items[0].GetProperty("sandboxId").GetString());
+                Assert.True(items[0].GetProperty("isArchived").GetBoolean());
+            }
+
+            // 2. telemetry rename by name -> resolves archived record from overview!
+            (int renExit, _, string renErr) = await InvokeCliAsync(["telemetry", "rename", "UnknownSetup.exe", "Analyzed Sample", "--json"], MakeEnv);
+            Assert.Equal(CliExitCodes.Success, renExit);
+            Assert.True(string.IsNullOrWhiteSpace(renErr), renErr);
+
+            // 3. telemetry export -> writes self-contained HTML report.
+            (int expExit, _, string expErr) = await InvokeCliAsync(["telemetry", "export", "Analyzed Sample", "--format", "html", "-o", exportHtml, "--json"], MakeEnv);
+            Assert.Equal(CliExitCodes.Success, expExit);
+            Assert.True(string.IsNullOrWhiteSpace(expErr), expErr);
+            Assert.True(File.Exists(exportHtml));
+            Assert.Contains("Analyzed Sample", await File.ReadAllTextAsync(exportHtml, ct), StringComparison.Ordinal);
+
+            // 4. sandbox delete --keep-telemetry preserves DB as archived!
+            (int keepDelExit, _, string keepDelErr) = await InvokeCliAsync(["sandbox", "delete", persistId, "--keep-telemetry", "--yes", "--json"], MakeEnv);
+            Assert.Equal(CliExitCodes.Success, keepDelExit);
+            Assert.True(string.IsNullOrWhiteSpace(keepDelErr), keepDelErr);
+            Assert.False(File.Exists(persistVhdx));
+            Assert.True(File.Exists(persistDbPath));
+
+            // 5. telemetry delete removes both archived records.
+            (int delTelExit, _, string delTelErr) = await InvokeCliAsync(["telemetry", "delete", ephId, persistId, "--yes", "--json"], MakeEnv);
+            Assert.Equal(CliExitCodes.Success, delTelExit);
+            Assert.True(string.IsNullOrWhiteSpace(delTelErr), delTelErr);
+            Assert.False(File.Exists(ephDbPath));
+            Assert.False(File.Exists(persistDbPath));
+
+            // 6. settings get/set max-ephemeral-history (including negative positional '-1' for unlimited!)
+            (int getSetExit, string getSetOut, string getSetErr) = await InvokeCliAsync(["settings", "get", "max-ephemeral-history", "--json"], MakeEnv);
+            Assert.Equal(CliExitCodes.Success, getSetExit);
+            Assert.True(string.IsNullOrWhiteSpace(getSetErr), getSetErr);
+            Assert.Contains("\"50\"", getSetOut, StringComparison.Ordinal);
+
+            // Setting '-1' as a negative numeric positional must not trigger "Unknown option '-1'" (requires admin on service,
+            // so verify parsing succeeds and passes past CLI usage validation with Elevated override or checking exit code != Usage).
+            CliRuntimeEnvironment MakeAdminEnv(StringWriter stdout, StringWriter stderr) => new(
+                pipeName: pipeName,
+                stdout: stdout,
+                stderr: stderr,
+                isInteractiveOverride: false,
+                isElevatedOverride: true,
+                sessionIdOverride: 1,
+                userProfileDirectory: Path.Combine(workspace, "profile"),
+                currentDirectory: workspace,
+                getEnvironmentVariable: static _ => null);
+            (int negExit, _, string negErr) = await InvokeCliAsync(["settings", "set", "max-ephemeral-history", "-1", "--json"], MakeAdminEnv);
+            Assert.NotEqual(CliExitCodes.UsageError, negExit);
+            Assert.DoesNotContain("Unknown option '-1'", negErr, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                try
+                {
+                    Directory.Delete(workspace, recursive: true);
+                }
+                catch (IOException)
+                {
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+    }
 }

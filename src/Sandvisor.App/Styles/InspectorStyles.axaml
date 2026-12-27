@@ -427,4 +427,80 @@
     <Setter Property="HorizontalAlignment" Value="Stretch" />
     <Setter Property="ClipToBounds" Value="True" />
   </Style>
+
+  <!-- Inspector Overview Stopped Section Spacing & Edit Mode (Zero Divider Line, Minimalist Scheme A) -->
+  <Style Selector="StackPanel.OverviewRunningSection.EditDimmed">
+    <Setter Property="Opacity" Value="0.40" />
+    <Setter Property="IsHitTestVisible" Value="False" />
+  </Style>
+  <Style Selector="StackPanel.OverviewStoppedSection.HasRunningAbove">
+    <Setter Property="Margin" Value="0,24,0,0" />
+  </Style>
+  <Style Selector="Grid.OverviewStoppedHeader.IsTopSection">
+    <Setter Property="Margin" Value="0,0,252,0" />
+  </Style>
+
+  <Style Selector="Button.OverviewSpecimen.Stopped.EditSelected">
+    <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+  <Style Selector="Button.OverviewSpecimen.Stopped.EditSelected:pointerover">
+    <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+
+  <Style Selector="Border.OverviewEditCheckBox">
+    <Setter Property="Width" Value="16" />
+    <Setter Property="Height" Value="16" />
+    <Setter Property="CornerRadius" Value="4.5" />
+    <Setter Property="Background" Value="{DynamicResource MainBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
+    <Setter Property="BorderThickness" Value="1.25" />
+  </Style>
+  <Style Selector="Border.OverviewEditCheckBox.Checked">
+    <Setter Property="Background" Value="{DynamicResource AccentBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+  </Style>
+
+  <Style Selector="TextBox.SpecimenInlineRename">
+    <Setter Property="MinHeight" Value="24" />
+    <Setter Property="Height" Value="24" />
+    <Setter Property="Padding" Value="5,0" />
+    <Setter Property="CornerRadius" Value="5" />
+    <Setter Property="Background" Value="{DynamicResource MainBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="TextAlignment" Value="Center" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+  </Style>
+
+  <Style Selector="Border.OverviewEditActionBar">
+    <Setter Property="Background" Value="{DynamicResource ToastBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="CornerRadius" Value="12" />
+    <Setter Property="Padding" Value="14,7,10,7" />
+    <Setter Property="BoxShadow" Value="0 10 28 -6 #380F172A" />
+  </Style>
+  <Style Selector="Border.OverviewEditActionBar Button.BtnDanger.Compact">
+    <Setter Property="Height" Value="28" />
+    <Setter Property="Padding" Value="10,0" />
+    <Setter Property="FontSize" Value="12.5" />
+  </Style>
+
+  <Style Selector="Button.DangerIconBtn:pointerover">
+    <Setter Property="Background" Value="{DynamicResource DangerSoftBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource DangerBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+  </Style>
+  <Style Selector="Button.CompactIconOnly">
+    <Setter Property="Width" Value="30" />
+    <Setter Property="MinWidth" Value="30" />
+    <Setter Property="Padding" Value="0" />
+  </Style>
+  <Style Selector="MenuItem.DangerMenuItem">
+    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+  </Style>
 </Styles>

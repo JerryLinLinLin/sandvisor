@@ -52,6 +52,7 @@ public enum ModalDialogKind
 public sealed partial class ModalDialogViewModel : ObservableObject
 {
     private readonly Func<Task>? _onPrimaryAsync;
+    private readonly Func<bool, Task>? _onPrimaryWithCheckboxAsync;
     private readonly Func<Task>? _onSecondaryAsync;
     private readonly Action? _onCancel;
     private readonly Action _close;
@@ -67,7 +68,10 @@ public sealed partial class ModalDialogViewModel : ObservableObject
         string? cancelLabel = null,
         Func<Task>? onPrimaryAsync = null,
         Func<Task>? onSecondaryAsync = null,
-        Action? onCancel = null)
+        Action? onCancel = null,
+        string? checkboxLabel = null,
+        bool initialCheckboxChecked = false,
+        Func<bool, Task>? onPrimaryWithCheckboxAsync = null)
     {
         Kind = kind;
         Title = title;
@@ -76,7 +80,10 @@ public sealed partial class ModalDialogViewModel : ObservableObject
         IsPrimaryDanger = isPrimaryDanger;
         SecondaryLabel = secondaryLabel;
         CancelLabel = cancelLabel;
+        CheckboxLabel = checkboxLabel;
+        IsCheckboxChecked = initialCheckboxChecked;
         _onPrimaryAsync = onPrimaryAsync;
+        _onPrimaryWithCheckboxAsync = onPrimaryWithCheckboxAsync;
         _onSecondaryAsync = onSecondaryAsync;
         _onCancel = onCancel;
         _close = close;
@@ -102,11 +109,23 @@ public sealed partial class ModalDialogViewModel : ObservableObject
 
     public bool HasCancel => !string.IsNullOrWhiteSpace(CancelLabel);
 
+    public string? CheckboxLabel { get; }
+
+    public bool HasCheckbox => !string.IsNullOrWhiteSpace(CheckboxLabel);
+
+    [ObservableProperty]
+    public partial bool IsCheckboxChecked { get; set; }
+
     [RelayCommand]
     private async Task ExecutePrimaryAsync()
     {
+        bool checkboxChecked = IsCheckboxChecked;
         _close();
-        if (_onPrimaryAsync is not null)
+        if (_onPrimaryWithCheckboxAsync is not null)
+        {
+            await _onPrimaryWithCheckboxAsync(checkboxChecked);
+        }
+        else if (_onPrimaryAsync is not null)
         {
             await _onPrimaryAsync();
         }
