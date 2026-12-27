@@ -406,5 +406,16 @@
   "Activity.ForensicHoldTriggered": "{0} placed on forensic hold",
   "Activity.ForensicHoldTriggeredDetail": "Preserved sandbox disk and behavior records after suspicious tamper or termination activity",
   "Activity.ApiHookTamperDetected": "API monitoring tamper detected in {0}",
-  "Activity.ApiHookTamperDetectedDetail": "{0}"
+  "Activity.ApiHookTamperDetectedDetail": "{0}",
+  "ServiceErr.SandboxRestarting": "Sandbox '{0}' is restarting. Try again once it finishes.",
+  "Activity.SandboxRebooted": "Restarted {0}",
+  "Activity.SandboxRebootedDetail": "Restarted from inside the sandbox",
+  "Activity.MaintenanceRebooted": "Restarted {0} editor",
+  "Activity.MaintenanceRebootedDetail": "Restarted from inside the template editor",
+  "Activity.SandboxRebootFailed": "Could not restart {0}",
+  "Activity.SandboxRebootLoopStopped": "Stopped {0} after repeated restarts",
+  "Activity.SandboxRebootLoopStoppedDetail": "The sandbox restarted too many times in a short period and was stopped automatically",
+  "Activity.SandboxGuestCrashed": "{0} stopped unexpectedly",
+  "Activity.SandboxGuestCrashedDetail": "Windows inside the sandbox crashed or encountered a fatal error",
+  "Activity.RebootPlan9ShareSkipped": "Skipped unavailable shared folder '{0}' after restarting {1}"
 }

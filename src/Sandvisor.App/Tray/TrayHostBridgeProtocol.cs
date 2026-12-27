@@ -96,6 +96,9 @@ internal sealed record TrayBridgeRequest(
     string? SandboxLabel = null,
     IReadOnlyList<string>? ActiveSandboxIds = null,
     bool? IncludeMaintenanceInReconcile = null,
+    IReadOnlyList<RunningSandboxInfo>? RunningSandboxes = null,
+    bool? HasRestartingTemplateMaintenance = null,
+    bool? HasActiveTemplateMaintenance = null,
     bool? DebugLoggingEnabled = null,
     string? NotificationTitle = null,
     string? NotificationMessage = null,
@@ -1157,6 +1160,58 @@ internal sealed class TrayBridgeRailController : IRailSessionController
             Command: TrayBridgeCommands.ReconcileRunningSandboxes,
             ActiveSandboxIds: [.. activeSandboxIds],
             IncludeMaintenanceInReconcile: includeMaintenance)).ConfigureAwait(false);
+        if (response.Success && response.WorkerProcessIdsBySandbox is not null)
+        {
+            ReplaceWorkerProcessIds(response.WorkerProcessIdsBySandbox, response.WorkerProcessIdsVersion);
+        }
+    }
+
+    public async Task ReconcileRunningSandboxesAsync(
+        IReadOnlyList<RunningSandboxInfo> runningSandboxes,
+        bool includeMaintenance,
+        bool hasRestartingTemplateMaintenance = false,
+        bool hasActiveTemplateMaintenance = false)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        var activeIds = new HashSet<string>(runningSandboxes.Count, StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < runningSandboxes.Count; i++)
+        {
+            if (runningSandboxes[i].State != SandboxInstanceState.Restarting)
+            {
+                activeIds.Add(runningSandboxes[i].SandboxId);
+            }
+        }
+
+        foreach (string key in _trackedWindowCounts.Keys)
+        {
+            if (!includeMaintenance && key.StartsWith("maint-", StringComparison.OrdinalIgnoreCase))
+            {
+                if (hasRestartingTemplateMaintenance)
+                {
+                    _trackedWindowCounts.TryRemove(key, out _);
+                }
+
+                continue;
+            }
+
+            if (!activeIds.Contains(key))
+            {
+                _trackedWindowCounts.TryRemove(key, out _);
+            }
+        }
+
+        TrayBridgeResponse response = await _bridge.SendRequestAsync(new TrayBridgeRequest(
+            RequestId: Guid.NewGuid().ToString("N"),
+            Command: TrayBridgeCommands.ReconcileRunningSandboxes,
+            ActiveSandboxIds: [.. activeIds],
+            IncludeMaintenanceInReconcile: includeMaintenance,
+            RunningSandboxes: runningSandboxes,
+            HasRestartingTemplateMaintenance: hasRestartingTemplateMaintenance,
+            HasActiveTemplateMaintenance: hasActiveTemplateMaintenance)).ConfigureAwait(false);
         if (response.Success && response.WorkerProcessIdsBySandbox is not null)
         {
             ReplaceWorkerProcessIds(response.WorkerProcessIdsBySandbox, response.WorkerProcessIdsVersion);

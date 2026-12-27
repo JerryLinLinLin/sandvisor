@@ -11,6 +11,7 @@ internal static class RailTrackerActions
     public const string Update = "update";
     public const string AttachPid = "attach-pid";
     public const string Exited = "exited";
+    public const string OsShutdown = "os-shutdown";
     public const string Diagnostic = "diagnostic";
 }
 

@@ -54,13 +54,47 @@ internal sealed partial class SandboxRuntimeCoordinator
             {
                 // Template maintenance runs a full desktop RDP session (not RAIL process tracking).
                 // Stay alive until the maintenance VM actually exits so guest-initiated shutdown
-                // automatically re-seals the template and replenishes warm standby.
-                string? exitEventData = await vmExitTask.ConfigureAwait(false);
-                session.CancelExecLifetime();
-                if (!watcherToken.IsCancellationRequested)
+                // automatically re-seals the template, while running a lightweight poll strictly
+                // to observe advisory OsShutdownPending hints (never marking maintenance unhealthy).
+                while (!watcherToken.IsCancellationRequested)
                 {
-                    RecordExternalVmExit(session, exitEventData);
-                    await CleanupExitedSessionAsync(session, watcherToken).ConfigureAwait(false);
+                    Task delayTask = Task.Delay(_processPollInterval, watcherToken);
+                    Task completed = await Task.WhenAny(vmExitTask, delayTask).ConfigureAwait(false);
+
+                    if (completed == vmExitTask)
+                    {
+                        if (!watcherToken.IsCancellationRequested)
+                        {
+                            string? exitEventData = await vmExitTask.ConfigureAwait(false);
+                            await HandleObservedVmExitAsync(session, exitEventData, watcherToken).ConfigureAwait(false);
+                        }
+
+                        return;
+                    }
+
+                    if (watcherToken.IsCancellationRequested || session.RuntimeVmId == Guid.Empty)
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        GuestActiveProcessProbeResult probe = await _probeActiveProcessesAsync(session.RuntimeVmId, watcherToken)
+                            .ConfigureAwait(false);
+                        if (probe.FailureKind == GuestProbeFailureKind.None
+                            && probe.Response is { Success: true, OsShutdownPending: true })
+                        {
+                            _ = session.TryBeginOsShutdownGraceWindow();
+                        }
+                    }
+                    catch (OperationCanceledException) when (watcherToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    {
+                        // Best-effort advisory shutdown probe for maintenance sessions.
+                    }
                 }
 
                 return;
@@ -86,12 +120,10 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                 if (completed == vmExitTask)
                 {
-                    session.CancelExecLifetime();
                     if (!watcherToken.IsCancellationRequested)
                     {
                         string? exitEventData = await vmExitTask.ConfigureAwait(false);
-                        RecordExternalVmExit(session, exitEventData);
-                        await CleanupExitedSessionAsync(session, watcherToken).ConfigureAwait(false);
+                        await HandleObservedVmExitAsync(session, exitEventData, watcherToken).ConfigureAwait(false);
                     }
 
                     return;
@@ -135,6 +167,13 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                     if (probe.FailureKind != GuestProbeFailureKind.None || status is not { Success: true } || !validInstanceId)
                     {
+                        if (session.IsOsShutdownGraceActive)
+                        {
+                            // Guest OS shutdown/reboot is actively tearing down GuestAgent; defer
+                            // unresponsive/tamper escalation strictly within the one-shot 45s grace window.
+                            continue;
+                        }
+
                         int failures = session.IncrementConsecutiveProbeFailures();
                         int tamperProbes = session.IncrementConsecutiveTamperProbes();
                         if (failures >= _agentUnresponsiveFailureThreshold)
@@ -177,6 +216,11 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                     session.ConsecutiveProbeFailures = 0;
                     session.ConsecutiveTamperProbes = 0;
+
+                    if (status.OsShutdownPending == true)
+                    {
+                        _ = session.TryBeginOsShutdownGraceWindow();
+                    }
 
                     _ = GuestControlClient.TryNormalizeAgentInstanceId(status.AgentInstanceId, out string? incomingInstanceId);
                     bool agentRestarted = false;
@@ -280,9 +324,10 @@ internal sealed partial class SandboxRuntimeCoordinator
                     if (status.ProcessTreeExited == true)
                     {
                         // Zero-trust rule: NEVER trust ProcessTreeExited == true when GuestAgent health
-                        // is degraded/tampered or a forensic hold is active, so a hostile guest cannot
-                        // self-trigger ephemeral VHDX and telemetry deletion.
-                        if (session.AgentHealth != GuestAgentHealth.Healthy || session.IsForensicHoldActive)
+                        // is degraded/tampered, forensic hold is active, or the one-shot OS shutdown grace window is active.
+                        if (session.AgentHealth != GuestAgentHealth.Healthy
+                            || session.IsForensicHoldActive
+                            || session.IsOsShutdownGraceActive)
                         {
                             LogUntrustedProcessTreeExitIgnored(
                                 _logger,
@@ -347,6 +392,46 @@ internal sealed partial class SandboxRuntimeCoordinator
                 await ReleaseVmExitCallbackAsync().ConfigureAwait(false);
             }
         }
+    }
+
+    private async Task HandleObservedVmExitAsync(
+        ActiveSandboxSession session,
+        string? exitEventData,
+        CancellationToken watcherToken)
+    {
+        HcsVmExitInfo exitInfo = HcsExitStatusParser.Parse(exitEventData);
+        HcsVmExitClassification classification = exitInfo.Classification;
+        RecordExternalVmExit(session, exitEventData);
+
+        if (classification == HcsVmExitClassification.GuestReset)
+        {
+            bool startedDetachedReboot = await TryStartDetachedGuestRebootAsync(session, exitEventData)
+                .ConfigureAwait(false);
+            if (startedDetachedReboot)
+            {
+                // Return immediately so WatcherTask ends cleanly before detached reboot runs Phase A/B/C.
+                return;
+            }
+        }
+        else if (classification is HcsVmExitClassification.GuestCrash or HcsVmExitClassification.Abnormal)
+        {
+            _activityLog?.Record(
+                session.IsTemplateMaintenance ? ActivityCategory.Template : ActivityCategory.Sandbox,
+                ActivitySeverity.Error,
+                SandvisorLocalizer.Format("Activity.SandboxGuestCrashed", session.Name),
+                SandvisorLocalizer.Get("Activity.SandboxGuestCrashedDetail"),
+                session.SandboxId,
+                titleKey: "Activity.SandboxGuestCrashed",
+                titleArgs: [session.Name],
+                detailKey: "Activity.SandboxGuestCrashedDetail",
+                diagnosticTrace: string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"vmId={session.ComputeSystemId}\nsandboxId={session.SandboxId}\nclassification={classification}\nexitData={DiagnosticExceptionFormatter.TruncateSingleLine(exitEventData ?? "none", 1024)}"),
+                ownerSid: session.IsTemplateMaintenance ? null : session.OwnerSid);
+        }
+
+        session.CancelExecLifetime();
+        await CleanupExitedSessionAsync(session, watcherToken).ConfigureAwait(false);
     }
 
     private Task<string?> CreateVmExitMonitorTask(ActiveSandboxSession session, CancellationToken exitToken)
@@ -834,7 +919,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         ActiveSandboxSession session,
         CancellationToken cancellationToken)
     {
-        if (!session.IsTelemetryEnabled || session.IsTemplateMaintenance)
+        if (!session.IsTelemetryEnabled || session.IsTemplateMaintenance || session.IsOsShutdownGraceActive)
         {
             return;
         }
@@ -891,7 +976,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             return;
         }
 
-        if ((DateTimeOffset.UtcNow - session.StartedAtUtc) < s_networkAuditBootGracePeriod)
+        if ((DateTimeOffset.UtcNow - session.CurrentBootStartedAtUtc) < s_networkAuditBootGracePeriod)
         {
             return;
         }

@@ -1637,11 +1637,12 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
 
             // 4a) Unexpected server-initiated disconnect (reason=3, e.g. RdpIdd crash) while elevated must emit an error
             // toast and must NOT pop up the "Seal now?" modal.
+            viewModel.UnexpectedDisconnectReprobeDelay = TimeSpan.FromMilliseconds(20);
             viewModel.Notifications.Clear();
             rail.EmitWindowCount(maintSandboxId, 1);
             PumpUi(window);
             rail.EmitSessionDisconnected(maintSandboxId, disconnectReason: 3, extendedDisconnectReason: 0);
-            await Task.Delay(50);
+            await Task.Delay(100);
             PumpUi(window);
             Assert.False(viewModel.TemplateSoftwareModal.ShowRdpActiveBanner);
             Assert.False(viewModel.HasActiveDialog);
@@ -1657,7 +1658,7 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             rail.EmitWindowCount(maintSandboxId, 1);
             PumpUi(window);
             rail.EmitSessionDisconnected(maintSandboxId, disconnectReason: 3, extendedDisconnectReason: 0);
-            await Task.Delay(50);
+            await Task.Delay(100);
             PumpUi(window);
             Assert.False(viewModel.HasActiveDialog);
             Assert.Contains(viewModel.Notifications, n => n.Severity == ToastSeverity.Error && n.Title == editableTemplate.Name);

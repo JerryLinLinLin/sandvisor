@@ -23,6 +23,7 @@ public sealed partial class MainViewModel
         CurrentVersion: SettingsViewModel.ResolveCurrentVersionNumber());
     private bool _hasOtherUsersRunningSandboxes;
     private bool _hasActiveTemplateMaintenance;
+    private bool _hasRestartingTemplateMaintenance;
     private bool _shownPostUpdateToast;
 
     internal UpdateStateSnapshot UpdateState => _updateState;
@@ -578,7 +579,7 @@ public sealed partial class MainViewModel
         var list = new List<RunningSandboxInfo>();
         for (int i = 0; i < _lastRunning.Count; i++)
         {
-            if (_lastRunning[i].State != SandboxInstanceState.Maintenance)
+            if (!_lastRunning[i].IsTemplateMaintenance)
             {
                 list.Add(_lastRunning[i]);
             }

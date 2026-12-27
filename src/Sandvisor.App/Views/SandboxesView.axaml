@@ -102,7 +102,15 @@
                                      Classes.On="{Binding IsDotOn}"
                                      Classes.Warn="{Binding IsDotWarn}"
                                      Classes.Blue="{Binding IsDotBlue}"
-                                     Classes.Off="{Binding IsDotOff}" />
+                                     Classes.Off="{Binding IsDotOff}"
+                                     IsVisible="{Binding ShowStatusDot}" />
+                            <controls:SvgIcon Classes="RestartSpinIcon"
+                                              Kind="Refresh"
+                                              IconSize="13"
+                                              StrokeThickness="1.8"
+                                              HorizontalAlignment="Center"
+                                              VerticalAlignment="Center"
+                                              IsVisible="{Binding ShowRestartSpinIcon}" />
                           </Panel>
 
                           <TextBlock Grid.Column="1"
@@ -205,7 +213,15 @@
                                  Classes.On="{Binding IsDotOn}"
                                  Classes.Warn="{Binding IsDotWarn}"
                                  Classes.Blue="{Binding IsDotBlue}"
-                                 Classes.Off="{Binding IsDotOff}" />
+                                 Classes.Off="{Binding IsDotOff}"
+                                 IsVisible="{Binding ShowStatusDot}" />
+                        <controls:SvgIcon Classes="RestartSpinIcon"
+                                          Kind="Refresh"
+                                          IconSize="13"
+                                          StrokeThickness="1.8"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center"
+                                          IsVisible="{Binding ShowRestartSpinIcon}" />
                       </Panel>
                     </Button>
                   </DataTemplate>
@@ -304,7 +320,16 @@
                          Classes.On="{Binding IsSelectedDotOn}"
                          Classes.Warn="{Binding IsSelectedDotWarn}"
                          Classes.Blue="{Binding IsSelectedDotBlue}"
-                         Classes.Off="{Binding IsSelectedDotOff}" />
+                         Classes.Off="{Binding IsSelectedDotOff}"
+                         IsVisible="{Binding ShowSelectedStatusDot}" />
+                <controls:SvgIcon x:Name="SelectedSandboxHeaderRestartIcon"
+                                  Classes="RestartSpinIcon"
+                                  Kind="Refresh"
+                                  IconSize="14"
+                                  StrokeThickness="1.8"
+                                  HorizontalAlignment="Center"
+                                  VerticalAlignment="Center"
+                                  IsVisible="{Binding ShowSelectedRestartSpinIcon}" />
               </Panel>
               <Panel x:Name="SelectedSandboxHeaderStatusPanel"
                      DockPanel.Dock="Right"
@@ -318,6 +343,15 @@
                            Foreground="{DynamicResource InkMutedBrush}"
                            VerticalAlignment="Center"
                            IsVisible="{Binding ShowSelectedStatusNormal}" />
+                <TextBlock x:Name="SelectedSandboxHeaderStatusRestarting"
+                           Text="{Binding SelectedStatusText}"
+                           ToolTip.Tip="{Binding SelectedStatusText}"
+                           TextTrimming="CharacterEllipsis"
+                           FontSize="12.5"
+                           FontWeight="Medium"
+                           Foreground="{DynamicResource AccentTextBrush}"
+                           VerticalAlignment="Center"
+                           IsVisible="{Binding ShowSelectedStatusRestarting}" />
                 <TextBlock x:Name="SelectedSandboxHeaderStatusWarn"
                            Text="{Binding SelectedStatusText}"
                            ToolTip.Tip="{Binding SelectedStatusText}"

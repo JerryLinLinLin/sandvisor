@@ -308,6 +308,7 @@ internal sealed partial class TrayDaemonHost
                             arguments: cmd?.Arguments,
                             gracePeriodSeconds: graceSeconds,
                             cancellationToken: ct).ConfigureAwait(false);
+                        TrackActiveDisplaySession(launched, redirection, graceSeconds);
                     }
                     catch (Exception connectEx) when (connectEx is not OperationCanceledException and not OutOfMemoryException)
                     {
@@ -395,8 +396,10 @@ internal sealed partial class TrayDaemonHost
             return;
         }
 
+        bool needsFastPoll = HasRestartingOrPendingDisplaySessions();
         bool needsWatchdog = !_bridgeServer.IsUiConnected
             && (_railController.HasActiveSessions
+                || HasActiveOrPendingDisplaySessions()
                 || Volatile.Read(ref _lastKnownRunningCount) > 0
                 || Volatile.Read(ref _activeBackgroundLaunches) > 0
                 || Volatile.Read(ref _hasActiveSoftwareJob) != 0);
@@ -408,14 +411,17 @@ internal sealed partial class TrayDaemonHost
                 return;
             }
 
-            if (needsWatchdog && !_watchdogArmed)
+            if (needsWatchdog && (!_watchdogArmed || _watchdogUsingFastInterval != needsFastPoll))
             {
                 _watchdogArmed = true;
-                _watchdogTimer.Change(s_backgroundWatchdogInterval, s_backgroundWatchdogInterval);
+                _watchdogUsingFastInterval = needsFastPoll;
+                TimeSpan interval = needsFastPoll ? s_rebootWatchdogInterval : s_backgroundWatchdogInterval;
+                _watchdogTimer.Change(interval, interval);
             }
             else if (!needsWatchdog && _watchdogArmed)
             {
                 _watchdogArmed = false;
+                _watchdogUsingFastInterval = false;
                 _watchdogTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
                 _backend.CloseIdleConnections();
             }
@@ -471,17 +477,13 @@ internal sealed partial class TrayDaemonHost
                 IReadOnlyList<RunningSandboxInfo> running = response.RunningSandboxes ?? [];
                 Volatile.Write(ref _lastKnownRunningCount, running.Count);
 
-                var activeIds = new HashSet<string>(running.Count, StringComparer.OrdinalIgnoreCase);
-                for (int i = 0; i < running.Count; i++)
-                {
-                    activeIds.Add(running[i].SandboxId);
-                }
-
                 // Unprivileged GetStatus intentionally omits maint-* template maintenance sessions; only reconcile
-                // maintenance workers when the caller holds admin access.
-                await _railController.ReconcileRunningSandboxesAsync(
-                    activeIds,
-                    includeMaintenance: response.HasAdminAccess).ConfigureAwait(false);
+                // maintenance workers when the caller holds admin access (or when a maintenance reboot is reported).
+                await ReconcileDisplaySessionsAsync(
+                    running,
+                    includeMaintenance: response.HasAdminAccess,
+                    hasRestartingTemplateMaintenance: response.HasRestartingTemplateMaintenance,
+                    hasActiveTemplateMaintenance: response.HasActiveTemplateMaintenance).ConfigureAwait(false);
                 NotifyUnresponsiveGuestAgents(running);
                 ObserveBackgroundSoftwareJob(response.TemplateSoftwareJob);
             }
@@ -507,7 +509,8 @@ internal sealed partial class TrayDaemonHost
         for (int i = 0; i < runningSandboxes.Count; i++)
         {
             RunningSandboxInfo running = runningSandboxes[i];
-            if (running.State == SandboxInstanceState.Maintenance
+            if (running.IsTemplateMaintenance
+                || running.State == SandboxInstanceState.Restarting
                 || running.AgentHealth == GuestAgentHealth.Healthy)
             {
                 continue;
@@ -643,5 +646,360 @@ internal sealed partial class TrayDaemonHost
                 tag: $"swjob-{job.TemplateId}",
                 group: "sandvisor-software");
         }
+    }
+
+    // ---------- Single-Owner Display Session Tracking & Post-Reboot Silent RAIL/Desktop Reconnect ----------
+
+    private sealed class TrackedDisplaySession
+    {
+        public required string SandboxId { get; init; }
+        public required string LastComputeSystemId { get; set; }
+        public required bool UseFullDesktopRdp { get; init; }
+        public required DeviceRedirectionSettings Redirection { get; set; }
+        public required int GracePeriodSeconds { get; set; }
+        public bool PendingReconnect { get; set; }
+        public string? ReconnectTargetComputeSystemId { get; set; }
+        public int ReconnectAttempts { get; set; }
+        public bool ReconnectInFlight { get; set; }
+    }
+
+    private void TrackActiveDisplaySession(
+        RunningSandboxInfo sandbox,
+        DeviceRedirectionSettings redirection,
+        int gracePeriodSeconds)
+    {
+        if (string.IsNullOrWhiteSpace(sandbox.SandboxId) || string.IsNullOrWhiteSpace(sandbox.ComputeSystemId))
+        {
+            return;
+        }
+
+        lock (_displaySessionsLock)
+        {
+            if (_activeDisplaySessions.TryGetValue(sandbox.SandboxId, out TrackedDisplaySession? existing))
+            {
+                existing.LastComputeSystemId = sandbox.ComputeSystemId;
+                existing.Redirection = sandbox.EffectiveRedirection ?? redirection;
+                existing.GracePeriodSeconds = gracePeriodSeconds;
+                existing.PendingReconnect = false;
+                existing.ReconnectTargetComputeSystemId = null;
+                existing.ReconnectAttempts = 0;
+            }
+            else
+            {
+                _activeDisplaySessions[sandbox.SandboxId] = new TrackedDisplaySession
+                {
+                    SandboxId = sandbox.SandboxId,
+                    LastComputeSystemId = sandbox.ComputeSystemId,
+                    UseFullDesktopRdp = sandbox.UseFullDesktopRdp,
+                    Redirection = sandbox.EffectiveRedirection ?? redirection,
+                    GracePeriodSeconds = gracePeriodSeconds,
+                };
+            }
+        }
+    }
+
+    private void UntrackDisplaySession(string sandboxId)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return;
+        }
+
+        lock (_displaySessionsLock)
+        {
+            _activeDisplaySessions.Remove(sandboxId);
+        }
+    }
+
+    private void MarkDisplaySessionPendingReconnect(string sandboxId)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return;
+        }
+
+        lock (_displaySessionsLock)
+        {
+            if (_activeDisplaySessions.TryGetValue(sandboxId, out TrackedDisplaySession? existing))
+            {
+                existing.PendingReconnect = true;
+            }
+        }
+    }
+
+    private bool HasActiveOrPendingDisplaySessions()
+    {
+        lock (_displaySessionsLock)
+        {
+            return _activeDisplaySessions.Count > 0;
+        }
+    }
+
+    private bool HasRestartingOrPendingDisplaySessions()
+    {
+        lock (_displaySessionsLock)
+        {
+            foreach (TrackedDisplaySession session in _activeDisplaySessions.Values)
+            {
+                if (session.PendingReconnect || session.ReconnectInFlight)
+                {
+                    return true;
+                }
+            }
+        }
+
+        lock (_flyoutStateLock)
+        {
+            for (int i = 0; i < _lastKnownRunningSandboxes.Count; i++)
+            {
+                if (_lastKnownRunningSandboxes[i].State == SandboxInstanceState.Restarting)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private async Task ReconcileDisplaySessionsAsync(
+        IReadOnlyList<RunningSandboxInfo> running,
+        bool includeMaintenance,
+        bool hasRestartingTemplateMaintenance,
+        bool hasActiveTemplateMaintenance)
+    {
+        await _railController.ReconcileRunningSandboxesAsync(
+            running,
+            includeMaintenance,
+            hasRestartingTemplateMaintenance).ConfigureAwait(false);
+
+        Dictionary<string, RunningSandboxInfo> byId = new(running.Count, StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < running.Count; i++)
+        {
+            byId[running[i].SandboxId] = running[i];
+        }
+
+        List<(RunningSandboxInfo Sandbox, DeviceRedirectionSettings Redirection, int GraceSeconds)>? reconnectTargets = null;
+        lock (_displaySessionsLock)
+        {
+            List<string>? toRemove = null;
+            foreach (KeyValuePair<string, TrackedDisplaySession> entry in _activeDisplaySessions)
+            {
+                string sandboxId = entry.Key;
+                TrackedDisplaySession tracked = entry.Value;
+                bool isMaint = sandboxId.StartsWith("maint-", StringComparison.OrdinalIgnoreCase);
+
+                if (!byId.TryGetValue(sandboxId, out RunningSandboxInfo? current))
+                {
+                    if (!includeMaintenance && isMaint)
+                    {
+                        if (hasRestartingTemplateMaintenance)
+                        {
+                            tracked.PendingReconnect = true;
+                        }
+                        else if (!hasActiveTemplateMaintenance)
+                        {
+                            toRemove ??= [];
+                            toRemove.Add(sandboxId);
+                        }
+                        else
+                        {
+                            tracked.PendingReconnect = false;
+                        }
+
+                        continue;
+                    }
+
+                    toRemove ??= [];
+                    toRemove.Add(sandboxId);
+                    continue;
+                }
+
+                if (current.State == SandboxInstanceState.Restarting)
+                {
+                    tracked.PendingReconnect = true;
+                    continue;
+                }
+
+                if (current.State is SandboxInstanceState.Running or SandboxInstanceState.Maintenance
+                    && current.LocalRdpTunnelPort > 0
+                    && !string.Equals(current.ComputeSystemId, tracked.LastComputeSystemId, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (tracked.ReconnectInFlight)
+                    {
+                        continue;
+                    }
+
+                    if (!string.Equals(tracked.ReconnectTargetComputeSystemId, current.ComputeSystemId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        tracked.ReconnectTargetComputeSystemId = current.ComputeSystemId;
+                        tracked.ReconnectAttempts = 0;
+                    }
+
+                    if (tracked.ReconnectAttempts >= MaxPostRebootReconnectAttempts)
+                    {
+                        tracked.PendingReconnect = false;
+                        continue;
+                    }
+
+                    tracked.ReconnectAttempts++;
+                    tracked.ReconnectInFlight = true;
+                    tracked.PendingReconnect = false;
+                    reconnectTargets ??= [];
+                    reconnectTargets.Add((
+                        current,
+                        current.EffectiveRedirection ?? tracked.Redirection,
+                        tracked.GracePeriodSeconds));
+                }
+            }
+
+            if (toRemove is not null)
+            {
+                for (int i = 0; i < toRemove.Count; i++)
+                {
+                    _activeDisplaySessions.Remove(toRemove[i]);
+                }
+            }
+        }
+
+        if (reconnectTargets is null)
+        {
+            return;
+        }
+
+        for (int i = 0; i < reconnectTargets.Count; i++)
+        {
+            (RunningSandboxInfo targetSandbox, DeviceRedirectionSettings redirection, int graceSeconds) = reconnectTargets[i];
+            _ = Task.Run(
+                () => ReconnectAfterGuestRebootAsync(targetSandbox, redirection, graceSeconds),
+                CancellationToken.None);
+        }
+    }
+
+    private async Task ReconnectAfterGuestRebootAsync(
+        RunningSandboxInfo sandbox,
+        DeviceRedirectionSettings redirection,
+        int gracePeriodSeconds)
+    {
+        if (_disposed || _exiting)
+        {
+            return;
+        }
+
+        lock (_displaySessionsLock)
+        {
+            if (!_activeDisplaySessions.TryGetValue(sandbox.SandboxId, out TrackedDisplaySession? active)
+                || !active.ReconnectInFlight
+                || !string.Equals(active.ReconnectTargetComputeSystemId, sandbox.ComputeSystemId, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+        }
+
+        bool succeeded = false;
+        bool shouldDisconnectOrphan = false;
+        try
+        {
+            AppDiagnostics.Info(
+                "TrayHost",
+                $"Silently reconnecting display session after guest OS reboot for sandbox='{sandbox.SandboxId}' vmId='{sandbox.ComputeSystemId}' fullDesktop={sandbox.UseFullDesktopRdp}.");
+            await _railController.ConnectAndLaunchAsync(
+                sandbox,
+                redirection,
+                guestExecutablePath: null,
+                guestFilePath: null,
+                guestWorkingDirectory: null,
+                arguments: null,
+                gracePeriodSeconds: gracePeriodSeconds,
+                cancellationToken: _shutdownCts.Token).ConfigureAwait(false);
+            succeeded = true;
+            PushWorkerProcessIdsToUi();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Warning(
+                "TrayHost",
+                $"Silent post-reboot display reconnect failed for sandbox='{sandbox.SandboxId}' vmId='{sandbox.ComputeSystemId}': {ex.Message}",
+                ex);
+        }
+        finally
+        {
+            lock (_displaySessionsLock)
+            {
+                if (_activeDisplaySessions.TryGetValue(sandbox.SandboxId, out TrackedDisplaySession? tracked))
+                {
+                    tracked.ReconnectInFlight = false;
+                    if (succeeded)
+                    {
+                        tracked.LastComputeSystemId = sandbox.ComputeSystemId;
+                        tracked.Redirection = sandbox.EffectiveRedirection ?? redirection;
+                        tracked.PendingReconnect = false;
+                        tracked.ReconnectTargetComputeSystemId = null;
+                        tracked.ReconnectAttempts = 0;
+                    }
+                    else
+                    {
+                        tracked.PendingReconnect = tracked.ReconnectAttempts < MaxPostRebootReconnectAttempts;
+                    }
+                }
+                else if (succeeded)
+                {
+                    shouldDisconnectOrphan = true;
+                }
+            }
+
+            UpdateBackgroundWatchdogSchedule();
+        }
+
+        if (shouldDisconnectOrphan)
+        {
+            await _railController.DisconnectSandboxAsync(sandbox.SandboxId).ConfigureAwait(false);
+            PushWorkerProcessIdsToUi();
+        }
+    }
+
+    private static RunningSandboxInfo? FindRunningSandbox(
+        IReadOnlyList<RunningSandboxInfo> running,
+        string sandboxId)
+    {
+        for (int i = 0; i < running.Count; i++)
+        {
+            if (string.Equals(running[i].SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+            {
+                return running[i];
+            }
+        }
+
+        return null;
+    }
+
+    private static bool HasAnyTemplateMaintenance(IReadOnlyList<RunningSandboxInfo> running)
+    {
+        for (int i = 0; i < running.Count; i++)
+        {
+            if (running[i].IsTemplateMaintenance)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsSandboxRebootingOrShuttingDown(
+        RunningSandboxInfo? runningMatch,
+        bool isMaintenance,
+        IpcResponse statusResp)
+    {
+        if (runningMatch is not null
+            && (runningMatch.State == SandboxInstanceState.Restarting || runningMatch.IsOsShutdownPending))
+        {
+            return true;
+        }
+
+        return isMaintenance && statusResp.HasRestartingTemplateMaintenance;
     }
 }

@@ -22,6 +22,7 @@ public enum TelemetryStreamBatchFlags : byte
     None = 0,
     ContainsCriticalEvents = 1 << 0,
     DyingGasp = 1 << 1,
+    OsShutdownPending = 1 << 2,
 }
 
 public sealed record TelemetryStreamCreditAck(

@@ -100,6 +100,7 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
     private nint _handCursor;
     private TrayFlyoutSnapshot _snapshot = TrayFlyoutSnapshot.CreateInitial();
     private volatile string _themePreference = "system";
+    private volatile bool _enableAnimations = true;
     private bool _isDarkMode;
     private uint _dpi = 96;
     private volatile bool _isVisible;
@@ -153,6 +154,11 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
     public void SetThemePreference(string? uiTheme)
     {
         _themePreference = string.IsNullOrWhiteSpace(uiTheme) ? "system" : uiTheme.Trim().ToLowerInvariant();
+    }
+
+    public void SetAnimationsEnabled(bool enableAnimations)
+    {
+        _enableAnimations = enableAnimations;
     }
 
     public void UpdateSnapshot(TrayFlyoutSnapshot snapshot)
@@ -615,7 +621,7 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
         IReadOnlyList<TrayFlyoutSandboxItem> list = _snapshot.RunningSandboxes;
         for (int i = 0; i < list.Count; i++)
         {
-            if (list[i].IsBusy)
+            if (list[i].IsBusy || (list[i].IsRestarting && _enableAnimations))
             {
                 return true;
             }
@@ -750,9 +756,11 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
                                 item.CanOpenNewWindow,
                                 false,
                                 false,
-                                item.IsAgentUnresponsive
-                                    ? AppStrings.Get("Agent.UnavailableControlTooltip")
-                                    : AppStrings.Get("Tray.OpenNewWindowTooltip")),
+                                item.IsRestarting
+                                    ? AppStrings.Get("Sandboxes.StatusRestarting")
+                                    : item.IsAgentUnresponsive
+                                        ? AppStrings.Get("Agent.UnavailableControlTooltip")
+                                        : AppStrings.Get("Tray.OpenNewWindowTooltip")),
                         };
 
                         if (item.ShowPauseAndRestart)
@@ -770,7 +778,9 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
                                 item.CanRestart,
                                 false,
                                 false,
-                                AppStrings.Get("Tray.RestartSandboxTooltip")));
+                                item.IsRestarting
+                                    ? AppStrings.Get("Sandboxes.StatusRestarting")
+                                    : AppStrings.Get("Tray.RestartSandboxTooltip")));
                         }
 
                         specs.Add((
@@ -929,9 +939,11 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
                         SandboxId: item.SandboxId,
                         ActionKind: TraySandboxActionKind.OpenDetail,
                         Enabled: true,
-                        Tooltip: item.IsAgentUnresponsive
-                            ? AppStrings.Get("Agent.UnresponsiveRowTooltip")
-                            : AppStrings.Get("Tray.RunningStatusTooltip")));
+                        Tooltip: item.IsRestarting
+                            ? AppStrings.Get("Sandboxes.StatusRestarting")
+                            : item.IsAgentUnresponsive
+                                ? AppStrings.Get("Agent.UnresponsiveRowTooltip")
+                                : AppStrings.Get("Tray.RunningStatusTooltip")));
                 }
 
                 // Row click target (added AFTER action buttons & status dot so they take hit priority)
@@ -1375,7 +1387,7 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
                         pal.HoverBgArgb);
                 }
 
-                // Left status indicator (spinner / amber / green dot)
+                // Left status indicator (spinner / restarting Lucide refresh / amber / green dot)
                 if (gfx != nint.Zero)
                 {
                     float dotCx = (row.DotRect.Left + row.DotRect.Right) * 0.5f;
@@ -1391,6 +1403,19 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
                             _spinnerAngleDeg,
                             pal.LineStrongArgb,
                             pal.AccentTextArgb);
+                    }
+                    else if (item.IsRestarting)
+                    {
+                        float refreshSize = (float)(13.5 * scale);
+                        Win32GdiPlusVectorRenderer.DrawIcon(
+                            gfx,
+                            TrayVectorIcon.Refresh,
+                            dotCx - (refreshSize * 0.5f),
+                            dotCy - (refreshSize * 0.5f),
+                            refreshSize,
+                            pal.AccentTextArgb,
+                            strokeThickness: 1.8f,
+                            rotationDegrees: _enableAnimations ? _spinnerAngleDeg : 0f);
                     }
                     else
                     {
@@ -2013,6 +2038,11 @@ internal sealed partial class Win32TrayStatusFlyout : IDisposable
 
     private static string ResolveHibernateTooltip(TrayFlyoutSandboxItem item)
     {
+        if (item.IsRestarting)
+        {
+            return AppStrings.Get("Sandboxes.StatusRestarting");
+        }
+
         if (item.IsAgentUnresponsive)
         {
             return AppStrings.Get("Agent.UnavailableControlTooltip");

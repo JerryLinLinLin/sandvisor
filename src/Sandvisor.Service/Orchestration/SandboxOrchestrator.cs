@@ -307,7 +307,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         _runtimeCoordinator.AttachTelemetryCleanup(_telemetryCoordinator.DeleteSandboxTelemetry);
         _runtimeCoordinator.AttachTelemetrySessionLifecycleHooks(
             _telemetryCoordinator.MarkSandboxStopped,
-            _telemetryCoordinator.NotifyAgentRestarted);
+            _telemetryCoordinator.NotifyAgentRestarted,
+            _telemetryCoordinator.MarkSandboxRebooting);
         _runtimeCoordinator.AttachTelemetryCopiedInFilesHook(_telemetryCoordinator.RecordCopiedInFiles);
         _runtimeCoordinator.AttachBackgroundDiskMutationHook(InvalidateVhdxSizeCache);
         _storageCoordinator.AttachTelemetryCleanup(_telemetryCoordinator.DeleteSandboxTelemetry);
@@ -1120,7 +1121,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             caller,
             isAdmin,
             out bool hasOtherUsersRunning,
-            out bool hasActiveTemplateMaintenance);
+            out bool hasActiveTemplateMaintenance,
+            out bool hasRestartingTemplateMaintenance);
 
         bool hasOtherUsersPersisted = false;
         if (!isAdmin)
@@ -1157,6 +1159,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             HasOtherUsersResources: hasOtherUsersResources,
             HasOtherUsersRunningSandboxes: hasOtherUsersRunning,
             HasActiveTemplateMaintenance: hasActiveTemplateMaintenance,
+            HasRestartingTemplateMaintenance: hasRestartingTemplateMaintenance,
             ActiveCopyOperations: _runtimeCoordinator.GetActiveCopyOperationsForCaller(caller, isAdmin),
             IsHostEnvironmentReady: hostPrerequisites?.IsRuntimeReady ?? true,
             IsHostOsSupported: hostPrerequisites?.IsOsSupported ?? true,

@@ -2171,4 +2171,211 @@ public sealed class SandboxesAndNetworkUiTests : AvaloniaUiTestBase
             window.Close();
         }
     }
+
+    [AvaloniaFact]
+    public async Task ProposalCRestartingSandboxRendersSpinningRefreshAcrossHomeSandboxesAndInspectorAndSuppressesDisconnectNoise()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        SandvisorStateDocument state = CreateSeedState("en-US");
+        List<RunningSandboxInfo> seedRunning = CreateSeedRunning();
+
+        RunningSandboxInfo restartingPersistent = seedRunning[0] with
+        {
+            State = SandboxInstanceState.Restarting,
+            AgentHealth = GuestAgentHealth.Unresponsive,
+            CanSaveState = false,
+            ActiveWindowCount = 0,
+        };
+        RunningSandboxInfo healthyEphemeral = seedRunning[1] with
+        {
+            State = SandboxInstanceState.Running,
+            AgentHealth = GuestAgentHealth.Healthy,
+        };
+        RunningSandboxInfo restartingMaint = new(
+            SandboxId: $"maint-{CleanTemplateId}",
+            ComputeSystemId: "vm-maint-reboot",
+            Name: "Clean System",
+            LifecycleMode: LifecycleMode.Persistent,
+            State: SandboxInstanceState.Restarting,
+            ActiveWindowCount: 0,
+            ActiveProcessCount: 0,
+            LocalRdpTunnelPort: 54090,
+            BorderAccentHex: "#FF9F0A",
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: null,
+            StartedAtUtc: now,
+            UseFullDesktopRdp: true,
+            MaintenanceTemplateId: CleanTemplateId);
+
+        var backend = new RecordingBackendClient(state, [restartingPersistent, healthyEphemeral, restartingMaint])
+        {
+            HasAdminAccess = true,
+        };
+        var rail = new RecordingRailSessionController();
+        var viewModel = new MainViewModel(backend, rail)
+        {
+            UnexpectedDisconnectReprobeDelay = TimeSpan.FromMilliseconds(40),
+        };
+        var window = new MainWindow(viewModel)
+        {
+            Width = 1160,
+            Height = 720,
+        };
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // 1. Home view: Proposal C spinning Refresh icon in status slot, zero extra text line,
+            //    Stop stays enabled, OpenFile disabled with "Restarting" tooltip, no Unplug icon,
+            //    and restarting template maintenance never leaks into Home rows.
+            Assert.DoesNotContain(viewModel.HomeSandboxes, r => r.SandboxId.StartsWith("maint-", StringComparison.OrdinalIgnoreCase));
+            HomeSandboxRowViewModel homeRestarting = Assert.Single(
+                viewModel.HomeSandboxes,
+                r => string.Equals(r.SandboxId, ReviewSandboxId, StringComparison.OrdinalIgnoreCase));
+            Assert.True(homeRestarting.IsRestarting);
+            Assert.True(homeRestarting.ShowRestartSpinIcon);
+            Assert.False(homeRestarting.ShowStatusDot);
+            Assert.False(homeRestarting.IsAgentUnresponsive);
+            Assert.False(homeRestarting.ShowAgentOfflineIcon);
+            Assert.False(homeRestarting.IsBusy);
+            Assert.True(homeRestarting.ShowStopButton);
+            Assert.False(homeRestarting.CanOpenFile);
+            Assert.Equal(Loc.Instance.SandboxesStatusRestarting, homeRestarting.OpenFileTooltip);
+            Assert.Empty(viewModel.Notifications);
+
+            CaptureIfRequested(window, captureDir, "reboot-home-light.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "reboot-home-dark.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+
+            // 2. Sandboxes view (Expanded + Collapsed + Detail Header):
+            //    Spinning Refresh in left rail + header, "Restarting" in AccentTextBrush in header status slot,
+            //    zero BusyStrip, zero AgentUnresponsiveBanner, Stop enabled, Launch/Hibernate/Rename disabled.
+            viewModel.NavigateSandboxesCommand.Execute(null);
+            viewModel.Sandboxes.SelectSandboxById(ReviewSandboxId);
+            PumpUi(window);
+
+            Assert.True(viewModel.Sandboxes.IsSelectedSandboxRestarting);
+            Assert.True(viewModel.Sandboxes.ShowSelectedRestartSpinIcon);
+            Assert.False(viewModel.Sandboxes.ShowSelectedStatusDot);
+            Assert.True(viewModel.Sandboxes.ShowSelectedStatusRestarting);
+            Assert.False(viewModel.Sandboxes.ShowSelectedStatusNormal);
+            Assert.False(viewModel.Sandboxes.ShowSelectedStatusWarn);
+            Assert.False(viewModel.Sandboxes.IsSelectedSandboxBusy);
+            Assert.False(viewModel.Sandboxes.ShowSelectedAgentUnresponsiveBanner);
+            Assert.True(viewModel.Sandboxes.CanStopSelected);
+            Assert.False(viewModel.Sandboxes.CanLaunchSelected);
+            Assert.False(viewModel.Sandboxes.CanHibernateSelected);
+            Assert.False(viewModel.Sandboxes.CanSnapshotSelected);
+            Assert.False(viewModel.Sandboxes.CanCompactSelected);
+            Assert.False(viewModel.Sandboxes.CanRenameSelected);
+            Assert.False(viewModel.Sandboxes.CanRestartSelectedNow);
+            Assert.Equal(Loc.Instance.SandboxesStatusRestarting, viewModel.Sandboxes.SelectedStatusText);
+
+            SandboxesView sbView = FindSingleDescendant<SandboxesView>(window);
+            SvgIcon sbHeaderIcon = Assert.IsType<SvgIcon>(sbView.FindControl<SvgIcon>("SelectedSandboxHeaderRestartIcon"));
+            TextBlock sbHeaderStatus = Assert.IsType<TextBlock>(sbView.FindControl<TextBlock>("SelectedSandboxHeaderStatusRestarting"));
+            Border sbUnrespBanner = Assert.IsType<Border>(sbView.FindControl<Border>("AgentUnresponsiveBanner"));
+            Assert.True(sbHeaderIcon.IsVisible);
+            Assert.True(sbHeaderStatus.IsVisible);
+            Assert.False(sbUnrespBanner.IsVisible);
+
+            CaptureIfRequested(window, captureDir, "reboot-sandboxes-light.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "reboot-sandboxes-dark.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+
+            // Collapsed left rail preserves Proposal C spinning Refresh icon cleanly.
+            viewModel.Sandboxes.ToggleSandboxListCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.Sandboxes.IsSandboxListCollapsed);
+            CaptureIfRequested(window, captureDir, "reboot-sandboxes-collapsed-light.png");
+            viewModel.Sandboxes.ToggleSandboxListCommand.Execute(null);
+            PumpUi(window);
+
+            // 3. Inspector Overview & Detail Header:
+            //    Overview specimen shows spinning Refresh (no Unplug/Shield), Detail top bar shows
+            //    spinning Refresh + "Restarting", and AgentUnresponsive/Tampered banners stay hidden.
+            viewModel.NavigateInspectorCommand.Execute(null);
+            PumpUi(window);
+
+            InspectorSandboxOption inspOpt = Assert.Single(
+                viewModel.Inspector.Sandboxes,
+                s => string.Equals(s.SandboxId, ReviewSandboxId, StringComparison.OrdinalIgnoreCase));
+            Assert.True(inspOpt.IsRestarting);
+            Assert.False(inspOpt.IsAgentUnresponsive);
+            Assert.False(inspOpt.IsAgentTampered);
+            CaptureIfRequested(window, captureDir, "reboot-inspector-overview-light.png");
+
+            viewModel.Inspector.OpenSandboxDetailCommand.Execute(inspOpt);
+            PumpUi(window);
+
+            Assert.True(viewModel.Inspector.IsSelectedRestarting);
+            Assert.False(viewModel.Inspector.ShowSelectedStatusDot);
+            Assert.False(viewModel.Inspector.ShowAgentUnresponsiveBanner);
+            Assert.False(viewModel.Inspector.ShowAgentTamperedBanner);
+            Assert.Equal(Loc.Instance.SandboxesStatusRestarting, viewModel.Inspector.SelectedStatusLabel);
+
+            InspectorView inspView = FindSingleDescendant<InspectorView>(window);
+            SvgIcon inspHeaderIcon = Assert.IsType<SvgIcon>(inspView.FindControl<SvgIcon>("InspectorHeaderRestartIcon"));
+            TextBlock inspHeaderStatus = Assert.IsType<TextBlock>(inspView.FindControl<TextBlock>("InspectorHeaderStatusRestarting"));
+            Assert.True(inspHeaderIcon.IsVisible);
+            Assert.True(inspHeaderStatus.IsVisible);
+
+            CaptureIfRequested(window, captureDir, "reboot-inspector-detail-light.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, captureDir, "reboot-inspector-detail-dark.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+
+            // 4. Deferred disconnect suppression: non-user RDP disconnect (reason=2308) on a restarting sandbox
+            //    or restarting template maintenance MUST NOT show error toast or "Seal now?" modal.
+            viewModel.Notifications.Clear();
+            rail.EmitSessionDisconnected(ReviewSandboxId, disconnectReason: 2308, extendedDisconnectReason: 0);
+            rail.EmitSessionDisconnected(restartingMaint.SandboxId, disconnectReason: 2308, extendedDisconnectReason: 0);
+            await Task.Delay(120);
+            PumpUi(window);
+            Assert.Empty(viewModel.Notifications);
+            Assert.Null(viewModel.ActiveDialog);
+
+            // Also verify early RDP drop BEFORE State flips to Restarting is suppressed by the deferred re-probe!
+            RunningSandboxInfo earlyDropSandbox = healthyEphemeral with { IsOsShutdownPending = false };
+            backend.SetRunningSandboxes([restartingPersistent, earlyDropSandbox, restartingMaint]);
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            int reprobeCalls = 0;
+            backend.CustomHandler = (req, _) =>
+            {
+                if (req.Command == IpcCommands.GetStatus && Interlocked.Increment(ref reprobeCalls) >= 2)
+                {
+                    backend.SetRunningSandboxes([restartingPersistent, earlyDropSandbox with { State = SandboxInstanceState.Restarting }, restartingMaint]);
+                }
+
+                return Task.FromResult<IpcResponse?>(null);
+            };
+            rail.EmitSessionDisconnected(earlyDropSandbox.SandboxId, disconnectReason: 2308, extendedDisconnectReason: 0);
+            await Task.Delay(180);
+            PumpUi(window);
+            Assert.Empty(viewModel.Notifications);
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
 }

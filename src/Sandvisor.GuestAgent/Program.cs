@@ -1,6 +1,7 @@
 using System.Globalization;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Hosting.WindowsServices;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Console;
 using Sandvisor.Core.Models;
@@ -158,17 +159,19 @@ internal static class Program
                         sp.GetRequiredService<GuestSessionKeyStore>(),
                         sp.GetRequiredService<ILogger<GuestControlServer>>()));
                     services.AddHostedService<GuestAgentHostedService>();
+                    if (!options.ConsoleMode && WindowsServiceHelpers.IsWindowsService())
+                    {
+                        string serviceName = string.IsNullOrWhiteSpace(options.ServiceName)
+                            ? SandvisorConstants.GuestAgentServiceName
+                            : options.ServiceName;
+                        services.AddSingleton<IHostLifetime>(sp => new GuestWindowsServiceLifetime(
+                            serviceName,
+                            sp.GetRequiredService<IHostApplicationLifetime>(),
+                            cancellationToken => sp.GetRequiredService<GuestControlServer>()
+                                .NotifyOsShutdownAndDrainAsync(cancellationToken),
+                            sp.GetRequiredService<ILogger<GuestWindowsServiceLifetime>>()));
+                    }
                 });
-
-            if (!options.ConsoleMode)
-            {
-                hostBuilder.UseWindowsService(serviceOptions =>
-                {
-                    serviceOptions.ServiceName = string.IsNullOrWhiteSpace(options.ServiceName)
-                        ? SandvisorConstants.GuestAgentServiceName
-                        : options.ServiceName;
-                });
-            }
 
             using IHost host = hostBuilder.Build();
             await host.RunAsync().ConfigureAwait(false);

@@ -554,9 +554,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 ? Loc.Instance.HomePrefAutoClean
                 : Loc.Instance.HomePrefKeepData;
             string network = FormatHomeNetworkName(SelectedExistingSandbox.Profile.Network?.Mode ?? NetworkIsolationMode.InternetOnly);
-            string running = SelectedExistingSandbox.IsRunning
-                ? Loc.Instance.HomeExistingRunning
-                : Loc.Instance.HomeExistingStopped;
+            string running = SelectedExistingSandbox.IsRestarting
+                ? Loc.Instance.SandboxesStatusRestarting
+                : SelectedExistingSandbox.IsRunning
+                    ? Loc.Instance.HomeExistingRunning
+                    : Loc.Instance.HomeExistingStopped;
             return Loc.FormatApp("Home.ExistingSummaryFormat", lifecycle, network, running);
         }
     }
@@ -1291,6 +1293,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 HasOtherUsersResources = false;
                 _hasOtherUsersRunningSandboxes = false;
                 _hasActiveTemplateMaintenance = false;
+                _hasRestartingTemplateMaintenance = false;
                 Sandboxes.ShowAdminViewButton = ShowAdminViewButton;
             }
 
@@ -1302,6 +1305,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         HasOtherUsersResources = response.HasOtherUsersResources;
         _hasOtherUsersRunningSandboxes = response.HasOtherUsersRunningSandboxes;
         _hasActiveTemplateMaintenance = response.HasActiveTemplateMaintenance;
+        _hasRestartingTemplateMaintenance = response.HasRestartingTemplateMaintenance;
         IsHostEnvironmentReady = response.IsHostEnvironmentReady;
         IsHostRebootPending = response.IsHostRebootPending;
         IsHostRemediationInProgress = response.IsHostRemediationInProgress;
@@ -1328,7 +1332,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         PruneStoppedRailAppearance(activeIds);
 
-        _ = _railController.ReconcileRunningSandboxesAsync(activeIds, includeMaintenance: HasAdminAccess);
+        _ = _railController.ReconcileRunningSandboxesAsync(
+            _lastRunning,
+            includeMaintenance: HasAdminAccess,
+            hasRestartingTemplateMaintenance: _hasRestartingTemplateMaintenance,
+            hasActiveTemplateMaintenance: _hasActiveTemplateMaintenance);
 
         if (response.State is SandvisorStateDocument state)
         {
@@ -1911,9 +1919,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private static bool IsTemplateMaintenanceSession(RunningSandboxInfo launched)
     {
-        return launched.UseFullDesktopRdp
-            || launched.State == SandboxInstanceState.Maintenance
-            || !string.IsNullOrWhiteSpace(launched.MaintenanceTemplateId);
+        return launched.IsTemplateMaintenance;
     }
 
     private DeviceRedirectionSettings ResolveRedirectionSettings(RunningSandboxInfo launched)
@@ -2037,7 +2043,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         for (int i = 0; i < runningSandboxes.Count; i++)
         {
             RunningSandboxInfo running = runningSandboxes[i];
-            if (running.State == SandboxInstanceState.Maintenance
+            if (running.IsTemplateMaintenance
+                || running.State == SandboxInstanceState.Restarting
                 || running.AgentHealth == GuestAgentHealth.Healthy)
             {
                 continue;

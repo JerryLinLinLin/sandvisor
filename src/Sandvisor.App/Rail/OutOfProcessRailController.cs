@@ -113,7 +113,12 @@ public sealed class OutOfProcessRailController : IRailSessionController
 
             if (_workers.TryGetValue(sandbox.SandboxId, out WorkerSession? existing))
             {
-                if (existing.IsAlive)
+                bool sameVmInstance = string.Equals(
+                    existing.ComputeSystemId,
+                    sandbox.ComputeSystemId,
+                    StringComparison.OrdinalIgnoreCase);
+
+                if (existing.IsAlive && sameVmInstance)
                 {
                     if (launch is null)
                     {
@@ -373,6 +378,59 @@ public sealed class OutOfProcessRailController : IRailSessionController
         }
     }
 
+    public async Task ReconcileRunningSandboxesAsync(
+        IReadOnlyList<RunningSandboxInfo> runningSandboxes,
+        bool includeMaintenance,
+        bool hasRestartingTemplateMaintenance = false,
+        bool hasActiveTemplateMaintenance = false)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        var byId = new Dictionary<string, RunningSandboxInfo>(runningSandboxes.Count, StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < runningSandboxes.Count; i++)
+        {
+            byId[runningSandboxes[i].SandboxId] = runningSandboxes[i];
+        }
+
+        List<string>? staleIds = null;
+        foreach (KeyValuePair<string, WorkerSession> entry in _workers)
+        {
+            string sandboxId = entry.Key;
+            WorkerSession worker = entry.Value;
+            if (!includeMaintenance && sandboxId.StartsWith("maint-", StringComparison.OrdinalIgnoreCase))
+            {
+                if (hasRestartingTemplateMaintenance)
+                {
+                    staleIds ??= [];
+                    staleIds.Add(sandboxId);
+                }
+
+                continue;
+            }
+
+            if (!byId.TryGetValue(sandboxId, out RunningSandboxInfo? current)
+                || current.State == SandboxInstanceState.Restarting
+                || !string.Equals(worker.ComputeSystemId, current.ComputeSystemId, StringComparison.OrdinalIgnoreCase))
+            {
+                staleIds ??= [];
+                staleIds.Add(sandboxId);
+            }
+        }
+
+        if (staleIds is null)
+        {
+            return;
+        }
+
+        for (int i = 0; i < staleIds.Count; i++)
+        {
+            await DisconnectSandboxAsync(staleIds[i]).ConfigureAwait(false);
+        }
+    }
+
     public void Dispose()
     {
         if (_disposed)
@@ -481,6 +539,7 @@ public sealed class OutOfProcessRailController : IRailSessionController
 
             session = new WorkerSession(
                 sandbox.SandboxId,
+                sandbox.ComputeSystemId,
                 process,
                 serverPipe,
                 OnWorkerWindowCountChanged,
@@ -700,6 +759,7 @@ public sealed class OutOfProcessRailController : IRailSessionController
     private sealed class WorkerSession : IDisposable
     {
         private readonly string _sandboxId;
+        private readonly string _computeSystemId;
         private readonly Process _process;
         private readonly int _processId;
         private readonly NamedPipeServerStream _pipe;
@@ -723,6 +783,7 @@ public sealed class OutOfProcessRailController : IRailSessionController
 
         public WorkerSession(
             string sandboxId,
+            string computeSystemId,
             Process process,
             NamedPipeServerStream pipe,
             Action<string, int> onWindowCountChanged,
@@ -730,6 +791,7 @@ public sealed class OutOfProcessRailController : IRailSessionController
             Action<WorkerSession, int, int> onDisconnected)
         {
             _sandboxId = sandboxId;
+            _computeSystemId = computeSystemId;
             _process = process;
             _processId = process.Id;
             _pipe = pipe;
@@ -739,6 +801,8 @@ public sealed class OutOfProcessRailController : IRailSessionController
         }
 
         public string SandboxId => _sandboxId;
+
+        public string ComputeSystemId => _computeSystemId;
 
         public int ProcessId => _processId;
 

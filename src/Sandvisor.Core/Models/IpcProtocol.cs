@@ -145,6 +145,7 @@ public static class IpcErrorCodes
     public const string FocusFailed = "FocusFailed";
     public const string DesktopLocked = "DesktopLocked";
     public const string GuestElevationRequired = "GuestElevationRequired";
+    public const string SandboxRestarting = "SandboxRestarting";
     public const string InternalError = "InternalError";
 }
 
@@ -478,6 +479,7 @@ public sealed record IpcResponse(
     bool HasOtherUsersResources = false,
     bool HasOtherUsersRunningSandboxes = false,
     bool HasActiveTemplateMaintenance = false,
+    bool HasRestartingTemplateMaintenance = false,
     string? StagedUpdateInstallerPath = null,
     string? DiagnosticRedactionKey = null,
     IReadOnlyList<CopyProgressInfo>? ActiveCopyOperations = null,
@@ -617,7 +619,8 @@ public sealed record GuestControlResponse(
     bool? InteractiveSessionDisconnected = null,
     bool? SupportsTelemetryStream = null,
     bool? SupportsApiHooking = null,
-    bool? TamperProtectionActive = null);
+    bool? TamperProtectionActive = null,
+    bool? OsShutdownPending = null);
 
 public sealed record GuestSessionPrimeBootstrap(
     int WorkerProcessId,

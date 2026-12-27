@@ -69,6 +69,12 @@ internal sealed partial class SandboxExecCoordinator
 
         if (!session.TryAcquireExecScope(cancellationToken, out SessionExecScope? execScope) || execScope is null)
         {
+            if (session.State == SandboxInstanceState.Restarting
+                || session.ExecCancelReason == SandboxExecCancelReason.GuestRebooting)
+            {
+                return ServiceRequestHelpers.SandboxRestartingResponse(requestId, session.Name);
+            }
+
             return new IpcResponse(
                 requestId,
                 Success: false,
@@ -108,6 +114,17 @@ internal sealed partial class SandboxExecCoordinator
                         callerUserProfile,
                         excludedPrefixes,
                         execScope.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (execScope.Token.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                return session.ExecCancelReason == SandboxExecCancelReason.GuestRebooting
+                    || session.State == SandboxInstanceState.Restarting
+                    ? ServiceRequestHelpers.SandboxRestartingResponse(requestId, session.Name)
+                    : new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotRunning", session.Name),
+                        ErrorCode: IpcErrorCodes.PreconditionFailed);
             }
             catch (GuestControlErrorException ex)
             {

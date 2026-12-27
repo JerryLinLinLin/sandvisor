@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace Sandvisor.Core.Models;
@@ -189,8 +190,35 @@ public sealed record HcsMemoryStats(
     ulong? MemoryUsageCommitPeakBytes = null,
     ulong? MemoryUsagePrivateWorkingSetBytes = null);
 
+public sealed record HcsSystemExitStatus(
+    long? Status = null,
+    string? ExitType = null,
+    IReadOnlyList<HcsAttributionRecord>? Attribution = null);
+
+public sealed record HcsAttributionRecord(
+    HcsWorkerExit? WorkerExit = null,
+    HcsSystemExit? SystemExit = null,
+    HcsOperationFailure? OperationFailure = null,
+    JsonElement? GuestCrash = null,
+    JsonElement? TripleFault = null,
+    JsonElement? VirtualDeviceFailure = null);
+
+public sealed record HcsWorkerExit(
+    long? ExitCode = null,
+    string? Type = null,
+    string? Detail = null,
+    string? Initiator = null);
+
+public sealed record HcsSystemExit(
+    string? Detail = null,
+    string? Initiator = null);
+
+public sealed record HcsOperationFailure(
+    string? Detail = null);
+
 [JsonSourceGenerationOptions(
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    PropertyNameCaseInsensitive = true,
     WriteIndented = false)]
 [JsonSerializable(typeof(HcsComputeSystemDocument))]
 [JsonSerializable(typeof(HcsSaveOptions))]
@@ -201,4 +229,5 @@ public sealed record HcsMemoryStats(
 [JsonSerializable(typeof(HcsSystemQuery))]
 [JsonSerializable(typeof(HcsComputeSystemSummary[]))]
 [JsonSerializable(typeof(HcsSystemProperties))]
+[JsonSerializable(typeof(HcsSystemExitStatus))]
 public sealed partial class HcsJsonContext : JsonSerializerContext;

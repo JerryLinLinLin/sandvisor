@@ -180,6 +180,7 @@ public sealed partial class KernelTelemetryCollector
     private int _correlatorRunning;
     private int _correlatorWakePending;
     private int _urgentStreamPending;
+    private int _osShutdownDyingGaspPending;
     private int _pendingStreamEventsCount;
     private int _pendingMemoryArtifactChunkCount;
     private long _pendingMemoryArtifactBytes;
@@ -272,6 +273,7 @@ public sealed partial class KernelTelemetryCollector
             _lastPolledSignalSequence = _signalSequence;
             Volatile.Write(ref _pendingStreamEventsCount, 0);
             Volatile.Write(ref _urgentStreamPending, 0);
+            Volatile.Write(ref _osShutdownDyingGaspPending, 0);
             Volatile.Write(ref _pendingMemoryArtifactChunkCount, 0);
             Volatile.Write(ref _pendingMemoryArtifactBytes, 0L);
             Interlocked.Exchange(ref _totalKernelNetworkEventsObserved, 0L);
@@ -645,12 +647,25 @@ public sealed partial class KernelTelemetryCollector
         }
     }
 
+    public void RequestOsShutdownDyingGasp()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        Volatile.Write(ref _osShutdownDyingGaspPending, 1);
+        Volatile.Write(ref _urgentStreamPending, 1);
+        SignalStreamWakeup();
+    }
+
     internal async Task WaitForStreamDataAsync(
         TimeSpan timeout,
         bool criticalOnly,
         CancellationToken cancellationToken)
     {
-        if (Volatile.Read(ref _urgentStreamPending) != 0)
+        if (Volatile.Read(ref _urgentStreamPending) != 0
+            || Volatile.Read(ref _osShutdownDyingGaspPending) != 0)
         {
             return;
         }
@@ -744,15 +759,27 @@ public sealed partial class KernelTelemetryCollector
                 }
             }
 
+            bool osShutdownDyingGasp = Volatile.Read(ref _osShutdownDyingGaspPending) != 0;
+
             if (criticalOnly)
             {
-                bool hasCriticalContent = (signalsToSend is { Count: > 0 }) || processesToSend.Count > 0;
+                bool hasCriticalContent = (signalsToSend is { Count: > 0 })
+                    || processesToSend.Count > 0
+                    || osShutdownDyingGasp;
                 if (!hasCriticalContent)
                 {
                     return false;
                 }
 
-                if (hasCriticalSignal || Volatile.Read(ref _urgentStreamPending) != 0)
+                if (osShutdownDyingGasp)
+                {
+                    flags = TelemetryStreamBatchFlags.ContainsCriticalEvents
+                        | TelemetryStreamBatchFlags.DyingGasp
+                        | TelemetryStreamBatchFlags.OsShutdownPending;
+                    Volatile.Write(ref _osShutdownDyingGaspPending, 0);
+                    Volatile.Write(ref _urgentStreamPending, 0);
+                }
+                else if (hasCriticalSignal || Volatile.Read(ref _urgentStreamPending) != 0)
                 {
                     flags = TelemetryStreamBatchFlags.ContainsCriticalEvents | TelemetryStreamBatchFlags.DyingGasp;
                     Volatile.Write(ref _urgentStreamPending, 0);
@@ -833,14 +860,23 @@ public sealed partial class KernelTelemetryCollector
                 || (apiEvents is { Count: > 0 })
                 || (signalsToSend is { Count: > 0 })
                 || (healthToSend is { Count: > 0 })
-                || (iconsToSend is { Count: > 0 });
+                || (iconsToSend is { Count: > 0 })
+                || osShutdownDyingGasp;
 
             if (!hasAnyPayload)
             {
                 return false;
             }
 
-            if (hasCriticalSignal || Volatile.Read(ref _urgentStreamPending) != 0)
+            if (osShutdownDyingGasp)
+            {
+                flags = TelemetryStreamBatchFlags.ContainsCriticalEvents
+                    | TelemetryStreamBatchFlags.DyingGasp
+                    | TelemetryStreamBatchFlags.OsShutdownPending;
+                Volatile.Write(ref _osShutdownDyingGaspPending, 0);
+                Volatile.Write(ref _urgentStreamPending, 0);
+            }
+            else if (hasCriticalSignal || Volatile.Read(ref _urgentStreamPending) != 0)
             {
                 flags = TelemetryStreamBatchFlags.ContainsCriticalEvents | TelemetryStreamBatchFlags.DyingGasp;
                 Volatile.Write(ref _urgentStreamPending, 0);

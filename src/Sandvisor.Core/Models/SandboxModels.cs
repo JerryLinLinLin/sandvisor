@@ -104,6 +104,7 @@ public enum SandboxInstanceState
     SavedState = 5,
     Maintenance = 6,
     Faulted = 7,
+    Restarting = 8,
 }
 
 [JsonConverter(typeof(ResilientJsonStringEnumConverter<ActivityCategory>))]
@@ -377,7 +378,16 @@ public sealed record RunningSandboxInfo(
     string? LaunchTargetPath = null,
     bool? LaunchTargetIsDirectory = null,
     bool IsApiHookingEnabled = false,
-    bool IsForensicHoldActive = false);
+    bool IsForensicHoldActive = false,
+    bool IsOsShutdownPending = false)
+{
+    [JsonIgnore]
+    public bool IsTemplateMaintenance =>
+        State == SandboxInstanceState.Maintenance
+        || UseFullDesktopRdp
+        || !string.IsNullOrWhiteSpace(MaintenanceTemplateId)
+        || SandboxId.StartsWith("maint-", StringComparison.OrdinalIgnoreCase);
+}
 
 public sealed record WarmStandbyStatus(
     bool Enabled,

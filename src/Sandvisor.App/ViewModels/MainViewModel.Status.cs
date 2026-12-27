@@ -33,7 +33,7 @@ public sealed partial class MainViewModel
         int count = 0;
         for (int i = 0; i < _lastRunning.Count; i++)
         {
-            if (_lastRunning[i].State != SandboxInstanceState.Maintenance)
+            if (!_lastRunning[i].IsTemplateMaintenance)
             {
                 count++;
             }

@@ -131,6 +131,12 @@ internal sealed class SandboxGuiCoordinator
 
         if (!session.TryAcquireExecScope(cancellationToken, out SessionExecScope? execScope) || execScope is null)
         {
+            if (session.State == SandboxInstanceState.Restarting
+                || session.ExecCancelReason == SandboxExecCancelReason.GuestRebooting)
+            {
+                return ServiceRequestHelpers.SandboxRestartingResponse(requestId, session.Name);
+            }
+
             return new IpcResponse(
                 requestId,
                 Success: false,
@@ -193,6 +199,12 @@ internal sealed class SandboxGuiCoordinator
             }
             catch (OperationCanceledException) when (execScope.Token.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
             {
+                if (session.ExecCancelReason == SandboxExecCancelReason.GuestRebooting
+                    || session.State == SandboxInstanceState.Restarting)
+                {
+                    return ServiceRequestHelpers.SandboxRestartingResponse(requestId, session.Name);
+                }
+
                 return new IpcResponse(
                     requestId,
                     Success: false,

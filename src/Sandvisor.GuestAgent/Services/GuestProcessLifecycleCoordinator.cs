@@ -27,6 +27,7 @@ internal sealed class GuestProcessLifecycleCoordinator : IAsyncDisposable
     private readonly Func<int> _getActiveExecCount;
     private readonly Func<bool> _hasActiveGuiLease;
     private readonly Func<bool> _isGuestServiceRuntime;
+    private readonly Action? _onOsShutdownHint;
     private readonly GuestDiagnosticRingBuffer? _diagnosticRingBuffer;
     private readonly string? _railTrackerPipeName;
     private readonly bool _launchProcessesWithoutWindow;
@@ -52,6 +53,7 @@ internal sealed class GuestProcessLifecycleCoordinator : IAsyncDisposable
     private long _exitGraceGeneration;
     private bool _hasLaunchedProcess;
     private bool _processTreeExited;
+    private int _osShutdownPending;
     private long _nextClientId;
     private int _disposed;
 
@@ -66,7 +68,8 @@ internal sealed class GuestProcessLifecycleCoordinator : IAsyncDisposable
         bool launchProcessesWithoutWindow,
         bool enforceRailCallerImagePath,
         ILogger? logger,
-        CancellationToken shutdownToken)
+        CancellationToken shutdownToken,
+        Action? onOsShutdownHint = null)
     {
         ArgumentNullException.ThrowIfNull(telemetryCollector);
         ArgumentNullException.ThrowIfNull(apiHookManager);
@@ -79,6 +82,7 @@ internal sealed class GuestProcessLifecycleCoordinator : IAsyncDisposable
         _getActiveExecCount = getActiveExecCount;
         _hasActiveGuiLease = hasActiveGuiLease;
         _isGuestServiceRuntime = isGuestServiceRuntime;
+        _onOsShutdownHint = onOsShutdownHint;
         _diagnosticRingBuffer = diagnosticRingBuffer;
         _railTrackerPipeName = railTrackerPipeName;
         _launchProcessesWithoutWindow = launchProcessesWithoutWindow;
@@ -369,9 +373,26 @@ internal sealed class GuestProcessLifecycleCoordinator : IAsyncDisposable
         lock (_processLock)
         {
             int activeCount = ComputeTotalActiveProcessesLocked();
-            bool exited = _hasLaunchedProcess && activeCount == 0 && _processTreeExited;
+            bool exited = Volatile.Read(ref _osShutdownPending) == 0
+                && _hasLaunchedProcess
+                && activeCount == 0
+                && _processTreeExited;
             return (activeCount, exited);
         }
+    }
+
+    public void MarkOsShutdownPending()
+    {
+        Volatile.Write(ref _osShutdownPending, 1);
+
+        CancellationTokenSource? previousGraceCts;
+        lock (_processLock)
+        {
+            _processTreeExited = false;
+            previousGraceCts = CancelExitGraceLocked();
+        }
+
+        DisposeCancellationSourceBestEffort(previousGraceCts);
     }
 
     private int ComputeTotalActiveProcessesLocked()
@@ -530,6 +551,11 @@ internal sealed class GuestProcessLifecycleCoordinator : IAsyncDisposable
 
     private CancellationTokenSource? ScheduleExitGraceIfIdleLocked(TimeSpan gracePeriod)
     {
+        if (Volatile.Read(ref _osShutdownPending) != 0)
+        {
+            return null;
+        }
+
         int jobActive = _jobTracker is not null ? _jobTracker.GetActiveProcessCount() : 0;
         if (!_hasLaunchedProcess
             || jobActive > 0
@@ -650,7 +676,8 @@ internal sealed class GuestProcessLifecycleCoordinator : IAsyncDisposable
 
                 lock (_processLock)
                 {
-                    if (generation != _exitGraceGeneration
+                    if (Volatile.Read(ref _osShutdownPending) != 0
+                        || generation != _exitGraceGeneration
                         || !_hasLaunchedProcess
                         || _interactiveRailSessions.Count > 0
                         || _getActiveExecCount() > 0
@@ -986,6 +1013,28 @@ internal sealed class GuestProcessLifecycleCoordinator : IAsyncDisposable
                 AutomationKeepAlive: _hasActiveGuiLease());
         }
 
+        if (action.Equals(RailTrackerActions.OsShutdown, StringComparison.OrdinalIgnoreCase))
+        {
+            MarkOsShutdownPending();
+            _onOsShutdownHint?.Invoke();
+
+            int currentSession0Active;
+            lock (_processLock)
+            {
+                currentSession0Active = _jobTracker is not null ? _jobTracker.GetActiveProcessCount() : 0;
+            }
+
+            if (_logger is not null)
+            {
+                GuestControlServerLog.RailTrackerEvent(_logger, action, sessionId, message.ProcessId, currentSession0Active);
+            }
+
+            return new RailTrackerAck(
+                Success: true,
+                Session0ActiveProcessCount: currentSession0Active,
+                AutomationKeepAlive: _hasActiveGuiLease());
+        }
+
         if (action.Equals(RailTrackerActions.PreLaunch, StringComparison.OrdinalIgnoreCase))
         {
             CancellationTokenSource? preLaunchPreviousGraceCts = null;
@@ -1181,6 +1230,7 @@ internal sealed class GuestProcessLifecycleCoordinator : IAsyncDisposable
                 }
 
                 if (message.TerminateOrphanedElevated
+                    && Volatile.Read(ref _osShutdownPending) == 0
                     && callerOwnedSession
                     && _interactiveRailSessions.Count == 0
                     && !_hasActiveGuiLease()

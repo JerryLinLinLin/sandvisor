@@ -181,6 +181,7 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string SandboxesStatusSaved => GetApp("Sandboxes.StatusSaved");
     public string SandboxesStatusHibernated => GetApp("Sandboxes.StatusHibernated");
     public string SandboxesStatusStarting => GetApp("Sandboxes.StatusStarting");
+    public string SandboxesStatusRestarting => GetApp("Sandboxes.StatusRestarting");
     public string SandboxesStatusStopping => GetApp("Sandboxes.StatusStopping");
     public string SandboxesStatusCleaning => GetApp("Sandboxes.StatusCleaning");
     public string SandboxesStatusSavingState => GetApp("Sandboxes.StatusSavingState");

@@ -242,6 +242,13 @@ internal sealed partial class SandboxStorageCoordinator
                 ErrorCode: IpcErrorCodes.Conflict);
         }
 
+        if (_runtime.TryGetRunningSession(maintenanceSandboxId, out ActiveSandboxSession? restartingMaint)
+            && restartingMaint is not null
+            && restartingMaint.State == SandboxInstanceState.Restarting)
+        {
+            return ServiceRequestHelpers.SandboxRestartingResponse(requestId, restartingMaint.Name);
+        }
+
         string previousName = existing.Name;
         SoftwareTemplateRecord updated = string.Equals(previousName, normalizedName, StringComparison.Ordinal)
             ? existing
@@ -345,6 +352,11 @@ internal sealed partial class SandboxStorageCoordinator
             if (isRunning && !IsAuthorizedForSession(caller, runningSession!))
             {
                 return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+            }
+
+            if (isRunning && runningSession!.State == SandboxInstanceState.Restarting)
+            {
+                return ServiceRequestHelpers.SandboxRestartingResponse(requestId, runningSession.Name);
             }
 
             if (existing is not null && !IsAuthorizedForSandbox(caller, existing.OwnerSid))
@@ -867,6 +879,11 @@ internal sealed partial class SandboxStorageCoordinator
                 if (_runtime.TryGetRunningSession(maintenanceSandboxId, out ActiveSandboxSession? runningMaint)
                     && runningMaint is not null)
                 {
+                    if (runningMaint.State == SandboxInstanceState.Restarting)
+                    {
+                        return ServiceRequestHelpers.SandboxRestartingResponse(requestId, runningMaint.Name);
+                    }
+
                     if (_scanInventoryBeforeSealAsync is not null)
                     {
                         template = await _scanInventoryBeforeSealAsync(template, runningMaint, cancellationToken)
@@ -962,9 +979,10 @@ internal sealed partial class SandboxStorageCoordinator
         using IDisposable templateLock = await _runtime
             .AcquireTemplateLockAsync(trimmedTemplateId, cancellationToken)
             .ConfigureAwait(false);
-        using IDisposable maintenanceLock = await _runtime
+        IDisposable? maintenanceLock = await _runtime
             .AcquireSandboxLockAsync(maintenanceSandboxId, cancellationToken)
             .ConfigureAwait(false);
+        try
         {
             {
                 SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
@@ -1081,14 +1099,28 @@ internal sealed partial class SandboxStorageCoordinator
 
                 if (_runtime.IsRunning(maintenanceSandboxId))
                 {
-                    await _runtime
-                        .StopSandboxLockedAsync(
-                            maintenanceSandboxId,
-                            caller,
-                            cancellationToken,
-                            reconcileWarmStandby: false,
-                            sealMaintenanceTemplate: false)
+                    maintenanceLock.Dispose();
+                    maintenanceLock = null;
+                    maintenanceLock = await _runtime
+                        .AcquireSandboxLockWithRebootDrainAsync(maintenanceSandboxId, caller, cancellationToken)
                         .ConfigureAwait(false);
+                    if (_runtime.TryGetRunningSession(maintenanceSandboxId, out ActiveSandboxSession? maintToStop)
+                        && maintToStop is not null)
+                    {
+                        CancellationToken teardownToken = maintToStop.IsExternalStopRequested
+                            ? CancellationToken.None
+                            : cancellationToken;
+                        await _runtime
+                            .StopSandboxLockedAsync(
+                                maintenanceSandboxId,
+                                caller,
+                                teardownToken,
+                                reconcileWarmStandby: false,
+                                sealMaintenanceTemplate: false)
+                            .ConfigureAwait(false);
+                    }
+
+                    cancellationToken.ThrowIfCancellationRequested();
                 }
 
                 await _warmStandbyPool.InvalidateTemplateAsync(template.Id, cancellationToken).ConfigureAwait(false);
@@ -1118,6 +1150,10 @@ internal sealed partial class SandboxStorageCoordinator
                 SandvisorStateDocument updatedState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
                 return new IpcResponse(RequestId: requestId, Success: true, State: updatedState);
             }
+        }
+        finally
+        {
+            maintenanceLock?.Dispose();
         }
     }
 
@@ -1363,6 +1399,11 @@ internal sealed partial class SandboxStorageCoordinator
                         return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
                     }
 
+                    if (liveEphemeral.State == SandboxInstanceState.Restarting)
+                    {
+                        return ServiceRequestHelpers.SandboxRestartingResponse(requestId, liveEphemeral.Name);
+                    }
+
                     return await _runtime.HandleLiveUpdateTransientSandboxLockedAsync(
                         requestId,
                         liveEphemeral,
@@ -1404,6 +1445,11 @@ internal sealed partial class SandboxStorageCoordinator
                     if (isRunning && !IsAuthorizedForSession(caller, runningSession!))
                     {
                         return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+                    }
+
+                    if (isRunning && runningSession!.State == SandboxInstanceState.Restarting)
+                    {
+                        return ServiceRequestHelpers.SandboxRestartingResponse(requestId, runningSession.Name);
                     }
 
                     if (existing is not null && !IsAuthorizedForSandbox(caller, existing.OwnerSid))
@@ -1789,12 +1835,21 @@ internal sealed partial class SandboxStorageCoordinator
         }
 
         using IDisposable sandboxLock = await _runtime
-            .AcquireSandboxLockAsync(trimmedId, cancellationToken)
+            .AcquireSandboxLockWithRebootDrainAsync(
+                trimmedId,
+                caller,
+                cancellationToken,
+                canCancelReboot: session => !(session.IsTemplateMaintenance
+                    && !string.IsNullOrWhiteSpace(session.MaintenanceTemplateId)
+                    && _hasActiveSoftwareJob?.Invoke(session.MaintenanceTemplateId) == true))
             .ConfigureAwait(false);
         {
             bool wasRunning = _runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? runningSession)
                 && runningSession is not null;
-            SandboxProfile? profile = await _configStore.GetSandboxAsync(trimmedId, cancellationToken).ConfigureAwait(false);
+            bool drainedReboot = wasRunning && runningSession!.IsExternalStopRequested;
+            SandboxProfile? profile = await _configStore
+                .GetSandboxAsync(trimmedId, drainedReboot ? CancellationToken.None : cancellationToken)
+                .ConfigureAwait(false);
 
             if (wasRunning && !IsAuthorizedForSession(caller, runningSession!))
             {
@@ -1806,10 +1861,29 @@ internal sealed partial class SandboxStorageCoordinator
                 return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
             }
 
+            if (wasRunning
+                && runningSession!.IsTemplateMaintenance
+                && !string.IsNullOrWhiteSpace(runningSession.MaintenanceTemplateId)
+                && _hasActiveSoftwareJob?.Invoke(runningSession.MaintenanceTemplateId) == true)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.TemplateSoftwareJobBlockingAction", runningSession.Name),
+                    ErrorCode: IpcErrorCodes.Conflict);
+            }
+
             if (wasRunning)
             {
-                await _runtime.StopSandboxLockedAsync(trimmedId, caller, cancellationToken).ConfigureAwait(false);
+                await _runtime
+                    .StopSandboxLockedAsync(
+                        trimmedId,
+                        caller,
+                        drainedReboot ? CancellationToken.None : cancellationToken)
+                    .ConfigureAwait(false);
             }
+
+            cancellationToken.ThrowIfCancellationRequested();
 
             if (profile is null)
             {
@@ -1872,6 +1946,11 @@ internal sealed partial class SandboxStorageCoordinator
                 if (!IsAuthorizedForSession(caller, runningSession))
                 {
                     return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+                }
+
+                if (runningSession.State == SandboxInstanceState.Restarting)
+                {
+                    return ServiceRequestHelpers.SandboxRestartingResponse(requestId, runningSession.Name);
                 }
 
                 return new IpcResponse(
@@ -2066,6 +2145,11 @@ internal sealed partial class SandboxStorageCoordinator
                     return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
                 }
 
+                if (runningSession.State == SandboxInstanceState.Restarting)
+                {
+                    return ServiceRequestHelpers.SandboxRestartingResponse(requestId, runningSession.Name);
+                }
+
                 return new IpcResponse(
                     requestId,
                     Success: false,
@@ -2198,6 +2282,11 @@ internal sealed partial class SandboxStorageCoordinator
                 if (!IsAuthorizedForSession(caller, runningSession))
                 {
                     return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+                }
+
+                if (runningSession.State == SandboxInstanceState.Restarting)
+                {
+                    return ServiceRequestHelpers.SandboxRestartingResponse(requestId, runningSession.Name);
                 }
 
                 return new IpcResponse(
@@ -2372,6 +2461,11 @@ internal sealed partial class SandboxStorageCoordinator
                 if (!IsAuthorizedForSession(caller, runningSession))
                 {
                     return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+                }
+
+                if (runningSession.State == SandboxInstanceState.Restarting)
+                {
+                    return ServiceRequestHelpers.SandboxRestartingResponse(requestId, runningSession.Name);
                 }
 
                 return new IpcResponse(

@@ -90,7 +90,8 @@ public sealed partial class InspectorSandboxOption : ObservableObject
         string? launchTargetPath = null,
         bool launchTargetIsDirectory = false,
         DateTimeOffset? lastUsedAtUtc = null,
-        bool isMonitoringEnabled = true)
+        bool isMonitoringEnabled = true,
+        bool isRestarting = false)
     {
         SandboxId = sandboxId;
         Name = name;
@@ -102,6 +103,7 @@ public sealed partial class InspectorSandboxOption : ObservableObject
         LaunchTargetIsDirectory = launchTargetIsDirectory;
         LastUsedAtUtc = lastUsedAtUtc ?? DateTimeOffset.UtcNow;
         IsMonitoringEnabled = isMonitoringEnabled;
+        IsRestarting = isRestarting;
         _lastEmittedRelativeTimeText = LastActiveRelativeText;
     }
 
@@ -119,6 +121,15 @@ public sealed partial class InspectorSandboxOption : ObservableObject
     [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
     [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
     public partial bool IsRunning { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsAgentUnresponsive))]
+    [NotifyPropertyChangedFor(nameof(IsAgentTampered))]
+    [NotifyPropertyChangedFor(nameof(ShowUnmonitoredIcon))]
+    [NotifyPropertyChangedFor(nameof(ShowMicroMetricsRow))]
+    [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
+    [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
+    public partial bool IsRestarting { get; set; }
 
     [ObservableProperty]
     public partial bool CanOfflineScan { get; set; }
@@ -213,9 +224,9 @@ public sealed partial class InspectorSandboxOption : ObservableObject
 
     public bool HasNoLaunchIcon => LaunchIconBitmap is null;
 
-    public bool IsAgentUnresponsive => IsRunning && AgentHealth == GuestAgentHealth.Unresponsive;
+    public bool IsAgentUnresponsive => IsRunning && !IsRestarting && AgentHealth == GuestAgentHealth.Unresponsive;
 
-    public bool IsAgentTampered => IsRunning && AgentHealth == GuestAgentHealth.Tampered;
+    public bool IsAgentTampered => IsRunning && !IsRestarting && AgentHealth == GuestAgentHealth.Tampered;
 
     public bool IsUnmonitored => !IsMonitoringEnabled;
 
@@ -232,11 +243,12 @@ public sealed partial class InspectorSandboxOption : ObservableObject
         || PersistenceCount > 0
         || BlockedNetworkCount > 0;
 
-    public bool ShowUnmonitoredIcon => !IsAgentUnresponsive && !IsAgentTampered && !IsMonitoringEnabled;
+    public bool ShowUnmonitoredIcon => !IsRestarting && !IsAgentUnresponsive && !IsAgentTampered && !IsMonitoringEnabled;
 
-    public bool ShowMicroMetricsRow => !IsAgentUnresponsive && !IsAgentTampered && IsMonitoringEnabled && HasAnyMicroMetrics;
+    public bool ShowMicroMetricsRow => !IsRestarting && !IsAgentUnresponsive && !IsAgentTampered && IsMonitoringEnabled && HasAnyMicroMetrics;
 
-    public bool ShowIdleTimeMetric => !IsAgentUnresponsive
+    public bool ShowIdleTimeMetric => !IsRestarting
+        && !IsAgentUnresponsive
         && !IsAgentTampered
         && IsMonitoringEnabled
         && !HasAnyMicroMetrics
@@ -274,7 +286,11 @@ public sealed partial class InspectorSandboxOption : ObservableObject
                 details.Add(TemplateName);
             }
 
-            if (IsAgentTampered)
+            if (IsRestarting)
+            {
+                details.Add(Loc.Instance.SandboxesStatusRestarting);
+            }
+            else if (IsAgentTampered)
             {
                 details.Add(Loc.Instance.AgentTamperedShort);
             }

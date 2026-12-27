@@ -203,6 +203,15 @@ internal sealed partial class TrayDaemonHost
 
         int runningCount = response.RunningSandboxes?.Count ?? 0;
         Volatile.Write(ref _lastKnownRunningCount, runningCount);
+        if (!_bridgeServer.IsUiConnected && response.RunningSandboxes is not null)
+        {
+            await ReconcileDisplaySessionsAsync(
+                response.RunningSandboxes,
+                includeMaintenance: response.HasAdminAccess,
+                hasRestartingTemplateMaintenance: response.HasRestartingTemplateMaintenance,
+                hasActiveTemplateMaintenance: response.HasActiveTemplateMaintenance).ConfigureAwait(false);
+        }
+
         UpdateBackgroundWatchdogSchedule();
         PostFlyoutSnapshotRefresh();
     }
@@ -336,7 +345,7 @@ internal sealed partial class TrayDaemonHost
         for (int i = 0; i < running.Count; i++)
         {
             RunningSandboxInfo info = running[i];
-            if (info.State is SandboxInstanceState.Maintenance or SandboxInstanceState.WarmStandby)
+            if (info.IsTemplateMaintenance || info.State == SandboxInstanceState.WarmStandby)
             {
                 continue;
             }
@@ -523,6 +532,7 @@ internal sealed partial class TrayDaemonHost
                 arguments: cmd?.Arguments,
                 gracePeriodSeconds: graceSeconds,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
+            TrackActiveDisplaySession(launched, redirection, graceSeconds);
             PushWorkerProcessIdsToUi();
         }
 
@@ -543,6 +553,7 @@ internal sealed partial class TrayDaemonHost
         string sandboxName,
         CancellationToken cancellationToken)
     {
+        UntrackDisplaySession(sandboxId);
         await _railController.DisconnectSandboxAsync(sandboxId).ConfigureAwait(false);
         PushWorkerProcessIdsToUi();
 
@@ -575,6 +586,7 @@ internal sealed partial class TrayDaemonHost
         string sandboxName,
         CancellationToken cancellationToken)
     {
+        UntrackDisplaySession(sandboxId);
         await _railController.DisconnectSandboxAsync(sandboxId).ConfigureAwait(false);
         PushWorkerProcessIdsToUi();
 
@@ -607,6 +619,7 @@ internal sealed partial class TrayDaemonHost
                 arguments: cmd?.Arguments,
                 gracePeriodSeconds: graceSeconds,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
+            TrackActiveDisplaySession(restarted, redirection, graceSeconds);
             PushWorkerProcessIdsToUi();
         }
 
@@ -633,6 +646,7 @@ internal sealed partial class TrayDaemonHost
         string sandboxName,
         CancellationToken cancellationToken)
     {
+        UntrackDisplaySession(sandboxId);
         await _railController.DisconnectSandboxAsync(sandboxId).ConfigureAwait(false);
         PushWorkerProcessIdsToUi();
 
@@ -773,6 +787,7 @@ internal sealed partial class TrayDaemonHost
                     arguments: cmd?.Arguments,
                     gracePeriodSeconds: graceSeconds,
                     cancellationToken: cancellationToken).ConfigureAwait(false);
+                TrackActiveDisplaySession(launched, redirection, graceSeconds);
                 PushWorkerProcessIdsToUi();
             }
 

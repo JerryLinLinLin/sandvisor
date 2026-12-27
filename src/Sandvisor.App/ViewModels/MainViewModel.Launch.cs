@@ -1777,18 +1777,12 @@ public sealed partial class MainViewModel
         ShowToast(sandboxId, message, isError: true);
     }
 
+    internal TimeSpan UnexpectedDisconnectReprobeDelay { get; set; } = TimeSpan.FromMilliseconds(2500);
+
     private void OnRailSessionDisconnected(string sandboxId, int disconnectReason, int extendedDisconnectReason)
     {
         RunOnUiThread(() =>
         {
-            Activity.RecordClientEvent(
-                ActivityCategory.Sandbox,
-                ActivitySeverity.Info,
-                Loc.FormatApp("AppActivity.DisplaySessionClosed", sandboxId),
-                null,
-                sandboxId,
-                titleKey: "AppActivity.DisplaySessionClosed",
-                titleArgs: [sandboxId]);
             _ = HandleRailDisconnectedAsync(sandboxId, disconnectReason, extendedDisconnectReason);
         });
     }
@@ -1799,22 +1793,88 @@ public sealed partial class MainViewModel
         int extendedDisconnectReason,
         bool fromBackgroundMaintenanceClose = false)
     {
+        const string maintPrefix = "maint-";
+        const int localUserClosedDisconnectReason = 1;
+        bool isMaintenance = sandboxId.StartsWith(maintPrefix, StringComparison.OrdinalIgnoreCase);
+
         await RefreshStateAsync();
 
-        bool stillRunning = false;
-        for (int i = 0; i < _lastRunning.Count; i++)
+        RunningSandboxInfo? runningMatch = FindRunningSandboxById(sandboxId);
+        bool isRebootingOrShuttingDown = (runningMatch is not null
+            && (runningMatch.State == SandboxInstanceState.Restarting || runningMatch.IsOsShutdownPending))
+            || (isMaintenance && _hasRestartingTemplateMaintenance);
+
+        if (isRebootingOrShuttingDown)
         {
-            if (string.Equals(_lastRunning[i].SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+            if (isMaintenance)
             {
-                stillRunning = true;
-                break;
+                string restartingTemplateId = sandboxId[maintPrefix.Length..];
+                Library.UpdateTemplateEditorDesktopOpen(restartingTemplateId, isEditorDesktopOpen: false);
+                TemplateSoftwareModal.UpdateEditorDesktopOpen(restartingTemplateId, isEditorDesktopOpen: false);
+                TemplateEditPathModal.UpdateEditorDesktopOpen(restartingTemplateId, isEditorDesktopOpen: false);
+            }
+
+            return;
+        }
+
+        // Defer non-user disconnects once (2.5s) to suppress false-positive disconnect error toasts
+        // and "Seal now?" modals when guest OS reboot drops RDP slightly before HCS reports Reset.
+        if (!fromBackgroundMaintenanceClose
+            && disconnectReason != localUserClosedDisconnectReason
+            && (runningMatch is not null || (isMaintenance && !HasAdminAccess && _hasActiveTemplateMaintenance)))
+        {
+            string? observedVmId = runningMatch?.ComputeSystemId;
+            if (UnexpectedDisconnectReprobeDelay > TimeSpan.Zero)
+            {
+                await Task.Delay(UnexpectedDisconnectReprobeDelay);
+            }
+
+            if (_disposed)
+            {
+                return;
+            }
+
+            await RefreshStateAsync();
+            runningMatch = FindRunningSandboxById(sandboxId);
+            bool nowRebootingOrShuttingDown = (runningMatch is not null
+                && (runningMatch.State == SandboxInstanceState.Restarting || runningMatch.IsOsShutdownPending))
+                || (isMaintenance && _hasRestartingTemplateMaintenance);
+            bool vmChanged = runningMatch is not null
+                && !string.IsNullOrWhiteSpace(observedVmId)
+                && !string.Equals(runningMatch.ComputeSystemId, observedVmId, StringComparison.OrdinalIgnoreCase);
+
+            if (nowRebootingOrShuttingDown || vmChanged)
+            {
+                if (isMaintenance
+                    && (nowRebootingOrShuttingDown || _railController.GetTrackedWindowCount(sandboxId) == 0))
+                {
+                    string restartingTemplateId = sandboxId[maintPrefix.Length..];
+                    Library.UpdateTemplateEditorDesktopOpen(restartingTemplateId, isEditorDesktopOpen: false);
+                    TemplateSoftwareModal.UpdateEditorDesktopOpen(restartingTemplateId, isEditorDesktopOpen: false);
+                    TemplateEditPathModal.UpdateEditorDesktopOpen(restartingTemplateId, isEditorDesktopOpen: false);
+                }
+
+                return;
             }
         }
 
+        if (!fromBackgroundMaintenanceClose)
+        {
+            Activity.RecordClientEvent(
+                ActivityCategory.Sandbox,
+                ActivitySeverity.Info,
+                Loc.FormatApp("AppActivity.DisplaySessionClosed", sandboxId),
+                null,
+                sandboxId,
+                titleKey: "AppActivity.DisplaySessionClosed",
+                titleArgs: [sandboxId]);
+        }
+
+        bool stillRunning = runningMatch is not null;
+
         // When the user closes a Template Maintenance full-desktop window while the maintenance VM is still running,
         // offer a clean one-click confirmation to seal and save the template immediately.
-        const string maintPrefix = "maint-";
-        if (sandboxId.StartsWith(maintPrefix, StringComparison.OrdinalIgnoreCase))
+        if (isMaintenance)
         {
             string templateId = sandboxId[maintPrefix.Length..];
             Library.UpdateTemplateEditorDesktopOpen(templateId, isEditorDesktopOpen: false);

@@ -3246,4 +3246,122 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         Assert.Equal(@"C:\temp\a.txt", received[0][1]);
         Assert.Equal(@"C:\temp\b.txt", received[1][1]);
     }
+
+    [Fact]
+    public void Win32TrayStatusFlyoutRestartingSandboxRendersProposalCSpinningIconAndKeepsStopEnabled()
+    {
+        string previousLanguage = SandvisorLocalizer.ConfiguredLanguage;
+        try
+        {
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+
+            var restartingSnapshot = new TrayFlyoutSnapshot(
+                IsServiceConnected: true,
+                QuickLaunchStatus: TrayQuickLaunchStatus.Ready,
+                CanQuickLaunchNew: true,
+                IsLaunchingNewSandbox: false,
+                ReadyUpdateVersion: null,
+                RunningSandboxes:
+                [
+                    new TrayFlyoutSandboxItem(
+                        SandboxId: "sb-reboot-persist",
+                        Name: "7-Zip Review Lab",
+                        LifecycleMode: LifecycleMode.Persistent,
+                        State: SandboxInstanceState.Restarting,
+                        NetworkMode: NetworkIsolationMode.InternetOnly,
+                        ActiveWindowCount: 0,
+                        CanSaveState: true,
+                        HasGpuPv: false,
+                        HasPlan9Device: false,
+                        HasPendingHardwareRestart: false,
+                        AgentHealth: GuestAgentHealth.Unresponsive),
+                    new TrayFlyoutSandboxItem(
+                        SandboxId: "sb-running-eph",
+                        Name: "installer.exe",
+                        LifecycleMode: LifecycleMode.Ephemeral,
+                        State: SandboxInstanceState.Running,
+                        NetworkMode: NetworkIsolationMode.AirGapped,
+                        ActiveWindowCount: 1,
+                        CanSaveState: false,
+                        HasGpuPv: false,
+                        HasPlan9Device: false,
+                        HasPendingHardwareRestart: false,
+                        AgentHealth: GuestAgentHealth.Healthy),
+                ]);
+
+            TrayFlyoutSandboxItem restartingItem = restartingSnapshot.RunningSandboxes[0];
+            Assert.True(restartingItem.IsRestarting);
+            Assert.False(restartingItem.IsBusy);
+            Assert.False(restartingItem.IsAgentUnresponsive);
+            Assert.False(restartingItem.CanOpenNewWindow);
+            Assert.False(restartingItem.CanHibernate);
+            Assert.False(restartingItem.CanRestart);
+            Assert.True(restartingItem.CanStop);
+
+            byte[] lightIdle = Win32TrayStatusFlyout.RenderSnapshotToBgra(
+                restartingSnapshot,
+                isDarkMode: false,
+                dpi: 96,
+                simulatedHoverRowIndex: -1,
+                simulatedHoverActionOffset: -1,
+                out int lw,
+                out int lh,
+                out IReadOnlyList<Win32TrayStatusFlyout.HitZoneSnapshot> idleZones);
+            byte[] darkIdle = Win32TrayStatusFlyout.RenderSnapshotToBgra(
+                restartingSnapshot,
+                isDarkMode: true,
+                dpi: 96,
+                simulatedHoverRowIndex: -1,
+                simulatedHoverActionOffset: -1,
+                out int dw,
+                out int dh,
+                out _);
+            byte[] lightHover = Win32TrayStatusFlyout.RenderSnapshotToBgra(
+                restartingSnapshot,
+                isDarkMode: false,
+                dpi: 96,
+                simulatedHoverRowIndex: 0,
+                simulatedHoverActionOffset: 3,
+                out int hw,
+                out int hh,
+                out IReadOnlyList<Win32TrayStatusFlyout.HitZoneSnapshot> hoverZones);
+
+            Assert.Equal(304, lw);
+            Assert.Equal(lw, dw);
+            Assert.Equal(lh, dh);
+            Assert.Equal(lh, hh);
+
+            string expectedRestarting = global::Sandvisor.App.Localization.AppStrings.Get("Sandboxes.StatusRestarting");
+            Assert.Contains(
+                idleZones,
+                z => z.Kind == "SandboxRow"
+                    && z.SandboxId == "sb-reboot-persist"
+                    && string.Equals(z.Tooltip, expectedRestarting, StringComparison.Ordinal));
+
+            Dictionary<TraySandboxActionKind, Win32TrayStatusFlyout.HitZoneSnapshot> actions = hoverZones
+                .Where(static z => z.Kind == "SandboxAction" && z.SandboxId == "sb-reboot-persist")
+                .ToDictionary(static z => z.ActionKind);
+            Assert.Equal(4, actions.Count);
+            Assert.False(actions[TraySandboxActionKind.OpenNewWindow].Enabled);
+            Assert.False(actions[TraySandboxActionKind.Hibernate].Enabled);
+            Assert.False(actions[TraySandboxActionKind.Restart].Enabled);
+            Assert.True(actions[TraySandboxActionKind.Stop].Enabled);
+            Assert.Equal(expectedRestarting, actions[TraySandboxActionKind.OpenNewWindow].Tooltip);
+            Assert.Equal(expectedRestarting, actions[TraySandboxActionKind.Hibernate].Tooltip);
+            Assert.Equal(expectedRestarting, actions[TraySandboxActionKind.Restart].Tooltip);
+
+            string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                Directory.CreateDirectory(captureDir);
+                WriteBgraPng(Path.Combine(captureDir, "reboot-tray-flyout-light.png"), lightIdle, lw, lh);
+                WriteBgraPng(Path.Combine(captureDir, "reboot-tray-flyout-dark.png"), darkIdle, dw, dh);
+                WriteBgraPng(Path.Combine(captureDir, "reboot-tray-flyout-hover-light.png"), lightHover, hw, hh);
+            }
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(previousLanguage);
+        }
+    }
 }

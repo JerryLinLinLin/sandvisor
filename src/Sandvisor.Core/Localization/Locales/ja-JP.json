@@ -406,5 +406,16 @@
   "Activity.ForensicHoldTriggered": "{0} をフォレンジック保留にしました",
   "Activity.ForensicHoldTriggeredDetail": "不審な改ざんまたは強制終了を検出したため、分析用にディスクと動作記録を保持しました",
   "Activity.ApiHookTamperDetected": "{0} で API 監視への改ざん試行を検出しました",
-  "Activity.ApiHookTamperDetectedDetail": "{0}"
+  "Activity.ApiHookTamperDetectedDetail": "{0}",
+  "ServiceErr.SandboxRestarting": "サンドボックス「{0}」は再起動中です。完了してからやり直してください。",
+  "Activity.SandboxRebooted": "{0} を再起動しました",
+  "Activity.SandboxRebootedDetail": "サンドボックス内のシステム再起動後に復旧しました",
+  "Activity.MaintenanceRebooted": "{0} エディターを再起動しました",
+  "Activity.MaintenanceRebootedDetail": "テンプレートエディター内のシステム再起動後に復旧しました",
+  "Activity.SandboxRebootFailed": "{0} を再起動できませんでした",
+  "Activity.SandboxRebootLoopStopped": "再起動を繰り返した {0} を停止しました",
+  "Activity.SandboxRebootLoopStoppedDetail": "短時間に再起動が繰り返されたため、自動的に停止しました",
+  "Activity.SandboxGuestCrashed": "{0} が予期せず停止しました",
+  "Activity.SandboxGuestCrashedDetail": "サンドボックス内の Windows でクラッシュまたは重大なエラーが発生しました",
+  "Activity.RebootPlan9ShareSkipped": "{1} の再起動後に利用できない共有フォルダー「{0}」をスキップしました"
 }

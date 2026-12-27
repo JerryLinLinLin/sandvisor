@@ -66,6 +66,11 @@ internal sealed partial class SandboxTelemetryCoordinator
                     return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
                 }
 
+                if (runningSession.State == SandboxInstanceState.Restarting)
+                {
+                    return ServiceRequestHelpers.SandboxRestartingResponse(requestId, runningSession.Name);
+                }
+
                 return new IpcResponse(
                     requestId,
                     Success: false,
@@ -262,6 +267,11 @@ internal sealed partial class SandboxTelemetryCoordinator
                 if (!IsAuthorizedForSession(caller, runningSession))
                 {
                     return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+                }
+
+                if (runningSession.State == SandboxInstanceState.Restarting)
+                {
+                    return ServiceRequestHelpers.SandboxRestartingResponse(requestId, runningSession.Name);
                 }
 
                 if (runningSession.AgentHealth != GuestAgentHealth.Healthy)
@@ -756,6 +766,11 @@ internal sealed partial class SandboxTelemetryCoordinator
         if (!IsAuthorizedForSession(caller, runningSession))
         {
             return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+        }
+
+        if (runningSession.State == SandboxInstanceState.Restarting)
+        {
+            return ServiceRequestHelpers.SandboxRestartingResponse(requestId, runningSession.Name);
         }
 
         if (runningSession.AgentHealth != GuestAgentHealth.Healthy)
