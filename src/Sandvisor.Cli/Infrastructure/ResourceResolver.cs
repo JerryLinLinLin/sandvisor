@@ -5,6 +5,9 @@ namespace Sandvisor.Cli.Infrastructure;
 
 internal static class ResourceResolver
 {
+    private const int MinGeneratedHexSuffixLength = 8;
+    private const int MaxGeneratedHexSuffixLength = 32;
+
     public static bool IsCanonicalSandboxId(string input)
     {
         if (string.IsNullOrWhiteSpace(input))
@@ -26,22 +29,35 @@ internal static class ResourceResolver
             return trimmed.Length > 3;
         }
 
-        // NewSandboxWizardViewModel generates 12-char lowercase hex IDs without prefix.
-        if (trimmed.Length == 12)
-        {
-            for (int i = 0; i < trimmed.Length; i++)
-            {
-                char c = trimmed[i];
-                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
-                {
-                    return false;
-                }
-            }
+        return IsPureHexSpan(trimmed.AsSpan(), minLength: 12, maxLength: 12, allowUppercase: false);
+    }
 
+    public static bool IsGeneratedCanonicalSandboxId(string input)
+    {
+        if (string.IsNullOrWhiteSpace(input))
+        {
+            return false;
+        }
+
+        string trimmed = input.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmed))
+        {
+            return false;
+        }
+
+        if (HasPrefixedHexSuffix(trimmed, "sbx-")
+            || HasPrefixedHexSuffix(trimmed, "eph-")
+            || HasPrefixedHexSuffix(trimmed, "sb-"))
+        {
             return true;
         }
 
-        return false;
+        if (trimmed.StartsWith("maint-", StringComparison.OrdinalIgnoreCase))
+        {
+            return IsGeneratedCanonicalTemplateId(trimmed[6..]);
+        }
+
+        return IsPureHexSpan(trimmed.AsSpan(), minLength: 12, maxLength: 12, allowUppercase: false);
     }
 
     public static bool IsCanonicalTemplateId(string input) =>
@@ -50,17 +66,67 @@ internal static class ResourceResolver
         && input.Trim().StartsWith("tpl-", StringComparison.OrdinalIgnoreCase)
         && input.Trim().Length > 4;
 
+    public static bool IsGeneratedCanonicalTemplateId(string input) =>
+        !string.IsNullOrWhiteSpace(input)
+        && ResourceIdValidator.IsValidId(input.Trim())
+        && HasPrefixedHexSuffix(input.Trim(), "tpl-");
+
     public static bool IsCanonicalBaseImageId(string input) =>
         !string.IsNullOrWhiteSpace(input)
         && ResourceIdValidator.IsValidId(input.Trim())
         && input.Trim().StartsWith("base-", StringComparison.OrdinalIgnoreCase)
         && input.Trim().Length > 5;
 
+    public static bool IsGeneratedCanonicalBaseImageId(string input) =>
+        !string.IsNullOrWhiteSpace(input)
+        && ResourceIdValidator.IsValidId(input.Trim())
+        && HasPrefixedHexSuffix(input.Trim(), "base-");
+
     public static bool IsCanonicalSnapshotId(string input) =>
         !string.IsNullOrWhiteSpace(input)
         && ResourceIdValidator.IsValidId(input.Trim())
         && input.Trim().StartsWith("snap-", StringComparison.OrdinalIgnoreCase)
         && input.Trim().Length > 5;
+
+    public static bool IsGeneratedCanonicalSnapshotId(string input) =>
+        !string.IsNullOrWhiteSpace(input)
+        && ResourceIdValidator.IsValidId(input.Trim())
+        && HasPrefixedHexSuffix(input.Trim(), "snap-");
+
+    private static bool HasPrefixedHexSuffix(string value, string prefix)
+    {
+        if (!value.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return IsPureHexSpan(
+            value.AsSpan(prefix.Length),
+            MinGeneratedHexSuffixLength,
+            MaxGeneratedHexSuffixLength,
+            allowUppercase: true);
+    }
+
+    private static bool IsPureHexSpan(ReadOnlySpan<char> span, int minLength, int maxLength, bool allowUppercase)
+    {
+        if (span.Length < minLength || span.Length > maxLength)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < span.Length; i++)
+        {
+            char c = span[i];
+            bool isLowerHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            bool isUpperHex = allowUppercase && c >= 'A' && c <= 'F';
+            if (!isLowerHex && !isUpperHex)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     public static async Task<string> ResolveSandboxIdForDirectCommandAsync(
         string idOrName,
@@ -69,7 +135,7 @@ internal static class ResourceResolver
         CancellationToken cancellationToken)
     {
         string trimmed = idOrName.Trim();
-        if (IsCanonicalSandboxId(trimmed))
+        if (IsGeneratedCanonicalSandboxId(trimmed))
         {
             return trimmed;
         }
@@ -87,6 +153,11 @@ internal static class ResourceResolver
         {
             status = await FetchStatusAsync(ipc, commandContext, cancellationToken).ConfigureAwait(false);
             return ResolveSandboxIdFromStatus(trimmed, status, commandContext, allowHiddenDispatch: false);
+        }
+
+        if (hasHiddenResources && IsCanonicalSandboxId(trimmed))
+        {
+            return trimmed;
         }
 
         string hint = hasHiddenResources
@@ -130,7 +201,7 @@ internal static class ResourceResolver
         CancellationToken cancellationToken)
     {
         string trimmed = idOrName.Trim();
-        if (IsCanonicalTemplateId(trimmed))
+        if (IsGeneratedCanonicalTemplateId(trimmed))
         {
             return trimmed;
         }
@@ -191,7 +262,7 @@ internal static class ResourceResolver
         CancellationToken cancellationToken)
     {
         string trimmed = idOrName.Trim();
-        if (IsCanonicalBaseImageId(trimmed))
+        if (IsGeneratedCanonicalBaseImageId(trimmed))
         {
             return trimmed;
         }
@@ -255,7 +326,7 @@ internal static class ResourceResolver
         string trimmedSandbox = sandboxIdOrName.Trim();
         string trimmedSnapshot = snapshotIdOrName.Trim();
 
-        if (IsCanonicalSandboxId(trimmedSandbox) && IsCanonicalSnapshotId(trimmedSnapshot))
+        if (IsGeneratedCanonicalSandboxId(trimmedSandbox) && IsGeneratedCanonicalSnapshotId(trimmedSnapshot))
         {
             return (trimmedSandbox, trimmedSnapshot);
         }
@@ -267,7 +338,7 @@ internal static class ResourceResolver
         bool hasHiddenResources = !status.HasAdminAccess
             && (status.HasOtherUsersResources || status.HasOtherUsersRunningSandboxes);
 
-        if (resolvedSandboxId is null || (profile is null && !IsCanonicalSnapshotId(trimmedSnapshot)))
+        if (resolvedSandboxId is null || (profile is null && !IsGeneratedCanonicalSnapshotId(trimmedSnapshot)))
         {
             if (hasHiddenResources)
             {
@@ -280,7 +351,7 @@ internal static class ResourceResolver
                 }
                 else if (IsCanonicalSandboxId(trimmedSandbox))
                 {
-                    if (IsCanonicalSnapshotId(trimmedSnapshot))
+                    if (IsGeneratedCanonicalSnapshotId(trimmedSnapshot))
                     {
                         return (trimmedSandbox, trimmedSnapshot);
                     }
@@ -300,7 +371,7 @@ internal static class ResourceResolver
             }
         }
 
-        if (IsCanonicalSnapshotId(trimmedSnapshot))
+        if (IsGeneratedCanonicalSnapshotId(trimmedSnapshot))
         {
             return (resolvedSandboxId, trimmedSnapshot);
         }

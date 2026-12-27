@@ -1,7 +1,8 @@
 using System.ComponentModel;
-using System.Diagnostics;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
+using System.Text;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
@@ -10,7 +11,7 @@ using Sandvisor.Core.Shell;
 
 namespace Sandvisor.Cli.Infrastructure;
 
-internal static class DesktopAppActivator
+internal static partial class DesktopAppActivator
 {
     private const int AppActivationConnectTimeoutMs = 1500;
     private const string CliLogCategory = "Sandvisor.Cli";
@@ -41,26 +42,12 @@ internal static class DesktopAppActivator
         }
 
         string[] startArgs = PrepareProcessStartArguments(arguments);
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = appPath,
-            UseShellExecute = false,
-        };
-        for (int i = 0; i < startArgs.Length; i++)
-        {
-            startInfo.ArgumentList.Add(startArgs[i]);
-        }
 
         logger?.Debug(CliLogCategory, $"Starting desktop app '{appPath}' with {startArgs.Length} argument(s).");
         try
         {
             _ = ForegroundWindowHelper.TryAllowAnySetForegroundWindow();
-            using Process? started = Process.Start(startInfo);
-            if (started is null)
-            {
-                return (false, "Failed to start Sandvisor.App.exe.");
-            }
-
+            StartDetachedProcessWithoutInheritedHandles(appPath, startArgs);
             return (true, null);
         }
         catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or IOException)
@@ -69,6 +56,186 @@ internal static class DesktopAppActivator
             return (false, $"Failed to start Sandvisor.App.exe: {ex.Message}");
         }
     }
+
+    /// <summary>
+    /// Spawns a detached GUI process with <c>bInheritHandles = false</c> so redirected CLI
+    /// stdout/stderr pipes are never inherited by long-lived <c>Sandvisor.App.exe</c> or its
+    /// child RAIL workers (which would otherwise keep caller pipe reads blocked until app exit).
+    /// </summary>
+    internal static unsafe int StartDetachedProcessWithoutInheritedHandles(
+        string applicationPath,
+        IReadOnlyList<string> arguments)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(applicationPath);
+        ArgumentNullException.ThrowIfNull(arguments);
+
+        string commandLine = BuildWindowsCommandLine(applicationPath, arguments);
+        char[] commandLineBuffer = new char[commandLine.Length + 1];
+        commandLine.CopyTo(commandLineBuffer);
+        string? workingDirectory = Path.GetDirectoryName(applicationPath);
+
+        StartupInfoW startupInfo = default;
+        startupInfo.Cb = (uint)sizeof(StartupInfoW);
+
+        ProcessInformation processInfo;
+        fixed (char* commandLinePtr = commandLineBuffer)
+        {
+            if (!CreateProcessW(
+                    applicationPath,
+                    commandLinePtr,
+                    nint.Zero,
+                    nint.Zero,
+                    inheritHandles: false,
+                    creationFlags: 0u,
+                    nint.Zero,
+                    string.IsNullOrWhiteSpace(workingDirectory) ? null : workingDirectory,
+                    ref startupInfo,
+                    out processInfo))
+            {
+                int error = Marshal.GetLastPInvokeError();
+                throw new Win32Exception(
+                    error,
+                    $"CreateProcessW failed for '{applicationPath}' (Win32 error {error}).");
+            }
+        }
+
+        if (processInfo.ThreadHandle != nint.Zero)
+        {
+            _ = CloseHandle(processInfo.ThreadHandle);
+        }
+
+        if (processInfo.ProcessHandle != nint.Zero)
+        {
+            _ = CloseHandle(processInfo.ProcessHandle);
+        }
+
+        return checked((int)processInfo.ProcessId);
+    }
+
+    internal static string BuildWindowsCommandLine(string applicationPath, IReadOnlyList<string> arguments)
+    {
+        var sb = new StringBuilder();
+        AppendQuotedWindowsArgument(sb, applicationPath);
+        for (int i = 0; i < arguments.Count; i++)
+        {
+            sb.Append(' ');
+            AppendQuotedWindowsArgument(sb, arguments[i]);
+        }
+
+        return sb.ToString();
+    }
+
+    private static void AppendQuotedWindowsArgument(StringBuilder sb, string argument)
+    {
+        if (argument.Length == 0)
+        {
+            sb.Append("\"\"");
+            return;
+        }
+
+        bool needsQuotes = false;
+        for (int i = 0; i < argument.Length; i++)
+        {
+            char c = argument[i];
+            if (char.IsWhiteSpace(c) || c == '"')
+            {
+                needsQuotes = true;
+                break;
+            }
+        }
+
+        if (!needsQuotes)
+        {
+            sb.Append(argument);
+            return;
+        }
+
+        sb.Append('"');
+        int pendingBackslashes = 0;
+        for (int i = 0; i < argument.Length; i++)
+        {
+            char c = argument[i];
+            if (c == '\\')
+            {
+                pendingBackslashes++;
+            }
+            else if (c == '"')
+            {
+                sb.Append('\\', (pendingBackslashes * 2) + 1);
+                sb.Append('"');
+                pendingBackslashes = 0;
+            }
+            else
+            {
+                if (pendingBackslashes > 0)
+                {
+                    sb.Append('\\', pendingBackslashes);
+                    pendingBackslashes = 0;
+                }
+
+                sb.Append(c);
+            }
+        }
+
+        if (pendingBackslashes > 0)
+        {
+            sb.Append('\\', pendingBackslashes * 2);
+        }
+
+        sb.Append('"');
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct StartupInfoW
+    {
+        public uint Cb;
+        public nint Reserved;
+        public nint Desktop;
+        public nint Title;
+        public uint X;
+        public uint Y;
+        public uint XSize;
+        public uint YSize;
+        public uint XCountChars;
+        public uint YCountChars;
+        public uint FillAttribute;
+        public uint Flags;
+        public ushort ShowWindow;
+        public ushort Reserved2;
+        public nint Reserved2Ptr;
+        public nint StdInput;
+        public nint StdOutput;
+        public nint StdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessInformation
+    {
+        public nint ProcessHandle;
+        public nint ThreadHandle;
+        public uint ProcessId;
+        public uint ThreadId;
+    }
+
+    [LibraryImport("kernel32.dll", EntryPoint = "CreateProcessW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static unsafe partial bool CreateProcessW(
+        string? lpApplicationName,
+        char* lpCommandLine,
+        nint lpProcessAttributes,
+        nint lpThreadAttributes,
+        [MarshalAs(UnmanagedType.Bool)] bool inheritHandles,
+        uint creationFlags,
+        nint lpEnvironment,
+        string? lpCurrentDirectory,
+        ref StartupInfoW lpStartupInfo,
+        out ProcessInformation lpProcessInformation);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool CloseHandle(nint handle);
 
     public static string[] BuildChooseActivationArgs(
         IReadOnlyList<string> fullPaths,

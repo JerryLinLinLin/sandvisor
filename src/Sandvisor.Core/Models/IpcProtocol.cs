@@ -620,7 +620,9 @@ public sealed record GuestControlResponse(
     bool? SupportsTelemetryStream = null,
     bool? SupportsApiHooking = null,
     bool? TamperProtectionActive = null,
-    bool? OsShutdownPending = null);
+    bool? OsShutdownPending = null,
+    IReadOnlyList<string>? GuestInstalledLanguages = null,
+    string? GuestDefaultKeyboardLayout = null);
 
 public sealed record GuestSessionPrimeBootstrap(
     int WorkerProcessId,
@@ -639,7 +641,10 @@ public sealed record GuestSessionPrimeRequest(
     int? DesktopWidth = null,
     int? DesktopHeight = null,
     uint? DesktopScalePercent = null,
-    uint? DeviceScalePercent = null);
+    uint? DeviceScalePercent = null,
+    IReadOnlyList<string>? GuestInstalledLanguages = null,
+    string? GuestDefaultKeyboardLayout = null,
+    string? KeyboardLayoutStr = null);
 
 public sealed record GuestSessionPrimeResult(
     bool Success,

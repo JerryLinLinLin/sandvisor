@@ -63,6 +63,8 @@ public sealed partial class GuestControlServer
                 : null);
 
         bool osShutdownPending = Volatile.Read(ref _osShutdownPending) != 0;
+        (IReadOnlyList<string>? guestInstalledLanguages, string? guestDefaultKeyboardLayout) =
+            ReadGuestLanguageEnvironmentBestEffort();
 
         return new GuestControlResponse(
             RequestId: requestId,
@@ -84,7 +86,138 @@ public sealed partial class GuestControlServer
             InteractiveSessionDisconnected: interactiveSessionDisconnected,
             SupportsTelemetryStream: true,
             SupportsApiHooking: true,
-            OsShutdownPending: osShutdownPending ? true : null);
+            OsShutdownPending: osShutdownPending ? true : null,
+            GuestInstalledLanguages: guestInstalledLanguages,
+            GuestDefaultKeyboardLayout: guestDefaultKeyboardLayout);
+    }
+
+    internal static (IReadOnlyList<string>? InstalledLanguages, string? DefaultKeyboardLayout)
+        ReadGuestLanguageEnvironmentBestEffort()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return (null, null);
+        }
+
+        var languages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string? defaultLayout = null;
+
+        try
+        {
+            using RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+            using RegistryKey? muiKey = hklm.OpenSubKey(
+                @"SYSTEM\CurrentControlSet\Control\MUI\UILanguages",
+                writable: false);
+            if (muiKey is not null)
+            {
+                foreach (string subKeyName in muiKey.GetSubKeyNames())
+                {
+                    if (!string.IsNullOrWhiteSpace(subKeyName))
+                    {
+                        languages.Add(subKeyName.Trim());
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException)
+        {
+            // Best-effort guest language probe.
+        }
+
+        try
+        {
+            using RegistryKey hku = RegistryKey.OpenBaseKey(RegistryHive.Users, RegistryView.Registry64);
+            foreach (string sidName in hku.GetSubKeyNames())
+            {
+                if (!sidName.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase)
+                    || sidName.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    using RegistryKey? profileLangKey = hku.OpenSubKey(
+                        $@"{sidName}\Control Panel\International\User Profile",
+                        writable: false);
+                    if (profileLangKey?.GetValue("Languages") is string[] userLanguages)
+                    {
+                        for (int i = 0; i < userLanguages.Length; i++)
+                        {
+                            if (!string.IsNullOrWhiteSpace(userLanguages[i]))
+                            {
+                                languages.Add(userLanguages[i].Trim());
+                            }
+                        }
+                    }
+
+                    if (defaultLayout is null)
+                    {
+                        using RegistryKey? preloadKey = hku.OpenSubKey(
+                            $@"{sidName}\Keyboard Layout\Preload",
+                            writable: false);
+                        if (preloadKey?.GetValue("1") is string rawUserLayout
+                            && TryNormalizeKeyboardLayoutId(rawUserLayout, out string normalizedUserLayout))
+                        {
+                            defaultLayout = normalizedUserLayout;
+                        }
+                    }
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException)
+                {
+                    // Skip unreadable user hive.
+                }
+            }
+
+            if (defaultLayout is null)
+            {
+                using RegistryKey? defaultPreloadKey = hku.OpenSubKey(
+                    @".DEFAULT\Keyboard Layout\Preload",
+                    writable: false);
+                if (defaultPreloadKey?.GetValue("1") is string rawDefaultLayout
+                    && TryNormalizeKeyboardLayoutId(rawDefaultLayout, out string normalizedDefaultLayout))
+                {
+                    defaultLayout = normalizedDefaultLayout;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException)
+        {
+            // Best-effort user hive language probe.
+        }
+
+        IReadOnlyList<string>? languageList = languages.Count > 0 ? [.. languages] : null;
+        return (languageList, defaultLayout ?? "00000409");
+    }
+
+    private static bool TryNormalizeKeyboardLayoutId(string? raw, out string normalized)
+    {
+        normalized = string.Empty;
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return false;
+        }
+
+        string trimmed = raw.Trim();
+        if (trimmed.Length != 8)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < trimmed.Length; i++)
+        {
+            char c = trimmed[i];
+            bool isHex = (c >= '0' && c <= '9')
+                || (c >= 'a' && c <= 'f')
+                || (c >= 'A' && c <= 'F');
+            if (!isHex)
+            {
+                return false;
+            }
+        }
+
+        normalized = trimmed.ToUpperInvariant();
+        return true;
     }
 
     private static bool IsWindowsSetupInProgress()

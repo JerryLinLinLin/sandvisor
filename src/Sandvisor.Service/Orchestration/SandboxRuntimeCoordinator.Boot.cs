@@ -987,6 +987,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         .ConfigureAwait(false);
                 }
 
+                await DisposeVirtualPlan9ServerBestEffortAsync(session).ConfigureAwait(false);
                 await DisposeRdpTunnelBestEffortAsync(session).ConfigureAwait(false);
 
                 // Delete any stale .vmrs and sibling .key files before saving new state.
@@ -1003,6 +1004,23 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                 HostEnvironmentService.SaveProtectedSavedStateKeyBestEffort(saveStateFilePath, savedSessionKey, _logger);
                 _guestControlClient.UnregisterVmSessionKey(session.RuntimeVmId);
+
+                // HcsSaveComputeSystem(ToFile) persists the .vmrs file while leaving the compute
+                // system alive in Paused state, holding exclusive locks on active.vhdx and
+                // active.vmgs. Terminate it explicitly before closing the handle so subsequent
+                // restore, cold-boot, or delete operations can open those files cleanly.
+                try
+                {
+                    await _hcsComputeManager
+                        .TerminateVmAsync(session.SystemHandle, session.ComputeSystemId, CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+                catch (HcsOperationException ex) when (ex.HResult is ComputeCore.HcsErrorSystemAlreadyStopped
+                    or ComputeCore.HcsErrorTerminated
+                    or ComputeCore.HcsErrorSystemNotFound)
+                {
+                    // Compute system already stopped.
+                }
 
                 session.SystemHandle.Dispose();
 
@@ -2575,6 +2593,8 @@ internal sealed partial class SandboxRuntimeCoordinator
             // Claimed warm standby VMs already verified/upgraded GuestAgent during pre-boot.
             string? initialAgentInstanceId;
             string? reportedGuestUserProfilePath;
+            IReadOnlyList<string>? guestInstalledLanguages;
+            string? guestDefaultKeyboardLayout;
             bool guestAgentUpToDate;
             bool supportsTelemetryStream = false;
             if (fromStandby
@@ -2583,6 +2603,8 @@ internal sealed partial class SandboxRuntimeCoordinator
             {
                 initialAgentInstanceId = standbyVm.GuestAgentInstanceId;
                 reportedGuestUserProfilePath = standbyVm.GuestUserProfilePath;
+                guestInstalledLanguages = standbyVm.GuestInstalledLanguages;
+                guestDefaultKeyboardLayout = standbyVm.GuestDefaultKeyboardLayout;
                 guestAgentUpToDate = true;
                 GuestAgentIdentity standbyIdentity = await _guestControlClient
                     .PingIdentityAsync(vmGuid, cancellationToken)
@@ -2590,6 +2612,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                 if (standbyIdentity.Ready)
                 {
                     supportsTelemetryStream = standbyIdentity.SupportsTelemetryStream;
+                    guestInstalledLanguages = standbyIdentity.GuestInstalledLanguages ?? guestInstalledLanguages;
+                    guestDefaultKeyboardLayout = standbyIdentity.GuestDefaultKeyboardLayout ?? guestDefaultKeyboardLayout;
                 }
             }
             else
@@ -2621,6 +2645,8 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                 initialAgentInstanceId = upgradeResult.AgentInstanceId;
                 reportedGuestUserProfilePath = upgradeResult.GuestUserProfilePath;
+                guestInstalledLanguages = upgradeResult.GuestInstalledLanguages;
+                guestDefaultKeyboardLayout = upgradeResult.GuestDefaultKeyboardLayout;
                 guestAgentUpToDate = upgradeResult.UpToDate;
                 supportsTelemetryStream = upgradeResult.SupportsTelemetryStream;
                 if (!guestAgentUpToDate)
@@ -2639,6 +2665,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                     reportedGuestUserProfilePath = !string.IsNullOrWhiteSpace(fallbackIdentity.GuestUserProfilePath)
                         ? fallbackIdentity.GuestUserProfilePath
                         : reportedGuestUserProfilePath;
+                    guestInstalledLanguages = fallbackIdentity.GuestInstalledLanguages ?? guestInstalledLanguages;
+                    guestDefaultKeyboardLayout = fallbackIdentity.GuestDefaultKeyboardLayout ?? guestDefaultKeyboardLayout;
                     supportsTelemetryStream = fallbackIdentity.SupportsTelemetryStream;
                     guestAgentUpToDate = await _guestControlClient
                         .IsIdentityUpToDateAsync(fallbackIdentity, cancellationToken)
@@ -3244,7 +3272,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                 effectiveResources: effectiveProfile.Resources,
                 effectiveGpu: effectiveGpu,
                 rdpAuthorizedUserSid: caller.Sid,
-                initialPlan9AuthorizerTokens: bootPlan9AuthorizerTokens);
+                initialPlan9AuthorizerTokens: bootPlan9AuthorizerTokens,
+                guestInstalledLanguages: guestInstalledLanguages,
+                guestDefaultKeyboardLayout: guestDefaultKeyboardLayout);
 
             session.LastKnownAgentInstanceId = initialAgentInstanceId;
             session.TrackInteractiveShellChildren = trackInteractiveShellChildren;

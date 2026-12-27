@@ -254,10 +254,12 @@ internal static partial class GuestSessionPrimeHost
 
     private static async Task<int> RunCoordinatorAsync(GuestSessionPrimeOptions options)
     {
-        // Capture real interactive desktop geometry & DPI on winsta0\default before spawning
-        // the hidden-desktop worker so resolution and scaling match RailSessionHost cleanly.
+        // Capture real interactive desktop geometry, DPI, and keyboard layout on winsta0\default
+        // before spawning the hidden-desktop worker so resolution, scaling, and safe RDP keyboard
+        // layout match RailSessionHost cleanly.
         VirtualDesktopSize hostVirtualDesktop = RailSessionManager.QueryVirtualDesktopSize();
         uint hostScalePercent = RailSessionManager.QueryDesktopScaleFactorPercent();
+        (nint hostActiveHkl, IReadOnlyList<nint> hostKeyboardLayouts) = RailSessionManager.QueryHostKeyboardLayouts();
 
         NamedPipeClientStream? servicePipe = null;
         bool serverVerified = false;
@@ -287,6 +289,8 @@ internal static partial class GuestSessionPrimeHost
                 servicePipe,
                 hostVirtualDesktop,
                 hostScalePercent,
+                hostActiveHkl,
+                hostKeyboardLayouts,
                 onBootstrapSent: () => bootstrapSent = true).ConfigureAwait(false);
 
             TrySendResult(servicePipe, result);
@@ -327,6 +331,8 @@ internal static partial class GuestSessionPrimeHost
         NamedPipeClientStream servicePipe,
         VirtualDesktopSize hostVirtualDesktop,
         uint hostScalePercent,
+        nint hostActiveHkl,
+        IReadOnlyList<nint> hostKeyboardLayouts,
         Action onBootstrapSent)
     {
         string exePath = Environment.ProcessPath
@@ -426,7 +432,9 @@ internal static partial class GuestSessionPrimeHost
             GuestSessionPrimeRequest workerRequest = BuildWorkerPrimeRequest(
                 request,
                 hostVirtualDesktop,
-                hostScalePercent);
+                hostScalePercent,
+                hostActiveHkl,
+                hostKeyboardLayouts);
 
             if (ResumeThread(workerThreadHandle) == uint.MaxValue)
             {
@@ -505,7 +513,9 @@ internal static partial class GuestSessionPrimeHost
     internal static GuestSessionPrimeRequest BuildWorkerPrimeRequest(
         GuestSessionPrimeRequest request,
         VirtualDesktopSize hostVirtualDesktop,
-        uint hostScalePercent)
+        uint hostScalePercent,
+        nint hostActiveHkl = default,
+        IReadOnlyList<nint>? hostKeyboardLayouts = null)
     {
         ArgumentNullException.ThrowIfNull(request);
 
@@ -541,12 +551,21 @@ internal static partial class GuestSessionPrimeHost
             desktopHeight = Math.Clamp((int)Math.Round(BasePrimeDesktopHeight * scaleFactor), MinPrimeDesktopHeight, MaxPrimeDesktopDimension) & ~1;
         }
 
+        string? safeKeyboardLayoutStr = !string.IsNullOrWhiteSpace(request.KeyboardLayoutStr)
+            ? request.KeyboardLayoutStr.Trim()
+            : RailSessionManager.ResolveSafeRdpKeyboardLayoutStr(
+                hostActiveHkl,
+                hostKeyboardLayouts,
+                request.GuestInstalledLanguages,
+                request.GuestDefaultKeyboardLayout);
+
         return request with
         {
             DesktopWidth = desktopWidth,
             DesktopHeight = desktopHeight,
             DesktopScalePercent = scalePercent,
             DeviceScalePercent = deviceScalePercent,
+            KeyboardLayoutStr = safeKeyboardLayoutStr,
         };
     }
 
@@ -1159,6 +1178,24 @@ internal static partial class GuestSessionPrimeHost
         adv.ContainerHandledFullScreen = 1;
 
         client.SecuredSettings3.KeyboardHookMode = 0;
+
+        string? safeKeyboardLayoutStr = !string.IsNullOrWhiteSpace(request.KeyboardLayoutStr)
+            ? request.KeyboardLayoutStr.Trim()
+            : null;
+        if (string.IsNullOrEmpty(safeKeyboardLayoutStr))
+        {
+            (nint workerActiveHkl, IReadOnlyList<nint> workerLayouts) = RailSessionManager.QueryHostKeyboardLayouts();
+            safeKeyboardLayoutStr = RailSessionManager.ResolveSafeRdpKeyboardLayoutStr(
+                workerActiveHkl,
+                workerLayouts,
+                request.GuestInstalledLanguages,
+                request.GuestDefaultKeyboardLayout);
+        }
+
+        if (!string.IsNullOrEmpty(safeKeyboardLayoutStr))
+        {
+            adv.KeyBoardLayoutStr = new BinaryString(safeKeyboardLayoutStr);
+        }
 
         if (MSTSCLibExtensions.TryGetInterface(client, out IMsRdpClientNonScriptable5? nonScriptable5) && nonScriptable5 is not null)
         {

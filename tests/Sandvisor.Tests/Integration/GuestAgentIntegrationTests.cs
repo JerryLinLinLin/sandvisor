@@ -87,6 +87,11 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         Assert.Equal(GuestControlServer.AgentVersion, pingResponse.GuestAgentVersion);
         Assert.NotNull(pingResponse.AgentSha256);
         Assert.Equal(GuestControlServer.AgentSha256, pingResponse.AgentSha256);
+        Assert.NotNull(pingResponse.GuestInstalledLanguages);
+        Assert.NotEmpty(pingResponse.GuestInstalledLanguages);
+        Assert.NotNull(pingResponse.GuestDefaultKeyboardLayout);
+        Assert.Equal(8, pingResponse.GuestDefaultKeyboardLayout.Length);
+        Assert.All(pingResponse.GuestDefaultKeyboardLayout, c => Assert.True(char.IsAsciiHexDigit(c)));
         if (!string.IsNullOrWhiteSpace(Environment.ProcessPath) && File.Exists(Environment.ProcessPath))
         {
             Assert.Equal(64, pingResponse.AgentSha256.Length);

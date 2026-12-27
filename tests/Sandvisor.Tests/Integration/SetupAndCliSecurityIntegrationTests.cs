@@ -478,7 +478,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         using var stopStdout = new StringWriter();
         using var stopStderr = new StringWriter();
         int stopExitCode = await CliProgram.RunAsync(
-            ["stop", "sb-elevated"],
+            ["stop", "sbx-0123456789ab"],
             pipeName: elevationPipeName,
             outputWriter: stopStdout,
             errorWriter: stopStderr);
@@ -487,7 +487,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         Assert.Equal(5, stopExitCode);
         Assert.NotNull(observedStopRequest);
         Assert.Equal(IpcCommandNames.StopSandbox, observedStopRequest.Command);
-        Assert.Equal("sb-elevated", observedStopRequest.SandboxId);
+        Assert.Equal("sbx-0123456789ab", observedStopRequest.SandboxId);
         Assert.Equal(TokenImpersonationLevel.Impersonation, observedImpersonationLevel);
         Assert.Contains("Administrator privileges required", stopStderr.ToString(), StringComparison.OrdinalIgnoreCase);
 

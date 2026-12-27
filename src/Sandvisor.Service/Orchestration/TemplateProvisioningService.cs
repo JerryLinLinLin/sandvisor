@@ -1360,6 +1360,21 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                 TaskContinuationOptions.ExecuteSynchronously,
                 TaskScheduler.Default);
 
+            IReadOnlyList<string>? guestInstalledLanguages = null;
+            string? guestDefaultKeyboardLayout = null;
+            try
+            {
+                GuestAgentIdentity identity = await _guestControlClient
+                    .PingIdentityAsync(runtimeVmId, primeCts.Token)
+                    .ConfigureAwait(false);
+                guestInstalledLanguages = identity.GuestInstalledLanguages;
+                guestDefaultKeyboardLayout = identity.GuestDefaultKeyboardLayout;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException)
+            {
+                // Best-effort guest language probe before template first-logon priming.
+            }
+
             for (int attempt = 1; attempt <= 2; attempt++)
             {
                 if (vmExitTask.IsCompleted || primeCts.IsCancellationRequested)
@@ -1379,6 +1394,8 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                     useRailMode: false,
                     postLoginSettleMs: ProvisioningPrimePostLoginSettleMs,
                     timeoutMs: ProvisioningPrimeTimeoutMs,
+                    guestInstalledLanguages: guestInstalledLanguages,
+                    guestDefaultKeyboardLayout: guestDefaultKeyboardLayout,
                     cancellationToken: primeCts.Token).ConfigureAwait(false);
 
                 if (result.Primed)

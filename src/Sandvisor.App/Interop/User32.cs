@@ -169,6 +169,14 @@ internal static partial class User32
 
     [LibraryImport(User32Dll)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial nint GetKeyboardLayout(uint idThread);
+
+    [LibraryImport(User32Dll)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static unsafe partial int GetKeyboardLayoutList(int nBuff, nint* lpList);
+
+    [LibraryImport(User32Dll)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial int GetMessageW(out Win32Msg lpMsg, nint hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
 
     [LibraryImport(User32Dll)]

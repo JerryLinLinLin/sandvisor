@@ -749,7 +749,9 @@ internal sealed class GuestCommandExecutor : IAsyncDisposable
             ErrorCode: IpcErrorCodes.InvalidArgument);
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync() => DisposeAsync(skipUserProfileUnload: false);
+
+    internal async ValueTask DisposeAsync(bool skipUserProfileUnload)
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
@@ -793,7 +795,7 @@ internal sealed class GuestCommandExecutor : IAsyncDisposable
             }
         }
 
-        _logonCache.Dispose();
+        _logonCache.Dispose(skipProfileUnload: skipUserProfileUnload);
         _shutdownCts.Dispose();
     }
 

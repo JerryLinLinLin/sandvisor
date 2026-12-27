@@ -379,7 +379,9 @@ public sealed record RunningSandboxInfo(
     bool? LaunchTargetIsDirectory = null,
     bool IsApiHookingEnabled = false,
     bool IsForensicHoldActive = false,
-    bool IsOsShutdownPending = false)
+    bool IsOsShutdownPending = false,
+    IReadOnlyList<string>? GuestInstalledLanguages = null,
+    string? GuestDefaultKeyboardLayout = null)
 {
     [JsonIgnore]
     public bool IsTemplateMaintenance =>

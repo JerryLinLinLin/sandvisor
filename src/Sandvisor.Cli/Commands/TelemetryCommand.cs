@@ -37,7 +37,7 @@ internal static class TelemetryCommand
     {
         "seq", "sequence", "time", "process", "pid", "category", "api", "apiname",
         "module", "arguments", "result", "returnstatus", "caller", "callermodule",
-        "callertier", "callertrusttier", "source",
+        "callertier", "callertrusttier", "flagged", "source",
     };
 
     private static readonly Dictionary<string, string> s_processSortColumns = new(StringComparer.OrdinalIgnoreCase)
@@ -301,7 +301,8 @@ internal static class TelemetryCommand
             parsed,
             tab,
             maxPageSize,
-            extraCondition: null,
+            filterKey: null,
+            extraConditions: null,
             failureLabel: "telemetry page",
             cancellationToken);
     }
@@ -318,6 +319,8 @@ internal static class TelemetryCommand
             new("page-size", ExpectsValue: true),
             new("search", ExpectsValue: true),
             new("category", ExpectsValue: true),
+            new("flagged"),
+            new("pid", ExpectsValue: true),
             new("filter", ExpectsValue: true, Repeatable: true),
             new("logic", ExpectsValue: true),
             new("sort", ExpectsValue: true),
@@ -329,14 +332,45 @@ internal static class TelemetryCommand
         if (parsed.Positionals.Count != 1)
         {
             throw CliException.Usage(
-                "Usage: sandvisor telemetry api <sandbox-id-or-name> [--page N] [--page-size N] [--search text] [--category cat] [--filter field:op:value] [--logic and|or] [--sort col] [--desc]",
+                "Usage: sandvisor telemetry api <sandbox-id-or-name> [--category <cat>] [--flagged] [--pid N] [--search text] [--page N] [--page-size N] [--filter field:op:value] [--logic and|or] [--sort col] [--desc]",
                 command: Cmd);
         }
 
-        string? rawCategory = parsed.GetValue("category");
-        TelemetryFilterCondition? categoryCondition = !string.IsNullOrWhiteSpace(rawCategory)
-            ? new TelemetryFilterCondition("category", TelemetryFilterOperator.Equals, rawCategory.Trim())
-            : null;
+        bool flagged = parsed.HasFlag("flagged");
+        string? category = parsed.GetValue("category")?.Trim();
+        if (string.IsNullOrEmpty(category))
+        {
+            category = null;
+        }
+
+        // Route --flagged and --category onto FilterKey so SandboxTelemetryDatabase.QueryApiPageLocked
+        // always AND-s them with FilterGroup even when the caller passes --logic or.
+        string? filterKey = (flagged, category) switch
+        {
+            (true, not null) => $"Flagged:{category}",
+            (true, null) => "Flagged",
+            (false, not null) => category,
+            (false, null) => null,
+        };
+
+        List<TelemetryFilterCondition>? extraConditions = null;
+        int? pid = parsed.GetInt("pid", 1, int.MaxValue, Cmd);
+        if (pid.HasValue)
+        {
+            TelemetryFilterLogic logic = ParseFilterLogic(parsed.GetValue("logic"));
+            if (logic == TelemetryFilterLogic.Or && parsed.GetValues("filter").Count > 0)
+            {
+                throw CliException.Usage(
+                    "Option '--pid' cannot be combined with '--logic or' and '--filter'. Use '--filter pid:eq:<N>' inside the OR filter group instead.",
+                    command: Cmd);
+            }
+
+            extraConditions ??= [];
+            extraConditions.Add(new TelemetryFilterCondition(
+                "pid",
+                TelemetryFilterOperator.Equals,
+                pid.Value.ToString(CultureInfo.InvariantCulture)));
+        }
 
         return ExecuteQueryCoreAsync(
             ctx,
@@ -344,7 +378,8 @@ internal static class TelemetryCommand
             parsed,
             TelemetryPageTab.Api,
             maxPageSize: 200,
-            extraCondition: categoryCondition,
+            filterKey: filterKey,
+            extraConditions: extraConditions,
             failureLabel: "API telemetry",
             cancellationToken);
     }
@@ -355,7 +390,8 @@ internal static class TelemetryCommand
         ParsedCommandArgs parsed,
         TelemetryPageTab tab,
         int maxPageSize,
-        TelemetryFilterCondition? extraCondition,
+        string? filterKey,
+        List<TelemetryFilterCondition>? extraConditions,
         string failureLabel,
         CancellationToken cancellationToken)
     {
@@ -365,12 +401,12 @@ internal static class TelemetryCommand
 
         IReadOnlyList<string> rawFilters = parsed.GetValues("filter");
         TelemetryFilterGroup? filterGroup = null;
-        if (extraCondition is not null || rawFilters.Count > 0)
+        if ((extraConditions is { Count: > 0 }) || rawFilters.Count > 0)
         {
-            var conditions = new List<TelemetryFilterCondition>((extraCondition is not null ? 1 : 0) + rawFilters.Count);
-            if (extraCondition is not null)
+            var conditions = new List<TelemetryFilterCondition>((extraConditions?.Count ?? 0) + rawFilters.Count);
+            if (extraConditions is not null)
             {
-                conditions.Add(extraCondition);
+                conditions.AddRange(extraConditions);
             }
 
             for (int i = 0; i < rawFilters.Count; i++)
@@ -397,6 +433,7 @@ internal static class TelemetryCommand
             Page: page,
             PageSize: pageSize,
             SearchText: parsed.GetValue("search"),
+            FilterKey: filterKey,
             SortColumn: sortColumn,
             SortDescending: parsed.HasFlag("desc"),
             IncludeIcons: includeIcons,
@@ -442,23 +479,39 @@ internal static class TelemetryCommand
         const string Cmd = "telemetry signals";
         CliOptionSpec[] specs =
         [
+            new("severity", ExpectsValue: true),
             new("min-severity", ExpectsValue: true),
+            new("pid", ExpectsValue: true),
         ];
 
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, specs, Cmd);
         if (parsed.Positionals.Count != 1)
         {
             throw CliException.Usage(
-                "Usage: sandvisor telemetry signals <sandbox-id-or-name> [--min-severity <info|low|medium|high|critical>]",
+                "Usage: sandvisor telemetry signals <sandbox-id-or-name> [--severity <info|low|medium|high|critical>] [--pid N]",
+                command: Cmd);
+        }
+
+        string? rawSeverityOpt = parsed.GetValue("severity");
+        string? rawMinSeverityOpt = parsed.GetValue("min-severity");
+        if (!string.IsNullOrWhiteSpace(rawSeverityOpt) && !string.IsNullOrWhiteSpace(rawMinSeverityOpt))
+        {
+            throw CliException.Usage(
+                "Specify either '--severity' or '--min-severity', not both.",
                 command: Cmd);
         }
 
         TelemetrySignalSeverity? minSeverity = null;
-        string? rawSeverity = parsed.GetValue("min-severity");
-        if (!string.IsNullOrWhiteSpace(rawSeverity))
+        if (!string.IsNullOrWhiteSpace(rawSeverityOpt))
         {
-            minSeverity = ParseSignalSeverity(rawSeverity, Cmd);
+            minSeverity = ParseSignalSeverity(rawSeverityOpt, "--severity", Cmd);
         }
+        else if (!string.IsNullOrWhiteSpace(rawMinSeverityOpt))
+        {
+            minSeverity = ParseSignalSeverity(rawMinSeverityOpt, "--min-severity", Cmd);
+        }
+
+        int? pidFilter = parsed.GetInt("pid", 1, int.MaxValue, Cmd);
 
         string sandboxId = await ResourceResolver.ResolveSandboxIdForDirectCommandAsync(
             parsed.Positionals[0],
@@ -484,10 +537,17 @@ internal static class TelemetryCommand
         List<TelemetrySecuritySignal> filtered = new(rawSignals.Count);
         for (int i = 0; i < rawSignals.Count; i++)
         {
-            if (!minSeverity.HasValue || rawSignals[i].Severity >= minSeverity.Value)
+            if (minSeverity.HasValue && rawSignals[i].Severity < minSeverity.Value)
             {
-                filtered.Add(rawSignals[i]);
+                continue;
             }
+
+            if (pidFilter.HasValue && rawSignals[i].ProcessId != pidFilter.Value)
+            {
+                continue;
+            }
+
+            filtered.Add(rawSignals[i]);
         }
 
         var dto = new CliTelemetrySignalsDto(
@@ -848,7 +908,7 @@ internal static class TelemetryCommand
             command: "telemetry query"),
     };
 
-    private static TelemetrySignalSeverity ParseSignalSeverity(string raw, string commandContext) => raw.Trim().ToLowerInvariant() switch
+    private static TelemetrySignalSeverity ParseSignalSeverity(string raw, string optionName, string commandContext) => raw.Trim().ToLowerInvariant() switch
     {
         "info" => TelemetrySignalSeverity.Info,
         "low" => TelemetrySignalSeverity.Low,
@@ -856,7 +916,7 @@ internal static class TelemetryCommand
         "high" => TelemetrySignalSeverity.High,
         "critical" or "crit" => TelemetrySignalSeverity.Critical,
         _ => throw CliException.Usage(
-            $"Invalid --min-severity value '{raw}'. Valid values: info, low, medium, high, critical.",
+            $"Invalid {optionName} value '{raw}'. Valid values: info, low, medium, high, critical.",
             command: commandContext),
     };
 
