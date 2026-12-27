@@ -1,0 +1,138 @@
+{
+  "version": 2,
+  "lists": {
+    "editors": [
+      "DemoEditor.exe",
+      "DemoTool.exe"
+    ],
+    "extensions": [
+      "txt",
+      "log"
+    ]
+  },
+  "rules": [
+    {
+      "id": "sample.batch",
+      "title": "Editor wrote two distinct reports",
+      "event": "file.write",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "list": "editors"
+          },
+          {
+            "field": "extension",
+            "op": "equals",
+            "list": "extensions"
+          },
+          {
+            "fileName|regex": "^report-[0-9]{2}\\."
+          }
+        ]
+      },
+      "except": {
+        "fileName|glob": "*draft*"
+      },
+      "count": 2,
+      "distinctBy": "path",
+      "withinSeconds": 60
+    },
+    {
+      "id": "sample.delivery",
+      "title": "Editor prepared a report then started a viewer",
+      "withinSeconds": 30,
+      "sequence": [
+        {
+          "event": "process.start",
+          "where": {
+            "field": "process",
+            "op": "equals",
+            "list": "editors"
+          }
+        },
+        {
+          "event": "file.write",
+          "where": {
+            "path|glob": "C:\\Demo\\report-*.txt"
+          }
+        },
+        {
+          "event": "process.start",
+          "relation": "child",
+          "where": {
+            "all": [
+              {
+                "process": "DemoViewer.exe"
+              },
+              {
+                "commandLine|commandSwitch": "preview"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "sample.tree",
+      "title": "Editor started the viewer and exporter",
+      "withinSeconds": 60,
+      "graph": {
+        "nodes": [
+          {
+            "where": {
+              "field": "process",
+              "op": "equals",
+              "list": "editors"
+            }
+          },
+          {
+            "where": {
+              "process": "DemoViewer.exe"
+            }
+          },
+          {
+            "where": {
+              "process": "DemoExport.exe"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "parent": 0,
+            "child": 1,
+            "relation": "child"
+          },
+          {
+            "parent": 0,
+            "child": 2,
+            "relation": "descendant",
+            "distance": 1
+          }
+        ]
+      }
+    },
+    {
+      "id": "sample.version",
+      "title": "A child process read the same report version",
+      "withinSeconds": 30,
+      "sequence": [
+        {
+          "event": "file.write",
+          "where": {
+            "path|endsWith": ".txt"
+          }
+        },
+        {
+          "event": "file.read",
+          "relation": "child",
+          "sameArtifact": true,
+          "where": {
+            "process": "DemoViewer.exe"
+          }
+        }
+      ]
+    }
+  ]
+}

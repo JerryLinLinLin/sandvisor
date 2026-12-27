@@ -1,8 +1,11 @@
 using System.Globalization;
 using System.Text;
 using Microsoft.Data.Sqlite;
+using Sandvisor.Analysis;
+using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Service.Detection;
 
 namespace Sandvisor.Service.Orchestration;
 
@@ -32,13 +35,43 @@ internal sealed partial class SandboxTelemetryDatabase
         int? ProcessId,
         long? StartedAtTicks);
 
+    // Only created by the service after sandbox authorization. Never deserialize owner/admin data from IPC.
+    internal sealed record SocketEvidenceAccess(SocketEvidenceQuery Query, CallerIdentityInfo Caller, bool IsEffectiveAdmin);
+
     public TelemetrySummaryResponse GetSummary(
         string? sandboxNameOverride,
         bool isRunning,
         bool isMonitoringEnabled,
         bool canOfflineScan,
-        GuestAgentHealth agentHealth = GuestAgentHealth.Healthy)
+        GuestAgentHealth agentHealth = GuestAgentHealth.Healthy,
+        SocketEvidenceAccess? socketAccess = null)
     {
+        // The matcher and its checkpoint use the writer connection. Do not take the writer
+        // lock under the reader lock or enumerate a session while a page is being merged.
+        BehaviorRuleSummary? rules;
+        ProcessNetworkTelemetry? details = null;
+        lock (_syncLock)
+        {
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
+            rules = ReadOpenRulesLocked();
+            if (rules is not null)
+            {
+                SocketEvidenceStatus? status = null;
+                if (rules.Window is { Slices.Count: > 0 } window)
+                {
+                    var latest = window.Slices[^1];
+                    var receiver = CurrentSocketEvidenceLocked(latest.Run, latest.Epoch);
+                    status = receiver?.Status;
+                    if (receiver is not null && socketAccess is { } access
+                        && access.Query.Run == latest.Run && access.Query.Epoch == latest.Epoch
+                        && HostEnvironmentService.IsCallerAuthorizedForResource(access.Caller, _ownerSid, access.IsEffectiveAdmin))
+                    {
+                        details = receiver.ClientSnapshot();
+                    }
+                }
+                rules = rules with { SocketEvidence = status };
+            }
+        }
         lock (_readLock)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
@@ -180,7 +213,11 @@ internal sealed partial class SandboxTelemetryDatabase
                 ApiCount: apiCount,
                 SecuritySignalCount: securitySignalCount,
                 SecuritySignals: securitySignals,
-                LatestHealthMetrics: latestHealthMetrics);
+                LatestHealthMetrics: latestHealthMetrics,
+                BehaviorRules: rules)
+            {
+                SocketEvidence = details,
+            };
         }
     }
 
@@ -361,6 +398,7 @@ internal sealed partial class SandboxTelemetryDatabase
                     locateItemKey,
                     request.IncludeIcons,
                     request.FilterGroup),
+                TelemetryPageTab.HookSignal => QueryHookSignalLocked(locateItemKey),
                 TelemetryPageTab.Api => QueryApiPageLocked(
                     requestedPage,
                     pageSize,
@@ -2227,11 +2265,38 @@ internal sealed partial class SandboxTelemetryDatabase
         return results;
     }
 
-    private List<TelemetrySecuritySignal> ReadSecuritySignalsLocked(string sql)
+    // The recent summary can roll past a retained finding. Resolve the exact primary key
+    // on the same authorized page route without reading guest summary, detail or process text.
+    private TelemetryPageResponse QueryHookSignalLocked(string? locateItemKey)
+    {
+        var empty = new TelemetryPageResponse(SandboxId, TelemetryPageTab.HookSignal, 1, 1, 0, 1,
+            CurrentGlobalSequence);
+        if (TryParseLocateLong(locateItemKey, "signal:") is not long sequence || sequence <= 0)
+        {
+            return empty;
+        }
+        var row = ReadSecuritySignalsLocked("""
+            SELECT sequence, timestamp_utc, signal_code, category, severity, trust_level,
+                   score, '', NULL, NULL, process_id, process_start_key, source
+            FROM security_signals WHERE sequence = @sequence;
+            """, sequence).SingleOrDefault();
+        if (row is not { ProcessId: > 4, ProcessStartKey: > 0 and <= long.MaxValue }
+            || HookCatalog.Normalize(row) is null)
+        {
+            return empty;
+        }
+        return empty with { TotalCount = 1, LocatedRowIndexOnPage = 0, HookSignal = row };
+    }
+
+    private List<TelemetrySecuritySignal> ReadSecuritySignalsLocked(string sql, long? sequence = null)
     {
         var results = new List<TelemetrySecuritySignal>();
         using SqliteCommand cmd = _readConnection.CreateCommand();
         cmd.CommandText = sql;
+        if (sequence.HasValue)
+        {
+            cmd.Parameters.AddWithValue("@sequence", sequence.Value);
+        }
 
         using SqliteDataReader reader = cmd.ExecuteReader();
         while (reader.Read())

@@ -1,5 +1,7 @@
 <Solution>
   <Folder Name="/src/">
+    <Project Path="src/Sandvisor.Analysis/Sandvisor.Analysis.csproj" />
+    <Project Path="src/Sandvisor.Matcher/Sandvisor.Matcher.csproj" />
     <Project Path="src/Sandvisor.Core/Sandvisor.Core.csproj" />
     <Project Path="src/Sandvisor.Service/Sandvisor.Service.csproj" />
     <Project Path="src/Sandvisor.GuestAgent/Sandvisor.GuestAgent.csproj" />
@@ -13,6 +15,7 @@
     <Project Path="tests/Sandvisor.Tests/Sandvisor.Tests.csproj" />
   </Folder>
   <Folder Name="/tools/">
+    <Project Path="tools/Sandvisor.OpenRules/Sandvisor.OpenRules.csproj" />
     <Project Path="tools/Sandvisor.HookGen/Sandvisor.HookGen.csproj" />
   </Folder>
 </Solution>

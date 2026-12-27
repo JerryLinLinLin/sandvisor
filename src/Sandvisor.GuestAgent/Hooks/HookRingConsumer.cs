@@ -1163,7 +1163,9 @@ internal sealed unsafe class HookRingConsumer : IDisposable
                 processId: session.Pid,
                 sizeBytes: payloadBytes.Length,
                 sha256: sha256Hex,
-                timestampUtc: timestamp);
+                timestampUtc: timestamp,
+                processName: processName,
+                processStartKey: processStartKey);
         }
 
         return true;
@@ -1842,7 +1844,13 @@ internal sealed unsafe class HookRingConsumer : IDisposable
     private (string? ProcessName, ulong ProcessStartKey) ResolveProcessContext(HookedProcessSession session)
     {
         (string? procName, ulong collectorStartKey) = _telemetryCollector.TryGetHookProcessContext(session.Pid);
-        ulong startKey = collectorStartKey != 0ul ? collectorStartKey : session.ProcessStartKey;
+        // A late ring drain can outlive the original process. Do not assign its records to
+        // a newer process that has since reused the PID. The host will reject an expired lifetime.
+        if (session.ProcessStartKey != 0ul && session.ProcessStartKey != collectorStartKey)
+        {
+            return (null, session.ProcessStartKey);
+        }
+        ulong startKey = collectorStartKey;
         if (collectorStartKey != 0ul && session.ProcessStartKey == 0ul)
         {
             session.ProcessStartKey = collectorStartKey;

@@ -210,7 +210,8 @@ internal sealed partial class SandboxTelemetryCoordinator
                     GraphProcesses: [],
                     GraphFiles: [],
                     GraphRegistry: [],
-                    GraphNetwork: []);
+                    GraphNetwork: [],
+                    BehaviorRules: _rules.EmptySummary());
 
             _activityLog?.Record(
                 ActivityCategory.Sandbox,

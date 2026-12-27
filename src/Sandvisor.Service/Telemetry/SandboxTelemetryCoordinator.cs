@@ -107,6 +107,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
     private readonly SandvisorConfigStore _configStore;
 
+    private readonly Detection.DetectionProfile _rules;
+
     private readonly GuestControlClient _guestControlClient;
 
     private readonly SandboxRuntimeCoordinator _runtime;
@@ -165,6 +167,9 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         ArgumentNullException.ThrowIfNull(runtime);
 
         _configStore = configStore;
+        _rules = Detection.DetectionProfile.Load(configStore.DataRootPath);
+        guestControlClient.ObserveRuleFileReads = _rules.CaptureFileReads && _rules.Sources.Any(static s => s.Rules.UsesFileReads);
+        guestControlClient.ObserveRuleLogAccess = _rules.Sources.Any(static s => s.Rules.UsesDirectLogAccess);
         _guestControlClient = guestControlClient;
         _runtime = runtime;
         _offlineDiffer = offlineDiffer ?? new VhdxOfflineDiffer();
@@ -599,7 +604,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
 
-            if (batch is null || !IsSessionStillActive())
+            if (batch is null || !IsSessionStillActive() || !SandboxTelemetryDatabase.FitsEvidencePage(batch))
             {
                 return;
             }
@@ -799,6 +804,38 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
 
+            long? CommitBatch(GuestTelemetryBatch batch)
+            {
+                if (!TryExecuteWithDatabase(
+                    trimmedId,
+                    effectiveName,
+                    createIfMissing: true,
+                    preOpenGuard: IsStreamStillActive,
+                    db =>
+                    {
+                        db.MergeGuestBatch(
+                            effectiveName,
+                            batch,
+                            runtimeVmId,
+                            Volatile.Read(ref _maxStorageBytes),
+                            effectiveOwnerSid,
+                            isResumingSavedState);
+                        return db.LastGuestSequence;
+                    },
+                    out long committedSequence,
+                    ownerSid: effectiveOwnerSid))
+                {
+                    return null;
+                }
+
+                cursor.LastGuestSequence = committedSequence;
+                if (batch.ProcessRevision.HasValue)
+                {
+                    cursor.LastProcessRevision = batch.ProcessRevision.Value;
+                }
+                return IsStreamStillActive() ? committedSequence : null;
+            }
+
             while (IsStreamStillActive())
             {
                 TelemetryStreamFrame? frame = await TelemetryStreamProtocol
@@ -865,60 +902,16 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                         effectiveBatch = batch with { AgentInstanceId = null };
                     }
 
-                    bool hasStreamPayload = (effectiveBatch.Processes is { Count: > 0 })
-                        || (effectiveBatch.Files is { Count: > 0 })
-                        || (effectiveBatch.Registry is { Count: > 0 })
-                        || (effectiveBatch.Network is { Count: > 0 })
-                        || (effectiveBatch.ApiEvents is { Count: > 0 })
-                        || (effectiveBatch.SecuritySignals is { Count: > 0 })
-                        || (effectiveBatch.HealthMetrics is { Count: > 0 })
-                        || (effectiveBatch.ProcessIconsBase64 is { Count: > 0 })
-                        || effectiveBatch.LastSequence > cursor.LastGuestSequence;
-
-                    long committedGuestSeq = Math.Max(cursor.LastGuestSequence, effectiveBatch.LastSequence);
-                    if (hasStreamPayload && HasSufficientTelemetryDiskSpace())
-                    {
-                        if (TryExecuteWithDatabase(
-                            trimmedId,
-                            effectiveName,
-                            createIfMissing: true,
-                            preOpenGuard: IsStreamStillActive,
-                            db =>
-                            {
-                                db.MergeGuestBatch(
-                                    effectiveName,
-                                    effectiveBatch,
-                                    runtimeVmId,
-                                    Volatile.Read(ref _maxStorageBytes),
-                                    effectiveOwnerSid,
-                                    isResumingSavedState);
-                                return db.LastGuestSequence;
-                            },
-                            out long dbSeq,
-                            ownerSid: effectiveOwnerSid))
-                        {
-                            committedGuestSeq = Math.Max(dbSeq, effectiveBatch.LastSequence);
-                            cursor.LastGuestSequence = committedGuestSeq;
-                            if (effectiveBatch.ProcessRevision.HasValue)
-                            {
-                                cursor.LastProcessRevision = effectiveBatch.ProcessRevision.Value;
-                            }
-                        }
-                    }
-
-                    if (!IsStreamStillActive())
+                    // The shutdown notification can be a control-only frame. Never acknowledge
+                    // real telemetry or an advancing cursor until the corresponding DB commit.
+                    long? shutdownCursor = (frame.Flags & TelemetryStreamBatchFlags.OsShutdownPending) != 0
+                        ? cursor.LastGuestSequence : null;
+                    if (!IsStreamStillActive() || !await TryCommitStreamBatchAsync(
+                        stream, effectiveBatch, HasSufficientTelemetryDiskSpace(), CommitBatch,
+                        cancellationToken, shutdownCursor).ConfigureAwait(false))
                     {
                         break;
                     }
-
-                    await TelemetryStreamProtocol.WriteFrameAsync(
-                        stream,
-                        new TelemetryStreamFrame(
-                            TelemetryStreamFrameKind.CreditAck,
-                            CreditAck: new TelemetryStreamCreditAck(
-                                AckedSequence: committedGuestSeq,
-                                GrantedCredits: 1)),
-                        cancellationToken).ConfigureAwait(false);
                 }
             }
         }
@@ -930,6 +923,43 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 artifactState.ClearInFlight();
             }
         }
+    }
+
+    internal static async ValueTask<bool> TryCommitStreamBatchAsync(
+        Stream stream,
+        GuestTelemetryBatch batch,
+        bool hasDiskSpace,
+        Func<GuestTelemetryBatch, long?> commit,
+        CancellationToken cancellationToken,
+        long? shutdownCursor = null)
+    {
+        if (!SandboxTelemetryDatabase.FitsEvidencePage(batch))
+        {
+            return false;
+        }
+
+        bool controlOnly = shutdownCursor is >= 0 && batch.LastSequence == shutdownCursor
+            && batch.Processes is { Count: 0 } && batch.Files is { Count: 0 }
+            && batch.Registry is { Count: 0 } && batch.Network is { Count: 0 }
+            && batch.ApiEvents is not { Count: > 0 } && batch.SecuritySignals is not { Count: > 0 }
+            && batch.HealthMetrics is not { Count: > 0 } && batch.ProcessIconsBase64 is not { Count: > 0 };
+        // Each ACK drains the signal queue even if the operation cursor did not move.
+        // On storage failure close the stream so both can replay.
+        long? receipt = controlOnly ? shutdownCursor : hasDiskSpace ? commit(batch) : null;
+        if (receipt is not long committedSequence || committedSequence < batch.LastSequence)
+        {
+            return false;
+        }
+
+        await TelemetryStreamProtocol.WriteFrameAsync(
+            stream,
+            new TelemetryStreamFrame(
+                TelemetryStreamFrameKind.CreditAck,
+                CreditAck: new TelemetryStreamCreditAck(
+                    AckedSequence: committedSequence,
+                    GrantedCredits: 1)),
+            cancellationToken).ConfigureAwait(false);
+        return true;
     }
 
     private bool IsSessionActiveForTelemetry(string sandboxId, Guid runtimeVmId)
@@ -1493,10 +1523,18 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             Telemetry: snapshot);
     }
 
-    public async Task<IpcResponse> HandleGetSandboxTelemetrySummaryAsync(
+    public Task<IpcResponse> HandleGetSandboxTelemetrySummaryAsync(
         string requestId,
         string? sandboxId,
         CallerIdentityInfo caller,
+        CancellationToken cancellationToken) =>
+        HandleGetSandboxTelemetrySummaryAsync(requestId, sandboxId, caller, null, cancellationToken);
+
+    internal async Task<IpcResponse> HandleGetSandboxTelemetrySummaryAsync(
+        string requestId,
+        string? sandboxId,
+        CallerIdentityInfo caller,
+        SocketEvidenceQuery? socketEvidence,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(sandboxId))
@@ -1566,7 +1604,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 isRunning,
                 isMonitoringEnabled,
                 canOfflineScan,
-                agentHealth),
+                agentHealth,
+                socketEvidence is null ? null : new(socketEvidence, caller, CheckIsAdmin(caller))),
             out TelemetrySummaryResponse summary,
             ownerSid: runningSession?.OwnerSid ?? profile?.OwnerSid);
 
@@ -1601,7 +1640,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 GraphFiles: [],
                 GraphRegistry: [],
                 GraphNetwork: [],
-                AgentHealth: agentHealth);
+                AgentHealth: agentHealth,
+                BehaviorRules: _rules.EmptySummary());
         }
 
         return new IpcResponse(
@@ -2022,7 +2062,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                                 string quarantinedPath = SqliteDatabaseSupport.QuarantineDatabaseFiles(dbPath);
                                 RecordTelemetryDatabaseQuarantined(trimmedId, fallbackName ?? trimmedId, dbPath, quarantinedPath, ex, knownOwnerSid);
 
-                                recoveredDb = new SandboxTelemetryDatabase(trimmedId, fallbackName ?? trimmedId, dbPath, _logger);
+                                recoveredDb = new SandboxTelemetryDatabase(trimmedId, fallbackName ?? trimmedId, dbPath, _logger, _rules);
                                 slot.Database = recoveredDb;
                                 slot.ActiveUsers++;
                                 activeUserReleased = false;
@@ -2075,13 +2115,13 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
     {
         try
         {
-            return new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath, _logger);
+            return new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath, _logger, _rules);
         }
         catch (SqliteException ex) when (SqliteDatabaseSupport.IsCorruptionError(ex))
         {
             string quarantinedPath = SqliteDatabaseSupport.QuarantineDatabaseFiles(dbPath);
             RecordTelemetryDatabaseQuarantined(sandboxId, sandboxName, dbPath, quarantinedPath, ex, ownerSid);
-            return new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath, _logger);
+            return new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath, _logger, _rules);
         }
     }
 

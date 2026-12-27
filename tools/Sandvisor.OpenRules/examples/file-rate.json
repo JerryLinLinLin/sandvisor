@@ -1,0 +1,28 @@
+{
+  "version": 2,
+  "lists": { "documents": ["txt", "md"] },
+  "rules": [
+    {
+      "id": "sample.arguments",
+      "title": "Editor opened in preview mode",
+      "event": "process.start",
+      "where": { "process": "DemoEditor.exe", "arguments|startsWith": "/preview " }
+    },
+    {
+      "id": "sample.fast",
+      "title": "Two document writes in under two seconds",
+      "fileRate": {
+        "activity": "write", "extensions": "documents",
+        "tier": 0, "count": 2, "withinMilliseconds": 2000
+      }
+    },
+    {
+      "id": "sample.slow",
+      "title": "Two document writes in under four seconds",
+      "fileRate": {
+        "activity": "write", "extensions": "documents",
+        "tier": 1, "count": 2, "withinMilliseconds": 4000
+      }
+    }
+  ]
+}

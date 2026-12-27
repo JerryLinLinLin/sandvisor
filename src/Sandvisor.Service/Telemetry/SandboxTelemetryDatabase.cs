@@ -4,6 +4,7 @@ using System.Text;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Sandvisor.Analysis;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
 
@@ -166,6 +167,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     private static readonly TimeSpan s_quotaCheckInterval = TimeSpan.FromSeconds(30);
 
     private readonly Lock _syncLock = new();
+    private Detection.SocketEvidenceAdapter? _socketEvidence;
     private readonly Lock _readLock = new();
     private readonly SqliteConnection _connection;
     private readonly SqliteConnection _readConnection;
@@ -202,8 +204,10 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         string sandboxId,
         string sandboxName,
         string dbPath,
-        ILogger? logger = null)
+        ILogger? logger = null,
+        Detection.DetectionProfile? rules = null)
     {
+        _rules = rules;
         ArgumentException.ThrowIfNullOrWhiteSpace(sandboxId);
         ArgumentException.ThrowIfNullOrWhiteSpace(dbPath);
 
@@ -538,17 +542,23 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 return;
             }
 
+            using SqliteTransaction tx = _connection.BeginTransaction();
+            _ = MarkRunningProcessesExitedLocked(tx, DateTimeOffset.UtcNow);
+            UpsertMetaLocked(tx, MetaKeyLastAgentInstanceId, normalizedAgentId);
+            UpsertMetaLocked(tx, MetaKeyLastGuestSequence, "0");
+            UpsertMetaLocked(tx, MetaKeyLastGuestSignalSequence, "0");
+            UpsertMetaLocked(tx, MetaKeyGlobalSequence, CurrentGlobalSequence.ToString(CultureInfo.InvariantCulture));
+            // A legacy reboot can present the same empty agent id on both sides.
+            // Retire both persisted and volatile evidence with the cursor transition.
+            UpsertMetaLocked(tx, OpenRuleKey, null);
+            UpsertMetaLocked(tx, OpenStartKey, null);
+            tx.Commit();
             _lastGuestSequence = 0;
             _lastGuestSignalSequence = 0;
             _lastAgentInstanceId = normalizedAgentId;
-
-            using SqliteTransaction tx = _connection.BeginTransaction();
-            _ = MarkRunningProcessesExitedLocked(tx, DateTimeOffset.UtcNow);
-            UpsertMetaLocked(tx, MetaKeyLastAgentInstanceId, _lastAgentInstanceId);
-            UpsertMetaLocked(tx, MetaKeyLastGuestSequence, _lastGuestSequence.ToString(CultureInfo.InvariantCulture));
-            UpsertMetaLocked(tx, MetaKeyLastGuestSignalSequence, _lastGuestSignalSequence.ToString(CultureInfo.InvariantCulture));
-            UpsertMetaLocked(tx, MetaKeyGlobalSequence, CurrentGlobalSequence.ToString(CultureInfo.InvariantCulture));
-            tx.Commit();
+            _socketEvidence = null;
+            _ruleRun = null;
+            _rulesUnavailable = false;
         }
     }
 
@@ -1528,6 +1538,35 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         }
     }
 
+    private Detection.SocketEvidenceAdapter? CurrentSocketEvidenceLocked(Guid run, Guid epoch) =>
+        _ruleRun is not null && _ruleRun.Vm == _lastRuntimeVmId && _ruleRun.Agent == _lastAgentInstanceId
+        && _socketEvidence?.Matches(run, epoch, _lastAgentInstanceId) == true ? _socketEvidence : null;
+
+    private void ObserveSocketsLocked(GuestTelemetryBatch batch, long previous)
+    {
+        if (_lastRuntimeVmId == Guid.Empty || _lastAgentInstanceId.Length == 0
+            || _ruleRun?.Snapshot().Window is not { Slices.Count: > 0 } window)
+        {
+            _socketEvidence = null;
+            return;
+        }
+        ObservationSlice slice = window.Slices[^1];
+        _socketEvidence = CurrentSocketEvidenceLocked(slice.Run, slice.Epoch)
+            ?? new Detection.SocketEvidenceAdapter(slice.Run, slice.Epoch, _lastAgentInstanceId);
+        _socketEvidence.Observe(batch, slice, previous);
+    }
+
+    // A protocol allocation bound may be larger than one database transaction.
+    // Never grant credit for a prefix. Icons are best-effort and have no cursor.
+    internal static bool FitsEvidencePage(GuestTelemetryBatch batch) =>
+        batch.Processes is { Count: <= MaxBatchProcesses }
+        && batch.Files is { Count: <= MaxBatchFileEvents }
+        && batch.Registry is { Count: <= MaxBatchRegistryEvents }
+        && batch.Network is { Count: <= MaxBatchNetworkEvents }
+        && batch.ApiEvents is not { Count: > MaxBatchApiEvents }
+        && batch.SecuritySignals is not { Count: > MaxBatchSecuritySignals }
+        && batch.HealthMetrics is not { Count: > MaxBatchHealthMetrics };
+
     public void MergeGuestBatch(
         string? sandboxName,
         GuestTelemetryBatch batch,
@@ -1638,6 +1677,13 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             bool hasApiEvents = batch.ApiEvents is { Count: > 0 };
             bool hasSecuritySignals = batch.SecuritySignals is { Count: > 0 };
             bool hasHealthMetrics = batch.HealthMetrics is { Count: > 0 };
+            // Late polls cannot replace a newer lifetime snapshot. Signals have an
+            // independent cursor, and loss counters must still be consumed.
+            if (!metaChanged && !shouldMarkProcessesExited && batch.LastSequence >= 0
+                && batch.LastSequence < _lastGuestSequence && !hasSecuritySignals && !hasHealthMetrics)
+            {
+                return;
+            }
             bool sequenceAdvanced = batch.LastSequence > _lastGuestSequence;
 
             // Avoid opening a SQLite write transaction when an idle poll carries zero changes.
@@ -1684,12 +1730,22 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 long previousGuestSequence = _lastGuestSequence;
                 long maxMergedSequence = previousGuestSequence;
 
+                // The tables use host sequence numbers. Only keep a translation
+                // for this transaction so the Inspector can open the actual witness.
+                bool trackEvidence = _rules is { Sources.Count: > 0 } && !_rulesUnavailable;
+                bool trackHooks = trackEvidence && (hasApiEvents || hasSecuritySignals)
+                    && _rules!.Sources.Any(static source => source.Rules.UsesApiEvents);
+                Dictionary<long, long>? ruleEvidence = trackEvidence
+                    && (hasFiles || hasRegistry || hasNetwork || (hasApiEvents && trackHooks)) ? [] : null;
+                // Signals can have the same guest sequence as an operation in this very batch.
+                Dictionary<long, long>? signalEvidence = trackHooks && hasSecuritySignals ? [] : null;
                 if (hasFiles)
                 {
                     insertedEvents += MergeFileEventsLocked(
                         tx,
                         batch.Files!,
                         previousGuestSequence,
+                        ruleEvidence,
                         ref maxMergedSequence,
                         ref estimatedBatchBytes);
                 }
@@ -1700,6 +1756,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                         tx,
                         batch.Registry!,
                         previousGuestSequence,
+                        ruleEvidence,
                         ref maxMergedSequence,
                         ref estimatedBatchBytes);
                 }
@@ -1710,6 +1767,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                         tx,
                         batch.Network!,
                         previousGuestSequence,
+                        ruleEvidence,
                         ref maxMergedSequence,
                         ref estimatedBatchBytes);
                 }
@@ -1720,6 +1778,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                         tx,
                         batch.ApiEvents!,
                         previousGuestSequence,
+                        trackHooks ? ruleEvidence : null,
                         ref maxMergedSequence,
                         ref estimatedBatchBytes);
                 }
@@ -1732,6 +1791,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                         tx,
                         batch.SecuritySignals!,
                         previousSignalSequence,
+                        signalEvidence,
                         ref maxMergedSignalSequence);
                 }
 
@@ -1747,10 +1807,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
                 long nextGuestSequence = Math.Max(maxMergedSequence, batch.LastSequence);
                 bool sequenceChanged = nextGuestSequence != previousGuestSequence;
-                _lastGuestSequence = nextGuestSequence;
-
                 bool signalSequenceChanged = maxMergedSignalSequence != previousSignalSequence;
-                _lastGuestSignalSequence = maxMergedSignalSequence;
 
                 // Skip redundant meta row upserts (e.g., legacy GuestAgent re-sending unchanged process list)
                 // so SQLite commits zero dirty WAL pages when nothing actually changed.
@@ -1769,8 +1826,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                     UpsertMetaLocked(tx, MetaKeyCurrentBootSeq, Math.Max(1, _currentBootSeq).ToString(CultureInfo.InvariantCulture));
                     UpsertMetaLocked(tx, MetaKeyBootInstanceScope, _bootInstanceScope);
                     UpsertMetaLocked(tx, MetaKeyLastAgentInstanceId, _lastAgentInstanceId);
-                    UpsertMetaLocked(tx, MetaKeyLastGuestSequence, _lastGuestSequence.ToString(CultureInfo.InvariantCulture));
-                    UpsertMetaLocked(tx, MetaKeyLastGuestSignalSequence, _lastGuestSignalSequence.ToString(CultureInfo.InvariantCulture));
+                    UpsertMetaLocked(tx, MetaKeyLastGuestSequence, nextGuestSequence.ToString(CultureInfo.InvariantCulture));
+                    UpsertMetaLocked(tx, MetaKeyLastGuestSignalSequence, maxMergedSignalSequence.ToString(CultureInfo.InvariantCulture));
                     UpsertMetaLocked(tx, MetaKeyGlobalSequence, CurrentGlobalSequence.ToString(CultureInfo.InvariantCulture));
                     if (!string.IsNullOrWhiteSpace(_ownerSid))
                     {
@@ -1778,7 +1835,27 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                     }
                 }
 
-                tx.Commit();
+                try
+                {
+                    MatchOpenRulesLocked(tx, batch, previousGuestSequence, ruleEvidence,
+                        previousSignalSequence, signalEvidence);
+                    tx.Commit();
+                    // A failed WAL write must leave both guest cursors replayable on this connection.
+                    _lastGuestSequence = nextGuestSequence;
+                    _lastGuestSignalSequence = maxMergedSignalSequence;
+                }
+                catch
+                {
+                    _socketEvidence = null;
+                    _ruleRun = null;
+                    _clearedRuleCheckpoint = false;
+                    throw;
+                }
+
+                if (_rules is { CaptureBehaviorSlices: true, CaptureSocketEvidence: true })
+                {
+                    ObserveSocketsLocked(batch, previousGuestSequence);
+                }
             }
 
             int totalRowsWritten = insertedEvents + insertedSignals + insertedHealth + processesChanged + iconsChanged;
@@ -1915,6 +1992,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                     return;
                 }
 
+                _socketEvidence = null;
                 DisposePreparedCommandsLocked();
 
                 try
@@ -3025,7 +3103,11 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 process_id = excluded.process_id,
                 parent_process_id = CASE WHEN excluded.parent_process_id > 0 THEN excluded.parent_process_id ELSE processes.parent_process_id END,
                 process_start_key = CASE WHEN excluded.process_start_key <> 0 THEN excluded.process_start_key ELSE processes.process_start_key END,
-                parent_process_start_key = CASE WHEN excluded.parent_process_start_key <> 0 THEN excluded.parent_process_start_key ELSE processes.parent_process_start_key END,
+                parent_process_start_key = CASE
+                    WHEN excluded.parent_process_id <= 0 THEN processes.parent_process_start_key
+                    WHEN excluded.parent_process_id <> processes.parent_process_id THEN excluded.parent_process_start_key
+                    WHEN excluded.parent_process_start_key <> 0 THEN excluded.parent_process_start_key
+                    ELSE processes.parent_process_start_key END,
                 creator_process_id = CASE WHEN excluded.creator_process_id > 0 THEN excluded.creator_process_id ELSE processes.creator_process_id END,
                 creation_method = CASE WHEN excluded.creation_method IS NOT NULL AND length(trim(excluded.creation_method)) > 0 THEN excluded.creation_method ELSE processes.creation_method END,
                 image_name = CASE
@@ -3046,7 +3128,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 processes.process_id IS NOT excluded.process_id
                 OR (excluded.parent_process_id > 0 AND processes.parent_process_id IS NOT excluded.parent_process_id)
                 OR (excluded.process_start_key <> 0 AND processes.process_start_key IS NOT excluded.process_start_key)
-                OR (excluded.parent_process_start_key <> 0 AND processes.parent_process_start_key IS NOT excluded.parent_process_start_key)
+                OR (excluded.parent_process_id > 0 AND excluded.parent_process_start_key <> 0 AND processes.parent_process_start_key IS NOT excluded.parent_process_start_key)
                 OR (excluded.creator_process_id > 0 AND processes.creator_process_id IS NOT excluded.creator_process_id)
                 OR (excluded.creation_method IS NOT NULL AND length(trim(excluded.creation_method)) > 0 AND processes.creation_method IS NOT excluded.creation_method)
                 OR (length(trim(excluded.image_name)) > 0
@@ -3487,6 +3569,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         SqliteTransaction tx,
         IReadOnlyList<TelemetryFileEvent> files,
         long previousGuestSequence,
+        Dictionary<long, long>? ruleEvidence,
         ref long maxMergedSequence,
         ref long estimatedBatchBytes)
     {
@@ -3507,6 +3590,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 }
 
                 long globalSeq = Interlocked.Increment(ref _globalSequence);
+                ruleEvidence?.TryAdd(ev.Sequence, globalSeq);
                 if (ev.Sequence > maxMergedSequence)
                 {
                     maxMergedSequence = ev.Sequence;
@@ -3530,19 +3614,22 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 cmd.Parameters[9].Value = (int)clampedSource;
                 cmd.ExecuteNonQuery();
 
-                CoalesceLiveArtifactMutation(
-                    ref artifactMutations,
-                    action,
-                    path,
-                    ev.TimestampUtc,
-                    ev.SizeBytes,
-                    sha256,
-                    procName,
-                    ev.ProcessId,
-                    ev.CanExtract,
-                    clampedSource,
-                    globalSeq,
-                    isHostVerified: false);
+                if (action != TelemetryFileEvent.ReadRequestAction)
+                {
+                    CoalesceLiveArtifactMutation(
+                        ref artifactMutations,
+                        action,
+                        path,
+                        ev.TimestampUtc,
+                        ev.SizeBytes,
+                        sha256,
+                        procName,
+                        ev.ProcessId,
+                        ev.CanExtract,
+                        clampedSource,
+                        globalSeq,
+                        isHostVerified: false);
+                }
 
                 inserted++;
                 estimatedBatchBytes += 128L + action.Length + path.Length + (procName?.Length ?? 0) + (sha256?.Length ?? 0);
@@ -3759,6 +3846,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         SqliteTransaction tx,
         IReadOnlyList<TelemetryRegistryEvent> registry,
         long previousGuestSequence,
+        Dictionary<long, long>? ruleEvidence,
         ref long maxMergedSequence,
         ref long estimatedBatchBytes)
     {
@@ -3778,6 +3866,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 }
 
                 long globalSeq = Interlocked.Increment(ref _globalSequence);
+                ruleEvidence?.TryAdd(ev.Sequence, globalSeq);
                 if (ev.Sequence > maxMergedSequence)
                 {
                     maxMergedSequence = ev.Sequence;
@@ -3822,6 +3911,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         SqliteTransaction tx,
         IReadOnlyList<TelemetryNetworkEvent> network,
         long previousGuestSequence,
+        Dictionary<long, long>? ruleEvidence,
         ref long maxMergedSequence,
         ref long estimatedBatchBytes)
     {
@@ -3836,6 +3926,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             }
 
             long globalSeq = Interlocked.Increment(ref _globalSequence);
+            ruleEvidence?.TryAdd(ev.Sequence, globalSeq);
             if (ev.Sequence > maxMergedSequence)
             {
                 maxMergedSequence = ev.Sequence;
@@ -3898,6 +3989,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         SqliteTransaction tx,
         IReadOnlyList<TelemetryApiEvent> apiEvents,
         long previousGuestSequence,
+        Dictionary<long, long>? ruleEvidence,
         ref long maxMergedSequence,
         ref long estimatedBatchBytes)
     {
@@ -3911,7 +4003,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             for (int i = 0; i < limit; i++)
             {
                 TelemetryApiEvent ev = apiEvents[i];
-                if (ev.Sequence <= previousGuestSequence)
+                if (ev is null || ev.Sequence <= previousGuestSequence)
                 {
                     continue;
                 }
@@ -3949,6 +4041,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 cmd.Parameters[15].Value = ToDbValue(detail);
                 cmd.Parameters[16].Value = (int)ClampGuestTelemetrySource(ev.Source);
                 cmd.ExecuteNonQuery();
+                ruleEvidence?.TryAdd(ev.Sequence, globalSeq);
 
                 inserted++;
                 estimatedBatchBytes += 160L
@@ -3977,14 +4070,25 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         SqliteTransaction tx,
         IReadOnlyList<TelemetrySecuritySignal> signals,
         long previousSignalSequence,
+        Dictionary<long, long>? signalEvidence,
         ref long maxMergedSignalSequence)
     {
         int inserted = 0;
         int limit = Math.Min(signals.Count, MaxBatchSecuritySignals);
+        // Match the signal projector's sequence order even on a disordered page. Keep
+        // the usual ascending case allocation-free and the same prefix when clipped.
+        for (int i = 1; i < limit; i++)
+        {
+            if ((signals[i]?.Sequence ?? 0) < (signals[i - 1]?.Sequence ?? 0))
+            {
+                signals = signals.Take(limit).OrderBy(static signal => signal?.Sequence ?? 0).ToArray();
+                break;
+            }
+        }
         for (int i = 0; i < limit; i++)
         {
             TelemetrySecuritySignal sig = signals[i];
-            if (sig.Sequence <= 0
+            if (sig is null || sig.Sequence <= 0
                 || sig.Sequence <= previousSignalSequence
                 || sig.Sequence <= maxMergedSignalSequence)
             {
@@ -4001,6 +4105,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 globalSeq,
                 TelemetryTrustLevel.GuestReported,
                 ClampGuestTelemetrySource(sig.Source));
+            signalEvidence?.Add(sig.Sequence, globalSeq);
             inserted++;
         }
 

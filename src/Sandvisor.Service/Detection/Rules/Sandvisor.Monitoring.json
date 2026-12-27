@@ -1,0 +1,363 @@
+{
+  "version": 2,
+  "rules": [
+    {
+      "id": "Behmon.C.sysmoncheck.reference",
+      "title": "Command mentions Sysmon",
+      "description": "A process started with a command line that references Sysmon. Review the arguments to distinguish inspection from configuration.",
+      "group": "Behmon.C.sysmoncheck",
+      "groupTitle": "Access to Sysmon telemetry",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "commandLine|contains": [
+          "Sysmon"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.C.sysmoncheck.read",
+      "title": "Request to read the Sysmon Operational log",
+      "description": "A process requested a read of the Sysmon Operational event log file. Collection agents and administrators may request this file during routine investigations.",
+      "group": "Behmon.C.sysmoncheck",
+      "groupTitle": "Access to Sysmon telemetry",
+      "severity": "info",
+      "enabled": true,
+      "event": "file.read",
+      "where": {
+        "path|windowsPath": "?:\\Windows\\System32\\winevt\\Logs\\Microsoft-Windows-Sysmon%4Operational.evtx"
+      }
+    },
+    {
+      "id": "Behmon.C.sysmonlog.remove",
+      "title": "Request to delete the Sysmon Operational log",
+      "description": "A process requested deletion of the Sysmon Operational event log file. Check whether the file still exists and whether maintenance was scheduled.",
+      "group": "Behmon.C.sysmonlog",
+      "groupTitle": "Sysmon log removal",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "file.delete",
+      "where": {
+        "path|windowsPath": "?:\\Windows\\System32\\winevt\\Logs\\Microsoft-Windows-Sysmon%4Operational.evtx"
+      }
+    },
+    {
+      "id": "Behmon.C.sysmonsettings.write",
+      "title": "Sysmon Operational channel write request",
+      "description": "A process requested a registry value write for the Sysmon Operational channel. Review the value name and any available data preview.",
+      "group": "Behmon.C.sysmonsettings",
+      "groupTitle": "Sysmon channel settings",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Sysmon/Operational"
+      }
+    },
+    {
+      "id": "Behmon.C.sysmonsettings.setting-removed",
+      "title": "Request to delete a Sysmon Operational setting",
+      "description": "A process requested deletion of a registry value under the Sysmon Operational channel key. Review the value name and verify the current setting.",
+      "group": "Behmon.C.sysmonsettings",
+      "groupTitle": "Sysmon channel settings",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.delete",
+      "where": {
+        "key|equals": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Sysmon/Operational"
+      }
+    },
+    {
+      "id": "Behmon.C.sysmonsettings.key-removed",
+      "title": "Request to delete the Sysmon Operational channel key",
+      "description": "A process requested deletion of the registry key for the Sysmon Operational event channel. Check whether a software removal or repair explains the request.",
+      "group": "Behmon.C.sysmonsettings",
+      "groupTitle": "Sysmon channel settings",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.deleteKey",
+      "where": {
+        "key|equals": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Sysmon/Operational"
+      }
+    },
+    {
+      "id": "Behmon.C.sysmonchange.sequence",
+      "title": "Sysmon Operational write request after a command reference",
+      "description": "A process referenced Sysmon on its command line and then requested a registry write for the Sysmon Operational channel within one minute.",
+      "group": "Behmon.C.sysmonchange",
+      "groupTitle": "Sysmon configuration activity",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Sysmon/Operational"
+      },
+      "after": {
+        "event": "process.start",
+        "where": {
+          "commandLine|contains": [
+            "Sysmon"
+          ]
+        }
+      },
+      "withinSeconds": 60
+    },
+    {
+      "id": "Behmon.C.etwcheck.reference",
+      "title": "Command mentions the kernel tracing provider",
+      "description": "A process started with a command line that references Microsoft-Windows-Kernel-EventTracing. Review the arguments to distinguish inspection from configuration.",
+      "group": "Behmon.C.etwcheck",
+      "groupTitle": "Access to kernel tracing telemetry",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "commandLine|contains": [
+          "Microsoft-Windows-Kernel-EventTracing"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.C.etwcheck.read",
+      "title": "Request to read the Kernel EventTracing Admin log",
+      "description": "A process requested a read of the Kernel EventTracing Admin event log file. Collection agents and administrators may request this file during routine investigations.",
+      "group": "Behmon.C.etwcheck",
+      "groupTitle": "Access to kernel tracing telemetry",
+      "severity": "info",
+      "enabled": true,
+      "event": "file.read",
+      "where": {
+        "path|windowsPath": "?:\\Windows\\System32\\winevt\\Logs\\Microsoft-Windows-Kernel-EventTracing%4Admin.evtx"
+      }
+    },
+    {
+      "id": "Behmon.C.etwlog.remove",
+      "title": "Request to delete the Kernel EventTracing Admin log",
+      "description": "A process requested deletion of the Kernel EventTracing Admin event log file. Check whether the file still exists and whether maintenance was scheduled.",
+      "group": "Behmon.C.etwlog",
+      "groupTitle": "Kernel tracing log removal",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "file.delete",
+      "where": {
+        "path|windowsPath": "?:\\Windows\\System32\\winevt\\Logs\\Microsoft-Windows-Kernel-EventTracing%4Admin.evtx"
+      }
+    },
+    {
+      "id": "Behmon.C.etwsettings.write",
+      "title": "Kernel EventTracing Admin channel write request",
+      "description": "A process requested a registry value write for the Kernel EventTracing Admin channel. Review the value name and any available data preview.",
+      "group": "Behmon.C.etwsettings",
+      "groupTitle": "Kernel tracing channel settings",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Kernel-EventTracing/Admin"
+      }
+    },
+    {
+      "id": "Behmon.C.etwsettings.setting-removed",
+      "title": "Request to delete a Kernel EventTracing Admin setting",
+      "description": "A process requested deletion of a registry value under the Kernel EventTracing Admin channel key. Review the value name and verify the current setting.",
+      "group": "Behmon.C.etwsettings",
+      "groupTitle": "Kernel tracing channel settings",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.delete",
+      "where": {
+        "key|equals": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Kernel-EventTracing/Admin"
+      }
+    },
+    {
+      "id": "Behmon.C.etwsettings.key-removed",
+      "title": "Request to delete the Kernel EventTracing Admin channel key",
+      "description": "A process requested deletion of the registry key for the Kernel EventTracing Admin event channel. Check whether a software removal or repair explains the request.",
+      "group": "Behmon.C.etwsettings",
+      "groupTitle": "Kernel tracing channel settings",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.deleteKey",
+      "where": {
+        "key|equals": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Kernel-EventTracing/Admin"
+      }
+    },
+    {
+      "id": "Behmon.C.etwchange.sequence",
+      "title": "Kernel EventTracing Admin write request after a command reference",
+      "description": "A process referenced the kernel tracing provider on its command line and then requested a registry write for the Kernel EventTracing Admin channel within one minute.",
+      "group": "Behmon.C.etwchange",
+      "groupTitle": "Kernel tracing configuration activity",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Kernel-EventTracing/Admin"
+      },
+      "after": {
+        "event": "process.start",
+        "where": {
+          "commandLine|contains": [
+            "Microsoft-Windows-Kernel-EventTracing"
+          ]
+        }
+      },
+      "withinSeconds": 60
+    },
+    {
+      "id": "Behmon.C.taskfiles.create",
+      "title": "Request to create a file in the Windows task store",
+      "description": "The request targets a file under the Task Scheduler directory. Review the path and the requesting process to identify the task involved.",
+      "group": "Behmon.C.taskfiles",
+      "groupTitle": "Task Scheduler files",
+      "severity": "info",
+      "enabled": true,
+      "event": "file.create",
+      "where": {
+        "path|windowsPath": [
+          "?:\\Windows\\System32\\Tasks\\*",
+          "?:\\Windows\\System32\\Tasks\\**\\*"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.C.taskfiles.write",
+      "title": "Request to write to a file in the Windows task store",
+      "description": "The request targets a file under the Task Scheduler directory. Review the path and the requesting process to identify the task involved.",
+      "group": "Behmon.C.taskfiles",
+      "groupTitle": "Task Scheduler files",
+      "severity": "info",
+      "enabled": true,
+      "event": "file.write",
+      "where": {
+        "path|windowsPath": [
+          "?:\\Windows\\System32\\Tasks\\*",
+          "?:\\Windows\\System32\\Tasks\\**\\*"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.C.taskfiles.delete",
+      "title": "Request to delete a file in the Windows task store",
+      "description": "The request targets a file under the Task Scheduler directory. Review the path and the requesting process to identify the task involved.",
+      "group": "Behmon.C.taskfiles",
+      "groupTitle": "Task Scheduler files",
+      "severity": "info",
+      "enabled": true,
+      "event": "file.delete",
+      "where": {
+        "path|windowsPath": [
+          "?:\\Windows\\System32\\Tasks\\*",
+          "?:\\Windows\\System32\\Tasks\\**\\*"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.C.renameburst.documents",
+      "title": "Twelve document rename requests in twelve seconds",
+      "description": "The count includes all destinations and repeated requests for the same source path. Batch edits and synchronization can generate these requests.",
+      "group": "Behmon.C.renameburst",
+      "groupTitle": "Rapid document renames",
+      "severity": "info",
+      "enabled": true,
+      "event": "file.rename",
+      "where": {
+        "oldPath|endsWith": [
+          ".doc",
+          ".docx",
+          ".docm",
+          ".xls",
+          ".xlsx",
+          ".xlsm",
+          ".ppt",
+          ".pptx",
+          ".pptm",
+          ".odt",
+          ".ods",
+          ".odp",
+          ".pdf",
+          ".rtf",
+          ".txt",
+          ".csv"
+        ]
+      },
+      "count": 12,
+      "withinSeconds": 12
+    },
+    {
+      "id": "Behmon.C.sysmonsettings.disable",
+      "title": "Sysmon Operational Enabled value preview shows zero",
+      "description": "The registry write request for the Sysmon Operational channel shows zero in the Enabled value preview. Verify the current channel state and whether the request was authorized.",
+      "group": "Behmon.C.sysmonsettings",
+      "groupTitle": "Sysmon channel settings",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Sysmon/Operational",
+        "value|equals": "Enabled",
+        "data|equals": "0x00000000 (0)"
+      }
+    },
+    {
+      "id": "Behmon.C.etwsettings.disable",
+      "title": "Kernel EventTracing Admin Enabled value preview shows zero",
+      "description": "The registry write request for the Kernel EventTracing Admin channel shows zero in the Enabled value preview. Verify the current channel state and whether the request was authorized.",
+      "group": "Behmon.C.etwsettings",
+      "groupTitle": "Kernel tracing channel settings",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Kernel-EventTracing/Admin",
+        "value|equals": "Enabled",
+        "data|equals": "0x00000000 (0)"
+      }
+    },
+    {
+      "id": "Behmon.C.renameburst.distinct",
+      "title": "Rename requests for eight document paths in ten seconds",
+      "description": "The requests identify at least eight distinct source paths. Check whether the proposed names share an unexpected suffix.",
+      "group": "Behmon.C.renameburst",
+      "groupTitle": "Rapid document renames",
+      "severity": "info",
+      "enabled": true,
+      "event": "file.rename",
+      "where": {
+        "oldPath|endsWith": [
+          ".doc",
+          ".docx",
+          ".docm",
+          ".xls",
+          ".xlsx",
+          ".xlsm",
+          ".ppt",
+          ".pptx",
+          ".pptm",
+          ".odt",
+          ".ods",
+          ".odp",
+          ".pdf",
+          ".rtf",
+          ".txt",
+          ".csv"
+        ]
+      },
+      "except": {
+        "path|endsWith": [
+          ".bak",
+          ".tmp",
+          ".temp",
+          ".partial",
+          ".part",
+          ".crdownload",
+          ".download"
+        ]
+      },
+      "count": 8,
+      "withinSeconds": 10,
+      "distinctBy": "oldPath"
+    }
+  ]
+}

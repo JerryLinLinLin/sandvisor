@@ -6,6 +6,8 @@ Hardware isolation keeps untrusted software from damaging the host workstation. 
 
 Sandvisor addresses this trust boundary with a two-tier observability architecture. Inside the guest, a four-session kernel Event Tracing for Windows (ETW)[^etw] engine feeds lock-free unmanaged ring buffers. It captures process lineage, cross-process breakaways, file and registry activity, network connections, and tampering attempts. Outside the virtualization boundary, the host background service treats every incoming guest frame as untrusted input. It audits network behavior against independent host kernel and virtual switch truth sources. It also runs a tamper state machine with automatic forensic preservation. After shutdown, the host inspects stopped virtual disks sequentially in read-only mode and parses guest registry hives in host user space. Indexed evidence is stored in per-sandbox SQLite WAL[^sqlitewal] databases.
 
+The host evaluates monitored events against editable local rules. The [behavior detection guide](../behavior-detection.md) explains how the service groups findings and which evidence the Inspector can display.
+
 ## 1. Four-session kernel ETW engine and zero-GC ingestion
 
 Windows records low-level operating system activity through Event Tracing for Windows, a kernel-managed tracing framework. Event providers emit structured binary records into per-session kernel memory buffers. A user-mode consumer opens a real-time trace session and registers a native callback. As kernel buffers flush, the Windows `ProcessTrace` loop invokes that callback to deliver events.

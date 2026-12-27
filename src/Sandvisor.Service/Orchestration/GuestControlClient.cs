@@ -1389,6 +1389,9 @@ internal sealed partial class GuestControlClient
         }
     }
 
+    internal bool ObserveRuleFileReads { get; set; }
+    internal bool ObserveRuleLogAccess { get; set; }
+
     public async Task<bool> ConfigureTelemetryAsync(
         Guid runtimeVmId,
         bool? telemetryEnabled = null,
@@ -1414,6 +1417,8 @@ internal sealed partial class GuestControlClient
                 new GuestControlRequest(
                     RequestId: Guid.NewGuid().ToString("N"),
                     Command: GuestControlCommands.ConfigureTelemetry,
+                    CaptureFileReads: ObserveRuleFileReads,
+                    ObserveEventLogAccess: ObserveRuleLogAccess,
                     TelemetryEnabled: telemetryEnabled,
                     TrackInteractiveShellChildren: trackInteractiveShellChildren,
                     WatchLaunchPaths: watchLaunchPaths is { Count: > 0 } ? watchLaunchPaths : null,

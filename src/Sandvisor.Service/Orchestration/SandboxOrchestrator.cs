@@ -642,7 +642,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 "GETSANDBOXTELEMETRY" =>
                     await _telemetryCoordinator.HandleGetSandboxTelemetryAsync(requestId, request.SandboxId, request.AfterSequence, caller, cancellationToken).ConfigureAwait(false),
                 "GETSANDBOXTELEMETRYSUMMARY" =>
-                    await _telemetryCoordinator.HandleGetSandboxTelemetrySummaryAsync(requestId, request.SandboxId, caller, cancellationToken).ConfigureAwait(false),
+                    await _telemetryCoordinator.HandleGetSandboxTelemetrySummaryAsync(
+                        requestId, request.SandboxId, caller, request.SocketEvidence, cancellationToken).ConfigureAwait(false),
                 "GETTELEMETRYOVERVIEW" =>
                     await _telemetryCoordinator.HandleGetTelemetryOverviewAsync(requestId, caller, cancellationToken).ConfigureAwait(false),
                 "QUERYSANDBOXTELEMETRYPAGE" =>

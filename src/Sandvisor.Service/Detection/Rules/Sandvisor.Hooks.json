@@ -1,0 +1,895 @@
+{
+  "version": 2,
+  "rules": [
+    {
+      "id": "Hook.AntiRdpProbe",
+      "title": "Remote session check reported by hook",
+      "group": "Hook.report.environment",
+      "groupTitle": "Guest report — Environment checks",
+      "severity": "info",
+      "event": "api.signal",
+      "where": {
+        "api": "AntiRdpProbe",
+        "category": "AntiEvasion"
+      }
+    },
+    {
+      "id": "Hook.AntiVmRootDevice",
+      "title": "Device environment check reported by hook",
+      "group": "Hook.report.environment",
+      "groupTitle": "Guest report — Environment checks",
+      "severity": "info",
+      "event": "api.signal",
+      "where": {
+        "api": "AntiVmRootDevice",
+        "category": "AntiEvasion"
+      }
+    },
+    {
+      "id": "Hook.AntiVmFirmware",
+      "title": "Firmware environment check reported by hook",
+      "group": "Hook.report.environment",
+      "groupTitle": "Guest report — Environment checks",
+      "severity": "info",
+      "event": "api.signal",
+      "where": {
+        "api": "AntiVmFirmware",
+        "category": "AntiEvasion"
+      }
+    },
+    {
+      "id": "Hook.AntiDebugHideThread",
+      "title": "Thread debugging flags reported by hook",
+      "group": "Hook.report.debug",
+      "groupTitle": "Guest report — Debugger checks",
+      "severity": "suspicious",
+      "event": "api.signal",
+      "where": {
+        "api": "AntiDebugHideThread",
+        "category": "AntiEvasion"
+      }
+    },
+    {
+      "id": "Hook.AntiDebugQuery",
+      "title": "Debugger presence query reported by hook",
+      "group": "Hook.report.debug",
+      "groupTitle": "Guest report — Debugger checks",
+      "severity": "info",
+      "event": "api.signal",
+      "where": {
+        "api": "AntiDebugQuery",
+        "category": "AntiEvasion"
+      }
+    },
+    {
+      "id": "Hook.EvasiveLongSleep",
+      "title": "Prolonged wait reported by hook",
+      "group": "Hook.report.timing",
+      "groupTitle": "Guest report — Timing observations",
+      "severity": "info",
+      "event": "api.signal",
+      "where": {
+        "api": "EvasiveLongSleep",
+        "category": "AntiEvasion"
+      }
+    },
+    {
+      "id": "Hook.UnhookProtectText",
+      "title": "Library code protection change reported by hook",
+      "group": "Hook.report.integrity",
+      "groupTitle": "Guest report — Runtime integrity",
+      "severity": "suspicious",
+      "event": "api.signal",
+      "where": {
+        "api": "UnhookProtectText",
+        "category": "Integrity"
+      }
+    },
+    {
+      "id": "Hook.KnownDllsNtdllOpen",
+      "title": "Known DLL section open reported by hook",
+      "group": "Hook.report.integrity",
+      "groupTitle": "Guest report — Runtime integrity",
+      "severity": "info",
+      "event": "api.signal",
+      "where": {
+        "api": "KnownDllsNtdllOpen",
+        "category": "Integrity"
+      }
+    },
+    {
+      "id": "Hook.HookTamperedOrUnhooked",
+      "title": "Hook integrity change reported by hook",
+      "group": "Hook.report.integrity",
+      "groupTitle": "Guest report — Runtime integrity",
+      "severity": "suspicious",
+      "event": "api.signal",
+      "where": {
+        "api": "HookTamperedOrUnhooked",
+        "category": "Integrity"
+      }
+    },
+    {
+      "id": "Hook.EtwEventWritePatched",
+      "title": "ETW routine modification reported by hook",
+      "group": "Hook.report.tracing",
+      "groupTitle": "Guest report — Trace integrity",
+      "severity": "suspicious",
+      "event": "api.signal",
+      "where": {
+        "api": "EtwEventWritePatched",
+        "category": "Integrity"
+      }
+    },
+    {
+      "id": "Hook.RemotePeInjection",
+      "title": "Remote PE write reported by hook",
+      "group": "Hook.report.injection",
+      "groupTitle": "Guest report — Cross-process memory signals",
+      "severity": "suspicious",
+      "event": "api.signal",
+      "where": {
+        "api": "RemotePeInjection",
+        "category": "Memory"
+      }
+    },
+    {
+      "id": "Hook.RwToRxUnpack",
+      "title": "Writable to executable transition reported by hook",
+      "group": "Hook.report.unpack",
+      "groupTitle": "Guest report — Executable memory changes",
+      "severity": "info",
+      "event": "api.signal",
+      "where": {
+        "api": "RwToRxUnpack",
+        "category": "Memory"
+      }
+    },
+    {
+      "id": "Hook.RogueRootCertInstall",
+      "title": "Root certificate installation request reported by hook",
+      "group": "Hook.report.certificate",
+      "groupTitle": "Guest report — Certificate changes",
+      "severity": "info",
+      "event": "api.signal",
+      "where": {
+        "api": "RogueRootCertInstall",
+        "category": "CryptoTls"
+      }
+    },
+    {
+      "id": "Hook.CredentialDump",
+      "title": "Credential access or dump request reported by hook",
+      "group": "Hook.report.credentials",
+      "groupTitle": "Guest report — Credential access signals",
+      "severity": "suspicious",
+      "event": "api.signal",
+      "where": {
+        "api": "CredentialDump",
+        "category": "Process"
+      }
+    },
+    {
+      "id": "Hook.EtwSessionTamper",
+      "title": "ETW session change reported by hook",
+      "group": "Hook.report.tracing",
+      "groupTitle": "Guest report — Trace integrity",
+      "severity": "suspicious",
+      "event": "api.signal",
+      "where": {
+        "api": "EtwSessionTamper",
+        "category": "Integrity"
+      }
+    },
+    {
+      "id": "Hook.ComWmiLateralOrExec",
+      "title": "COM or WMI execution request reported by hook",
+      "group": "Hook.report.management",
+      "groupTitle": "Guest report — Management automation",
+      "severity": "info",
+      "event": "api.signal",
+      "where": {
+        "api": "ComWmiLateralOrExec",
+        "category": "ComWmi"
+      }
+    },
+    {
+      "id": "Hook.ScreenCapture",
+      "title": "Screen copy reported by hook",
+      "group": "Hook.report.input",
+      "groupTitle": "Guest report — Screen and input collection",
+      "severity": "info",
+      "event": "api.signal",
+      "where": {
+        "api": "ScreenCapture",
+        "category": "Input"
+      }
+    },
+    {
+      "id": "Hook.KeyloggerOrHook",
+      "title": "Global input hook reported by hook",
+      "group": "Hook.report.input",
+      "groupTitle": "Guest report — Screen and input collection",
+      "severity": "suspicious",
+      "event": "api.signal",
+      "where": {
+        "api": "KeyloggerOrHook",
+        "category": "Input"
+      }
+    },
+    {
+      "id": "Hook.AntiVmAdapterProbe",
+      "title": "Adapter enumeration reported by hook",
+      "group": "Hook.report.environment",
+      "groupTitle": "Guest report — Environment checks",
+      "severity": "info",
+      "event": "api.signal",
+      "where": {
+        "api": "AntiVmAdapterProbe",
+        "category": "AntiEvasion"
+      }
+    },
+    {
+      "id": "Hook.ProcessHollowing",
+      "title": "Process hollowing pattern reported by hook",
+      "group": "Hook.report.injection",
+      "groupTitle": "Guest report — Cross-process memory signals",
+      "severity": "suspicious",
+      "event": "api.signal",
+      "where": {
+        "api": "ProcessHollowing",
+        "category": "Process"
+      }
+    },
+    {
+      "id": "Hook.EarlyCascadeInjection",
+      "title": "Early cascade pattern reported by hook",
+      "group": "Hook.report.injection",
+      "groupTitle": "Guest report — Cross-process memory signals",
+      "severity": "suspicious",
+      "event": "api.signal",
+      "where": {
+        "api": "EarlyCascadeInjection",
+        "category": "Process"
+      }
+    },
+    {
+      "id": "Hook.WaitingThreadHijacking",
+      "title": "Waiting thread hijack pattern reported by hook",
+      "group": "Hook.report.injection",
+      "groupTitle": "Guest report — Cross-process memory signals",
+      "severity": "suspicious",
+      "event": "api.signal",
+      "where": {
+        "api": "WaitingThreadHijacking",
+        "category": "Process"
+      }
+    },
+    {
+      "id": "Hook.ProcessGhosting",
+      "title": "Delete-pending image pattern reported by hook",
+      "group": "Hook.report.injection",
+      "groupTitle": "Guest report — Cross-process memory signals",
+      "severity": "suspicious",
+      "event": "api.signal",
+      "where": {
+        "api": "ProcessGhosting",
+        "category": "Process"
+      }
+    },
+    {
+      "id": "Hook.ProcessHerpaderping",
+      "title": "Process image rewrite pattern reported by hook",
+      "group": "Hook.report.injection",
+      "groupTitle": "Guest report — Cross-process memory signals",
+      "severity": "suspicious",
+      "event": "api.signal",
+      "where": {
+        "api": "ProcessHerpaderping",
+        "category": "Process"
+      }
+    },
+    {
+      "id": "Hook.PoolPartyInjection",
+      "title": "Remote thread pool pattern reported by hook",
+      "group": "Hook.report.injection",
+      "groupTitle": "Guest report — Cross-process memory signals",
+      "severity": "suspicious",
+      "event": "api.signal",
+      "where": {
+        "api": "PoolPartyInjection",
+        "category": "Process"
+      }
+    },
+    {
+      "id": "Hook.RansomwareRestartManager",
+      "title": "Restart Manager shutdown request reported by hook",
+      "group": "Hook.report.recovery",
+      "groupTitle": "Guest report — Recovery and file access",
+      "severity": "info",
+      "event": "api.signal",
+      "where": {
+        "api": "RansomwareRestartManager",
+        "category": "File"
+      }
+    },
+    {
+      "id": "Hook.VssShadowCopyDelete",
+      "title": "Shadow copy deletion request reported by hook",
+      "group": "Hook.report.recovery",
+      "groupTitle": "Guest report — Recovery and file access",
+      "severity": "suspicious",
+      "event": "api.signal",
+      "where": {
+        "api": "VssShadowCopyDelete",
+        "category": "File"
+      }
+    },
+    {
+      "id": "Hook.ChromiumAbeAttempt",
+      "title": "Browser credential access request reported by hook",
+      "group": "Hook.report.credentials",
+      "groupTitle": "Guest report — Credential access signals",
+      "severity": "suspicious",
+      "event": "api.signal",
+      "where": {
+        "api": "ChromiumAbeAttempt",
+        "category": "CryptoTls"
+      }
+    },
+    {
+      "id": "Hook.ComTaskScheduler",
+      "title": "Scheduled task operation reported by hook",
+      "group": "Hook.report.management",
+      "groupTitle": "Guest report — Management automation",
+      "severity": "info",
+      "event": "api.signal",
+      "where": {
+        "api": "ComTaskScheduler",
+        "category": "ComWmi"
+      }
+    },
+    {
+      "id": "Hook.DotNetInMemoryAssembly",
+      "title": "In-memory managed assembly reported by hook",
+      "group": "Hook.report.unpack",
+      "groupTitle": "Guest report — Executable memory changes",
+      "severity": "info",
+      "event": "api.signal",
+      "where": {
+        "api": "DotNetInMemoryAssembly",
+        "category": "Script"
+      }
+    },
+    {
+      "id": "Hook.DotNetEtwTampered",
+      "title": "CLR tracing change reported by hook",
+      "group": "Hook.report.tracing",
+      "groupTitle": "Guest report — Trace integrity",
+      "severity": "suspicious",
+      "event": "api.signal",
+      "where": {
+        "api": "DotNetEtwTampered",
+        "category": "Integrity"
+      }
+    },
+    {
+      "id": "Hook.AmsiTampered",
+      "title": "AMSI integrity change reported by hook",
+      "group": "Hook.report.tracing",
+      "groupTitle": "Guest report — Trace integrity",
+      "severity": "suspicious",
+      "event": "api.signal",
+      "where": {
+        "api": "AmsiTampered",
+        "category": "Integrity"
+      }
+    },
+    {
+      "id": "Hook.GoTlsCaptured",
+      "title": "Go TLS observation reported by hook",
+      "group": "Hook.report.transport",
+      "groupTitle": "Guest report — Runtime transport",
+      "severity": "info",
+      "event": "api.signal",
+      "where": {
+        "api": "GoTlsCaptured",
+        "category": "GoRuntime"
+      }
+    },
+    {
+      "id": "Hook.DirectSyscallDetected",
+      "title": "Direct system call reported by hook",
+      "group": "Hook.report.syscall",
+      "groupTitle": "Guest report — System call observations",
+      "severity": "info",
+      "event": "api.signal",
+      "where": {
+        "api": "DirectSyscallDetected",
+        "category": "SyscallMonitor"
+      }
+    },
+    {
+      "id": "Hook.IndirectSyscallBypass",
+      "title": "Indirect system call reported by hook",
+      "group": "Hook.report.syscall",
+      "groupTitle": "Guest report — System call observations",
+      "severity": "info",
+      "event": "api.signal",
+      "where": {
+        "api": "IndirectSyscallBypass",
+        "category": "SyscallMonitor"
+      }
+    },
+    {
+      "id": "Hook.CallStackSpoofedSyscall",
+      "title": "Unexpected call stack reported by hook",
+      "group": "Hook.report.syscall",
+      "groupTitle": "Guest report — System call observations",
+      "severity": "suspicious",
+      "event": "api.signal",
+      "where": {
+        "api": "CallStackSpoofedSyscall",
+        "category": "SyscallMonitor"
+      }
+    },
+    {
+      "id": "Hook.InstrumentationCallbackTampered",
+      "title": "Instrumentation callback change reported by hook",
+      "group": "Hook.report.tracing",
+      "groupTitle": "Guest report — Trace integrity",
+      "severity": "suspicious",
+      "event": "api.signal",
+      "where": {
+        "api": "InstrumentationCallbackTampered",
+        "category": "SyscallMonitor"
+      }
+    },
+    {
+      "id": "Hook.Wow64HeavensGateStub",
+      "title": "WOW64 mode transition reported by hook",
+      "group": "Hook.report.syscall",
+      "groupTitle": "Guest report — System call observations",
+      "severity": "info",
+      "event": "api.signal",
+      "where": {
+        "api": "Wow64HeavensGateStub",
+        "category": "SyscallMonitor"
+      }
+    },
+    {
+      "id": "Hook.AgentPipeOrPathProbed",
+      "title": "Monitor resource query reported by hook",
+      "group": "Hook.report.agent",
+      "groupTitle": "Guest report — Monitor integrity",
+      "severity": "info",
+      "event": "api.signal",
+      "where": {
+        "api": "AgentPipeOrPathProbed",
+        "category": "AgentTamper"
+      }
+    },
+    {
+      "id": "Hook.AgentOpenProcessTamperAttempt",
+      "title": "Monitor process access reported by hook",
+      "group": "Hook.report.agent",
+      "groupTitle": "Guest report — Monitor integrity",
+      "severity": "suspicious",
+      "event": "api.signal",
+      "where": {
+        "api": "AgentOpenProcessTamperAttempt",
+        "category": "AgentTamper"
+      }
+    },
+    {
+      "id": "Hook.AgentTerminateProcessAttempt",
+      "title": "Monitor termination request reported by hook",
+      "group": "Hook.report.agent",
+      "groupTitle": "Guest report — Monitor integrity",
+      "severity": "suspicious",
+      "event": "api.signal",
+      "where": {
+        "api": "AgentTerminateProcessAttempt",
+        "category": "AgentTamper"
+      }
+    },
+    {
+      "id": "Hook.HookRingTampered",
+      "title": "Hook ring integrity change reported by hook",
+      "group": "Hook.report.agent",
+      "groupTitle": "Guest report — Monitor integrity",
+      "severity": "suspicious",
+      "event": "api.signal",
+      "where": {
+        "api": "HookRingTampered",
+        "category": "Integrity"
+      }
+    },
+    {
+      "id": "Hook.ApiHookCircuitBreakerTripped",
+      "title": "Hook circuit breaker activation reported by hook",
+      "group": "Hook.report.agent",
+      "groupTitle": "Guest report — Monitor integrity",
+      "severity": "info",
+      "event": "api.signal",
+      "where": {
+        "api": "ApiHookCircuitBreakerTripped",
+        "category": "Integrity"
+      }
+    },
+    {
+      "id": "Hook.FileDelete",
+      "title": "File deletion API request",
+      "group": "Hook.call.file",
+      "groupTitle": "API request — File operations",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "NtDeleteFile",
+          "DeleteFileW"
+        ]
+      }
+    },
+    {
+      "id": "Hook.FileOpen",
+      "title": "File open or creation API request",
+      "group": "Hook.call.file",
+      "groupTitle": "API request — File operations",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "NtOpenFile",
+          "NtCreateFile"
+        ]
+      }
+    },
+    {
+      "id": "Hook.FileCopy",
+      "title": "File copy API request",
+      "group": "Hook.call.file",
+      "groupTitle": "API request — File operations",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "CopyFileExW",
+          "CopyFile2"
+        ]
+      }
+    },
+    {
+      "id": "Hook.FileMove",
+      "title": "File move API request",
+      "group": "Hook.call.file",
+      "groupTitle": "API request — File operations",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": "MoveFileWithProgressW"
+      }
+    },
+    {
+      "id": "Hook.RegistryWrite",
+      "title": "Registry value write API request",
+      "group": "Hook.call.registry",
+      "groupTitle": "API request — Registry operations",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "NtSetValueKey",
+          "RegSetValueExW"
+        ]
+      }
+    },
+    {
+      "id": "Hook.RegistryDelete",
+      "title": "Registry deletion API request",
+      "group": "Hook.call.registry",
+      "groupTitle": "API request — Registry operations",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "NtDeleteKey",
+          "NtDeleteValueKey"
+        ]
+      }
+    },
+    {
+      "id": "Hook.ProcessCreate",
+      "title": "Process creation API request",
+      "group": "Hook.call.process",
+      "groupTitle": "API request — Process operations",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "NtCreateUserProcess",
+          "CreateProcessInternalW",
+          "CreateProcessWithLogonW",
+          "CreateProcessAsUserW"
+        ]
+      }
+    },
+    {
+      "id": "Hook.ProcessAccess",
+      "title": "Process access API request",
+      "group": "Hook.call.process",
+      "groupTitle": "API request — Process operations",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": "NtOpenProcess"
+      }
+    },
+    {
+      "id": "Hook.MemoryRead",
+      "title": "Process memory read API request",
+      "group": "Hook.call.memory",
+      "groupTitle": "API request — Process memory operations",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": "NtReadVirtualMemory"
+      }
+    },
+    {
+      "id": "Hook.MemoryWrite",
+      "title": "Process memory write API request",
+      "group": "Hook.call.memory",
+      "groupTitle": "API request — Process memory operations",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "NtWriteVirtualMemory",
+          "WriteProcessMemory"
+        ]
+      }
+    },
+    {
+      "id": "Hook.MemoryProtection",
+      "title": "Memory protection change API request",
+      "group": "Hook.call.memory",
+      "groupTitle": "API request — Process memory operations",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": "NtProtectVirtualMemory"
+      }
+    },
+    {
+      "id": "Hook.RemoteThread",
+      "title": "Remote thread creation API request",
+      "group": "Hook.call.memory",
+      "groupTitle": "API request — Process memory operations",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "CreateRemoteThread",
+          "CreateRemoteThreadEx"
+        ]
+      }
+    },
+    {
+      "id": "Hook.CryptoEncrypt",
+      "title": "Encryption API request",
+      "group": "Hook.call.crypto",
+      "groupTitle": "API request — Cryptography",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "BCryptEncrypt",
+          "CryptEncrypt"
+        ]
+      }
+    },
+    {
+      "id": "Hook.CryptoDecrypt",
+      "title": "Decryption API request",
+      "group": "Hook.call.crypto",
+      "groupTitle": "API request — Cryptography",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "BCryptDecrypt",
+          "CryptDecrypt"
+        ]
+      }
+    },
+    {
+      "id": "Hook.SecretRead",
+      "title": "Protected data access API request",
+      "group": "Hook.call.secret",
+      "groupTitle": "API request — Secret access",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "CryptUnprotectData",
+          "CredReadW",
+          "CredReadDomainCredentialsW",
+          "VaultGetItem"
+        ]
+      }
+    },
+    {
+      "id": "Hook.NetworkConnect",
+      "title": "Connection API request",
+      "group": "Hook.call.network",
+      "groupTitle": "API request — Network calls",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "WSAConnect",
+          "connect",
+          "WinHttpConnect",
+          "InternetConnectW"
+        ]
+      }
+    },
+    {
+      "id": "Hook.NameQuery",
+      "title": "Name resolution API request",
+      "group": "Hook.call.network",
+      "groupTitle": "API request — Network calls",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "DnsQuery_W",
+          "DnsQueryEx",
+          "getaddrinfo",
+          "GetAddrInfoW"
+        ]
+      }
+    },
+    {
+      "id": "Hook.ScriptRun",
+      "title": "Script invocation API request",
+      "group": "Hook.call.script",
+      "groupTitle": "API request — Script operations",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "JsRunScript",
+          "JsRunSerializedScript",
+          "ActiveScriptParseText"
+        ]
+      }
+    },
+    {
+      "id": "Hook.ServiceChange",
+      "title": "Service configuration API request",
+      "group": "Hook.call.service",
+      "groupTitle": "API request — Service operations",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "CreateServiceW",
+          "ChangeServiceConfigW"
+        ]
+      }
+    },
+    {
+      "id": "Hook.ServiceStart",
+      "title": "Service start API request",
+      "group": "Hook.call.service",
+      "groupTitle": "API request — Service operations",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": "StartServiceW"
+      }
+    },
+    {
+      "id": "Hook.ClipboardRead",
+      "title": "Clipboard read API request",
+      "group": "Hook.call.clipboard",
+      "groupTitle": "API request — Clipboard access",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": "GetClipboardData"
+      }
+    },
+    {
+      "id": "Hook.ComActivation",
+      "title": "COM activation API request",
+      "group": "Hook.call.com",
+      "groupTitle": "API request — Automation",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "CoCreateInstance",
+          "CoCreateInstanceEx"
+        ]
+      }
+    },
+    {
+      "id": "Hook.TaskQuery",
+      "title": "WMI query API request",
+      "group": "Hook.call.com",
+      "groupTitle": "API request — Automation",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": "WbemExecQuery"
+      }
+    },
+    {
+      "id": "Hook.PipeCreate",
+      "title": "Pipe creation API request",
+      "group": "Hook.call.ipc",
+      "groupTitle": "API request — Pipe operations",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "NtCreateNamedPipeFile",
+          "CreatePipe"
+        ]
+      }
+    },
+    {
+      "id": "Hook.ModuleLoad",
+      "title": "Library loading API request",
+      "group": "Hook.call.module",
+      "groupTitle": "API request — Module operations",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "LdrLoadDll",
+          "LoadLibraryExW"
+        ]
+      }
+    },
+    {
+      "id": "Hook.DataDownload",
+      "title": "File download API request",
+      "group": "Hook.call.network",
+      "groupTitle": "API request — Network calls",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": "URLDownloadToFileW"
+      }
+    },
+    {
+      "id": "Hook.FileMetadata",
+      "title": "File information change API request",
+      "group": "Hook.call.file",
+      "groupTitle": "API request — File operations",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": "NtSetInformationFile"
+      }
+    },
+    {
+      "id": "Hook.TraceControl",
+      "title": "Trace control API request",
+      "group": "Hook.call.trace",
+      "groupTitle": "API request — Tracing operations",
+      "severity": "info",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "ControlTraceW",
+          "StopTraceW"
+        ]
+      }
+    }
+  ]
+}

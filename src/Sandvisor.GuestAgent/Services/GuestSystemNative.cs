@@ -1198,8 +1198,11 @@ internal static unsafe partial class GuestSystemNative
             return null;
         }
 
-        return QueryKernelUnicodeString(handle, isObjectName: false);
+        return TryQueryProcessCommandLine(handle);
     }
+
+    internal static string? TryQueryProcessCommandLine(SafeKernelHandle handle) =>
+        QueryKernelUnicodeString(handle, isObjectName: false);
 
     internal static DateTimeOffset? TryGetProcessCreationTimeUtc(int processId)
     {

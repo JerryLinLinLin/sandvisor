@@ -360,7 +360,38 @@ internal sealed record CliTelemetrySummaryDto(
     int ApiCount = 0,
     int SecuritySignalCount = 0,
     IReadOnlyList<TelemetrySecuritySignal>? SecuritySignals = null,
-    IReadOnlyList<TelemetryHealthMetric>? LatestHealthMetrics = null);
+    IReadOnlyList<TelemetryHealthMetric>? LatestHealthMetrics = null,
+    BehaviorRuleSummary? BehaviorRules = null)
+{
+    internal static CliTelemetrySummaryDto From(TelemetrySummaryResponse s, bool includeGraph, bool includeIcons) =>
+        new(
+            SandboxId: s.SandboxId,
+            SandboxName: s.SandboxName,
+            IsRunning: s.IsRunning,
+            IsMonitoringEnabled: s.IsMonitoringEnabled,
+            CanOfflineScan: s.CanOfflineScan,
+            HasOfflineScan: s.HasOfflineScan,
+            LastOfflineScanUtc: s.LastOfflineScanUtc,
+            LastSequence: s.LastSequence,
+            DatabaseSizeBytes: s.DatabaseSizeBytes,
+            ProcessCount: s.ProcessCount,
+            ArtifactCount: s.ArtifactCount,
+            FileCount: s.FileCount,
+            RegistryCount: s.RegistryCount,
+            NetworkCount: s.NetworkCount,
+            HasExtractableArtifacts: s.HasExtractableArtifacts,
+            AgentHealth: s.AgentHealth,
+            GraphProcesses: includeGraph ? s.GraphProcesses : null,
+            GraphFiles: includeGraph ? s.GraphFiles : null,
+            GraphRegistry: includeGraph ? s.GraphRegistry : null,
+            GraphNetwork: includeGraph ? s.GraphNetwork : null,
+            ProcessIconsBase64: includeIcons ? s.ProcessIconsBase64 : null,
+            ApiCount: s.ApiCount,
+            SecuritySignalCount: s.SecuritySignalCount,
+            SecuritySignals: s.SecuritySignals,
+            LatestHealthMetrics: s.LatestHealthMetrics,
+            BehaviorRules: s.BehaviorRules);
+}
 
 internal sealed record CliTelemetrySignalsDto(
     string SandboxId,

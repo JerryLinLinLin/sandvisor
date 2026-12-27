@@ -259,6 +259,7 @@ public sealed partial class KernelTelemetryCollector
         lock (_stateLock)
         {
             _fileEvents.Clear();
+            _fileReadEvents.Clear();
             _registryEvents.Clear();
             _networkEvents.Clear();
             _apiEvents.Clear();
@@ -281,6 +282,7 @@ public sealed partial class KernelTelemetryCollector
             if (_trackedPids.Count == 0 && _processesByInstanceKey.Count > 0)
             {
                 _processesByInstanceKey.Clear();
+                _provisionalCreationTimes.Clear();
                 _activeInstanceKeyByPid.Clear();
                 _activeStartKeyByPid.Clear();
                 _cachedSortedProcesses = [];
@@ -712,6 +714,7 @@ public sealed partial class KernelTelemetryCollector
 
         lock (_stateLock)
         {
+            ExpireExecExitsLocked();
             EnsureSortedProcessesLocked();
 
             bool omitUnchangedProcesses = afterProcessRevision.HasValue
@@ -763,11 +766,28 @@ public sealed partial class KernelTelemetryCollector
 
             if (criticalOnly)
             {
+                // A reserved credit must not publish a later launch ahead of its
+                // queued file events. Keep the normal page's snapshot pending.
+                if (afterEventSequence < _sequence)
+                {
+                    processesToSend = [];
+                    nextProcessRevision = afterProcessRevision;
+                    if (!omitUnchangedProcesses)
+                    {
+                        // Urgency wakes the stream but cannot supply an unseen actor.
+                        // Leave its signal cursor pending until normal credit arrives.
+                        HoldHookSuffix(ref signalsToSend, afterSignalSequence, ref highestSignalSeq);
+                    }
+                }
+
                 bool hasCriticalContent = (signalsToSend is { Count: > 0 })
                     || processesToSend.Count > 0
                     || osShutdownDyingGasp;
                 if (!hasCriticalContent)
                 {
+                    // A deferred hook cannot use reserved credit. Wait for a normal
+                    // credit or a new alert rather than spinning on its wake flag.
+                    Volatile.Write(ref _urgentStreamPending, 0);
                     return false;
                 }
 
@@ -798,7 +818,7 @@ public sealed partial class KernelTelemetryCollector
                     Network: [],
                     ProcessIconsBase64: null,
                     AgentInstanceId: string.IsNullOrWhiteSpace(agentInstanceId) ? null : agentInstanceId.Trim(),
-                    ProcessRevision: _processRevision,
+                    ProcessRevision: nextProcessRevision,
                     ApiEvents: null,
                     SecuritySignals: signalsToSend,
                     HealthMetrics: null);
@@ -806,19 +826,11 @@ public sealed partial class KernelTelemetryCollector
             }
 
             long pageWatermark = _sequence;
-            pageWatermark = ComputeCategoryPageWatermark(_fileEvents, static e => e.Sequence, afterEventSequence, perCategoryCap, pageWatermark);
             pageWatermark = ComputeCategoryPageWatermark(_registryEvents, static e => e.Sequence, afterEventSequence, perCategoryCap, pageWatermark);
             pageWatermark = ComputeCategoryPageWatermark(_networkEvents, static e => e.Sequence, afterEventSequence, perCategoryCap, pageWatermark);
             pageWatermark = ComputeCategoryPageWatermark(_apiEvents, static e => e.Sequence, afterEventSequence, perCategoryCap, pageWatermark);
 
-            var files = new List<TelemetryFileEvent>(Math.Min(_fileEvents.Count, perCategoryCap));
-            foreach (TelemetryFileEvent fileEvent in _fileEvents)
-            {
-                if (fileEvent.Sequence > afterEventSequence && fileEvent.Sequence <= pageWatermark)
-                {
-                    files.Add(fileEvent);
-                }
-            }
+            List<TelemetryFileEvent> files = ReadFilePageLocked(afterEventSequence, perCategoryCap, ref pageWatermark);
 
             var registry = new List<TelemetryRegistryEvent>(Math.Min(_registryEvents.Count, perCategoryCap));
             foreach (TelemetryRegistryEvent regEvent in _registryEvents)
@@ -851,8 +863,19 @@ public sealed partial class KernelTelemetryCollector
                 }
             }
 
+            nextProcessRevision = LimitProcessPageLocked(
+                pageWatermark, files, registry, network, apiEvents, ref processesToSend);
             Dictionary<string, string>? iconsToSend = CollectUnsentIconsLocked();
 
+            if (!nextProcessRevision.HasValue)
+            {
+                HoldHookSuffix(ref signalsToSend, afterSignalSequence, ref highestSignalSeq);
+            }
+            if (pageWatermark == _sequence)
+            {
+                // Evicted reads incremented the wake counter but can never be drained.
+                Volatile.Write(ref _pendingStreamEventsCount, 0);
+            }
             bool hasAnyPayload = processesToSend.Count > 0
                 || files.Count > 0
                 || registry.Count > 0
@@ -887,8 +910,7 @@ public sealed partial class KernelTelemetryCollector
             }
 
             int drainedEventCount = files.Count + registry.Count + network.Count + (apiEvents?.Count ?? 0);
-            int remainingPending = Interlocked.Add(ref _pendingStreamEventsCount, -drainedEventCount);
-            if (remainingPending < 0)
+            if (pageWatermark < _sequence && Interlocked.Add(ref _pendingStreamEventsCount, -drainedEventCount) < 0)
             {
                 Volatile.Write(ref _pendingStreamEventsCount, 0);
             }
@@ -903,10 +925,13 @@ public sealed partial class KernelTelemetryCollector
                 Network: network,
                 ProcessIconsBase64: iconsToSend,
                 AgentInstanceId: string.IsNullOrWhiteSpace(agentInstanceId) ? null : agentInstanceId.Trim(),
-                ProcessRevision: _processRevision,
+                ProcessRevision: nextProcessRevision,
                 ApiEvents: apiEvents,
                 SecuritySignals: signalsToSend,
-                HealthMetrics: healthToSend);
+                HealthMetrics: healthToSend)
+            {
+                ProcessPrefixRevision = nextProcessRevision.HasValue ? null : _processRevision,
+            };
             return true;
         }
     }
@@ -920,6 +945,11 @@ public sealed partial class KernelTelemetryCollector
                 while (_fileEvents.Count > 0 && _fileEvents.Peek().Sequence <= ackedEventSequence)
                 {
                     _ = _fileEvents.Dequeue();
+                }
+
+                while (_fileReadEvents.Count > 0 && _fileReadEvents.Peek().Sequence <= ackedEventSequence)
+                {
+                    _ = _fileReadEvents.Dequeue();
                 }
 
                 while (_registryEvents.Count > 0 && _registryEvents.Peek().Sequence <= ackedEventSequence)
@@ -1209,15 +1239,7 @@ public sealed partial class KernelTelemetryCollector
         Volatile.Write(ref _bulkSheddingToggleInProgress, 1);
         try
         {
-            ulong shedKeyword = KeywordKernelFile & ~KeywordKernelFileCreate;
-            EnableProviderWithEventFilterBestEffort(
-                bulkSessionHandle,
-                s_kernelFileProviderId,
-                shedKeyword,
-                KernelFileEventIds,
-                optionalProvider: false,
-                level: TraceLevelInformation,
-                enableProperty: EventEnablePropertyProcessStartKey);
+            EnableFileProvider(bulkSessionHandle, shedding: true);
             Volatile.Write(ref _bulkSheddingActive, 1);
             _bulkSheddingUntilTimestamp = nowTimestamp;
             _bulkHighWaterSinceTimestamp = 0;
@@ -1243,14 +1265,7 @@ public sealed partial class KernelTelemetryCollector
         Volatile.Write(ref _bulkSheddingToggleInProgress, 1);
         try
         {
-            EnableProviderWithEventFilterBestEffort(
-                bulkSessionHandle,
-                s_kernelFileProviderId,
-                KeywordKernelFile,
-                KernelFileEventIds,
-                optionalProvider: false,
-                level: TraceLevelInformation,
-                enableProperty: EventEnablePropertyProcessStartKey);
+            EnableFileProvider(bulkSessionHandle, shedding: false);
             Volatile.Write(ref _bulkSheddingActive, 0);
             _bulkHighWaterSinceTimestamp = 0;
 
@@ -1349,7 +1364,7 @@ public sealed partial class KernelTelemetryCollector
         CorrelateSysProcCommandLine(pid, imageFileName, trimmedCmd, eventTime);
     }
 
-    private void CorrelateSysProcCommandLine(
+    internal void CorrelateSysProcCommandLine(
         int processId,
         string imageFileName,
         string commandLine,
@@ -1824,7 +1839,8 @@ public sealed partial class KernelTelemetryCollector
         int processId,
         ulong processStartKey,
         string rawFileName,
-        long rawTimestamp)
+        long rawTimestamp,
+        string? processName = null)
     {
         if (string.IsNullOrWhiteSpace(rawFileName))
         {
@@ -1833,7 +1849,6 @@ public sealed partial class KernelTelemetryCollector
 
         ReadOnlySpan<char> rawSpan = rawFileName.AsSpan().Trim();
         DateTimeOffset timestamp = ConvertFileTimeTimestamp(rawTimestamp);
-        string? processName = ResolveProcessName(processId);
 
         // 1. Direct probe against randomized GuestRailTrackerPipeName or GuestAgentDirectory.
         string railPipe = Volatile.Read(ref _railTrackerPipeName);
@@ -2023,7 +2038,8 @@ public sealed partial class KernelTelemetryCollector
         ulong processStartKey,
         string rawKeyPath,
         uint ntStatus,
-        long rawTimestamp)
+        long rawTimestamp,
+        string? processName = null)
     {
         if (string.IsNullOrWhiteSpace(rawKeyPath))
         {
@@ -2031,7 +2047,6 @@ public sealed partial class KernelTelemetryCollector
         }
 
         DateTimeOffset timestamp = ConvertFileTimeTimestamp(rawTimestamp);
-        string? processName = ResolveProcessName(processId);
         string agentService = Volatile.Read(ref _agentServiceName);
 
         // 1. Access to GuestAgent service key or WMI\Autologger (ETW persistence/tamper target).
@@ -2163,11 +2178,15 @@ public sealed partial class KernelTelemetryCollector
         {
             if (operation.Contains(s_wmiAntiVmQueryMarkers[i], StringComparison.OrdinalIgnoreCase))
             {
-                ulong startKey = ResolveActiveStartKey(clientPid);
+                // WMI reports the client PID in its payload. Its header identifies the provider.
+                if (ResolveProbeActor(clientPid, 0, rawTimestamp) is not { } actor)
+                {
+                    return;
+                }
                 EmitTierASignal(
                     clientPid,
-                    startKey,
-                    ResolveProcessName(clientPid),
+                    actor.StartKey,
+                    actor.Name,
                     signalCode: "WmiAntiVmQuery",
                     category: "WmiRecon",
                     severity: TelemetrySignalSeverity.Medium,
@@ -2468,13 +2487,17 @@ public sealed partial class KernelTelemetryCollector
         List<int>? aliveSnapshot = null;
         lock (_stateLock)
         {
+            ExpireExecExitsLocked();
             PruneExpiredExitedParentsLocked();
             if (_aliveTrackedPids.Count > 0)
             {
                 aliveSnapshot = new List<int>(_aliveTrackedPids.Count);
                 foreach (int pid in _aliveTrackedPids)
                 {
-                    aliveSnapshot.Add(pid);
+                    if (!_pendingExecExits.ContainsKey(pid))
+                    {
+                        aliveSnapshot.Add(pid);
+                    }
                 }
             }
         }
@@ -2507,7 +2530,7 @@ public sealed partial class KernelTelemetryCollector
             for (int i = 0; i < exited.Count; i++)
             {
                 int pid = exited[i];
-                if (!_aliveTrackedPids.Remove(pid))
+                if (_pendingExecExits.ContainsKey(pid) || !_aliveTrackedPids.Remove(pid))
                 {
                     continue;
                 }

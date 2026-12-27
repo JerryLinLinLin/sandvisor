@@ -160,6 +160,7 @@ sandvisor skill install --detected
 
 ## 相关文档
 
+- [开放行为规则](src/Sandvisor.Service/Detection/Rules/Sandvisor.OpenRules.md) | [JSON 格式](tools/Sandvisor.OpenRules/FORMAT.md) | [重复检测结果的处理](docs/behavior-noise-control.md) | [检查器分析接口](docs/inspector-analysis.md)（英文） | [Windows 检查器集成指南](docs/inspector-integration.zh-CN.md)
 - [技术架构说明](docs/architecture/README.zh-CN.md)：多章节工程架构文档，涵盖虚拟化隔离、磁盘分层、窗口显示、可选深度 API 追踪与零信任取证。
 - [功能全景清单](docs/feature-list.zh-CN.md)：查看全部功能列表与典型使用场景。
 - [开发与构建指南](DEVELOPMENT.zh-CN.md)：了解本地环境配置、从源码构建、运行测试、打包安装包及新增界面语言。

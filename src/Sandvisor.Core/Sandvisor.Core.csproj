@@ -9,6 +9,7 @@
     <EmbeddedResource Include="Skills\EmbeddedSkills\**\*.md" />
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="../Sandvisor.Analysis/Sandvisor.Analysis.csproj" />
     <InternalsVisibleTo Include="Sandvisor.Tests" />
   </ItemGroup>
 </Project>

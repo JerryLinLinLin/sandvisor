@@ -272,7 +272,12 @@ public sealed record IpcRequest(
     ActivityFilterMode? ActivityFilter = null,
     ActivityCategory? ActivityCategoryFilter = null,
     ActivitySeverity? ActivitySeverityFilter = null,
-    RecordClientActivityRequest? RecordClientActivity = null);
+    RecordClientActivityRequest? RecordClientActivity = null)
+{
+    /// <summary>Optional detail request only for GetSandboxTelemetrySummary.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SocketEvidenceQuery? SocketEvidence { get; init; }
+}
 
 public sealed record RecordClientActivityRequest(
     ActivityCategory Category,
@@ -576,7 +581,9 @@ public sealed record GuestControlRequest(
     IReadOnlyList<string>? WatchScheduledTaskNames = null,
     IReadOnlyList<string>? WatchPersistentPaths = null,
     bool? ResetTelemetry = null,
-    bool? DisableWindowsSecurity = null);
+    bool? DisableWindowsSecurity = null,
+    bool? CaptureFileReads = null,
+    bool? ObserveEventLogAccess = null);
 
 public sealed record GuestControlResponse(
     string RequestId,

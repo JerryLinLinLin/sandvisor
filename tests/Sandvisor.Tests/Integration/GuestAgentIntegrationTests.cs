@@ -3156,14 +3156,15 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                 parentProcessStartKey: 999ul,
                 creatorProcessId: 62001);
 
-            // (b) Remote thread injection into pre-existing untracked notepad.exe.
+            // (b) A cross-process thread admits an existing target without changing its ancestry.
             breakawayCollector.RecordProcessStart(
                 processId: 62003,
                 parentProcessId: 1000,
                 rawImagePath: @"C:\Windows\System32\notepad.exe",
-                processStartKey: 4003ul);
+                processStartKey: 4003ul,
+                parentProcessStartKey: 1001ul);
             Assert.False(breakawayCollector.IsPidTracked(62003));
-            InvokeHandleRemoteThreadStart(breakawayCollector, headerPid: 62001, targetPid: 62003);
+            InvokeHandleRemoteThreadStart(breakawayCollector, headerPid: 62001, targetPid: 62003, DateTimeOffset.UtcNow);
 
             // (c) WMI Win32_Process.Create breakaway spawned under untracked WmiPrvSE (1000).
             breakawayCollector.RecordProcessStart(
@@ -3271,10 +3272,12 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             Assert.Equal(62001, ppidSpoofed.CreatorProcessId);
             Assert.Equal("PpidSpoofed", ppidSpoofed.CreationMethod);
 
-            TelemetryProcessRecord injectedVictim = Assert.Single(breakawayBatch.Processes, p => p.ProcessId == 62003);
-            Assert.Equal(62001, injectedVictim.CreatorProcessId);
-            Assert.Equal("RemoteThread", injectedVictim.CreationMethod);
-            Assert.Equal("notepad.exe", injectedVictim.ImageName);
+            TelemetryProcessRecord admittedTarget = Assert.Single(breakawayBatch.Processes, p => p.ProcessId == 62003);
+            Assert.Equal(1000, admittedTarget.ParentProcessId);
+            Assert.Equal(1001ul, admittedTarget.ParentProcessStartKey);
+            Assert.Equal(0, admittedTarget.CreatorProcessId);
+            Assert.Null(admittedTarget.CreationMethod);
+            Assert.Equal("notepad.exe", admittedTarget.ImageName);
 
             TelemetryProcessRecord wmiChild = Assert.Single(breakawayBatch.Processes, p => p.ProcessId == 62005);
             Assert.Equal(62001, wmiChild.CreatorProcessId);
@@ -5288,7 +5291,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
     private static extern void InvokeHandleRemoteThreadStart(
         KernelTelemetryCollector collector,
         int headerPid,
-        int targetPid);
+        int targetPid,
+        DateTimeOffset timestamp);
 
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "RecordWmiCreatedProcess")]
     private static extern void InvokeRecordWmiCreatedProcess(

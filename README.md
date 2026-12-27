@@ -160,6 +160,7 @@ sandvisor skill install --detected
 
 ## Documentation
 
+- [Open behavior rules](src/Sandvisor.Service/Detection/Rules/Sandvisor.OpenRules.md) | [JSON formats](tools/Sandvisor.OpenRules/FORMAT.md) | [Noise controls](docs/behavior-noise-control.md) | [Inspector analysis API](docs/inspector-analysis.md) | [Windows Inspector handoff](docs/inspector-integration.md)
 - [Architecture Specification](docs/architecture/README.md): Multi-chapter engineering reference covering virtualization isolation, storage layering, display streaming, opt-in deep API tracing, and zero-trust forensics.
 - [Feature Overview](docs/feature-list.md): Complete feature catalog and end-to-end user workflows.
 - [Development & Build Guide](DEVELOPMENT.md): Local setup, building from source, running tests, packaging installers, and adding UI languages.

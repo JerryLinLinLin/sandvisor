@@ -8,6 +8,7 @@
     <RootNamespace>Sandvisor.Tests</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="..\..\src\Sandvisor.Matcher\Sandvisor.Matcher.csproj" />
     <ProjectReference Include="..\..\src\Sandvisor.Core\Sandvisor.Core.csproj" />
     <ProjectReference Include="..\..\src\Sandvisor.Service\Sandvisor.Service.csproj" />
     <ProjectReference Include="..\..\src\Sandvisor.GuestAgent\Sandvisor.GuestAgent.csproj" />

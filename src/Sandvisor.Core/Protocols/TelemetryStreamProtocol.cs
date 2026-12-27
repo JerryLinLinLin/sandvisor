@@ -84,6 +84,7 @@ public static class TelemetryStreamProtocol
     private const byte CompressionDeflate = 1;
     private const int CompressionThresholdBytes = 256;
     private const int FrameHeaderSize = 6; // version(1) + kind(1) + length(4)
+    private static ReadOnlySpan<byte> EvidenceTrailer => "SVE1"u8;
 
     public static async Task WriteFrameAsync(
         Stream stream,
@@ -400,6 +401,10 @@ public static class TelemetryStreamProtocol
             }
 
             int idx = strings.Count;
+            if (idx >= MaxStringsPerBatch)
+            {
+                throw new InvalidDataException("Telemetry stream string table exceeded its limit.");
+            }
             strings.Add(value);
             stringIndex[value] = idx;
             return idx;
@@ -412,7 +417,12 @@ public static class TelemetryStreamProtocol
         WriteInt64(body, batch.LastSequence);
         WriteInt32(body, Intern(batch.AgentInstanceId));
         WriteBool(body, batch.ProcessRevision.HasValue);
-        WriteInt64(body, batch.ProcessRevision ?? 0);
+        // Older readers ignore the revision word when the ACK bit is clear.
+        if (batch.ProcessPrefixRevision is { } prefix && (prefix <= 0 || batch.ProcessRevision.HasValue))
+        {
+            throw new InvalidDataException("Invalid process prefix revision.");
+        }
+        WriteInt64(body, batch.ProcessRevision ?? batch.ProcessPrefixRevision ?? 0);
 
         IReadOnlyList<TelemetryProcessRecord> processes = batch.Processes ?? [];
         WriteInt32(body, processes.Count);
@@ -438,11 +448,13 @@ public static class TelemetryStreamProtocol
             WriteInt32(body, Intern(p.CreationMethod));
         }
 
+        bool hasEvidence = false;
         IReadOnlyList<TelemetryFileEvent> files = batch.Files ?? [];
         WriteInt32(body, files.Count);
         for (int i = 0; i < files.Count; i++)
         {
             TelemetryFileEvent f = files[i];
+            hasEvidence |= f.ProcessStartKey != 0 || f.OldPath is not null;
             WriteInt64(body, f.Sequence);
             WriteInt64(body, f.TimestampUtc.UtcTicks);
             WriteInt32(body, Intern(f.Action));
@@ -460,6 +472,7 @@ public static class TelemetryStreamProtocol
         for (int i = 0; i < registry.Count; i++)
         {
             TelemetryRegistryEvent r = registry[i];
+            hasEvidence |= r.ProcessStartKey != 0;
             WriteInt64(body, r.Sequence);
             WriteInt64(body, r.TimestampUtc.UtcTicks);
             WriteInt32(body, Intern(r.Action));
@@ -477,6 +490,8 @@ public static class TelemetryStreamProtocol
         for (int i = 0; i < network.Count; i++)
         {
             TelemetryNetworkEvent n = network[i];
+            hasEvidence |= n.ProcessStartKey != 0 || n.LocalAddress is not null
+                || n.LocalPort.HasValue || n.Operation is not null;
             WriteInt64(body, n.Sequence);
             WriteInt64(body, n.TimestampUtc.UtcTicks);
             WriteInt32(body, Intern(n.Protocol));
@@ -560,12 +575,47 @@ public static class TelemetryStreamProtocol
             }
         }
 
-        // Assemble final output: string table + body.
+        // The v1 decoder stops after the icon table and consumes a whole framed payload.
+        // Append one fixed-width entry per existing row, in order. Never duplicate the
+        // event stream or use a guest-provided sequence number to bind the extension.
+        if (hasEvidence)
+        {
+            body.Write(EvidenceTrailer);
+            for (int i = 0; i < files.Count; i++)
+            {
+                WriteUInt64(body, files[i].ProcessStartKey);
+                WriteInt32(body, Intern(files[i].OldPath));
+            }
+            for (int i = 0; i < registry.Count; i++)
+            {
+                WriteUInt64(body, registry[i].ProcessStartKey);
+            }
+            for (int i = 0; i < network.Count; i++)
+            {
+                TelemetryNetworkEvent socket = network[i];
+                WriteUInt64(body, socket.ProcessStartKey);
+                WriteInt32(body, Intern(socket.LocalAddress));
+                WriteInt32(body, socket.LocalPort is { } port ? port : -1);
+                WriteInt32(body, Intern(socket.Operation));
+            }
+        }
+
+        // Assemble final output: string table + body. Include the optional evidence
+        // in the same limits as the reader, even when Deflate would hide its size.
+        if (body.WrittenCount > MaxDecompressedFrameBytes - sizeof(int))
+        {
+            throw new InvalidDataException("Telemetry stream batch exceeded its limit.");
+        }
         var output = new ArrayBufferWriter<byte>(body.WrittenCount + strings.Count * 32 + 16);
         WriteInt32(output, strings.Count);
         for (int i = 0; i < strings.Count; i++)
         {
             int byteCount = Encoding.UTF8.GetByteCount(strings[i]);
+            if (byteCount > MaxStringUtf8Bytes
+                || byteCount > MaxDecompressedFrameBytes - body.WrittenCount - output.WrittenCount - sizeof(int))
+            {
+                throw new InvalidDataException("Telemetry stream string or batch exceeded its limit.");
+            }
             WriteInt32(output, byteCount);
             if (byteCount > 0)
             {
@@ -583,6 +633,10 @@ public static class TelemetryStreamProtocol
 
     private static (GuestTelemetryBatch Batch, TelemetryStreamBatchFlags Flags) DecodeBatchBinary(ReadOnlySpan<byte> data)
     {
+        if (data.Length > MaxDecompressedFrameBytes)
+        {
+            throw new InvalidDataException("Telemetry stream batch exceeded its limit.");
+        }
         var reader = new BinarySpanReader(data);
 
         int stringCount = reader.ReadBoundedCount(MaxStringsPerBatch, "string table");
@@ -779,6 +833,49 @@ public static class TelemetryStreamProtocol
             }
         }
 
+        // Older senders omit this section. Missing keys stay zero and missing sockets
+        // remain unattributed. A malformed section must never yield a partial join.
+        if (!reader.IsAtEnd)
+        {
+            if (!reader.ReadBytes(EvidenceTrailer.Length).SequenceEqual(EvidenceTrailer))
+            {
+                throw new InvalidDataException("Unknown telemetry stream evidence trailer.");
+            }
+            for (int i = 0; i < fileCount; i++)
+            {
+                files[i] = files[i] with
+                {
+                    ProcessStartKey = reader.ReadUInt64(),
+                    OldPath = ResolveNullable(reader.ReadInt32()),
+                };
+            }
+            for (int i = 0; i < regCount; i++)
+            {
+                registry[i] = registry[i] with { ProcessStartKey = reader.ReadUInt64() };
+            }
+            for (int i = 0; i < netCount; i++)
+            {
+                ulong key = reader.ReadUInt64();
+                string? address = ResolveNullable(reader.ReadInt32());
+                int port = reader.ReadInt32();
+                if (port is < -1 or > ushort.MaxValue)
+                {
+                    throw new InvalidDataException("Invalid telemetry stream local port.");
+                }
+                network[i] = network[i] with
+                {
+                    ProcessStartKey = key,
+                    LocalAddress = address,
+                    LocalPort = port == -1 ? null : (ushort)port,
+                    Operation = ResolveNullable(reader.ReadInt32()),
+                };
+            }
+            if (!reader.IsAtEnd)
+            {
+                throw new InvalidDataException("Unexpected data after telemetry stream evidence.");
+            }
+        }
+
         var batch = new GuestTelemetryBatch(
             lastSequence,
             processes,
@@ -790,7 +887,10 @@ public static class TelemetryStreamProtocol
             processRevision,
             apiEvents,
             signals,
-            health);
+            health)
+        {
+            ProcessPrefixRevision = !hasProcessRevision && rawProcessRevision != 0 ? rawProcessRevision : null,
+        };
 
         return (batch, flags);
     }

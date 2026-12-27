@@ -18,6 +18,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         string? ImagePath,
         string? CommandLine,
         DateTimeOffset StartedAtUtc,
+        long CreationFileTime,
         DateTimeOffset? ExitedAtUtc = null,
         int? ExitCode = null,
         ulong ProcessStartKey = 0,
@@ -76,16 +77,23 @@ public sealed partial class KernelTelemetryCollector : IDisposable
 
     internal event Action<int, ulong>? TrackedProcessPromoted;
 
-    private sealed class FileActionThrottleKeyComparer : IEqualityComparer<(int Pid, string Action, string Path)>
+    private readonly record struct FileActionThrottleKey(
+        int Pid, ulong StartKey, string Action, string Path, bool HasTransferSize);
+
+    private sealed class FileActionThrottleKeyComparer : IEqualityComparer<FileActionThrottleKey>
     {
-        public bool Equals((int Pid, string Action, string Path) x, (int Pid, string Action, string Path) y) =>
+        public bool Equals(FileActionThrottleKey x, FileActionThrottleKey y) =>
             x.Pid == y.Pid
+            && x.StartKey == y.StartKey
+            && x.HasTransferSize == y.HasTransferSize
             && string.Equals(x.Action, y.Action, StringComparison.Ordinal)
             && string.Equals(x.Path, y.Path, StringComparison.OrdinalIgnoreCase);
 
-        public int GetHashCode((int Pid, string Action, string Path) obj) =>
+        public int GetHashCode(FileActionThrottleKey obj) =>
             HashCode.Combine(
                 obj.Pid,
+                obj.StartKey,
+                obj.HasTransferSize,
                 StringComparer.Ordinal.GetHashCode(obj.Action),
                 StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Path));
     }
@@ -152,6 +160,9 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     public const int MaxEventsPerCategory = 20_000;
     public const int MaxDrainEventsPerCategory = 4_000;
     public const int MaxDrainIconsPerBatch = 128;
+
+    // A burst of optional reads must neither evict mutations nor fill a whole file page.
+    internal const int MaxQueuedFileReads = MaxDrainEventsPerCategory / 2;
 
     private const ulong SyntheticInstanceKeyBase = 1UL << 63;
     private const int MaxTrackedProcesses = 2000;
@@ -230,10 +241,11 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     private readonly TwoGenerationCache<ulong, string> _fileObjects = new(MaxObjectPathCacheEntries);
     private readonly TwoGenerationCache<ulong, string> _fileKeys = new(MaxObjectPathCacheEntries);
     private readonly TwoGenerationCache<ulong, string> _registryKeyObjects = new(MaxObjectPathCacheEntries);
-    private readonly TwoGenerationCache<(int Pid, string Action, string Path), long> _recentFileWriteTicks =
+    private readonly TwoGenerationCache<FileActionThrottleKey, long> _recentFileWriteTicks =
         new(MaxWriteCoalesceEntries, new FileActionThrottleKeyComparer());
 
     private readonly Queue<TelemetryFileEvent> _fileEvents = new();
+    private readonly Queue<TelemetryFileEvent> _fileReadEvents = new();
     private readonly Queue<TelemetryRegistryEvent> _registryEvents = new();
     private readonly Queue<TelemetryNetworkEvent> _networkEvents = new();
     private readonly HashSet<string> _attemptedIconPaths = new(StringComparer.OrdinalIgnoreCase);
@@ -241,7 +253,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     private readonly Dictionary<string, string> _iconPngByPath = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _sentIconPaths = new(StringComparer.OrdinalIgnoreCase);
 
-    private IReadOnlyList<TelemetryProcessRecord> _cachedSortedProcesses = [];
+    private TelemetryProcessRecord[] _cachedSortedProcesses = [];
     private bool _processesDirty = true;
     private long _processRevision;
     private long _lastPruneTimestamp;
@@ -425,7 +437,10 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         }
     }
 
-    public void SetTelemetryEnabled(bool enabled)
+    public void SetTelemetryEnabled(bool enabled) =>
+        ConfigureTelemetry(enabled, captureFileReads: null, observeEventLogAccess: null);
+
+    internal void ConfigureTelemetry(bool? telemetryEnabled, bool? captureFileReads, bool? observeEventLogAccess)
     {
         if (Volatile.Read(ref _disposed) != 0)
         {
@@ -440,8 +455,21 @@ public sealed partial class KernelTelemetryCollector : IDisposable
             }
 
             bool wasEnabled = Volatile.Read(ref _telemetryEnabled) != 0;
+            bool enabled = telemetryEnabled ?? wasEnabled;
+            bool previousReads = ReadsRequested;
+            _captureFileReads = enabled && (captureFileReads ?? _captureFileReads);
+            _observeEventLogAccess = enabled && (observeEventLogAccess ?? _observeEventLogAccess);
             if (wasEnabled == enabled)
             {
+                if (enabled && previousReads != ReadsRequested && _started && IsEtwSessionActive)
+                {
+                    // Update just the file provider. A restart would discard the lineage and path caches.
+                    ulong bulkHandle = Volatile.Read(ref _bulkSessionHandle);
+                    if (bulkHandle != 0)
+                    {
+                        EnableFileProvider(bulkHandle, Volatile.Read(ref _bulkSheddingActive) != 0);
+                    }
+                }
                 if (enabled && !_started && _enableEtwSession)
                 {
                     DevicePathNormalizer.RefreshSystemDeviceMappings();
@@ -452,7 +480,11 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 return;
             }
 
-            Volatile.Write(ref _telemetryEnabled, enabled ? 1 : 0);
+            lock (_stateLock)
+            {
+                ExpireExecExitsLocked(all: true);
+                Volatile.Write(ref _telemetryEnabled, enabled ? 1 : 0);
+            }
 
             if (!enabled)
             {
@@ -488,11 +520,17 @@ public sealed partial class KernelTelemetryCollector : IDisposable
 
         lock (_stateLock)
         {
+            ExpireExecExitsLocked();
             if (afterSequence > 0)
             {
                 while (_fileEvents.Count > 0 && _fileEvents.Peek().Sequence <= afterSequence)
                 {
                     _ = _fileEvents.Dequeue();
+                }
+
+                while (_fileReadEvents.Count > 0 && _fileReadEvents.Peek().Sequence <= afterSequence)
+                {
+                    _ = _fileReadEvents.Dequeue();
                 }
 
                 while (_registryEvents.Count > 0 && _registryEvents.Peek().Sequence <= afterSequence)
@@ -532,19 +570,11 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 : _cachedSortedProcesses;
 
             long pageWatermark = _sequence;
-            pageWatermark = ComputeCategoryPageWatermark(_fileEvents, static e => e.Sequence, afterSequence, MaxDrainEventsPerCategory, pageWatermark);
             pageWatermark = ComputeCategoryPageWatermark(_registryEvents, static e => e.Sequence, afterSequence, MaxDrainEventsPerCategory, pageWatermark);
             pageWatermark = ComputeCategoryPageWatermark(_networkEvents, static e => e.Sequence, afterSequence, MaxDrainEventsPerCategory, pageWatermark);
             pageWatermark = ComputeCategoryPageWatermark(_apiEvents, static e => e.Sequence, afterSequence, MaxDrainEventsPerCategory, pageWatermark);
 
-            var files = new List<TelemetryFileEvent>(Math.Min(_fileEvents.Count, MaxDrainEventsPerCategory));
-            foreach (TelemetryFileEvent fileEvent in _fileEvents)
-            {
-                if (fileEvent.Sequence > afterSequence && fileEvent.Sequence <= pageWatermark)
-                {
-                    files.Add(fileEvent);
-                }
-            }
+            List<TelemetryFileEvent> files = ReadFilePageLocked(afterSequence, MaxDrainEventsPerCategory, ref pageWatermark);
 
             var registry = new List<TelemetryRegistryEvent>(Math.Min(_registryEvents.Count, MaxDrainEventsPerCategory));
             foreach (TelemetryRegistryEvent regEvent in _registryEvents)
@@ -577,6 +607,8 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 }
             }
 
+            long? processRevision = LimitProcessPageLocked(
+                pageWatermark, files, registry, network, apiEvents, ref processesToSend);
             List<TelemetrySecuritySignal>? signals = null;
             if (_securitySignals.Count > 0)
             {
@@ -602,6 +634,10 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                     }
                 }
 
+                if (!processRevision.HasValue)
+                {
+                    HoldHookSuffix(ref signals, signalFloor, ref highestSignalSeq);
+                }
                 if (afterSequence > 0 && highestSignalSeq > _lastPolledSignalSequence)
                 {
                     _lastPolledSignalSequence = highestSignalSeq;
@@ -638,11 +674,130 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 Network: network,
                 ProcessIconsBase64: iconsToSend,
                 AgentInstanceId: string.IsNullOrWhiteSpace(agentInstanceId) ? null : agentInstanceId.Trim(),
-                ProcessRevision: _processRevision,
+                ProcessRevision: processRevision,
                 ApiEvents: apiEvents,
                 SecuritySignals: signals,
-                HealthMetrics: healthMetrics);
+                HealthMetrics: healthMetrics)
+            {
+                ProcessPrefixRevision = processRevision.HasValue ? null : _processRevision,
+            };
         }
+    }
+
+    // Signal credits are contiguous. Defer hook reports until their actors arrive, but
+    // never delay a critical alert or skip an intervening sequence to acknowledge one.
+    private static void HoldHookSuffix(ref List<TelemetrySecuritySignal>? signals, long floor, ref long highest)
+    {
+        if (signals is not { Count: > 0 })
+        {
+            return;
+        }
+        int first = signals.FindIndex(static s => s.Source == TelemetrySource.UserApiHook);
+        if (first < 0 || signals.Exists(static s => s.Severity == TelemetrySignalSeverity.Critical))
+        {
+            return;
+        }
+        highest = first == 0 ? floor : signals[first - 1].Sequence;
+        if (first == 0)
+        {
+            signals = null;
+        }
+        else
+        {
+            signals.RemoveRange(first, signals.Count - first);
+        }
+    }
+
+    // A partial page must not acknowledge later process starts before the operations
+    // that led to them. Both the poll and the normal stream use this revision rule.
+    private long? LimitProcessPageLocked(
+        long watermark,
+        List<TelemetryFileEvent> files,
+        List<TelemetryRegistryEvent> registry,
+        List<TelemetryNetworkEvent> network,
+        List<TelemetryApiEvent>? apiEvents,
+        ref IReadOnlyList<TelemetryProcessRecord> processes)
+    {
+        if (watermark >= _sequence || processes.Count == 0)
+        {
+            return _processRevision;
+        }
+
+        long through = 0;
+        foreach (var item in files)
+        {
+            through = Math.Max(through, item.TimestampUtc.UtcTicks);
+        }
+        foreach (var item in registry)
+        {
+            through = Math.Max(through, item.TimestampUtc.UtcTicks);
+        }
+        foreach (var item in network)
+        {
+            through = Math.Max(through, item.TimestampUtc.UtcTicks);
+        }
+        if (apiEvents is not null)
+        {
+            foreach (var item in apiEvents)
+            {
+                through = Math.Max(through, item.TimestampUtc.UtcTicks);
+            }
+        }
+
+        int count = processes.Count;
+        while (count > 0 && processes[count - 1].StartedAtUtc.UtcTicks > through)
+        {
+            count--;
+        }
+        if (count == processes.Count)
+        {
+            return _processRevision;
+        }
+
+        processes = _cachedSortedProcesses[..count];
+        return null;
+    }
+
+    // A stream cursor can be ahead of the last ACK. Merge both queues after that
+    // cursor without consuming them, so a retry can still read the same page.
+    private List<TelemetryFileEvent> ReadFilePageLocked(long afterSequence, int limit, ref long watermark)
+    {
+        var files = new List<TelemetryFileEvent>(Math.Min(_fileEvents.Count + _fileReadEvents.Count, limit));
+        using var changes = _fileEvents.GetEnumerator();
+        using var reads = _fileReadEvents.GetEnumerator();
+        bool hasChange = changes.MoveNext();
+        bool hasRead = reads.MoveNext();
+        while (hasChange || hasRead)
+        {
+            bool nextIsRead = hasRead && (!hasChange || reads.Current.Sequence < changes.Current.Sequence);
+            TelemetryFileEvent next = nextIsRead ? reads.Current : changes.Current;
+            if (next.Sequence > watermark)
+            {
+                break;
+            }
+
+            if (next.Sequence > afterSequence)
+            {
+                if (files.Count == limit)
+                {
+                    watermark = files[^1].Sequence;
+                    break;
+                }
+
+                files.Add(next);
+            }
+
+            if (nextIsRead)
+            {
+                hasRead = reads.MoveNext();
+            }
+            else
+            {
+                hasChange = changes.MoveNext();
+            }
+        }
+
+        return files;
     }
 
     private static long ComputeCategoryPageWatermark<T>(
@@ -730,6 +885,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
             _ = _knownUntrackedMetadata.Remove(processId);
             if (_activeInstanceKeyByPid.Remove(processId, out ulong activeKey))
             {
+                _provisionalCreationTimes.Remove(processId);
                 _ = _processesByInstanceKey.Remove(activeKey);
                 _processesDirty = true;
             }
@@ -847,12 +1003,39 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         return count;
     }
 
+    private bool TryGetEventActorLocked(int pid, DateTimeOffset timestamp, out string? imageName, out ulong startKey,
+        ulong headerStartKey = 0)
+    {
+        imageName = null;
+        startKey = 0;
+        if (!IsTelemetryEnabled || !_trackedPids.Contains(pid) ||
+            !_activeInstanceKeyByPid.TryGetValue(pid, out ulong key) ||
+            !_processesByInstanceKey.TryGetValue(key, out TelemetryProcessRecord? actor) ||
+            actor.ProcessId != pid || !actor.IsAlive ||
+            (headerStartKey != 0 && actor.ProcessStartKey != 0 && headerStartKey != actor.ProcessStartKey) ||
+            (_pendingExecExits.TryGetValue(pid, out PendingExecExit pending)
+                && (timestamp < pending.Created || timestamp > pending.Exited
+                    || Stopwatch.GetElapsedTime(pending.Since) >= s_execDrainLimit)) ||
+            (timestamp < actor.StartedAtUtc && (actor.ProcessStartKey != 0 || _provisionalCreationTimes.ContainsKey(pid))))
+        {
+            // Late events must never acquire the current generation of a reused PID.
+            return false;
+        }
+
+        imageName = actor.ImageName;
+        startKey = actor.ProcessStartKey;
+        return true;
+    }
+
     internal void RecordFileEvent(
         string action,
         string rawPath,
         int processId,
         long sizeBytes = 0,
-        DateTimeOffset? timestampUtc = null)
+        DateTimeOffset? timestampUtc = null,
+        string? oldPath = null,
+        bool coalesce = false,
+        ulong headerStartKey = 0)
     {
         if (!IsTelemetryEnabled
             || processId <= 0
@@ -864,7 +1047,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         }
 
         string normalizedPath = NormalizeDevicePath(rawPath);
-        if (ShouldFilterNoisyFilePath(normalizedPath))
+        if (!AllowsFileObservation(action, normalizedPath))
         {
             return;
         }
@@ -876,12 +1059,24 @@ public sealed partial class KernelTelemetryCollector : IDisposable
             && char.IsAsciiLetter(normalizedPath[0])
             && normalizedPath[1] == ':';
 
-        string? processName = ResolveProcessName(processId);
         DateTimeOffset timestamp = timestampUtc ?? DateTimeOffset.UtcNow;
 
         int pending;
         lock (_stateLock)
         {
+            if (!TryGetEventActorLocked(processId, timestamp, out string? processName, out ulong startKey, headerStartKey))
+            {
+                return;
+            }
+
+            // An overwrite open and the first write request both use Modified on the wire.
+            // Coalescing the open with the write would discard the only measured request.
+            if (coalesce && !ShouldEmitFileAction(
+                new(processId, startKey, action, normalizedPath, sizeBytes > 0), timestamp.UtcTicks))
+            {
+                return;
+            }
+
             if (canExtract)
             {
                 TryAutoWatchDroppedExecutableLocked(normalizedPath);
@@ -889,8 +1084,9 @@ public sealed partial class KernelTelemetryCollector : IDisposable
             }
 
             long seq = ++_sequence;
+            bool isRead = action == TelemetryFileEvent.ReadRequestAction;
             EnqueueBounded(
-                _fileEvents,
+                isRead ? _fileReadEvents : _fileEvents,
                 new TelemetryFileEvent(
                     Sequence: seq,
                     TimestampUtc: timestamp,
@@ -901,7 +1097,10 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                     SizeBytes: Math.Max(0L, sizeBytes),
                     Sha256: null,
                     CanExtract: canExtract,
-                    Source: TelemetrySource.LiveKernel));
+                    OldPath: oldPath,
+                    Source: TelemetrySource.LiveKernel,
+                    ProcessStartKey: startKey),
+                isRead ? MaxQueuedFileReads : MaxEventsPerCategory);
             pending = Interlocked.Increment(ref _pendingStreamEventsCount);
         }
 
@@ -917,7 +1116,8 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         string? valueName,
         string? valueData,
         int processId,
-        DateTimeOffset? timestampUtc = null)
+        DateTimeOffset? timestampUtc = null,
+        ulong headerStartKey = 0)
     {
         if (!IsTelemetryEnabled
             || processId <= 0
@@ -935,12 +1135,16 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         }
 
         bool isPersistence = IsPersistenceRegistryPath(normalizedKey);
-        string? processName = ResolveProcessName(processId);
         DateTimeOffset timestamp = timestampUtc ?? DateTimeOffset.UtcNow;
 
         int pending;
         lock (_stateLock)
         {
+            if (!TryGetEventActorLocked(processId, timestamp, out string? processName, out ulong startKey, headerStartKey))
+            {
+                return;
+            }
+
             if (isPersistence
                 && (string.Equals(action, "CreateKey", StringComparison.Ordinal)
                     || string.Equals(action, "SetValue", StringComparison.Ordinal)))
@@ -961,7 +1165,8 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                     ProcessName: processName,
                     ProcessId: processId,
                     IsPersistence: isPersistence,
-                    Source: TelemetrySource.LiveKernel));
+                    Source: TelemetrySource.LiveKernel,
+                    ProcessStartKey: startKey));
             pending = Interlocked.Increment(ref _pendingStreamEventsCount);
         }
 
@@ -987,7 +1192,10 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         ushort remotePort,
         int processId,
         long bytesSent = 0,
-        DateTimeOffset? timestampUtc = null)
+        DateTimeOffset? timestampUtc = null,
+        string? localAddress = null,
+        ushort? localPort = null,
+        ulong headerStartKey = 0)
     {
         if (!IsTelemetryEnabled
             || processId <= 0
@@ -999,12 +1207,17 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         }
 
         _ = _dnsCache.TryGetValue(remoteEndpoint, out string? domainName);
-        string? processName = ResolveProcessName(processId);
         DateTimeOffset timestamp = timestampUtc ?? DateTimeOffset.UtcNow;
 
         int pending;
         lock (_stateLock)
         {
+            if (!TryGetEventActorLocked(processId, timestamp, out string? processName, out ulong startKey, headerStartKey))
+            {
+                return;
+            }
+
+            bool hasTuple = startKey != 0 && localAddress is not null && localPort > 0 && protocol is "TCP" or "UDP";
             long seq = ++_sequence;
             EnqueueBounded(
                 _networkEvents,
@@ -1019,7 +1232,13 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                     ProcessId: processId,
                     IsBlocked: false,
                     BytesSent: Math.Max(0L, bytesSent),
-                    Source: TelemetrySource.LiveKernel));
+                    Source: TelemetrySource.LiveKernel,
+                    ProcessStartKey: startKey)
+                {
+                    LocalAddress = hasTuple ? localAddress : null,
+                    LocalPort = hasTuple ? localPort : null,
+                    Operation = hasTuple ? (protocol == "TCP" ? "Connect" : "Send") : null,
+                });
             pending = Interlocked.Increment(ref _pendingStreamEventsCount);
         }
 
@@ -1333,10 +1552,10 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         return cmp != 0 ? cmp : left.ProcessId.CompareTo(right.ProcessId);
     }
 
-    private static void EnqueueBounded<T>(Queue<T> queue, T item)
+    private static void EnqueueBounded<T>(Queue<T> queue, T item, int capacity = MaxEventsPerCategory)
     {
         queue.Enqueue(item);
-        while (queue.Count > MaxEventsPerCategory)
+        while (queue.Count > capacity)
         {
             _ = queue.Dequeue();
         }
@@ -1436,7 +1655,9 @@ public sealed partial class KernelTelemetryCollector
         int processId,
         long sizeBytes,
         string? sha256,
-        DateTimeOffset timestampUtc)
+        DateTimeOffset timestampUtc,
+        string? processName,
+        ulong processStartKey)
     {
         if (!IsTelemetryEnabled
             || Volatile.Read(ref _disposed) != 0
@@ -1447,7 +1668,8 @@ public sealed partial class KernelTelemetryCollector
             return;
         }
 
-        string? processName = ResolveProcessName(processId);
+        // Use the same session snapshot as the API receipt. A tail-drained artifact can
+        // arrive after process exit, when the OS may already have reused the PID.
         int pending;
         lock (_stateLock)
         {
@@ -1464,7 +1686,8 @@ public sealed partial class KernelTelemetryCollector
                     SizeBytes: Math.Max(0L, sizeBytes),
                     Sha256: string.IsNullOrWhiteSpace(sha256) ? null : sha256,
                     CanExtract: true,
-                    Source: TelemetrySource.UserApiHook));
+                    Source: TelemetrySource.UserApiHook,
+                    ProcessStartKey: processStartKey));
             pending = Interlocked.Increment(ref _pendingStreamEventsCount);
         }
 

@@ -1,0 +1,6 @@
+{"event":"process.start","sequence":0,"timestampUtc":"2026-01-01T12:00:00Z","processId":91,"processStartKey":101,"fields":{"process":"DemoEditor.exe","commandLine":"DemoEditor.exe"}}
+{"event":"file.write","sequence":1,"timestampUtc":"2026-01-01T12:00:01Z","processId":91,"processStartKey":101,"artifactId":201,"artifactVersion":1,"fields":{"process":"DemoEditor.exe","path":"C:\\Demo\\report-01.txt"}}
+{"event":"file.write","sequence":2,"timestampUtc":"2026-01-01T12:00:02Z","processId":91,"processStartKey":101,"artifactId":202,"artifactVersion":1,"fields":{"process":"DemoEditor.exe","path":"C:\\Demo\\report-02.txt"}}
+{"event":"process.start","sequence":0,"timestampUtc":"2026-01-01T12:00:03Z","processId":92,"processStartKey":102,"parentProcessId":91,"parentProcessStartKey":101,"fields":{"process":"DemoViewer.exe","commandLine":"DemoViewer.exe /preview"}}
+{"event":"file.read","sequence":3,"timestampUtc":"2026-01-01T12:00:04Z","processId":92,"processStartKey":102,"artifactId":201,"artifactVersion":1,"fields":{"process":"DemoViewer.exe","path":"C:\\Demo\\report-01.txt"}}
+{"event":"process.start","sequence":0,"timestampUtc":"2026-01-01T12:00:05Z","processId":93,"processStartKey":103,"parentProcessId":91,"parentProcessStartKey":101,"fields":{"process":"DemoExport.exe","commandLine":"DemoExport.exe"}}

@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Sandvisor.Core.Models;
 
 public enum TelemetrySource
@@ -17,6 +19,7 @@ public enum TelemetryPageTab
     Registry = 3,
     Network = 4,
     Api = 5,
+    HookSignal = 6,
 }
 
 public enum TelemetryTrustLevel
@@ -78,7 +81,12 @@ public sealed record TelemetryFileEvent(
     long SizeBytes = 0,
     string? Sha256 = null,
     bool CanExtract = false,
-    TelemetrySource Source = TelemetrySource.LiveKernel);
+    TelemetrySource Source = TelemetrySource.LiveKernel,
+    string? OldPath = null,
+    ulong ProcessStartKey = 0)
+{
+    public const string ReadRequestAction = "ReadRequested";
+}
 
 public sealed record TelemetryRegistryEvent(
     long Sequence,
@@ -90,7 +98,8 @@ public sealed record TelemetryRegistryEvent(
     string? ProcessName,
     int ProcessId,
     bool IsPersistence = false,
-    TelemetrySource Source = TelemetrySource.LiveKernel);
+    TelemetrySource Source = TelemetrySource.LiveKernel,
+    ulong ProcessStartKey = 0);
 
 public sealed record TelemetryNetworkEvent(
     long Sequence,
@@ -103,7 +112,15 @@ public sealed record TelemetryNetworkEvent(
     int ProcessId,
     bool IsBlocked = false,
     long BytesSent = 0,
-    TelemetrySource Source = TelemetrySource.LiveKernel);
+    TelemetrySource Source = TelemetrySource.LiveKernel,
+    ulong ProcessStartKey = 0)
+{
+    // Present together only for an observed guest socket tuple. Older agents and host-only
+    // observations retain their original remote-endpoint representation.
+    public string? LocalAddress { get; init; }
+    public ushort? LocalPort { get; init; }
+    public string? Operation { get; init; }
+}
 
 public sealed record TelemetryApiEvent(
     long Sequence,
@@ -196,7 +213,16 @@ public sealed record TelemetrySummaryResponse(
     int ApiCount = 0,
     int SecuritySignalCount = 0,
     IReadOnlyList<TelemetrySecuritySignal>? SecuritySignals = null,
-    IReadOnlyList<TelemetryHealthMetric>? LatestHealthMetrics = null);
+    IReadOnlyList<TelemetryHealthMetric>? LatestHealthMetrics = null,
+    BehaviorRuleSummary? BehaviorRules = null)
+{
+    /// <summary>Only for an explicit authorized query. BootId is an opaque correlation token.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Analysis.ProcessNetworkTelemetry? SocketEvidence { get; init; }
+}
+
+/// <summary>Use the run and epoch advertised by the current Inspector socket status.</summary>
+public sealed record SocketEvidenceQuery(Guid Run, Guid Epoch);
 
 public sealed record TelemetrySandboxOverviewItem(
     string SandboxId,
@@ -242,7 +268,12 @@ public sealed record TelemetryPageResponse(
     IReadOnlyList<TelemetryNetworkEvent>? Network = null,
     IReadOnlyDictionary<int, string>? ProcessImagePathsByPid = null,
     IReadOnlyDictionary<string, string>? ProcessIconsBase64 = null,
-    IReadOnlyList<TelemetryApiEvent>? ApiEvents = null);
+    IReadOnlyList<TelemetryApiEvent>? ApiEvents = null)
+{
+    /// <summary>Single minimized guest report selected by its host evidence sequence.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public TelemetrySecuritySignal? HookSignal { get; init; }
+}
 
 public sealed record GuestTelemetryBatch(
     long LastSequence,
@@ -255,7 +286,12 @@ public sealed record GuestTelemetryBatch(
     long? ProcessRevision = null,
     IReadOnlyList<TelemetryApiEvent>? ApiEvents = null,
     IReadOnlyList<TelemetrySecuritySignal>? SecuritySignals = null,
-    IReadOnlyList<TelemetryHealthMetric>? HealthMetrics = null);
+    IReadOnlyList<TelemetryHealthMetric>? HealthMetrics = null)
+{
+    // Order a partial snapshot for attribution without acknowledging the unseen process suffix.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? ProcessPrefixRevision { get; init; }
+}
 
 public sealed record ExtractArtifactsRequest(
     string SandboxId,
