@@ -15,6 +15,7 @@ Condensed index, codebase map, and engineering rules for coding agents working o
 | Native C17 hook DLL (`src/Sandvisor.Hook`), Zydis, SEH, CFG/CET/SAFESEH | `.claude/skills/msvc-c17-coding-standards/SKILL.md` |
 | Desktop or installer UI (`Sandvisor.UI`, `Sandvisor.App`, `Sandvisor.Setup`), styles, icons, UX copy, locales | `.claude/skills/sandvisor-ui/SKILL.md` + `.claude/skills/ui-icons/SKILL.md` (add `.claude/skills/impeccable/SKILL.md` only for requested visual critique or redesign) |
 | Automated tests (`tests/Sandvisor.Tests`) | `.claude/skills/sandvisor-testing/SKILL.md` |
+| Comprehensive live full-functionality E2E testing on the local Windows 11 host *(ONLY when explicitly requested by the user; do NOT load for normal dev or xUnit tests)* | `.claude/skills/sandvisor-live-e2e-regression/SKILL.md` |
 | Versioning, GitHub Release notes, `state.json`, SQLite telemetry schema, VHDX chains, GuestAgent updates, `.vmrs` saved state, `Sandvisor.Setup` upgrades | `.claude/skills/sandvisor-upgrade-lifecycle/SKILL.md` |
 | Preparing, reviewing, or opening any Pull Request | `.claude/skills/sandvisor-pr-workflow/SKILL.md` + `.github/PULL_REQUEST_TEMPLATE.md` + `CONTRIBUTING.md` |
 | Architecture whitepapers & technical docs (`docs/*.md`, `docs/architecture/*.md`, SVGs) | `.claude/skills/technical-architecture-writing/SKILL.md` + `.claude/skills/humanizer/SKILL.md` + `.claude/skills/ui-icons/SKILL.md` |
