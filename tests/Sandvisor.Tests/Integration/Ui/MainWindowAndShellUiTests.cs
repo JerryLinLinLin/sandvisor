@@ -790,74 +790,142 @@ public sealed class MainWindowAndShellUiTests : AvaloniaUiTestBase
 
         bool adminLeaseGranted = false;
         List<IpcRequest> pipeRequests = [];
+        List<Task> connectionTasks = [];
         object pipeSync = new();
         TaskCompletionSource<bool>? bothConcurrentReceived = null;
 
+        // Pre-bind the initial server pipe synchronously and serve persistent multi-request
+        // connections concurrently (matching NamedPipeIpcServer) so NamedPipeBackendClient's
+        // idle connection pool never races with a single-request server closing mid-write.
+        NamedPipeServerStream? pendingPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
+            pipeName,
+            allowedUserSid: currentUserSid);
+
         Task pipeServerTask = Task.Run(async () =>
         {
-            while (!serverCts.IsCancellationRequested)
+            async Task HandleConnectionAsync(NamedPipeServerStream connPipe)
             {
-                using NamedPipeServerStream serverPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
-                    pipeName,
-                    allowedUserSid: currentUserSid);
-                try
+                await using (connPipe)
                 {
-                    await serverPipe.WaitForConnectionAsync(serverCts.Token);
-
-                    IpcRequest? req = await IpcFraming.ReceiveAsync(
-                        serverPipe,
-                        SandvisorIpcJsonContext.Default.IpcRequest,
-                        serverCts.Token);
-                    if (req is null)
+                    try
                     {
-                        continue;
+                        while (!serverCts.IsCancellationRequested && connPipe.IsConnected)
+                        {
+                            IpcRequest? req = await IpcFraming.ReceiveAsync(
+                                connPipe,
+                                SandvisorIpcJsonContext.Default.IpcRequest,
+                                serverCts.Token);
+                            if (req is null)
+                            {
+                                break;
+                            }
+
+                            // Verify client connected with Impersonation level so service-side RunAsClient works
+                            // (Windows requires at least one read before ImpersonateNamedPipeClient).
+                            bool impersonationSucceeded = false;
+                            connPipe.RunAsClient(() => impersonationSucceeded = true);
+                            Assert.True(impersonationSucceeded);
+
+                            IpcResponse resp;
+                            lock (pipeSync)
+                            {
+                                pipeRequests.Add(req);
+                                if (string.Equals(req.Command, IpcCommands.RevokeAdminSession, StringComparison.Ordinal))
+                                {
+                                    adminLeaseGranted = false;
+                                    resp = new IpcResponse(req.RequestId, Success: true, HasAdminAccess: false);
+                                }
+                                else if (!adminLeaseGranted)
+                                {
+                                    resp = new IpcResponse(
+                                        req.RequestId,
+                                        Success: false,
+                                        ErrorMessage: "Administrator elevation required.",
+                                        ErrorCode: IpcErrorCodes.ElevationRequired,
+                                        HasAdminAccess: false);
+                                }
+                                else
+                                {
+                                    resp = new IpcResponse(req.RequestId, Success: true, HasAdminAccess: true);
+                                }
+
+                                if (bothConcurrentReceived is not null
+                                    && pipeRequests.Any(static r => r.RequestId == "req-concurrent-a")
+                                    && pipeRequests.Any(static r => r.RequestId == "req-concurrent-b"))
+                                {
+                                    bothConcurrentReceived.TrySetResult(true);
+                                }
+                            }
+
+                            await IpcFraming.SendAsync(connPipe, resp, SandvisorIpcJsonContext.Default.IpcResponse, serverCts.Token);
+                        }
                     }
-
-                    // Verify client connected with Impersonation level so service-side RunAsClient works
-                    // (Windows requires at least one read before ImpersonateNamedPipeClient).
-                    bool impersonationSucceeded = false;
-                    serverPipe.RunAsClient(() => impersonationSucceeded = true);
-                    Assert.True(impersonationSucceeded);
-
-                    IpcResponse resp;
-                    lock (pipeSync)
+                    catch (Exception ex) when (ex is OperationCanceledException or IOException or EndOfStreamException)
                     {
-                        pipeRequests.Add(req);
-                        if (string.Equals(req.Command, IpcCommands.RevokeAdminSession, StringComparison.Ordinal))
-                        {
-                            adminLeaseGranted = false;
-                            resp = new IpcResponse(req.RequestId, Success: true, HasAdminAccess: false);
-                        }
-                        else if (!adminLeaseGranted)
-                        {
-                            resp = new IpcResponse(
-                                req.RequestId,
-                                Success: false,
-                                ErrorMessage: "Administrator elevation required.",
-                                ErrorCode: IpcErrorCodes.ElevationRequired,
-                                HasAdminAccess: false);
-                        }
-                        else
-                        {
-                            resp = new IpcResponse(req.RequestId, Success: true, HasAdminAccess: true);
-                        }
-
-                        if (bothConcurrentReceived is not null
-                            && pipeRequests.Any(static r => r.RequestId == "req-concurrent-a")
-                            && pipeRequests.Any(static r => r.RequestId == "req-concurrent-b"))
-                        {
-                            bothConcurrentReceived.TrySetResult(true);
-                        }
+                        // Client closed pooled connection or server shut down.
                     }
-
-                    await IpcFraming.SendAsync(serverPipe, resp, SandvisorIpcJsonContext.Default.IpcResponse, serverCts.Token);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
                 }
             }
-        }, ct);
+
+            try
+            {
+                while (!serverCts.IsCancellationRequested)
+                {
+                    NamedPipeServerStream serverPipe = pendingPipe
+                        ?? PipeSecurityHelper.CreateAuthenticatedServerPipe(pipeName, allowedUserSid: currentUserSid);
+                    pendingPipe = null;
+
+                    bool handedOff = false;
+                    try
+                    {
+                        await serverPipe.WaitForConnectionAsync(serverCts.Token);
+                        if (!serverCts.IsCancellationRequested)
+                        {
+                            pendingPipe = PipeSecurityHelper.CreateAuthenticatedServerPipe(
+                                pipeName,
+                                allowedUserSid: currentUserSid);
+                        }
+
+                        Task connTask = Task.Run(() => HandleConnectionAsync(serverPipe), CancellationToken.None);
+                        handedOff = true;
+                        lock (pipeSync)
+                        {
+                            connectionTasks.Add(connTask);
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                    finally
+                    {
+                        if (!handedOff)
+                        {
+                            await serverPipe.DisposeAsync();
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                if (pendingPipe is not null)
+                {
+                    await pendingPipe.DisposeAsync();
+                    pendingPipe = null;
+                }
+
+                Task[] activeConnections;
+                lock (pipeSync)
+                {
+                    activeConnections = [.. connectionTasks];
+                }
+
+                if (activeConnections.Length > 0)
+                {
+                    await Task.WhenAll(activeConnections);
+                }
+            }
+        }, CancellationToken.None);
 
         try
         {
