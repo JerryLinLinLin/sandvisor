@@ -2,7 +2,7 @@
 name: sandvisor
 description: Launch, execute commands in, automate GUI applications in, transfer files with, manage, and inspect Windows 11 hardware-isolated Hyper-V sandboxes using the sandvisor CLI. Use when running headless commands or scripts (`exec`, `sandbox job`, `cp`), inspecting or driving GUI windows across one or more sandboxes (`gui status|windows|window|launch|snapshot|screenshot|click|drag|scroll|type|key|wait|uac`), running untrusted executables, installers, archives, or repositories safely, querying kernel ETW process/file/registry/network behavior telemetry, extracting dropped Artifacts, managing persistent sandboxes, snapshots, templates, VPN network isolation, or diagnosing Sandvisor host status.
 license: Apache-2.0
-compatibility: Requires Windows 11 with Sandvisor installed and sandvisor (or legacy alias sandvisor-cli) on PATH.
+compatibility: Requires Windows 11 with Sandvisor installed and sandvisor on PATH.
 metadata:
   author: Sandvisor
   version: "{{CLI_VERSION}}"
@@ -11,7 +11,7 @@ metadata:
 
 # Sandvisor CLI Skill
 
-Operate Windows 11 hardware-isolated Hyper-V sandboxes safely through `sandvisor` (legacy compatibility alias: `sandvisor-cli`).
+Operate Windows 11 hardware-isolated Hyper-V sandboxes safely through `sandvisor`.
 
 ## Core Rules for AI Agents
 

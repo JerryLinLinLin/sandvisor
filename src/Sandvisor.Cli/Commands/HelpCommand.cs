@@ -351,7 +351,6 @@ internal static class HelpCommand
         stdout.WriteLine();
         stdout.WriteLine("Usage:");
         stdout.WriteLine("  sandvisor <command> [subcommand] [options]");
-        stdout.WriteLine("  (Legacy compatibility alias: sandvisor-cli)");
         stdout.WriteLine();
         stdout.WriteLine("Core Commands:");
         stdout.WriteLine("  status                 Show service health, warm standby, running sandboxes, and counts");

@@ -137,7 +137,7 @@
 
 ## 命令行与 AI Agent Skills
 
-`sandvisor`（同时兼容旧命令 `sandvisor-cli`）提供面向脚本与 AI Agent 的 Native AOT 命令行工具，覆盖沙盒、无界面命令执行（`exec`、`sandbox job`）、双向文件传输（`cp`）、多沙盒图形界面与客机 UAC 自动化（`gui`、`gui uac`）、快照、网络策略、行为遥测、模板、基础镜像、系统设置与诊断导出。全部命令支持结构化 `--json` 输出、标准退出码与 Windows UAC 权限对齐，也可以直接在桌面端 **设置 → 集成** 一键安装内置 AI Agent 技能：
+`sandvisor` 提供面向脚本与 AI Agent 的 Native AOT 命令行工具，覆盖沙盒、无界面命令执行（`exec`、`sandbox job`）、双向文件传输（`cp`）、多沙盒图形界面与客机 UAC 自动化（`gui`、`gui uac`）、快照、网络策略、行为遥测、模板、基础镜像、系统设置与诊断导出。全部命令支持结构化 `--json` 输出、标准退出码与 Windows UAC 权限对齐，也可以直接在桌面端 **设置 → 集成** 一键安装内置 AI Agent 技能：
 
 ```powershell
 # 查看服务状态与运行中的沙盒

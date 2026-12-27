@@ -137,7 +137,7 @@
 
 ## 命令列與 AI Agent Skills
 
-`sandvisor`（同時相容舊命令 `sandvisor-cli`）提供 Native AOT 命令列工具，涵蓋沙盒、無介面命令執行（`exec`、`sandbox job`）、雙向檔案複製（`cp`）、多沙盒圖形介面與沙盒內 UAC 自動化（`gui`、`gui uac`）、快照、網路隔離、行為遙測、範本、基礎映像檔、設定與診斷匯出。所有命令皆支援結構化 `--json` 輸出、標準結束代碼與 Windows UAC 權限對齊，也可以直接在桌面應用程式的 **設定 → 整合** 一鍵安裝內建 AI Agent 技能：
+`sandvisor` 提供 Native AOT 命令列工具，涵蓋沙盒、無介面命令執行（`exec`、`sandbox job`）、雙向檔案複製（`cp`）、多沙盒圖形介面與沙盒內 UAC 自動化（`gui`、`gui uac`）、快照、網路隔離、行為遙測、範本、基礎映像檔、設定與診斷匯出。所有命令皆支援結構化 `--json` 輸出、標準結束代碼與 Windows UAC 權限對齊，也可以直接在桌面應用程式的 **設定 → 整合** 一鍵安裝內建 AI Agent 技能：
 
 ```powershell
 # 檢視服務狀態與執行中的沙盒

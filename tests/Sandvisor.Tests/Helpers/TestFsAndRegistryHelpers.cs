@@ -8,8 +8,18 @@ using Xunit;
 
 namespace Sandvisor.Tests.Helpers;
 
-internal static class TestFsHelpers
+internal static partial class TestFsHelpers
 {
+    public static void CreateNtfsHardLink(string linkPath, string existingTargetPath)
+    {
+        int result = CreateHardLinkW(linkPath, existingTargetPath, nint.Zero);
+        if (result == 0)
+        {
+            int error = Marshal.GetLastPInvokeError();
+            Assert.Fail($"CreateHardLinkW('{linkPath}' -> '{existingTargetPath}') failed with Win32 error {error}.");
+        }
+    }
+
     public static void CreateNtfsJunction(string junctionPath, string targetDirectory)
     {
         using Process process = Process.Start(new ProcessStartInfo
@@ -103,6 +113,13 @@ internal static class TestFsHelpers
         throw new InvalidOperationException(
             $"Could not locate Sandvisor.slnx walking upward from '{AppContext.BaseDirectory}'.");
     }
+
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial int CreateHardLinkW(
+        string lpFileName,
+        string lpExistingFileName,
+        nint lpSecurityAttributes);
 }
 
 internal sealed class DirectoryVolumeMount(string volumeRootPath) : IOfflineVolumeMount

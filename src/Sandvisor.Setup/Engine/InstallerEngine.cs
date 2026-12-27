@@ -99,12 +99,10 @@ internal sealed partial class InstallerEngine
     public const string EmbeddedPayloadResourceName = "Sandvisor.Setup.payload.zip";
     public const string InstalledSetupFileName = "Sandvisor-Setup.exe";
     public const string CliExecutableFileName = "sandvisor.exe";
-    public const string LegacyCliAliasFileName = "sandvisor-cli.exe";
 
+    private const string LegacyCliFileName = "sandvisor-cli.exe";
     private const string CliProcessName = "sandvisor";
     private const string LegacyCliProcessName = "sandvisor-cli";
-    private const int DefaultHardLinkLockRetryAttempts = 4;
-    private const int DefaultHardLinkLockRetryDelayMs = 150;
 
     private const string ManifestFileName = "manifest.sha256";
     private const string UninstallRegistryPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Sandvisor";
@@ -136,13 +134,16 @@ internal sealed partial class InstallerEngine
 
     private static readonly TimeSpan s_serviceStopTimeout = TimeSpan.FromSeconds(45);
 
-    // Legacy v1.5.0 and earlier deployed Sandvisor.ShellExt.{dll,msix} directly in the install root,
-    // placing Sandvisor.App.exe inside the sparse package's ExternalLocation. Moving them into the
-    // rollback backup during upgrade ensures clean removal on success and atomic restoration on rollback.
+    // Obsolete install-root files from older releases:
+    // - <= v1.5.0 deployed Sandvisor.ShellExt.{dll,msix} directly in the install root.
+    // - <= v1.7.x deployed the legacy sandvisor-cli.exe compatibility alias alongside sandvisor.exe.
+    // Moving them into the rollback backup during upgrade ensures clean removal on success and
+    // atomic restoration on rollback.
     private static readonly string[] s_obsoleteRootRelativePaths =
     [
         ModernContextMenuRegistrar.ShellExtDllFileName,
         ModernContextMenuRegistrar.MsixFileName,
+        LegacyCliFileName,
     ];
 
     private static string ResolveCurrentVersion()

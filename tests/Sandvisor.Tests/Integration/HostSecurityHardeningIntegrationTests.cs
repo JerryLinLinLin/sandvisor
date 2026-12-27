@@ -4,7 +4,6 @@ using System.IO.Compression;
 using System.IO.Pipes;
 using System.Net;
 using System.Net.Sockets;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
@@ -28,7 +27,7 @@ using Xunit;
 
 namespace Sandvisor.Tests.Integration;
 
-public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDisposable
+public sealed class HostSecurityHardeningIntegrationTests : IAsyncDisposable
 {
     private const ulong TestVhdxVirtualSizeBytes = 16UL * 1024 * 1024;
     private const uint TestVhdxBlockSizeBytes = 1 * 1024 * 1024;
@@ -62,9 +61,9 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
         await File.WriteAllBytesAsync(unsignedTempExe, "MZ_UNSIGNED_STUB_BINARY"u8.ToArray(), ct);
         Assert.Null(AuthenticodeVerifier.TryGetSignerThumbprint(unsignedTempExe));
 
-        var allowedClients = new HashSet<string>(
-            ["Sandvisor.App.exe", "sandvisor.exe", "sandvisor-cli.exe", "Sandvisor-Setup.exe"],
-            StringComparer.OrdinalIgnoreCase);
+        IReadOnlySet<string> allowedClients = NamedPipeIpcServer.DefaultAllowedClientExecutables;
+        Assert.Contains("sandvisor.exe", allowedClients);
+        Assert.DoesNotContain("sandvisor-cli.exe", allowedClients);
 
         const string FakeInstallServicePath = @"C:\Program Files\Sandvisor\Sandvisor.Service.exe";
 
@@ -90,13 +89,13 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
         Assert.True(verifiedAllowed);
         Assert.Equal("Verified", verifiedReason);
 
-        // 3b. Real NTFS hard link (sandvisor-cli.exe -> sandvisor.exe) over a real signed PE verifies identically.
+        // 3b. Canonical sandvisor.exe verifies while a signed same-directory sandvisor-cli.exe hardlink is rejected.
         string signedInstallDir = Path.Combine(_tempRoot, "signed-cli-hardlink");
         Directory.CreateDirectory(signedInstallDir);
         string signedCanonicalCli = Path.Combine(signedInstallDir, "sandvisor.exe");
         string signedLegacyAliasCli = Path.Combine(signedInstallDir, "sandvisor-cli.exe");
         File.Copy(signedSystemBinary, signedCanonicalCli, overwrite: true);
-        Assert.NotEqual(0, CreateHardLinkW(signedLegacyAliasCli, signedCanonicalCli, nint.Zero));
+        TestFsHelpers.CreateNtfsHardLink(signedLegacyAliasCli, signedCanonicalCli);
 
         string simulatedSignedService = Path.Combine(signedInstallDir, "Sandvisor.Service.exe");
         (bool canonicalCliAllowed, string canonicalCliReason) = AuthenticodeVerifier.EvaluateClientAccess(
@@ -112,8 +111,8 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
             serviceImagePath: simulatedSignedService,
             serviceSignerThumbprint: realThumbprint,
             allowedClientFileNames: allowedClients);
-        Assert.True(legacyAliasAllowed, legacyAliasReason);
-        Assert.Equal("Verified", legacyAliasReason);
+        Assert.False(legacyAliasAllowed);
+        Assert.Equal("ExecutableNotAllowed", legacyAliasReason);
 
         // 4. Foreign directory (real signed binary in a different directory than service) -> InstallDirectoryMismatch!
         (bool foreignDirAllowed, string foreignDirReason) = AuthenticodeVerifier.EvaluateClientAccess(
@@ -622,10 +621,10 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
         Assert.False(cmdGrantDenied.Success);
         Assert.Equal(IpcErrorCodes.UnauthorizedClient, cmdGrantDenied.ErrorCode);
 
-        // Verify both canonical sandvisor.exe and legacy hardlink sandvisor-cli.exe are authorized
-        // PID-bound lease targets (and cross-session CLI PIDs are rejected).
+        // Verify canonical sandvisor.exe is an authorized PID-bound lease target,
+        // while legacy sandvisor-cli.exe and cross-session CLI PIDs are rejected.
         const int CanonicalCliSameSessionPid = 42087;
-        const int CliSameSessionPid = 42088;
+        const int LegacyCliSameSessionPid = 42088;
         const int CliCrossSessionPid = 42089;
         inspectedProcesses[CanonicalCliSameSessionPid] = new CallerIdentityInfo(
             ProcessId: CanonicalCliSameSessionPid,
@@ -634,8 +633,8 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
             SessionId: 1,
             ProcessCreationTimeUtcTicks: UserACreationTicks + 45,
             ProcessImagePath: @"C:\Program Files\Sandvisor\sandvisor.exe");
-        inspectedProcesses[CliSameSessionPid] = new CallerIdentityInfo(
-            ProcessId: CliSameSessionPid,
+        inspectedProcesses[LegacyCliSameSessionPid] = new CallerIdentityInfo(
+            ProcessId: LegacyCliSameSessionPid,
             Sid: UserASid,
             IsElevatedAdmin: false,
             SessionId: 1,
@@ -656,18 +655,38 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
         Assert.False(cliCrossSessionDenied.Success);
         Assert.Equal(IpcErrorCodes.AccessDenied, cliCrossSessionDenied.ErrorCode);
 
-        foreach (int targetCliPid in new[] { CanonicalCliSameSessionPid, CliSameSessionPid })
-        {
-            IpcResponse cliGrantResp = await harness.Orchestrator.HandleRequestAsync(
-                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GrantAdminSession, TargetProcessId: targetCliPid),
-                adminCaller,
-                ct);
-            Assert.True(cliGrantResp.Success, cliGrantResp.ErrorMessage);
-            Assert.True(cliGrantResp.HasAdminAccess);
-            Assert.True(leaseManager.HasActiveAdminLease(inspectedProcesses[targetCliPid], touchLease: false));
-            Assert.True(leaseManager.RevokeLease(inspectedProcesses[targetCliPid]));
-            Assert.False(leaseManager.HasActiveAdminLease(inspectedProcesses[targetCliPid], touchLease: false));
-        }
+        IpcResponse legacyCliGrantDenied = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GrantAdminSession, TargetProcessId: LegacyCliSameSessionPid),
+            adminCaller,
+            ct);
+        Assert.False(legacyCliGrantDenied.Success);
+        Assert.Equal(IpcErrorCodes.UnauthorizedClient, legacyCliGrantDenied.ErrorCode);
+        Assert.False(leaseManager.HasActiveAdminLease(inspectedProcesses[LegacyCliSameSessionPid], touchLease: false));
+
+        IpcResponse cliGrantResp = await harness.Orchestrator.HandleRequestAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GrantAdminSession, TargetProcessId: CanonicalCliSameSessionPid),
+            adminCaller,
+            ct);
+        Assert.True(cliGrantResp.Success, cliGrantResp.ErrorMessage);
+        Assert.True(cliGrantResp.HasAdminAccess);
+        Assert.True(leaseManager.HasActiveAdminLease(inspectedProcesses[CanonicalCliSameSessionPid], touchLease: false));
+        Assert.True(leaseManager.RevokeLease(inspectedProcesses[CanonicalCliSameSessionPid]));
+        Assert.False(leaseManager.HasActiveAdminLease(inspectedProcesses[CanonicalCliSameSessionPid], touchLease: false));
+
+        // Signed-service lease allowlist also authorizes sandvisor.exe and rejects sandvisor-cli.exe.
+        const string FakeSignedThumbprint = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+        var signedLeaseManager = new AdminSessionLeaseManager(
+            processInspector: (int pid, out CallerIdentityInfo? info) => inspectedProcesses.TryGetValue(pid, out info),
+            utcNowProvider: () => syntheticClock,
+            serviceImagePath: @"C:\Program Files\Sandvisor\Sandvisor.Service.exe",
+            serviceSignerThumbprint: FakeSignedThumbprint,
+            useExplicitSignerThumbprint: true,
+            signerThumbprintResolver: static _ => FakeSignedThumbprint);
+        AdminLeaseGrantResult signedCanonicalGrant = signedLeaseManager.GrantLease(adminCaller, CanonicalCliSameSessionPid);
+        Assert.True(signedCanonicalGrant.Success, signedCanonicalGrant.ErrorMessage);
+        AdminLeaseGrantResult signedLegacyDenied = signedLeaseManager.GrantLease(adminCaller, LegacyCliSameSessionPid);
+        Assert.False(signedLegacyDenied.Success);
+        Assert.Equal(IpcErrorCodes.UnauthorizedClient, signedLegacyDenied.ErrorCode);
 
         IpcResponse grantResp = await harness.Orchestrator.HandleRequestAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GrantAdminSession, TargetProcessId: UserAPid),
@@ -2877,13 +2896,6 @@ public sealed partial class HostSecurityHardeningIntegrationTests : IAsyncDispos
         public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
             await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
     }
-
-    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static partial int CreateHardLinkW(
-        string lpFileName,
-        string lpExistingFileName,
-        nint lpSecurityAttributes);
 
     [Fact]
     public async Task AuthenticodeVerifierAndPeStripperVerifyNativeHashStripRealWindowsSignedPeAndHandleVpnSignedAndUnsignedPaths()
