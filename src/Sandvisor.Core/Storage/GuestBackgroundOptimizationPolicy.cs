@@ -544,7 +544,11 @@ public static class GuestBackgroundOptimizationPolicy
             lines.Add(string.Create(
                 CultureInfo.InvariantCulture,
                 $"reg.exe add \"HKLM\\{CiPolicySubKey}\" /v {SmartAppControlValueName} /t REG_DWORD /d {SmartAppControlOffValue} /f >nul 2>&1"));
-            lines.Add("CiTool.exe -r >nul 2>&1");
+
+            // CiTool.exe blocks on an interactive "Press Enter to Continue" prompt unless --json
+            // is passed, which hangs unattended specialize/SetupComplete.cmd; also redirect <nul
+            // as defense-in-depth against any fallback stdin read.
+            lines.Add("CiTool.exe --refresh --json <nul >nul 2>&1");
         }
     }
 
