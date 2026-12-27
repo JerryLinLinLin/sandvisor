@@ -45,10 +45,17 @@ internal sealed partial class SandboxRuntimeCoordinator
             .ConfigureAwait(false);
         {
             if (TryGetRunningSession(sandboxId, out ActiveSandboxSession? runningSession)
-                && runningSession is not null
-                && !IsAuthorizedForSession(caller, runningSession))
+                && runningSession is not null)
             {
-                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+                if (!IsAuthorizedForSession(caller, runningSession))
+                {
+                    return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+                }
+
+                if (runningSession.State == SandboxInstanceState.Restarting)
+                {
+                    return ServiceRequestHelpers.SandboxRestartingResponse(requestId, runningSession.Name);
+                }
             }
 
             SandvisorStateDocument currentState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
@@ -206,6 +213,11 @@ internal sealed partial class SandboxRuntimeCoordinator
         CancellationToken cancellationToken)
     {
         HostEnvironmentService.EnforceCallerAuthorizedForSession(caller, runningSession, IsEffectiveAdmin(caller));
+
+        if (runningSession.State == SandboxInstanceState.Restarting)
+        {
+            return ServiceRequestHelpers.SandboxRestartingResponse(requestId, runningSession.Name);
+        }
 
         string nextTransientName = ResourceNameValidator.TryNormalize(incomingProfile.Name, out string normalizedTransientName)
             ? normalizedTransientName
@@ -619,8 +631,8 @@ internal sealed partial class SandboxRuntimeCoordinator
             LifecycleMode: session.LifecycleMode,
             ActiveVhdxPath: string.Empty,
             SavedStateFilePath: null,
-            Resources: incomingProfile?.Resources ?? new ResourceQuotaSettings(),
-            Gpu: incomingProfile?.Gpu ?? new GpuSettings(session.HasGpuPv ? GpuMode.Default : GpuMode.Disabled),
+            Resources: incomingProfile?.Resources ?? session.EffectiveResources,
+            Gpu: incomingProfile?.Gpu ?? session.EffectiveGpu,
             Network: session.EffectiveNetwork,
             Redirection: session.EffectiveRedirection,
             SharedFolders: activeSharedFolders,
@@ -837,6 +849,15 @@ internal sealed partial class SandboxRuntimeCoordinator
         {
             if (!session.HasPlan9Device)
             {
+                if (toAdd.Count > 0)
+                {
+                    TryCachePlan9AuthorizerTokenBestEffort(session, caller);
+                    for (int i = 0; i < toAdd.Count; i++)
+                    {
+                        session.SetPendingPlan9RuleAuthorizerSid(toAdd[i].Id, caller.Sid);
+                    }
+                }
+
                 restartRequiredFields.Add("SharedFolders");
             }
             else if (session.AgentHealth != GuestAgentHealth.Healthy)
@@ -879,7 +900,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                         session.ComputeSystemId,
                         share,
                         caller,
-                        cancellationToken).ConfigureAwait(false);
+                        cancellationToken,
+                        session.CachePlan9AuthorizerToken).ConfigureAwait(false);
                     try
                     {
                         await _guestControlClient.MountPlan9ShareAsync(
@@ -915,7 +937,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                         ReadOnly: rule.ReadOnly,
                         Share: lockedShare,
                         ConfiguredHostPath: rule.HostPath,
-                        MountedAtUtc: DateTimeOffset.UtcNow));
+                        MountedAtUtc: DateTimeOffset.UtcNow,
+                        AuthorizerSid: caller.Sid));
                     addedMountPoints ??= [];
                     addedMountPoints.Add(mountPoint);
                     LogLivePlan9MountAdded(_logger, session.SandboxId, lockedShare.AccessName, mountPoint, rule.ReadOnly);

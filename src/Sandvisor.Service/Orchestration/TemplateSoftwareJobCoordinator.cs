@@ -477,20 +477,27 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
                     ErrorCode: IpcErrorCodes.PreconditionFailed);
             }
 
-            // Check if maintenance VM is already running under AirGapped without restart confirmation.
+            // Check if maintenance VM is restarting or already running under AirGapped without restart confirmation.
             string maintSandboxId = SandboxRuntimeCoordinator.GetMaintenanceSandboxId(template.Id);
             if (_runtime.TryGetRunningSession(maintSandboxId, out ActiveSandboxSession? existingMaint)
-                && existingMaint is not null
-                && existingMaint.EffectiveNetwork.Mode == NetworkIsolationMode.AirGapped
-                && request.TemporaryAllowInternet
-                && !request.RestartMaintenanceForNetwork)
+                && existingMaint is not null)
             {
-                return new IpcResponse(
-                    requestId,
-                    Success: false,
-                    ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MaintenanceAirGappedRestartRequired"),
-                    ErrorCode: IpcErrorCodes.PreconditionFailed,
-                    RequiresRestart: true);
+                if (existingMaint.State == SandboxInstanceState.Restarting)
+                {
+                    return ServiceRequestHelpers.SandboxRestartingResponse(requestId, existingMaint.Name);
+                }
+
+                if (existingMaint.EffectiveNetwork.Mode == NetworkIsolationMode.AirGapped
+                    && request.TemporaryAllowInternet
+                    && !request.RestartMaintenanceForNetwork)
+                {
+                    return new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MaintenanceAirGappedRestartRequired"),
+                        ErrorCode: IpcErrorCodes.PreconditionFailed,
+                        RequiresRestart: true);
+                }
             }
 
             lock (_stateLock)
@@ -796,6 +803,11 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
                     Success: false,
                     ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotRunning", template.Name),
                     ErrorCode: IpcErrorCodes.PreconditionFailed);
+            }
+
+            if (runningSession.State == SandboxInstanceState.Restarting)
+            {
+                return ServiceRequestHelpers.SandboxRestartingResponse(requestId, runningSession.Name);
             }
 
             SoftwareTemplateRecord updated = await ScanAndPersistTemplateInventoryBestEffortAsync(

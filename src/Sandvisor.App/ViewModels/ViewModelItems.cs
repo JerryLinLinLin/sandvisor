@@ -318,7 +318,8 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
         string borderAccentHex,
         bool isOutdated = false,
         GuestAgentHealth agentHealth = GuestAgentHealth.Healthy,
-        bool hasActiveReadWriteShare = false)
+        bool hasActiveReadWriteShare = false,
+        bool isRestarting = false)
     {
         SandboxId = sandboxId;
         Name = name;
@@ -331,6 +332,7 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
         IsOutdated = isOutdated;
         AgentHealth = agentHealth;
         HasActiveReadWriteShare = hasActiveReadWriteShare;
+        IsRestarting = isRestarting;
     }
 
     public string SandboxId { get; }
@@ -368,6 +370,8 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsNotBusy))]
     [NotifyPropertyChangedFor(nameof(IsDimmed))]
     [NotifyPropertyChangedFor(nameof(IsPulsing))]
+    [NotifyPropertyChangedFor(nameof(ShowRestartSpinIcon))]
+    [NotifyPropertyChangedFor(nameof(ShowStatusDot))]
     [NotifyPropertyChangedFor(nameof(ShowAgentOfflineIcon))]
     [NotifyPropertyChangedFor(nameof(IsDotOn))]
     [NotifyPropertyChangedFor(nameof(IsDotOff))]
@@ -382,7 +386,24 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
     public partial SandboxBusyAction BusyAction { get; set; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowRestartSpinIcon))]
+    [NotifyPropertyChangedFor(nameof(ShowStatusDot))]
+    [NotifyPropertyChangedFor(nameof(IsAgentUnresponsive))]
+    [NotifyPropertyChangedFor(nameof(ShowAgentOfflineIcon))]
+    [NotifyPropertyChangedFor(nameof(IsDotOn))]
+    [NotifyPropertyChangedFor(nameof(IsDotOff))]
+    [NotifyPropertyChangedFor(nameof(IsDotWarn))]
+    [NotifyPropertyChangedFor(nameof(CanOpenFile))]
+    [NotifyPropertyChangedFor(nameof(CanLaunch))]
+    [NotifyPropertyChangedFor(nameof(OpenFileTooltip))]
+    [NotifyPropertyChangedFor(nameof(PlayTooltip))]
+    [NotifyPropertyChangedFor(nameof(StopTooltip))]
+    public partial bool IsRestarting { get; set; }
+
+    [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsNotOutdated))]
+    [NotifyPropertyChangedFor(nameof(ShowRestartSpinIcon))]
+    [NotifyPropertyChangedFor(nameof(ShowStatusDot))]
     [NotifyPropertyChangedFor(nameof(IsAgentUnresponsive))]
     [NotifyPropertyChangedFor(nameof(ShowAgentOfflineIcon))]
     [NotifyPropertyChangedFor(nameof(ShowReadWriteShareIcon))]
@@ -419,7 +440,11 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
 
     public bool IsNotOutdated => !IsOutdated;
 
-    public bool IsAgentUnresponsive => IsRunning && !IsOutdated && AgentHealth != GuestAgentHealth.Healthy;
+    public bool ShowRestartSpinIcon => !IsBusy && !IsOutdated && IsRestarting;
+
+    public bool ShowStatusDot => !ShowRestartSpinIcon;
+
+    public bool IsAgentUnresponsive => IsRunning && !IsOutdated && !IsRestarting && AgentHealth != GuestAgentHealth.Healthy;
 
     public bool ShowAgentOfflineIcon => !IsBusy && IsAgentUnresponsive;
 
@@ -433,11 +458,11 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
 
     public bool IsPulsing => IsBusy;
 
-    public bool IsDotOn => !IsBusy && !IsOutdated && IsRunning && !IsAgentUnresponsive;
+    public bool IsDotOn => !IsBusy && !IsOutdated && !IsRestarting && IsRunning && !IsAgentUnresponsive;
 
-    public bool IsDotOff => !IsBusy && !IsOutdated && !IsRunning;
+    public bool IsDotOff => !IsBusy && !IsOutdated && !IsRestarting && !IsRunning;
 
-    public bool IsDotWarn => !IsBusy && (IsOutdated || IsAgentUnresponsive);
+    public bool IsDotWarn => !IsBusy && !IsRestarting && (IsOutdated || IsAgentUnresponsive);
 
     public bool IsDotBlue => IsBusy;
 
@@ -448,15 +473,17 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(PlayTooltip))]
     public partial bool IsHostEnvironmentBlocked { get; set; }
 
-    public bool CanOpenFile => IsNotBusy && !IsOutdated && !IsAgentUnresponsive && !IsHostEnvironmentBlocked;
+    public bool CanOpenFile => IsNotBusy && !IsOutdated && !IsRestarting && !IsAgentUnresponsive && !IsHostEnvironmentBlocked;
 
-    public bool CanLaunch => IsNotBusy && !IsOutdated && !IsHostEnvironmentBlocked;
+    public bool CanLaunch => IsNotBusy && !IsOutdated && !IsRestarting && !IsHostEnvironmentBlocked;
 
     public bool ShowStopButton => IsRunning && !IsBusy && !IsOutdated;
 
     public bool ShowPlayButton => (!IsRunning || IsOutdated) && !IsBusy;
 
     public bool ShowQuietMeta => !IsBusy && !IsDragOver;
+
+    public string RestartingTooltip => Loc.Instance.SandboxesStatusRestarting;
 
     public string OutdatedRowTooltip => Loc.Instance.HomeOutdatedRowTooltip;
 
@@ -466,15 +493,19 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
         ? Loc.Instance.HomeEnvBlockedTooltip
         : IsOutdated
             ? Loc.Instance.SandboxesOutdatedActionBlockedTooltip
-            : IsAgentUnresponsive
-                ? Loc.Instance.AgentUnavailableControlTooltip
-                : Loc.Instance.HomeOpenFileInSandboxTooltip;
+            : IsRestarting
+                ? Loc.Instance.SandboxesStatusRestarting
+                : IsAgentUnresponsive
+                    ? Loc.Instance.AgentUnavailableControlTooltip
+                    : Loc.Instance.HomeOpenFileInSandboxTooltip;
 
     public string PlayTooltip => IsHostEnvironmentBlocked
         ? Loc.Instance.HomeEnvBlockedTooltip
         : IsOutdated
             ? Loc.Instance.SandboxesOutdatedActionBlockedTooltip
-            : Loc.Instance.SandboxesLaunch;
+            : IsRestarting
+                ? Loc.Instance.SandboxesStatusRestarting
+                : Loc.Instance.SandboxesLaunch;
 
     public string StopTooltip => IsAgentUnresponsive
         ? Loc.Instance.AgentForceStopTooltip
@@ -508,7 +539,8 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
         string borderAccentHex,
         bool isOutdated = false,
         GuestAgentHealth agentHealth = GuestAgentHealth.Healthy,
-        bool hasActiveReadWriteShare = false)
+        bool hasActiveReadWriteShare = false,
+        bool isRestarting = false)
     {
         Name = name;
         LifecycleMode = lifecycleMode;
@@ -520,6 +552,7 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
         IsOutdated = isOutdated;
         AgentHealth = agentHealth;
         HasActiveReadWriteShare = hasActiveReadWriteShare;
+        IsRestarting = isRestarting;
     }
 
     public IconKind NetworkIcon => NetworkMode switch
@@ -554,6 +587,7 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
         OnPropertyChanged(nameof(WindowCountText));
         OnPropertyChanged(nameof(DiskSizeText));
         OnPropertyChanged(nameof(BusyStatusText));
+        OnPropertyChanged(nameof(RestartingTooltip));
         OnPropertyChanged(nameof(OutdatedRowTooltip));
         OnPropertyChanged(nameof(AgentUnresponsiveRowTooltip));
         OnPropertyChanged(nameof(OpenFileTooltip));
@@ -603,7 +637,8 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
         GuestAgentHealth agentHealth = GuestAgentHealth.Healthy,
         bool hasGpuPv = false,
         bool hasPendingHardwareRestart = false,
-        bool hasActiveReadWriteShare = false)
+        bool hasActiveReadWriteShare = false,
+        bool isRestarting = false)
     {
         Profile = profile;
         IsRunning = isRunning;
@@ -615,6 +650,7 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
         HasGpuPv = hasGpuPv;
         HasPendingHardwareRestart = hasPendingHardwareRestart;
         HasActiveReadWriteShare = hasActiveReadWriteShare;
+        IsRestarting = isRestarting;
     }
 
     public bool IsTemporaryEphemeral { get; }
@@ -669,6 +705,8 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsNotBusy))]
     [NotifyPropertyChangedFor(nameof(IsDimmed))]
     [NotifyPropertyChangedFor(nameof(IsPulsing))]
+    [NotifyPropertyChangedFor(nameof(ShowRestartSpinIcon))]
+    [NotifyPropertyChangedFor(nameof(ShowStatusDot))]
     [NotifyPropertyChangedFor(nameof(ShowAgentOfflineIcon))]
     [NotifyPropertyChangedFor(nameof(IsDotOn))]
     [NotifyPropertyChangedFor(nameof(IsDotOff))]
@@ -682,7 +720,23 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
     public partial SandboxBusyAction BusyAction { get; set; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowRestartSpinIcon))]
+    [NotifyPropertyChangedFor(nameof(ShowStatusDot))]
+    [NotifyPropertyChangedFor(nameof(IsAgentUnresponsive))]
+    [NotifyPropertyChangedFor(nameof(ShowAgentOfflineIcon))]
+    [NotifyPropertyChangedFor(nameof(IsDotOn))]
+    [NotifyPropertyChangedFor(nameof(IsDotOff))]
+    [NotifyPropertyChangedFor(nameof(IsDotWarn))]
+    [NotifyPropertyChangedFor(nameof(StatusText))]
+    [NotifyPropertyChangedFor(nameof(DotTooltip))]
+    [NotifyPropertyChangedFor(nameof(ListItemTooltip))]
+    [NotifyPropertyChangedFor(nameof(SubtitleText))]
+    public partial bool IsRestarting { get; set; }
+
+    [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsNotOutdated))]
+    [NotifyPropertyChangedFor(nameof(ShowRestartSpinIcon))]
+    [NotifyPropertyChangedFor(nameof(ShowStatusDot))]
     [NotifyPropertyChangedFor(nameof(IsAgentUnresponsive))]
     [NotifyPropertyChangedFor(nameof(ShowAgentOfflineIcon))]
     [NotifyPropertyChangedFor(nameof(ShowReadWriteShareIcon))]
@@ -736,7 +790,11 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
 
     public bool IsNotOutdated => !IsOutdated;
 
-    public bool IsAgentUnresponsive => IsRunning && !IsOutdated && AgentHealth != GuestAgentHealth.Healthy;
+    public bool ShowRestartSpinIcon => !IsBusy && !IsOutdated && IsRestarting;
+
+    public bool ShowStatusDot => !ShowRestartSpinIcon;
+
+    public bool IsAgentUnresponsive => IsRunning && !IsOutdated && !IsRestarting && AgentHealth != GuestAgentHealth.Healthy;
 
     public bool ShowAgentOfflineIcon => !IsBusy && IsAgentUnresponsive;
 
@@ -750,11 +808,11 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
 
     public bool IsPulsing => IsBusy;
 
-    public bool IsDotOn => !IsBusy && !IsOutdated && IsRunning && !IsAgentUnresponsive;
+    public bool IsDotOn => !IsBusy && !IsOutdated && !IsRestarting && IsRunning && !IsAgentUnresponsive;
 
-    public bool IsDotOff => !IsBusy && !IsOutdated && !IsRunning;
+    public bool IsDotOff => !IsBusy && !IsOutdated && !IsRestarting && !IsRunning;
 
-    public bool IsDotWarn => !IsBusy && (IsOutdated || IsAgentUnresponsive);
+    public bool IsDotWarn => !IsBusy && !IsRestarting && (IsOutdated || IsAgentUnresponsive);
 
     public bool IsDotBlue => IsBusy;
 
@@ -798,19 +856,23 @@ public sealed partial class SandboxListItemViewModel : ObservableObject
         ? BusyStatusText
         : IsOutdated
             ? Loc.Instance.SandboxesStatusOutdated
-            : IsAgentUnresponsive
-                ? Loc.Instance.AgentUnresponsiveStatusLabel
-                : IsRunning
-                    ? Loc.Instance.SandboxesStatusRunning
-                    : HasSavedState
-                        ? Loc.Instance.SandboxesStatusHibernated
-                        : Loc.Instance.SandboxesStatusSaved;
+            : IsRestarting
+                ? Loc.Instance.SandboxesStatusRestarting
+                : IsAgentUnresponsive
+                    ? Loc.Instance.AgentUnresponsiveStatusLabel
+                    : IsRunning
+                        ? Loc.Instance.SandboxesStatusRunning
+                        : HasSavedState
+                            ? Loc.Instance.SandboxesStatusHibernated
+                            : Loc.Instance.SandboxesStatusSaved;
 
     public string DotTooltip => IsOutdated && !IsBusy
         ? Loc.Instance.SandboxesOutdatedIconTooltip
-        : IsAgentUnresponsive && !IsBusy
-            ? Loc.Instance.AgentUnresponsiveRowTooltip
-            : StatusText;
+        : IsRestarting && !IsBusy
+            ? Loc.Instance.SandboxesStatusRestarting
+            : IsAgentUnresponsive && !IsBusy
+                ? Loc.Instance.AgentUnresponsiveRowTooltip
+                : StatusText;
 
     public string ListItemTooltip => IsOutdated && !IsBusy
         ? $"{Name} — {Loc.Instance.SandboxesOutdatedIconTooltip}"

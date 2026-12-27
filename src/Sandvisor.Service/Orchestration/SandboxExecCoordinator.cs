@@ -163,11 +163,13 @@ internal sealed partial class SandboxExecCoordinator
 
         if (!session.TryAcquireExecScope(cancellationToken, out SessionExecScope? execScope) || execScope is null)
         {
+            bool isRestarting = session.State == SandboxInstanceState.Restarting
+                || session.ExecCancelReason == SandboxExecCancelReason.GuestRebooting;
             await SendHandshakeFailureAsync(
                 clientPipe,
                 requestId,
-                IpcErrorCodes.PreconditionFailed,
-                SandvisorLocalizer.Format("ServiceErr.SandboxNotRunning", session.Name),
+                isRestarting ? IpcErrorCodes.SandboxRestarting : IpcErrorCodes.PreconditionFailed,
+                SandvisorLocalizer.Format(isRestarting ? "ServiceErr.SandboxRestarting" : "ServiceErr.SandboxNotRunning", session.Name),
                 cancellationToken).ConfigureAwait(false);
             return;
         }
@@ -377,10 +379,68 @@ internal sealed partial class SandboxExecCoordinator
                     {
                     }
                 }
+                else if (!terminalFrameSent
+                    && execScope.Token.IsCancellationRequested
+                    && !cancellationToken.IsCancellationRequested
+                    && !clientDisconnectCts.IsCancellationRequested
+                    && (session.ExecCancelReason == SandboxExecCancelReason.GuestRebooting
+                        || session.State == SandboxInstanceState.Restarting))
+                {
+                    try
+                    {
+                        using var writeTimeoutCts = new CancellationTokenSource(s_clientErrorWriteTimeout);
+                        await SendFrameSerializedAsync(
+                            clientPipe,
+                            clientWriteLock,
+                            new ExecStreamFrame(
+                                Type: ExecStreamFrameTypes.Error,
+                                ExecutionId: executionId,
+                                ErrorCode: IpcErrorCodes.SandboxRestarting,
+                                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxRestarting", session.Name)),
+                            writeTimeoutCts.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException)
+                    {
+                    }
+                }
             }
             catch (OperationCanceledException) when (execScope.Token.IsCancellationRequested)
             {
                 await TrySendGuestCancelBestEffortAsync(guestStream).ConfigureAwait(false);
+                if (!cancellationToken.IsCancellationRequested
+                    && (session.ExecCancelReason == SandboxExecCancelReason.GuestRebooting
+                        || session.State == SandboxInstanceState.Restarting))
+                {
+                    try
+                    {
+                        using var writeTimeoutCts = new CancellationTokenSource(s_clientErrorWriteTimeout);
+                        string restartMessage = SandvisorLocalizer.Format("ServiceErr.SandboxRestarting", session.Name);
+                        if (handshakeSent)
+                        {
+                            await IpcFraming.SendAsync(
+                                clientPipe,
+                                new ExecStreamFrame(
+                                    Type: ExecStreamFrameTypes.Error,
+                                    ExecutionId: executionId,
+                                    ErrorCode: IpcErrorCodes.SandboxRestarting,
+                                    ErrorMessage: restartMessage),
+                                SandvisorIpcJsonContext.Default.ExecStreamFrame,
+                                writeTimeoutCts.Token).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            await SendHandshakeFailureAsync(
+                                clientPipe,
+                                requestId,
+                                IpcErrorCodes.SandboxRestarting,
+                                restartMessage,
+                                writeTimeoutCts.Token).ConfigureAwait(false);
+                        }
+                    }
+                    catch (Exception writeEx) when (writeEx is IOException or ObjectDisposedException or OperationCanceledException)
+                    {
+                    }
+                }
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
@@ -460,6 +520,12 @@ internal sealed partial class SandboxExecCoordinator
 
         if (!session.TryAcquireExecScope(cancellationToken, out SessionExecScope? execScope) || execScope is null)
         {
+            if (session.State == SandboxInstanceState.Restarting
+                || session.ExecCancelReason == SandboxExecCancelReason.GuestRebooting)
+            {
+                return ServiceRequestHelpers.SandboxRestartingResponse(requestId, session.Name);
+            }
+
             return new IpcResponse(
                 requestId,
                 Success: false,
@@ -481,11 +547,29 @@ internal sealed partial class SandboxExecCoordinator
                 rpcTimeout = TimeSpan.FromSeconds((long)effectiveWaitSeconds + 30L);
             }
 
-            GuestControlResponse guestResp = await _guestControlClient.ExecJobControlAsync(
-                session.RuntimeVmId,
-                effectiveJobReq,
-                rpcTimeout,
-                execScope.Token).ConfigureAwait(false);
+            GuestControlResponse guestResp;
+            try
+            {
+                guestResp = await _guestControlClient.ExecJobControlAsync(
+                    session.RuntimeVmId,
+                    effectiveJobReq,
+                    rpcTimeout,
+                    execScope.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (execScope.Token.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                if (session.ExecCancelReason == SandboxExecCancelReason.GuestRebooting
+                    || session.State == SandboxInstanceState.Restarting)
+                {
+                    return ServiceRequestHelpers.SandboxRestartingResponse(requestId, session.Name);
+                }
+
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotRunning", session.Name),
+                    ErrorCode: IpcErrorCodes.PreconditionFailed);
+            }
 
             if (guestResp.ActiveExecCount.HasValue)
             {

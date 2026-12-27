@@ -62,6 +62,8 @@ public sealed partial class GuestControlServer
                 ? !IsWindowsSetupInProgress() && GuestRdpBridge.IsPortListening(_rdpTargetPort)
                 : null);
 
+        bool osShutdownPending = Volatile.Read(ref _osShutdownPending) != 0;
+
         return new GuestControlResponse(
             RequestId: requestId,
             Success: true,
@@ -81,7 +83,8 @@ public sealed partial class GuestControlServer
             RdpListenerReady: rdpListenerReady,
             InteractiveSessionDisconnected: interactiveSessionDisconnected,
             SupportsTelemetryStream: true,
-            SupportsApiHooking: true);
+            SupportsApiHooking: true,
+            OsShutdownPending: osShutdownPending ? true : null);
     }
 
     private static bool IsWindowsSetupInProgress()
@@ -524,13 +527,142 @@ public sealed partial class GuestControlServer
     private GuestControlResponse HandleGetActiveProcesses(string requestId)
     {
         (int activeCount, bool exited) = _processLifecycle.ReadProcessState();
+        bool osShutdownPending = Volatile.Read(ref _osShutdownPending) != 0;
+        if (osShutdownPending)
+        {
+            _ = _osShutdownPollObservedTcs.TrySetResult(true);
+        }
+
         return new GuestControlResponse(
             RequestId: requestId,
             Success: true,
             ActiveProcessCount: activeCount,
             ProcessTreeExited: exited,
             AgentInstanceId: _agentInstanceId,
-            ActiveExecCount: _commandExecutor.ActiveExecCount);
+            ActiveExecCount: _commandExecutor.ActiveExecCount,
+            OsShutdownPending: osShutdownPending ? true : null);
+    }
+
+    internal void MarkOsShutdownPendingFromRailHint()
+    {
+        Volatile.Write(ref _osShutdownPending, 1);
+        _processLifecycle.MarkOsShutdownPending();
+
+        if (Volatile.Read(ref _hostRequestedShutdown) == 0
+            && Volatile.Read(ref _activeTelemetryStreamCount) > 0)
+        {
+            _telemetryCollector.RequestOsShutdownDyingGasp();
+        }
+    }
+
+    public async Task NotifyOsShutdownAndDrainAsync(CancellationToken cancellationToken = default)
+    {
+        Volatile.Write(ref _osShutdownPending, 1);
+        _processLifecycle.MarkOsShutdownPending();
+
+        // When the host already initiated graceful Stop via ShutdownGuest, Plan 9 shares were already
+        // flushed/unmounted and the host already expects shutdown; return immediately to preserve stop speed.
+        if (Volatile.Read(ref _hostRequestedShutdown) != 0)
+        {
+            return;
+        }
+
+        int activeTelemetryStreams = Volatile.Read(ref _activeTelemetryStreamCount);
+        if (_logger is not null)
+        {
+            GuestControlServerLog.GuestOsShutdownDetected(_logger, activeTelemetryStreams);
+        }
+
+        if (activeTelemetryStreams > 0)
+        {
+            _telemetryCollector.RequestOsShutdownDyingGasp();
+            TimeSpan streamDrainTimeout = OsShutdownDrainStreamTimeoutOverride ?? TimeSpan.FromMilliseconds(1500);
+            await WaitForAnyShutdownDeliveryAsync(
+                _osShutdownStreamAckTcs.Task,
+                _osShutdownPollObservedTcs.Task,
+                streamDrainTimeout,
+                cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            TimeSpan pollDrainTimeout = OsShutdownDrainPollTimeoutOverride ?? TimeSpan.FromMilliseconds(2000);
+            await WaitForSingleShutdownDeliveryAsync(
+                _osShutdownPollObservedTcs.Task,
+                pollDrainTimeout,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        using var flushCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        flushCts.CancelAfter(TimeSpan.FromMilliseconds(500));
+        try
+        {
+            if (OsShutdownFlushActionOverride is not null)
+            {
+                await OsShutdownFlushActionOverride(flushCts.Token).ConfigureAwait(false);
+            }
+            else if (IsGuestServiceRuntime)
+            {
+                await _mountManager.FlushAllAsync(flushCts.Token).ConfigureAwait(false);
+                await Task.Run(FlushSystemVolumeAndRegistryBestEffort, flushCts.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Best-effort bounded flush during OS shutdown.
+        }
+        catch (Exception ex) when (ex is IOException or Win32Exception or UnauthorizedAccessException)
+        {
+            // Best-effort bounded flush during OS shutdown.
+        }
+    }
+
+    private static async Task WaitForAnyShutdownDeliveryAsync(
+        Task<bool> first,
+        Task<bool> second,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        if (first.IsCompleted || second.IsCompleted || timeout <= TimeSpan.Zero)
+        {
+            return;
+        }
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(timeout);
+        try
+        {
+            _ = await Task.WhenAny(first, second, Task.Delay(Timeout.Infinite, timeoutCts.Token))
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    private static async Task WaitForSingleShutdownDeliveryAsync(
+        Task<bool> signalTask,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        if (signalTask.IsCompleted || timeout <= TimeSpan.Zero)
+        {
+            return;
+        }
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(timeout);
+        try
+        {
+            _ = await signalTask.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
     }
 
     private static async Task WatchClientDisconnectAsync(
@@ -819,7 +951,9 @@ public sealed partial class GuestControlServer
         long sentEventSeq = Math.Max(0L, request.AfterSequence ?? 0L);
         long sentSignalSeq = 0L;
         long? sentProcessRev = request.AfterProcessRevision;
-        var inFlightSignalSeqs = new ConcurrentQueue<long>();
+        var inFlightBatches = new ConcurrentQueue<(long SignalSeq, bool IsOsShutdownDyingGasp)>();
+
+        _ = Interlocked.Increment(ref _activeTelemetryStreamCount);
 
         Task readerTask = Task.Run(async () =>
         {
@@ -838,11 +972,20 @@ public sealed partial class GuestControlServer
                     if (inbound.Kind == TelemetryStreamFrameKind.CreditAck && inbound.CreditAck is not null)
                     {
                         TelemetryStreamCreditAck ack = inbound.CreditAck;
-                        long ackedSignalSeq = inFlightSignalSeqs.TryDequeue(out long dequeuedSigSeq)
-                            ? dequeuedSigSeq
-                            : 0L;
+                        long ackedSignalSeq = 0L;
+                        bool ackedOsShutdownDyingGasp = false;
+                        if (inFlightBatches.TryDequeue(out (long SignalSeq, bool IsOsShutdownDyingGasp) dequeued))
+                        {
+                            ackedSignalSeq = dequeued.SignalSeq;
+                            ackedOsShutdownDyingGasp = dequeued.IsOsShutdownDyingGasp;
+                        }
+
                         _telemetryCollector.AcknowledgeStreamEvents(ack.AckedSequence, ackedSignalSeq);
                         _telemetryCollector.ApplyStreamAckFlags(ack.KillSwitchActive);
+                        if (ackedOsShutdownDyingGasp)
+                        {
+                            _ = _osShutdownStreamAckTcs.TrySetResult(true);
+                        }
 
                         int grant = Math.Max(0, ack.GrantedCredits);
                         if (grant > 0)
@@ -968,7 +1111,8 @@ public sealed partial class GuestControlServer
                     && batch is not null)
                 {
                     _ = Interlocked.Decrement(ref availableCredits);
-                    inFlightSignalSeqs.Enqueue(nextSignalSeq);
+                    bool isOsShutdownDyingGasp = (flags & TelemetryStreamBatchFlags.OsShutdownPending) != 0;
+                    inFlightBatches.Enqueue((nextSignalSeq, isOsShutdownDyingGasp));
 
                     TelemetryStreamFrameKind kind = (flags & TelemetryStreamBatchFlags.DyingGasp) != 0
                         ? TelemetryStreamFrameKind.DyingGasp
@@ -1027,6 +1171,8 @@ public sealed partial class GuestControlServer
         }
         finally
         {
+            _ = Interlocked.Decrement(ref _activeTelemetryStreamCount);
+
             try
             {
                 await streamCts.CancelAsync().ConfigureAwait(false);
@@ -1690,6 +1836,8 @@ public sealed partial class GuestControlServer
         string requestId,
         CancellationToken cancellationToken)
     {
+        Volatile.Write(ref _hostRequestedShutdown, 1);
+
         if (_logger is not null)
         {
             GuestControlServerLog.ShutdownRequested(_logger);

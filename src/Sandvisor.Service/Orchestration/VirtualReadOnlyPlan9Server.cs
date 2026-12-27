@@ -12,6 +12,17 @@ using Sandvisor.Core.Protocols;
 
 namespace Sandvisor.Service.Orchestration;
 
+internal sealed record DetachedVirtualPlan9Entry(
+    string ShareAccessName,
+    string EntryId,
+    string VirtualFileName,
+    string HostPath,
+    SafeFileHandle Handle,
+    long InitialLength,
+    DateTime CreationTimeUtc,
+    DateTime LastWriteTimeUtc,
+    DateTime LastAccessTimeUtc);
+
 /// <summary>
 /// Per-VM authenticated, strictly read-only 9P2000.L virtual file server for host-to-sandbox
 /// single-file and multi-file mapping without exposing parent directories or sibling filenames.
@@ -386,6 +397,75 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
         displaced?.DisposeHandle();
     }
 
+    public void AddDetachedEntry(DetachedVirtualPlan9Entry entry)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+        AddOrAppendFile(
+            entry.ShareAccessName,
+            entry.EntryId,
+            entry.VirtualFileName,
+            entry.HostPath,
+            entry.Handle,
+            entry.InitialLength,
+            entry.CreationTimeUtc,
+            entry.LastWriteTimeUtc,
+            entry.LastAccessTimeUtc);
+    }
+
+    /// <summary>
+    /// Stops accepting connections, waits for all active 9P client tasks to drain completely so no
+    /// concurrent reader touches any <see cref="SafeFileHandle"/>, and transfers ownership of all
+    /// pinned read-only handles to the caller without disposing them (used across guest OS reboots).
+    /// </summary>
+    public async Task<List<DetachedVirtualPlan9Entry>> DetachAllEntriesAndDisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return [];
+        }
+
+        await StopListenersAndDrainClientsAsync().ConfigureAwait(false);
+
+        List<DetachedVirtualPlan9Entry> detached = [];
+        try
+        {
+            lock (_sharesLock)
+            {
+                foreach (VirtualShareTable share in _shares.Values)
+                {
+                    foreach (PinnedVirtualFileEntry entry in share.EntriesByName.Values)
+                    {
+                        if (!entry.IsDisposed && !entry.Handle.IsInvalid && !entry.Handle.IsClosed)
+                        {
+                            long currentLength = entry.TryGetLength(out long len) ? len : 0L;
+                            detached.Add(new DetachedVirtualPlan9Entry(
+                                ShareAccessName: share.AccessName,
+                                EntryId: entry.EntryId,
+                                VirtualFileName: entry.VirtualFileName,
+                                HostPath: entry.HostPath,
+                                Handle: entry.Handle,
+                                InitialLength: currentLength,
+                                CreationTimeUtc: entry.CreationTimeUtc,
+                                LastWriteTimeUtc: entry.LastWriteTimeUtc,
+                                LastAccessTimeUtc: entry.LastAccessTimeUtc));
+                        }
+                    }
+
+                    share.EntriesByName.Clear();
+                }
+
+                _shares.Clear();
+            }
+        }
+        finally
+        {
+            _connectionSlots.Dispose();
+            _shutdownCts.Dispose();
+        }
+
+        return detached;
+    }
+
     public bool RemoveEntry(string shareAccessName, string entryId, out bool shareIsNowEmpty)
     {
         shareIsNowEmpty = false;
@@ -494,6 +574,36 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
             return;
         }
 
+        try
+        {
+            await StopListenersAndDrainClientsAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            List<PinnedVirtualFileEntry> allEntries = [];
+            lock (_sharesLock)
+            {
+                foreach (VirtualShareTable share in _shares.Values)
+                {
+                    allEntries.AddRange(share.EntriesByName.Values);
+                    share.EntriesByName.Clear();
+                }
+
+                _shares.Clear();
+            }
+
+            for (int i = 0; i < allEntries.Count; i++)
+            {
+                allEntries[i].DisposeHandle();
+            }
+
+            _connectionSlots.Dispose();
+            _shutdownCts.Dispose();
+        }
+    }
+
+    private async Task StopListenersAndDrainClientsAsync()
+    {
         await _shutdownCts.CancelAsync().ConfigureAwait(false);
 
         try
@@ -531,58 +641,33 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
             LogClientDisconnected(_logger, _runtimeVmId, ex);
         }
 
-        try
+        if (_acceptLoopTask is not null)
         {
-            if (_acceptLoopTask is not null)
+            try
             {
-                try
-                {
-                    await _acceptLoopTask.ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    // Expected during shutdown.
-                }
-                catch (Exception ex) when (ex is not OutOfMemoryException)
-                {
-                    LogClientDisconnected(_logger, _runtimeVmId, ex);
-                }
+                await _acceptLoopTask.ConfigureAwait(false);
             }
-
-            Task[] clients = [.. _activeClientTasks.Values];
-            if (clients.Length > 0)
+            catch (OperationCanceledException)
             {
-                try
-                {
-                    await Task.WhenAll(clients).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (ex is not OutOfMemoryException)
-                {
-                    LogClientDisconnected(_logger, _runtimeVmId, ex);
-                }
+                // Expected during shutdown.
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                LogClientDisconnected(_logger, _runtimeVmId, ex);
             }
         }
-        finally
+
+        Task[] clients = [.. _activeClientTasks.Values];
+        if (clients.Length > 0)
         {
-            List<PinnedVirtualFileEntry> allEntries = [];
-            lock (_sharesLock)
+            try
             {
-                foreach (VirtualShareTable share in _shares.Values)
-                {
-                    allEntries.AddRange(share.EntriesByName.Values);
-                    share.EntriesByName.Clear();
-                }
-
-                _shares.Clear();
+                await Task.WhenAll(clients).ConfigureAwait(false);
             }
-
-            for (int i = 0; i < allEntries.Count; i++)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
-                allEntries[i].DisposeHandle();
+                LogClientDisconnected(_logger, _runtimeVmId, ex);
             }
-
-            _connectionSlots.Dispose();
-            _shutdownCts.Dispose();
         }
     }
 

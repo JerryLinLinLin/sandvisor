@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
@@ -6,6 +7,37 @@ using Sandvisor.Service.Networking;
 
 namespace Sandvisor.Service.Orchestration;
 
+internal enum SandboxExecCancelReason
+{
+    None = 0,
+    Stopping = 1,
+    GuestRebooting = 2,
+}
+
+internal sealed class CachedPlan9AuthorizerToken : IDisposable
+{
+    private int _disposed;
+
+    public CachedPlan9AuthorizerToken(SafeKernelHandle restrictedToken, string? userProfilePath)
+    {
+        ArgumentNullException.ThrowIfNull(restrictedToken);
+        RestrictedToken = restrictedToken;
+        UserProfilePath = string.IsNullOrWhiteSpace(userProfilePath) ? null : userProfilePath.Trim();
+    }
+
+    public SafeKernelHandle RestrictedToken { get; }
+
+    public string? UserProfilePath { get; }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            RestrictedToken.Dispose();
+        }
+    }
+}
+
 internal sealed record ActivePlan9Mount(
     string RuleId,
     string HostPath,
@@ -13,7 +45,8 @@ internal sealed record ActivePlan9Mount(
     bool ReadOnly,
     HcsPlan9Share Share,
     string? ConfiguredHostPath = null,
-    DateTimeOffset? MountedAtUtc = null);
+    DateTimeOffset? MountedAtUtc = null,
+    string? AuthorizerSid = null);
 
 internal sealed record ActiveVirtualPlan9Mount(
     string ShareId,
@@ -75,6 +108,9 @@ internal sealed class ActiveSandboxSession
     private static readonly TimeSpan s_agentRestartCooldown = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan s_agentRestartWindow = TimeSpan.FromMinutes(5);
     private const int MaxAgentRestartsPerWindow = 5;
+    internal static readonly TimeSpan DefaultOsShutdownGraceDuration = TimeSpan.FromSeconds(45);
+    internal static readonly TimeSpan GuestRebootRateWindow = TimeSpan.FromMinutes(5);
+    internal const int MaxGuestRebootsPerWindow = 3;
 
     private readonly Lock _stateLock = new();
     private readonly Lock _execLifetimeLock = new();
@@ -82,6 +118,10 @@ internal sealed class ActiveSandboxSession
     private readonly List<ActivePlan9Mount> _extraPlan9Mounts = [];
     private readonly List<ActivePlan9Mount> _profilePlan9Mounts = [];
     private readonly List<ActiveVirtualPlan9Mount> _virtualPlan9Mounts = [];
+    private readonly Dictionary<string, CachedPlan9AuthorizerToken> _plan9AuthorizerTokens =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _pendingPlan9RuleAuthorizerSids =
+        new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _occupiedGuestMountPoints = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _deliveredDropPaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<string> _watchLaunchPaths = [];
@@ -93,6 +133,7 @@ internal sealed class ActiveSandboxSession
     private readonly List<string> _watchScheduledTaskNames = [];
     private readonly HashSet<string> _watchScheduledTaskNameSet = new(StringComparer.OrdinalIgnoreCase);
     private readonly Queue<DateTimeOffset> _recentAgentRestartTimestamps = new();
+    private readonly List<DateTimeOffset> _recentGuestRebootTimestamps = [];
     private readonly bool _canSaveVmState;
 
     private SandboxInstanceState _state;
@@ -106,6 +147,15 @@ internal sealed class ActiveSandboxSession
     private int _consecutiveTamperProbes;
     private bool _trackInteractiveShellChildren;
     private bool _hasPendingHardwareRestart;
+    private bool _plan9AuthorizerTokensDisposed;
+    private int _osShutdownGraceArmed;
+    private long _osShutdownGraceStartedTimestamp;
+    private long _osShutdownGraceDurationTicks = DefaultOsShutdownGraceDuration.Ticks;
+    private int _externalStopRequested;
+    private int _hasReleasedOldRuntimeHandles;
+    private CancellationTokenSource? _rebootCts;
+    private Task? _rebootTask;
+    private SandboxExecCancelReason _execCancelReason;
     private int _isTelemetryEnabled;
     private int _isApiHookingEnabled;
     private int _isGuestAgentUpToDate;
@@ -185,7 +235,15 @@ internal sealed class ActiveSandboxSession
         bool? launchTargetIsDirectory = null,
         bool initialApiHookingEnabled = false,
         bool supportsTelemetryStream = false,
-        bool isResumingSavedState = false)
+        bool isResumingSavedState = false,
+        ResourceQuotaSettings? effectiveResources = null,
+        GpuSettings? effectiveGpu = null,
+        string? rdpAuthorizedUserSid = null,
+        DateTimeOffset? initialSessionStartedAtUtc = null,
+        int rebootCount = 0,
+        IReadOnlyList<DateTimeOffset>? recentGuestRebootTimestamps = null,
+        Dictionary<string, CachedPlan9AuthorizerToken>? initialPlan9AuthorizerTokens = null,
+        int initialDynamicMountIndex = 0)
     {
         SandboxId = sandboxId;
         ComputeSystemId = computeSystemId;
@@ -200,6 +258,8 @@ internal sealed class ActiveSandboxSession
         RdpTunnel = rdpTunnel;
         NetworkEndpoint = networkEndpoint;
         _effectiveNetwork = effectiveNetwork;
+        EffectiveResources = effectiveResources ?? new ResourceQuotaSettings();
+        EffectiveGpu = effectiveGpu ?? new GpuSettings(hasGpuPv ? GpuMode.Default : GpuMode.Disabled);
         EffectiveRedirection = effectiveRedirection ?? new DeviceRedirectionSettings();
         _vpnTunnelBridge = vpnTunnelBridge;
         _borderAccentHex = borderAccentHex;
@@ -209,6 +269,7 @@ internal sealed class ActiveSandboxSession
             : Path.TrimEndingDirectorySeparator(guestUserProfilePath.Trim());
         ProtectedPasswordBase64 = protectedPasswordBase64;
         OwnerSid = ownerSid;
+        RdpAuthorizedUserSid = string.IsNullOrWhiteSpace(rdpAuthorizedUserSid) ? ownerSid : rdpAuthorizedUserSid.Trim();
         IsTemplateMaintenance = isTemplateMaintenance;
         MaintenanceTemplateId = maintenanceTemplateId;
         HasPlan9Device = hasPlan9Device;
@@ -219,7 +280,9 @@ internal sealed class ActiveSandboxSession
         _isTelemetryEnabled = initialTelemetryEnabled ? 1 : 0;
         _isApiHookingEnabled = initialApiHookingEnabled ? 1 : 0;
         _supportsTelemetryStream = supportsTelemetryStream ? 1 : 0;
-        StartedAtUtc = startedAtUtc;
+        InitialSessionStartedAtUtc = initialSessionStartedAtUtc ?? startedAtUtc;
+        CurrentBootStartedAtUtc = startedAtUtc;
+        RebootCount = Math.Max(0, rebootCount);
         _lastLaunchCommand = initialLaunchCommand;
         _launchTargetPath = string.IsNullOrWhiteSpace(launchTargetPath) ? null : launchTargetPath.Trim();
         _launchTargetIsDirectory = _launchTargetPath is not null ? launchTargetIsDirectory : null;
@@ -231,6 +294,19 @@ internal sealed class ActiveSandboxSession
         SessionLock = new SemaphoreSlim(1, 1);
         GuiActionGate = new SemaphoreSlim(1, 1);
         RdpPrimeGate = new SemaphoreSlim(1, 1);
+
+        if (recentGuestRebootTimestamps is { Count: > 0 })
+        {
+            _recentGuestRebootTimestamps.AddRange(recentGuestRebootTimestamps);
+        }
+
+        if (initialPlan9AuthorizerTokens is { Count: > 0 })
+        {
+            foreach (KeyValuePair<string, CachedPlan9AuthorizerToken> kvp in initialPlan9AuthorizerTokens)
+            {
+                _plan9AuthorizerTokens[kvp.Key] = kvp.Value;
+            }
+        }
 
         if (initialProfileMounts is { Count: > 0 })
         {
@@ -247,8 +323,9 @@ internal sealed class ActiveSandboxSession
         if (initialExtraShares is { Count: > 0 })
         {
             _extraPlan9Shares.AddRange(initialExtraShares);
-            _nextDynamicMountIndex = initialExtraShares.Count;
         }
+
+        _nextDynamicMountIndex = Math.Max(initialExtraShares?.Count ?? 0, Math.Max(0, initialDynamicMountIndex));
     }
 
     public string SandboxId { get; }
@@ -326,6 +403,10 @@ internal sealed class ActiveSandboxSession
 
     public HcnEndpointAllocation? NetworkEndpoint { get; }
 
+    public ResourceQuotaSettings EffectiveResources { get; }
+
+    public GpuSettings EffectiveGpu { get; }
+
     public DeviceRedirectionSettings EffectiveRedirection { get; }
 
     public string GuestUsername { get; }
@@ -343,6 +424,10 @@ internal sealed class ActiveSandboxSession
     public SoftwareTemplateRecord? Template { get; }
 
     public string OwnerSid { get; }
+
+    public string RdpAuthorizedUserSid { get; }
+
+    public int RebootCount { get; }
 
     public bool IsTemplateMaintenance { get; }
 
@@ -572,6 +657,7 @@ internal sealed class ActiveSandboxSession
             lock (_stateLock)
             {
                 return _canSaveVmState
+                    && _state != SandboxInstanceState.Restarting
                     && !HasGpuPv
                     && !HasPlan9Device
                     && _extraPlan9Shares.Count == 0
@@ -581,7 +667,279 @@ internal sealed class ActiveSandboxSession
         }
     }
 
-    public DateTimeOffset StartedAtUtc { get; }
+    public DateTimeOffset StartedAtUtc => InitialSessionStartedAtUtc;
+
+    public DateTimeOffset InitialSessionStartedAtUtc { get; }
+
+    public DateTimeOffset CurrentBootStartedAtUtc { get; }
+
+    public TimeSpan OsShutdownGraceDuration
+    {
+        get => TimeSpan.FromTicks(Volatile.Read(ref _osShutdownGraceDurationTicks));
+        set => Volatile.Write(ref _osShutdownGraceDurationTicks, Math.Max(TimeSpan.FromMilliseconds(50).Ticks, value.Ticks));
+    }
+
+    public bool IsOsShutdownGraceActive
+    {
+        get
+        {
+            if (Volatile.Read(ref _osShutdownGraceArmed) == 0)
+            {
+                return false;
+            }
+
+            long startedAt = Volatile.Read(ref _osShutdownGraceStartedTimestamp);
+            if (startedAt == 0)
+            {
+                return false;
+            }
+
+            return Stopwatch.GetElapsedTime(startedAt) < OsShutdownGraceDuration;
+        }
+    }
+
+    public bool TryBeginOsShutdownGraceWindow()
+    {
+        if (Interlocked.CompareExchange(ref _osShutdownGraceArmed, 1, 0) != 0)
+        {
+            return false;
+        }
+
+        Volatile.Write(ref _osShutdownGraceStartedTimestamp, Stopwatch.GetTimestamp());
+        return true;
+    }
+
+    public bool IsExternalStopRequested => Volatile.Read(ref _externalStopRequested) != 0;
+
+    public bool HasReleasedOldRuntimeHandles
+    {
+        get => Volatile.Read(ref _hasReleasedOldRuntimeHandles) != 0;
+        set => Volatile.Write(ref _hasReleasedOldRuntimeHandles, value ? 1 : 0);
+    }
+
+    public void MarkExternalStopRequested()
+    {
+        Volatile.Write(ref _externalStopRequested, 1);
+        CancellationTokenSource? rebootCts;
+        lock (_stateLock)
+        {
+            rebootCts = _rebootCts;
+        }
+
+        if (rebootCts is not null)
+        {
+            try
+            {
+                rebootCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    public bool TryReserveGuestRebootSlot(DateTimeOffset utcNow, out int recentRebootCount)
+    {
+        lock (_stateLock)
+        {
+            DateTimeOffset windowStart = utcNow - GuestRebootRateWindow;
+            for (int i = _recentGuestRebootTimestamps.Count - 1; i >= 0; i--)
+            {
+                if (_recentGuestRebootTimestamps[i] <= windowStart)
+                {
+                    _recentGuestRebootTimestamps.RemoveAt(i);
+                }
+            }
+
+            if (_recentGuestRebootTimestamps.Count >= MaxGuestRebootsPerWindow)
+            {
+                recentRebootCount = _recentGuestRebootTimestamps.Count;
+                return false;
+            }
+
+            _recentGuestRebootTimestamps.Add(utcNow);
+            recentRebootCount = _recentGuestRebootTimestamps.Count;
+            return true;
+        }
+    }
+
+    public IReadOnlyList<DateTimeOffset> GetRecentGuestRebootTimestampsSnapshot()
+    {
+        lock (_stateLock)
+        {
+            return [.. _recentGuestRebootTimestamps];
+        }
+    }
+
+    public bool TryBeginDetachedReboot(out CancellationTokenSource rebootCts)
+    {
+        lock (_stateLock)
+        {
+            if (IsExternalStopRequested
+                || _state == SandboxInstanceState.Restarting
+                || _rebootTask is not null)
+            {
+                rebootCts = null!;
+                return false;
+            }
+
+            _state = SandboxInstanceState.Restarting;
+            rebootCts = new CancellationTokenSource();
+            _rebootCts = rebootCts;
+            return true;
+        }
+    }
+
+    public void SetPendingRebootTask(Task rebootTask)
+    {
+        ArgumentNullException.ThrowIfNull(rebootTask);
+        lock (_stateLock)
+        {
+            _rebootTask = rebootTask;
+        }
+    }
+
+    public bool TryGetPendingReboot(out Task? rebootTask, out CancellationTokenSource? rebootCts)
+    {
+        lock (_stateLock)
+        {
+            rebootTask = _rebootTask;
+            rebootCts = _rebootCts;
+            return rebootTask is not null;
+        }
+    }
+
+    public void ClearPendingReboot(CancellationTokenSource expectedCts)
+    {
+        lock (_stateLock)
+        {
+            if (ReferenceEquals(_rebootCts, expectedCts))
+            {
+                _rebootCts = null;
+                _rebootTask = null;
+            }
+        }
+    }
+
+    public void CachePlan9AuthorizerToken(
+        string authorizerSid,
+        SafeKernelHandle restrictedToken,
+        string? userProfilePath)
+    {
+        ArgumentNullException.ThrowIfNull(restrictedToken);
+
+        if (string.IsNullOrWhiteSpace(authorizerSid) || restrictedToken.IsInvalid || restrictedToken.IsClosed)
+        {
+            restrictedToken.Dispose();
+            return;
+        }
+
+        string trimmedSid = authorizerSid.Trim();
+        CachedPlan9AuthorizerToken? replaced = null;
+        var next = new CachedPlan9AuthorizerToken(restrictedToken, userProfilePath);
+        lock (_stateLock)
+        {
+            if (_plan9AuthorizerTokensDisposed)
+            {
+                replaced = next;
+            }
+            else
+            {
+                _plan9AuthorizerTokens.TryGetValue(trimmedSid, out replaced);
+                _plan9AuthorizerTokens[trimmedSid] = next;
+            }
+        }
+
+        replaced?.Dispose();
+    }
+
+    public bool TryGetPlan9AuthorizerToken(string authorizerSid, out CachedPlan9AuthorizerToken? token)
+    {
+        if (string.IsNullOrWhiteSpace(authorizerSid))
+        {
+            token = null;
+            return false;
+        }
+
+        lock (_stateLock)
+        {
+            if (_plan9AuthorizerTokensDisposed)
+            {
+                token = null;
+                return false;
+            }
+
+            return _plan9AuthorizerTokens.TryGetValue(authorizerSid.Trim(), out token);
+        }
+    }
+
+    public Dictionary<string, CachedPlan9AuthorizerToken> DetachPlan9AuthorizerTokens()
+    {
+        lock (_stateLock)
+        {
+            var detached = new Dictionary<string, CachedPlan9AuthorizerToken>(
+                _plan9AuthorizerTokens,
+                StringComparer.OrdinalIgnoreCase);
+            _plan9AuthorizerTokens.Clear();
+            return detached;
+        }
+    }
+
+    public void AdoptPlan9AuthorizerTokens(Dictionary<string, CachedPlan9AuthorizerToken> tokens)
+    {
+        ArgumentNullException.ThrowIfNull(tokens);
+        List<CachedPlan9AuthorizerToken>? toDispose = null;
+        lock (_stateLock)
+        {
+            if (_plan9AuthorizerTokensDisposed)
+            {
+                toDispose = [.. tokens.Values];
+            }
+            else
+            {
+                foreach (KeyValuePair<string, CachedPlan9AuthorizerToken> kvp in tokens)
+                {
+                    if (_plan9AuthorizerTokens.TryGetValue(kvp.Key, out CachedPlan9AuthorizerToken? existing)
+                        && !ReferenceEquals(existing, kvp.Value))
+                    {
+                        toDispose ??= [];
+                        toDispose.Add(existing);
+                    }
+
+                    _plan9AuthorizerTokens[kvp.Key] = kvp.Value;
+                }
+            }
+        }
+
+        if (toDispose is not null)
+        {
+            for (int i = 0; i < toDispose.Count; i++)
+            {
+                toDispose[i].Dispose();
+            }
+        }
+    }
+
+    public void DisposePlan9AuthorizerTokens()
+    {
+        List<CachedPlan9AuthorizerToken> toDispose;
+        lock (_stateLock)
+        {
+            _plan9AuthorizerTokensDisposed = true;
+            if (_plan9AuthorizerTokens.Count == 0)
+            {
+                return;
+            }
+
+            toDispose = [.. _plan9AuthorizerTokens.Values];
+            _plan9AuthorizerTokens.Clear();
+        }
+
+        for (int i = 0; i < toDispose.Count; i++)
+        {
+            toDispose[i].Dispose();
+        }
+    }
 
     public CancellationTokenSource WatcherCts { get; }
 
@@ -882,12 +1240,28 @@ internal sealed class ActiveSandboxSession
         }
     }
 
-    public void CancelExecLifetime()
+    public SandboxExecCancelReason ExecCancelReason
+    {
+        get
+        {
+            lock (_execLifetimeLock)
+            {
+                return _execCancelReason;
+            }
+        }
+    }
+
+    public void CancelExecLifetime(SandboxExecCancelReason reason = SandboxExecCancelReason.Stopping)
     {
         SessionExecScope[] toCancel;
         lock (_execLifetimeLock)
         {
             _execLifetimeEnded = true;
+            if (_execCancelReason == SandboxExecCancelReason.None || reason == SandboxExecCancelReason.Stopping)
+            {
+                _execCancelReason = reason;
+            }
+
             if (_activeExecScopes.Count == 0)
             {
                 return;
@@ -1275,12 +1649,51 @@ internal sealed class ActiveSandboxSession
         }
     }
 
+    public int CurrentDynamicMountIndex
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _nextDynamicMountIndex;
+            }
+        }
+    }
+
     public int AllocateDynamicMountIndex()
     {
         lock (_stateLock)
         {
             _nextDynamicMountIndex++;
             return _nextDynamicMountIndex;
+        }
+    }
+
+    public void SetPendingPlan9RuleAuthorizerSid(string ruleId, string? authorizerSid)
+    {
+        if (string.IsNullOrWhiteSpace(ruleId) || string.IsNullOrWhiteSpace(authorizerSid))
+        {
+            return;
+        }
+
+        lock (_stateLock)
+        {
+            _pendingPlan9RuleAuthorizerSids[ruleId.Trim()] = authorizerSid.Trim();
+        }
+    }
+
+    public string? GetPendingPlan9RuleAuthorizerSid(string ruleId)
+    {
+        if (string.IsNullOrWhiteSpace(ruleId))
+        {
+            return null;
+        }
+
+        lock (_stateLock)
+        {
+            return _pendingPlan9RuleAuthorizerSids.TryGetValue(ruleId.Trim(), out string? sid)
+                ? sid
+                : null;
         }
     }
 
@@ -1502,6 +1915,7 @@ internal sealed class ActiveSandboxSession
                 MaintenanceTemplateId: MaintenanceTemplateId,
                 TemplateId: TemplateId,
                 CanSaveState: _canSaveVmState
+                    && _state != SandboxInstanceState.Restarting
                     && !HasGpuPv
                     && !HasPlan9Device
                     && _extraPlan9Shares.Count == 0
@@ -1524,7 +1938,8 @@ internal sealed class ActiveSandboxSession
                 LaunchTargetPath: _launchTargetPath,
                 LaunchTargetIsDirectory: _launchTargetIsDirectory,
                 IsApiHookingEnabled: IsApiHookingEnabled,
-                IsForensicHoldActive: IsForensicHoldActive);
+                IsForensicHoldActive: IsForensicHoldActive,
+                IsOsShutdownPending: IsOsShutdownGraceActive);
         }
     }
 }

@@ -154,6 +154,8 @@ internal sealed partial class SandboxRuntimeCoordinator
 
     private Action<string>? _onSandboxStopped;
 
+    private Action<string>? _onSandboxRebooting;
+
     private Action<string, string?>? _onAgentRestarted;
 
     private Action<string, string?, string?, IReadOnlyList<CopiedInBaselineFile>>? _onCopiedInFilesRecorded;
@@ -331,12 +333,14 @@ internal sealed partial class SandboxRuntimeCoordinator
 
     internal void AttachTelemetrySessionLifecycleHooks(
         Action<string> onSandboxStopped,
-        Action<string, string?> onAgentRestarted)
+        Action<string, string?> onAgentRestarted,
+        Action<string>? onSandboxRebooting = null)
     {
         ArgumentNullException.ThrowIfNull(onSandboxStopped);
         ArgumentNullException.ThrowIfNull(onAgentRestarted);
         _onSandboxStopped = onSandboxStopped;
         _onAgentRestarted = onAgentRestarted;
+        _onSandboxRebooting = onSandboxRebooting;
     }
 
     internal void AttachBackgroundDiskMutationHook(Action onBackgroundDiskMutation)
@@ -389,6 +393,11 @@ internal sealed partial class SandboxRuntimeCoordinator
             if (!IsAuthorizedForSession(caller, session))
             {
                 return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+            }
+
+            if (session.State == SandboxInstanceState.Restarting)
+            {
+                return ServiceRequestHelpers.SandboxRestartingResponse(requestId, session.Name);
             }
 
             if (session.AgentHealth != GuestAgentHealth.Healthy)
@@ -523,6 +532,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         foreach (ActiveSandboxSession session in _runningSessions.Values)
         {
             if (session.IsTemplateMaintenance
+                || session.State == SandboxInstanceState.Restarting
                 || session.RuntimeVmId == Guid.Empty
                 || session.AgentHealth != GuestAgentHealth.Healthy)
             {
@@ -544,7 +554,9 @@ internal sealed partial class SandboxRuntimeCoordinator
     {
         foreach (ActiveSandboxSession session in _runningSessions.Values)
         {
-            if (session.RuntimeVmId == Guid.Empty || session.AgentHealth != GuestAgentHealth.Healthy)
+            if (session.State == SandboxInstanceState.Restarting
+                || session.RuntimeVmId == Guid.Empty
+                || session.AgentHealth != GuestAgentHealth.Healthy)
             {
                 continue;
             }
@@ -726,6 +738,12 @@ internal sealed partial class SandboxRuntimeCoordinator
     {
         ArgumentNullException.ThrowIfNull(session);
 
+        if (session.State == SandboxInstanceState.Restarting)
+        {
+            throw new InvalidOperationException(
+                SandvisorLocalizer.Format("ServiceErr.SandboxRestarting", session.Name));
+        }
+
         if (session.AgentHealth != GuestAgentHealth.Healthy)
         {
             throw new InvalidOperationException(
@@ -759,6 +777,12 @@ internal sealed partial class SandboxRuntimeCoordinator
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(session);
+
+        if (session.State == SandboxInstanceState.Restarting)
+        {
+            throw new InvalidOperationException(
+                SandvisorLocalizer.Format("ServiceErr.SandboxRestarting", session.Name));
+        }
 
         if (session.AgentHealth != GuestAgentHealth.Healthy)
         {
@@ -956,6 +980,56 @@ internal sealed partial class SandboxRuntimeCoordinator
         return true;
     }
 
+    internal bool TryUpdateVmAdmission(
+        string sandboxId,
+        bool isTemplateMaintenance,
+        ResourceQuotaSettings newResources,
+        out string? rejectionMessage)
+    {
+        rejectionMessage = null;
+        if (isTemplateMaintenance || string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return true;
+        }
+
+        long requestedNonOvercommitMb = newResources.AllowMemoryOvercommit
+            ? 0
+            : Math.Clamp(newResources.MemoryLimitMb, SandboxStorageCoordinator.MinSandboxMemoryMb, SandboxStorageCoordinator.MaxSandboxMemoryMb);
+
+        lock (_vmAdmissionLock)
+        {
+            if (!_vmAdmissionLedger.TryGetValue(sandboxId, out VmAdmissionEntry existing))
+            {
+                return true;
+            }
+
+            if (requestedNonOvercommitMb > 0)
+            {
+                long totalHostPhysicalMb = GetTotalHostPhysicalMemoryMb();
+                long maxNonOvercommitBudgetMb = Math.Max(0, totalHostPhysicalMb - HostMemoryReserveForNonOvercommitMb);
+                long otherNonOvercommitMb = 0;
+                foreach (KeyValuePair<string, VmAdmissionEntry> kvp in _vmAdmissionLedger)
+                {
+                    if (!string.Equals(kvp.Key, sandboxId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        otherNonOvercommitMb += kvp.Value.NonOvercommitMemoryMb;
+                    }
+                }
+
+                if (totalHostPhysicalMb > 0 && otherNonOvercommitMb + requestedNonOvercommitMb > maxNonOvercommitBudgetMb)
+                {
+                    rejectionMessage = string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Insufficient host memory reserve for non-overcommitted sandbox ({requestedNonOvercommitMb} MB requested; {otherNonOvercommitMb} MB committed; {maxNonOvercommitBudgetMb} MB budget).");
+                    return false;
+                }
+            }
+
+            _vmAdmissionLedger[sandboxId] = existing with { NonOvercommitMemoryMb = requestedNonOvercommitMb };
+            return true;
+        }
+    }
+
     internal void ReleaseVmAdmission(string sandboxId)
     {
         if (string.IsNullOrWhiteSpace(sandboxId))
@@ -1092,16 +1166,37 @@ internal sealed partial class SandboxRuntimeCoordinator
         out bool hasOtherUsersRunning,
         out bool hasActiveTemplateMaintenance)
     {
+        return GetRunningSandboxesSnapshotForCaller(
+            caller,
+            isAdmin,
+            out hasOtherUsersRunning,
+            out hasActiveTemplateMaintenance,
+            out _);
+    }
+
+    public IReadOnlyList<RunningSandboxInfo> GetRunningSandboxesSnapshotForCaller(
+        CallerIdentityInfo caller,
+        bool isAdmin,
+        out bool hasOtherUsersRunning,
+        out bool hasActiveTemplateMaintenance,
+        out bool hasRestartingTemplateMaintenance)
+    {
         ArgumentNullException.ThrowIfNull(caller);
 
         hasOtherUsersRunning = false;
         hasActiveTemplateMaintenance = false;
+        hasRestartingTemplateMaintenance = false;
         var results = new List<RunningSandboxInfo>(_runningSessions.Count);
         foreach (ActiveSandboxSession session in _runningSessions.Values)
         {
             if (session.IsTemplateMaintenance)
             {
                 hasActiveTemplateMaintenance = true;
+                if (session.State == SandboxInstanceState.Restarting)
+                {
+                    hasRestartingTemplateMaintenance = true;
+                }
+
                 if (isAdmin)
                 {
                     results.Add(session.ToRunningInfo());
@@ -1130,7 +1225,8 @@ internal sealed partial class SandboxRuntimeCoordinator
         string computeSystemId,
         HcsPlan9Share share,
         CallerIdentityInfo caller,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action<string, SafeKernelHandle, string?>? onRestrictedTokenRetained = null)
     {
         ArgumentNullException.ThrowIfNull(systemHandle);
         ArgumentException.ThrowIfNullOrWhiteSpace(computeSystemId);
@@ -1180,7 +1276,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                         "Unable to create privilege-stripped caller identity token for host folder sharing.");
                 }
 
-                using (restrictedPlan9Token)
+                bool tokenRetainedByCaller = false;
+                try
                 {
                     await _hcsComputeManager.AddPlan9ShareRuntimeAsync(
                         systemHandle,
@@ -1188,10 +1285,56 @@ internal sealed partial class SandboxRuntimeCoordinator
                         computeSystemId,
                         identityToken: restrictedPlan9Token.DangerousGetHandle(),
                         cancellationToken: cancellationToken).ConfigureAwait(false);
+
+                    if (onRestrictedTokenRetained is not null && !string.IsNullOrWhiteSpace(caller.Sid))
+                    {
+                        tokenRetainedByCaller = true;
+                        onRestrictedTokenRetained(caller.Sid, restrictedPlan9Token, callerProfile);
+                    }
+                }
+                finally
+                {
+                    if (!tokenRetainedByCaller)
+                    {
+                        restrictedPlan9Token.Dispose();
+                    }
                 }
             }
 
             return lockedShare;
+        }
+    }
+
+    internal static void TryCachePlan9AuthorizerTokenBestEffort(
+        ActiveSandboxSession session,
+        CallerIdentityInfo caller)
+    {
+        if (string.IsNullOrWhiteSpace(caller.Sid)
+            || session.TryGetPlan9AuthorizerToken(caller.Sid, out _))
+        {
+            return;
+        }
+
+        if (!ProcessTokenHelper.TryOpenVerifiedCallerPrimaryToken(caller, out SafeKernelHandle callerToken)
+            || callerToken.IsInvalid)
+        {
+            callerToken.Dispose();
+            return;
+        }
+
+        using (callerToken)
+        {
+            if (!ProcessTokenHelper.TryCreatePrivilegeStrippedPlan9Token(
+                    callerToken,
+                    out SafeKernelHandle restrictedToken)
+                || restrictedToken.IsInvalid)
+            {
+                restrictedToken.Dispose();
+                return;
+            }
+
+            string? callerProfile = ProcessTokenHelper.TryResolveCallerUserProfileDirectory(caller);
+            session.CachePlan9AuthorizerToken(caller.Sid, restrictedToken, callerProfile);
         }
     }
 
@@ -1519,83 +1662,91 @@ internal sealed partial class SandboxRuntimeCoordinator
             removed = true;
             session.State = SandboxInstanceState.Draining;
             session.CancelExecLifetime();
-            await StopWatcherBestEffortAsync(session, calledFromWatcher).ConfigureAwait(false);
-            await DisposeVirtualPlan9ServerBestEffortAsync(session).ConfigureAwait(false);
-            await SessionVpnManager.DisposeBridgeBestEffortAsync(session).ConfigureAwait(false);
-            await DisposeRdpTunnelBestEffortAsync(session).ConfigureAwait(false);
-
-            if (collectDiagnosticsOnTeardown
-                && session.RuntimeVmId != Guid.Empty
-                && session.AgentHealth == GuestAgentHealth.Healthy)
-            {
-                try
-                {
-                    await TryCollectAndPersistGuestDiagnosticsAsync(
-                        session.SandboxId,
-                        session.RuntimeVmId,
-                        forcePersist: false,
-                        reason: "teardown",
-                        CancellationToken.None).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (ex is not OutOfMemoryException)
-                {
-                    LogShutdownCleanupError(_logger, session.SandboxId, ex);
-                }
-            }
 
             string? forensicHoldDir = null;
             string? emergencyVmrsPath = null;
-            if (captureEmergencyVmrs && session.IsForensicHoldActive && !session.IsTemplateMaintenance)
+            if (!session.HasReleasedOldRuntimeHandles)
             {
-                (forensicHoldDir, emergencyVmrsPath) = await TryCaptureEmergencyForensicVmrsBestEffortAsync(session)
-                    .ConfigureAwait(false);
-            }
+                await StopWatcherBestEffortAsync(session, calledFromWatcher).ConfigureAwait(false);
+                await DisposeVirtualPlan9ServerBestEffortAsync(session).ConfigureAwait(false);
+                await SessionVpnManager.DisposeBridgeBestEffortAsync(session).ConfigureAwait(false);
+                await DisposeRdpTunnelBestEffortAsync(session).ConfigureAwait(false);
 
-            try
-            {
-                if (vmAlreadyExited)
+                if (collectDiagnosticsOnTeardown
+                    && session.RuntimeVmId != Guid.Empty
+                    && session.AgentHealth == GuestAgentHealth.Healthy)
                 {
                     try
                     {
-                        if (!session.SystemHandle.IsClosed && !session.SystemHandle.IsInvalid)
+                        await TryCollectAndPersistGuestDiagnosticsAsync(
+                            session.SandboxId,
+                            session.RuntimeVmId,
+                            forcePersist: false,
+                            reason: "teardown",
+                            CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    {
+                        LogShutdownCleanupError(_logger, session.SandboxId, ex);
+                    }
+                }
+
+                if (captureEmergencyVmrs && session.IsForensicHoldActive && !session.IsTemplateMaintenance)
+                {
+                    (forensicHoldDir, emergencyVmrsPath) = await TryCaptureEmergencyForensicVmrsBestEffortAsync(session)
+                        .ConfigureAwait(false);
+                }
+
+                try
+                {
+                    if (vmAlreadyExited)
+                    {
+                        try
                         {
-                            await _hcsComputeManager
-                                .TerminateVmAsync(session.SystemHandle, session.ComputeSystemId, CancellationToken.None)
-                                .ConfigureAwait(false);
+                            if (!session.SystemHandle.IsClosed && !session.SystemHandle.IsInvalid)
+                            {
+                                await _hcsComputeManager
+                                    .TerminateVmAsync(session.SystemHandle, session.ComputeSystemId, CancellationToken.None)
+                                    .ConfigureAwait(false);
+                            }
+                        }
+                        catch (HcsOperationException)
+                        {
+                            // VM already exited.
                         }
                     }
-                    catch (HcsOperationException)
+                    else
                     {
-                        // VM already exited.
+                        bool gracefulGuestShutdown = session.LifecycleMode != LifecycleMode.Ephemeral
+                            && session.AgentHealth == GuestAgentHealth.Healthy
+                            && !session.IsForensicHoldActive;
+                        await ShutdownOrTerminateVmAsync(
+                            session.SystemHandle,
+                            session.ComputeSystemId,
+                            session.RuntimeVmId,
+                            gracefulGuestShutdown: gracefulGuestShutdown).ConfigureAwait(false);
                     }
                 }
-                else
+                finally
                 {
-                    bool gracefulGuestShutdown = session.LifecycleMode != LifecycleMode.Ephemeral
-                        && session.AgentHealth == GuestAgentHealth.Healthy
-                        && !session.IsForensicHoldActive;
-                    await ShutdownOrTerminateVmAsync(
-                        session.SystemHandle,
-                        session.ComputeSystemId,
-                        session.RuntimeVmId,
-                        gracefulGuestShutdown: gracefulGuestShutdown).ConfigureAwait(false);
+                    ReleaseVmAdmission(session.SandboxId);
+                    _guestControlClient.UnregisterVmSessionKey(session.RuntimeVmId);
+                    session.SystemHandle.Dispose();
+
+                    if (!string.IsNullOrWhiteSpace(session.GpuDriverDiffVhdxPath))
+                    {
+                        HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, session.GpuDriverDiffVhdxPath, _logger);
+                    }
+
+                    if (session.NetworkEndpoint is not null)
+                    {
+                        await DeleteEndpointBestEffortAsync(session.NetworkEndpoint.EndpointId).ConfigureAwait(false);
+                    }
                 }
             }
-            finally
+            else
             {
                 ReleaseVmAdmission(session.SandboxId);
-                _guestControlClient.UnregisterVmSessionKey(session.RuntimeVmId);
-                session.SystemHandle.Dispose();
-
-                if (!string.IsNullOrWhiteSpace(session.GpuDriverDiffVhdxPath))
-                {
-                    HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, session.GpuDriverDiffVhdxPath, _logger);
-                }
-
-                if (session.NetworkEndpoint is not null)
-                {
-                    await DeleteEndpointBestEffortAsync(session.NetworkEndpoint.EndpointId).ConfigureAwait(false);
-                }
             }
 
             bool shouldReconcileWarmStandby = false;
@@ -1671,6 +1822,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             if (removed)
             {
                 session.CancelExecLifetime();
+                session.DisposePlan9AuthorizerTokens();
                 session.WatcherCts.Dispose();
                 session.SessionLock.Dispose();
             }
@@ -1705,8 +1857,10 @@ internal sealed partial class SandboxRuntimeCoordinator
         bool sealMaintenanceTemplate = true,
         CancellationToken cancellationToken = default)
     {
-        using IDisposable sandboxLock = await AcquireSandboxLockAsync(sandboxId, cancellationToken)
-            .ConfigureAwait(false);
+        using IDisposable sandboxLock = await AcquireSandboxLockWithRebootDrainAsync(
+            sandboxId,
+            caller: null,
+            cancellationToken).ConfigureAwait(false);
         try
         {
             await StopSandboxLockedAsync(

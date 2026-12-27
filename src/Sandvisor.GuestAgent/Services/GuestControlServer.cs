@@ -110,6 +110,12 @@ public sealed partial class GuestControlServer : IAsyncDisposable
 
     private readonly ConcurrentDictionary<long, Task> _activeClients = new();
 
+    private readonly TaskCompletionSource<bool> _osShutdownStreamAckTcs =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private readonly TaskCompletionSource<bool> _osShutdownPollObservedTcs =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+
     private HvSocketListener? _hvSocketListener;
 
     private TcpListener? _tcpListener;
@@ -121,6 +127,12 @@ public sealed partial class GuestControlServer : IAsyncDisposable
     private Task? _backgroundHardeningTask;
 
     private long _nextClientId;
+
+    private int _osShutdownPending;
+
+    private int _hostRequestedShutdown;
+
+    private int _activeTelemetryStreamCount;
 
     private int _started;
 
@@ -269,7 +281,8 @@ public sealed partial class GuestControlServer : IAsyncDisposable
             options.LaunchProcessesWithoutWindow,
             options.EnforceRailCallerImagePath,
             _logger,
-            _shutdownCts.Token);
+            _shutdownCts.Token,
+            onOsShutdownHint: MarkOsShutdownPendingFromRailHint);
         _fileTransferHandler = new GuestFileTransferHandler(
             _pathInspector,
             () => IsGuestServiceRuntime,
@@ -440,13 +453,23 @@ public sealed partial class GuestControlServer : IAsyncDisposable
 
     public bool IsRunning => Volatile.Read(ref _started) != 0 && Volatile.Read(ref _disposed) == 0;
 
+    public bool IsOsShutdownPending => Volatile.Read(ref _osShutdownPending) != 0;
+
     public int ActiveClientCount => _activeClients.Count;
+
+    internal int ActiveTelemetryStreamCount => Volatile.Read(ref _activeTelemetryStreamCount);
 
     internal Func<bool?>? RdpListenerProbeOverride { get; set; }
 
     internal Func<bool?>? InteractiveSessionProbeOverride { get; set; }
 
     internal Func<bool?>? InteractiveSessionDisconnectedProbeOverride { get; set; }
+
+    internal TimeSpan? OsShutdownDrainStreamTimeoutOverride { get; set; }
+
+    internal TimeSpan? OsShutdownDrainPollTimeoutOverride { get; set; }
+
+    internal Func<CancellationToken, Task>? OsShutdownFlushActionOverride { get; set; }
 
     private bool IsGuestServiceRuntime =>
         _applyGuestSessionHardening
@@ -1478,4 +1501,10 @@ internal static partial class GuestControlServerLog
         Level = LogLevel.Information,
         Message = "Applied guest session and background optimization policy hardening.")]
     internal static partial void GuestSessionHardeningApplied(ILogger logger);
+
+    [LoggerMessage(
+        EventId = 3018,
+        Level = LogLevel.Information,
+        Message = "Guest OS shutdown detected (ActiveTelemetryStreams={ActiveTelemetryStreams}); draining advisory shutdown notification to host.")]
+    internal static partial void GuestOsShutdownDetected(ILogger logger, int activeTelemetryStreams);
 }

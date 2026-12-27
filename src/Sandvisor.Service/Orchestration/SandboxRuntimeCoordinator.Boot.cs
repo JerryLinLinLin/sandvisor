@@ -492,7 +492,13 @@ internal sealed partial class SandboxRuntimeCoordinator
             return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedId);
         }
 
-        using IDisposable sandboxLock = await AcquireSandboxLockAsync(trimmedId, cancellationToken)
+        using IDisposable sandboxLock = await AcquireSandboxLockWithRebootDrainAsync(
+            trimmedId,
+            caller,
+            cancellationToken,
+            canCancelReboot: session => !(session.IsTemplateMaintenance
+                && !string.IsNullOrWhiteSpace(session.MaintenanceTemplateId)
+                && _hasActiveSoftwareJobForTemplate?.Invoke(session.MaintenanceTemplateId) == true))
             .ConfigureAwait(false);
         {
             if (_runningSessions.TryGetValue(trimmedId, out ActiveSandboxSession? runningSession))
@@ -523,7 +529,12 @@ internal sealed partial class SandboxRuntimeCoordinator
                 }
             }
 
-            await StopSandboxLockedAsync(trimmedId, caller, cancellationToken).ConfigureAwait(false);
+            // Once an in-flight reboot has been drained via MarkExternalStopRequested(), complete terminal
+            // teardown even if the caller's token was canceled mid-drain so no zombie Restarting session remains.
+            CancellationToken teardownToken = runningSession is { IsExternalStopRequested: true }
+                ? CancellationToken.None
+                : cancellationToken;
+            await StopSandboxLockedAsync(trimmedId, caller, teardownToken).ConfigureAwait(false);
             return new IpcResponse(requestId, Success: true);
         }
     }
@@ -570,6 +581,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                         if (!IsAuthorizedForSession(caller, runningSession))
                         {
                             return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+                        }
+
+                        if (runningSession.State == SandboxInstanceState.Restarting)
+                        {
+                            return ServiceRequestHelpers.SandboxRestartingResponse(requestId, runningSession.Name);
                         }
 
                         if (runningSession.IsTemplateMaintenance)
@@ -813,6 +829,11 @@ internal sealed partial class SandboxRuntimeCoordinator
             if (!IsAuthorizedForSession(caller, session))
             {
                 return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+            }
+
+            if (session.State == SandboxInstanceState.Restarting)
+            {
+                return ServiceRequestHelpers.SandboxRestartingResponse(requestId, session.Name);
             }
 
             if (session.AgentHealth != GuestAgentHealth.Healthy)
@@ -1064,6 +1085,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 {
                     ReleaseVmAdmission(trimmedId);
                     session.CancelExecLifetime();
+                    session.DisposePlan9AuthorizerTokens();
                     session.WatcherCts.Dispose();
                     session.SessionLock.Dispose();
                 }
@@ -1094,6 +1116,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                     if (!IsAuthorizedForSession(caller, existingSession))
                     {
                         return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+                    }
+
+                    if (existingSession.State == SandboxInstanceState.Restarting)
+                    {
+                        return ServiceRequestHelpers.SandboxRestartingResponse(requestId, existingSession.Name);
                     }
 
                     SandvisorStateDocument fastState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
@@ -1183,6 +1210,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                         if (!IsAuthorizedForSession(caller, existingSession))
                         {
                             return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+                        }
+
+                        if (existingSession.State == SandboxInstanceState.Restarting)
+                        {
+                            return ServiceRequestHelpers.SandboxRestartingResponse(requestId, existingSession.Name);
                         }
 
                         if (launchRequest.NetworkOverride.HasValue || launchRequest.CustomNetworkProfile is not null)
@@ -2098,7 +2130,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         bool allowSavedStateRestore = true,
         IReadOnlyList<ResolvedTargetItem>? resolvedTargets = null,
         TrackedCopyOperation? trackedCopyOp = null,
-        bool stopOnReset = false,
+        bool stopOnReset = true,
         bool disableWindowsSecurity = false,
         CancellationToken cancellationToken = default)
     {
@@ -2140,6 +2172,17 @@ internal sealed partial class SandboxRuntimeCoordinator
         LoopbackHvSocketTunnel? rdpTunnel = null;
         HostVpnTunnelBridge? vpnTunnelBridge = null;
         VirtualReadOnlyPlan9Server? virtualPlan9Server = null;
+        var bootPlan9AuthorizerTokens = new Dictionary<string, CachedPlan9AuthorizerToken>(StringComparer.OrdinalIgnoreCase);
+
+        void CacheBootPlan9AuthorizerToken(string sid, SafeKernelHandle restrictedToken, string? profilePath)
+        {
+            if (bootPlan9AuthorizerTokens.TryGetValue(sid, out CachedPlan9AuthorizerToken? existingToken))
+            {
+                existingToken.Dispose();
+            }
+
+            bootPlan9AuthorizerTokens[sid] = new CachedPlan9AuthorizerToken(restrictedToken, profilePath);
+        }
         long bootStartTimestamp = Stopwatch.GetTimestamp();
         double gpuBringUpMs = 0;
         double fileCopyMs = 0;
@@ -2278,7 +2321,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                         computeSystemId,
                         plannedMounts[i].Share,
                         caller,
-                        cancellationToken).ConfigureAwait(false);
+                        cancellationToken,
+                        CacheBootPlan9AuthorizerToken).ConfigureAwait(false);
                     plannedMounts[i] = plannedMounts[i] with { Share = lockedShare };
                 }
             }
@@ -2436,7 +2480,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                         computeSystemId,
                         plannedMounts[i].Share,
                         caller,
-                        cancellationToken).ConfigureAwait(false);
+                        cancellationToken,
+                        CacheBootPlan9AuthorizerToken).ConfigureAwait(false);
                     plannedMounts[i] = plannedMounts[i] with { Share = lockedShare };
                 }
 
@@ -2793,7 +2838,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                         ReadOnly: mount.ReadOnly,
                         Share: mount.Share,
                         ConfiguredHostPath: mount.ConfiguredHostPath ?? mount.Share.Path,
-                        MountedAtUtc: DateTimeOffset.UtcNow));
+                        MountedAtUtc: DateTimeOffset.UtcNow,
+                        AuthorizerSid: caller.Sid));
                 }
             }
 
@@ -3194,7 +3240,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                 launchTargetIsDirectory: sessionLaunchTargetIsDirectory,
                 initialApiHookingEnabled: initialApiHookingEnabled,
                 supportsTelemetryStream: supportsTelemetryStream,
-                isResumingSavedState: restoringSavedState);
+                isResumingSavedState: restoringSavedState,
+                effectiveResources: effectiveProfile.Resources,
+                effectiveGpu: effectiveGpu,
+                rdpAuthorizedUserSid: caller.Sid,
+                initialPlan9AuthorizerTokens: bootPlan9AuthorizerTokens);
 
             session.LastKnownAgentInstanceId = initialAgentInstanceId;
             session.TrackInteractiveShellChildren = trackInteractiveShellChildren;
@@ -3245,7 +3295,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                         ReadOnly: extraMount.ReadOnly,
                         Share: extraMount.Share,
                         ConfiguredHostPath: extraMount.ConfiguredHostPath ?? extraMount.Share.Path,
-                        MountedAtUtc: DateTimeOffset.UtcNow));
+                        MountedAtUtc: DateTimeOffset.UtcNow,
+                        AuthorizerSid: caller.Sid));
                 }
             }
 
@@ -3400,6 +3451,13 @@ internal sealed partial class SandboxRuntimeCoordinator
                 {
                     HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, gpuDriverDiffVhdxPath, _logger);
                 }
+
+                foreach (CachedPlan9AuthorizerToken token in bootPlan9AuthorizerTokens.Values)
+                {
+                    token.Dispose();
+                }
+
+                bootPlan9AuthorizerTokens.Clear();
             }
         }
     }
@@ -3597,7 +3655,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 session.ComputeSystemId,
                                 share,
                                 caller,
-                                cancellationToken).ConfigureAwait(false);
+                                cancellationToken,
+                                session.CachePlan9AuthorizerToken).ConfigureAwait(false);
                             session.RecordExtraPlan9Share(lockedShare);
 
                             try
@@ -3635,7 +3694,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 ReadOnly: isReadOnly,
                                 Share: lockedShare,
                                 ConfiguredHostPath: item.HostPath,
-                                MountedAtUtc: DateTimeOffset.UtcNow));
+                                MountedAtUtc: DateTimeOffset.UtcNow,
+                                AuthorizerSid: caller.Sid));
                             SandboxDeliveryPlanner.TryAddWatchPath(newWatchPaths, seenWatchPaths, mountPoint);
 
                             launchDescriptor = SandboxDeliveryPlanner.BuildGuestLaunchDescriptor(item.HostPath, isDirectory: true, mountPoint, arguments);
@@ -3701,7 +3761,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 session.ComputeSystemId,
                                 share,
                                 caller,
-                                cancellationToken).ConfigureAwait(false);
+                                cancellationToken,
+                                session.CachePlan9AuthorizerToken).ConfigureAwait(false);
                             session.RecordExtraPlan9Share(lockedShare);
 
                             try
@@ -3739,7 +3800,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 ReadOnly: isReadOnly,
                                 Share: lockedShare,
                                 ConfiguredHostPath: item.HostPath,
-                                MountedAtUtc: DateTimeOffset.UtcNow));
+                                MountedAtUtc: DateTimeOffset.UtcNow,
+                                AuthorizerSid: caller.Sid));
                             SandboxDeliveryPlanner.TryAddWatchPath(newWatchPaths, seenWatchPaths, mountPoint);
                         }
                         else if (item.IsDirectory && item.EffectiveMode == FileDeliveryMode.Copy)

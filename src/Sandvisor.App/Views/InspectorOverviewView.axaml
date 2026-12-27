@@ -12,6 +12,17 @@
       <Panel Classes="SpecimenMetricHost">
         <Border Background="Transparent"
                 HorizontalAlignment="Center"
+                IsVisible="{Binding IsRestarting}"
+                ToolTip.Tip="{Binding SandboxesStatusRestarting, Source={x:Static loc:Loc.Instance}}">
+          <controls:SvgIcon Classes="RestartSpinIcon"
+                            Kind="Refresh"
+                            IconSize="12.5"
+                            StrokeThickness="1.75"
+                            VerticalAlignment="Center" />
+        </Border>
+
+        <Border Background="Transparent"
+                HorizontalAlignment="Center"
                 IsVisible="{Binding IsAgentTampered}"
                 ToolTip.Tip="{Binding AgentTamperedShort, Source={x:Static loc:Loc.Instance}}">
           <controls:SvgIcon Kind="Shield"

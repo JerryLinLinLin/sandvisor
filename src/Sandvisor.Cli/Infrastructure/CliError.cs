@@ -210,6 +210,17 @@ internal sealed class CliException : Exception
             return Timeout(rawMessage, command: command);
         }
 
+        if (string.Equals(code, IpcErrorCodes.SandboxRestarting, StringComparison.OrdinalIgnoreCase))
+        {
+            return new CliException(new CliErrorPayload(
+                Code: IpcErrorCodes.SandboxRestarting,
+                ExitCode: CliExitCodes.PreconditionFailed,
+                Message: rawMessage,
+                Hint: "Wait a few seconds for the sandbox to finish restarting and retry.",
+                Retryable: true,
+                Command: command));
+        }
+
         if (string.Equals(code, IpcErrorCodes.Plan9RestartRequired, StringComparison.OrdinalIgnoreCase))
         {
             return PreconditionFailed(

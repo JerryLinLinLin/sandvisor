@@ -55,6 +55,25 @@
     </Style.Animations>
   </Style>
 
+  <!-- Spinning Lucide Refresh Icon for In-Guest OS Reboot (GPU-Composited, Static Under Window.NoAnimations) -->
+  <Style Selector="controls|SvgIcon.RestartSpinIcon">
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+    <Setter Property="RenderTransformOrigin" Value="50%,50%" />
+    <Setter Property="controls:EffectiveVisibilityAnimation.Enable" Value="True" />
+  </Style>
+  <Style Selector="Window:not(.NoAnimations) controls|SvgIcon.RestartSpinIcon.ActiveAnim">
+    <Style.Animations>
+      <Animation Duration="0:0:1.1" IterationCount="INFINITE">
+        <KeyFrame Cue="0%">
+          <Setter Property="RotateTransform.Angle" Value="0" />
+        </KeyFrame>
+        <KeyFrame Cue="100%">
+          <Setter Property="RotateTransform.Angle" Value="360" />
+        </KeyFrame>
+      </Animation>
+    </Style.Animations>
+  </Style>
+
   <!-- Flat Choice Cards (Network Modes & New Sandbox Wizard) -->
   <Style Selector="Button.ChoiceCard">
     <Setter Property="Padding" Value="13,11" />

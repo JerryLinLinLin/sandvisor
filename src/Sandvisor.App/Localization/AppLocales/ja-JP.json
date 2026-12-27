@@ -67,6 +67,7 @@
   "Sandboxes.StatusSaved": "停止済み",
   "Sandboxes.StatusHibernated": "状態保存済み",
   "Sandboxes.StatusStarting": "起動中…",
+  "Sandboxes.StatusRestarting": "再起動中",
   "Sandboxes.StatusStopping": "終了中…",
   "Sandboxes.StatusCleaning": "終了して消去中…",
   "Sandboxes.StatusSavingState": "状態を保存中…",

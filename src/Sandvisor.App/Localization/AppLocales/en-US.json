@@ -67,6 +67,7 @@
   "Sandboxes.StatusSaved": "Stopped",
   "Sandboxes.StatusHibernated": "Saved state",
   "Sandboxes.StatusStarting": "Starting…",
+  "Sandboxes.StatusRestarting": "Restarting",
   "Sandboxes.StatusStopping": "Closing…",
   "Sandboxes.StatusCleaning": "Closing & cleaning up…",
   "Sandboxes.StatusSavingState": "Saving state…",

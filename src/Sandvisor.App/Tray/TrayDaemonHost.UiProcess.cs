@@ -371,6 +371,7 @@ internal sealed partial class TrayDaemonHost
                     return new TrayBridgeResponse(request.RequestId, Success: false, ErrorMessage: "Missing sandbox payload.");
                 }
 
+                int connectGraceSeconds = request.GracePeriodSeconds ?? Volatile.Read(ref _gracePeriodSeconds);
                 await _railController.ConnectAndLaunchAsync(
                     request.Sandbox,
                     request.Redirection,
@@ -378,8 +379,9 @@ internal sealed partial class TrayDaemonHost
                     request.GuestFilePath,
                     request.GuestWorkingDirectory,
                     request.Arguments,
-                    request.GracePeriodSeconds ?? Volatile.Read(ref _gracePeriodSeconds),
+                    connectGraceSeconds,
                     cancellationToken).ConfigureAwait(false);
+                TrackActiveDisplaySession(request.Sandbox, request.Redirection, connectGraceSeconds);
                 (Dictionary<string, int> workerPidsBySandbox, long workerPidsVersion) = CaptureWorkerProcessIdsSnapshot();
                 PushWorkerProcessIdsToUi();
                 UpdateBackgroundWatchdogSchedule();
@@ -392,6 +394,7 @@ internal sealed partial class TrayDaemonHost
             case TrayBridgeCommands.DisconnectSandbox:
                 if (!string.IsNullOrWhiteSpace(request.SandboxId))
                 {
+                    UntrackDisplaySession(request.SandboxId);
                     await _railController.DisconnectSandboxAsync(request.SandboxId).ConfigureAwait(false);
                     (Dictionary<string, int> remainingPids, long remainingVersion) = CaptureWorkerProcessIdsSnapshot();
                     PushWorkerProcessIdsToUi();
@@ -415,14 +418,31 @@ internal sealed partial class TrayDaemonHost
 
             case TrayBridgeCommands.ReconcileRunningSandboxes:
             {
-                IReadOnlyList<string> ids = request.ActiveSandboxIds ?? [];
-                Volatile.Write(ref _lastKnownRunningCount, ids.Count);
-                var activeSet = new HashSet<string>(ids, StringComparer.OrdinalIgnoreCase);
-                await _railController.ReconcileRunningSandboxesAsync(
-                    activeSet,
-                    includeMaintenance: request.IncludeMaintenanceInReconcile ?? false).ConfigureAwait(false);
+                bool includeMaint = request.IncludeMaintenanceInReconcile ?? false;
+                if (request.RunningSandboxes is not null)
+                {
+                    Volatile.Write(ref _lastKnownRunningCount, request.RunningSandboxes.Count);
+                    await ReconcileDisplaySessionsAsync(
+                        request.RunningSandboxes,
+                        includeMaintenance: includeMaint,
+                        hasRestartingTemplateMaintenance: request.HasRestartingTemplateMaintenance == true,
+                        hasActiveTemplateMaintenance: includeMaint
+                            ? HasAnyTemplateMaintenance(request.RunningSandboxes)
+                            : (request.HasActiveTemplateMaintenance == true || request.HasRestartingTemplateMaintenance == true)).ConfigureAwait(false);
+                }
+                else
+                {
+                    IReadOnlyList<string> ids = request.ActiveSandboxIds ?? [];
+                    Volatile.Write(ref _lastKnownRunningCount, ids.Count);
+                    var activeSet = new HashSet<string>(ids, StringComparer.OrdinalIgnoreCase);
+                    await _railController.ReconcileRunningSandboxesAsync(
+                        activeSet,
+                        includeMaintenance: includeMaint).ConfigureAwait(false);
+                }
+
                 (Dictionary<string, int> reconciledPids, long reconciledVersion) = CaptureWorkerProcessIdsSnapshot();
                 PushWorkerProcessIdsToUi();
+                UpdateBackgroundWatchdogSchedule();
                 return new TrayBridgeResponse(
                     request.RequestId,
                     Success: true,
@@ -688,6 +708,13 @@ internal sealed partial class TrayDaemonHost
 
     private void OnRailSessionDisconnected(string sandboxId, int reason, int extendedReason)
     {
+        const int LocalUserClosedDisconnectReason = 1;
+        if (reason == LocalUserClosedDisconnectReason
+            && sandboxId.StartsWith("maint-", StringComparison.OrdinalIgnoreCase))
+        {
+            UntrackDisplaySession(sandboxId);
+        }
+
         if (_bridgeServer.IsUiConnected && !_uiProcessClosing)
         {
             _ = _bridgeServer.TryPushEventAsync(
@@ -726,6 +753,7 @@ internal sealed partial class TrayDaemonHost
     private async Task HandleBackgroundRailDisconnectAsync(string sandboxId, int disconnectReason, int extendedDisconnectReason)
     {
         const string MaintPrefix = "maint-";
+        const int LocalUserClosedDisconnectReason = 1;
         bool isMaintenance = sandboxId.StartsWith(MaintPrefix, StringComparison.OrdinalIgnoreCase);
         bool isUnexpected = RailSessionManager.IsUnexpectedDisconnectReason(disconnectReason, extendedDisconnectReason);
 
@@ -745,13 +773,48 @@ internal sealed partial class TrayDaemonHost
                 return;
             }
 
-            RunningSandboxInfo? runningMatch = null;
-            for (int i = 0; i < statusResp.RunningSandboxes.Count; i++)
+            RunningSandboxInfo? runningMatch = FindRunningSandbox(statusResp.RunningSandboxes, sandboxId);
+            if (IsSandboxRebootingOrShuttingDown(runningMatch, isMaintenance, statusResp))
             {
-                if (string.Equals(statusResp.RunningSandboxes[i].SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+                MarkDisplaySessionPendingReconnect(sandboxId);
+                UpdateBackgroundWatchdogSchedule();
+                return;
+            }
+
+            // Defer non-user disconnects once (2.5s) to distinguish early guest OS reboot RDP drops
+            // from genuine transport failures before showing an error toast or waking --ui.
+            if (disconnectReason != LocalUserClosedDisconnectReason
+                && (runningMatch is not null || (isMaintenance && !statusResp.HasAdminAccess && statusResp.HasActiveTemplateMaintenance)))
+            {
+                string? observedVmId = runningMatch?.ComputeSystemId;
+                await Task.Delay(s_unexpectedDisconnectReprobeDelay, _shutdownCts.Token).ConfigureAwait(false);
+
+                statusResp = await _backend.SendAsync(
+                    new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
+                    _shutdownCts.Token).ConfigureAwait(false);
+                if (!statusResp.Success || statusResp.RunningSandboxes is null)
                 {
-                    runningMatch = statusResp.RunningSandboxes[i];
-                    break;
+                    return;
+                }
+
+                runningMatch = FindRunningSandbox(statusResp.RunningSandboxes, sandboxId);
+                if (IsSandboxRebootingOrShuttingDown(runningMatch, isMaintenance, statusResp))
+                {
+                    MarkDisplaySessionPendingReconnect(sandboxId);
+                    UpdateBackgroundWatchdogSchedule();
+                    return;
+                }
+
+                if (runningMatch is not null
+                    && !string.IsNullOrWhiteSpace(observedVmId)
+                    && !string.Equals(runningMatch.ComputeSystemId, observedVmId, StringComparison.OrdinalIgnoreCase))
+                {
+                    await ReconcileDisplaySessionsAsync(
+                        statusResp.RunningSandboxes,
+                        includeMaintenance: statusResp.HasAdminAccess,
+                        hasRestartingTemplateMaintenance: statusResp.HasRestartingTemplateMaintenance,
+                        hasActiveTemplateMaintenance: statusResp.HasActiveTemplateMaintenance).ConfigureAwait(false);
+                    return;
                 }
             }
 
@@ -792,7 +855,6 @@ internal sealed partial class TrayDaemonHost
                 // Standard-user GetStatus omits maint-* sessions when the caller lacks an admin lease.
                 // Reason 1 is local user-initiated close of the Full-Desktop RDP window; wake --ui so
                 // the user receives the one-click "Seal now / Keep running" confirmation modal.
-                const int LocalUserClosedDisconnectReason = 1;
                 bool shouldPromptSeal = runningMatch is not null
                     || (!statusResp.HasAdminAccess && disconnectReason == LocalUserClosedDisconnectReason);
                 if (shouldPromptSeal)

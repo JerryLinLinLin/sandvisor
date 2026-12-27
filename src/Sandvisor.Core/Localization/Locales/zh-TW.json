@@ -406,5 +406,16 @@
   "Activity.ForensicHoldTriggered": "{0} 已進入鑑識保留狀態",
   "Activity.ForensicHoldTriggeredDetail": "偵測到異常竄改或終止行為，已保留沙盒磁碟與行為紀錄以供分析",
   "Activity.ApiHookTamperDetected": "在 {0} 中偵測到 API 監視竄改嘗試",
-  "Activity.ApiHookTamperDetectedDetail": "{0}"
+  "Activity.ApiHookTamperDetectedDetail": "{0}",
+  "ServiceErr.SandboxRestarting": "沙盒「{0}」正在重新啟動，請等待完成後重試。",
+  "Activity.SandboxRebooted": "已重新啟動 {0}",
+  "Activity.SandboxRebootedDetail": "由沙盒內系統發起重新啟動並已恢復執行",
+  "Activity.MaintenanceRebooted": "已重新啟動 {0} 編輯器",
+  "Activity.MaintenanceRebootedDetail": "由範本編輯桌面內發起重新啟動並已恢復執行",
+  "Activity.SandboxRebootFailed": "無法重新啟動 {0}",
+  "Activity.SandboxRebootLoopStopped": "已停止反覆重新啟動的 {0}",
+  "Activity.SandboxRebootLoopStoppedDetail": "該沙盒短時間內連續重新啟動次數過多，已自動停止",
+  "Activity.SandboxGuestCrashed": "{0} 意外停止",
+  "Activity.SandboxGuestCrashedDetail": "沙盒內的 Windows 系統發生當機或嚴重錯誤",
+  "Activity.RebootPlan9ShareSkipped": "重新啟動 {1} 後已略過無法使用的共用資料夾「{0}」"
 }

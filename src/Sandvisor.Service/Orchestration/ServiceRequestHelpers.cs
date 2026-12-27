@@ -106,6 +106,13 @@ internal static class ServiceRequestHelpers
             ErrorMessage: SandvisorLocalizer.Format("ServiceErr.InvalidResourceName", ResourceNameValidator.MaxLength),
             ErrorCode: IpcErrorCodes.InvalidArgument);
 
+    public static IpcResponse SandboxRestartingResponse(string requestId, string sandboxName) =>
+        new(
+            RequestId: requestId,
+            Success: false,
+            ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxRestarting", sandboxName),
+            ErrorCode: IpcErrorCodes.SandboxRestarting);
+
     public static (string OutputPath, bool WriteAsCaller) ResolveCallerExportOutputPath(
         string dataRootPath,
         string adminSubdirectoryName,
@@ -198,6 +205,11 @@ internal static class ServiceRequestHelpers
                 Success: false,
                 ErrorMessage: SandvisorLocalizer.Get("ServiceErr.AccessDenied"),
                 ErrorCode: IpcErrorCodes.AccessDenied));
+        }
+
+        if (session.State == SandboxInstanceState.Restarting)
+        {
+            return (null, SandboxRestartingResponse(requestId, session.Name));
         }
 
         if (session.AgentHealth != GuestAgentHealth.Healthy)

@@ -356,7 +356,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         for (int i = 0; i < runningSandboxes.Count; i++)
         {
             RunningSandboxInfo running = runningSandboxes[i];
-            if (running.State == SandboxInstanceState.Maintenance)
+            if (running.IsTemplateMaintenance)
             {
                 string? maintTemplateId = !string.IsNullOrWhiteSpace(running.MaintenanceTemplateId)
                     ? running.MaintenanceTemplateId

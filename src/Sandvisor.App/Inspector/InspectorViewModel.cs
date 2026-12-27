@@ -225,6 +225,9 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(ShowAgentUnresponsiveBanner))]
     [NotifyPropertyChangedFor(nameof(ShowMonitoringDisabledBanner))]
     [NotifyPropertyChangedFor(nameof(IsSelectedRunning))]
+    [NotifyPropertyChangedFor(nameof(IsSelectedRestarting))]
+    [NotifyPropertyChangedFor(nameof(ShowSelectedStatusDot))]
+    [NotifyPropertyChangedFor(nameof(ShowSelectedStatusNormal))]
     [NotifyPropertyChangedFor(nameof(IsSelectedRunningHealthy))]
     [NotifyPropertyChangedFor(nameof(IsSelectedAgentUnresponsive))]
     [NotifyPropertyChangedFor(nameof(IsSelectedAgentTampered))]
@@ -251,6 +254,12 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
     public bool IsSelectedRunning => _summary?.IsRunning ?? SelectedSandbox?.IsRunning ?? false;
 
+    public bool IsSelectedRestarting => SelectedSandbox?.IsRestarting ?? false;
+
+    public bool ShowSelectedStatusDot => !IsSelectedRestarting;
+
+    public bool ShowSelectedStatusNormal => !IsSelectedRestarting && !IsSelectedAgentDegraded;
+
     private GuestAgentHealth EffectiveAgentHealth
     {
         get
@@ -271,23 +280,25 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         }
     }
 
-    public bool IsSelectedAgentTampered => IsSelectedRunning && EffectiveAgentHealth == GuestAgentHealth.Tampered;
+    public bool IsSelectedAgentTampered => IsSelectedRunning && !IsSelectedRestarting && EffectiveAgentHealth == GuestAgentHealth.Tampered;
 
-    public bool IsSelectedAgentUnresponsive => IsSelectedRunning && EffectiveAgentHealth == GuestAgentHealth.Unresponsive;
+    public bool IsSelectedAgentUnresponsive => IsSelectedRunning && !IsSelectedRestarting && EffectiveAgentHealth == GuestAgentHealth.Unresponsive;
 
     public bool IsSelectedAgentDegraded => IsSelectedAgentUnresponsive || IsSelectedAgentTampered;
 
-    public bool IsSelectedRunningHealthy => IsSelectedRunning && !IsSelectedAgentDegraded;
+    public bool IsSelectedRunningHealthy => IsSelectedRunning && !IsSelectedRestarting && !IsSelectedAgentDegraded;
 
     public bool IsSelectedStopped => HasSelectedSandbox && !IsSelectedRunning;
 
-    public string SelectedStatusLabel => IsSelectedAgentTampered
-        ? Loc.Instance.AgentTamperedShort
-        : IsSelectedAgentUnresponsive
-            ? Loc.Instance.AgentUnresponsiveShort
-            : IsSelectedRunning
-                ? Loc.Instance.SandboxesStatusRunning
-                : Loc.Instance.SandboxesStatusSaved;
+    public string SelectedStatusLabel => IsSelectedRestarting
+        ? Loc.Instance.SandboxesStatusRestarting
+        : IsSelectedAgentTampered
+            ? Loc.Instance.AgentTamperedShort
+            : IsSelectedAgentUnresponsive
+                ? Loc.Instance.AgentUnresponsiveShort
+                : IsSelectedRunning
+                    ? Loc.Instance.SandboxesStatusRunning
+                    : Loc.Instance.SandboxesStatusSaved;
 
     public bool CanOfflineScan => _summary?.CanOfflineScan ?? SelectedSandbox?.CanOfflineScan ?? false;
 
@@ -325,13 +336,16 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     public bool CanExtractAllArtifacts => SelectedSandbox is not null
         && HasExtractableFiles
         && !IsExtracting
+        && !IsSelectedRestarting
         && !IsSelectedAgentDegraded;
 
-    public string ExportAllTooltip => IsSelectedAgentDegraded
-        ? Loc.Instance.AgentUnavailableControlTooltip
-        : HasExtractableFiles
-            ? Loc.Instance.InspectorExportAllTooltip
-            : Loc.Instance.InspectorNoExtractableArtifactsTooltip;
+    public string ExportAllTooltip => IsSelectedRestarting
+        ? Loc.Instance.SandboxesStatusRestarting
+        : IsSelectedAgentDegraded
+            ? Loc.Instance.AgentUnavailableControlTooltip
+            : HasExtractableFiles
+                ? Loc.Instance.InspectorExportAllTooltip
+                : Loc.Instance.InspectorNoExtractableArtifactsTooltip;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanDumpSelectedProcess))]
@@ -808,20 +822,26 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
     public bool CanDumpSelectedProcess => SelectedDetail is { CanDumpMemory: true }
         && IsSelectedRunning
+        && !IsSelectedRestarting
         && !IsDumpingMemory
         && !IsSelectedAgentDegraded;
 
-    public string? DumpMemoryTooltip => IsSelectedAgentDegraded
-        ? Loc.Instance.AgentUnavailableControlTooltip
-        : null;
+    public string? DumpMemoryTooltip => IsSelectedRestarting
+        ? Loc.Instance.SandboxesStatusRestarting
+        : IsSelectedAgentDegraded
+            ? Loc.Instance.AgentUnavailableControlTooltip
+            : null;
 
     public bool CanExtractSelectedArtifact => SelectedDetail is { CanExtractArtifact: true }
         && !IsExtracting
+        && !IsSelectedRestarting
         && !IsSelectedAgentDegraded;
 
-    public string? ExtractSingleArtifactTooltip => IsSelectedAgentDegraded
-        ? Loc.Instance.AgentUnavailableControlTooltip
-        : null;
+    public string? ExtractSingleArtifactTooltip => IsSelectedRestarting
+        ? Loc.Instance.SandboxesStatusRestarting
+        : IsSelectedAgentDegraded
+            ? Loc.Instance.AgentUnavailableControlTooltip
+            : null;
 
     // ---------- Public Synchronization & Entry Points ----------
 
@@ -845,6 +865,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             string Id,
             string Name,
             bool IsRunning,
+            bool IsRestarting,
             bool CanOfflineScan,
             GuestAgentHealth AgentHealth,
             string TemplateName,
@@ -857,7 +878,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         for (int i = 0; i < runningSandboxes.Count; i++)
         {
             RunningSandboxInfo r = runningSandboxes[i];
-            if (r.State == SandboxInstanceState.Maintenance || !seen.Add(r.SandboxId))
+            if (r.IsTemplateMaintenance || !seen.Add(r.SandboxId))
             {
                 continue;
             }
@@ -883,6 +904,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 r.SandboxId,
                 r.Name,
                 true,
+                r.State == SandboxInstanceState.Restarting,
                 hasProfileDisk,
                 r.AgentHealth,
                 templateName,
@@ -910,6 +932,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             desired.Add((
                 p.Id,
                 p.Name,
+                false,
                 false,
                 canScan,
                 GuestAgentHealth.Healthy,
@@ -956,6 +979,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
                     item.Name = entry.Name;
                     item.IsRunning = entry.IsRunning;
+                    item.IsRestarting = entry.IsRestarting;
                     item.CanOfflineScan = entry.CanOfflineScan;
                     item.AgentHealth = entry.AgentHealth;
                     item.TemplateName = entry.TemplateName;
@@ -986,7 +1010,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                         entry.LaunchTargetPath,
                         entry.LaunchTargetIsDirectory,
                         entry.LastUsedAtUtc,
-                        entry.IsMonitoringEnabled);
+                        entry.IsMonitoringEnabled,
+                        entry.IsRestarting);
                     Sandboxes.Insert(i, item);
                     RequestLaunchIconForOption(item);
                 }
@@ -2190,6 +2215,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             || !SelectedDetail.CanExtractArtifact
             || string.IsNullOrWhiteSpace(SelectedDetail.TargetGuestPath)
             || IsExtracting
+            || IsSelectedRestarting
             || IsSelectedAgentDegraded)
         {
             return;
@@ -2203,6 +2229,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         return row is { CanExtract: true }
             && !string.IsNullOrWhiteSpace(row.Path)
             && !IsExtracting
+            && !IsSelectedRestarting
             && !IsSelectedAgentDegraded
             && SelectedSandbox is not null;
     }
@@ -3152,6 +3179,9 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(ShowAgentUnresponsiveBanner));
         OnPropertyChanged(nameof(ShowMonitoringDisabledBanner));
         OnPropertyChanged(nameof(IsSelectedRunning));
+        OnPropertyChanged(nameof(IsSelectedRestarting));
+        OnPropertyChanged(nameof(ShowSelectedStatusDot));
+        OnPropertyChanged(nameof(ShowSelectedStatusNormal));
         OnPropertyChanged(nameof(IsSelectedRunningHealthy));
         OnPropertyChanged(nameof(IsSelectedAgentUnresponsive));
         OnPropertyChanged(nameof(IsSelectedAgentTampered));

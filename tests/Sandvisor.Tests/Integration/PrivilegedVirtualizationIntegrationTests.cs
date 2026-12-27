@@ -3932,4 +3932,150 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
             CreatedAtUtc: now,
             LastUsedAtUtc: now);
     }
+
+    [Fact]
+    public async Task GuestInitiatedOsRebootCompletesColdRebootWithFreshSessionKeyAndExecContinuity()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (SoftwareTemplateRecord? hostTemplate, BaseImageRecord? hostBase, string? templateVhdx) = TryResolveHostTemplate();
+        if (string.IsNullOrWhiteSpace(templateVhdx) || hostTemplate is null || hostBase is null)
+        {
+            return;
+        }
+
+        string? hostGuestAgent = Environment.GetEnvironmentVariable(TestAotGuestAgentEnvVar);
+        string? hostBinDir = !string.IsNullOrWhiteSpace(hostGuestAgent) && File.Exists(hostGuestAgent)
+            ? Path.GetDirectoryName(hostGuestAgent)
+            : null;
+
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"SandvisorLiveRebootE2E_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        string dataRoot = Path.Combine(tempRoot, "data-root");
+
+        try
+        {
+            using var configStore = new SandvisorConfigStore(dataRoot);
+            configStore.EnsureDirectoryStructure();
+            _ = await configStore.UpsertBaseImageAsync(hostBase, ct);
+            _ = await configStore.UpsertTemplateAsync(hostTemplate, ct);
+
+            var hcsManager = new HcsComputeManager();
+            using var hcnManager = new HcnNetworkManager(wfpSubLayerKey: Guid.NewGuid());
+            var vhdxManager = new VhdxManager();
+            await using var standbyPool = new WarmStandbyPool(configStore, hcsManager, hcnManager, vhdxManager);
+            var guestClient = new GuestControlClient(NullLogger.Instance, hostBinaryDirectory: hostBinDir);
+            var runtime = new SandboxRuntimeCoordinator(
+                configStore,
+                hcsManager,
+                hcnManager,
+                vhdxManager,
+                standbyPool,
+                guestClient,
+                NullLogger.Instance);
+
+            string currentSid = ProcessTokenHelper.GetCurrentUserSid();
+            var caller = new CallerIdentityInfo(
+                ProcessId: Environment.ProcessId,
+                Sid: currentSid,
+                IsElevatedAdmin: true,
+                SessionId: Process.GetCurrentProcess().SessionId);
+
+            string? sandboxId = null;
+            try
+            {
+                IpcResponse launchResp = await runtime.HandleLaunchSandboxAsync(
+                    requestId: Guid.NewGuid().ToString("N"),
+                    launchRequest: new LaunchSandboxRequest(
+                        TargetPath: null,
+                        Arguments: null,
+                        LifecycleMode: LifecycleMode.Persistent,
+                        TemplateId: hostTemplate.Id,
+                        NetworkOverride: NetworkIsolationMode.AirGapped,
+                        BehaviorMonitoringOverride: false,
+                        GpuModeOverride: GpuMode.Disabled),
+                    caller: caller,
+                    cancellationToken: ct);
+                Assert.True(launchResp.Success, launchResp.ErrorMessage);
+                RunningSandboxInfo initial = Assert.IsType<RunningSandboxInfo>(launchResp.LaunchedSandbox);
+                sandboxId = initial.SandboxId;
+                string initialVmId = initial.ComputeSystemId;
+
+                Assert.True(runtime.TryGetRunningSession(sandboxId, out ActiveSandboxSession? initialSession) && initialSession is not null);
+
+                // Trigger a real Windows OS reboot from inside the guest.
+                GuestControlResponse rebootExec = await guestClient.SendRequestAsync(
+                    initialSession.RuntimeVmId,
+                    new GuestControlRequest(
+                        RequestId: Guid.NewGuid().ToString("N"),
+                        Command: GuestControlCommands.LaunchProcess,
+                        ExecutablePath: @"C:\Windows\System32\shutdown.exe",
+                        Arguments: "/r /t 0 /f"),
+                    TimeSpan.FromSeconds(15),
+                    ct);
+                Assert.True(rebootExec.Success, rebootExec.ErrorMessage);
+
+                bool sawRestarting = false;
+                DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(180);
+                ActiveSandboxSession? postRebootSession = null;
+
+                while (DateTimeOffset.UtcNow < deadline)
+                {
+                    if (runtime.TryGetRunningSession(sandboxId, out ActiveSandboxSession? cur) && cur is not null)
+                    {
+                        Assert.NotEqual(GuestAgentHealth.Tampered, cur.AgentHealth);
+                        Assert.False(cur.IsForensicHoldActive);
+                        if (cur.State == SandboxInstanceState.Restarting)
+                        {
+                            sawRestarting = true;
+                        }
+                        else if (cur.State == SandboxInstanceState.Running
+                            && !string.Equals(cur.ComputeSystemId, initialVmId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            postRebootSession = cur;
+                            break;
+                        }
+                    }
+
+                    await Task.Delay(250, ct);
+                }
+
+                Assert.NotNull(postRebootSession);
+                Assert.True(sawRestarting || postRebootSession.RebootCount >= 1);
+                Assert.Equal(1, postRebootSession.RebootCount);
+                Assert.Equal(GuestAgentHealth.Healthy, postRebootSession.AgentHealth);
+                Assert.False(postRebootSession.IsForensicHoldActive);
+
+                // Confirm fresh K_vm session authentication works end-to-end after cold re-boot.
+                GuestAgentIdentity postIdentity = await guestClient.PingIdentityAsync(postRebootSession.RuntimeVmId, ct);
+                Assert.True(postIdentity.Ready);
+            }
+            finally
+            {
+                if (!string.IsNullOrWhiteSpace(sandboxId))
+                {
+                    _ = await runtime.HandleStopSandboxAsync(
+                        Guid.NewGuid().ToString("N"),
+                        sandboxId,
+                        caller,
+                        CancellationToken.None);
+                }
+            }
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(tempRoot))
+                {
+                    Directory.Delete(tempRoot, recursive: true);
+                }
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+    }
 }

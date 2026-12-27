@@ -212,9 +212,9 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
     public bool ShowSessionMountsSection => IsSelectedSandboxRunning && !IsSelectedSandboxOutdated;
 
-    public bool CanManageSessionMounts => ShowSessionMountsSection && !IsSelectedSandboxAgentUnresponsive;
+    public bool CanManageSessionMounts => ShowSessionMountsSection && !IsSelectedSandboxRestarting && !IsSelectedSandboxAgentUnresponsive;
 
-    public double SessionMountsOpacity => IsSelectedSandboxAgentUnresponsive ? 0.46 : 1.0;
+    public double SessionMountsOpacity => (IsSelectedSandboxAgentUnresponsive || IsSelectedSandboxRestarting) ? 0.46 : 1.0;
 
     public ObservableCollection<SnapshotItemViewModel> EditSnapshots { get; } = [];
 
@@ -344,6 +344,9 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(HasSelectedSandbox))]
     [NotifyPropertyChangedFor(nameof(HasNoSelectedSandbox))]
     [NotifyPropertyChangedFor(nameof(IsSelectedSandboxRunning))]
+    [NotifyPropertyChangedFor(nameof(IsSelectedSandboxRestarting))]
+    [NotifyPropertyChangedFor(nameof(ShowSelectedRestartSpinIcon))]
+    [NotifyPropertyChangedFor(nameof(ShowSelectedStatusDot))]
     [NotifyPropertyChangedFor(nameof(IsSelectedSandboxPersistent))]
     [NotifyPropertyChangedFor(nameof(IsSelectedSandboxTemporary))]
     [NotifyPropertyChangedFor(nameof(IsSelectedSandboxOutdated))]
@@ -357,6 +360,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsSelectedDotBlue))]
     [NotifyPropertyChangedFor(nameof(SelectedNameOpacity))]
     [NotifyPropertyChangedFor(nameof(ShowSelectedStatusNormal))]
+    [NotifyPropertyChangedFor(nameof(ShowSelectedStatusRestarting))]
     [NotifyPropertyChangedFor(nameof(ShowSelectedStatusWarn))]
     [NotifyPropertyChangedFor(nameof(ShowSelectedOutdatedBanner))]
     [NotifyPropertyChangedFor(nameof(ShowSelectedAgentUnresponsiveBanner))]
@@ -412,6 +416,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     public bool CanRestartSelectedNow => IsHostEnvironmentReady
         && !IsSelectedSandboxOutdated
         && IsSelectedSandboxRunning
+        && !IsSelectedSandboxRestarting
         && IsSelectedSandboxPersistent
         && EditLifecycleMode == LifecycleMode.Persistent
         && !IsSelectedSandboxBusy
@@ -462,34 +467,42 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
     public bool CanEditLiveShares => !IsSelectedSandboxOutdated
         && CanEditTemporarySharesLive
+        && !IsSelectedSandboxRestarting
         && !IsSelectedSandboxAgentUnresponsive;
 
-    public double SharedFoldersOpacity => IsSelectedSandboxAgentUnresponsive && CanEditTemporarySharesLive
+    public double SharedFoldersOpacity => (IsSelectedSandboxAgentUnresponsive || IsSelectedSandboxRestarting) && CanEditTemporarySharesLive
         ? 0.46
         : 1.0;
 
-    public string? SharedFoldersTooltip => IsSelectedSandboxAgentUnresponsive
-        ? Loc.Instance.AgentUnavailableControlTooltip
-        : null;
+    public string? SharedFoldersTooltip => IsSelectedSandboxRestarting
+        ? Loc.Instance.SandboxesStatusRestarting
+        : IsSelectedSandboxAgentUnresponsive
+            ? Loc.Instance.AgentUnavailableControlTooltip
+            : null;
 
     public bool CanToggleBehaviorMonitoring => !IsSelectedSandboxOutdated
+        && !IsSelectedSandboxRestarting
         && !IsSelectedSandboxAgentUnresponsive;
 
     public double BehaviorMonitoringOpacity => CanToggleBehaviorMonitoring ? 1.0 : 0.46;
 
-    public string? BehaviorMonitoringTooltip => IsSelectedSandboxAgentUnresponsive
-        ? Loc.Instance.AgentUnavailableControlTooltip
-        : null;
+    public string? BehaviorMonitoringTooltip => IsSelectedSandboxRestarting
+        ? Loc.Instance.SandboxesStatusRestarting
+        : IsSelectedSandboxAgentUnresponsive
+            ? Loc.Instance.AgentUnavailableControlTooltip
+            : null;
 
     public bool CanToggleApiHooking => CanToggleBehaviorMonitoring && EditEnableBehaviorMonitoring;
 
     public double ApiHookingOpacity => CanToggleApiHooking ? 1.0 : 0.46;
 
-    public string? ApiHookingTooltip => IsSelectedSandboxAgentUnresponsive
-        ? Loc.Instance.AgentUnavailableControlTooltip
-        : !EditEnableBehaviorMonitoring
-            ? Loc.Instance.SandboxesApiHookingRequiresMonitoringTooltip
-            : null;
+    public string? ApiHookingTooltip => IsSelectedSandboxRestarting
+        ? Loc.Instance.SandboxesStatusRestarting
+        : IsSelectedSandboxAgentUnresponsive
+            ? Loc.Instance.AgentUnavailableControlTooltip
+            : !EditEnableBehaviorMonitoring
+                ? Loc.Instance.SandboxesApiHookingRequiresMonitoringTooltip
+                : null;
 
     public bool CanUseSingleCopyShare => !IsSelectedSandboxTemporary;
 
@@ -512,6 +525,12 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     public bool HasNoSelectedSandbox => SelectedSandboxItem is null;
 
     public bool IsSelectedSandboxRunning => SelectedSandboxItem is { IsRunning: true };
+
+    public bool IsSelectedSandboxRestarting => SelectedSandboxItem is { IsRestarting: true };
+
+    public bool ShowSelectedRestartSpinIcon => SelectedSandboxItem is { ShowRestartSpinIcon: true };
+
+    public bool ShowSelectedStatusDot => SelectedSandboxItem is { ShowStatusDot: true };
 
     public bool IsSelectedSandboxPersistent => SelectedSandboxItem is { IsPersistentProfile: true };
 
@@ -539,15 +558,22 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
     public bool ShowSelectedStatusNormal => IsSelectedSandboxNotBusy
         && !IsSelectedSandboxOutdated
+        && !IsSelectedSandboxRestarting
         && !IsSelectedSandboxAgentUnresponsive;
 
+    public bool ShowSelectedStatusRestarting => IsSelectedSandboxNotBusy
+        && !IsSelectedSandboxOutdated
+        && IsSelectedSandboxRestarting;
+
     public bool ShowSelectedStatusWarn => IsSelectedSandboxNotBusy
+        && !IsSelectedSandboxRestarting
         && (IsSelectedSandboxOutdated || IsSelectedSandboxAgentUnresponsive);
 
     public bool ShowSelectedOutdatedBanner => HasSelectedSandbox && IsSelectedSandboxOutdated && IsSelectedSandboxNotBusy;
 
     public bool ShowSelectedAgentUnresponsiveBanner => HasSelectedSandbox
         && IsSelectedSandboxAgentUnresponsive
+        && !IsSelectedSandboxRestarting
         && IsSelectedSandboxNotBusy;
 
     public bool ShowAgentRestartButton => IsSelectedSandboxPersistent
@@ -569,6 +595,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         {
             IsBusy: false,
             IsOutdated: false,
+            IsRestarting: false,
             IsAgentUnresponsive: false,
         };
 
@@ -593,6 +620,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             IsBusy: false,
             CanSaveState: true,
             IsOutdated: false,
+            IsRestarting: false,
             IsAgentUnresponsive: false,
         };
 
@@ -609,15 +637,17 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     public bool CanDeleteSelected => SelectedSandboxItem is { IsBusy: false } item
         && (item.IsPersistentProfile || item.IsOutdated);
 
-    public bool CanRenameSelected => SelectedSandboxItem is { IsBusy: false, IsOutdated: false };
+    public bool CanRenameSelected => SelectedSandboxItem is { IsBusy: false, IsOutdated: false, IsRestarting: false };
 
     public string LaunchTooltip => !IsHostEnvironmentReady
         ? Loc.Instance.HomeEnvBlockedTooltip
         : IsSelectedSandboxOutdated
             ? Loc.Instance.SandboxesOutdatedActionBlockedTooltip
-            : IsSelectedSandboxAgentUnresponsive
-                ? Loc.Instance.AgentUnavailableControlTooltip
-                : Loc.Instance.SandboxesLaunchFocusTooltip;
+            : IsSelectedSandboxRestarting
+                ? Loc.Instance.SandboxesStatusRestarting
+                : IsSelectedSandboxAgentUnresponsive
+                    ? Loc.Instance.AgentUnavailableControlTooltip
+                    : Loc.Instance.SandboxesLaunchFocusTooltip;
 
     public string StopTooltip => IsSelectedSandboxOutdated
         ? Loc.Instance.SandboxesOutdatedActionBlockedTooltip
@@ -627,23 +657,25 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
     public string HibernateTooltip => IsSelectedSandboxOutdated
         ? Loc.Instance.SandboxesOutdatedActionBlockedTooltip
-        : IsSelectedSandboxAgentUnresponsive
-            ? Loc.Instance.AgentUnavailableControlTooltip
-            : SelectedSandboxItem is
-            {
-                IsRunning: true,
-                IsPersistentProfile: true,
-                LifecycleMode: LifecycleMode.Persistent,
-                CanSaveState: false,
-            } item
-                ? item.HasGpuPv
-                    ? Loc.Instance.SandboxesHibernateUnavailableGpuTooltip
-                    : item.HasPendingHardwareRestart
-                        ? Loc.Instance.SandboxesHibernateUnavailablePendingRestartTooltip
-                        : item.HasPlan9Device
-                            ? Loc.Instance.SandboxesHibernateUnavailableSharesTooltip
-                            : Loc.Instance.SandboxesHibernateUnavailableTooltip
-                : Loc.Instance.SandboxesHibernateTooltip;
+        : IsSelectedSandboxRestarting
+            ? Loc.Instance.SandboxesStatusRestarting
+            : IsSelectedSandboxAgentUnresponsive
+                ? Loc.Instance.AgentUnavailableControlTooltip
+                : SelectedSandboxItem is
+                {
+                    IsRunning: true,
+                    IsPersistentProfile: true,
+                    LifecycleMode: LifecycleMode.Persistent,
+                    CanSaveState: false,
+                } item
+                    ? item.HasGpuPv
+                        ? Loc.Instance.SandboxesHibernateUnavailableGpuTooltip
+                        : item.HasPendingHardwareRestart
+                            ? Loc.Instance.SandboxesHibernateUnavailablePendingRestartTooltip
+                            : item.HasPlan9Device
+                                ? Loc.Instance.SandboxesHibernateUnavailableSharesTooltip
+                                : Loc.Instance.SandboxesHibernateUnavailableTooltip
+                    : Loc.Instance.SandboxesHibernateTooltip;
 
     public string SnapshotTooltip => IsSelectedSandboxOutdated
         ? Loc.Instance.SandboxesOutdatedActionBlockedTooltip
@@ -903,6 +935,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         Dictionary<string, SandboxProfile> incomingById = new(StringComparer.OrdinalIgnoreCase);
         HashSet<string> temporaryIds = new(StringComparer.OrdinalIgnoreCase);
 
+        bool selectedFinishedRestarting = false;
         for (int i = 0; i < state.Sandboxes.Count; i++)
         {
             incomingById[state.Sandboxes[i].Id] = state.Sandboxes[i];
@@ -911,7 +944,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         for (int i = 0; i < runningSandboxes.Count; i++)
         {
             RunningSandboxInfo running = runningSandboxes[i];
-            if (running.State == SandboxInstanceState.Maintenance
+            if (running.IsTemplateMaintenance
                 || incomingById.ContainsKey(running.SandboxId))
             {
                 continue;
@@ -943,11 +976,13 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 ? GuestEnvironmentCompatibility.IsSandboxOutdated(state, transientProfile)
                 : !GuestEnvironmentCompatibility.HasAnyCompatibleBaseImage(state);
             bool hasRwShare = HasActiveReadWriteShare(running);
+            bool isRestarting = running.State == SandboxInstanceState.Restarting;
             SandboxListItemViewModel? existingItem = FindListItem(running.SandboxId);
             if (existingItem is not null)
             {
                 existingItem.Profile = transientProfile;
                 existingItem.IsRunning = true;
+                existingItem.IsRestarting = isRestarting;
                 existingItem.CanSaveState = running.CanSaveState;
                 existingItem.HasPlan9Device = running.HasPlan9Device;
                 existingItem.HasGpuPv = running.HasGpuPv;
@@ -969,7 +1004,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                     agentHealth: running.AgentHealth,
                     hasGpuPv: running.HasGpuPv,
                     hasPendingHardwareRestart: running.HasPendingHardwareRestart,
-                    hasActiveReadWriteShare: hasRwShare)
+                    hasActiveReadWriteShare: hasRwShare,
+                    isRestarting: isRestarting)
                 {
                     BusyAction = busyAction,
                 };
@@ -981,6 +1017,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         {
             SandboxProfile profile = state.Sandboxes[i];
             bool isRunning = _runningById.TryGetValue(profile.Id, out RunningSandboxInfo? runInfo);
+            bool isRestarting = isRunning && runInfo?.State == SandboxInstanceState.Restarting;
             bool canSaveState = runInfo?.CanSaveState ?? false;
             bool hasPlan9Device = runInfo?.HasPlan9Device ?? false;
             bool hasGpuPv = runInfo?.HasGpuPv ?? false;
@@ -994,8 +1031,17 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             SandboxListItemViewModel? existingItem = FindListItem(profile.Id);
             if (existingItem is not null)
             {
+                if (string.Equals(profile.Id, previousSelectedId, StringComparison.OrdinalIgnoreCase)
+                    && existingItem.IsRestarting
+                    && !isRestarting
+                    && isRunning)
+                {
+                    selectedFinishedRestarting = true;
+                }
+
                 existingItem.Profile = profile;
                 existingItem.IsRunning = isRunning;
+                existingItem.IsRestarting = isRestarting;
                 existingItem.CanSaveState = canSaveState;
                 existingItem.HasPlan9Device = hasPlan9Device;
                 existingItem.HasGpuPv = hasGpuPv;
@@ -1017,7 +1063,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                     agentHealth: agentHealth,
                     hasGpuPv: hasGpuPv,
                     hasPendingHardwareRestart: hasPendingHardwareRestart,
-                    hasActiveReadWriteShare: hasRwShare)
+                    hasActiveReadWriteShare: hasRwShare,
+                    isRestarting: isRestarting)
                 {
                     BusyAction = busyAction,
                 };
@@ -1043,7 +1090,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 LoadEditorFromProfile(nextSelection.Profile);
             }
 
-            if (!nextSelection.IsRunning && HasPendingRestartNotice)
+            if ((!nextSelection.IsRunning || selectedFinishedRestarting) && HasPendingRestartNotice)
             {
                 ClearPendingRestartNotice();
             }
@@ -1977,6 +2024,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         if (SelectedSandboxItem is null
             || SelectedSandboxItem.IsBusy
             || SelectedSandboxItem.IsOutdated
+            || SelectedSandboxItem.IsRestarting
             || SelectedSandboxItem.IsAgentUnresponsive)
         {
             return;
@@ -2396,7 +2444,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
     private bool HasPendingAutoSave => _autoSaver.HasPending;
 
-    private bool CanAutoSaveSelected => SelectedSandboxItem is { IsBusy: false, IsOutdated: false } item
+    private bool CanAutoSaveSelected => SelectedSandboxItem is { IsBusy: false, IsOutdated: false, IsRestarting: false } item
         && (item.IsPersistentProfile || item.IsRunning);
 
     private void TriggerAutoSave(bool debounce, string applyingMessage)
@@ -2418,7 +2466,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     public async Task<bool> RenameSelectedSandboxAsync(string newName)
     {
         SandboxListItemViewModel? selected = SelectedSandboxItem;
-        if (selected is null || selected.IsBusy || selected.IsOutdated)
+        if (selected is null || selected.IsBusy || selected.IsOutdated || selected.IsRestarting)
         {
             return false;
         }
@@ -2501,6 +2549,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         if (selected is null
             || selected.IsBusy
             || selected.IsOutdated
+            || selected.IsRestarting
             || (!selected.IsPersistentProfile && !selected.IsRunning))
         {
             return;
@@ -3101,6 +3150,9 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     {
         SyncNetworkEditorAvailability();
         OnPropertyChanged(nameof(IsSelectedSandboxRunning));
+        OnPropertyChanged(nameof(IsSelectedSandboxRestarting));
+        OnPropertyChanged(nameof(ShowSelectedRestartSpinIcon));
+        OnPropertyChanged(nameof(ShowSelectedStatusDot));
         OnPropertyChanged(nameof(IsSelectedSandboxPersistent));
         OnPropertyChanged(nameof(IsSelectedSandboxTemporary));
         OnPropertyChanged(nameof(IsSelectedSandboxOutdated));
@@ -3114,6 +3166,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(IsSelectedDotBlue));
         OnPropertyChanged(nameof(SelectedNameOpacity));
         OnPropertyChanged(nameof(ShowSelectedStatusNormal));
+        OnPropertyChanged(nameof(ShowSelectedStatusRestarting));
         OnPropertyChanged(nameof(ShowSelectedStatusWarn));
         OnPropertyChanged(nameof(ShowSelectedOutdatedBanner));
         OnPropertyChanged(nameof(ShowSelectedAgentUnresponsiveBanner));

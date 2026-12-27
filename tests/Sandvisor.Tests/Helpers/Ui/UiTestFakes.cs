@@ -78,6 +78,8 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
 
     public bool? HasActiveTemplateMaintenance { get; set; }
 
+    public bool? HasRestartingTemplateMaintenance { get; set; }
+
     public bool HasOtherUsersResources { get; set; }
 
     public bool HasOtherUsersRunningSandboxes { get; set; }
@@ -460,7 +462,8 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             HostGpus: HostGpus,
             ActiveLaunchPhase: ActiveLaunchPhase,
             HasAdminAccess: HasAdminAccess,
-            HasActiveTemplateMaintenance: HasActiveTemplateMaintenance ?? _running.Any(r => r.State == SandboxInstanceState.Maintenance),
+            HasActiveTemplateMaintenance: HasActiveTemplateMaintenance ?? _running.Any(static r => r.IsTemplateMaintenance),
+            HasRestartingTemplateMaintenance: HasRestartingTemplateMaintenance ?? _running.Any(static r => r.IsTemplateMaintenance && r.State == SandboxInstanceState.Restarting),
             HasOtherUsersResources: HasOtherUsersResources,
             HasOtherUsersRunningSandboxes: HasOtherUsersRunningSandboxes,
             ActiveCopyOperations: ActiveCopyOperations,

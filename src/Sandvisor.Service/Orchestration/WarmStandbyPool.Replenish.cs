@@ -625,6 +625,7 @@ public sealed partial class WarmStandbyPool
             gpuDriverCacheVhdxPath: gpuDriverDiffVhdxPath,
             restoreSaveStatePath: null,
             templateSystemId: null,
+            stopOnReset: true,
             cancellationToken: cancellationToken).ConfigureAwait(false);
         onResourcesAllocated(systemHandle, runtimeVmId, endpoint, gpuDriverDiffVhdxPath);
 

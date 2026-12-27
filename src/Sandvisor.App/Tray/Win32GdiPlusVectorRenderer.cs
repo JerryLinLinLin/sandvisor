@@ -277,7 +277,8 @@ internal static partial class Win32GdiPlusVectorRenderer
         float y,
         float size,
         uint strokeArgb,
-        float strokeThickness = 1.65f)
+        float strokeThickness = 1.65f,
+        float rotationDegrees = 0f)
     {
         if (graphics == nint.Zero || size <= 0f || (strokeArgb >> 24) == 0)
         {
@@ -293,7 +294,18 @@ internal static partial class Win32GdiPlusVectorRenderer
         try
         {
             float scale = size / 24f;
-            _ = GdipTranslateWorldTransform(graphics, x, y, MatrixOrderPrepend);
+            if (rotationDegrees != 0f)
+            {
+                float half = size * 0.5f;
+                _ = GdipTranslateWorldTransform(graphics, x + half, y + half, MatrixOrderPrepend);
+                _ = GdipRotateWorldTransform(graphics, rotationDegrees, MatrixOrderPrepend);
+                _ = GdipTranslateWorldTransform(graphics, -half, -half, MatrixOrderPrepend);
+            }
+            else
+            {
+                _ = GdipTranslateWorldTransform(graphics, x, y, MatrixOrderPrepend);
+            }
+
             _ = GdipScaleWorldTransform(graphics, scale, scale, MatrixOrderPrepend);
 
             if (GdipCreatePen1(strokeArgb, strokeThickness, UnitWorld, out pen) != 0 || pen == nint.Zero)
@@ -964,6 +976,10 @@ internal static partial class Win32GdiPlusVectorRenderer
     [LibraryImport("gdiplus.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static partial int GdipTranslateWorldTransform(nint graphics, float dx, float dy, int order);
+
+    [LibraryImport("gdiplus.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial int GdipRotateWorldTransform(nint graphics, float angle, int order);
 
     [LibraryImport("gdiplus.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

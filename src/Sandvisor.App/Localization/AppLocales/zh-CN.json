@@ -67,6 +67,7 @@
   "Sandboxes.StatusSaved": "已停止",
   "Sandboxes.StatusHibernated": "已保存状态",
   "Sandboxes.StatusStarting": "正在启动…",
+  "Sandboxes.StatusRestarting": "正在重启",
   "Sandboxes.StatusStopping": "正在关闭…",
   "Sandboxes.StatusCleaning": "正在关闭并清理…",
   "Sandboxes.StatusSavingState": "正在保存状态…",

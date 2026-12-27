@@ -509,6 +509,7 @@ public sealed class HomeAndLaunchUiTests : AvaloniaUiTestBase
             LaunchReadinessTimeout = TimeSpan.FromSeconds(10),
             WindowlessProcessGrace = TimeSpan.FromSeconds(5),
             LaunchReadinessPollInterval = TimeSpan.FromMilliseconds(40),
+            UnexpectedDisconnectReprobeDelay = TimeSpan.FromMilliseconds(20),
         };
 
         await viewModel.RefreshStateAsync();

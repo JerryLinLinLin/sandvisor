@@ -428,6 +428,35 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             out _);
     }
 
+    /// <summary>
+    /// Marks processes from the prior guest OS boot as exited and clears in-memory poll cursors
+    /// without closing or retiring the sandbox's telemetry DB slot, preserving continuity across
+    /// guest-initiated OS reboots.
+    /// </summary>
+    public void MarkSandboxRebooting(string sandboxId)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId) || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        string trimmedId = sandboxId.Trim();
+        _pollCursors.TryRemove(trimmedId, out _);
+        ClearMemoryArtifactState(trimmedId);
+
+        _ = TryExecuteWithDatabase(
+            trimmedId,
+            fallbackName: null,
+            createIfMissing: false,
+            preOpenGuard: null,
+            static db =>
+            {
+                _ = db.MarkRunningProcessesExited();
+                return true;
+            },
+            out _);
+    }
+
     public void RecordCopiedInFiles(
         string sandboxId,
         string? sandboxName,
@@ -462,6 +491,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         ArgumentNullException.ThrowIfNull(session);
 
         if (!session.IsTelemetryEnabled
+            || session.State == SandboxInstanceState.Restarting
             || session.RuntimeVmId == Guid.Empty
             || session.AgentHealth != GuestAgentHealth.Healthy
             || _activeStreamSandboxIds.ContainsKey(session.SandboxId)
@@ -799,6 +829,11 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 if ((frame.Kind == TelemetryStreamFrameKind.Batch || frame.Kind == TelemetryStreamFrameKind.DyingGasp)
                     && frame.Batch is not null)
                 {
+                    if ((frame.Flags & TelemetryStreamBatchFlags.OsShutdownPending) != 0)
+                    {
+                        _ = runningSession?.TryBeginOsShutdownGraceWindow();
+                    }
+
                     GuestTelemetryBatch batch = frame.Batch;
                     string batchAgentId = GuestControlClient.TryNormalizeAgentInstanceId(batch.AgentInstanceId, out string? safeBatchAgentId)
                         && !string.IsNullOrEmpty(safeBatchAgentId)
@@ -830,8 +865,18 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                         effectiveBatch = batch with { AgentInstanceId = null };
                     }
 
+                    bool hasStreamPayload = (effectiveBatch.Processes is { Count: > 0 })
+                        || (effectiveBatch.Files is { Count: > 0 })
+                        || (effectiveBatch.Registry is { Count: > 0 })
+                        || (effectiveBatch.Network is { Count: > 0 })
+                        || (effectiveBatch.ApiEvents is { Count: > 0 })
+                        || (effectiveBatch.SecuritySignals is { Count: > 0 })
+                        || (effectiveBatch.HealthMetrics is { Count: > 0 })
+                        || (effectiveBatch.ProcessIconsBase64 is { Count: > 0 })
+                        || effectiveBatch.LastSequence > cursor.LastGuestSequence;
+
                     long committedGuestSeq = Math.Max(cursor.LastGuestSequence, effectiveBatch.LastSequence);
-                    if (HasSufficientTelemetryDiskSpace())
+                    if (hasStreamPayload && HasSufficientTelemetryDiskSpace())
                     {
                         if (TryExecuteWithDatabase(
                             trimmedId,
@@ -1583,7 +1628,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         for (int i = 0; i < runningVisible.Count; i++)
         {
             RunningSandboxInfo running = runningVisible[i];
-            if (running.State == SandboxInstanceState.Maintenance
+            if (running.IsTemplateMaintenance
                 || !ResourceIdValidator.IsValidId(running.SandboxId)
                 || !seen.Add(running.SandboxId))
             {

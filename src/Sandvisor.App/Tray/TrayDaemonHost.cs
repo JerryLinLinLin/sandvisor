@@ -36,7 +36,10 @@ internal sealed partial class TrayDaemonHost : IDisposable
     public const string DebugFlag = "--debug";
 
     private const int ActivationBatchDelayMs = 180;
+    private const int MaxPostRebootReconnectAttempts = 3;
     private static readonly TimeSpan s_backgroundWatchdogInterval = TimeSpan.FromSeconds(12);
+    private static readonly TimeSpan s_rebootWatchdogInterval = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan s_unexpectedDisconnectReprobeDelay = TimeSpan.FromMilliseconds(2500);
     private static readonly TimeSpan s_flyoutRefreshInterval = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan s_uiGracefulShutdownTimeout = TimeSpan.FromSeconds(2);
 
@@ -59,7 +62,9 @@ internal sealed partial class TrayDaemonHost : IDisposable
     private readonly Lock _flyoutStateLock = new();
     private readonly Lock _readinessTrackingLock = new();
     private readonly Lock _workerPidSnapshotLock = new();
+    private readonly Lock _displaySessionsLock = new();
     private readonly Dictionary<string, int> _activeBackgroundReadinessSandboxCounts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, TrackedDisplaySession> _activeDisplaySessions = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, TraySandboxBusyKind> _flyoutBusyBySandboxId = new(StringComparer.OrdinalIgnoreCase);
     private long _workerPidSnapshotVersion;
     private readonly Queue<(IReadOnlyList<string> Args, string? OpenSandboxId)> _pendingUiActivations = new();
@@ -88,6 +93,7 @@ internal sealed partial class TrayDaemonHost : IDisposable
     private bool? _enableSidebarMica;
     private bool? _enableAnimations;
     private bool _watchdogArmed;
+    private bool _watchdogUsingFastInterval;
     private bool _flyoutRefreshTimerDisposed;
     private int _watchdogPollInFlight;
     private int _flyoutRefreshInFlight;
@@ -464,6 +470,12 @@ internal sealed partial class TrayDaemonHost : IDisposable
         {
             _popupMenu.SetThemePreference(normalizedTheme);
             _statusFlyout.SetThemePreference(normalizedTheme);
+            visualsChanged = true;
+        }
+
+        if (enableAnimations.HasValue)
+        {
+            _statusFlyout.SetAnimationsEnabled(enableAnimations.Value);
             visualsChanged = true;
         }
 

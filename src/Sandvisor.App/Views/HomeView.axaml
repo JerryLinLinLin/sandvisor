@@ -699,7 +699,18 @@
                                Classes.On="{Binding IsDotOn}"
                                Classes.Warn="{Binding IsDotWarn}"
                                Classes.Blue="{Binding IsDotBlue}"
-                               Classes.Off="{Binding IsDotOff}" />
+                               Classes.Off="{Binding IsDotOff}"
+                               IsVisible="{Binding ShowStatusDot}" />
+                      <Border Background="Transparent"
+                              IsVisible="{Binding ShowRestartSpinIcon}"
+                              ToolTip.Tip="{Binding RestartingTooltip}">
+                        <controls:SvgIcon Classes="RestartSpinIcon"
+                                          Kind="Refresh"
+                                          IconSize="13.5"
+                                          StrokeThickness="1.8"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center" />
+                      </Border>
                     </Panel>
                     <TextBlock Grid.Column="1"
                                Classes="RowName"

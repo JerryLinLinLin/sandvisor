@@ -3278,7 +3278,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         for (int i = 0; i < runningSandboxes.Count; i++)
         {
             RunningSandboxInfo running = runningSandboxes[i];
-            if (running.State == SandboxInstanceState.Maintenance
+            if (running.IsTemplateMaintenance
                 || string.Equals(running.SandboxId, maintId, StringComparison.OrdinalIgnoreCase))
             {
                 if (string.Equals(running.SandboxId, maintId, StringComparison.OrdinalIgnoreCase)

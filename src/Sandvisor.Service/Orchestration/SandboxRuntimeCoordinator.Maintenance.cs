@@ -165,6 +165,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                         return (ServiceRequestHelpers.ElevationRequiredResponse(requestId), null);
                     }
 
+                    if (existingMaint.State == SandboxInstanceState.Restarting)
+                    {
+                        return (ServiceRequestHelpers.SandboxRestartingResponse(requestId, existingMaint.Name), null);
+                    }
+
                     // Release templateLock and sandboxLock BEFORE awaiting RdpPrimeGate so
                     // CleanupExitedSessionAsync / StopSandbox cannot deadlock waiting for sandboxLock.
                     if (allowPrimeDeferral && existingMaint.RdpPrimeGate.CurrentCount == 0)
@@ -405,6 +410,12 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                 if (_runningSessions.TryGetValue(maintenanceSandboxId, out ActiveSandboxSession? existingMaint))
                 {
+                    if (existingMaint.State == SandboxInstanceState.Restarting)
+                    {
+                        throw new InvalidOperationException(
+                            SandvisorLocalizer.Format("ServiceErr.SandboxRestarting", existingMaint.Name));
+                    }
+
                     bool needsNetworkRestart = existingMaint.EffectiveNetwork.Mode == NetworkIsolationMode.AirGapped
                         && temporaryAllowInternet;
                     if (!needsNetworkRestart)
@@ -447,19 +458,27 @@ internal sealed partial class SandboxRuntimeCoordinator
         string maintenanceSandboxId = GetMaintenanceSandboxId(trimmedTemplateId);
         using IDisposable templateLock = await AcquireTemplateLockAsync(trimmedTemplateId, cancellationToken)
             .ConfigureAwait(false);
-        using IDisposable sandboxLock = await AcquireSandboxLockAsync(maintenanceSandboxId, cancellationToken)
+        using IDisposable sandboxLock = await AcquireSandboxLockWithRebootDrainAsync(
+            maintenanceSandboxId,
+            caller,
+            cancellationToken)
             .ConfigureAwait(false);
         {
             {
-                if (_runningSessions.ContainsKey(maintenanceSandboxId))
+                if (_runningSessions.TryGetValue(maintenanceSandboxId, out ActiveSandboxSession? existingMaint))
                 {
+                    CancellationToken teardownToken = existingMaint.IsExternalStopRequested
+                        ? CancellationToken.None
+                        : cancellationToken;
                     await StopSandboxLockedAsync(
                         maintenanceSandboxId,
                         caller,
-                        cancellationToken,
+                        teardownToken,
                         reconcileWarmStandby: false,
                         sealMaintenanceTemplate: false).ConfigureAwait(false);
                 }
+
+                cancellationToken.ThrowIfCancellationRequested();
 
                 SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
                 SoftwareTemplateRecord template = ServiceRequestHelpers.FindTemplate(state, trimmedTemplateId)
@@ -492,27 +511,35 @@ internal sealed partial class SandboxRuntimeCoordinator
         string maintenanceSandboxId = GetMaintenanceSandboxId(trimmedTemplateId);
         using IDisposable templateLock = await AcquireTemplateLockAsync(trimmedTemplateId, cancellationToken)
             .ConfigureAwait(false);
-        using IDisposable sandboxLock = await AcquireSandboxLockAsync(maintenanceSandboxId, cancellationToken)
+        using IDisposable sandboxLock = await AcquireSandboxLockWithRebootDrainAsync(
+            maintenanceSandboxId,
+            caller,
+            cancellationToken)
             .ConfigureAwait(false);
         {
             {
+                bool stoppedMaintenance = false;
+                if (_runningSessions.TryGetValue(maintenanceSandboxId, out ActiveSandboxSession? runningMaint))
+                {
+                    CancellationToken teardownToken = runningMaint.IsExternalStopRequested
+                        ? CancellationToken.None
+                        : cancellationToken;
+                    await StopSandboxLockedAsync(
+                        maintenanceSandboxId,
+                        caller,
+                        teardownToken,
+                        reconcileWarmStandby: false,
+                        sealMaintenanceTemplate: false).ConfigureAwait(false);
+                    stoppedMaintenance = true;
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+
                 SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
                 SoftwareTemplateRecord? template = ServiceRequestHelpers.FindTemplate(state, trimmedTemplateId);
                 if (template is null)
                 {
                     return null;
-                }
-
-                bool stoppedMaintenance = false;
-                if (_runningSessions.ContainsKey(maintenanceSandboxId))
-                {
-                    await StopSandboxLockedAsync(
-                        maintenanceSandboxId,
-                        caller,
-                        cancellationToken,
-                        reconcileWarmStandby: false,
-                        sealMaintenanceTemplate: false).ConfigureAwait(false);
-                    stoppedMaintenance = true;
                 }
 
                 if (string.IsNullOrWhiteSpace(template.VhdxPath)

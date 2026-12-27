@@ -775,13 +775,13 @@ public sealed partial class MainViewModel
 
         // Reconcile ExistingSandboxes IN PLACE so open dropdowns never flicker on 4s polling.
         string? prevExistingId = SelectedExistingSandbox?.Id;
-        List<(SandboxProfile Profile, bool IsRunning, bool IsTemporary, GuestAgentHealth AgentHealth, bool HasPlan9Device, bool HasActiveRwShare)> desiredExisting = [];
+        List<(SandboxProfile Profile, bool IsRunning, bool IsRestarting, bool IsTemporary, GuestAgentHealth AgentHealth, bool HasPlan9Device, bool HasActiveRwShare)> desiredExisting = [];
         HashSet<string> addedExistingIds = new(StringComparer.OrdinalIgnoreCase);
 
         for (int i = 0; i < runningSandboxes.Count; i++)
         {
             RunningSandboxInfo running = runningSandboxes[i];
-            if (running.State == SandboxInstanceState.Maintenance
+            if (running.IsTemplateMaintenance
                 || profilesById.ContainsKey(running.SandboxId))
             {
                 continue;
@@ -799,6 +799,7 @@ public sealed partial class MainViewModel
             desiredExisting.Add((
                 transient,
                 true,
+                running.State == SandboxInstanceState.Restarting,
                 true,
                 running.AgentHealth,
                 running.HasPlan9Device,
@@ -817,6 +818,7 @@ public sealed partial class MainViewModel
             desiredExisting.Add((
                 p,
                 isRunning,
+                isRunning && runInfo?.State == SandboxInstanceState.Restarting,
                 false,
                 isRunning && runInfo is not null ? runInfo.AgentHealth : GuestAgentHealth.Healthy,
                 isRunning && runInfo is not null && runInfo.HasPlan9Device,
@@ -834,7 +836,7 @@ public sealed partial class MainViewModel
         SandboxListItemViewModel? restoredExisting = null;
         for (int i = 0; i < desiredExisting.Count; i++)
         {
-            (SandboxProfile profile, bool isRunning, bool isTemp, GuestAgentHealth agentHealth, bool hasPlan9, bool hasRw) = desiredExisting[i];
+            (SandboxProfile profile, bool isRunning, bool isRestarting, bool isTemp, GuestAgentHealth agentHealth, bool hasPlan9, bool hasRw) = desiredExisting[i];
             int existingIdx = FindExistingSandboxIndex(profile.Id);
             SandboxListItemViewModel item;
 
@@ -843,6 +845,7 @@ public sealed partial class MainViewModel
                 item = ExistingSandboxes[existingIdx];
                 item.Profile = profile;
                 item.IsRunning = isRunning;
+                item.IsRestarting = isRestarting;
                 item.HasPlan9Device = hasPlan9;
                 item.HasActiveReadWriteShare = hasRw;
                 item.AgentHealth = agentHealth;
@@ -864,7 +867,8 @@ public sealed partial class MainViewModel
                     isTemporaryEphemeral: isTemp,
                     hasPlan9Device: hasPlan9,
                     agentHealth: agentHealth,
-                    hasActiveReadWriteShare: hasRw);
+                    hasActiveReadWriteShare: hasRw,
+                    isRestarting: isRestarting);
                 ExistingSandboxes.Insert(i, item);
             }
 
@@ -893,13 +897,13 @@ public sealed partial class MainViewModel
         OnPropertyChanged(nameof(SelectedExistingSandboxSummary));
 
         // Reconcile flat HomeSandboxes list IN PLACE (running first, then pinned/persistent).
-        List<(string Id, string Name, LifecycleMode Lifecycle, NetworkIsolationMode NetMode, bool IsRunning, int Windows, long? DiskBytes, string BorderHex, bool IsOutdated, GuestAgentHealth AgentHealth, bool HasRwShare)> desiredHome = [];
+        List<(string Id, string Name, LifecycleMode Lifecycle, NetworkIsolationMode NetMode, bool IsRunning, bool IsRestarting, int Windows, long? DiskBytes, string BorderHex, bool IsOutdated, GuestAgentHealth AgentHealth, bool HasRwShare)> desiredHome = [];
         HashSet<string> includedIds = new(StringComparer.OrdinalIgnoreCase);
 
         for (int i = 0; i < runningSandboxes.Count; i++)
         {
             RunningSandboxInfo running = runningSandboxes[i];
-            if (running.State == SandboxInstanceState.Maintenance
+            if (running.IsTemplateMaintenance
                 || !includedIds.Add(running.SandboxId))
             {
                 continue;
@@ -924,6 +928,7 @@ public sealed partial class MainViewModel
                 running.LifecycleMode,
                 netMode,
                 true,
+                running.State == SandboxInstanceState.Restarting,
                 windowCount,
                 diskSize,
                 running.BorderAccentHex,
@@ -952,6 +957,7 @@ public sealed partial class MainViewModel
                 profile.Name,
                 profile.LifecycleMode,
                 profile.Network?.Mode ?? NetworkIsolationMode.InternetOnly,
+                false,
                 false,
                 0,
                 diskSize,
@@ -986,7 +992,8 @@ public sealed partial class MainViewModel
                     entry.BorderHex,
                     entry.IsOutdated,
                     entry.AgentHealth,
-                    entry.HasRwShare);
+                    entry.HasRwShare,
+                    entry.IsRestarting);
                 HomeSandboxes[existingIdx].BusyAction = busyAction;
                 HomeSandboxes[existingIdx].IsHostEnvironmentBlocked = !IsHostEnvironmentReady;
                 if (existingIdx != i)
@@ -1007,7 +1014,8 @@ public sealed partial class MainViewModel
                     entry.BorderHex,
                     entry.IsOutdated,
                     entry.AgentHealth,
-                    entry.HasRwShare)
+                    entry.HasRwShare,
+                    entry.IsRestarting)
                 {
                     BusyAction = busyAction,
                     IsHostEnvironmentBlocked = !IsHostEnvironmentReady,
