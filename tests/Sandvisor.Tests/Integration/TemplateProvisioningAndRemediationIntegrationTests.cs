@@ -1300,7 +1300,8 @@ public sealed class TemplateProvisioningAndRemediationIntegrationTests : Service
             "BackgroundTrimEnabled must be written strictly after sc.exe create and before --init-policy.");
 
         Assert.Contains("VerifiedAndReputablePolicyState /t REG_DWORD /d 0", defaultScript, StringComparison.Ordinal);
-        Assert.Contains("CiTool.exe -r", defaultScript, StringComparison.Ordinal);
+        Assert.Contains("CiTool.exe --refresh --json <nul >nul 2>&1", defaultScript, StringComparison.Ordinal);
+        Assert.DoesNotContain("CiTool.exe -r >nul", defaultScript, StringComparison.Ordinal);
         Assert.Contains("AllowTelemetry /t REG_DWORD /d 0", defaultScript, StringComparison.Ordinal);
         Assert.Contains("sc.exe config DiagTrack start= disabled", defaultScript, StringComparison.Ordinal);
         Assert.Contains("OneDriveSetup /f", defaultScript, StringComparison.Ordinal);
@@ -1340,7 +1341,7 @@ public sealed class TemplateProvisioningAndRemediationIntegrationTests : Service
             "BackgroundTrimEnabled=0 must be written strictly after sc.exe create and before --init-policy.");
 
         Assert.DoesNotContain("VerifiedAndReputablePolicyState", minimalScript, StringComparison.Ordinal);
-        Assert.DoesNotContain("CiTool.exe -r", minimalScript, StringComparison.Ordinal);
+        Assert.DoesNotContain("CiTool.exe", minimalScript, StringComparison.Ordinal);
         Assert.DoesNotContain("AllowTelemetry", minimalScript, StringComparison.Ordinal);
         Assert.DoesNotContain("UpdateDefault", minimalScript, StringComparison.Ordinal);
         Assert.DoesNotContain("sc.exe config DiagTrack", minimalScript, StringComparison.Ordinal);
