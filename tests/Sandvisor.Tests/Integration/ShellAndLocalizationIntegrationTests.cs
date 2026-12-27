@@ -319,7 +319,7 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
         Assert.Contains("sandvisor install-menu", helpText, StringComparison.Ordinal);
         Assert.DoesNotContain("[icon-path]", helpText, StringComparison.Ordinal);
         Assert.Contains("sandvisor uninstall-menu", helpText, StringComparison.Ordinal);
-        Assert.Contains("Legacy compatibility alias: sandvisor-cli", helpText, StringComparison.Ordinal);
+        Assert.DoesNotContain("sandvisor-cli", helpText, StringComparison.Ordinal);
 
         using var badFlagOut = new StringWriter();
         using var badFlagErr = new StringWriter();

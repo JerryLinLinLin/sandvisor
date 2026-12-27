@@ -1,6 +1,6 @@
 # Sandvisor CLI Complete Command Reference
 
-All commands use `sandvisor` (legacy compatibility alias: `sandvisor-cli`) and support global flags anywhere before `--`:
+All commands use `sandvisor` and support global flags anywhere before `--`:
 `--json`, `--quiet` (`-q`), `--no-color`, `--elevate`, `--no-elevate`, `--non-interactive`, `--timeout <seconds>`, `--help` (`-h`), `--version` (`-V`).
 
 ## Core & Quick Launch

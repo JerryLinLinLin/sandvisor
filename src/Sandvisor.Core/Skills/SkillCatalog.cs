@@ -81,7 +81,7 @@ public static class SkillCatalog
             Version: normalizedVersion,
             Description: "Launch, execute commands in, automate GUI applications in, transfer files with, manage, and inspect Windows 11 hardware-isolated Hyper-V sandboxes using the sandvisor CLI.",
             License: "Apache-2.0",
-            Compatibility: "Requires Windows 11 with Sandvisor installed and sandvisor (or legacy alias sandvisor-cli) on PATH.",
+            Compatibility: "Requires Windows 11 with Sandvisor installed and sandvisor on PATH.",
             SkillMarkdown: skillMarkdown,
             ReferenceFiles: references);
     }

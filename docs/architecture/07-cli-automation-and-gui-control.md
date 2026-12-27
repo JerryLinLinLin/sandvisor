@@ -6,7 +6,7 @@ Interactive desktop controls fit ad-hoc file inspection and manual software test
 
 ## 1. Scriptable CLI contract, privilege alignment, and embedded agent skills
 
-The command-line client ships as a standalone .NET 10 Native AOT[^nativeaot] executable named `sandvisor.exe`. Installation also creates a hardlink compatibility alias named `sandvisor-cli.exe`. Compiling to native machine code removes runtime startup overhead and drops any host .NET runtime dependency.
+The command-line client ships as a standalone .NET 10 Native AOT[^nativeaot] executable named `sandvisor.exe`. Compiling to native machine code removes runtime startup overhead and drops any host .NET runtime dependency.
 
 Like the desktop app and tray host, the CLI runs under the calling user's standard account. It connects to the privileged background service over the same signed two-gate Named Pipe[^namedpipe]. Gate 1 verifies kernel caller identity and non-administrator connection quotas. On official signed builds, Gate 2 checks the binary's offline Authenticode[^authenticode] signature, certificate thumbprint, and install directory.
 

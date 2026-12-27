@@ -1095,7 +1095,7 @@ public sealed class CliIntegrationTests : IAsyncDisposable
                 .Single(e => e.GetProperty("name").GetString() == SkillCatalog.DefaultSkillName);
             Assert.Contains("automate GUI applications", skillEntry.GetProperty("description").GetString(), StringComparison.Ordinal);
             Assert.Equal(
-                "Requires Windows 11 with Sandvisor installed and sandvisor (or legacy alias sandvisor-cli) on PATH.",
+                "Requires Windows 11 with Sandvisor installed and sandvisor on PATH.",
                 skillEntry.GetProperty("compatibility").GetString());
         }
 
@@ -1107,11 +1107,12 @@ public sealed class CliIntegrationTests : IAsyncDisposable
             expectedDirectoryName: SkillCatalog.DefaultSkillName);
         Assert.True(showValidation.IsValid, string.Join("; ", showValidation.Errors));
         Assert.Equal("sandvisor", showValidation.Frontmatter!.Metadata?["cli"]);
+        Assert.DoesNotContain("sandvisor-cli", showOut, StringComparison.Ordinal);
 
         (int refExit, string refOut, _) = await InvokeCliAsync(["skill", "show", "--ref", "commands"], (o, e) => MakeEnv(o, e));
         Assert.Equal(0, refExit);
         Assert.Contains("sandvisor exec", refOut, StringComparison.Ordinal);
-        Assert.Contains("sandvisor-cli", refOut, StringComparison.Ordinal);
+        Assert.DoesNotContain("sandvisor-cli", refOut, StringComparison.Ordinal);
 
         (int bundleExit, string bundleOut, _) = await InvokeCliAsync(["skill", "show", "--bundle"], (o, e) => MakeEnv(o, e));
         Assert.Equal(0, bundleExit);

@@ -29,7 +29,7 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
     private static readonly TimeSpan s_frameBodyTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan s_responseWriteTimeout = TimeSpan.FromSeconds(30);
     private static readonly HashSet<string> s_allowedClientExecutables = new(
-        ["Sandvisor.App.exe", "sandvisor.exe", "sandvisor-cli.exe", "Sandvisor-Setup.exe"],
+        ["Sandvisor.App.exe", "sandvisor.exe", "Sandvisor-Setup.exe"],
         StringComparer.OrdinalIgnoreCase);
 
     private readonly Func<IpcRequest, CallerIdentityInfo, CancellationToken, Task<IpcResponse>> _requestHandler;
@@ -140,6 +140,8 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
         && Volatile.Read(ref _disposed) == 0;
 
     public int ActiveClientCount => _activeClients.Count;
+
+    internal static IReadOnlySet<string> DefaultAllowedClientExecutables => s_allowedClientExecutables;
 
     /// <summary>
     /// Synchronously claims the named pipe namespace with <c>FILE_FLAG_FIRST_PIPE_INSTANCE</c>

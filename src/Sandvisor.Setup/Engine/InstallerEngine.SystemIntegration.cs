@@ -586,25 +586,48 @@ internal sealed partial class InstallerEngine
         Registry.LocalMachine.DeleteSubKeyTree(UninstallRegistryPath, throwOnMissingSubKey: false);
     }
 
-    private static void RegisterAppPaths(string installDir)
+    private static void RegisterAppPaths(string installDir) =>
+        RegisterAppPaths(installDir, Registry.LocalMachine, AppPathsBasePath);
+
+    internal static void RegisterAppPaths(
+        string installDir,
+        RegistryKey rootHive,
+        string appPathsBasePath = AppPathsBasePath)
     {
-        RegisterSingleAppPath(CliExecutableFileName, Path.Combine(installDir, CliExecutableFileName), installDir);
-        RegisterSingleAppPath(LegacyCliAliasFileName, Path.Combine(installDir, LegacyCliAliasFileName), installDir);
-        RegisterSingleAppPath("Sandvisor.App.exe", Path.Combine(installDir, "Sandvisor.App.exe"), installDir);
+        ArgumentException.ThrowIfNullOrWhiteSpace(installDir);
+        ArgumentNullException.ThrowIfNull(rootHive);
+        ArgumentException.ThrowIfNullOrWhiteSpace(appPathsBasePath);
+
+        RegisterSingleAppPath(rootHive, appPathsBasePath, CliExecutableFileName, Path.Combine(installDir, CliExecutableFileName), installDir);
+        RegisterSingleAppPath(rootHive, appPathsBasePath, "Sandvisor.App.exe", Path.Combine(installDir, "Sandvisor.App.exe"), installDir);
+        rootHive.DeleteSubKeyTree($@"{appPathsBasePath}\{LegacyCliFileName}", throwOnMissingSubKey: false);
     }
 
-    private static void RegisterSingleAppPath(string executableName, string fullPath, string installDir)
+    private static void RegisterSingleAppPath(
+        RegistryKey rootHive,
+        string appPathsBasePath,
+        string executableName,
+        string fullPath,
+        string installDir)
     {
-        using RegistryKey key = Registry.LocalMachine.CreateSubKey($@"{AppPathsBasePath}\{executableName}", writable: true);
+        using RegistryKey key = rootHive.CreateSubKey($@"{appPathsBasePath}\{executableName}", writable: true);
         key.SetValue(string.Empty, fullPath, RegistryValueKind.String);
         key.SetValue("Path", installDir, RegistryValueKind.String);
     }
 
-    private static void UnregisterAppPaths()
+    private static void UnregisterAppPaths() =>
+        UnregisterAppPaths(Registry.LocalMachine, AppPathsBasePath);
+
+    internal static void UnregisterAppPaths(
+        RegistryKey rootHive,
+        string appPathsBasePath = AppPathsBasePath)
     {
-        Registry.LocalMachine.DeleteSubKeyTree($@"{AppPathsBasePath}\{CliExecutableFileName}", throwOnMissingSubKey: false);
-        Registry.LocalMachine.DeleteSubKeyTree($@"{AppPathsBasePath}\{LegacyCliAliasFileName}", throwOnMissingSubKey: false);
-        Registry.LocalMachine.DeleteSubKeyTree($@"{AppPathsBasePath}\Sandvisor.App.exe", throwOnMissingSubKey: false);
+        ArgumentNullException.ThrowIfNull(rootHive);
+        ArgumentException.ThrowIfNullOrWhiteSpace(appPathsBasePath);
+
+        rootHive.DeleteSubKeyTree($@"{appPathsBasePath}\{CliExecutableFileName}", throwOnMissingSubKey: false);
+        rootHive.DeleteSubKeyTree($@"{appPathsBasePath}\{LegacyCliFileName}", throwOnMissingSubKey: false);
+        rootHive.DeleteSubKeyTree($@"{appPathsBasePath}\Sandvisor.App.exe", throwOnMissingSubKey: false);
     }
 
     private static void RegisterToastIdentity(string installDir)
@@ -888,7 +911,7 @@ internal sealed partial class InstallerEngine
         // cleanly against an existing v1.x installation that only has sandvisor-cli.exe.
         if (!install)
         {
-            string legacyCli = Path.Combine(installDir, LegacyCliAliasFileName);
+            string legacyCli = Path.Combine(installDir, LegacyCliFileName);
             if (File.Exists(legacyCli))
             {
                 return legacyCli;

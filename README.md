@@ -137,7 +137,7 @@
 
 ## CLI & AI Agent Skills
 
-`sandvisor` (legacy alias: `sandvisor-cli`) provides scriptable Native AOT control over sandboxes, headless execution (`exec`, `sandbox job`), bidirectional file copy (`cp`), multi-sandbox GUI and guest UAC automation (`gui`, `gui uac`), snapshots, networking, telemetry, templates, base images, settings, and diagnostics. Every command supports structured `--json` output, deterministic exit codes, and Windows UAC privilege alignment, and you can also install the built-in AI agent skill in one click from **Settings → Integrations**:
+`sandvisor` provides scriptable Native AOT control over sandboxes, headless execution (`exec`, `sandbox job`), bidirectional file copy (`cp`), multi-sandbox GUI and guest UAC automation (`gui`, `gui uac`), snapshots, networking, telemetry, templates, base images, settings, and diagnostics. Every command supports structured `--json` output, deterministic exit codes, and Windows UAC privilege alignment, and you can also install the built-in AI agent skill in one click from **Settings → Integrations**:
 
 ```powershell
 # Inspect service health and running sandboxes
