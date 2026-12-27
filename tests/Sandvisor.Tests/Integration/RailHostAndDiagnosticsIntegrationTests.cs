@@ -658,13 +658,80 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
         Assert.Equal(140u, roundTripped.DeviceScalePercent);
 
         GuestSessionPrimeRequest enriched = GuestSessionPrimeHost.BuildWorkerPrimeRequest(
-            new GuestSessionPrimeRequest("standby-tpl-1", 54321, "admin", "AQID", UseRailMode: true),
+            new GuestSessionPrimeRequest(
+                "standby-tpl-1",
+                54321,
+                "admin",
+                "AQID",
+                UseRailMode: true,
+                GuestInstalledLanguages: ["en-US"],
+                GuestDefaultKeyboardLayout: "00000409"),
             new VirtualDesktopSize(3840, 2160),
-            hostScalePercent: 175u);
+            hostScalePercent: 175u,
+            hostActiveHkl: new nint(0x08040804),
+            hostKeyboardLayouts: [new nint(0x04090409), new nint(0x08040804)]);
         Assert.Equal(3840, enriched.DesktopWidth);
         Assert.Equal(2160, enriched.DesktopHeight);
         Assert.Equal(175u, enriched.DesktopScalePercent);
         Assert.Equal(180u, enriched.DeviceScalePercent);
+        Assert.Equal("00000409", enriched.KeyboardLayoutStr);
+
+        // Safe RDP keyboard layout resolution prevents phantom uninstalled CJK HKLs from
+        // triggering the Windows 11 Notepad/RichEdit TSF deadlock while preserving non-IME
+        // European keyboards and matching CJK guest layouts.
+        Assert.Equal(
+            "00000407",
+            RailSessionManager.ResolveSafeRdpKeyboardLayoutStr(
+                hostActiveHkl: new nint(0x08040804),
+                hostKeyboardLayouts: [new nint(0x04070407), new nint(0x08040804)],
+                guestInstalledLanguages: ["en-US"],
+                guestDefaultKeyboardLayout: "00000409"));
+        Assert.Equal(
+            "00000409",
+            RailSessionManager.ResolveSafeRdpKeyboardLayoutStr(
+                hostActiveHkl: new nint(0x04110411),
+                hostKeyboardLayouts: [new nint(0x04110411)],
+                guestInstalledLanguages: ["en-US"],
+                guestDefaultKeyboardLayout: "00000409"));
+        Assert.Null(
+            RailSessionManager.ResolveSafeRdpKeyboardLayoutStr(
+                hostActiveHkl: new nint(0x08040804),
+                hostKeyboardLayouts: [new nint(0x04090409), new nint(0x08040804)],
+                guestInstalledLanguages: ["en-US", "zh-Hans-CN"],
+                guestDefaultKeyboardLayout: "00000409"));
+        // Simplified Chinese (0x0804) vs Traditional Chinese (0x0404) are separate Windows IME FODs.
+        Assert.Equal(
+            "00000409",
+            RailSessionManager.ResolveSafeRdpKeyboardLayoutStr(
+                hostActiveHkl: new nint(0x08040804),
+                hostKeyboardLayouts: [new nint(0x04090409), new nint(0x08040804)],
+                guestInstalledLanguages: ["zh-TW"],
+                guestDefaultKeyboardLayout: "00000404"));
+        Assert.Equal(
+            "00000409",
+            RailSessionManager.ResolveSafeRdpKeyboardLayoutStr(
+                hostActiveHkl: new nint(0x04040404),
+                hostKeyboardLayouts: [new nint(0x04090409), new nint(0x04040404)],
+                guestInstalledLanguages: ["zh-CN"],
+                guestDefaultKeyboardLayout: "00000804"));
+        Assert.Null(
+            RailSessionManager.ResolveSafeRdpKeyboardLayoutStr(
+                hostActiveHkl: new nint(0x04040404),
+                hostKeyboardLayouts: [new nint(0x04090409), new nint(0x04040404)],
+                guestInstalledLanguages: ["en-US", "zh-Hant-TW"],
+                guestDefaultKeyboardLayout: "00000409"));
+        Assert.Null(
+            RailSessionManager.ResolveSafeRdpKeyboardLayoutStr(
+                hostActiveHkl: new nint(0x040C040C),
+                hostKeyboardLayouts: [new nint(0x040C040C)],
+                guestInstalledLanguages: ["en-US"],
+                guestDefaultKeyboardLayout: "00000409"));
+        Assert.Null(
+            RailSessionManager.ResolveSafeRdpKeyboardLayoutStr(
+                hostActiveHkl: new nint(0x08040804),
+                hostKeyboardLayouts: [new nint(0x08040804)],
+                guestInstalledLanguages: null,
+                guestDefaultKeyboardLayout: null));
 
         // Prime disconnect success gate MUST require LoginCompleted + initiated Disconnect + zero error + benign reason.
         Assert.True(GuestSessionPrimeHost.IsCleanPrimeDisconnectOutcome(

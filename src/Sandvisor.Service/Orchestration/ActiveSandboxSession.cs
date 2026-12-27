@@ -243,7 +243,9 @@ internal sealed class ActiveSandboxSession
         int rebootCount = 0,
         IReadOnlyList<DateTimeOffset>? recentGuestRebootTimestamps = null,
         Dictionary<string, CachedPlan9AuthorizerToken>? initialPlan9AuthorizerTokens = null,
-        int initialDynamicMountIndex = 0)
+        int initialDynamicMountIndex = 0,
+        IReadOnlyList<string>? guestInstalledLanguages = null,
+        string? guestDefaultKeyboardLayout = null)
     {
         SandboxId = sandboxId;
         ComputeSystemId = computeSystemId;
@@ -267,6 +269,10 @@ internal sealed class ActiveSandboxSession
         GuestUserProfilePath = string.IsNullOrWhiteSpace(guestUserProfilePath)
             ? null
             : Path.TrimEndingDirectorySeparator(guestUserProfilePath.Trim());
+        GuestInstalledLanguages = guestInstalledLanguages is { Count: > 0 } ? [.. guestInstalledLanguages] : null;
+        GuestDefaultKeyboardLayout = string.IsNullOrWhiteSpace(guestDefaultKeyboardLayout)
+            ? null
+            : guestDefaultKeyboardLayout.Trim();
         ProtectedPasswordBase64 = protectedPasswordBase64;
         OwnerSid = ownerSid;
         RdpAuthorizedUserSid = string.IsNullOrWhiteSpace(rdpAuthorizedUserSid) ? ownerSid : rdpAuthorizedUserSid.Trim();
@@ -412,6 +418,10 @@ internal sealed class ActiveSandboxSession
     public string GuestUsername { get; }
 
     public string? GuestUserProfilePath { get; }
+
+    public IReadOnlyList<string>? GuestInstalledLanguages { get; }
+
+    public string? GuestDefaultKeyboardLayout { get; }
 
     public string ProtectedPasswordBase64 { get; }
 
@@ -1939,7 +1949,9 @@ internal sealed class ActiveSandboxSession
                 LaunchTargetIsDirectory: _launchTargetIsDirectory,
                 IsApiHookingEnabled: IsApiHookingEnabled,
                 IsForensicHoldActive: IsForensicHoldActive,
-                IsOsShutdownPending: IsOsShutdownGraceActive);
+                IsOsShutdownPending: IsOsShutdownGraceActive,
+                GuestInstalledLanguages: GuestInstalledLanguages,
+                GuestDefaultKeyboardLayout: GuestDefaultKeyboardLayout);
         }
     }
 }

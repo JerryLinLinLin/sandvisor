@@ -208,7 +208,9 @@ internal sealed partial class GuestSessionPrimer
         bool useRailMode,
         int postLoginSettleMs,
         int timeoutMs,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyList<string>? guestInstalledLanguages = null,
+        string? guestDefaultKeyboardLayout = null)
     {
         ArgumentNullException.ThrowIfNull(guestControl);
 
@@ -266,6 +268,8 @@ internal sealed partial class GuestSessionPrimer
                 useRailMode: useRailMode,
                 postLoginSettleMs: postLoginSettleMs,
                 timeoutMs: timeoutMs,
+                guestInstalledLanguages: guestInstalledLanguages,
+                guestDefaultKeyboardLayout: guestDefaultKeyboardLayout,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             if (!result.Success)
@@ -464,6 +468,8 @@ internal sealed partial class GuestSessionPrimer
             useRailMode: false,
             postLoginSettleMs: DefaultPostLoginSettleMs,
             timeoutMs: DefaultPrimeHelperTimeoutMs,
+            guestInstalledLanguages: session.GuestInstalledLanguages,
+            guestDefaultKeyboardLayout: session.GuestDefaultKeyboardLayout,
             cancellationToken: cancellationToken).ConfigureAwait(false);
         return (result, helperPid);
     }
@@ -479,6 +485,8 @@ internal sealed partial class GuestSessionPrimer
         bool useRailMode,
         int postLoginSettleMs,
         int timeoutMs,
+        IReadOnlyList<string>? guestInstalledLanguages,
+        string? guestDefaultKeyboardLayout,
         CancellationToken cancellationToken)
     {
         Span<byte> pipeEntropy = stackalloc byte[16];
@@ -604,7 +612,9 @@ internal sealed partial class GuestSessionPrimer
                 TimeoutMs: clampedTimeoutMs,
                 UseRailMode: useRailMode,
                 PostLoginSettleMs: clampedSettleMs,
-                RailReadyDisconnectDelayMs: useRailMode ? DefaultRailReadyDisconnectDelayMs : null);
+                RailReadyDisconnectDelayMs: useRailMode ? DefaultRailReadyDisconnectDelayMs : null,
+                GuestInstalledLanguages: guestInstalledLanguages,
+                GuestDefaultKeyboardLayout: guestDefaultKeyboardLayout);
 
             using var resultCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             resultCts.CancelAfter(TimeSpan.FromMilliseconds(clampedTimeoutMs + clampedSettleMs + ResultTimeoutHeadroomMs));

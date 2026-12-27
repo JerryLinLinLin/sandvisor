@@ -441,7 +441,9 @@ internal sealed partial class GuestControlClient
                 AgentInstanceId: identity.AgentInstanceId,
                 GuestUserProfilePath: identity.GuestUserProfilePath,
                 SupportsTelemetryStream: identity.SupportsTelemetryStream,
-                SupportsApiHooking: identity.SupportsApiHooking);
+                SupportsApiHooking: identity.SupportsApiHooking,
+                GuestInstalledLanguages: identity.GuestInstalledLanguages,
+                GuestDefaultKeyboardLayout: identity.GuestDefaultKeyboardLayout);
         }
 
         if (string.IsNullOrWhiteSpace(hostSha256) || !File.Exists(hostAgentPath))
@@ -452,7 +454,9 @@ internal sealed partial class GuestControlClient
                 AgentInstanceId: identity.AgentInstanceId,
                 GuestUserProfilePath: identity.GuestUserProfilePath,
                 SupportsTelemetryStream: identity.SupportsTelemetryStream,
-                SupportsApiHooking: identity.SupportsApiHooking);
+                SupportsApiHooking: identity.SupportsApiHooking,
+                GuestInstalledLanguages: identity.GuestInstalledLanguages,
+                GuestDefaultKeyboardLayout: identity.GuestDefaultKeyboardLayout);
         }
 
         string oldVersion = TryNormalizeGuestAgentVersion(currentVersion, out string? safeOldVersion)
@@ -500,7 +504,9 @@ internal sealed partial class GuestControlClient
                         AgentInstanceId: identity.AgentInstanceId,
                         GuestUserProfilePath: identity.GuestUserProfilePath,
                         SupportsTelemetryStream: identity.SupportsTelemetryStream,
-                        SupportsApiHooking: identity.SupportsApiHooking);
+                        SupportsApiHooking: identity.SupportsApiHooking,
+                        GuestInstalledLanguages: identity.GuestInstalledLanguages,
+                        GuestDefaultKeyboardLayout: identity.GuestDefaultKeyboardLayout);
                 }
             }
             catch (IOException)
@@ -520,7 +526,9 @@ internal sealed partial class GuestControlClient
                     AgentInstanceId: identity.AgentInstanceId,
                     GuestUserProfilePath: identity.GuestUserProfilePath,
                     SupportsTelemetryStream: identity.SupportsTelemetryStream,
-                    SupportsApiHooking: identity.SupportsApiHooking);
+                    SupportsApiHooking: identity.SupportsApiHooking,
+                    GuestInstalledLanguages: identity.GuestInstalledLanguages,
+                    GuestDefaultKeyboardLayout: identity.GuestDefaultKeyboardLayout);
             }
 
             using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -566,7 +574,9 @@ internal sealed partial class GuestControlClient
                         AgentInstanceId: upgradedIdentity.AgentInstanceId,
                         GuestUserProfilePath: upgradedIdentity.GuestUserProfilePath,
                         SupportsTelemetryStream: upgradedIdentity.SupportsTelemetryStream,
-                        SupportsApiHooking: upgradedIdentity.SupportsApiHooking);
+                        SupportsApiHooking: upgradedIdentity.SupportsApiHooking,
+                        GuestInstalledLanguages: upgradedIdentity.GuestInstalledLanguages,
+                        GuestDefaultKeyboardLayout: upgradedIdentity.GuestDefaultKeyboardLayout);
                 }
             }
 
@@ -576,7 +586,9 @@ internal sealed partial class GuestControlClient
                 AgentInstanceId: identity.AgentInstanceId,
                 GuestUserProfilePath: identity.GuestUserProfilePath,
                 SupportsTelemetryStream: identity.SupportsTelemetryStream,
-                SupportsApiHooking: identity.SupportsApiHooking);
+                SupportsApiHooking: identity.SupportsApiHooking,
+                GuestInstalledLanguages: identity.GuestInstalledLanguages,
+                GuestDefaultKeyboardLayout: identity.GuestDefaultKeyboardLayout);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -595,7 +607,9 @@ internal sealed partial class GuestControlClient
                 AgentInstanceId: identity.AgentInstanceId,
                 GuestUserProfilePath: identity.GuestUserProfilePath,
                 SupportsTelemetryStream: identity.SupportsTelemetryStream,
-                SupportsApiHooking: identity.SupportsApiHooking);
+                SupportsApiHooking: identity.SupportsApiHooking,
+                GuestInstalledLanguages: identity.GuestInstalledLanguages,
+                GuestDefaultKeyboardLayout: identity.GuestDefaultKeyboardLayout);
         }
     }
 

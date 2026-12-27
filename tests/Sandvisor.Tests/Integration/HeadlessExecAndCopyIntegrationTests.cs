@@ -755,7 +755,7 @@ public sealed class HeadlessExecAndCopyIntegrationTests : IAsyncDisposable
             serverCts.Token);
 
         (int uacExit, string uacOut, string uacErr) = await InvokeCliAsync(
-            ["exec", "maint-tpl1", "--elevate", "--json", "--", "whoami"],
+            ["exec", "maint-tpl-0123456789ab", "--elevate", "--json", "--", "whoami"],
             (o, e) => new CliRuntimeEnvironment(
                 pipeName: streamUacPipe,
                 stdout: o,
@@ -875,7 +875,7 @@ public sealed class HeadlessExecAndCopyIntegrationTests : IAsyncDisposable
                         req.RequestId,
                         Success: true,
                         ExecJobControl: new ExecJobControlResponse(
-                            SandboxId: "sbx-1",
+                            SandboxId: "sbx-0123456789ab",
                             SandboxName: "Box 1",
                             Action: ExecJobActions.Status,
                             Job: new ExecJobInfo(
@@ -904,7 +904,7 @@ public sealed class HeadlessExecAndCopyIntegrationTests : IAsyncDisposable
             serverCts.Token);
 
         (int statusToExit, string statusToOut, string statusToErr) = await InvokeCliAsync(
-            ["sandbox", "job", "status", "sbx-1", "exec-old-to", "--json"],
+            ["sandbox", "job", "status", "sbx-0123456789ab", "exec-old-to", "--json"],
             (o, e) => new CliRuntimeEnvironment(
                 pipeName: jobStatusPipe,
                 stdout: o,

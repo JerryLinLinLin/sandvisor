@@ -505,6 +505,22 @@ public sealed partial class RailSessionManager : IDisposable
             client.SecuredSettings3.KeyboardHookMode = 0;
         }
 
+        (nint hostActiveHkl, IReadOnlyList<nint> hostLayouts) = QueryHostKeyboardLayouts();
+        string? safeKeyboardLayoutStr = ResolveSafeRdpKeyboardLayoutStr(
+            hostActiveHkl,
+            hostLayouts,
+            sandbox.GuestInstalledLanguages,
+            sandbox.GuestDefaultKeyboardLayout);
+        if (!string.IsNullOrEmpty(safeKeyboardLayoutStr))
+        {
+            adv.KeyBoardLayoutStr = new BinaryString(safeKeyboardLayoutStr);
+            diagnosticLogger?.Info(
+                "RailSession",
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Overriding RDP KeyBoardLayoutStr='{safeKeyboardLayoutStr}' for sandbox='{sandbox.SandboxId}' because host HKL=0x{(ulong)hostActiveHkl & 0xFFFFFFFFUL:X8} is an East Asian IME layout absent from guest languages."));
+        }
+
         if (MSTSCLibExtensions.TryGetInterface(client, out IMsRdpClientNonScriptable5? nonScriptable5) && nonScriptable5 is not null)
         {
             nonScriptable5.UseMultimon = !isFullDesktopMode;
@@ -624,6 +640,231 @@ public sealed partial class RailSessionManager : IDisposable
                 ex);
             return false;
         }
+    }
+
+    internal static unsafe (nint ActiveHkl, IReadOnlyList<nint> Layouts) QueryHostKeyboardLayouts()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return (nint.Zero, []);
+        }
+
+        nint activeHkl = User32.GetKeyboardLayout(0u);
+        int count = User32.GetKeyboardLayoutList(0, null);
+        if (count <= 0)
+        {
+            return (activeHkl, activeHkl != nint.Zero ? [activeHkl] : []);
+        }
+
+        int clampedCount = Math.Min(count, 64);
+        nint[] layouts = new nint[clampedCount];
+        int written;
+        fixed (nint* ptr = layouts)
+        {
+            written = User32.GetKeyboardLayoutList(clampedCount, ptr);
+        }
+
+        if (written <= 0)
+        {
+            return (activeHkl, activeHkl != nint.Zero ? [activeHkl] : []);
+        }
+
+        if (written < layouts.Length)
+        {
+            Array.Resize(ref layouts, written);
+        }
+
+        return (activeHkl, layouts);
+    }
+
+    /// <summary>
+    /// Avoids injecting an East Asian IME keyboard layout (Chinese, Japanese, or Korean) into a
+    /// Windows 11 guest VM that does not have that language installed. When a phantom uninstalled
+    /// CJK HKL becomes the remote session default, <c>msctf!CInputProfileManager</c> triggers a
+    /// cross-thread <c>NtUserActivateKeyboardLayout</c> deadlock inside Windows 11 Notepad and
+    /// other RichEdit/WinUI applications while <c>ctfmon.exe</c> is active.
+    /// </summary>
+    internal static string? ResolveSafeRdpKeyboardLayoutStr(
+        nint hostActiveHkl,
+        IReadOnlyList<nint>? hostKeyboardLayouts,
+        IReadOnlyList<string>? guestInstalledLanguages,
+        string? guestDefaultKeyboardLayout)
+    {
+        if (hostActiveHkl == nint.Zero
+            || guestInstalledLanguages is null
+            || guestInstalledLanguages.Count == 0)
+        {
+            return null;
+        }
+
+        ushort activeLangId = (ushort)((ulong)hostActiveHkl & 0xFFFFu);
+        ushort activePrimaryLangId = (ushort)(activeLangId & 0x03FFu);
+        if (!IsEastAsianImePrimaryLanguage(activePrimaryLangId))
+        {
+            return null;
+        }
+
+        if (GuestHasMatchingEastAsianLanguage(guestInstalledLanguages, activeLangId))
+        {
+            return null;
+        }
+
+        if (hostKeyboardLayouts is not null)
+        {
+            for (int i = 0; i < hostKeyboardLayouts.Count; i++)
+            {
+                nint candidate = hostKeyboardLayouts[i];
+                if (candidate == nint.Zero)
+                {
+                    continue;
+                }
+
+                ushort candidateLangId = (ushort)((ulong)candidate & 0xFFFFu);
+                ushort candidatePrimaryLangId = (ushort)(candidateLangId & 0x03FFu);
+                if (candidateLangId != 0 && !IsEastAsianImePrimaryLanguage(candidatePrimaryLangId))
+                {
+                    return FormatKeyboardLayoutStr(candidate);
+                }
+            }
+        }
+
+        if (TryNormalizeKlid(guestDefaultKeyboardLayout, out string normalizedGuestDefault))
+        {
+            return normalizedGuestDefault;
+        }
+
+        return "00000409";
+    }
+
+    private static bool IsEastAsianImePrimaryLanguage(ushort primaryLangId) =>
+        primaryLangId is 0x0004 // LANG_CHINESE
+            or 0x0011           // LANG_JAPANESE
+            or 0x0012;          // LANG_KOREAN
+
+    private static bool GuestHasMatchingEastAsianLanguage(
+        IReadOnlyList<string> guestInstalledLanguages,
+        ushort activeLangId)
+    {
+        ushort primaryLangId = (ushort)(activeLangId & 0x03FFu);
+        if (primaryLangId == 0x0004)
+        {
+            // Simplified Chinese (Microsoft Pinyin IME: zh-CN 0x0804, zh-SG 0x1004, zh-Hans 0x0004)
+            // and Traditional Chinese (Microsoft Bopomofo/ChangJie IME: zh-TW 0x0404, zh-HK 0x0C04,
+            // zh-MO 0x1404, zh-Hant 0x7C04) ship as separate Windows Language Packs / Basic Typing FODs.
+            bool isTraditionalChinese = activeLangId is 0x0404 or 0x0C04 or 0x1404 or 0x7C04;
+            for (int i = 0; i < guestInstalledLanguages.Count; i++)
+            {
+                string? raw = guestInstalledLanguages[i];
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    continue;
+                }
+
+                string normalized = raw.Trim().Replace('_', '-');
+                if (isTraditionalChinese)
+                {
+                    if (MatchesLanguageTagPrefix(normalized, "zh-Hant")
+                        || MatchesLanguageTagPrefix(normalized, "zh-TW")
+                        || MatchesLanguageTagPrefix(normalized, "zh-HK")
+                        || MatchesLanguageTagPrefix(normalized, "zh-MO"))
+                    {
+                        return true;
+                    }
+                }
+                else
+                {
+                    if (normalized.Equals("zh", StringComparison.OrdinalIgnoreCase)
+                        || MatchesLanguageTagPrefix(normalized, "zh-Hans")
+                        || MatchesLanguageTagPrefix(normalized, "zh-CN")
+                        || MatchesLanguageTagPrefix(normalized, "zh-SG"))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        string expectedTag = primaryLangId switch
+        {
+            0x0011 => "ja",
+            0x0012 => "ko",
+            _ => string.Empty,
+        };
+
+        if (expectedTag.Length == 0)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < guestInstalledLanguages.Count; i++)
+        {
+            string? raw = guestInstalledLanguages[i];
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                continue;
+            }
+
+            string normalized = raw.Trim().Replace('_', '-');
+            if (MatchesLanguageTagPrefix(normalized, expectedTag))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool MatchesLanguageTagPrefix(string normalizedTag, string expectedPrefix) =>
+        normalizedTag.Equals(expectedPrefix, StringComparison.OrdinalIgnoreCase)
+        || (normalizedTag.Length > expectedPrefix.Length
+            && normalizedTag.StartsWith(expectedPrefix, StringComparison.OrdinalIgnoreCase)
+            && normalizedTag[expectedPrefix.Length] == '-');
+
+    private static string FormatKeyboardLayoutStr(nint hkl)
+    {
+        uint raw = unchecked((uint)(ulong)hkl);
+        ushort langId = (ushort)(raw & 0xFFFFu);
+        ushort deviceHandle = (ushort)((raw >> 16) & 0xFFFFu);
+        // High nibble 0xF indicates a substitute layout ID rather than a direct LANGID device handle;
+        // standard layouts map directly to 0000<LANGID>.
+        if ((deviceHandle & 0xF000u) == 0xF000u || deviceHandle == 0 || deviceHandle == langId)
+        {
+            return string.Create(CultureInfo.InvariantCulture, $"{(uint)langId:X8}");
+        }
+
+        return string.Create(CultureInfo.InvariantCulture, $"{(uint)deviceHandle:X8}");
+    }
+
+    private static bool TryNormalizeKlid(string? raw, out string normalized)
+    {
+        normalized = string.Empty;
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return false;
+        }
+
+        string trimmed = raw.Trim();
+        if (trimmed.Length != 8)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < trimmed.Length; i++)
+        {
+            char c = trimmed[i];
+            bool isHex = (c >= '0' && c <= '9')
+                || (c >= 'a' && c <= 'f')
+                || (c >= 'A' && c <= 'F');
+            if (!isHex)
+            {
+                return false;
+            }
+        }
+
+        normalized = trimmed.ToUpperInvariant();
+        return true;
     }
 
     internal static bool TryQueryMonitorScaleFactorPercent(nint hMonitor, out uint scalePercent)

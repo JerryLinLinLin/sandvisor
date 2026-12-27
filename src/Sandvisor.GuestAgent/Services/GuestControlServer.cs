@@ -1174,7 +1174,9 @@ public sealed partial class GuestControlServer : IAsyncDisposable
             await Task.WhenAll(pendingClients).ConfigureAwait(false);
         }
 
-        await _commandExecutor.DisposeAsync().ConfigureAwait(false);
+        bool skipUserProfileUnload = Volatile.Read(ref _osShutdownPending) != 0
+            || Volatile.Read(ref _hostRequestedShutdown) != 0;
+        await _commandExecutor.DisposeAsync(skipUserProfileUnload).ConfigureAwait(false);
         await _guiBroker.DisposeAsync().ConfigureAwait(false);
         await _processLifecycle.DisposeAsync().ConfigureAwait(false);
 

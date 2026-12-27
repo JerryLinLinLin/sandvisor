@@ -172,7 +172,9 @@ internal sealed class GuestUserLogonCache : IDisposable
         }
     }
 
-    public void Dispose()
+    public void Dispose() => Dispose(skipProfileUnload: false);
+
+    public void Dispose(bool skipProfileUnload)
     {
         lock (_lock)
         {
@@ -182,7 +184,7 @@ internal sealed class GuestUserLogonCache : IDisposable
             }
 
             _disposed = true;
-            ReleaseSlotLocked();
+            ReleaseSlotLocked(skipProfileUnload);
         }
     }
 
@@ -416,7 +418,7 @@ internal sealed class GuestUserLogonCache : IDisposable
         return result;
     }
 
-    private void ReleaseSlotLocked()
+    private void ReleaseSlotLocked(bool skipProfileUnload = false)
     {
         SafeKernelHandle? oldElevated = _elevatedPrimaryToken;
         SafeKernelHandle? oldStandard = _standardPrimaryToken;
@@ -432,7 +434,7 @@ internal sealed class GuestUserLogonCache : IDisposable
         _cachedUsername = null;
         _profilePath = null;
 
-        ReleaseDetachedSlotResources(oldElevated, oldStandard, oldProfile, oldSalt, oldHmac);
+        ReleaseDetachedSlotResources(oldElevated, oldStandard, oldProfile, oldSalt, oldHmac, skipProfileUnload);
     }
 
     private static void ReleaseDetachedSlotResources(
@@ -440,11 +442,17 @@ internal sealed class GuestUserLogonCache : IDisposable
         SafeKernelHandle? standardToken,
         nint loadedProfileHandle,
         byte[]? passwordSalt,
-        byte[]? passwordHmac)
+        byte[]? passwordHmac,
+        bool skipProfileUnload = false)
     {
         elevatedToken?.Dispose();
 
-        if (loadedProfileHandle != nint.Zero
+        // During Windows OS shutdown/preshutdown, ProfSvc is concurrently stopping in SCM
+        // preshutdown; calling synchronous UnloadUserProfile ALPC RPC deadlocks until SCM aborts
+        // our service after WaitHint (~16.5s). Skip profile unload during OS shutdown so the
+        // kernel tears down all hives cleanly; keep UnloadUserProfile on normal service stops.
+        if (!skipProfileUnload
+            && loadedProfileHandle != nint.Zero
             && standardToken is { IsInvalid: false, IsClosed: false })
         {
             _ = GuestSystemNative.UnloadUserProfile(standardToken, loadedProfileHandle);

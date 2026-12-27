@@ -16,7 +16,9 @@ public sealed partial class WarmStandbyPool
         byte[]? SessionKey,
         string? AgentInstanceId,
         string? GuestUserProfilePath,
-        bool UpToDate);
+        bool UpToDate,
+        IReadOnlyList<string>? GuestInstalledLanguages,
+        string? GuestDefaultKeyboardLayout);
 
     private readonly record struct StandbyBootOutcome(
         ActiveVmHandle? PreparedHandle,
@@ -707,6 +709,8 @@ public sealed partial class WarmStandbyPool
             agentReady.SessionKey,
             guestUsername,
             protectedPassword,
+            agentReady.GuestInstalledLanguages,
+            agentReady.GuestDefaultKeyboardLayout,
             cancellationToken).ConfigureAwait(false);
 
         var preparedHandle = new ActiveVmHandle(
@@ -741,7 +745,9 @@ public sealed partial class WarmStandbyPool
             configuredWindowsSecurityDisabled: configuredWindowsSecurityDisabled,
             configuredWindowsSecurityTamperProtectionActive: configuredWindowsSecurityTamperProtectionActive,
             guestUserProfilePath: agentReady.GuestUserProfilePath,
-            primedByUserSid: primedByUserSid);
+            primedByUserSid: primedByUserSid,
+            guestInstalledLanguages: agentReady.GuestInstalledLanguages,
+            guestDefaultKeyboardLayout: agentReady.GuestDefaultKeyboardLayout);
 
         return new StandbyBootOutcome(
             PreparedHandle: preparedHandle,
@@ -885,6 +891,8 @@ public sealed partial class WarmStandbyPool
 
         string? guestAgentInstanceId = upgradeResult.AgentInstanceId;
         string? guestUserProfilePath = upgradeResult.GuestUserProfilePath;
+        IReadOnlyList<string>? guestInstalledLanguages = upgradeResult.GuestInstalledLanguages;
+        string? guestDefaultKeyboardLayout = upgradeResult.GuestDefaultKeyboardLayout;
         bool guestAgentUpToDate = upgradeResult.UpToDate;
         if (!guestAgentUpToDate)
         {
@@ -902,6 +910,8 @@ public sealed partial class WarmStandbyPool
             guestUserProfilePath = !string.IsNullOrWhiteSpace(fallbackIdentity.GuestUserProfilePath)
                 ? fallbackIdentity.GuestUserProfilePath
                 : guestUserProfilePath;
+            guestInstalledLanguages = fallbackIdentity.GuestInstalledLanguages ?? guestInstalledLanguages;
+            guestDefaultKeyboardLayout = fallbackIdentity.GuestDefaultKeyboardLayout ?? guestDefaultKeyboardLayout;
             guestAgentUpToDate = await _guestControlClient
                 .IsIdentityUpToDateAsync(fallbackIdentity, cancellationToken)
                 .ConfigureAwait(false);
@@ -917,7 +927,9 @@ public sealed partial class WarmStandbyPool
             standbySessionKey,
             guestAgentInstanceId,
             guestUserProfilePath,
-            guestAgentUpToDate);
+            guestAgentUpToDate,
+            guestInstalledLanguages,
+            guestDefaultKeyboardLayout);
     }
 
     private async Task PrepareStandbyGuestGpuDriversAsync(
@@ -1005,6 +1017,8 @@ public sealed partial class WarmStandbyPool
         byte[]? standbySessionKey,
         string guestUsername,
         string protectedPassword,
+        IReadOnlyList<string>? guestInstalledLanguages,
+        string? guestDefaultKeyboardLayout,
         CancellationToken cancellationToken)
     {
         string? primedByUserSid = null;
@@ -1047,7 +1061,9 @@ public sealed partial class WarmStandbyPool
                         useRailMode: true,
                         postLoginSettleMs: StandbySessionPrimePostLoginSettleMs,
                         timeoutMs: StandbySessionPrimeTimeoutMs,
-                        cancellationToken: ct).ConfigureAwait(false);
+                        cancellationToken: ct,
+                        guestInstalledLanguages: guestInstalledLanguages,
+                        guestDefaultKeyboardLayout: guestDefaultKeyboardLayout).ConfigureAwait(false);
 
                     if (primeResult.Primed && !string.IsNullOrWhiteSpace(primeResult.PrimedByUserSid))
                     {

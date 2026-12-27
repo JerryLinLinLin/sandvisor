@@ -41,7 +41,9 @@ public sealed class ActiveVmHandle
         bool? configuredWindowsSecurityDisabled = null,
         bool? configuredWindowsSecurityTamperProtectionActive = null,
         string? guestUserProfilePath = null,
-        string? primedByUserSid = null)
+        string? primedByUserSid = null,
+        IReadOnlyList<string>? guestInstalledLanguages = null,
+        string? guestDefaultKeyboardLayout = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(computeSystemId);
         ArgumentNullException.ThrowIfNull(systemHandle);
@@ -84,6 +86,10 @@ public sealed class ActiveVmHandle
         ConfiguredWindowsSecurityTamperProtectionActive = configuredWindowsSecurityTamperProtectionActive;
         GuestUserProfilePath = string.IsNullOrWhiteSpace(guestUserProfilePath) ? null : guestUserProfilePath.Trim();
         _primedByUserSid = string.IsNullOrWhiteSpace(primedByUserSid) ? null : primedByUserSid.Trim();
+        GuestInstalledLanguages = guestInstalledLanguages is { Count: > 0 } ? [.. guestInstalledLanguages] : null;
+        GuestDefaultKeyboardLayout = string.IsNullOrWhiteSpace(guestDefaultKeyboardLayout)
+            ? null
+            : guestDefaultKeyboardLayout.Trim();
     }
 
     public string ComputeSystemId { get; }
@@ -155,6 +161,10 @@ public sealed class ActiveVmHandle
     public bool? ConfiguredWindowsSecurityTamperProtectionActive { get; }
 
     public string? GuestUserProfilePath { get; }
+
+    public IReadOnlyList<string>? GuestInstalledLanguages { get; }
+
+    public string? GuestDefaultKeyboardLayout { get; }
 
     public string? PrimedByUserSid
     {

@@ -29,7 +29,9 @@ internal readonly record struct GuestAgentIdentity(
     bool? RdpListenerReady = null,
     bool? InteractiveSessionDisconnected = null,
     bool SupportsTelemetryStream = false,
-    bool SupportsApiHooking = false);
+    bool SupportsApiHooking = false,
+    IReadOnlyList<string>? GuestInstalledLanguages = null,
+    string? GuestDefaultKeyboardLayout = null);
 
 internal sealed class GuestControlErrorException : InvalidOperationException
 {
@@ -61,7 +63,9 @@ internal readonly record struct GuestAgentUpgradeResult(
     string? AgentInstanceId,
     string? GuestUserProfilePath = null,
     bool SupportsTelemetryStream = false,
-    bool SupportsApiHooking = false);
+    bool SupportsApiHooking = false,
+    IReadOnlyList<string>? GuestInstalledLanguages = null,
+    string? GuestDefaultKeyboardLayout = null);
 
 internal readonly record struct GuestWindowsSecurityPolicyResult(
     bool Success,
@@ -993,7 +997,9 @@ internal sealed partial class GuestControlClient
                 response.RdpListenerReady,
                 response.InteractiveSessionDisconnected,
                 response.SupportsTelemetryStream == true,
-                response.SupportsApiHooking == true);
+                response.SupportsApiHooking == true,
+                response.GuestInstalledLanguages,
+                response.GuestDefaultKeyboardLayout);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {

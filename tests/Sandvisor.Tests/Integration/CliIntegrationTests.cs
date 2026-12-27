@@ -770,10 +770,10 @@ public sealed class CliIntegrationTests : IAsyncDisposable
                         4,
                         new SandvisorGlobalSettings(SandvisorConstants.DefaultDataRoot),
                         [],
-                        [new SoftwareTemplateRecord("tpl-new", "MyTpl", "", "base-123", @"C:\tpl.vhdx", [], true, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow)],
+                        [new SoftwareTemplateRecord("tpl-new", "MyTpl", "", "base-0123456789ab", @"C:\tpl.vhdx", [], true, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow)],
                         []));
             },
-            ["template", "create", "--name", "MyTpl", "--base-image", "base-123", "--wait", "--elevate", "--json"],
+            ["template", "create", "--name", "MyTpl", "--base-image", "base-0123456789ab", "--wait", "--elevate", "--json"],
             (o, e) => new CliRuntimeEnvironment(
                 pipeName: pipeWait,
                 stdout: o,
@@ -836,8 +836,9 @@ public sealed class CliIntegrationTests : IAsyncDisposable
 
         // 6. Destructive commands reject missing --yes in non-interactive mode with exit 2 BEFORE triggering UAC.
         (int delNoYesExit, _, string delNoYesErr) = await InvokeCliAsync(
-            ["template", "delete", "tpl-123", "--json"],
+            ["template", "delete", "tpl-0123456789ab", "--json"],
             (o, e) => new CliRuntimeEnvironment(
+                pipeName: $"Sandvisor.NeverConnect.{Guid.NewGuid():N}",
                 stdout: o,
                 stderr: e,
                 isInteractiveOverride: false,
@@ -1602,6 +1603,324 @@ public sealed class CliIntegrationTests : IAsyncDisposable
 
         byte[] crlfBytes = Encoding.UTF8.GetBytes(MinimalValid.Replace("\n", "\r\n", StringComparison.Ordinal));
         Assert.False(AgentSkillFrontmatterValidator.ValidateBytes(crlfBytes, SkillCatalog.DefaultSkillName).IsValid);
+    }
+
+    [Fact]
+    public async Task ResourceResolverNamesWithCanonicalPrefixesResolveByDisplayNameAsync()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string currentUserSid = ProcessTokenHelper.GetCurrentUserSid();
+        string pipeName = $"Sandvisor.Cli.PrefixName.{Guid.NewGuid():N}";
+
+        var snapshot = new SnapshotRecord(
+            Id: "snap-52a9a097ac",
+            Name: "Snap-V1",
+            FrozenVhdxPath: @"C:\fake\snap.vhdx",
+            CreatedAtUtc: DateTimeOffset.UtcNow);
+        var profile = new SandboxProfile(
+            Id: "sbx-8afa5f769fea",
+            Name: "sbx-dev-box",
+            TemplateId: "tpl-5f814f696943",
+            LifecycleMode: LifecycleMode.Persistent,
+            ActiveVhdxPath: @"C:\fake\active.vhdx",
+            SavedStateFilePath: null,
+            Resources: new ResourceQuotaSettings(),
+            Gpu: new GpuSettings(GpuMode.Disabled),
+            Network: new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
+            Redirection: new DeviceRedirectionSettings(),
+            SharedFolders: [],
+            Snapshots: [snapshot],
+            BorderAccentHex: "#0066CC",
+            PinnedOnHome: false,
+            CreatedAtUtc: DateTimeOffset.UtcNow,
+            LastUsedAtUtc: DateTimeOffset.UtcNow,
+            OwnerSid: currentUserSid);
+        var baseImage = new BaseImageRecord(
+            Id: "base-bef542bd11b2",
+            Name: "base-win11",
+            EditionName: "Windows 11 Pro",
+            VhdxPath: @"C:\fake\base.vhdx",
+            VirtualSizeBytes: 1024,
+            FileSizeBytes: 512,
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: "AQID",
+            CreatedAtUtc: DateTimeOffset.UtcNow);
+        var template = new SoftwareTemplateRecord(
+            Id: "tpl-5f814f696943",
+            Name: "tpl-office",
+            Description: string.Empty,
+            BaseImageId: baseImage.Id,
+            VhdxPath: @"C:\fake\tpl.vhdx",
+            InstalledSoftware: [],
+            IsSealedReadOnly: true,
+            CreatedAtUtc: DateTimeOffset.UtcNow,
+            UpdatedAtUtc: DateTimeOffset.UtcNow);
+        var state = new SandvisorStateDocument(
+            4,
+            new SandvisorGlobalSettings(SandvisorConstants.DefaultDataRoot),
+            [baseImage],
+            [template],
+            [profile]);
+
+        string? observedRollbackSandboxId = null;
+        string? observedRollbackSnapshotId = null;
+
+        (int rbExit, _, string rbErr) = await InvokeCliWithScriptedPipeAsync(
+            pipeName,
+            new SecurityIdentifier(currentUserSid),
+            expectedRequests: 2, // GetStatus -> RollbackSnapshot
+            (req, _) =>
+            {
+                if (req.Command == IpcCommandNames.GetStatus)
+                {
+                    return new IpcResponse(req.RequestId, Success: true, State: state, RunningSandboxes: []);
+                }
+
+                if (req.Command == IpcCommandNames.RollbackSnapshot)
+                {
+                    observedRollbackSandboxId = req.SandboxId;
+                    observedRollbackSnapshotId = req.SnapshotId;
+                    return new IpcResponse(req.RequestId, Success: true, Sandbox: profile, State: state);
+                }
+
+                return new IpcResponse(req.RequestId, Success: true);
+            },
+            ["snapshot", "rollback", "sbx-dev-box", "Snap-V1", "--yes", "--json"],
+            (o, e) => new CliRuntimeEnvironment(pipeName: pipeName, stdout: o, stderr: e, isInteractiveOverride: false),
+            ct);
+        Assert.True(rbExit == 0, $"Expected snapshot rollback by prefixed name to succeed, got exit {rbExit}: {rbErr}");
+        Assert.Equal("sbx-8afa5f769fea", observedRollbackSandboxId);
+        Assert.Equal("snap-52a9a097ac", observedRollbackSnapshotId);
+
+        Assert.True(ResourceResolver.IsGeneratedCanonicalSnapshotId("snap-52a9a097ac"));
+        Assert.False(ResourceResolver.IsGeneratedCanonicalSnapshotId("Snap-V1"));
+        Assert.False(ResourceResolver.IsGeneratedCanonicalSnapshotId("snap-1"));
+        Assert.True(ResourceResolver.IsGeneratedCanonicalSandboxId("sbx-8afa5f769fea"));
+        Assert.False(ResourceResolver.IsGeneratedCanonicalSandboxId("sbx-dev-box"));
+        Assert.True(ResourceResolver.IsGeneratedCanonicalTemplateId("tpl-5f814f696943"));
+        Assert.False(ResourceResolver.IsGeneratedCanonicalTemplateId("tpl-office"));
+        Assert.True(ResourceResolver.IsGeneratedCanonicalBaseImageId("base-bef542bd11b2"));
+        Assert.False(ResourceResolver.IsGeneratedCanonicalBaseImageId("base-win11"));
+    }
+
+    [Fact]
+    public async Task TelemetryCliApiFlaggedPidAndSignalsSeverityPidFilterAccuratelyAsync()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string currentUserSid = ProcessTokenHelper.GetCurrentUserSid();
+        string pipeName = $"Sandvisor.Cli.TelemetryFilters.{Guid.NewGuid():N}";
+        TelemetryPageQueryRequest? observedApiQuery = null;
+
+        DateTimeOffset t0 = DateTimeOffset.UtcNow;
+        var summary = new TelemetrySummaryResponse(
+            SandboxId: "sbx-8afa5f769fea",
+            SandboxName: "AuditBox",
+            IsRunning: true,
+            IsMonitoringEnabled: true,
+            CanOfflineScan: false,
+            HasOfflineScan: false,
+            LastOfflineScanUtc: null,
+            LastSequence: 10,
+            DatabaseSizeBytes: 4096,
+            ProcessCount: 2,
+            ArtifactCount: 0,
+            FileCount: 0,
+            RegistryCount: 0,
+            NetworkCount: 0,
+            HasExtractableArtifacts: false,
+            GraphProcesses: [],
+            GraphFiles: [],
+            GraphRegistry: [],
+            GraphNetwork: [],
+            ApiCount: 2,
+            SecuritySignalCount: 3,
+            SecuritySignals:
+            [
+                new TelemetrySecuritySignal(
+                    Sequence: 1,
+                    TimestampUtc: t0,
+                    SignalCode: "LowProbe",
+                    Category: "AntiEvasion",
+                    Severity: TelemetrySignalSeverity.Low,
+                    TrustLevel: TelemetryTrustLevel.GuestReported,
+                    Score: 30,
+                    Summary: "Low probe",
+                    ProcessName: "sample.exe",
+                    ProcessId: 1200),
+                new TelemetrySecuritySignal(
+                    Sequence: 2,
+                    TimestampUtc: t0,
+                    SignalCode: "HighMatch",
+                    Category: "Memory",
+                    Severity: TelemetrySignalSeverity.High,
+                    TrustLevel: TelemetryTrustLevel.GuestReported,
+                    Score: 85,
+                    Summary: "High match on PID 1200",
+                    ProcessName: "sample.exe",
+                    ProcessId: 1200),
+                new TelemetrySecuritySignal(
+                    Sequence: 3,
+                    TimestampUtc: t0,
+                    SignalCode: "CriticalOtherPid",
+                    Category: "Memory",
+                    Severity: TelemetrySignalSeverity.Critical,
+                    TrustLevel: TelemetryTrustLevel.HostVerified,
+                    Score: 95,
+                    Summary: "Critical on PID 9999",
+                    ProcessName: "other.exe",
+                    ProcessId: 9999),
+            ]);
+
+        (int apiExit, _, string apiErr) = await InvokeCliWithScriptedPipeAsync(
+            pipeName,
+            new SecurityIdentifier(currentUserSid),
+            expectedRequests: 1,
+            (req, _) =>
+            {
+                Assert.Equal(IpcCommandNames.QuerySandboxTelemetryPage, req.Command);
+                observedApiQuery = req.TelemetryPageQuery;
+                return new IpcResponse(
+                    req.RequestId,
+                    Success: true,
+                    TelemetryPage: new TelemetryPageResponse(
+                        SandboxId: "sbx-8afa5f769fea",
+                        Tab: TelemetryPageTab.Api,
+                        Page: 1,
+                        PageSize: 20,
+                        TotalCount: 0,
+                        TotalPages: 0,
+                        LastSequence: 10,
+                        ApiEvents: []));
+            },
+            ["telemetry", "api", "sbx-8afa5f769fea", "--category", "Memory", "--flagged", "--pid", "1200", "--page-size", "20", "--json"],
+            (o, e) => new CliRuntimeEnvironment(pipeName: pipeName, stdout: o, stderr: e, isInteractiveOverride: false),
+            ct);
+        Assert.True(apiExit == 0, $"telemetry api failed: {apiErr}");
+        Assert.Equal("Flagged:Memory", observedApiQuery?.FilterKey);
+        Assert.NotNull(observedApiQuery?.FilterGroup);
+        Assert.Single(observedApiQuery!.FilterGroup!.Conditions, c => c.Field == "pid" && c.Value == "1200");
+
+        // --flagged + --category stay AND-ed via FilterKey even when --logic or joins --filter clauses.
+        string apiOrPipe = $"Sandvisor.Cli.TelemetryOr.{Guid.NewGuid():N}";
+        TelemetryPageQueryRequest? observedOrQuery = null;
+        (int orExit, _, string orErr) = await InvokeCliWithScriptedPipeAsync(
+            apiOrPipe,
+            new SecurityIdentifier(currentUserSid),
+            expectedRequests: 1,
+            (req, _) =>
+            {
+                observedOrQuery = req.TelemetryPageQuery;
+                return new IpcResponse(
+                    req.RequestId,
+                    Success: true,
+                    TelemetryPage: new TelemetryPageResponse(
+                        SandboxId: "sbx-8afa5f769fea",
+                        Tab: TelemetryPageTab.Api,
+                        Page: 1,
+                        PageSize: 50,
+                        TotalCount: 0,
+                        TotalPages: 0,
+                        LastSequence: 10,
+                        ApiEvents: []));
+            },
+            ["telemetry", "api", "sbx-8afa5f769fea", "--flagged", "--category", "Memory", "--filter", "api:contains:VirtualAlloc", "--filter", "api:contains:WriteProcessMemory", "--logic", "or", "--json"],
+            (o, e) => new CliRuntimeEnvironment(pipeName: apiOrPipe, stdout: o, stderr: e, isInteractiveOverride: false),
+            ct);
+        Assert.True(orExit == 0, $"telemetry api --logic or failed: {orErr}");
+        Assert.Equal("Flagged:Memory", observedOrQuery?.FilterKey);
+        Assert.Equal(TelemetryFilterLogic.Or, observedOrQuery?.FilterGroup?.Logic);
+        Assert.Equal(2, observedOrQuery?.FilterGroup?.Conditions.Count);
+
+        (int pidOrExit, _, _) = await InvokeCliAsync(
+            ["telemetry", "api", "sbx-8afa5f769fea", "--pid", "1200", "--filter", "api:contains:VirtualAlloc", "--logic", "or", "--json"],
+            (o, e) => new CliRuntimeEnvironment(pipeName: $"Sandvisor.Never.{Guid.NewGuid():N}", stdout: o, stderr: e, isInteractiveOverride: false));
+        Assert.Equal(CliExitCodes.UsageError, pidOrExit);
+
+        string sigPipe = $"Sandvisor.Cli.SignalsFilter.{Guid.NewGuid():N}";
+        (int sigExit, string sigOut, string sigErr) = await InvokeCliWithScriptedPipeAsync(
+            sigPipe,
+            new SecurityIdentifier(currentUserSid),
+            expectedRequests: 1,
+            (req, _) => new IpcResponse(req.RequestId, Success: true, TelemetrySummary: summary),
+            ["telemetry", "signals", "sbx-8afa5f769fea", "--severity", "high", "--pid", "1200", "--json"],
+            (o, e) => new CliRuntimeEnvironment(pipeName: sigPipe, stdout: o, stderr: e, isInteractiveOverride: false),
+            ct);
+        Assert.True(sigExit == 0, $"telemetry signals failed: {sigErr}");
+        using JsonDocument sigDoc = JsonDocument.Parse(sigOut);
+        JsonElement sigArray = sigDoc.RootElement.GetProperty("data").GetProperty("signals");
+        Assert.Equal(1, sigArray.GetArrayLength());
+        Assert.Equal("HighMatch", sigArray[0].GetProperty("signalCode").GetString());
+
+        (int conflictExit, _, _) = await InvokeCliAsync(
+            ["telemetry", "signals", "sbx-8afa5f769fea", "--severity", "high", "--min-severity", "low", "--json"],
+            (o, e) => new CliRuntimeEnvironment(pipeName: $"Sandvisor.Never.{Guid.NewGuid():N}", stdout: o, stderr: e, isInteractiveOverride: false));
+        Assert.Equal(CliExitCodes.UsageError, conflictExit);
+
+        (int badSevExit, _, string badSevErr) = await InvokeCliAsync(
+            ["telemetry", "signals", "sbx-8afa5f769fea", "--severity", "bogus", "--json"],
+            (o, e) => new CliRuntimeEnvironment(pipeName: $"Sandvisor.Never.{Guid.NewGuid():N}", stdout: o, stderr: e, isInteractiveOverride: false));
+        Assert.Equal(CliExitCodes.UsageError, badSevExit);
+        Assert.Contains("--severity", badSevErr, StringComparison.Ordinal);
+        Assert.DoesNotContain("--min-severity", badSevErr, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task DesktopAppActivatorStartDetachedProcessDoesNotInheritRedirectedPipeHandlesAsync()
+    {
+        string cmdLine = DesktopAppActivator.BuildWindowsCommandLine(
+            @"C:\Program Files\Sandvisor\Sandvisor.App.exe",
+            ["--attach", "eph-1234567890", @"C:\Users\Demo User\file ""quoted""\"]);
+        Assert.Equal(
+            "\"C:\\Program Files\\Sandvisor\\Sandvisor.App.exe\" --attach eph-1234567890 \"C:\\Users\\Demo User\\file \\\"quoted\\\"\\\\\"",
+            cmdLine);
+
+        // Real OS boundary test: hold an inheritable pipe write handle while spawning a sleeping
+        // child via StartDetachedProcessWithoutInheritedHandles. After closing our own write end,
+        // the read end MUST immediately observe EOF (0 bytes) while the child is still alive.
+        using var pipeServer = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.Inheritable);
+        var pipeClient = new AnonymousPipeClientStream(PipeDirection.Out, pipeServer.ClientSafePipeHandle);
+        string cmdExe = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        int childPid = 0;
+        try
+        {
+            childPid = DesktopAppActivator.StartDetachedProcessWithoutInheritedHandles(
+                cmdExe,
+                ["/c", "ping", "-n", "15", "127.0.0.1", ">nul"]);
+            Assert.True(childPid > 0);
+
+            // Close parent's write handle and verify no handle was leaked into the child process.
+            pipeClient.Dispose();
+            pipeServer.DisposeLocalCopyOfClientHandle();
+
+            byte[] buf = new byte[16];
+            int read = await pipeServer.ReadAsync(buf, TestContext.Current.CancellationToken)
+                .AsTask()
+                .WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+            Assert.Equal(0, read);
+        }
+        finally
+        {
+            pipeClient.Dispose();
+            if (childPid > 0)
+            {
+                try
+                {
+                    using Process child = Process.GetProcessById(childPid);
+                    if (!child.HasExited)
+                    {
+                        child.Kill(entireProcessTree: true);
+                    }
+                }
+                catch (ArgumentException)
+                {
+                    // Child already exited.
+                }
+                catch (InvalidOperationException)
+                {
+                    // Child already exited.
+                }
+            }
+        }
     }
 
     private static async Task<(int ExitCode, string Stdout, string Stderr)> InvokeCliAsync(

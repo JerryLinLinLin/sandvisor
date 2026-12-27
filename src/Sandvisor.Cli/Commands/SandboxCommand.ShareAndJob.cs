@@ -451,11 +451,6 @@ internal static partial class SandboxCommand
             throw CliException.Usage("Option '--output-encoding' is only valid together with '--json'.", command: cmd);
         }
 
-        string sandboxId = await ResourceResolver
-            .ResolveSandboxIdForDirectCommandAsync(parsed.Positionals[0], ctx.Ipc, cmd, cancellationToken)
-            .ConfigureAwait(false);
-        string executionId = parsed.Positionals[1].Trim();
-
         const int MaxJobWaitSeconds = 900;
         int? waitTimeoutSeconds = null;
         if (action == ExecJobActions.Wait)
@@ -479,6 +474,11 @@ internal static partial class SandboxCommand
                 waitTimeoutSeconds = MaxJobWaitSeconds;
             }
         }
+
+        string sandboxId = await ResourceResolver
+            .ResolveSandboxIdForDirectCommandAsync(parsed.Positionals[0], ctx.Ipc, cmd, cancellationToken)
+            .ConfigureAwait(false);
+        string executionId = parsed.Positionals[1].Trim();
 
         TimeSpan ipcTimeout = action == ExecJobActions.Wait
             ? TimeSpan.FromSeconds((long)waitTimeoutSeconds!.Value + 60L)

@@ -1026,7 +1026,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                 initialSessionStartedAtUtc: oldSession.InitialSessionStartedAtUtc,
                 rebootCount: oldSession.RebootCount + 1,
                 recentGuestRebootTimestamps: oldSession.GetRecentGuestRebootTimestampsSnapshot(),
-                initialDynamicMountIndex: oldSession.CurrentDynamicMountIndex);
+                initialDynamicMountIndex: oldSession.CurrentDynamicMountIndex,
+                guestInstalledLanguages: identity.GuestInstalledLanguages ?? oldSession.GuestInstalledLanguages,
+                guestDefaultKeyboardLayout: identity.GuestDefaultKeyboardLayout ?? oldSession.GuestDefaultKeyboardLayout);
 
             newSession.LastKnownAgentInstanceId = initialAgentInstanceId;
             newSession.TrackInteractiveShellChildren = oldSession.TrackInteractiveShellChildren;
