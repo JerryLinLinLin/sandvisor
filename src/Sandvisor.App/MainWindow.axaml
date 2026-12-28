@@ -865,6 +865,34 @@
                       VerticalAlignment="Center" />
     </Border>
 
+    <!-- OVERLAY 2G: AI MODELS MODAL (Lazy-Mounted While Open) -->
+    <Border x:Name="AiModelsModalBackdrop"
+            Classes="ModalBackdrop"
+            Background="{DynamicResource MaskBgBrush}"
+            IsVisible="{Binding IsAiModelsModalOpen}"
+            ZIndex="86"
+            Padding="20"
+            PointerPressed="OnAiModelsModalBackdropPointerPressed">
+      <ContentControl x:Name="AiModelsModalHost"
+                      HorizontalAlignment="Stretch"
+                      MaxWidth="544"
+                      VerticalAlignment="Center" />
+    </Border>
+
+    <!-- OVERLAY 2H: DETECTION RULE PACKS MODAL (Lazy-Mounted While Open) -->
+    <Border x:Name="RulePacksModalBackdrop"
+            Classes="ModalBackdrop"
+            Background="{DynamicResource MaskBgBrush}"
+            IsVisible="{Binding IsRulePacksModalOpen}"
+            ZIndex="86"
+            Padding="20"
+            PointerPressed="OnRulePacksModalBackdropPointerPressed">
+      <ContentControl x:Name="RulePacksModalHost"
+                      HorizontalAlignment="Stretch"
+                      MaxWidth="560"
+                      VerticalAlignment="Center" />
+    </Border>
+
     <!-- OVERLAY 3: UNIFIED MODAL DIALOG (CONFIRM / HOST-INSTALLED / RESTART / ALERT) -->
     <Border x:Name="DialogBackdrop"
             Classes="ModalBackdrop"

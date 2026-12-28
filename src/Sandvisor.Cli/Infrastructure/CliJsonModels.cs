@@ -364,12 +364,16 @@ internal sealed record CliTelemetrySummaryDto(
 
 internal sealed record CliTelemetrySignalsDto(
     string SandboxId,
-    string SandboxName,
-    bool IsRunning,
-    GuestAgentHealth AgentHealth,
+    string? SandboxName,
+    bool? IsRunning,
+    GuestAgentHealth? AgentHealth,
     int SecuritySignalCount,
     IReadOnlyList<TelemetrySecuritySignal> Signals,
-    IReadOnlyList<TelemetryHealthMetric>? LatestHealthMetrics = null);
+    IReadOnlyList<TelemetryHealthMetric>? LatestHealthMetrics = null,
+    int? Page = null,
+    int? PageSize = null,
+    int? TotalCount = null,
+    int? TotalPages = null);
 
 internal sealed record CliTelemetryEventsDto(
     string SandboxId,

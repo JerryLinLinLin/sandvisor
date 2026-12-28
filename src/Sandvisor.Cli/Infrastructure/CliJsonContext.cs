@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using Sandvisor.Core.Detection;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Models;
 
@@ -40,6 +41,29 @@ namespace Sandvisor.Cli.Infrastructure;
 [JsonSerializable(typeof(IReadOnlyList<TelemetryHealthMetric>))]
 [JsonSerializable(typeof(TelemetryTrustLevel))]
 [JsonSerializable(typeof(TelemetrySignalSeverity))]
+[JsonSerializable(typeof(AstaRuleLayer))]
+[JsonSerializable(typeof(DetectionVerdict))]
+[JsonSerializable(typeof(DetectionReportKind))]
+[JsonSerializable(typeof(DetectionRadarAxisDto))]
+[JsonSerializable(typeof(IReadOnlyList<DetectionRadarAxisDto>))]
+[JsonSerializable(typeof(DetectionSliceDriverDto))]
+[JsonSerializable(typeof(IReadOnlyList<DetectionSliceDriverDto>))]
+[JsonSerializable(typeof(DetectionSliceDto))]
+[JsonSerializable(typeof(IReadOnlyList<DetectionSliceDto>))]
+[JsonSerializable(typeof(DetectionFindingDto))]
+[JsonSerializable(typeof(IReadOnlyList<DetectionFindingDto>))]
+[JsonSerializable(typeof(DetectionAttckHitDto))]
+[JsonSerializable(typeof(IReadOnlyList<DetectionAttckHitDto>))]
+[JsonSerializable(typeof(DetectionAnalysisResponse))]
+[JsonSerializable(typeof(DetectionReportKpiDto))]
+[JsonSerializable(typeof(DetectionReportSectionDto))]
+[JsonSerializable(typeof(IReadOnlyList<DetectionReportSectionDto>))]
+[JsonSerializable(typeof(DetectionReportDto))]
+[JsonSerializable(typeof(IReadOnlyList<DetectionReportDto>))]
+[JsonSerializable(typeof(DetectionReportResponse))]
+[JsonSerializable(typeof(RulePackInfo))]
+[JsonSerializable(typeof(IReadOnlyList<RulePackInfo>))]
+[JsonSerializable(typeof(ListRulePacksResponse))]
 [JsonSerializable(typeof(CliArtifactExtractDto))]
 [JsonSerializable(typeof(CliMemoryDumpDto))]
 [JsonSerializable(typeof(CliTemplateListDto))]

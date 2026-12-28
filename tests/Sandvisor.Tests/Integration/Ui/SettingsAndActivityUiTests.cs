@@ -32,6 +32,7 @@ using Sandvisor.App.Tray;
 using Sandvisor.App.ViewModels;
 using Sandvisor.App.Views;
 using Sandvisor.Service.Ipc;
+using Sandvisor.Core.Detection;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
@@ -467,7 +468,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             Assert.True(searchHeader.IsEffectivelyVisible);
             Assert.False(emptyState.IsEffectivelyVisible);
             Assert.False(viewModel.Settings.HasSearchQuery);
-            Assert.Equal(37, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(41, viewModel.Settings.Search.MatchCount);
 
             if (!string.IsNullOrWhiteSpace(captureDir))
             {
@@ -563,7 +564,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             Assert.True(viewModel.Settings.Search.ShowSectionAbout);
             Assert.True(viewModel.Settings.Search.IsAboutFirstVisible);
 
-            // Non-matching query displays empty state and ClearSearch restores all 37 rows.
+            // Non-matching query displays empty state and ClearSearch restores all 41 rows.
             viewModel.Settings.SearchQuery = "nonexistent-setting-xyz";
             PumpUi(window);
             Assert.True(viewModel.Settings.Search.HasNoMatches);
@@ -573,7 +574,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             PumpUi(window);
             Assert.False(viewModel.Settings.HasSearchQuery);
             Assert.False(emptyState.IsEffectivelyVisible);
-            Assert.Equal(37, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(41, viewModel.Settings.Search.MatchCount);
             Assert.True(viewModel.Settings.Search.IsGeneralFirstVisible);
 
             // Ctrl+F focuses the search input cleanly.
@@ -769,7 +770,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(37, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(41, viewModel.Settings.Search.MatchCount);
 
             // 3. Privacy Policy button opens exact Policy 10.5.1 repository PRIVACY.md URL.
             string? openedUrl = null;
@@ -1183,6 +1184,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             //    Blocked Network (Error), and Artifact (Neutral) in Light & Dark themes.
             viewModel.NavigateInspectorCommand.Execute(null);
             viewModel.Inspector.OpenSandboxDetailCommand.Execute(viewModel.Inspector.SelectedSandbox);
+            viewModel.Inspector.SelectTabGraphCommand.Execute(null);
             await viewModel.Inspector.RefreshTelemetryAsync();
             PumpUi(window);
 
@@ -1384,7 +1386,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(37, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(41, viewModel.Settings.Search.MatchCount);
 
             // 3. Direct "Update all (1)" updates outdated Antigravity in place and shows a properly formatted Status Toast.
             await viewModel.Settings.UpdateAllAgentSkillsCommand.ExecuteAsync(null);
@@ -1920,7 +1922,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(37, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(41, viewModel.Settings.Search.MatchCount);
 
             if (!string.IsNullOrWhiteSpace(captureDir))
             {
@@ -2242,7 +2244,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(37, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(41, viewModel.Settings.Search.MatchCount);
 
             // 4. Non-admin edits to Template Defaults optimization toggles hit ElevationRequired and revert cleanly,
             //    while keeping the user's DefaultDisableWindowsSecurity preference intact.
@@ -2271,6 +2273,160 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             PumpUi(window);
             Assert.False(backend.CurrentState.Settings.TemplateTrimBackgroundServices);
             Assert.False(backend.CurrentState.Settings.TemplateDisableSmartAppControl);
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task SettingsDetectionRowsSearchAndRulePacksAiModelsModalsWorkEndToEnd()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+
+        var backend = new RecordingBackendClient(CreateSeedState(SandvisorLocalizer.EnglishLanguageCode), CreateSeedRunning());
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            viewModel.NavigateSettingsCommand.Execute(null);
+            await viewModel.Settings.RefreshDetectionConfigSummaryAsync();
+            PumpUi(window);
+
+            SettingsView settingsView = FindSingleDescendant<SettingsView>(window);
+
+            // 1. All 4 S2 Behavior Analysis rows render cleanly and total Settings search row count is 41.
+            Assert.Equal(41, viewModel.Settings.Search.MatchCount);
+            Border detectionRulesRow = Assert.IsType<Border>(settingsView.FindControl<Border>("DetectionRulesSettingsRow"));
+            Border liveDecisionRow = Assert.IsType<Border>(settingsView.FindControl<Border>("LiveDecisionModelSettingsRow"));
+            Border analysisModelRow = Assert.IsType<Border>(settingsView.FindControl<Border>("AnalysisModelSettingsRow"));
+            Border aiModelsRow = Assert.IsType<Border>(settingsView.FindControl<Border>("AiModelsSettingsRow"));
+            Assert.True(detectionRulesRow.IsEffectivelyVisible);
+            Assert.True(liveDecisionRow.IsEffectivelyVisible);
+            Assert.True(analysisModelRow.IsEffectivelyVisible);
+            Assert.True(aiModelsRow.IsEffectivelyVisible);
+
+            // 2. Settings sticky search indexes all 4 S2 rows across languages.
+            viewModel.Settings.SearchQuery = "rule pack";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowSectionBehaviorAnalysis);
+            Assert.True(viewModel.Settings.Search.ShowDetectionRules);
+
+            viewModel.Settings.SearchQuery = "live decision";
+            PumpUi(window);
+            Assert.Equal(2, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowLiveDecisionModel);
+            Assert.True(viewModel.Settings.Search.ShowAiModels);
+
+            viewModel.Settings.SearchQuery = "offline baseline";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowLiveDecisionModel);
+
+            viewModel.Settings.SearchQuery = "analysis model";
+            PumpUi(window);
+            Assert.Equal(3, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowAnalysisModel);
+
+            viewModel.Settings.SearchQuery = "rule summary";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowAnalysisModel);
+
+            viewModel.Settings.SearchQuery = "dpapi";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowAiModels);
+
+            viewModel.Settings.ClearSearchCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(41, viewModel.Settings.Search.MatchCount);
+
+            // 3. Open RulePacksModalView via Manage button, inspect JSON preview, toggle a pack, and close.
+            Button manageRulesBtn = Assert.IsType<Button>(settingsView.FindControl<Button>("ManageDetectionRulesButton"));
+            Assert.NotNull(manageRulesBtn.Command);
+            manageRulesBtn.Command.Execute(manageRulesBtn.CommandParameter);
+            await viewModel.RulePacksModal.OpenAsync();
+            PumpUi(window);
+
+            Assert.True(viewModel.IsRulePacksModalOpen);
+            RulePacksModalView rulePacksView = FindSingleDescendant<RulePacksModalView>(window);
+            Assert.True(rulePacksView.IsEffectivelyVisible);
+            Assert.Equal(5, viewModel.RulePacksModal.RulePacks.Count);
+
+            RulePackRowViewModel communityPack = Assert.Single(
+                viewModel.RulePacksModal.RulePacks,
+                static p => string.Equals(p.PackId, "community", StringComparison.OrdinalIgnoreCase));
+            viewModel.RulePacksModal.InspectRulePackCommand.Execute(communityPack);
+            PumpUi(window);
+            Assert.True(viewModel.RulePacksModal.IsInspectingRulePack);
+            TextBox jsonPreview = Assert.IsType<TextBox>(rulePacksView.FindControl<TextBox>("RulePackJsonInspectorTextBox"));
+            Assert.True(jsonPreview.IsEffectivelyVisible);
+            Assert.Contains("community", jsonPreview.Text, StringComparison.OrdinalIgnoreCase);
+
+            viewModel.RulePacksModal.CloseRulePackInspectorCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.RulePacksModal.IsShowingRulePackList);
+
+            viewModel.RulePacksModal.CloseCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(viewModel.IsRulePacksModalOpen);
+
+            // 4. Open AiModelsModalView via Configure button, add a custom loopback analysis model (fake key),
+            //    verify masked storage + Settings dropdown sync + Network & Privacy disclosure, then close.
+            Button configureModelsBtn = Assert.IsType<Button>(settingsView.FindControl<Button>("ConfigureAiModelsButton"));
+            Assert.NotNull(configureModelsBtn.Command);
+            configureModelsBtn.Command.Execute(configureModelsBtn.CommandParameter);
+            await viewModel.AiModelsModal.OpenAsync();
+            PumpUi(window);
+
+            Assert.True(viewModel.IsAiModelsModalOpen);
+            AiModelsModalView aiModelsView = FindSingleDescendant<AiModelsModalView>(window);
+            Assert.True(aiModelsView.IsEffectivelyVisible);
+            Assert.False(viewModel.AiModelsModal.IsNetworkPrivacyExpanded);
+
+            viewModel.AiModelsModal.ToggleNetworkPrivacySectionCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.AiModelsModal.IsNetworkPrivacyExpanded);
+            Border privacyPanel = Assert.IsType<Border>(aiModelsView.FindControl<Border>("AiModelsNetworkPrivacyPanel"));
+            Assert.True(privacyPanel.IsEffectivelyVisible);
+
+            viewModel.AiModelsModal.BeginAddModelCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.AiModelsModal.IsEditingModelForm);
+
+            viewModel.AiModelsModal.SetFormTransportCommand.Execute("local");
+            viewModel.AiModelsModal.SetFormRoleCommand.Execute("analysis");
+            viewModel.AiModelsModal.FormDisplayName = "Local Loopback Analysis";
+            viewModel.AiModelsModal.FormModelId = "mock-analysis-v1";
+            viewModel.AiModelsModal.FormEndpointUrl = "http://127.0.0.1:18080/v1";
+            viewModel.AiModelsModal.FormApiKey = "sv-mock-key-1234567890";
+            PumpUi(window);
+
+            await viewModel.AiModelsModal.SaveModelFormCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Assert.False(viewModel.AiModelsModal.IsEditingModelForm);
+            Assert.True(viewModel.AiModelsModal.HasCustomModels);
+            Assert.Contains(
+                viewModel.Settings.AnalysisModelOptions,
+                static o => string.Equals(o.DisplayName, "Local Loopback Analysis", StringComparison.Ordinal));
+            Assert.DoesNotContain(
+                backend.ModelProfiles,
+                static p => string.Equals(p.MaskedApiKey, "sv-mock-key-1234567890", StringComparison.Ordinal));
+
+            viewModel.AiModelsModal.CloseCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(viewModel.IsAiModelsModalOpen);
         }
         finally
         {

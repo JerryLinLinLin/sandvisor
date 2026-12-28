@@ -1,8 +1,10 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
+using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
+using Sandvisor.GuestAgent.Hooks;
 
 namespace Sandvisor.GuestAgent.Services;
 
@@ -41,18 +43,35 @@ public sealed partial class KernelTelemetryCollector
             HashCode.Combine(ProcessInstanceKey, StringComparer.OrdinalIgnoreCase.GetHashCode(Category));
     }
 
+    private readonly record struct CpuTimeSample(
+        long CreationFileTime,
+        long KernelTicks,
+        long UserTicks,
+        long SampleTimestamp);
+
     private const int MaxSecuritySignalQueueEntries = 4_000;
     private const int MaxHealthMetricQueueEntries = 512;
     private const int MaxPendingMemoryArtifactChunks = 512;
     private const long MaxPendingMemoryArtifactBytes = 32L * 1024 * 1024;
     private const int MaxPendingJoinEntries = 4_096;
     private const int MaxSignalDedupeEntries = 8_192;
+    private const int MaxCpuSampledProcessesPerSweep = 256;
+    private const int MaxPendingProcessCpuDeltas = 512;
     private const int ProbingCategoryScoreCap = 40;
     private const int StreamFlushBatchSizeThreshold = 1_000;
     private const int CorrelatorDrainSlicePerRing = 256;
     private const double BulkSheddingHighWaterRatio = 0.85;
     private const uint StatusObjectNameNotFound = 0xC0000034u;
     private const uint StatusAccessDeniedNt = 0xC0000022u;
+
+    private const uint HighSignalApiEventFlags =
+        HookAbiConstants.EventFlagAntiRdpProbe
+        | HookAbiConstants.EventFlagRootDeviceProbe
+        | HookAbiConstants.EventFlagUnhookSuspicious
+        | HookAbiConstants.EventFlagChildCreatedSuspended
+        | HookAbiConstants.EventFlagChildInjectTimedOut
+        | HookAbiConstants.EventFlagTlsSecretCaptured
+        | HookAbiConstants.EventFlagMemoryPayloadExtracted;
 
     // Dangerous Process/Thread access masks for Microsoft-Windows-Kernel-Audit-API-Calls
     private const uint ProcessDangerousAccessMask =
@@ -75,6 +94,7 @@ public sealed partial class KernelTelemetryCollector
 
     private static readonly TimeSpan s_sysProcJoinWindow = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan s_healthQueryInterval = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan s_cpuSampleInterval = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan s_bulkSheddingSustainWindow = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan s_bulkSheddingDuration = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan s_watchdogRecoveryCooldown = TimeSpan.FromSeconds(3);
@@ -152,11 +172,14 @@ public sealed partial class KernelTelemetryCollector
     private readonly AutoResetEvent _correlatorWakeEvent = new(initialState: false);
     private readonly SemaphoreSlim _streamWakeup = new(0, 1);
     private readonly SemaphoreSlim _urgentStreamWakeup = new(0, 1);
+    private readonly Lock _cpuSamplerLock = new();
 
-    private readonly Queue<TelemetryApiEvent> _apiEvents = new();
-    private readonly Queue<TelemetrySecuritySignal> _securitySignals = new();
+    private readonly RingDeque<TelemetryApiEvent> _apiEvents = new(MaxEventsPerCategory);
+    private readonly RingDeque<TelemetrySecuritySignal> _securitySignals = new(MaxSecuritySignalQueueEntries);
     private readonly Queue<TelemetryHealthMetric> _healthMetrics = new();
     private readonly Queue<TelemetryMemoryArtifactChunk> _pendingMemoryArtifactChunks = new();
+    private readonly RingDeque<TelemetryProcessCpuDelta> _pendingProcessCpuDeltas = new(MaxPendingProcessCpuDeltas);
+    private readonly Dictionary<ulong, CpuTimeSample> _lastCpuSamples = [];
     private readonly HashSet<SignalDedupeKey> _hookSignalDedupe = [];
 
     // Correlator-owned single-threaded join & reverse-monitoring tables (never touched from ETW callbacks).
@@ -188,6 +211,7 @@ public sealed partial class KernelTelemetryCollector
     private int _killSwitchActive;
     private int _bulkSheddingActive;
     private int _bulkSheddingToggleInProgress;
+    private int _streamBackpressureCount;
     private long _signalSequence;
     private long _lastPolledSignalSequence;
     private long _hookRingDropped;
@@ -196,8 +220,17 @@ public sealed partial class KernelTelemetryCollector
     private long _bulkHighWaterSinceTimestamp;
     private long _bulkSheddingUntilTimestamp;
     private long _lastHealthQueryTimestamp;
+    private long _lastCpuSampleTimestamp;
     private long _lastJoinPruneTimestamp;
     private long _lastWatchdogRecoveryTimestamp;
+    private long _fileReadDroppedTotal;
+    private long _fileMutationDroppedTotal;
+    private long _registryDroppedTotal;
+    private long _networkDroppedTotal;
+    private long _apiDroppedTotal;
+    private long _signalDroppedTotal;
+    private DropCounterWatermark _sentDropWatermark;
+    private DropCounterWatermark _ackedDropWatermark;
 
     public event Action<bool>? KillSwitchChanged;
 
@@ -206,6 +239,8 @@ public sealed partial class KernelTelemetryCollector
     public bool IsKillSwitchActive => Volatile.Read(ref _killSwitchActive) != 0;
 
     public bool IsBulkSheddingActive => Volatile.Read(ref _bulkSheddingActive) != 0;
+
+    internal bool IsStreamBackpressured => Volatile.Read(ref _streamBackpressureCount) > 0;
 
     internal bool HasUrgentStreamEvents => Volatile.Read(ref _urgentStreamPending) != 0;
 
@@ -259,18 +294,29 @@ public sealed partial class KernelTelemetryCollector
         lock (_stateLock)
         {
             _fileEvents.Clear();
+            _fileReadEvents.Clear();
             _registryEvents.Clear();
             _networkEvents.Clear();
             _apiEvents.Clear();
             _securitySignals.Clear();
             _healthMetrics.Clear();
             _pendingMemoryArtifactChunks.Clear();
+            _pendingProcessCpuDeltas.Clear();
+            _recentFileWriteTicks.Clear();
             _hookSignalDedupe.Clear();
             _emittedSignals.Clear();
             _categoryScores.Clear();
             _untrackedStartedServices.Clear();
             _untrackedStartedTasks.Clear();
             _lastPolledSignalSequence = _signalSequence;
+            _fileReadDroppedTotal = 0L;
+            _fileMutationDroppedTotal = 0L;
+            _registryDroppedTotal = 0L;
+            _networkDroppedTotal = 0L;
+            _apiDroppedTotal = 0L;
+            _signalDroppedTotal = 0L;
+            _sentDropWatermark = default;
+            _ackedDropWatermark = default;
             Volatile.Write(ref _pendingStreamEventsCount, 0);
             Volatile.Write(ref _urgentStreamPending, 0);
             Volatile.Write(ref _osShutdownDyingGaspPending, 0);
@@ -287,6 +333,11 @@ public sealed partial class KernelTelemetryCollector
                 _processesDirty = true;
                 _processRevision++;
             }
+        }
+
+        lock (_cpuSamplerLock)
+        {
+            _lastCpuSamples.Clear();
         }
     }
 
@@ -466,6 +517,153 @@ public sealed partial class KernelTelemetryCollector
         }
     }
 
+    internal void AdjustStreamBackpressureCount(int delta)
+    {
+        while (true)
+        {
+            int current = Volatile.Read(ref _streamBackpressureCount);
+            int next = Math.Max(0, current + delta);
+            if (Interlocked.CompareExchange(ref _streamBackpressureCount, next, current) == current)
+            {
+                return;
+            }
+        }
+    }
+
+    internal void RollbackUnackedDropWatermark()
+    {
+        lock (_stateLock)
+        {
+            _sentDropWatermark = _ackedDropWatermark;
+        }
+    }
+
+    private bool ShouldShedTier2Locked<T>(RingDeque<T> ring) =>
+        IsStreamBackpressured || ((long)ring.Count * 100L >= (long)ring.MaxCapacity * Tier2HighWaterPercent);
+
+    internal static bool IsLowPriorityTier2ApiEvent(TelemetryApiEvent apiEvent)
+    {
+        if (apiEvent.CallerTrustTier >= (uint)SvCallerTrustTier.UnbackedExec
+            || (apiEvent.Flags & HighSignalApiEventFlags) != 0u)
+        {
+            return false;
+        }
+
+        if (apiEvent.CallerTrustTier == (uint)SvCallerTrustTier.SystemUi)
+        {
+            return true;
+        }
+
+        if (string.Equals(apiEvent.Category, "Info", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(apiEvent.Category, "ComWmi", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(apiEvent.Category, "Registry", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (string.Equals(apiEvent.Category, "File", StringComparison.OrdinalIgnoreCase))
+        {
+            return !IsHighPriorityFileApiName(apiEvent.ApiName);
+        }
+
+        if (string.Equals(apiEvent.Category, "CryptoTls", StringComparison.OrdinalIgnoreCase))
+        {
+            return !IsHighPriorityCryptoApiName(apiEvent.ApiName);
+        }
+
+        if (string.Equals(apiEvent.Category, "Network", StringComparison.OrdinalIgnoreCase))
+        {
+            return !IsHighPriorityNetworkApiName(apiEvent.ApiName);
+        }
+
+        return false;
+    }
+
+    private static bool IsHighPriorityFileApiName(string? apiName) =>
+        apiName is not null && (
+            string.Equals(apiName, "VssDeleteSnapshots", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(apiName, "CreateVssBackupComponentsInternal", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(apiName, "RmStartSession", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(apiName, "RmRegisterResources", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(apiName, "RmShutdown", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(apiName, "URLDownloadToFileW", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(apiName, "ShellExecuteExW", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsHighPriorityCryptoApiName(string? apiName) =>
+        apiName is not null && (
+            string.Equals(apiName, "CryptUnprotectData", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(apiName, "NCryptDecrypt", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(apiName, "CertAddEncodedCertificateToStore", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsHighPriorityNetworkApiName(string? apiName) =>
+        apiName is not null && (
+            string.Equals(apiName, "WSAConnect", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(apiName, "connect", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(apiName, "WinHttpConnect", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(apiName, "InternetConnectW", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(apiName, "WinHttpSendRequest", StringComparison.OrdinalIgnoreCase));
+
+    private bool HasPendingDropDeltaLocked() =>
+        _fileReadDroppedTotal != _sentDropWatermark.FileReadDropped
+        || _fileMutationDroppedTotal != _sentDropWatermark.FileMutationDropped
+        || _registryDroppedTotal != _sentDropWatermark.RegistryDropped
+        || _networkDroppedTotal != _sentDropWatermark.NetworkDropped
+        || _apiDroppedTotal != _sentDropWatermark.ApiDropped
+        || _signalDroppedTotal != _sentDropWatermark.SignalDropped;
+
+    private bool HasPendingCriticalDropDeltaLocked() =>
+        _signalDroppedTotal != _sentDropWatermark.SignalDropped;
+
+    private TelemetryCategoryDropDelta? TakePendingDropDeltaLocked(out DropCounterWatermark newSentWatermark)
+    {
+        long dFileRead = _fileReadDroppedTotal - _sentDropWatermark.FileReadDropped;
+        long dFileMutation = _fileMutationDroppedTotal - _sentDropWatermark.FileMutationDropped;
+        long dRegistry = _registryDroppedTotal - _sentDropWatermark.RegistryDropped;
+        long dNetwork = _networkDroppedTotal - _sentDropWatermark.NetworkDropped;
+        long dApi = _apiDroppedTotal - _sentDropWatermark.ApiDropped;
+        long dSignal = _signalDroppedTotal - _sentDropWatermark.SignalDropped;
+
+        if ((dFileRead | dFileMutation | dRegistry | dNetwork | dApi | dSignal) == 0L)
+        {
+            newSentWatermark = _sentDropWatermark;
+            return null;
+        }
+
+        newSentWatermark = new DropCounterWatermark(
+            _fileReadDroppedTotal,
+            _fileMutationDroppedTotal,
+            _registryDroppedTotal,
+            _networkDroppedTotal,
+            _apiDroppedTotal,
+            _signalDroppedTotal);
+        _sentDropWatermark = newSentWatermark;
+
+        return new TelemetryCategoryDropDelta(
+            FileReadDropped: dFileRead,
+            FileMutationDropped: dFileMutation,
+            RegistryDropped: dRegistry,
+            NetworkDropped: dNetwork,
+            ApiDropped: dApi,
+            SignalDropped: dSignal);
+    }
+
+    private List<TelemetryProcessCpuDelta>? DrainPendingProcessCpuDeltasLocked()
+    {
+        if (_pendingProcessCpuDeltas.Count == 0)
+        {
+            return null;
+        }
+
+        int count = Math.Min(_pendingProcessCpuDeltas.Count, TelemetryStreamProtocol.MaxProcessesPerBatch);
+        var deltas = new List<TelemetryProcessCpuDelta>(count);
+        for (int i = 0; i < count; i++)
+        {
+            deltas.Add(_pendingProcessCpuDeltas.Dequeue());
+        }
+
+        return deltas;
+    }
+
     public void RecordApiEvent(TelemetryApiEvent apiEvent)
     {
         ArgumentNullException.ThrowIfNull(apiEvent);
@@ -480,13 +678,29 @@ public sealed partial class KernelTelemetryCollector
             return;
         }
 
-        int pending;
+        bool isTier2Info = IsLowPriorityTier2ApiEvent(apiEvent);
+        int pending = 0;
         lock (_stateLock)
         {
+            // Pre-sequence Tier 2 admission shedding: reject low-priority Info ApiEvents strictly
+            // BEFORE assigning a global _sequence number so shedding never creates sequence gaps.
+            if (isTier2Info && ShouldShedTier2Locked(_apiEvents))
+            {
+                _apiDroppedTotal++;
+                return;
+            }
+
             long seq = ++_sequence;
             TelemetryApiEvent sequenced = apiEvent with { Sequence = seq };
-            EnqueueBounded(_apiEvents, sequenced);
-            pending = Interlocked.Increment(ref _pendingStreamEventsCount);
+            bool evicted = _apiEvents.EnqueueEvicting(sequenced);
+            if (evicted)
+            {
+                _apiDroppedTotal++;
+            }
+            else
+            {
+                pending = Interlocked.Increment(ref _pendingStreamEventsCount);
+            }
         }
 
         if (pending >= StreamFlushBatchSizeThreshold)
@@ -531,12 +745,12 @@ public sealed partial class KernelTelemetryCollector
                 }
             }
 
+            // Tier 0: SecuritySignals are NEVER pre-sequence shed; track only hard-cap eviction.
             long sigSeq = ++_signalSequence;
             TelemetrySecuritySignal sequenced = signal with { Sequence = sigSeq };
-            _securitySignals.Enqueue(sequenced);
-            while (_securitySignals.Count > MaxSecuritySignalQueueEntries)
+            if (_securitySignals.EnqueueEvicting(sequenced))
             {
-                _ = _securitySignals.Dequeue();
+                _signalDroppedTotal++;
             }
         }
 
@@ -699,19 +913,22 @@ public sealed partial class KernelTelemetryCollector
         out TelemetryStreamBatchFlags flags,
         out long nextEventSequence,
         out long nextSignalSequence,
-        out long? nextProcessRevision)
+        out long? nextProcessRevision,
+        out DropCounterWatermark nextDropWatermark)
     {
         batch = null;
         flags = TelemetryStreamBatchFlags.None;
         nextEventSequence = afterEventSequence;
         nextSignalSequence = afterSignalSequence;
         nextProcessRevision = afterProcessRevision;
+        nextDropWatermark = default;
 
         int perCategoryCap = Math.Clamp(maxEventsPerFrame, 64, MaxDrainEventsPerCategory);
         ExtractPendingProcessIconsBestEffort();
 
         lock (_stateLock)
         {
+            nextDropWatermark = _sentDropWatermark;
             EnsureSortedProcessesLocked();
 
             bool omitUnchangedProcesses = afterProcessRevision.HasValue
@@ -724,28 +941,28 @@ public sealed partial class KernelTelemetryCollector
             List<TelemetrySecuritySignal>? signalsToSend = null;
             bool hasCriticalSignal = false;
             long highestSignalSeq = afterSignalSequence;
-            foreach (TelemetrySecuritySignal sig in _securitySignals)
+            if (_securitySignals.Count > 0)
             {
-                if (sig.Sequence <= afterSignalSequence)
+                int signalStart = _securitySignals.UpperBoundBySequence(afterSignalSequence, static s => s.Sequence);
+                int availableSignals = _securitySignals.Count - signalStart;
+                if (availableSignals > 0)
                 {
-                    continue;
-                }
+                    int takeCount = Math.Min(availableSignals, TelemetryStreamProtocol.MaxSignalsPerBatch);
+                    signalsToSend = new List<TelemetrySecuritySignal>(takeCount);
+                    for (int i = 0; i < takeCount; i++)
+                    {
+                        TelemetrySecuritySignal sig = _securitySignals[signalStart + i];
+                        signalsToSend.Add(sig);
+                        if (sig.Sequence > highestSignalSeq)
+                        {
+                            highestSignalSeq = sig.Sequence;
+                        }
 
-                signalsToSend ??= [];
-                signalsToSend.Add(sig);
-                if (sig.Sequence > highestSignalSeq)
-                {
-                    highestSignalSeq = sig.Sequence;
-                }
-
-                if (sig.Severity == TelemetrySignalSeverity.Critical)
-                {
-                    hasCriticalSignal = true;
-                }
-
-                if (signalsToSend.Count >= TelemetryStreamProtocol.MaxSignalsPerBatch)
-                {
-                    break;
+                        if (sig.Severity == TelemetrySignalSeverity.Critical)
+                        {
+                            hasCriticalSignal = true;
+                        }
+                    }
                 }
             }
 
@@ -763,11 +980,25 @@ public sealed partial class KernelTelemetryCollector
 
             if (criticalOnly)
             {
+                // A reserved critical credit must not publish a later process launch ahead of its
+                // queued file events. Keep the normal page's process snapshot pending.
+                if (afterEventSequence < _sequence)
+                {
+                    processesToSend = [];
+                    nextProcessRevision = afterProcessRevision;
+                    if (!omitUnchangedProcesses)
+                    {
+                        HoldHookSuffix(ref signalsToSend, afterSignalSequence, ref highestSignalSeq);
+                    }
+                }
+
                 bool hasCriticalContent = (signalsToSend is { Count: > 0 })
                     || processesToSend.Count > 0
-                    || osShutdownDyingGasp;
+                    || osShutdownDyingGasp
+                    || HasPendingCriticalDropDeltaLocked();
                 if (!hasCriticalContent)
                 {
+                    Volatile.Write(ref _urgentStreamPending, 0);
                     return false;
                 }
 
@@ -789,6 +1020,8 @@ public sealed partial class KernelTelemetryCollector
                     flags = TelemetryStreamBatchFlags.ContainsCriticalEvents;
                 }
 
+                // Zero-lag in-band drop telemetry: piggyback CategoryDropDelta even on criticalOnly batches.
+                TelemetryCategoryDropDelta? criticalDropDelta = TakePendingDropDeltaLocked(out nextDropWatermark);
                 nextSignalSequence = highestSignalSeq;
                 batch = new GuestTelemetryBatch(
                     LastSequence: afterEventSequence,
@@ -798,60 +1031,40 @@ public sealed partial class KernelTelemetryCollector
                     Network: [],
                     ProcessIconsBase64: null,
                     AgentInstanceId: string.IsNullOrWhiteSpace(agentInstanceId) ? null : agentInstanceId.Trim(),
-                    ProcessRevision: _processRevision,
+                    ProcessRevision: nextProcessRevision,
                     ApiEvents: null,
                     SecuritySignals: signalsToSend,
-                    HealthMetrics: null);
+                    HealthMetrics: null,
+                    CategoryDropDelta: criticalDropDelta,
+                    ProcessCpuDeltas: null);
                 return true;
             }
 
             long pageWatermark = _sequence;
-            pageWatermark = ComputeCategoryPageWatermark(_fileEvents, static e => e.Sequence, afterEventSequence, perCategoryCap, pageWatermark);
             pageWatermark = ComputeCategoryPageWatermark(_registryEvents, static e => e.Sequence, afterEventSequence, perCategoryCap, pageWatermark);
             pageWatermark = ComputeCategoryPageWatermark(_networkEvents, static e => e.Sequence, afterEventSequence, perCategoryCap, pageWatermark);
             pageWatermark = ComputeCategoryPageWatermark(_apiEvents, static e => e.Sequence, afterEventSequence, perCategoryCap, pageWatermark);
 
-            var files = new List<TelemetryFileEvent>(Math.Min(_fileEvents.Count, perCategoryCap));
-            foreach (TelemetryFileEvent fileEvent in _fileEvents)
+            List<TelemetryFileEvent> files = ReadFilePageLocked(afterEventSequence, perCategoryCap, ref pageWatermark);
+            List<TelemetryRegistryEvent> registry = SliceRingRange(_registryEvents, static e => e.Sequence, afterEventSequence, pageWatermark);
+            List<TelemetryNetworkEvent> network = SliceRingRange(_networkEvents, static e => e.Sequence, afterEventSequence, pageWatermark);
+            List<TelemetryApiEvent>? apiEvents = SliceRingRangeOrNull(_apiEvents, static e => e.Sequence, afterEventSequence, pageWatermark);
+
+            nextProcessRevision = LimitProcessPageLocked(
+                pageWatermark,
+                files,
+                registry,
+                network,
+                apiEvents,
+                ref processesToSend);
+            if (!nextProcessRevision.HasValue)
             {
-                if (fileEvent.Sequence > afterEventSequence && fileEvent.Sequence <= pageWatermark)
-                {
-                    files.Add(fileEvent);
-                }
+                HoldHookSuffix(ref signalsToSend, afterSignalSequence, ref highestSignalSeq);
             }
 
-            var registry = new List<TelemetryRegistryEvent>(Math.Min(_registryEvents.Count, perCategoryCap));
-            foreach (TelemetryRegistryEvent regEvent in _registryEvents)
-            {
-                if (regEvent.Sequence > afterEventSequence && regEvent.Sequence <= pageWatermark)
-                {
-                    registry.Add(regEvent);
-                }
-            }
-
-            var network = new List<TelemetryNetworkEvent>(Math.Min(_networkEvents.Count, perCategoryCap));
-            foreach (TelemetryNetworkEvent netEvent in _networkEvents)
-            {
-                if (netEvent.Sequence > afterEventSequence && netEvent.Sequence <= pageWatermark)
-                {
-                    network.Add(netEvent);
-                }
-            }
-
-            List<TelemetryApiEvent>? apiEvents = null;
-            if (_apiEvents.Count > 0)
-            {
-                foreach (TelemetryApiEvent apiEvent in _apiEvents)
-                {
-                    if (apiEvent.Sequence > afterEventSequence && apiEvent.Sequence <= pageWatermark)
-                    {
-                        apiEvents ??= new List<TelemetryApiEvent>(Math.Min(_apiEvents.Count, perCategoryCap));
-                        apiEvents.Add(apiEvent);
-                    }
-                }
-            }
-
+            List<TelemetryProcessCpuDelta>? cpuDeltas = DrainPendingProcessCpuDeltasLocked();
             Dictionary<string, string>? iconsToSend = CollectUnsentIconsLocked();
+            bool hasPendingDrops = HasPendingDropDeltaLocked();
 
             bool hasAnyPayload = processesToSend.Count > 0
                 || files.Count > 0
@@ -861,10 +1074,17 @@ public sealed partial class KernelTelemetryCollector
                 || (signalsToSend is { Count: > 0 })
                 || (healthToSend is { Count: > 0 })
                 || (iconsToSend is { Count: > 0 })
+                || (cpuDeltas is { Count: > 0 })
+                || hasPendingDrops
                 || osShutdownDyingGasp;
 
             if (!hasAnyPayload)
             {
+                if (pageWatermark == _sequence)
+                {
+                    Volatile.Write(ref _pendingStreamEventsCount, 0);
+                }
+
                 return false;
             }
 
@@ -886,13 +1106,21 @@ public sealed partial class KernelTelemetryCollector
                 flags = TelemetryStreamBatchFlags.ContainsCriticalEvents;
             }
 
-            int drainedEventCount = files.Count + registry.Count + network.Count + (apiEvents?.Count ?? 0);
-            int remainingPending = Interlocked.Add(ref _pendingStreamEventsCount, -drainedEventCount);
-            if (remainingPending < 0)
+            if (pageWatermark == _sequence)
             {
                 Volatile.Write(ref _pendingStreamEventsCount, 0);
             }
+            else
+            {
+                int drainedEventCount = files.Count + registry.Count + network.Count + (apiEvents?.Count ?? 0);
+                int remainingPending = Interlocked.Add(ref _pendingStreamEventsCount, -drainedEventCount);
+                if (remainingPending < 0)
+                {
+                    Volatile.Write(ref _pendingStreamEventsCount, 0);
+                }
+            }
 
+            TelemetryCategoryDropDelta? dropDelta = TakePendingDropDeltaLocked(out nextDropWatermark);
             nextEventSequence = pageWatermark;
             nextSignalSequence = highestSignalSeq;
             batch = new GuestTelemetryBatch(
@@ -903,47 +1131,50 @@ public sealed partial class KernelTelemetryCollector
                 Network: network,
                 ProcessIconsBase64: iconsToSend,
                 AgentInstanceId: string.IsNullOrWhiteSpace(agentInstanceId) ? null : agentInstanceId.Trim(),
-                ProcessRevision: _processRevision,
+                ProcessRevision: nextProcessRevision,
                 ApiEvents: apiEvents,
                 SecuritySignals: signalsToSend,
-                HealthMetrics: healthToSend);
+                HealthMetrics: healthToSend,
+                CategoryDropDelta: dropDelta,
+                ProcessCpuDeltas: cpuDeltas);
             return true;
         }
     }
 
-    internal void AcknowledgeStreamEvents(long ackedEventSequence, long ackedSignalSequence)
+    internal void AcknowledgeStreamEvents(
+        long ackedEventSequence,
+        long ackedSignalSequence,
+        DropCounterWatermark? ackedDropWatermark = null)
     {
         lock (_stateLock)
         {
             if (ackedEventSequence > 0)
             {
-                while (_fileEvents.Count > 0 && _fileEvents.Peek().Sequence <= ackedEventSequence)
-                {
-                    _ = _fileEvents.Dequeue();
-                }
-
-                while (_registryEvents.Count > 0 && _registryEvents.Peek().Sequence <= ackedEventSequence)
-                {
-                    _ = _registryEvents.Dequeue();
-                }
-
-                while (_networkEvents.Count > 0 && _networkEvents.Peek().Sequence <= ackedEventSequence)
-                {
-                    _ = _networkEvents.Dequeue();
-                }
-
-                while (_apiEvents.Count > 0 && _apiEvents.Peek().Sequence <= ackedEventSequence)
-                {
-                    _ = _apiEvents.Dequeue();
-                }
+                TrimRingUpToSequence(_fileEvents, static e => e.Sequence, ackedEventSequence);
+                TrimRingUpToSequence(_fileReadEvents, static e => e.Sequence, ackedEventSequence);
+                TrimRingUpToSequence(_registryEvents, static e => e.Sequence, ackedEventSequence);
+                TrimRingUpToSequence(_networkEvents, static e => e.Sequence, ackedEventSequence);
+                TrimRingUpToSequence(_apiEvents, static e => e.Sequence, ackedEventSequence);
             }
 
             if (ackedSignalSequence > 0)
             {
-                while (_securitySignals.Count > 0 && _securitySignals.Peek().Sequence <= ackedSignalSequence)
-                {
-                    _ = _securitySignals.Dequeue();
-                }
+                TrimRingUpToSequence(_securitySignals, static s => s.Sequence, ackedSignalSequence);
+            }
+
+            if (ackedDropWatermark is DropCounterWatermark wm)
+            {
+                _ackedDropWatermark = new DropCounterWatermark(
+                    FileReadDropped: Math.Min(_sentDropWatermark.FileReadDropped, Math.Max(_ackedDropWatermark.FileReadDropped, wm.FileReadDropped)),
+                    FileMutationDropped: Math.Min(_sentDropWatermark.FileMutationDropped, Math.Max(_ackedDropWatermark.FileMutationDropped, wm.FileMutationDropped)),
+                    RegistryDropped: Math.Min(_sentDropWatermark.RegistryDropped, Math.Max(_ackedDropWatermark.RegistryDropped, wm.RegistryDropped)),
+                    NetworkDropped: Math.Min(_sentDropWatermark.NetworkDropped, Math.Max(_ackedDropWatermark.NetworkDropped, wm.NetworkDropped)),
+                    ApiDropped: Math.Min(_sentDropWatermark.ApiDropped, Math.Max(_ackedDropWatermark.ApiDropped, wm.ApiDropped)),
+                    SignalDropped: Math.Min(_sentDropWatermark.SignalDropped, Math.Max(_ackedDropWatermark.SignalDropped, wm.SignalDropped)));
+            }
+            else
+            {
+                _ackedDropWatermark = _sentDropWatermark;
             }
         }
     }
@@ -1043,6 +1274,7 @@ public sealed partial class KernelTelemetryCollector
         {
             long now = Stopwatch.GetTimestamp();
             _lastHealthQueryTimestamp = now;
+            _lastCpuSampleTimestamp = now;
             _lastJoinPruneTimestamp = now;
 
             while (Volatile.Read(ref _correlatorStopRequested) == 0
@@ -1168,6 +1400,191 @@ public sealed partial class KernelTelemetryCollector
             _lastHealthQueryTimestamp = now;
             CollectSessionHealthMetrics();
         }
+
+        // 5. Periodic 5-second GetProcessTimes CPU delta sampler over _aliveTrackedPids (OUTSIDE _stateLock).
+        if (Stopwatch.GetElapsedTime(_lastCpuSampleTimestamp) >= s_cpuSampleInterval)
+        {
+            _lastCpuSampleTimestamp = now;
+            _ = SampleTrackedProcessCpuDeltasLockFree();
+        }
+    }
+
+    internal int SampleTrackedProcessCpuDeltasLockFree()
+    {
+        if (Volatile.Read(ref _disposed) != 0 || !IsTelemetryEnabled)
+        {
+            return 0;
+        }
+
+        List<(int Pid, ulong StartKey, ulong SampleKey)>? aliveSnapshot = null;
+        lock (_stateLock)
+        {
+            if (_aliveTrackedPids.Count > 0)
+            {
+                int cap = Math.Min(_aliveTrackedPids.Count, MaxCpuSampledProcessesPerSweep);
+                aliveSnapshot = new List<(int Pid, ulong StartKey, ulong SampleKey)>(cap);
+                foreach (int pid in _aliveTrackedPids)
+                {
+                    if (pid <= 4 || IsExcludedProcessId(pid))
+                    {
+                        continue;
+                    }
+
+                    ulong startKey = _activeStartKeyByPid.TryGetValue(pid, out ulong activeKey)
+                        ? activeKey
+                        : 0ul;
+                    ulong sampleKey = startKey != 0ul ? startKey : GetSyntheticInstanceKey(pid);
+                    aliveSnapshot.Add((pid, startKey, sampleKey));
+                    if (aliveSnapshot.Count >= MaxCpuSampledProcessesPerSweep)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (aliveSnapshot is null || aliveSnapshot.Count == 0)
+        {
+            lock (_cpuSamplerLock)
+            {
+                _lastCpuSamples.Clear();
+            }
+
+            return 0;
+        }
+
+        int processorCount = Math.Max(1, Environment.ProcessorCount);
+        List<TelemetryProcessCpuDelta>? emitted = null;
+
+        lock (_cpuSamplerLock)
+        {
+            HashSet<ulong>? seenKeys = _lastCpuSamples.Count > 0
+                ? new HashSet<ulong>(aliveSnapshot.Count)
+                : null;
+
+            for (int i = 0; i < aliveSnapshot.Count; i++)
+            {
+                (int pid, ulong startKey, ulong sampleKey) = aliveSnapshot[i];
+                seenKeys?.Add(sampleKey);
+
+                if (!TryQueryProcessTimes(pid, out long creationFileTime, out long kernelTicks, out long userTicks))
+                {
+                    _ = _lastCpuSamples.Remove(sampleKey);
+                    continue;
+                }
+
+                long nowStamp = Stopwatch.GetTimestamp();
+                if (_lastCpuSamples.TryGetValue(sampleKey, out CpuTimeSample previous)
+                    && previous.CreationFileTime == creationFileTime)
+                {
+                    TimeSpan elapsed = Stopwatch.GetElapsedTime(previous.SampleTimestamp, nowStamp);
+                    long windowTicks = elapsed.Ticks;
+                    long kernelDelta = kernelTicks - previous.KernelTicks;
+                    long userDelta = userTicks - previous.UserTicks;
+                    long totalDelta = kernelDelta + userDelta;
+
+                    if (windowTicks > 0 && kernelDelta >= 0 && userDelta >= 0 && totalDelta > 0)
+                    {
+                        double cpuPercent = ((double)totalDelta / ((double)windowTicks * processorCount)) * 100.0;
+                        if (double.IsFinite(cpuPercent) && cpuPercent > 0.0)
+                        {
+                            cpuPercent = Math.Clamp(cpuPercent, 0.0, 100.0);
+                            int sampleWindowMs = (int)Math.Clamp(Math.Round(elapsed.TotalMilliseconds), 1.0, int.MaxValue);
+                            emitted ??= new List<TelemetryProcessCpuDelta>(aliveSnapshot.Count);
+                            emitted.Add(new TelemetryProcessCpuDelta(
+                                ProcessId: pid,
+                                ProcessStartKey: startKey,
+                                CpuPercent: cpuPercent,
+                                KernelTicksDelta: kernelDelta,
+                                UserTicksDelta: userDelta,
+                                SampleWindowMs: sampleWindowMs));
+                        }
+                    }
+                }
+
+                _lastCpuSamples[sampleKey] = new CpuTimeSample(
+                    creationFileTime,
+                    kernelTicks,
+                    userTicks,
+                    nowStamp);
+            }
+
+            if (seenKeys is not null && _lastCpuSamples.Count > seenKeys.Count)
+            {
+                List<ulong>? staleKeys = null;
+                foreach (ulong existingKey in _lastCpuSamples.Keys)
+                {
+                    if (!seenKeys.Contains(existingKey))
+                    {
+                        staleKeys ??= [];
+                        staleKeys.Add(existingKey);
+                    }
+                }
+
+                if (staleKeys is not null)
+                {
+                    for (int i = 0; i < staleKeys.Count; i++)
+                    {
+                        _ = _lastCpuSamples.Remove(staleKeys[i]);
+                    }
+                }
+            }
+        }
+
+        if (emitted is null || emitted.Count == 0)
+        {
+            return 0;
+        }
+
+        lock (_stateLock)
+        {
+            for (int i = 0; i < emitted.Count; i++)
+            {
+                _pendingProcessCpuDeltas.Enqueue(emitted[i]);
+            }
+        }
+
+        SignalBulkStreamWakeup();
+        return emitted.Count;
+    }
+
+    private static bool TryQueryProcessTimes(
+        int pid,
+        out long creationFileTime,
+        out long kernelTicks,
+        out long userTicks)
+    {
+        creationFileTime = 0;
+        kernelTicks = 0;
+        userTicks = 0;
+        if (pid <= 4)
+        {
+            return false;
+        }
+
+        using SafeKernelHandle handle = GuestSystemNative.OpenProcess(
+            GuestSystemNative.ProcessQueryLimitedInformation,
+            inheritHandle: false,
+            (uint)pid);
+        if (handle.IsInvalid)
+        {
+            return false;
+        }
+
+        if (!GuestSystemNative.GetProcessTimes(
+            handle,
+            out GuestSystemNative.NativeFileTime creationTime,
+            out _,
+            out GuestSystemNative.NativeFileTime kernelTime,
+            out GuestSystemNative.NativeFileTime userTime))
+        {
+            return false;
+        }
+
+        creationFileTime = creationTime.ToInt64();
+        kernelTicks = kernelTime.ToInt64();
+        userTicks = userTime.ToInt64();
+        return true;
     }
 
     private void EvaluateAdaptiveBulkShedding(long nowTimestamp)
@@ -1209,15 +1626,7 @@ public sealed partial class KernelTelemetryCollector
         Volatile.Write(ref _bulkSheddingToggleInProgress, 1);
         try
         {
-            ulong shedKeyword = KeywordKernelFile & ~KeywordKernelFileCreate;
-            EnableProviderWithEventFilterBestEffort(
-                bulkSessionHandle,
-                s_kernelFileProviderId,
-                shedKeyword,
-                KernelFileEventIds,
-                optionalProvider: false,
-                level: TraceLevelInformation,
-                enableProperty: EventEnablePropertyProcessStartKey);
+            EnableBulkFileProvider(bulkSessionHandle, shedding: true);
             Volatile.Write(ref _bulkSheddingActive, 1);
             _bulkSheddingUntilTimestamp = nowTimestamp;
             _bulkHighWaterSinceTimestamp = 0;
@@ -1230,7 +1639,7 @@ public sealed partial class KernelTelemetryCollector
                 RingDropped: _bulkRing?.DroppedCount ?? 0,
                 HookRingDropped: Volatile.Read(ref _hookRingDropped),
                 BulkSheddingActive: true,
-                Detail: "Adaptive bulk shedding enabled: disabled Kernel-File Create (0x80) for 10s."));
+                Detail: "Adaptive bulk shedding enabled: disabled Kernel-File Create (0x80) and Read (0x100) for 10s."));
         }
         finally
         {
@@ -1243,14 +1652,7 @@ public sealed partial class KernelTelemetryCollector
         Volatile.Write(ref _bulkSheddingToggleInProgress, 1);
         try
         {
-            EnableProviderWithEventFilterBestEffort(
-                bulkSessionHandle,
-                s_kernelFileProviderId,
-                KeywordKernelFile,
-                KernelFileEventIds,
-                optionalProvider: false,
-                level: TraceLevelInformation,
-                enableProperty: EventEnablePropertyProcessStartKey);
+            EnableBulkFileProvider(bulkSessionHandle, shedding: false);
             Volatile.Write(ref _bulkSheddingActive, 0);
             _bulkHighWaterSinceTimestamp = 0;
 
@@ -1262,7 +1664,7 @@ public sealed partial class KernelTelemetryCollector
                 RingDropped: _bulkRing?.DroppedCount ?? 0,
                 HookRingDropped: Volatile.Read(ref _hookRingDropped),
                 BulkSheddingActive: false,
-                Detail: "Adaptive bulk shedding restored: re-enabled Kernel-File Create (0x80)."));
+                Detail: "Adaptive bulk shedding restored: re-enabled Kernel-File Create (0x80) and Read (0x100)."));
         }
         finally
         {

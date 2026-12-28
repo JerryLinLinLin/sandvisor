@@ -1424,6 +1424,11 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
                         localizedValue.Contains(s_disallowedTerms[i], StringComparison.OrdinalIgnoreCase),
                         $"{projectName} ({localeCode}): disallowed term '{s_disallowedTerms[i]}' found in key '{key}'.");
                 }
+
+                Match codenameLeak = InternalCodenameRegex().Match(localizedValue);
+                Assert.False(
+                    codenameLeak.Success,
+                    $"{projectName} ({localeCode}): internal codename '{codenameLeak.Value}' leaked in key '{key}': \"{localizedValue}\".");
             }
         }
     }
@@ -1538,4 +1543,7 @@ public sealed partial class ShellAndLocalizationIntegrationTests : IDisposable
 
     [GeneratedRegex(@"\{(\d+)(?:,[^}]+)?(?::[^}]+)?\}")]
     private static partial Regex FormatPlaceholderRegex();
+
+    [GeneratedRegex(@"\b(Asta|Julius|Nero)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex InternalCodenameRegex();
 }

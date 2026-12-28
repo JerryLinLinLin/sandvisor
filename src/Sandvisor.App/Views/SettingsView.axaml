@@ -837,6 +837,128 @@
                     </ComboBox>
                   </Grid>
                 </Border>
+
+                <!-- Detection Rules (Tier 2: summary count + Manage rules… modal button) -->
+                <Border x:Name="DetectionRulesSettingsRow"
+                        Classes="PropRow"
+                        IsVisible="{Binding Search.ShowDetectionRules}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center" Margin="0,0,12,0">
+                      <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <TextBlock Classes="PropKey"
+                                   Text="{Binding SettingsDetectionRulesLabel, Source={x:Static loc:Loc.Instance}}"
+                                   VerticalAlignment="Center" />
+                        <controls:InfoTip x:Name="DetectionRulesInfoTip"
+                                          Tip="{Binding TipSettingsDetectionRules, Source={x:Static loc:Loc.Instance}}" />
+                      </StackPanel>
+                      <TextBlock x:Name="DetectionRulesSummaryText"
+                                 Classes="PropSub"
+                                 Text="{Binding DetectionRulePacksSummary}" />
+                    </StackPanel>
+                    <Button x:Name="ManageDetectionRulesButton"
+                            Grid.Column="1"
+                            Classes="BtnSecondary"
+                            VerticalAlignment="Center"
+                            Command="{Binding OpenRulePacksModalCommand}"
+                            Content="{Binding SettingsManageRulesButton, Source={x:Static loc:Loc.Instance}}" />
+                  </Grid>
+                </Border>
+
+                <!-- Live Decision Model (Tier 1: per-SID SaveUserAiPreferences) -->
+                <Border x:Name="LiveDecisionModelSettingsRow"
+                        Classes="PropRow"
+                        IsVisible="{Binding Search.ShowLiveDecisionModel}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="0,0,12,0">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding SettingsLiveDecisionModelLabel, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <controls:InfoTip x:Name="LiveDecisionModelInfoTip"
+                                        Tip="{Binding TipSettingsLiveDecisionModel, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                    <ComboBox x:Name="LiveDecisionModelComboBox"
+                              Grid.Column="1"
+                              Classes="SelectField"
+                              Width="210"
+                              ItemsSource="{Binding DecisionModelOptions}"
+                              SelectedItem="{Binding SelectedDecisionModelOption}">
+                      <ComboBox.ItemTemplate>
+                        <DataTemplate x:DataType="vm:AiModelOptionItem">
+                          <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+                            <controls:SvgIcon Kind="{Binding TransportIcon}"
+                                              IconSize="13"
+                                              Foreground="{DynamicResource InkSecondaryBrush}"
+                                              VerticalAlignment="Center" />
+                            <TextBlock Text="{Binding DisplayName}"
+                                       TextTrimming="CharacterEllipsis"
+                                       VerticalAlignment="Center" />
+                          </StackPanel>
+                        </DataTemplate>
+                      </ComboBox.ItemTemplate>
+                    </ComboBox>
+                  </Grid>
+                </Border>
+
+                <!-- Analysis Model (Tier 1: per-SID SaveUserAiPreferences, live-synced with Report tab) -->
+                <Border x:Name="AnalysisModelSettingsRow"
+                        Classes="PropRow"
+                        IsVisible="{Binding Search.ShowAnalysisModel}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="0,0,12,0">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding SettingsAnalysisModelLabel, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <controls:InfoTip x:Name="AnalysisModelInfoTip"
+                                        Tip="{Binding TipSettingsAnalysisModel, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                    <ComboBox x:Name="AnalysisModelComboBox"
+                              Grid.Column="1"
+                              Classes="SelectField"
+                              Width="210"
+                              ItemsSource="{Binding AnalysisModelOptions}"
+                              SelectedItem="{Binding SelectedAnalysisModelOption}">
+                      <ComboBox.ItemTemplate>
+                        <DataTemplate x:DataType="vm:AiModelOptionItem">
+                          <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+                            <controls:SvgIcon Kind="{Binding TransportIcon}"
+                                              IconSize="13"
+                                              Foreground="{DynamicResource InkSecondaryBrush}"
+                                              VerticalAlignment="Center" />
+                            <TextBlock Text="{Binding DisplayName}"
+                                       TextTrimming="CharacterEllipsis"
+                                       VerticalAlignment="Center" />
+                          </StackPanel>
+                        </DataTemplate>
+                      </ComboBox.ItemTemplate>
+                    </ComboBox>
+                  </Grid>
+                </Border>
+
+                <!-- AI Models (Tier 2: configured count + Configure… modal button) -->
+                <Border x:Name="AiModelsSettingsRow"
+                        Classes="PropRow"
+                        IsVisible="{Binding Search.ShowAiModels}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center" Margin="0,0,12,0">
+                      <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <TextBlock Classes="PropKey"
+                                   Text="{Binding SettingsAiModelsLabel, Source={x:Static loc:Loc.Instance}}"
+                                   VerticalAlignment="Center" />
+                        <controls:InfoTip x:Name="AiModelsInfoTip"
+                                          Tip="{Binding TipSettingsAiModels, Source={x:Static loc:Loc.Instance}}" />
+                      </StackPanel>
+                      <TextBlock x:Name="ConfiguredAiModelsSummaryText"
+                                 Classes="PropSub"
+                                 Text="{Binding ConfiguredAiModelsSummary}" />
+                    </StackPanel>
+                    <Button x:Name="ConfigureAiModelsButton"
+                            Grid.Column="1"
+                            Classes="BtnSecondary"
+                            VerticalAlignment="Center"
+                            Command="{Binding OpenAiModelsModalCommand}"
+                            Content="{Binding SettingsConfigureAiModelsButton, Source={x:Static loc:Loc.Instance}}" />
+                  </Grid>
+                </Border>
               </StackPanel>
             </Border>
 

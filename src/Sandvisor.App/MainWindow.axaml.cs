@@ -424,6 +424,8 @@ public sealed partial class MainWindow : Window
         UnmountHost(CustomNetworkEditorHost);
         UnmountHost(LicensesContentHost);
         UnmountHost(AgentSkillModalHost);
+        UnmountHost(AiModelsModalHost);
+        UnmountHost(RulePacksModalHost);
 
         if (_ownsViewModel)
         {
@@ -777,6 +779,36 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
+            if (_viewModel.IsAiModelsModalOpen)
+            {
+                if (_viewModel.AiModelsModal.IsEditingModelForm)
+                {
+                    _viewModel.AiModelsModal.CancelEditModelCommand.Execute(null);
+                }
+                else
+                {
+                    _viewModel.AiModelsModal.CloseCommand.Execute(null);
+                }
+
+                e.Handled = true;
+                return;
+            }
+
+            if (_viewModel.IsRulePacksModalOpen)
+            {
+                if (_viewModel.RulePacksModal.IsInspectingRulePack)
+                {
+                    _viewModel.RulePacksModal.CloseRulePackInspectorCommand.Execute(null);
+                }
+                else
+                {
+                    _viewModel.RulePacksModal.CloseCommand.Execute(null);
+                }
+
+                e.Handled = true;
+                return;
+            }
+
             if (_viewModel.IsLicensesDialogOpen)
             {
                 _viewModel.CloseLicensesDialogCommand.Execute(null);
@@ -965,6 +997,24 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void OnAiModelsModalBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (ReferenceEquals(e.Source, AiModelsModalBackdrop))
+        {
+            _viewModel.AiModelsModal.CloseCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
+    private void OnRulePacksModalBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (ReferenceEquals(e.Source, RulePacksModalBackdrop))
+        {
+            _viewModel.RulePacksModal.CloseCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
     private void OnLaunchOptionsBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
     {
         if (ReferenceEquals(e.Source, LaunchOptionsBackdrop))
@@ -1069,7 +1119,9 @@ public sealed partial class MainWindow : Window
             or nameof(MainViewModel.IsTemplateSoftwareModalOpen)
             or nameof(MainViewModel.IsCustomNetworkDialogOpen)
             or nameof(MainViewModel.IsLicensesDialogOpen)
-            or nameof(MainViewModel.IsAgentSkillModalOpen))
+            or nameof(MainViewModel.IsAgentSkillModalOpen)
+            or nameof(MainViewModel.IsAiModelsModalOpen)
+            or nameof(MainViewModel.IsRulePacksModalOpen))
         {
             SyncModalHosts();
             return;
@@ -1335,6 +1387,36 @@ public sealed partial class MainWindow : Window
         else
         {
             UnmountHost(AgentSkillModalHost);
+        }
+
+        if (_viewModel.IsAiModelsModalOpen)
+        {
+            if (AiModelsModalHost.Content is not AiModelsModalView)
+            {
+                AiModelsModalHost.Content = new AiModelsModalView
+                {
+                    DataContext = _viewModel.AiModelsModal,
+                };
+            }
+        }
+        else
+        {
+            UnmountHost(AiModelsModalHost);
+        }
+
+        if (_viewModel.IsRulePacksModalOpen)
+        {
+            if (RulePacksModalHost.Content is not RulePacksModalView)
+            {
+                RulePacksModalHost.Content = new RulePacksModalView
+                {
+                    DataContext = _viewModel.RulePacksModal,
+                };
+            }
+        }
+        else
+        {
+            UnmountHost(RulePacksModalHost);
         }
     }
 

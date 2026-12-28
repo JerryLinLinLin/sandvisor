@@ -295,18 +295,23 @@ internal sealed partial class SandboxTelemetryCoordinator
             CanExtract: true,
             Source: TelemetrySource.UserApiHook);
 
-        bool persisted = TryExecuteWithDatabase(
-            sandboxId,
-            sandboxName,
-            createIfMissing: true,
-            preOpenGuard: preOpenGuard,
-            db =>
-            {
-                db.InsertHostMemoryCaptureEvent(fileEvent, Volatile.Read(ref _maxStorageBytes));
-                return true;
-            },
-            out _,
-            ownerSid: ownerSid);
+        bool persisted;
+        lock (GetIngestLock(sandboxId))
+        {
+            persisted = TryExecuteWithDatabase(
+                sandboxId,
+                sandboxName,
+                createIfMissing: true,
+                preOpenGuard: preOpenGuard,
+                db =>
+                {
+                    db.InsertHostMemoryCaptureEvent(fileEvent, Volatile.Read(ref _maxStorageBytes));
+                    return true;
+                },
+                out _,
+                ownerSid: ownerSid);
+        }
+
         if (!persisted)
         {
             TryDeleteFileBestEffort(hostFilePath);
@@ -314,7 +319,7 @@ internal sealed partial class SandboxTelemetryCoordinator
             return null;
         }
 
-        return new MemoryArtifactIngestResult(
+        var result = new MemoryArtifactIngestResult(
             HostFilePath: hostFilePath,
             Sha256Hex: finalSha256,
             WrittenBytes: finalBytes.Length,
@@ -326,6 +331,19 @@ internal sealed partial class SandboxTelemetryCoordinator
             DotNetAssemblyName: unmapped.DotNetAssemblyName,
             DotNetModuleName: unmapped.DotNetModuleName,
             DotNetRuntimeVersion: unmapped.DotNetRuntimeVersion);
+
+        if (result.IsPe)
+        {
+            RecordHostMemoryUnmappedPeDetectionSignal(
+                sandboxId,
+                sandboxName,
+                ownerSid,
+                completed.ProcessId,
+                hostFilePath,
+                result);
+        }
+
+        return result;
     }
 
     private static void PurgeExpiredInFlightLocked(SandboxMemoryArtifactState state, long nowTimestamp)

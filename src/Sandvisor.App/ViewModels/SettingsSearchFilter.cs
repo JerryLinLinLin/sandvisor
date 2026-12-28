@@ -10,7 +10,7 @@ namespace Sandvisor.App.ViewModels;
 /// </summary>
 public sealed partial class SettingsSearchFilter : ObservableObject
 {
-    private const int TotalSettingsRowCount = 37;
+    private const int TotalSettingsRowCount = 41;
 
     // Section 1: General & Appearance
     [ObservableProperty] public partial bool ShowLanguage { get; set; } = true;
@@ -51,6 +51,10 @@ public sealed partial class SettingsSearchFilter : ObservableObject
     [ObservableProperty] public partial bool ShowBehaviorMonitoring { get; set; } = true;
     [ObservableProperty] public partial bool ShowApiHooking { get; set; } = true;
     [ObservableProperty] public partial bool ShowMaxTelemetryStorage { get; set; } = true;
+    [ObservableProperty] public partial bool ShowDetectionRules { get; set; } = true;
+    [ObservableProperty] public partial bool ShowLiveDecisionModel { get; set; } = true;
+    [ObservableProperty] public partial bool ShowAnalysisModel { get; set; } = true;
+    [ObservableProperty] public partial bool ShowAiModels { get; set; } = true;
     [ObservableProperty] public partial bool ShowSectionBehaviorAnalysis { get; set; } = true;
 
     // Section 5: Quick Launch & Storage
@@ -175,11 +179,37 @@ public sealed partial class SettingsSearchFilter : ObservableObject
             || ShowTemplateDisableSmartAppControl;
 
         // Section 4: Behavior Analysis
-        string secBehavior = $"{loc.SettingsSectionBehaviorAnalysis} behavior analysis inspector telemetry 行为监视 行为分析";
+        string secBehavior = $"{loc.SettingsSectionBehaviorAnalysis} behavior analysis inspector telemetry 行为监视 行为分析 行為監視 動作監視";
         ShowBehaviorMonitoring = Matches(terms, secBehavior, loc.SettingsEnableBehaviorMonitoringLabel, $"{loc.TipSettingsBehaviorMonitoring} monitoring process file registry network 进程 文件 注册表");
         ShowApiHooking = Matches(terms, secBehavior, loc.SettingsEnableApiHookingLabel, $"{loc.TipSettingsApiHooking} api deep tracing hook tls memory syscall payload 深度 追踪 追蹤 トレース");
         ShowMaxTelemetryStorage = Matches(terms, secBehavior, loc.SettingsMaxTelemetryStorageLabel, $"{loc.TipSettingsMaxTelemetryStorage} storage quota limit trace sqlite 容量 上限 记录");
-        ShowSectionBehaviorAnalysis = ShowBehaviorMonitoring || ShowApiHooking || ShowMaxTelemetryStorage;
+        ShowDetectionRules = Matches(
+            terms,
+            secBehavior,
+            $"{loc.SettingsDetectionRulesLabel} {loc.SettingsManageRulesButton}",
+            $"{loc.TipSettingsDetectionRules} detection rules rule pack json custom threat 检测规则 规则包 规则 偵測規則 規則套件 検出ルール ルールパック");
+        ShowLiveDecisionModel = Matches(
+            terms,
+            secBehavior,
+            loc.SettingsLiveDecisionModelLabel,
+            $"{loc.TipSettingsLiveDecisionModel} {loc.SettingsBuiltinOfflineModel} live decision model score scoring radar baseline offline 实时决策 决策模型 评分 雷达 离线 即時決策 決策模型 評分 雷達 リアルタイム 判定モデル スコア レーダー");
+        ShowAnalysisModel = Matches(
+            terms,
+            secBehavior,
+            loc.SettingsAnalysisModelLabel,
+            $"{loc.TipSettingsAnalysisModel} {loc.SettingsBuiltinDeterministicModel} analysis model report summary llm 分析模型 报告 汇总 報告 彙總 レポート 要約");
+        ShowAiModels = Matches(
+            terms,
+            secBehavior,
+            $"{loc.SettingsAiModelsLabel} {loc.SettingsConfigureAiModelsButton}",
+            $"{loc.TipSettingsAiModels} ai models llm endpoint api key provider openai gemini anthropic ollama dpapi proxy redaction lan 模型 配置 端点 密钥 代理 脱敏 端點 金鑰 脫敏 モデル エンドポイント プロキシ マスキング");
+        ShowSectionBehaviorAnalysis = ShowBehaviorMonitoring
+            || ShowApiHooking
+            || ShowMaxTelemetryStorage
+            || ShowDetectionRules
+            || ShowLiveDecisionModel
+            || ShowAnalysisModel
+            || ShowAiModels;
 
         // Section 5: Quick Launch & Storage
         string secSystem = $"{loc.SettingsSectionSystem} quick launch storage system 快速启动 存储 系统";
@@ -254,6 +284,10 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         if (ShowBehaviorMonitoring) { matches++; }
         if (ShowApiHooking) { matches++; }
         if (ShowMaxTelemetryStorage) { matches++; }
+        if (ShowDetectionRules) { matches++; }
+        if (ShowLiveDecisionModel) { matches++; }
+        if (ShowAnalysisModel) { matches++; }
+        if (ShowAiModels) { matches++; }
         if (ShowWarmStandby) { matches++; }
         if (ShowStorageLocation) { matches++; }
         if (ShowServiceStatus) { matches++; }
@@ -311,6 +345,10 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         ShowBehaviorMonitoring = true;
         ShowApiHooking = true;
         ShowMaxTelemetryStorage = true;
+        ShowDetectionRules = true;
+        ShowLiveDecisionModel = true;
+        ShowAnalysisModel = true;
+        ShowAiModels = true;
         ShowSectionBehaviorAnalysis = true;
 
         ShowWarmStandby = true;

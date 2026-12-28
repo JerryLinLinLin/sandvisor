@@ -16,6 +16,128 @@ public static class DpapiProtector
         ArgumentNullException.ThrowIfNull(plaintext);
 
         byte[] plaintextBytes = Encoding.UTF8.GetBytes(plaintext);
+        try
+        {
+            byte[] protectedBytes = ProtectBytesCore(plaintextBytes, s_entropyBytes, EntropyTag, localMachineScope);
+            return Convert.ToBase64String(protectedBytes);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(plaintextBytes);
+        }
+    }
+
+    public static unsafe string UnprotectString(string base64Ciphertext)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(base64Ciphertext);
+
+        byte[] ciphertextBytes = Convert.FromBase64String(base64Ciphertext);
+        if (ciphertextBytes.Length == 0)
+        {
+            throw new ArgumentException("Protected payload cannot be empty.", nameof(base64Ciphertext));
+        }
+
+        byte[] plaintextBytes = UnprotectBytes(ciphertextBytes, s_entropyBytes);
+        try
+        {
+            return plaintextBytes.Length == 0
+                ? string.Empty
+                : Encoding.UTF8.GetString(plaintextBytes);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(plaintextBytes);
+        }
+    }
+
+    public static byte[] ProtectBytes(
+        ReadOnlySpan<byte> plaintext,
+        ReadOnlySpan<byte> additionalEntropy,
+        bool localMachineScope = false)
+    {
+        return ProtectBytesCore(plaintext, additionalEntropy, dataDescription: null, localMachineScope);
+    }
+
+    public static unsafe byte[] UnprotectBytes(
+        ReadOnlySpan<byte> ciphertext,
+        ReadOnlySpan<byte> additionalEntropy,
+        bool localMachineScope = false)
+    {
+        // DPAPI records the protection scope in the encrypted blob header; localMachineScope is accepted
+        // for symmetric API ergonomics with ProtectBytes.
+        _ = localMachineScope;
+
+        if (ciphertext.IsEmpty)
+        {
+            throw new ArgumentException("Protected payload cannot be empty.", nameof(ciphertext));
+        }
+
+        DATA_BLOB outputBlob = default;
+
+        try
+        {
+            fixed (byte* ciphertextPtr = ciphertext)
+            fixed (byte* entropyPtr = additionalEntropy)
+            {
+                DATA_BLOB inputBlob = new()
+                {
+                    cbData = checked((uint)ciphertext.Length),
+                    pbData = (nint)ciphertextPtr,
+                };
+
+                DATA_BLOB entropyBlob = new()
+                {
+                    cbData = checked((uint)additionalEntropy.Length),
+                    pbData = (nint)entropyPtr,
+                };
+
+                DATA_BLOB* entropyBlobPtr = additionalEntropy.IsEmpty ? null : &entropyBlob;
+
+                if (!DpapiNative.CryptUnprotectData(
+                        in inputBlob,
+                        nint.Zero,
+                        entropyBlobPtr,
+                        nint.Zero,
+                        nint.Zero,
+                        DpapiNative.CRYPTPROTECT_UI_FORBIDDEN,
+                        out outputBlob))
+                {
+                    int error = Marshal.GetLastPInvokeError();
+                    throw new Win32Exception(error, $"CryptUnprotectData failed with Win32 error {error}.");
+                }
+            }
+
+            if (outputBlob.cbData == 0 || outputBlob.pbData == nint.Zero)
+            {
+                return [];
+            }
+
+            int plaintextLength = checked((int)outputBlob.cbData);
+            byte[] result = new byte[plaintextLength];
+            new ReadOnlySpan<byte>((void*)outputBlob.pbData, plaintextLength).CopyTo(result);
+            return result;
+        }
+        finally
+        {
+            if (outputBlob.pbData != nint.Zero)
+            {
+                if (outputBlob.cbData > 0)
+                {
+                    CryptographicOperations.ZeroMemory(
+                        new Span<byte>((void*)outputBlob.pbData, checked((int)outputBlob.cbData)));
+                }
+
+                _ = Kernel32.LocalFree(outputBlob.pbData);
+            }
+        }
+    }
+
+    private static unsafe byte[] ProtectBytesCore(
+        ReadOnlySpan<byte> plaintext,
+        ReadOnlySpan<byte> additionalEntropy,
+        string? dataDescription,
+        bool localMachineScope)
+    {
         DATA_BLOB outputBlob = default;
 
         try
@@ -27,25 +149,27 @@ public static class DpapiProtector
                 flags |= DpapiNative.CRYPTPROTECT_LOCAL_MACHINE;
             }
 
-            fixed (byte* plaintextPtr = plaintextBytes)
-            fixed (byte* entropyPtr = s_entropyBytes)
+            fixed (byte* plaintextPtr = plaintext)
+            fixed (byte* entropyPtr = additionalEntropy)
             {
                 DATA_BLOB inputBlob = new()
                 {
-                    cbData = (uint)plaintextBytes.Length,
-                    pbData = plaintextBytes.Length == 0 ? (nint)(&emptySentinel) : (nint)plaintextPtr,
+                    cbData = checked((uint)plaintext.Length),
+                    pbData = plaintext.IsEmpty ? (nint)(&emptySentinel) : (nint)plaintextPtr,
                 };
 
                 DATA_BLOB entropyBlob = new()
                 {
-                    cbData = (uint)s_entropyBytes.Length,
+                    cbData = checked((uint)additionalEntropy.Length),
                     pbData = (nint)entropyPtr,
                 };
 
+                DATA_BLOB* entropyBlobPtr = additionalEntropy.IsEmpty ? null : &entropyBlob;
+
                 if (!DpapiNative.CryptProtectData(
                         in inputBlob,
-                        EntropyTag,
-                        in entropyBlob,
+                        dataDescription,
+                        entropyBlobPtr,
                         nint.Zero,
                         nint.Zero,
                         flags,
@@ -61,80 +185,15 @@ public static class DpapiProtector
                 throw new InvalidOperationException("CryptProtectData succeeded but returned an empty buffer.");
             }
 
-            ReadOnlySpan<byte> protectedSpan = new((void*)outputBlob.pbData, checked((int)outputBlob.cbData));
-            return Convert.ToBase64String(protectedSpan);
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(plaintextBytes);
-
-            if (outputBlob.pbData != nint.Zero)
-            {
-                _ = Kernel32.LocalFree(outputBlob.pbData);
-            }
-        }
-    }
-
-    public static unsafe string UnprotectString(string base64Ciphertext)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(base64Ciphertext);
-
-        byte[] ciphertextBytes = Convert.FromBase64String(base64Ciphertext);
-        if (ciphertextBytes.Length == 0)
-        {
-            throw new ArgumentException("Protected payload cannot be empty.", nameof(base64Ciphertext));
-        }
-
-        DATA_BLOB outputBlob = default;
-
-        try
-        {
-            fixed (byte* ciphertextPtr = ciphertextBytes)
-            fixed (byte* entropyPtr = s_entropyBytes)
-            {
-                DATA_BLOB inputBlob = new()
-                {
-                    cbData = (uint)ciphertextBytes.Length,
-                    pbData = (nint)ciphertextPtr,
-                };
-
-                DATA_BLOB entropyBlob = new()
-                {
-                    cbData = (uint)s_entropyBytes.Length,
-                    pbData = (nint)entropyPtr,
-                };
-
-                if (!DpapiNative.CryptUnprotectData(
-                        in inputBlob,
-                        nint.Zero,
-                        in entropyBlob,
-                        nint.Zero,
-                        nint.Zero,
-                        DpapiNative.CRYPTPROTECT_UI_FORBIDDEN,
-                        out outputBlob))
-                {
-                    int error = Marshal.GetLastPInvokeError();
-                    throw new Win32Exception(error, $"CryptUnprotectData failed with Win32 error {error}.");
-                }
-            }
-
-            if (outputBlob.cbData == 0 || outputBlob.pbData == nint.Zero)
-            {
-                return string.Empty;
-            }
-
-            return Encoding.UTF8.GetString((byte*)outputBlob.pbData, checked((int)outputBlob.cbData));
+            int protectedLength = checked((int)outputBlob.cbData);
+            byte[] protectedBytes = new byte[protectedLength];
+            new ReadOnlySpan<byte>((void*)outputBlob.pbData, protectedLength).CopyTo(protectedBytes);
+            return protectedBytes;
         }
         finally
         {
             if (outputBlob.pbData != nint.Zero)
             {
-                if (outputBlob.cbData > 0)
-                {
-                    CryptographicOperations.ZeroMemory(
-                        new Span<byte>((void*)outputBlob.pbData, checked((int)outputBlob.cbData)));
-                }
-
                 _ = Kernel32.LocalFree(outputBlob.pbData);
             }
         }
@@ -158,10 +217,10 @@ internal static partial class DpapiNative
     [LibraryImport(Crypt32Dll, EntryPoint = "CryptProtectData", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    internal static partial bool CryptProtectData(
+    internal static unsafe partial bool CryptProtectData(
         in DATA_BLOB pDataIn,
         string? szDataDescr,
-        in DATA_BLOB pOptionalEntropy,
+        DATA_BLOB* pOptionalEntropy,
         nint pvReserved,
         nint pPromptStruct,
         uint dwFlags,
@@ -170,10 +229,10 @@ internal static partial class DpapiNative
     [LibraryImport(Crypt32Dll, EntryPoint = "CryptUnprotectData", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    internal static partial bool CryptUnprotectData(
+    internal static unsafe partial bool CryptUnprotectData(
         in DATA_BLOB pDataIn,
         nint ppszDataDescr,
-        in DATA_BLOB pOptionalEntropy,
+        DATA_BLOB* pOptionalEntropy,
         nint pvReserved,
         nint pPromptStruct,
         uint dwFlags,

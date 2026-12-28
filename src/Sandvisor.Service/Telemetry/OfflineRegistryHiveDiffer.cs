@@ -129,6 +129,31 @@ internal sealed class OfflineRegistryHiveDiffer
         "Enabled",
     };
 
+    private static readonly HashSet<string> s_winlogonWatchedValues = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Shell",
+        "Userinit",
+        "GinaDLL",
+        "AppSetup",
+        "System",
+        "DllName",
+    };
+
+    private static readonly HashSet<string> s_appInitWatchedValues = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "AppInit_DLLs",
+        "LoadAppInit_DLLs",
+        "RequireSignedAppInit_DLLs",
+    };
+
+    private static readonly HashSet<string> s_lsaWatchedValues = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Authentication Packages",
+        "Notification Packages",
+        "Security Packages",
+        "RunAsPPL",
+    };
+
     private static readonly HashSet<string> s_skippedUserProfileDirs = new(StringComparer.OrdinalIgnoreCase)
     {
         "All Users",
@@ -143,6 +168,9 @@ internal sealed class OfflineRegistryHiveDiffer
         new(@"Microsoft\Windows\CurrentVersion\RunOnce", MaxSubtreeDepth: 2),
         new(@"Microsoft\Windows\CurrentVersion\Policies\Explorer\Run", MaxSubtreeDepth: 2),
         new(@"Microsoft\Windows NT\CurrentVersion\Image File Execution Options", MaxSubtreeDepth: 3, SelectedValueNames: s_ifeoWatchedValues),
+        new(@"Microsoft\Windows NT\CurrentVersion\Winlogon", MaxSubtreeDepth: 2, SelectedValueNames: s_winlogonWatchedValues),
+        new(@"Microsoft\Windows NT\CurrentVersion\Windows", MaxSubtreeDepth: 1, SelectedValueNames: s_appInitWatchedValues),
+        new(@"WOW6432Node\Microsoft\Windows NT\CurrentVersion\Windows", MaxSubtreeDepth: 1, SelectedValueNames: s_appInitWatchedValues),
         new(@"Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree", MaxSubtreeDepth: 6, RecordKeyExistenceOnly: true),
     ];
 
@@ -151,6 +179,7 @@ internal sealed class OfflineRegistryHiveDiffer
         new(@"Software\Microsoft\Windows\CurrentVersion\Run", MaxSubtreeDepth: 2),
         new(@"Software\Microsoft\Windows\CurrentVersion\RunOnce", MaxSubtreeDepth: 2),
         new(@"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run", MaxSubtreeDepth: 2),
+        new(@"Software\Microsoft\Windows NT\CurrentVersion\Winlogon", MaxSubtreeDepth: 2, SelectedValueNames: s_winlogonWatchedValues),
     ];
 
     public static OfflineRegistryDiffResult DiffMountedVolumes(
@@ -376,7 +405,7 @@ internal sealed class OfflineRegistryHiveDiffer
                 }
             }
 
-            // Added / Deleted key-only entries (e.g., TaskCache\Tree tasks or deleted GuestAgent service key)
+            // Added / Deleted key-only entries (e.g., TaskCache\Tree tasks, SafeBoot subkeys, or deleted GuestAgent service key)
             foreach (string keyPath in active.PresentKeys)
             {
                 if (entries.Count >= MaxDiffEntries)
@@ -384,18 +413,32 @@ internal sealed class OfflineRegistryHiveDiffer
                     break;
                 }
 
-                if (!baseline.PresentKeys.Contains(keyPath)
-                    && keyPath.Contains(@"\Schedule\TaskCache\Tree\", StringComparison.OrdinalIgnoreCase))
+                if (!baseline.PresentKeys.Contains(keyPath))
                 {
-                    entries.Add(new OfflineRegistryDiffEntry(
-                        HiveName: "SOFTWARE",
-                        Action: "Added",
-                        KeyPath: keyPath,
-                        ValueName: null,
-                        PreviousValue: null,
-                        CurrentValue: "(Task)",
-                        IsPersistence: true,
-                        IsAgentServiceTamper: false));
+                    if (keyPath.Contains(@"\Schedule\TaskCache\Tree\", StringComparison.OrdinalIgnoreCase))
+                    {
+                        entries.Add(new OfflineRegistryDiffEntry(
+                            HiveName: "SOFTWARE",
+                            Action: "Added",
+                            KeyPath: keyPath,
+                            ValueName: null,
+                            PreviousValue: null,
+                            CurrentValue: "(Task)",
+                            IsPersistence: true,
+                            IsAgentServiceTamper: false));
+                    }
+                    else if (keyPath.Contains(@"\Control\SafeBoot\", StringComparison.OrdinalIgnoreCase))
+                    {
+                        entries.Add(new OfflineRegistryDiffEntry(
+                            HiveName: "SYSTEM",
+                            Action: "Added",
+                            KeyPath: keyPath,
+                            ValueName: null,
+                            PreviousValue: null,
+                            CurrentValue: "(SafeBootKey)",
+                            IsPersistence: true,
+                            IsAgentServiceTamper: false));
+                    }
                 }
             }
 
@@ -406,21 +449,35 @@ internal sealed class OfflineRegistryHiveDiffer
                     break;
                 }
 
-                if (!active.PresentKeys.Contains(keyPath)
-                    && normalizedServiceName is not null
-                    && IsGuestAgentServiceKeyPath(keyPath, normalizedServiceName))
+                if (!active.PresentKeys.Contains(keyPath))
                 {
-                    agentServiceTampered = true;
-                    agentServiceTamperDetail = $"GuestAgent service key '{keyPath}' was deleted from offline SYSTEM hive.";
-                    entries.Add(new OfflineRegistryDiffEntry(
-                        HiveName: "SYSTEM",
-                        Action: "Deleted",
-                        KeyPath: keyPath,
-                        ValueName: null,
-                        PreviousValue: "(ServiceKey)",
-                        CurrentValue: null,
-                        IsPersistence: true,
-                        IsAgentServiceTamper: true));
+                    if (normalizedServiceName is not null
+                        && IsGuestAgentServiceKeyPath(keyPath, normalizedServiceName))
+                    {
+                        agentServiceTampered = true;
+                        agentServiceTamperDetail = $"GuestAgent service key '{keyPath}' was deleted from offline SYSTEM hive.";
+                        entries.Add(new OfflineRegistryDiffEntry(
+                            HiveName: "SYSTEM",
+                            Action: "Deleted",
+                            KeyPath: keyPath,
+                            ValueName: null,
+                            PreviousValue: "(ServiceKey)",
+                            CurrentValue: null,
+                            IsPersistence: true,
+                            IsAgentServiceTamper: true));
+                    }
+                    else if (keyPath.Contains(@"\Control\SafeBoot\", StringComparison.OrdinalIgnoreCase))
+                    {
+                        entries.Add(new OfflineRegistryDiffEntry(
+                            HiveName: "SYSTEM",
+                            Action: "Deleted",
+                            KeyPath: keyPath,
+                            ValueName: null,
+                            PreviousValue: "(SafeBootKey)",
+                            CurrentValue: null,
+                            IsPersistence: true,
+                            IsAgentServiceTamper: false));
+                    }
                 }
             }
         }
@@ -1036,7 +1093,7 @@ internal sealed class OfflineRegistryHiveDiffer
             }
         }
 
-        var watchedPaths = new List<WatchedRegistryPath>(controlSets.Count * 2);
+        var watchedPaths = new List<WatchedRegistryPath>(controlSets.Count * 4);
         for (int i = 0; i < controlSets.Count; i++)
         {
             watchedPaths.Add(new WatchedRegistryPath(
@@ -1047,6 +1104,13 @@ internal sealed class OfflineRegistryHiveDiffer
                 $@"{controlSets[i]}\Control\WMI\Autologger",
                 MaxSubtreeDepth: 3,
                 SelectedValueNames: s_autologgerWatchedValues));
+            watchedPaths.Add(new WatchedRegistryPath(
+                $@"{controlSets[i]}\Control\Lsa",
+                MaxSubtreeDepth: 2,
+                SelectedValueNames: s_lsaWatchedValues));
+            watchedPaths.Add(new WatchedRegistryPath(
+                $@"{controlSets[i]}\Control\SafeBoot",
+                MaxSubtreeDepth: 3));
         }
 
         CollectWatchedPaths(

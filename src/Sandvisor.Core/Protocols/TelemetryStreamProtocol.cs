@@ -60,10 +60,21 @@ public sealed record TelemetryStreamFrame(
 /// <summary>
 /// Native AOT-safe, zero-reflection, string-interned, DeflateFastest-compressed binary
 /// wire protocol for persistent SVA1-authenticated HvSocket telemetry push streaming.
+/// Preserves wire <see cref="ProtocolVersion"/> 1 compatibility via an optional self-describing
+/// trailing extension block (<c>SVE2</c>) after <c>icons</c>.
 /// All decoded counts and lengths are strictly bounded to prevent untrusted-guest OOM/DoS.
 /// </summary>
 public static class TelemetryStreamProtocol
 {
+    private enum ExtensionSubBlockKind : byte
+    {
+        CategoryDropDelta = 1,
+        FileExtensions = 2,
+        RegistryStartKeys = 3,
+        NetworkStartKeys = 4,
+        ProcessCpuDeltas = 5,
+    }
+
     public const int ProtocolVersion = 1;
     public const int DefaultMaxCredits = 8;
     public const int ReservedCriticalCredits = 1;
@@ -79,7 +90,10 @@ public static class TelemetryStreamProtocol
     public const int MaxMemoryArtifactChunkBytes = 256 * 1024;
     public const int MaxMemoryArtifactFrameBytes = MaxMemoryArtifactChunkBytes + 4096;
     public const int MaxMemoryArtifactTotalBytes = 16 * 1024 * 1024;
+    public const uint ExtensionTrailerMagic = 0x53564532u; // "SVE2"
 
+    private const byte ExtensionTrailerVersion = 1;
+    private const int MaxExtensionSubBlocks = 32;
     private const byte CompressionNone = 0;
     private const byte CompressionDeflate = 1;
     private const int CompressionThresholdBytes = 256;
@@ -93,22 +107,32 @@ public static class TelemetryStreamProtocol
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(frame);
 
-        byte[] payload = EncodePayload(frame);
-        if (payload.Length > MaxCompressedFrameBytes)
+        using var payloadWriter = new PooledBufferWriter(512);
+        EncodePayloadToWriter(frame, payloadWriter);
+        int payloadLength = payloadWriter.WrittenCount;
+        if (payloadLength > MaxCompressedFrameBytes)
         {
             throw new InvalidOperationException(
-                $"Encoded telemetry stream frame size {payload.Length} exceeds limit {MaxCompressedFrameBytes}.");
+                $"Encoded telemetry stream frame size {payloadLength} exceeds limit {MaxCompressedFrameBytes}.");
         }
 
-        byte[] header = new byte[FrameHeaderSize];
-        header[0] = ProtocolVersion;
-        header[1] = (byte)frame.Kind;
-        BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(2, 4), payload.Length);
-
-        await stream.WriteAsync(header, cancellationToken).ConfigureAwait(false);
-        if (payload.Length > 0)
+        byte[] header = ArrayPool<byte>.Shared.Rent(FrameHeaderSize);
+        try
         {
-            await stream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
+            header[0] = ProtocolVersion;
+            header[1] = (byte)frame.Kind;
+            BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(2, 4), payloadLength);
+
+            await stream.WriteAsync(header.AsMemory(0, FrameHeaderSize), cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(header);
+        }
+
+        if (payloadLength > 0)
+        {
+            await stream.WriteAsync(payloadWriter.WrittenMemory, cancellationToken).ConfigureAwait(false);
         }
 
         await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
@@ -120,133 +144,63 @@ public static class TelemetryStreamProtocol
     {
         ArgumentNullException.ThrowIfNull(stream);
 
-        byte[] header = new byte[FrameHeaderSize];
-        if (!await ReadExactOrEofAsync(stream, header, cancellationToken).ConfigureAwait(false))
+        TelemetryStreamFrameKind kind;
+        int payloadLength;
+
+        byte[] header = ArrayPool<byte>.Shared.Rent(FrameHeaderSize);
+        try
         {
-            return null;
+            if (!await ReadExactOrEofAsync(stream, header.AsMemory(0, FrameHeaderSize), cancellationToken).ConfigureAwait(false))
+            {
+                return null;
+            }
+
+            byte version = header[0];
+            if (version != ProtocolVersion)
+            {
+                throw new InvalidDataException($"Unsupported telemetry stream protocol version {version}.");
+            }
+
+            kind = (TelemetryStreamFrameKind)header[1];
+            payloadLength = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(2, 4));
+            if (payloadLength < 0 || payloadLength > MaxCompressedFrameBytes)
+            {
+                throw new InvalidDataException($"Invalid telemetry stream frame length {payloadLength}.");
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(header);
         }
 
-        byte version = header[0];
-        if (version != ProtocolVersion)
+        if (payloadLength == 0)
         {
-            throw new InvalidDataException($"Unsupported telemetry stream protocol version {version}.");
+            return DecodePayload(kind, ReadOnlySpan<byte>.Empty);
         }
 
-        var kind = (TelemetryStreamFrameKind)header[1];
-        int payloadLength = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(2, 4));
-        if (payloadLength < 0 || payloadLength > MaxCompressedFrameBytes)
+        byte[] payload = ArrayPool<byte>.Shared.Rent(payloadLength);
+        try
         {
-            throw new InvalidDataException($"Invalid telemetry stream frame length {payloadLength}.");
-        }
+            if (!await ReadExactOrEofAsync(stream, payload.AsMemory(0, payloadLength), cancellationToken).ConfigureAwait(false))
+            {
+                throw new EndOfStreamException("Telemetry stream ended mid-frame.");
+            }
 
-        byte[] payload = payloadLength == 0 ? [] : new byte[payloadLength];
-        if (payloadLength > 0 && !await ReadExactOrEofAsync(stream, payload, cancellationToken).ConfigureAwait(false))
+            return DecodePayload(kind, payload.AsSpan(0, payloadLength));
+        }
+        finally
         {
-            throw new EndOfStreamException("Telemetry stream ended mid-frame.");
+            ArrayPool<byte>.Shared.Return(payload);
         }
-
-        return DecodePayload(kind, payload);
     }
 
     public static byte[] EncodePayload(TelemetryStreamFrame frame)
     {
-        var writer = new ArrayBufferWriter<byte>(512);
-        switch (frame.Kind)
-        {
-            case TelemetryStreamFrameKind.Heartbeat:
-                return [];
+        ArgumentNullException.ThrowIfNull(frame);
 
-            case TelemetryStreamFrameKind.CreditAck:
-            {
-                TelemetryStreamCreditAck ack = frame.CreditAck
-                    ?? throw new ArgumentException("CreditAck payload is required.", nameof(frame));
-                Span<byte> buf = writer.GetSpan(14);
-                BinaryPrimitives.WriteInt64LittleEndian(buf[..8], ack.AckedSequence);
-                BinaryPrimitives.WriteInt32LittleEndian(buf.Slice(8, 4), ack.GrantedCredits);
-                buf[12] = ack.KillSwitchActive ? (byte)1 : (byte)0;
-                buf[13] = ack.ApiHookingEnabled ? (byte)1 : (byte)0;
-                writer.Advance(14);
-                return writer.WrittenSpan.ToArray();
-            }
-
-            case TelemetryStreamFrameKind.Control:
-            {
-                TelemetryStreamControlUpdate ctrl = frame.Control
-                    ?? throw new ArgumentException("Control payload is required.", nameof(frame));
-                return
-                [
-                    ctrl.TelemetryEnabled ? (byte)1 : (byte)0,
-                    ctrl.ApiHookingEnabled ? (byte)1 : (byte)0,
-                    ctrl.KillSwitchActive ? (byte)1 : (byte)0,
-                ];
-            }
-
-            case TelemetryStreamFrameKind.Batch:
-            case TelemetryStreamFrameKind.DyingGasp:
-            {
-                GuestTelemetryBatch batch = frame.Batch
-                    ?? throw new ArgumentException("Batch payload is required.", nameof(frame));
-                byte[] raw = EncodeBatchBinary(batch, frame.Flags);
-                if (raw.Length < CompressionThresholdBytes)
-                {
-                    byte[] wrapped = new byte[1 + raw.Length];
-                    wrapped[0] = CompressionNone;
-                    Buffer.BlockCopy(raw, 0, wrapped, 1, raw.Length);
-                    return wrapped;
-                }
-
-                using var ms = new MemoryStream(raw.Length / 3 + 32);
-                ms.WriteByte(CompressionDeflate);
-                using (var deflate = new DeflateStream(ms, CompressionLevel.Fastest, leaveOpen: true))
-                {
-                    deflate.Write(raw, 0, raw.Length);
-                }
-
-                if (ms.Length >= raw.Length + 1)
-                {
-                    byte[] wrapped = new byte[1 + raw.Length];
-                    wrapped[0] = CompressionNone;
-                    Buffer.BlockCopy(raw, 0, wrapped, 1, raw.Length);
-                    return wrapped;
-                }
-
-                return ms.ToArray();
-            }
-
-            case TelemetryStreamFrameKind.MemoryArtifactChunk:
-            {
-                TelemetryMemoryArtifactChunk chunk = frame.MemoryArtifactChunk
-                    ?? throw new ArgumentException("MemoryArtifactChunk payload is required.", nameof(frame));
-                byte[] raw = EncodeMemoryArtifactChunkBinary(chunk);
-                if (raw.Length < CompressionThresholdBytes)
-                {
-                    byte[] wrapped = new byte[1 + raw.Length];
-                    wrapped[0] = CompressionNone;
-                    Buffer.BlockCopy(raw, 0, wrapped, 1, raw.Length);
-                    return wrapped;
-                }
-
-                using var ms = new MemoryStream(raw.Length / 2 + 32);
-                ms.WriteByte(CompressionDeflate);
-                using (var deflate = new DeflateStream(ms, CompressionLevel.Fastest, leaveOpen: true))
-                {
-                    deflate.Write(raw, 0, raw.Length);
-                }
-
-                if (ms.Length >= raw.Length + 1)
-                {
-                    byte[] wrapped = new byte[1 + raw.Length];
-                    wrapped[0] = CompressionNone;
-                    Buffer.BlockCopy(raw, 0, wrapped, 1, raw.Length);
-                    return wrapped;
-                }
-
-                return ms.ToArray();
-            }
-
-            default:
-                throw new InvalidDataException($"Unknown telemetry stream frame kind {(byte)frame.Kind}.");
-        }
+        using var writer = new PooledBufferWriter(512);
+        EncodePayloadToWriter(frame, writer);
+        return writer.WrittenCount == 0 ? [] : writer.WrittenSpan.ToArray();
     }
 
     public static TelemetryStreamFrame DecodePayload(TelemetryStreamFrameKind kind, ReadOnlySpan<byte> payload)
@@ -296,24 +250,21 @@ public static class TelemetryStreamProtocol
                 }
 
                 byte compression = payload[0];
-                ReadOnlySpan<byte> rawSpan;
-                byte[]? rented = null;
                 if (compression == CompressionNone)
                 {
-                    rawSpan = payload[1..];
-                }
-                else if (compression == CompressionDeflate)
-                {
-                    rented = DecompressBounded(payload[1..], MaxDecompressedFrameBytes);
-                    rawSpan = rented;
-                }
-                else
-                {
-                    throw new InvalidDataException($"Unsupported telemetry compression mode {compression}.");
+                    (GuestTelemetryBatch batch, TelemetryStreamBatchFlags flags) = DecodeBatchBinary(payload[1..]);
+                    return new TelemetryStreamFrame(kind, flags, Batch: batch);
                 }
 
-                (GuestTelemetryBatch batch, TelemetryStreamBatchFlags flags) = DecodeBatchBinary(rawSpan);
-                return new TelemetryStreamFrame(kind, flags, Batch: batch);
+                if (compression == CompressionDeflate)
+                {
+                    using var decompressed = new PooledBufferWriter(Math.Min(Math.Max(payload.Length * 4, 4096), 256 * 1024));
+                    DecompressBounded(payload[1..], MaxDecompressedFrameBytes, decompressed);
+                    (GuestTelemetryBatch batch, TelemetryStreamBatchFlags flags) = DecodeBatchBinary(decompressed.WrittenSpan);
+                    return new TelemetryStreamFrame(kind, flags, Batch: batch);
+                }
+
+                throw new InvalidDataException($"Unsupported telemetry compression mode {compression}.");
             }
 
             case TelemetryStreamFrameKind.MemoryArtifactChunk:
@@ -324,29 +275,28 @@ public static class TelemetryStreamProtocol
                 }
 
                 byte compression = payload[0];
-                ReadOnlySpan<byte> rawSpan;
-                byte[]? rented = null;
                 if (compression == CompressionNone)
                 {
-                    rawSpan = payload[1..];
+                    ReadOnlySpan<byte> rawSpan = payload[1..];
                     if (rawSpan.Length > MaxMemoryArtifactFrameBytes)
                     {
                         throw new InvalidDataException(
                             $"Uncompressed memory artifact chunk frame exceeded hard limit {MaxMemoryArtifactFrameBytes} bytes.");
                     }
-                }
-                else if (compression == CompressionDeflate)
-                {
-                    rented = DecompressBounded(payload[1..], MaxMemoryArtifactFrameBytes);
-                    rawSpan = rented;
-                }
-                else
-                {
-                    throw new InvalidDataException($"Unsupported telemetry compression mode {compression}.");
+
+                    TelemetryMemoryArtifactChunk chunk = DecodeMemoryArtifactChunkBinary(rawSpan);
+                    return new TelemetryStreamFrame(kind, MemoryArtifactChunk: chunk);
                 }
 
-                TelemetryMemoryArtifactChunk chunk = DecodeMemoryArtifactChunkBinary(rawSpan);
-                return new TelemetryStreamFrame(kind, MemoryArtifactChunk: chunk);
+                if (compression == CompressionDeflate)
+                {
+                    using var decompressed = new PooledBufferWriter(Math.Min(Math.Max(payload.Length * 2, 4096), MaxMemoryArtifactFrameBytes));
+                    DecompressBounded(payload[1..], MaxMemoryArtifactFrameBytes, decompressed);
+                    TelemetryMemoryArtifactChunk chunk = DecodeMemoryArtifactChunkBinary(decompressed.WrittenSpan);
+                    return new TelemetryStreamFrame(kind, MemoryArtifactChunk: chunk);
+                }
+
+                throw new InvalidDataException($"Unsupported telemetry compression mode {compression}.");
             }
 
             default:
@@ -354,35 +304,134 @@ public static class TelemetryStreamProtocol
         }
     }
 
-    private static byte[] DecompressBounded(ReadOnlySpan<byte> compressed, int maxDecompressedBytes)
+    private static void EncodePayloadToWriter(TelemetryStreamFrame frame, PooledBufferWriter output)
     {
-        using var input = new MemoryStream(compressed.ToArray(), writable: false);
-        using var deflate = new DeflateStream(input, CompressionMode.Decompress);
-        using var output = new MemoryStream(Math.Min(compressed.Length * 4, 65_536));
-        byte[] chunk = new byte[16 * 1024];
-        int total = 0;
-        while (true)
+        switch (frame.Kind)
         {
-            int read = deflate.Read(chunk, 0, chunk.Length);
-            if (read == 0)
+            case TelemetryStreamFrameKind.Heartbeat:
+                return;
+
+            case TelemetryStreamFrameKind.CreditAck:
             {
-                break;
+                TelemetryStreamCreditAck ack = frame.CreditAck
+                    ?? throw new ArgumentException("CreditAck payload is required.", nameof(frame));
+                Span<byte> buf = output.GetSpan(14);
+                BinaryPrimitives.WriteInt64LittleEndian(buf[..8], ack.AckedSequence);
+                BinaryPrimitives.WriteInt32LittleEndian(buf.Slice(8, 4), ack.GrantedCredits);
+                buf[12] = ack.KillSwitchActive ? (byte)1 : (byte)0;
+                buf[13] = ack.ApiHookingEnabled ? (byte)1 : (byte)0;
+                output.Advance(14);
+                return;
             }
 
-            total += read;
-            if (total > maxDecompressedBytes)
+            case TelemetryStreamFrameKind.Control:
             {
-                throw new InvalidDataException(
-                    $"Decompressed telemetry frame exceeded hard limit {maxDecompressedBytes} bytes.");
+                TelemetryStreamControlUpdate ctrl = frame.Control
+                    ?? throw new ArgumentException("Control payload is required.", nameof(frame));
+                Span<byte> buf = output.GetSpan(3);
+                buf[0] = ctrl.TelemetryEnabled ? (byte)1 : (byte)0;
+                buf[1] = ctrl.ApiHookingEnabled ? (byte)1 : (byte)0;
+                buf[2] = ctrl.KillSwitchActive ? (byte)1 : (byte)0;
+                output.Advance(3);
+                return;
             }
 
-            output.Write(chunk, 0, read);
+            case TelemetryStreamFrameKind.Batch:
+            case TelemetryStreamFrameKind.DyingGasp:
+            {
+                GuestTelemetryBatch batch = frame.Batch
+                    ?? throw new ArgumentException("Batch payload is required.", nameof(frame));
+                using var raw = new PooledBufferWriter(2048);
+                EncodeBatchBinary(batch, frame.Flags, raw);
+                WriteCompressedOrRaw(raw.WrittenSpan, output);
+                return;
+            }
+
+            case TelemetryStreamFrameKind.MemoryArtifactChunk:
+            {
+                TelemetryMemoryArtifactChunk chunk = frame.MemoryArtifactChunk
+                    ?? throw new ArgumentException("MemoryArtifactChunk payload is required.", nameof(frame));
+                using var raw = new PooledBufferWriter((chunk.ChunkBytes?.Length ?? 0) + 256);
+                EncodeMemoryArtifactChunkBinary(chunk, raw);
+                WriteCompressedOrRaw(raw.WrittenSpan, output);
+                return;
+            }
+
+            default:
+                throw new InvalidDataException($"Unknown telemetry stream frame kind {(byte)frame.Kind}.");
         }
-
-        return output.ToArray();
     }
 
-    private static byte[] EncodeBatchBinary(GuestTelemetryBatch batch, TelemetryStreamBatchFlags flags)
+    private static void WriteCompressedOrRaw(ReadOnlySpan<byte> raw, PooledBufferWriter output)
+    {
+        if (raw.Length < CompressionThresholdBytes)
+        {
+            WriteByte(output, CompressionNone);
+            WriteRawBytes(output, raw);
+            return;
+        }
+
+        using var compressed = new PooledBufferWriter(Math.Max(raw.Length / 3 + 32, 256));
+        WriteByte(compressed, CompressionDeflate);
+        using (var sink = new PooledBufferWriteStream(compressed))
+        using (var deflate = new DeflateStream(sink, CompressionLevel.Fastest, leaveOpen: true))
+        {
+            deflate.Write(raw);
+        }
+
+        if (compressed.WrittenCount >= raw.Length + 1)
+        {
+            WriteByte(output, CompressionNone);
+            WriteRawBytes(output, raw);
+            return;
+        }
+
+        WriteRawBytes(output, compressed.WrittenSpan);
+    }
+
+    private static void DecompressBounded(
+        ReadOnlySpan<byte> compressed,
+        int maxDecompressedBytes,
+        PooledBufferWriter destination)
+    {
+        byte[] rentedInput = ArrayPool<byte>.Shared.Rent(Math.Max(compressed.Length, 1));
+        byte[] chunk = ArrayPool<byte>.Shared.Rent(16 * 1024);
+        try
+        {
+            compressed.CopyTo(rentedInput);
+            using var input = new MemoryStream(rentedInput, 0, compressed.Length, writable: false);
+            using var deflate = new DeflateStream(input, CompressionMode.Decompress);
+
+            int total = 0;
+            while (true)
+            {
+                int read = deflate.Read(chunk, 0, chunk.Length);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                total += read;
+                if (total > maxDecompressedBytes)
+                {
+                    throw new InvalidDataException(
+                        $"Decompressed telemetry frame exceeded hard limit {maxDecompressedBytes} bytes.");
+                }
+
+                WriteRawBytes(destination, chunk.AsSpan(0, read));
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(chunk);
+            ArrayPool<byte>.Shared.Return(rentedInput);
+        }
+    }
+
+    private static void EncodeBatchBinary(
+        GuestTelemetryBatch batch,
+        TelemetryStreamBatchFlags flags,
+        PooledBufferWriter output)
     {
         var stringIndex = new Dictionary<string, int>(StringComparer.Ordinal);
         var strings = new List<string>(256);
@@ -406,7 +455,7 @@ public static class TelemetryStreamProtocol
         }
 
         // Write body first so string table is complete, then prepend string table.
-        var body = new ArrayBufferWriter<byte>(2048);
+        using var body = new PooledBufferWriter(2048);
 
         WriteByte(body, (byte)flags);
         WriteInt64(body, batch.LastSequence);
@@ -439,10 +488,16 @@ public static class TelemetryStreamProtocol
         }
 
         IReadOnlyList<TelemetryFileEvent> files = batch.Files ?? [];
+        bool hasFileExtensions = false;
         WriteInt32(body, files.Count);
         for (int i = 0; i < files.Count; i++)
         {
             TelemetryFileEvent f = files[i];
+            if (!hasFileExtensions && (f.OldPath is not null || f.ProcessStartKey != 0))
+            {
+                hasFileExtensions = true;
+            }
+
             WriteInt64(body, f.Sequence);
             WriteInt64(body, f.TimestampUtc.UtcTicks);
             WriteInt32(body, Intern(f.Action));
@@ -456,10 +511,16 @@ public static class TelemetryStreamProtocol
         }
 
         IReadOnlyList<TelemetryRegistryEvent> registry = batch.Registry ?? [];
+        bool hasRegistryStartKeys = false;
         WriteInt32(body, registry.Count);
         for (int i = 0; i < registry.Count; i++)
         {
             TelemetryRegistryEvent r = registry[i];
+            if (!hasRegistryStartKeys && r.ProcessStartKey != 0)
+            {
+                hasRegistryStartKeys = true;
+            }
+
             WriteInt64(body, r.Sequence);
             WriteInt64(body, r.TimestampUtc.UtcTicks);
             WriteInt32(body, Intern(r.Action));
@@ -473,10 +534,16 @@ public static class TelemetryStreamProtocol
         }
 
         IReadOnlyList<TelemetryNetworkEvent> network = batch.Network ?? [];
+        bool hasNetworkStartKeys = false;
         WriteInt32(body, network.Count);
         for (int i = 0; i < network.Count; i++)
         {
             TelemetryNetworkEvent n = network[i];
+            if (!hasNetworkStartKeys && n.ProcessStartKey != 0)
+            {
+                hasNetworkStartKeys = true;
+            }
+
             WriteInt64(body, n.Sequence);
             WriteInt64(body, n.TimestampUtc.UtcTicks);
             WriteInt32(body, Intern(n.Protocol));
@@ -560,8 +627,91 @@ public static class TelemetryStreamProtocol
             }
         }
 
+        // Optional backward-compatible self-describing extension trailer ("SVE2") appended after icons.
+        bool hasDropDelta = batch.CategoryDropDelta is not null;
+        IReadOnlyList<TelemetryProcessCpuDelta>? cpuDeltas = batch.ProcessCpuDeltas;
+        bool hasCpuDeltas = cpuDeltas is { Count: > 0 };
+
+        int subBlockCount = (hasDropDelta ? 1 : 0)
+            + (hasFileExtensions ? 1 : 0)
+            + (hasRegistryStartKeys ? 1 : 0)
+            + (hasNetworkStartKeys ? 1 : 0)
+            + (hasCpuDeltas ? 1 : 0);
+
+        if (subBlockCount > 0)
+        {
+            WriteUInt32(body, ExtensionTrailerMagic);
+            WriteByte(body, ExtensionTrailerVersion);
+            WriteInt32(body, subBlockCount);
+
+            if (hasDropDelta)
+            {
+                TelemetryCategoryDropDelta drops = batch.CategoryDropDelta!;
+                WriteByte(body, (byte)ExtensionSubBlockKind.CategoryDropDelta);
+                WriteInt32(body, 6 * sizeof(long));
+                WriteInt64(body, drops.FileReadDropped);
+                WriteInt64(body, drops.FileMutationDropped);
+                WriteInt64(body, drops.RegistryDropped);
+                WriteInt64(body, drops.NetworkDropped);
+                WriteInt64(body, drops.ApiDropped);
+                WriteInt64(body, drops.SignalDropped);
+            }
+
+            if (hasFileExtensions)
+            {
+                WriteByte(body, (byte)ExtensionSubBlockKind.FileExtensions);
+                WriteInt32(body, sizeof(int) + (files.Count * (sizeof(int) + sizeof(ulong))));
+                WriteInt32(body, files.Count);
+                for (int i = 0; i < files.Count; i++)
+                {
+                    TelemetryFileEvent f = files[i];
+                    WriteInt32(body, Intern(f.OldPath));
+                    WriteUInt64(body, f.ProcessStartKey);
+                }
+            }
+
+            if (hasRegistryStartKeys)
+            {
+                WriteByte(body, (byte)ExtensionSubBlockKind.RegistryStartKeys);
+                WriteInt32(body, sizeof(int) + (registry.Count * sizeof(ulong)));
+                WriteInt32(body, registry.Count);
+                for (int i = 0; i < registry.Count; i++)
+                {
+                    WriteUInt64(body, registry[i].ProcessStartKey);
+                }
+            }
+
+            if (hasNetworkStartKeys)
+            {
+                WriteByte(body, (byte)ExtensionSubBlockKind.NetworkStartKeys);
+                WriteInt32(body, sizeof(int) + (network.Count * sizeof(ulong)));
+                WriteInt32(body, network.Count);
+                for (int i = 0; i < network.Count; i++)
+                {
+                    WriteUInt64(body, network[i].ProcessStartKey);
+                }
+            }
+
+            if (hasCpuDeltas)
+            {
+                int cpuCount = Math.Min(cpuDeltas!.Count, MaxProcessesPerBatch);
+                WriteByte(body, (byte)ExtensionSubBlockKind.ProcessCpuDeltas);
+                WriteInt32(body, sizeof(int) + (cpuCount * 40));
+                WriteInt32(body, cpuCount);
+                for (int i = 0; i < cpuCount; i++)
+                {
+                    TelemetryProcessCpuDelta c = cpuDeltas[i];
+                    WriteInt32(body, c.ProcessId);
+                    WriteUInt64(body, c.ProcessStartKey);
+                    WriteInt64(body, BitConverter.DoubleToInt64Bits(c.CpuPercent));
+                    WriteInt64(body, c.KernelTicksDelta);
+                    WriteInt64(body, c.UserTicksDelta);
+                    WriteInt32(body, c.SampleWindowMs);
+                }
+            }
+        }
+
         // Assemble final output: string table + body.
-        var output = new ArrayBufferWriter<byte>(body.WrittenCount + strings.Count * 32 + 16);
         WriteInt32(output, strings.Count);
         for (int i = 0; i < strings.Count; i++)
         {
@@ -575,10 +725,7 @@ public static class TelemetryStreamProtocol
             }
         }
 
-        Span<byte> bodyDest = output.GetSpan(body.WrittenCount);
-        body.WrittenSpan.CopyTo(bodyDest);
-        output.Advance(body.WrittenCount);
-        return output.WrittenSpan.ToArray();
+        WriteRawBytes(output, body.WrittenSpan);
     }
 
     private static (GuestTelemetryBatch Batch, TelemetryStreamBatchFlags Flags) DecodeBatchBinary(ReadOnlySpan<byte> data)
@@ -779,6 +926,125 @@ public static class TelemetryStreamProtocol
             }
         }
 
+        TelemetryCategoryDropDelta? categoryDropDelta = null;
+        List<TelemetryProcessCpuDelta>? cpuDeltas = null;
+
+        if (!reader.IsAtEnd)
+        {
+            uint magic = reader.ReadUInt32();
+            if (magic != ExtensionTrailerMagic)
+            {
+                throw new InvalidDataException(
+                    $"Invalid telemetry stream extension trailer magic 0x{magic:X8}.");
+            }
+
+            _ = reader.ReadByte(); // extension trailer format version
+            int subBlockCount = reader.ReadBoundedCount(MaxExtensionSubBlocks, "extension_sub_blocks");
+            for (int s = 0; s < subBlockCount; s++)
+            {
+                var subKind = (ExtensionSubBlockKind)reader.ReadByte();
+                int subLength = reader.ReadBoundedCount(MaxDecompressedFrameBytes, "extension_sub_block_length");
+                ReadOnlySpan<byte> subSpan = reader.ReadBytes(subLength);
+                var subReader = new BinarySpanReader(subSpan);
+
+                switch (subKind)
+                {
+                    case ExtensionSubBlockKind.CategoryDropDelta:
+                        categoryDropDelta = new TelemetryCategoryDropDelta(
+                            FileReadDropped: subReader.ReadInt64(),
+                            FileMutationDropped: subReader.ReadInt64(),
+                            RegistryDropped: subReader.ReadInt64(),
+                            NetworkDropped: subReader.ReadInt64(),
+                            ApiDropped: subReader.ReadInt64(),
+                            SignalDropped: subReader.ReadInt64());
+                        break;
+
+                    case ExtensionSubBlockKind.FileExtensions:
+                    {
+                        int extCount = subReader.ReadBoundedCount(files.Count, "file_extensions");
+                        for (int i = 0; i < extCount; i++)
+                        {
+                            string? oldPath = ResolveNullable(subReader.ReadInt32());
+                            ulong startKey = subReader.ReadUInt64();
+                            if (oldPath is not null || startKey != 0)
+                            {
+                                files[i] = files[i] with
+                                {
+                                    OldPath = oldPath,
+                                    ProcessStartKey = startKey,
+                                };
+                            }
+                        }
+
+                        break;
+                    }
+
+                    case ExtensionSubBlockKind.RegistryStartKeys:
+                    {
+                        int extCount = subReader.ReadBoundedCount(registry.Count, "registry_start_keys");
+                        for (int i = 0; i < extCount; i++)
+                        {
+                            ulong startKey = subReader.ReadUInt64();
+                            if (startKey != 0)
+                            {
+                                registry[i] = registry[i] with { ProcessStartKey = startKey };
+                            }
+                        }
+
+                        break;
+                    }
+
+                    case ExtensionSubBlockKind.NetworkStartKeys:
+                    {
+                        int extCount = subReader.ReadBoundedCount(network.Count, "network_start_keys");
+                        for (int i = 0; i < extCount; i++)
+                        {
+                            ulong startKey = subReader.ReadUInt64();
+                            if (startKey != 0)
+                            {
+                                network[i] = network[i] with { ProcessStartKey = startKey };
+                            }
+                        }
+
+                        break;
+                    }
+
+                    case ExtensionSubBlockKind.ProcessCpuDeltas:
+                    {
+                        int cpuCount = subReader.ReadBoundedCount(MaxProcessesPerBatch, "process_cpu_deltas");
+                        cpuDeltas = cpuCount == 0 ? null : new List<TelemetryProcessCpuDelta>(cpuCount);
+                        for (int i = 0; i < cpuCount; i++)
+                        {
+                            int pid = subReader.ReadInt32();
+                            ulong startKey = subReader.ReadUInt64();
+                            double cpuPercent = BitConverter.Int64BitsToDouble(subReader.ReadInt64());
+                            long kernelDelta = subReader.ReadInt64();
+                            long userDelta = subReader.ReadInt64();
+                            int windowMs = subReader.ReadInt32();
+                            if (!double.IsFinite(cpuPercent) || cpuPercent < 0.0)
+                            {
+                                cpuPercent = 0.0;
+                            }
+
+                            cpuDeltas!.Add(new TelemetryProcessCpuDelta(
+                                pid,
+                                startKey,
+                                cpuPercent,
+                                kernelDelta,
+                                userDelta,
+                                windowMs));
+                        }
+
+                        break;
+                    }
+
+                    default:
+                        // Forward-compatible: skip unrecognized sub-block kinds.
+                        break;
+                }
+            }
+        }
+
         var batch = new GuestTelemetryBatch(
             lastSequence,
             processes,
@@ -790,12 +1056,16 @@ public static class TelemetryStreamProtocol
             processRevision,
             apiEvents,
             signals,
-            health);
+            health,
+            categoryDropDelta,
+            cpuDeltas);
 
         return (batch, flags);
     }
 
-    private static byte[] EncodeMemoryArtifactChunkBinary(TelemetryMemoryArtifactChunk chunk)
+    private static void EncodeMemoryArtifactChunkBinary(
+        TelemetryMemoryArtifactChunk chunk,
+        PooledBufferWriter writer)
     {
         if (string.IsNullOrWhiteSpace(chunk.ArtifactId) || chunk.ArtifactId.Length > 128)
         {
@@ -822,7 +1092,6 @@ public static class TelemetryStreamProtocol
             throw new ArgumentOutOfRangeException(nameof(chunk), "Memory artifact chunk slice out of bounds.");
         }
 
-        var writer = new ArrayBufferWriter<byte>(chunkBytes.Length + 192);
         WriteLengthPrefixedUtf8(writer, chunk.ArtifactId, maxBytes: 128);
         WriteInt32(writer, chunk.ProcessId);
         WriteUInt64(writer, chunk.ProcessStartKey);
@@ -834,9 +1103,7 @@ public static class TelemetryStreamProtocol
         WriteInt32(writer, chunkBytes.Length);
         if (chunkBytes.Length > 0)
         {
-            Span<byte> dest = writer.GetSpan(chunkBytes.Length);
-            chunkBytes.CopyTo(dest);
-            writer.Advance(chunkBytes.Length);
+            WriteRawBytes(writer, chunkBytes);
         }
 
         if (chunk.ProcessName is null)
@@ -849,7 +1116,6 @@ public static class TelemetryStreamProtocol
         }
 
         WriteInt64(writer, chunk.TimestampUtc?.UtcTicks ?? 0L);
-        return writer.WrittenSpan.ToArray();
     }
 
     private static TelemetryMemoryArtifactChunk DecodeMemoryArtifactChunkBinary(ReadOnlySpan<byte> data)
@@ -939,22 +1205,36 @@ public static class TelemetryStreamProtocol
             TimestampUtc: timestampUtc);
     }
 
-    private static void WriteLengthPrefixedUtf8(ArrayBufferWriter<byte> writer, string value, int maxBytes)
+    private static void WriteLengthPrefixedUtf8(PooledBufferWriter writer, string value, int maxBytes)
     {
-        int byteCount = Encoding.UTF8.GetByteCount(value);
-        if (byteCount > maxBytes)
+        int fullByteCount = Encoding.UTF8.GetByteCount(value);
+        if (fullByteCount <= maxBytes)
         {
-            byteCount = maxBytes;
+            WriteInt32(writer, fullByteCount);
+            if (fullByteCount > 0)
+            {
+                Span<byte> dest = writer.GetSpan(fullByteCount);
+                Encoding.UTF8.GetBytes(value, dest);
+                writer.Advance(fullByteCount);
+            }
+
+            return;
         }
 
-        WriteInt32(writer, byteCount);
-        if (byteCount > 0)
+        byte[] rented = ArrayPool<byte>.Shared.Rent(fullByteCount);
+        try
         {
-            byte[] utf8 = Encoding.UTF8.GetBytes(value);
-            int copyLen = Math.Min(utf8.Length, byteCount);
-            Span<byte> dest = writer.GetSpan(copyLen);
-            utf8.AsSpan(0, copyLen).CopyTo(dest);
-            writer.Advance(copyLen);
+            int encoded = Encoding.UTF8.GetBytes(value, rented);
+            int copyLen = Math.Min(encoded, maxBytes);
+            WriteInt32(writer, copyLen);
+            if (copyLen > 0)
+            {
+                WriteRawBytes(writer, rented.AsSpan(0, copyLen));
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
         }
     }
 
@@ -970,13 +1250,13 @@ public static class TelemetryStreamProtocol
 
     private static async Task<bool> ReadExactOrEofAsync(
         Stream stream,
-        byte[] buffer,
+        Memory<byte> buffer,
         CancellationToken cancellationToken)
     {
         int offset = 0;
         while (offset < buffer.Length)
         {
-            int read = await stream.ReadAsync(buffer.AsMemory(offset, buffer.Length - offset), cancellationToken)
+            int read = await stream.ReadAsync(buffer[offset..], cancellationToken)
                 .ConfigureAwait(false);
             if (read == 0)
             {
@@ -994,49 +1274,170 @@ public static class TelemetryStreamProtocol
         return true;
     }
 
-    private static void WriteByte(ArrayBufferWriter<byte> writer, byte value)
+    private static void WriteRawBytes(PooledBufferWriter writer, ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.IsEmpty)
+        {
+            return;
+        }
+
+        Span<byte> dest = writer.GetSpan(bytes.Length);
+        bytes.CopyTo(dest);
+        writer.Advance(bytes.Length);
+    }
+
+    private static void WriteByte(PooledBufferWriter writer, byte value)
     {
         Span<byte> span = writer.GetSpan(1);
         span[0] = value;
         writer.Advance(1);
     }
 
-    private static void WriteBool(ArrayBufferWriter<byte> writer, bool value) =>
+    private static void WriteBool(PooledBufferWriter writer, bool value) =>
         WriteByte(writer, value ? (byte)1 : (byte)0);
 
-    private static void WriteUInt16(ArrayBufferWriter<byte> writer, ushort value)
+    private static void WriteUInt16(PooledBufferWriter writer, ushort value)
     {
         Span<byte> span = writer.GetSpan(2);
         BinaryPrimitives.WriteUInt16LittleEndian(span, value);
         writer.Advance(2);
     }
 
-    private static void WriteInt32(ArrayBufferWriter<byte> writer, int value)
+    private static void WriteInt32(PooledBufferWriter writer, int value)
     {
         Span<byte> span = writer.GetSpan(4);
         BinaryPrimitives.WriteInt32LittleEndian(span, value);
         writer.Advance(4);
     }
 
-    private static void WriteUInt32(ArrayBufferWriter<byte> writer, uint value)
+    private static void WriteUInt32(PooledBufferWriter writer, uint value)
     {
         Span<byte> span = writer.GetSpan(4);
         BinaryPrimitives.WriteUInt32LittleEndian(span, value);
         writer.Advance(4);
     }
 
-    private static void WriteInt64(ArrayBufferWriter<byte> writer, long value)
+    private static void WriteInt64(PooledBufferWriter writer, long value)
     {
         Span<byte> span = writer.GetSpan(8);
         BinaryPrimitives.WriteInt64LittleEndian(span, value);
         writer.Advance(8);
     }
 
-    private static void WriteUInt64(ArrayBufferWriter<byte> writer, ulong value)
+    private static void WriteUInt64(PooledBufferWriter writer, ulong value)
     {
         Span<byte> span = writer.GetSpan(8);
         BinaryPrimitives.WriteUInt64LittleEndian(span, value);
         writer.Advance(8);
+    }
+
+    private sealed class PooledBufferWriter : IDisposable
+    {
+        private byte[] _buffer;
+        private int _index;
+
+        public PooledBufferWriter(int initialCapacity)
+        {
+            _buffer = ArrayPool<byte>.Shared.Rent(Math.Max(initialCapacity, 64));
+        }
+
+        public int WrittenCount => _index;
+
+        public ReadOnlySpan<byte> WrittenSpan => _buffer.AsSpan(0, _index);
+
+        public ReadOnlyMemory<byte> WrittenMemory => _buffer.AsMemory(0, _index);
+
+        public Span<byte> GetSpan(int sizeHint)
+        {
+            EnsureCapacity(sizeHint);
+            return _buffer.AsSpan(_index);
+        }
+
+        public void Advance(int count)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(count);
+            int next = checked(_index + count);
+            if (next > _buffer.Length)
+            {
+                throw new InvalidOperationException("Cannot advance past the end of the pooled buffer.");
+            }
+
+            _index = next;
+        }
+
+        public void Dispose()
+        {
+            byte[] toReturn = _buffer;
+            _buffer = [];
+            _index = 0;
+            if (toReturn.Length > 0)
+            {
+                ArrayPool<byte>.Shared.Return(toReturn);
+            }
+        }
+
+        private void EnsureCapacity(int sizeHint)
+        {
+            int required = checked(_index + Math.Max(sizeHint, 1));
+            if (required <= _buffer.Length)
+            {
+                return;
+            }
+
+            long doubled = (long)_buffer.Length * 2L;
+            int nextSize = (int)Math.Min(Math.Max(doubled, required), int.MaxValue);
+            byte[] next = ArrayPool<byte>.Shared.Rent(nextSize);
+            _buffer.AsSpan(0, _index).CopyTo(next);
+            ArrayPool<byte>.Shared.Return(_buffer);
+            _buffer = next;
+        }
+    }
+
+    private sealed class PooledBufferWriteStream(PooledBufferWriter writer) : Stream
+    {
+        private readonly PooledBufferWriter _writer = writer;
+
+        public override bool CanRead => false;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => true;
+
+        public override long Length => _writer.WrittenCount;
+
+        public override long Position
+        {
+            get => _writer.WrittenCount;
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            ValidateBufferArguments(buffer, offset, count);
+            Write(buffer.AsSpan(offset, count));
+        }
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            if (buffer.IsEmpty)
+            {
+                return;
+            }
+
+            Span<byte> dest = _writer.GetSpan(buffer.Length);
+            buffer.CopyTo(dest);
+            _writer.Advance(buffer.Length);
+        }
     }
 
     private ref struct BinarySpanReader(ReadOnlySpan<byte> data)

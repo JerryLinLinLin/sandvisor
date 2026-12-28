@@ -73,12 +73,17 @@ static size_t g_amsi_module_size = 0u;
 static volatile uint32_t g_amsi_guard_lock = 0u;
 static PVOID g_dll_notify_cookie = NULL;
 
+static const uint64_t kSvRoutineIntegrityIntervalTicks = 2500000ULL;  // 250 ms (100ns ticks)
+static const uint64_t kSvForcedIntegrityCooldownTicks = 100000ULL;    // 10 ms (100ns ticks)
+
 static volatile uint32_t g_batch_lock = 0u;
 static PVOID g_processed_bases[kSvMaxTrackedModules];
 static uint32_t g_processed_count = 0u;
 static SvReloadCycleEntry g_reload_cycles[kSvMaxReloadCycleEntries];
 static uint32_t g_reload_cycle_count = 0u;
-static volatile uint32_t g_event_counter_for_integrity = 0u;
+static volatile uint64_t g_last_integrity_check_ticks = 0ULL;
+static volatile uint64_t g_last_sys_relock_check_ticks = 0ULL;
+static volatile uint32_t g_exit_integrity_checked = 0u;
 
 static void LockBatches(void) {
   while (SvAtomicCompareExchangeU32(&g_batch_lock, 1u, 0u) != 0u) {
@@ -1404,6 +1409,93 @@ _Use_decl_annotations_ void SvHookQueryPidTidFromThreadHandle(HANDLE thread_hand
   }
 }
 
+static bool TryAcquireIntegrityWindow(_Inout_ volatile uint64_t* stamp_ptr,
+                                      _In_ uint64_t min_interval_ticks,
+                                      _Out_opt_ uint64_t* out_now) {
+  if (out_now != NULL) {
+    *out_now = 0ULL;
+  }
+  LARGE_INTEGER now_li = {0};
+  (void)NtQuerySystemTime(&now_li);
+  const uint64_t now = (uint64_t)now_li.QuadPart;
+  if (now == 0ULL) {
+    return false;
+  }
+
+  for (uint32_t attempt = 0u; attempt < 4u; ++attempt) {
+    const uint64_t prev = SvAtomicLoadU64(stamp_ptr);
+    if (prev != 0ULL) {
+      const uint64_t delta = (now >= prev) ? (now - prev) : (prev - now);
+      if (delta < min_interval_ticks) {
+        return false;
+      }
+    }
+    if (SvAtomicCompareExchangeU64(stamp_ptr, now, prev) == prev) {
+      if (out_now != NULL) {
+        *out_now = now;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+static void MaybeVerifyIntegrityRoutine(_In_ const SvCallerInfo* caller) {
+  if (caller == NULL || !SvRingIsActive()) {
+    return;
+  }
+  if (TryAcquireIntegrityWindow(&g_last_integrity_check_ticks, kSvRoutineIntegrityIntervalTicks,
+                                NULL)) {
+    SvVerifyHookIntegrity(caller, false);
+  }
+}
+
+_Use_decl_annotations_ void SvHookTriggerIntegrityCheck(const SvCallerInfo* caller) {
+  if (caller == NULL || !SvRingIsActive()) {
+    return;
+  }
+  if (TryAcquireIntegrityWindow(&g_last_integrity_check_ticks, kSvForcedIntegrityCooldownTicks,
+                                NULL)) {
+    SvVerifyHookIntegrity(caller, false);
+  }
+}
+
+_Use_decl_annotations_ void SvHookTriggerIntegrityCheckSysRelock(const SvCallerInfo* caller) {
+  if (caller == NULL || !SvRingIsActive()) {
+    return;
+  }
+  uint64_t now = 0ULL;
+  if (TryAcquireIntegrityWindow(&g_last_sys_relock_check_ticks, kSvForcedIntegrityCooldownTicks,
+                                &now)) {
+    if (now != 0ULL) {
+      SvAtomicStoreU64(&g_last_integrity_check_ticks, now);
+    }
+    SvVerifyHookIntegrity(caller, false);
+  }
+}
+
+bool SvHookIsExitIntegrityChecked(void) {
+  return SvAtomicLoadU32(&g_exit_integrity_checked) != 0u;
+}
+
+_Use_decl_annotations_ void SvHookTriggerIntegrityCheckBeforeExit(const SvCallerInfo* caller) {
+  if (caller == NULL || !SvRingIsActive()) {
+    return;
+  }
+  // Strictly one-shot pre-exit integrity sweep: once NtTerminateProcess(NULL) kills peer threads
+  // (which may hold spinlocks such as g_caller_cache_write_lock or g_amsi_guard_lock), the
+  // subsequent NtTerminateProcess((HANDLE)-1) must never re-enter SvVerifyHookIntegrity even if
+  // LdrShutdownProcess exceeded kSvForcedIntegrityCooldownTicks.
+  if (SvAtomicCompareExchangeU32(&g_exit_integrity_checked, 1u, 0u) == 0u) {
+    LARGE_INTEGER now_li = {0};
+    (void)NtQuerySystemTime(&now_li);
+    if (now_li.QuadPart > 0) {
+      SvAtomicStoreU64(&g_last_integrity_check_ticks, (uint64_t)now_li.QuadPart);
+    }
+    SvVerifyHookIntegrity(caller, false);
+  }
+}
+
 _Use_decl_annotations_ void SvHookPublishWithCaller(SvApiId api_id, SvApiCategory category,
                                                     uint16_t event_flags, int32_t ntstatus_or_ret,
                                                     const SvCallerInfo* caller, uint64_t aux_value,
@@ -1421,10 +1513,7 @@ _Use_decl_annotations_ void SvHookPublishWithCaller(SvApiId api_id, SvApiCategor
                            caller->caller_rva, aux_value, arg1, arg1_len, arg2, arg2_len,
                            eff_detail, eff_detail_len);
 
-  const uint32_t count = SvAtomicIncrementU32(&g_event_counter_for_integrity);
-  if ((count & 127u) == 0u) {
-    SvVerifyHookIntegrity(caller, false);
-  }
+  MaybeVerifyIntegrityRoutine(caller);
 }
 
 _Use_decl_annotations_ void SvHookPublishTlvWithCaller(
@@ -1438,8 +1527,5 @@ _Use_decl_annotations_ void SvHookPublishTlvWithCaller(
                                  caller->trust_tier, caller->caller_rva, aux_value, tlv->buf,
                                  tlv->len, eff_detail, eff_detail_len);
 
-  const uint32_t count = SvAtomicIncrementU32(&g_event_counter_for_integrity);
-  if ((count & 127u) == 0u) {
-    SvVerifyHookIntegrity(caller, false);
-  }
+  MaybeVerifyIntegrityRoutine(caller);
 }

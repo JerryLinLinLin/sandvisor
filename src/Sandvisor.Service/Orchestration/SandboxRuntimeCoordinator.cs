@@ -1792,7 +1792,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 }
                 else
                 {
-                    InvokeTelemetrySandboxStoppedBestEffort(session.SandboxId);
+                    await InvokeTelemetrySandboxStoppedBestEffortAsync(session.SandboxId).ConfigureAwait(false);
                 }
 
                 await TryTouchSandboxLastUsedAsync(session.SandboxId).ConfigureAwait(false);

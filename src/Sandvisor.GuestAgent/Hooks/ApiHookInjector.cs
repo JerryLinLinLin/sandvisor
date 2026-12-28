@@ -75,7 +75,7 @@ internal sealed unsafe class HookedProcessSession : IDisposable
 
     public ulong LastReportedDroppedEvents { get; set; }
 
-    public uint LastChildSeqHandled { get; set; }
+    public uint LastChildSeqDispatched { get; set; }
 
     public uint LastSnapHeadSeqObserved { get; set; }
 
@@ -519,8 +519,10 @@ internal sealed unsafe class ApiHookInjector
             ctrlPtr->Version = HookAbiConstants.HookAbiVersion;
             ctrlPtr->TargetPid = (uint)pid;
             ctrlPtr->Flags = isWow64
-                ? HookAbiConstants.ControlFlagEnableUser32Hook
-                : HookAbiConstants.ControlFlagEnableUser32Hook | HookAbiConstants.ControlFlagEnableSyscallInstrumentation;
+                ? HookAbiConstants.ControlFlagEnableUser32Hook | HookAbiConstants.ControlFlagEdgeWakeup
+                : HookAbiConstants.ControlFlagEnableUser32Hook
+                    | HookAbiConstants.ControlFlagEnableSyscallInstrumentation
+                    | HookAbiConstants.ControlFlagEdgeWakeup;
             ctrlPtr->ProcessStartKey = processStartKey;
             ctrlPtr->ReadCursor = 0ul;
             ctrlPtr->KillSwitch = 0u;
@@ -532,6 +534,7 @@ internal sealed unsafe class ApiHookInjector
             ctrlPtr->HotApiRateCapPerSec = HookAbiConstants.DefaultHotApiRateCapPerSec;
             ctrlPtr->MaxMemorySnapshots = HookAbiConstants.DefaultMaxMemorySnapshots;
             ctrlPtr->HookGroupDisableMask = 0ul;
+            ctrlPtr->ConsumerSleeping = 0u;
 
             nint dataInitBase = nint.Zero;
             nuint dataInitSize = (nuint)dataSectionBytes;

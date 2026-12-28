@@ -1,36 +1,29 @@
 using System.Globalization;
-using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
-using Avalonia.VisualTree;
 using Sandvisor.App.Controls;
 using Sandvisor.App.ViewModels;
-using Sandvisor.UI.Controls;
+using Sandvisor.Core.Models;
 
 namespace Sandvisor.App.Views;
 
 public sealed partial class InspectorView : UserControl
 {
-    private const double EstimatedRowHeightPx = 38.0;
-
     private InspectorViewModel? _wiredViewModel;
 
     public InspectorView()
     {
         InitializeComponent();
         DataContextChanged += OnDataContextChanged;
+
         BehaviorGraphControl.NodeSelected += OnGraphNodeSelected;
         BehaviorGraphControl.ZoomChanged += OnGraphZoomChanged;
-
-        ProcessTableHost.SizeChanged += (_, e) => AutoFitTable(InspectorTab.ProcessTree, e.NewSize.Width);
-        ArtifactTableHost.SizeChanged += (_, e) => AutoFitTable(InspectorTab.Artifacts, e.NewSize.Width);
-        FileTableHost.SizeChanged += (_, e) => AutoFitTable(InspectorTab.Files, e.NewSize.Width);
-        RegistryTableHost.SizeChanged += (_, e) => AutoFitTable(InspectorTab.Registry, e.NewSize.Width);
-        NetworkTableHost.SizeChanged += (_, e) => AutoFitTable(InspectorTab.Network, e.NewSize.Width);
-        ApiTableHost.SizeChanged += (_, e) => AutoFitTable(InspectorTab.Api, e.NewSize.Width);
+        BehaviorGraphControl.NodeLocateRequested += OnGraphNodeLocateRequested;
+        BehaviorGraphControl.NodeCopyRequested += OnGraphNodeCopyRequested;
+        BehaviorGraphControl.LayoutResetRequested += OnGraphLayoutResetRequested;
 
         AddHandler(PointerPressedEvent, OnInspectorPointerPressed, RoutingStrategies.Tunnel);
         AddHandler(InspectorColumnHeader.FilterClickEvent, OnColumnHeaderFilterClick);
@@ -59,6 +52,7 @@ public sealed partial class InspectorView : UserControl
         {
             _wiredViewModel.CopyTextToClipboardAsync = null;
             _wiredViewModel.ScrollToTableRowRequested -= OnScrollToTableRowRequested;
+            _wiredViewModel.ScrollTableToTopRequested -= OnScrollTableToTopRequested;
             _wiredViewModel = null;
         }
 
@@ -67,29 +61,15 @@ public sealed partial class InspectorView : UserControl
             _wiredViewModel = vm;
             vm.CopyTextToClipboardAsync = CopyTextAsync;
             vm.ScrollToTableRowRequested += OnScrollToTableRowRequested;
+            vm.ScrollTableToTopRequested += OnScrollTableToTopRequested;
             vm.UpdateGraphZoom(BehaviorGraphControl.ZoomScale);
-
-            AutoFitTable(InspectorTab.ProcessTree, ProcessTableHost.Bounds.Width);
-            AutoFitTable(InspectorTab.Artifacts, ArtifactTableHost.Bounds.Width);
-            AutoFitTable(InspectorTab.Files, FileTableHost.Bounds.Width);
-            AutoFitTable(InspectorTab.Registry, RegistryTableHost.Bounds.Width);
-            AutoFitTable(InspectorTab.Network, NetworkTableHost.Bounds.Width);
-            AutoFitTable(InspectorTab.Api, ApiTableHost.Bounds.Width);
-        }
-    }
-
-    private void AutoFitTable(InspectorTab tab, double width)
-    {
-        if (DataContext is InspectorViewModel vm && width > 0)
-        {
-            vm.AutoFitTableColumns(tab, width);
         }
     }
 
     private void OnColumnHeaderResizeDelta(object? sender, InspectorColumnResizeDeltaEventArgs e)
     {
         if (DataContext is InspectorViewModel vm
-            && TryParseColumnTag(e.ResizeTag, out InspectorTab tab, out int columnIndex))
+            && TryParseColumnTag(e.ResizeTag, out TelemetryPageTab tab, out int columnIndex))
         {
             vm.ResizeTableColumn(tab, columnIndex, e.DeltaX);
             e.Handled = true;
@@ -99,7 +79,7 @@ public sealed partial class InspectorView : UserControl
     private void OnColumnHeaderResizeReset(object? sender, InspectorColumnResizeResetEventArgs e)
     {
         if (DataContext is InspectorViewModel vm
-            && TryParseColumnTag(e.ResizeTag, out InspectorTab tab, out _))
+            && TryParseColumnTag(e.ResizeTag, out TelemetryPageTab tab, out _))
         {
             vm.ResetTableColumns(tab);
             e.Handled = true;
@@ -109,7 +89,7 @@ public sealed partial class InspectorView : UserControl
     private void OnColumnHeaderFilterClick(object? sender, InspectorColumnFilterClickEventArgs e)
     {
         if (DataContext is not InspectorViewModel vm
-            || !TryParseColumnFilterTag(e.FilterTag, out InspectorTab tab, out string fieldKey))
+            || !TryParseColumnFilterTag(e.FilterTag, out TelemetryPageTab tab, out string fieldKey))
         {
             return;
         }
@@ -153,7 +133,25 @@ public sealed partial class InspectorView : UserControl
         }
     }
 
-    private static bool TryParseColumnTag(string tag, out InspectorTab tab, out int columnIndex)
+    private void OnJumpPageKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter && DataContext is InspectorViewModel vm)
+        {
+            vm.JumpToPageCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
+    private void OnJumpSequenceKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter && DataContext is InspectorViewModel vm)
+        {
+            vm.JumpToSequenceCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
+    private static bool TryParseColumnTag(string tag, out TelemetryPageTab tab, out int columnIndex)
     {
         tab = default;
         columnIndex = -1;
@@ -172,7 +170,7 @@ public sealed partial class InspectorView : UserControl
         return TryParseTablePrefix(tag[..sep], out tab);
     }
 
-    private static bool TryParseColumnFilterTag(string tag, out InspectorTab tab, out string fieldKey)
+    private static bool TryParseColumnFilterTag(string tag, out TelemetryPageTab tab, out string fieldKey)
     {
         tab = default;
         fieldKey = string.Empty;
@@ -192,27 +190,30 @@ public sealed partial class InspectorView : UserControl
         return !string.IsNullOrWhiteSpace(fieldKey);
     }
 
-    private static bool TryParseTablePrefix(string tableName, out InspectorTab tab)
+    private static bool TryParseTablePrefix(string tableName, out TelemetryPageTab tab)
     {
         switch (tableName)
         {
             case "Process":
-                tab = InspectorTab.ProcessTree;
+                tab = TelemetryPageTab.ProcessTree;
                 return true;
             case "Artifact":
-                tab = InspectorTab.Artifacts;
+                tab = TelemetryPageTab.Artifacts;
                 return true;
             case "File":
-                tab = InspectorTab.Files;
+                tab = TelemetryPageTab.Files;
                 return true;
             case "Registry":
-                tab = InspectorTab.Registry;
+                tab = TelemetryPageTab.Registry;
                 return true;
             case "Network":
-                tab = InspectorTab.Network;
+                tab = TelemetryPageTab.Network;
                 return true;
             case "Api":
-                tab = InspectorTab.Api;
+                tab = TelemetryPageTab.Api;
+                return true;
+            case "Signal":
+                tab = TelemetryPageTab.SecuritySignals;
                 return true;
             default:
                 tab = default;
@@ -220,36 +221,28 @@ public sealed partial class InspectorView : UserControl
         }
     }
 
-    private void OnScrollToTableRowRequested(InspectorTab tab, int rowIndexOnPage)
+    private void OnScrollToTableRowRequested(TelemetryPageTab tab, int rowIndexOnPage)
     {
-        Dispatcher.UIThread.Post(() =>
+        if (tab == TelemetryPageTab.Artifacts)
         {
-            (ScrollViewer? scroller, ItemsControl? itemsControl) = tab switch
-            {
-                InspectorTab.ProcessTree => (ProcessBodyScrollViewer, ProcessItemsControl),
-                InspectorTab.Artifacts => (ArtifactBodyScrollViewer, ArtifactItemsControl),
-                InspectorTab.Files => (FileBodyScrollViewer, FileItemsControl),
-                InspectorTab.Registry => (RegistryBodyScrollViewer, RegistryItemsControl),
-                InspectorTab.Network => (NetworkBodyScrollViewer, NetworkItemsControl),
-                InspectorTab.Api => (ApiBodyScrollViewer, ApiItemsControl),
-                _ => (null, null),
-            };
+            ArtifactsTabView.ScrollToRow(rowIndexOnPage);
+        }
+        else
+        {
+            EventsTabView.ScrollToRow(tab, rowIndexOnPage);
+        }
+    }
 
-            if (scroller is null || itemsControl is null)
-            {
-                return;
-            }
-
-            Control? container = itemsControl.ContainerFromIndex(rowIndexOnPage);
-            if (container is not null)
-            {
-                container.BringIntoView();
-                return;
-            }
-
-            double targetY = Math.Max(0, (rowIndexOnPage * EstimatedRowHeightPx) - (EstimatedRowHeightPx * 2.0));
-            scroller.Offset = new Vector(scroller.Offset.X, targetY);
-        }, DispatcherPriority.Background);
+    private void OnScrollTableToTopRequested(TelemetryPageTab tab)
+    {
+        if (tab == TelemetryPageTab.Artifacts)
+        {
+            ArtifactsTabView.ScrollToTop();
+        }
+        else
+        {
+            EventsTabView.ScrollToTop(tab);
+        }
     }
 
     private void OnGraphNodeSelected(BehaviorGraphNode? node)
@@ -268,112 +261,36 @@ public sealed partial class InspectorView : UserControl
         }
     }
 
+    private void OnGraphNodeLocateRequested(BehaviorGraphNode node)
+    {
+        if (DataContext is InspectorViewModel vm)
+        {
+            _ = vm.LocateGraphNodeInEventsAsync(node);
+        }
+    }
+
+    private void OnGraphNodeCopyRequested(BehaviorGraphNode node)
+    {
+        if (DataContext is InspectorViewModel vm)
+        {
+            _ = vm.CopyGraphNodeDetailAsync(node);
+        }
+    }
+
+    private void OnGraphLayoutResetRequested()
+    {
+        if (DataContext is InspectorViewModel vm)
+        {
+            vm.UpdateGraphZoom(1.0);
+        }
+    }
+
     private async Task CopyTextAsync(string text)
     {
         TopLevel? topLevel = TopLevel.GetTopLevel(this);
         if (topLevel?.Clipboard is not null)
         {
             await topLevel.Clipboard.SetTextAsync(text);
-        }
-    }
-
-    private void OnProcessRowPointerPressed(object? sender, PointerPressedEventArgs e)
-    {
-        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed || IsInsideButton(e.Source as Visual))
-        {
-            return;
-        }
-
-        if (sender is Border { DataContext: InspectorProcessRow row }
-            && DataContext is InspectorViewModel vm)
-        {
-            vm.SelectProcessRowCommand.Execute(row);
-        }
-    }
-
-    private void OnArtifactRowPointerPressed(object? sender, PointerPressedEventArgs e)
-    {
-        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed || IsInsideButton(e.Source as Visual))
-        {
-            return;
-        }
-
-        if (sender is Border { DataContext: InspectorArtifactRow row }
-            && DataContext is InspectorViewModel vm)
-        {
-            vm.SelectArtifactRowCommand.Execute(row);
-        }
-    }
-
-    private static bool IsInsideButton(Visual? visual)
-    {
-        Visual? current = visual;
-        while (current is not null)
-        {
-            if (current is Button)
-            {
-                return true;
-            }
-
-            current = current.GetVisualParent();
-        }
-
-        return false;
-    }
-
-    private void OnFileRowPointerPressed(object? sender, PointerPressedEventArgs e)
-    {
-        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
-        {
-            return;
-        }
-
-        if (sender is Border { DataContext: InspectorFileRow row }
-            && DataContext is InspectorViewModel vm)
-        {
-            vm.SelectFileRowCommand.Execute(row);
-        }
-    }
-
-    private void OnRegistryRowPointerPressed(object? sender, PointerPressedEventArgs e)
-    {
-        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
-        {
-            return;
-        }
-
-        if (sender is Border { DataContext: InspectorRegistryRow row }
-            && DataContext is InspectorViewModel vm)
-        {
-            vm.SelectRegistryRowCommand.Execute(row);
-        }
-    }
-
-    private void OnNetworkRowPointerPressed(object? sender, PointerPressedEventArgs e)
-    {
-        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
-        {
-            return;
-        }
-
-        if (sender is Border { DataContext: InspectorNetworkRow row }
-            && DataContext is InspectorViewModel vm)
-        {
-            vm.SelectNetworkRowCommand.Execute(row);
-        }
-    }
-
-    private void OnApiRowPointerPressed(object? sender, PointerPressedEventArgs e)
-    {
-        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
-        {
-            return;
-        }
-
-        if (sender is Border { DataContext: InspectorApiRow row }
-            && DataContext is InspectorViewModel vm)
-        {
-            vm.SelectApiRowCommand.Execute(row);
         }
     }
 }

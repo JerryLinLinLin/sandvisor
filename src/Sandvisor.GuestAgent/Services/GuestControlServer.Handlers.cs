@@ -1080,11 +1080,23 @@ public sealed partial class GuestControlServer
         using var streamCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         using var creditAvailable = new SemaphoreSlim(0, TelemetryStreamProtocol.DefaultMaxCredits * 4);
 
+        var creditLock = new Lock();
         int availableCredits = TelemetryStreamProtocol.DefaultMaxCredits;
+        bool backpressureReported = false;
         long sentEventSeq = Math.Max(0L, request.AfterSequence ?? 0L);
         long sentSignalSeq = 0L;
         long? sentProcessRev = request.AfterProcessRevision;
-        var inFlightBatches = new ConcurrentQueue<(long SignalSeq, bool IsOsShutdownDyingGasp)>();
+        var inFlightBatches = new ConcurrentQueue<(long SignalSeq, bool IsOsShutdownDyingGasp, KernelTelemetryCollector.DropCounterWatermark DropWatermark)>();
+
+        void UpdateBackpressureLocked()
+        {
+            bool shouldReport = availableCredits <= TelemetryStreamProtocol.ReservedCriticalCredits;
+            if (shouldReport != backpressureReported)
+            {
+                backpressureReported = shouldReport;
+                _telemetryCollector.AdjustStreamBackpressureCount(shouldReport ? 1 : -1);
+            }
+        }
 
         _ = Interlocked.Increment(ref _activeTelemetryStreamCount);
 
@@ -1107,13 +1119,15 @@ public sealed partial class GuestControlServer
                         TelemetryStreamCreditAck ack = inbound.CreditAck;
                         long ackedSignalSeq = 0L;
                         bool ackedOsShutdownDyingGasp = false;
-                        if (inFlightBatches.TryDequeue(out (long SignalSeq, bool IsOsShutdownDyingGasp) dequeued))
+                        KernelTelemetryCollector.DropCounterWatermark? ackedDropWatermark = null;
+                        if (inFlightBatches.TryDequeue(out (long SignalSeq, bool IsOsShutdownDyingGasp, KernelTelemetryCollector.DropCounterWatermark DropWatermark) dequeued))
                         {
                             ackedSignalSeq = dequeued.SignalSeq;
                             ackedOsShutdownDyingGasp = dequeued.IsOsShutdownDyingGasp;
+                            ackedDropWatermark = dequeued.DropWatermark;
                         }
 
-                        _telemetryCollector.AcknowledgeStreamEvents(ack.AckedSequence, ackedSignalSeq);
+                        _telemetryCollector.AcknowledgeStreamEvents(ack.AckedSequence, ackedSignalSeq, ackedDropWatermark);
                         _telemetryCollector.ApplyStreamAckFlags(ack.KillSwitchActive);
                         if (ackedOsShutdownDyingGasp)
                         {
@@ -1124,15 +1138,11 @@ public sealed partial class GuestControlServer
                         if (grant > 0)
                         {
                             int updatedCredits;
-                            while (true)
+                            lock (creditLock)
                             {
-                                int current = Volatile.Read(ref availableCredits);
-                                int next = Math.Min(TelemetryStreamProtocol.DefaultMaxCredits, current + grant);
-                                if (Interlocked.CompareExchange(ref availableCredits, next, current) == current)
-                                {
-                                    updatedCredits = next;
-                                    break;
-                                }
+                                availableCredits = Math.Min(TelemetryStreamProtocol.DefaultMaxCredits, availableCredits + grant);
+                                updatedCredits = availableCredits;
+                                UpdateBackpressureLocked();
                             }
 
                             try
@@ -1187,7 +1197,12 @@ public sealed partial class GuestControlServer
 
             while (!streamCts.IsCancellationRequested)
             {
-                int credits = Volatile.Read(ref availableCredits);
+                int credits;
+                lock (creditLock)
+                {
+                    credits = availableCredits;
+                }
+
                 if (credits <= 0)
                 {
                     // Wait for host CreditAck while keeping heartbeat liveness.
@@ -1219,7 +1234,11 @@ public sealed partial class GuestControlServer
                 }
 
                 // Re-read credits in case host granted more while waiting.
-                credits = Volatile.Read(ref availableCredits);
+                lock (creditLock)
+                {
+                    credits = availableCredits;
+                }
+
                 if (credits <= 0)
                 {
                     continue;
@@ -1240,12 +1259,18 @@ public sealed partial class GuestControlServer
                     out TelemetryStreamBatchFlags flags,
                     out long nextEventSeq,
                     out long nextSignalSeq,
-                    out long? nextProcRev)
+                    out long? nextProcRev,
+                    out KernelTelemetryCollector.DropCounterWatermark nextDropWatermark)
                     && batch is not null)
                 {
-                    _ = Interlocked.Decrement(ref availableCredits);
+                    lock (creditLock)
+                    {
+                        availableCredits--;
+                        UpdateBackpressureLocked();
+                    }
+
                     bool isOsShutdownDyingGasp = (flags & TelemetryStreamBatchFlags.OsShutdownPending) != 0;
-                    inFlightBatches.Enqueue((nextSignalSeq, isOsShutdownDyingGasp));
+                    inFlightBatches.Enqueue((nextSignalSeq, isOsShutdownDyingGasp, nextDropWatermark));
 
                     TelemetryStreamFrameKind kind = (flags & TelemetryStreamBatchFlags.DyingGasp) != 0
                         ? TelemetryStreamFrameKind.DyingGasp
@@ -1306,6 +1331,15 @@ public sealed partial class GuestControlServer
         {
             _ = Interlocked.Decrement(ref _activeTelemetryStreamCount);
 
+            lock (creditLock)
+            {
+                if (backpressureReported)
+                {
+                    backpressureReported = false;
+                    _telemetryCollector.AdjustStreamBackpressureCount(-1);
+                }
+            }
+
             try
             {
                 await streamCts.CancelAsync().ConfigureAwait(false);
@@ -1321,6 +1355,8 @@ public sealed partial class GuestControlServer
             catch (OperationCanceledException)
             {
             }
+
+            _telemetryCollector.RollbackUnackedDropWatermark();
         }
     }
 

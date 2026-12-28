@@ -1,0 +1,494 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+             xmlns:det="clr-namespace:Sandvisor.Core.Detection;assembly=Sandvisor.Core"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Name="ReportRoot"
+             x:Class="Sandvisor.App.Views.InspectorReportView"
+             x:DataType="vm:InspectorViewModel">
+
+  <Panel VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
+    <!-- LIFECYCLE STATE 1: RUNNING PERSISTENT (Calm Waiting State + Quick Link to Analysis) -->
+    <StackPanel x:Name="ReportWaitingPersistentState"
+                IsVisible="{Binding ShowReportWaitingPersistent}"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center"
+                Spacing="10"
+                MaxWidth="400"
+                Margin="24">
+      <Border Width="46"
+              Height="46"
+              CornerRadius="23"
+              HorizontalAlignment="Center"
+              Background="{DynamicResource SubtleBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="1">
+        <controls:SvgIcon Kind="FileText"
+                          IconSize="20"
+                          Foreground="{DynamicResource InkSecondaryBrush}"
+                          HorizontalAlignment="Center"
+                          VerticalAlignment="Center" />
+      </Border>
+      <TextBlock Text="{Binding InspectorReportWaitingTitle, Source={x:Static loc:Loc.Instance}}"
+                 FontSize="14.5"
+                 FontWeight="SemiBold"
+                 HorizontalAlignment="Center"
+                 TextAlignment="Center" />
+      <TextBlock Text="{Binding InspectorReportWaitingDesc, Source={x:Static loc:Loc.Instance}}"
+                 FontSize="12.5"
+                 Foreground="{DynamicResource InkSecondaryBrush}"
+                 TextWrapping="Wrap"
+                 TextAlignment="Center" />
+      <StackPanel Orientation="Horizontal"
+                  Spacing="8"
+                  HorizontalAlignment="Center"
+                  Margin="0,6,0,0">
+        <Button Classes="BtnPrimary"
+                Height="30"
+                Padding="14,0"
+                IsVisible="{Binding !IsSelectedRunning}"
+                IsEnabled="{Binding CanTriggerGenerateReport}"
+                Command="{Binding GenerateReportCommand}"
+                Content="{Binding ReportGenerateActionText}" />
+        <Button Classes="BtnSecondary Compact"
+                Command="{Binding ViewLiveAnalysisFromReportCommand}"
+                Content="{Binding InspectorReportViewLiveAnalysisButton, Source={x:Static loc:Loc.Instance}}" />
+      </StackPanel>
+    </StackPanel>
+
+    <!-- LIFECYCLE STATE 2: RUNNING EPHEMERAL (Calm CTA to Generate Interim Snapshot Report) -->
+    <StackPanel x:Name="ReportWaitingInterimState"
+                IsVisible="{Binding ShowReportWaitingInterim}"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center"
+                Spacing="10"
+                MaxWidth="420"
+                Margin="24">
+      <Border Width="46"
+              Height="46"
+              CornerRadius="23"
+              HorizontalAlignment="Center"
+              Background="{DynamicResource SubtleBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="1">
+        <controls:SvgIcon Kind="Sparkles"
+                          IconSize="20"
+                          Foreground="{DynamicResource AccentTextBrush}"
+                          HorizontalAlignment="Center"
+                          VerticalAlignment="Center" />
+      </Border>
+      <TextBlock Text="{Binding InspectorReportWaitingTitle, Source={x:Static loc:Loc.Instance}}"
+                 FontSize="14.5"
+                 FontWeight="SemiBold"
+                 HorizontalAlignment="Center"
+                 TextAlignment="Center" />
+      <TextBlock Text="{Binding InspectorReportWaitingDesc, Source={x:Static loc:Loc.Instance}}"
+                 FontSize="12.5"
+                 Foreground="{DynamicResource InkSecondaryBrush}"
+                 TextWrapping="Wrap"
+                 TextAlignment="Center" />
+      <StackPanel Orientation="Horizontal"
+                  Spacing="8"
+                  HorizontalAlignment="Center"
+                  Margin="0,6,0,0">
+        <Button x:Name="GenerateInterimReportButton"
+                Classes="BtnPrimary"
+                Height="30"
+                Padding="14,0"
+                IsEnabled="{Binding CanTriggerGenerateReport}"
+                Command="{Binding GenerateReportCommand}">
+          <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+            <Panel Width="13" Height="13" IsVisible="{Binding IsGeneratingReport}" VerticalAlignment="Center">
+              <Ellipse Width="13" Height="13" Stroke="{DynamicResource LineStrongBrush}" StrokeThickness="1.7" />
+              <Arc Classes="OnboardingSpinner"
+                   Width="13"
+                   Height="13"
+                   StartAngle="0"
+                   SweepAngle="100"
+                   Stroke="{DynamicResource AccentFgBrush}"
+                   StrokeThickness="1.7"
+                   StrokeLineCap="Round" />
+            </Panel>
+            <TextBlock Text="{Binding ReportGenerateActionText}" VerticalAlignment="Center" />
+          </StackPanel>
+        </Button>
+        <Button Classes="BtnSecondary Compact"
+                Command="{Binding ViewLiveAnalysisFromReportCommand}"
+                Content="{Binding InspectorReportViewLiveAnalysisButton, Source={x:Static loc:Loc.Instance}}" />
+      </StackPanel>
+    </StackPanel>
+
+    <!-- LIFECYCLE STATE 3: READY FINAL OR INTERIM REPORT -->
+    <ScrollViewer x:Name="ReportReadyScrollViewer"
+                  IsVisible="{Binding ShowReportReady}"
+                  HorizontalScrollBarVisibility="Disabled"
+                  VerticalScrollBarVisibility="Auto">
+      <StackPanel Margin="22,16,22,28" Spacing="16">
+        <!-- Toolbar with Synced Analysis Model Dropdown, Refresh/Regenerate, Settings -->
+        <Border Padding="0,0,0,12"
+                BorderBrush="{DynamicResource LineBrush}"
+                BorderThickness="0,0,0,1">
+          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+              <TextBlock Text="{Binding InspectorReportTitle, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="14.5"
+                         FontWeight="SemiBold"
+                         VerticalAlignment="Center" />
+              <Border Classes="SourceTag Accent" IsVisible="{Binding IsReportInterim}">
+                <TextBlock Text="{Binding InspectorReportInterimBadge, Source={x:Static loc:Loc.Instance}}" />
+              </Border>
+              <Border Classes="SourceTag" IsVisible="{Binding IsReportDeterministicFallback}">
+                <TextBlock Text="{Binding InspectorReportDeterministicFallbackBadge, Source={x:Static loc:Loc.Instance}}" />
+              </Border>
+              <TextBlock Text="{Binding ReportGeneratedAtText}"
+                         FontFamily="{StaticResource MonoFontFamily}"
+                         FontSize="12"
+                         Foreground="{DynamicResource InkMutedBrush}"
+                         VerticalAlignment="Center" />
+              <controls:InfoTip Tip="{Binding InspectorReportTitleTip, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <ComboBox x:Name="ReportAnalysisModelComboBox"
+                        Classes="SelectField"
+                        Width="188"
+                        ItemsSource="{Binding ReportAnalysisModels}"
+                        SelectedItem="{Binding SelectedReportAnalysisModel, Mode=TwoWay}"
+                        ToolTip.Tip="{Binding InspectorReportSwitchModelTooltip, Source={x:Static loc:Loc.Instance}}">
+                <ComboBox.ItemTemplate>
+                  <DataTemplate x:DataType="vm:AiModelOptionItem">
+                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <controls:SvgIcon Kind="{Binding TransportIcon}"
+                                        IconSize="12.5"
+                                        Foreground="{DynamicResource InkSecondaryBrush}"
+                                        VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding DisplayName}"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center" />
+                    </StackPanel>
+                  </DataTemplate>
+                </ComboBox.ItemTemplate>
+              </ComboBox>
+
+              <Button x:Name="RegenerateReportButton"
+                      Classes="IconBtn Bordered"
+                      Width="29"
+                      Height="29"
+                      IsEnabled="{Binding CanTriggerGenerateReport}"
+                      Command="{Binding GenerateReportCommand}"
+                      ToolTip.Tip="{Binding InspectorReportRegenerateTooltip, Source={x:Static loc:Loc.Instance}}"
+                      ToolTip.ShowOnDisabled="True">
+                <Panel>
+                  <controls:SvgIcon Kind="Refresh"
+                                    IconSize="14"
+                                    IsVisible="{Binding !IsGeneratingReport}" />
+                  <controls:SvgIcon Classes="RestartSpinIcon"
+                                    Kind="Refresh"
+                                    IconSize="14"
+                                    IsVisible="{Binding IsGeneratingReport}" />
+                </Panel>
+              </Button>
+
+              <Button Classes="IconBtn Bordered"
+                      Width="29"
+                      Height="29"
+                      Command="{Binding OpenAiModelsFromReportCommand}"
+                      ToolTip.Tip="{Binding InspectorReportManageModelsTooltip, Source={x:Static loc:Loc.Instance}}">
+                <controls:SvgIcon Kind="Settings" IconSize="14" />
+              </Button>
+            </StackPanel>
+          </Grid>
+        </Border>
+
+        <!-- Stale After Offline Scan Banner -->
+        <Border x:Name="ReportStaleOfflineScanBanner"
+                IsVisible="{Binding ShowReportStaleOfflineScanBanner}"
+                CornerRadius="8"
+                Padding="14,10"
+                Background="{DynamicResource WarnSoftBrush}"
+                BorderBrush="{DynamicResource ToastWarningBorderBrush}"
+                BorderThickness="1">
+          <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10">
+            <controls:SvgIcon Grid.Column="0"
+                              Kind="Info"
+                              IconSize="14"
+                              Foreground="{DynamicResource DotWarnBrush}"
+                              VerticalAlignment="Center" />
+            <TextBlock Grid.Column="1"
+                       Text="{Binding InspectorReportStaleOfflineScanBanner, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12.5"
+                       Foreground="{DynamicResource InkBrush}"
+                       TextWrapping="Wrap"
+                       VerticalAlignment="Center" />
+            <Button Grid.Column="2"
+                    Classes="BtnQuietLink"
+                    IsEnabled="{Binding CanTriggerGenerateReport}"
+                    Command="{Binding GenerateReportCommand}"
+                    Content="{Binding CommonRefresh, Source={x:Static loc:Loc.Instance}}"
+                    VerticalAlignment="Center" />
+          </Grid>
+        </Border>
+
+        <!-- SandboxesView-Style 4-Column Flat Hairline KPI Strip -->
+        <Border CornerRadius="9"
+                Background="{DynamicResource MainBgBrush}"
+                BorderBrush="{DynamicResource LineBrush}"
+                BorderThickness="1">
+          <Grid ColumnDefinitions="*,1,*,1,*,1,*">
+            <!-- KPI 1: Final Score w/ LowestScore Tooltip -->
+            <StackPanel Grid.Column="0"
+                        Spacing="4"
+                        Margin="16,13"
+                        ToolTip.Tip="{Binding ReportKpiScoreTooltip}">
+              <StackPanel Orientation="Horizontal" Spacing="5">
+                <TextBlock Text="{Binding InspectorReportKpiFinalScore, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="12"
+                           Foreground="{DynamicResource InkSecondaryBrush}" />
+                <controls:InfoTip Tip="{Binding ReportKpiScoreTooltip}" />
+              </StackPanel>
+              <StackPanel Orientation="Horizontal" Spacing="7">
+                <TextBlock Classes="KpiVal"
+                           Classes.Good="{Binding IsReportScoreGood}"
+                           Classes.Warn="{Binding IsReportScoreWarn}"
+                           Classes.Danger="{Binding IsReportScoreDanger}"
+                           Text="{Binding ReportKpiScoreValue}" />
+                <TextBlock Classes="KpiSub"
+                           Classes.Good="{Binding IsReportScoreGood}"
+                           Classes.Warn="{Binding IsReportScoreWarn}"
+                           Classes.Danger="{Binding IsReportScoreDanger}"
+                           Text="{Binding ReportKpiVerdictSubLabel}" />
+              </StackPanel>
+            </StackPanel>
+            <Border Grid.Column="1" Background="{DynamicResource LineBrush}" />
+
+            <!-- KPI 2: Findings -->
+            <StackPanel Grid.Column="2" Spacing="4" Margin="16,13">
+              <TextBlock Text="{Binding InspectorReportKpiFindings, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12"
+                         Foreground="{DynamicResource InkSecondaryBrush}" />
+              <TextBlock Classes="KpiVal"
+                         Classes.Danger="{Binding IsReportFindingsDanger}"
+                         Classes.Warn="{Binding IsReportFindingsWarn}"
+                         Text="{Binding ReportKpiFindingsValue}" />
+            </StackPanel>
+            <Border Grid.Column="3" Background="{DynamicResource LineBrush}" />
+
+            <!-- KPI 3: ATT&CK -->
+            <StackPanel Grid.Column="4" Spacing="4" Margin="16,13">
+              <TextBlock Text="{Binding InspectorReportKpiAttck, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12"
+                         Foreground="{DynamicResource InkSecondaryBrush}" />
+              <TextBlock Classes="KpiVal"
+                         Text="{Binding ReportKpiAttckValue}" />
+            </StackPanel>
+            <Border Grid.Column="5" Background="{DynamicResource LineBrush}" />
+
+            <!-- KPI 4: Artifacts -->
+            <StackPanel Grid.Column="6" Spacing="4" Margin="16,13">
+              <TextBlock Text="{Binding InspectorReportKpiArtifacts, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12"
+                         Foreground="{DynamicResource InkSecondaryBrush}" />
+              <TextBlock Classes="KpiVal"
+                         Text="{Binding ReportKpiArtifactsValue}" />
+            </StackPanel>
+          </Grid>
+        </Border>
+
+        <!-- AI Summary Card -->
+        <Border CornerRadius="8"
+                Padding="16,14"
+                Background="{DynamicResource SubtleBgBrush}"
+                BorderBrush="{DynamicResource LineBrush}"
+                BorderThickness="1">
+          <StackPanel Spacing="10">
+            <Grid ColumnDefinitions="*,Auto">
+              <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <controls:SvgIcon Kind="Sparkles"
+                                  IconSize="14.5"
+                                  Foreground="{DynamicResource AccentTextBrush}" />
+                <TextBlock Text="{Binding InspectorReportSectionSummary, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="12.5"
+                           FontWeight="SemiBold" />
+              </StackPanel>
+              <TextBlock Grid.Column="1"
+                         Text="{Binding ReportModelBadgeText}"
+                         FontFamily="{StaticResource MonoFontFamily}"
+                         FontSize="11.5"
+                         Foreground="{DynamicResource InkMutedBrush}"
+                         VerticalAlignment="Center" />
+            </Grid>
+
+            <ItemsControl ItemsSource="{Binding ReportSummaryParagraphs}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="x:String">
+                  <SelectableTextBlock Text="{Binding}"
+                                       FontSize="13"
+                                       LineHeight="20"
+                                       TextWrapping="Wrap"
+                                       Margin="0,0,0,6" />
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+
+            <ItemsControl ItemsSource="{Binding ReportSections}"
+                          IsVisible="{Binding HasReportSections}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="det:DetectionReportSectionDto">
+                  <StackPanel Spacing="3" Margin="0,4,0,6">
+                    <TextBlock Text="{Binding Heading}"
+                               FontSize="12.5"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource InkBrush}" />
+                    <SelectableTextBlock Text="{Binding Body}"
+                                         FontSize="12.5"
+                                         LineHeight="19"
+                                         Foreground="{DynamicResource InkSecondaryBrush}"
+                                         TextWrapping="Wrap" />
+                  </StackPanel>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+
+            <StackPanel Spacing="5"
+                        Margin="0,4,0,0"
+                        IsVisible="{Binding HasReportRecommendedActions}">
+              <TextBlock Text="{Binding InspectorReportSectionRecommendedActions, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12"
+                         FontWeight="SemiBold"
+                         Foreground="{DynamicResource InkSecondaryBrush}" />
+              <ItemsControl ItemsSource="{Binding ReportRecommendedActions}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="x:String">
+                    <Grid ColumnDefinitions="Auto,*" ColumnSpacing="8" Margin="0,2">
+                      <controls:SvgIcon Grid.Column="0"
+                                        Kind="ChevronRight"
+                                        IconSize="12"
+                                        Foreground="{DynamicResource AccentTextBrush}"
+                                        VerticalAlignment="Top"
+                                        Margin="0,3,0,0" />
+                      <SelectableTextBlock Grid.Column="1"
+                                           Text="{Binding}"
+                                           FontSize="12.5"
+                                           Foreground="{DynamicResource InkBrush}"
+                                           TextWrapping="Wrap" />
+                    </Grid>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </StackPanel>
+        </Border>
+
+        <!-- Key Findings Header + R2 Segmented Rule-Layer Filter -->
+        <Grid ColumnDefinitions="*,Auto" IsVisible="{Binding HasAnyReportFindings}">
+          <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+            <TextBlock Text="{Binding InspectorReportSectionFindings, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12.5"
+                       FontWeight="SemiBold"
+                       Foreground="{DynamicResource InkSecondaryBrush}"
+                       VerticalAlignment="Center" />
+            <Border Classes="SegTrack">
+              <StackPanel Orientation="Horizontal" Spacing="2">
+                <Button Classes="SegBtn"
+                        Classes.Active="{Binding IsReportRuleFilterAll}"
+                        Command="{Binding SetReportRuleFilterCommand}"
+                        CommandParameter="All"
+                        Content="{Binding InspectorFilterAll, Source={x:Static loc:Loc.Instance}}" />
+                <Button Classes="SegBtn"
+                        Classes.Active="{Binding IsReportRuleFilterSpecific}"
+                        Command="{Binding SetReportRuleFilterCommand}"
+                        CommandParameter="Specific"
+                        Content="{Binding InspectorReportRuleLayerSpecific, Source={x:Static loc:Loc.Instance}}" />
+                <Button Classes="SegBtn"
+                        Classes.Active="{Binding IsReportRuleFilterApiHook}"
+                        Command="{Binding SetReportRuleFilterCommand}"
+                        CommandParameter="ApiHook"
+                        Content="{Binding InspectorReportRuleLayerApiHook, Source={x:Static loc:Loc.Instance}}" />
+                <Button Classes="SegBtn"
+                        Classes.Active="{Binding IsReportRuleFilterGeneric}"
+                        Command="{Binding SetReportRuleFilterCommand}"
+                        CommandParameter="Generic"
+                        Content="{Binding InspectorReportRuleLayerGeneric, Source={x:Static loc:Loc.Instance}}" />
+                <Button Classes="SegBtn"
+                        Classes.Active="{Binding IsReportRuleFilterCustom}"
+                        Command="{Binding SetReportRuleFilterCommand}"
+                        CommandParameter="Custom"
+                        Content="{Binding InspectorReportRuleLayerCustom, Source={x:Static loc:Loc.Instance}}" />
+              </StackPanel>
+            </Border>
+          </StackPanel>
+          <TextBlock Grid.Column="1"
+                     Text="{Binding FilteredReportFindingsCountText}"
+                     FontFamily="{StaticResource MonoFontFamily}"
+                     FontSize="12"
+                     Foreground="{DynamicResource InkMutedBrush}"
+                     VerticalAlignment="Center" />
+        </Grid>
+
+        <!-- Clean R1 Single-Tag Finding Cards -->
+        <ItemsControl ItemsSource="{Binding FilteredReportFindings}"
+                      IsVisible="{Binding HasReportFindings}">
+          <ItemsControl.ItemTemplate>
+            <DataTemplate x:DataType="vm:InspectorReportFindingRow">
+              <Button Classes="FindingCard"
+                      Margin="0,0,0,8"
+                      Command="{Binding #ReportRoot.((vm:InspectorViewModel)DataContext).OpenReportFindingDetailCommand}"
+                      CommandParameter="{Binding}">
+                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
+                  <Panel Grid.Column="0" VerticalAlignment="Top" Margin="0,2,0,0">
+                    <controls:SvgIcon Kind="{Binding Icon}"
+                                      IconSize="16"
+                                      Foreground="{DynamicResource DangerBrush}"
+                                      IsVisible="{Binding IsDanger}" />
+                    <controls:SvgIcon Kind="{Binding Icon}"
+                                      IconSize="16"
+                                      Foreground="{DynamicResource DotWarnBrush}"
+                                      IsVisible="{Binding IsWarn}" />
+                    <controls:SvgIcon Kind="{Binding Icon}"
+                                      IconSize="16"
+                                      Foreground="{DynamicResource DotOnBrush}"
+                                      IsVisible="{Binding IsNeutral}" />
+                  </Panel>
+                  <StackPanel Grid.Column="1" Spacing="2">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                      <TextBlock Text="{Binding Title}"
+                                 FontSize="13"
+                                 FontWeight="Medium"
+                                 TextTrimming="CharacterEllipsis" />
+                      <TextBlock Text="{Binding CountText}"
+                                 IsVisible="{Binding HasCount}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="12"
+                                 Foreground="{DynamicResource InkMutedBrush}"
+                                 VerticalAlignment="Center" />
+                    </StackPanel>
+                    <TextBlock Text="{Binding Detail}"
+                               FontSize="12"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               TextTrimming="CharacterEllipsis" />
+                  </StackPanel>
+                  <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <Border Classes="SourceTag" Classes.Accent="{Binding IsAccentLayer}">
+                      <TextBlock Text="{Binding LayerLabel}" />
+                    </Border>
+                    <TextBlock Text="{Binding PrimaryAttckId}"
+                               IsVisible="{Binding HasAttck}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="12"
+                               Foreground="{DynamicResource InkMutedBrush}"
+                               VerticalAlignment="Center" />
+                    <controls:SvgIcon Kind="ChevronRight"
+                                      IconSize="13"
+                                      Foreground="{DynamicResource InkMutedBrush}"
+                                      VerticalAlignment="Center" />
+                  </StackPanel>
+                </Grid>
+              </Button>
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+      </StackPanel>
+    </ScrollViewer>
+  </Panel>
+</UserControl>

@@ -191,6 +191,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
             RefreshContextMenuStateCore();
             RefreshAutoStartStateCore();
+            InitializeDetectionDefaults();
         }
         finally
         {
@@ -852,6 +853,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(TemplateCustomNetworkButtonTooltip));
         RefreshUpdateLocalizedText();
         RefreshAgentSkillLocalizedText();
+        RefreshDetectionLocalizedText();
         ApplySearchFilter();
     }
 

@@ -22,7 +22,7 @@ internal readonly record struct HookSignalManifestEntry(
 
 internal static class HookCoverageManifestGenerated
 {
-    public const ulong GeneratedAbiHash = 0x76A3D0BBB4EB6208UL;
+    public const ulong GeneratedAbiHash = 0xF9711DA2B89FBBA2UL;
     public const int TotalCategoryCount = 15;
     public const int TotalApiCount = 279;
     public const int TotalSignalCount = 38;

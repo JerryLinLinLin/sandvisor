@@ -179,6 +179,94 @@
           </Border>
         </StackPanel>
 
+        <!-- Optional Rule / Detection Evidence Section (Analysis Drivers, Report Findings, ATT&CK, Signals) -->
+        <StackPanel Spacing="8"
+                    IsVisible="{Binding SelectedDetail.HasDetectionSection, FallbackValue=False}">
+          <TextBlock Classes="SecTitle"
+                     Text="{Binding InspectorDetailDetectionEvidenceSection, Source={x:Static loc:Loc.Instance}}" />
+
+          <Border Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1"
+                  CornerRadius="8"
+                  Padding="12,10"
+                  IsVisible="{Binding SelectedDetail.HasDetectionRuleMeta, FallbackValue=False}">
+            <StackPanel Spacing="7">
+              <Grid ColumnDefinitions="Auto,*"
+                    ColumnSpacing="8"
+                    IsVisible="{Binding SelectedDetail.HasDetectionRuleLayer, FallbackValue=False}">
+                <TextBlock Grid.Column="0"
+                           Classes="PropSub"
+                           Text="{Binding InspectorDetailRuleLayerLabel, Source={x:Static loc:Loc.Instance}}"
+                           VerticalAlignment="Center" />
+                <Border Grid.Column="1" Classes="SourceTag Accent" HorizontalAlignment="Left">
+                  <TextBlock Text="{Binding SelectedDetail.DetectionRuleLayer, FallbackValue=''}" />
+                </Border>
+              </Grid>
+
+              <Grid ColumnDefinitions="Auto,*"
+                    ColumnSpacing="8"
+                    IsVisible="{Binding SelectedDetail.HasDetectionRuleId, FallbackValue=False}">
+                <TextBlock Grid.Column="0"
+                           Classes="PropSub"
+                           Text="{Binding InspectorDetailRuleIdLabel, Source={x:Static loc:Loc.Instance}}"
+                           VerticalAlignment="Center" />
+                <SelectableTextBlock Grid.Column="1"
+                                     Text="{Binding SelectedDetail.DetectionRuleId, FallbackValue=''}"
+                                     FontFamily="{StaticResource MonoFontFamily}"
+                                     FontSize="11.5"
+                                     Foreground="{DynamicResource InkBrush}"
+                                     TextWrapping="Wrap"
+                                     VerticalAlignment="Center" />
+              </Grid>
+
+              <StackPanel Spacing="4"
+                          IsVisible="{Binding SelectedDetail.HasDetectionAttckIds, FallbackValue=False}">
+                <TextBlock Classes="PropSub"
+                           Text="{Binding InspectorDetailAttckLabel, Source={x:Static loc:Loc.Instance}}" />
+                <ItemsControl ItemsSource="{Binding SelectedDetail.DetectionAttckIds}">
+                  <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate>
+                      <WrapPanel Orientation="Horizontal" />
+                    </ItemsPanelTemplate>
+                  </ItemsControl.ItemsPanel>
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="x:String">
+                      <Border Classes="SourceTag" Margin="0,0,5,4">
+                        <TextBlock Text="{Binding}" FontFamily="{StaticResource MonoFontFamily}" />
+                      </Border>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </StackPanel>
+            </StackPanel>
+          </Border>
+
+          <Border Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1"
+                  CornerRadius="8"
+                  Padding="10,4"
+                  IsVisible="{Binding SelectedDetail.HasDetectionEvidence, FallbackValue=False}">
+            <ItemsControl ItemsSource="{Binding SelectedDetail.DetectionEvidenceItems}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="x:String">
+                  <Border BorderBrush="{DynamicResource LineBrush}"
+                          BorderThickness="0,0,0,1"
+                          Padding="0,6">
+                    <SelectableTextBlock Text="{Binding}"
+                                         FontFamily="{StaticResource MonoFontFamily}"
+                                         FontSize="11.5"
+                                         LineHeight="17"
+                                         Foreground="{DynamicResource InkSecondaryBrush}"
+                                         TextWrapping="Wrap" />
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </Border>
+        </StackPanel>
+
         <!-- Monospace Path / Command Line / SHA-256 / Value Box -->
         <StackPanel Spacing="6"
                     IsVisible="{Binding SelectedDetail.HasMonospaceBlock, FallbackValue=False}">

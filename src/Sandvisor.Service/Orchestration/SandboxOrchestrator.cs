@@ -8,6 +8,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Sandvisor.Core.Detection;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
@@ -17,6 +18,7 @@ using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
 using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
+using Sandvisor.Service.Detection;
 using Sandvisor.Service.Diagnostics;
 
 namespace Sandvisor.Service.Orchestration;
@@ -75,6 +77,14 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     private readonly SandboxRuntimeCoordinator _runtimeCoordinator;
 
     private readonly SandboxStorageCoordinator _storageCoordinator;
+
+    private readonly ModelProtocolClients _modelProtocolClients;
+
+    private readonly ModelVaultStore _modelVaultStore;
+
+    private readonly RulePackManager _rulePackManager;
+
+    private readonly NeroReportEngine _neroReportEngine;
 
     private readonly SandboxTelemetryCoordinator _telemetryCoordinator;
 
@@ -156,7 +166,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             systemPowerMonitor: null,
             guestControlClient: null,
             templateSoftwareExecutionDriver: null,
-            gpuDriverCacheManager: null)
+            gpuDriverCacheManager: null,
+            modelProtocolClients: null)
     {
     }
 
@@ -178,7 +189,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         SystemPowerMonitor? systemPowerMonitor = null,
         GuestControlClient? guestControlClient = null,
         ITemplateSoftwareExecutionDriver? templateSoftwareExecutionDriver = null,
-        GpuDriverCacheManager? gpuDriverCacheManager = null)
+        GpuDriverCacheManager? gpuDriverCacheManager = null,
+        ModelProtocolClients? modelProtocolClients = null)
         : this(
             configStore,
             hcsComputeManager,
@@ -197,7 +209,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             systemPowerMonitor,
             guestControlClient,
             templateSoftwareExecutionDriver,
-            gpuDriverCacheManager)
+            gpuDriverCacheManager,
+            modelProtocolClients)
     {
     }
 
@@ -219,7 +232,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         SystemPowerMonitor? systemPowerMonitor,
         GuestControlClient? guestControlClient,
         ITemplateSoftwareExecutionDriver? templateSoftwareExecutionDriver,
-        GpuDriverCacheManager? gpuDriverCacheManager)
+        GpuDriverCacheManager? gpuDriverCacheManager,
+        ModelProtocolClients? modelProtocolClients)
     {
         ArgumentNullException.ThrowIfNull(configStore);
         ArgumentNullException.ThrowIfNull(hcsComputeManager);
@@ -291,6 +305,10 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             _activityLog,
             _logger,
             isEffectiveAdmin: c => _adminLeases.IsEffectiveAdmin(c, touchLease: false));
+        _modelProtocolClients = modelProtocolClients ?? new ModelProtocolClients();
+        _modelVaultStore = new ModelVaultStore(_configStore.DataRootPath, _modelProtocolClients, _logger);
+        _rulePackManager = new RulePackManager(_configStore.DataRootPath, _logger);
+        _neroReportEngine = new NeroReportEngine(_modelProtocolClients);
         _telemetryCoordinator = new SandboxTelemetryCoordinator(
             _configStore,
             _guestControlClient,
@@ -298,7 +316,11 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             offlineDiffer,
             _activityLog,
             logger: _logger,
-            isEffectiveAdmin: c => _adminLeases.IsEffectiveAdmin(c, touchLease: false));
+            isEffectiveAdmin: c => _adminLeases.IsEffectiveAdmin(c, touchLease: false),
+            rulePackManager: _rulePackManager,
+            modelVaultStore: _modelVaultStore,
+            modelProtocolClients: _modelProtocolClients,
+            neroReportEngine: _neroReportEngine);
         _runtimeCoordinator.AttachTelemetryPoller(_telemetryCoordinator.PollRunningSessionAsync);
         _runtimeCoordinator.AttachTelemetryStreamRunner(_telemetryCoordinator.RunTelemetryStreamSessionAsync);
         _runtimeCoordinator.AttachHostTelemetrySinks(
@@ -309,6 +331,12 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             _telemetryCoordinator.MarkSandboxStopped,
             _telemetryCoordinator.NotifyAgentRestarted,
             _telemetryCoordinator.MarkSandboxRebooting);
+        _runtimeCoordinator.AttachDetectionLifecycleHooks(
+            _telemetryCoordinator.RecordForensicHold,
+            _telemetryCoordinator.MarkSandboxStoppedAsync,
+            _telemetryCoordinator.CompleteForensicOfflineAuditAsync,
+            _telemetryCoordinator.FinalizeForensicHoldWithoutOfflineAuditAsync,
+            _telemetryCoordinator.FlushDetectionStateForSaveState);
         _runtimeCoordinator.AttachTelemetryCopiedInFilesHook(_telemetryCoordinator.RecordCopiedInFiles);
         _runtimeCoordinator.AttachBackgroundDiskMutationHook(InvalidateVhdxSizeCache);
         _storageCoordinator.AttachTelemetryCleanup(_telemetryCoordinator.DeleteSandboxTelemetry);
@@ -351,6 +379,10 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     internal ActivityLogStore ActivityLog => _activityLog;
 
     internal SandboxTelemetryCoordinator TelemetryCoordinator => _telemetryCoordinator;
+
+    internal ModelVaultStore ModelVaultStore => _modelVaultStore;
+
+    internal RulePackManager RulePackManager => _rulePackManager;
 
     internal SandboxRuntimeCoordinator RuntimeCoordinator => _runtimeCoordinator;
 
@@ -642,11 +674,44 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 "GETSANDBOXTELEMETRY" =>
                     await _telemetryCoordinator.HandleGetSandboxTelemetryAsync(requestId, request.SandboxId, request.AfterSequence, caller, cancellationToken).ConfigureAwait(false),
                 "GETSANDBOXTELEMETRYSUMMARY" =>
-                    await _telemetryCoordinator.HandleGetSandboxTelemetrySummaryAsync(requestId, request.SandboxId, caller, cancellationToken).ConfigureAwait(false),
+                    await _telemetryCoordinator.HandleGetSandboxTelemetrySummaryAsync(requestId, request.SandboxId, caller, cancellationToken, request.IfNoneMatchEtag).ConfigureAwait(false),
                 "GETTELEMETRYOVERVIEW" =>
-                    await _telemetryCoordinator.HandleGetTelemetryOverviewAsync(requestId, caller, cancellationToken).ConfigureAwait(false),
+                    await _telemetryCoordinator.HandleGetTelemetryOverviewAsync(requestId, caller, cancellationToken, request.IfNoneMatchEtag).ConfigureAwait(false),
                 "QUERYSANDBOXTELEMETRYPAGE" =>
                     await _telemetryCoordinator.HandleQuerySandboxTelemetryPageAsync(requestId, request.TelemetryPageQuery, caller, cancellationToken).ConfigureAwait(false),
+                "GETPROCESSICONS" =>
+                    await _telemetryCoordinator.HandleGetProcessIconsAsync(requestId, request.ProcessIcons, caller, cancellationToken).ConfigureAwait(false),
+                "QUERYSANDBOXTIMELINE" =>
+                    await _telemetryCoordinator.HandleQuerySandboxTimelineAsync(requestId, request.SandboxTimeline, caller, cancellationToken).ConfigureAwait(false),
+                "GETDETECTIONANALYSIS" =>
+                    await _telemetryCoordinator.HandleGetDetectionAnalysisAsync(requestId, request.DetectionAnalysis, caller, cancellationToken).ConfigureAwait(false),
+                "GETDETECTIONREPORT" =>
+                    await _telemetryCoordinator.HandleGetDetectionReportAsync(requestId, request.DetectionReport, caller, cancellationToken).ConfigureAwait(false),
+                "GENERATEREPORT" =>
+                    await _telemetryCoordinator.HandleGenerateReportAsync(requestId, request.DetectionReport, caller, cancellationToken).ConfigureAwait(false),
+                "LISTRULEPACKS" =>
+                    _rulePackManager.HandleListRulePacks(requestId),
+                "TOGGLERULEPACK" => isAdmin
+                    ? _rulePackManager.HandleToggleRulePack(requestId, request.ToggleRulePack)
+                    : ServiceRequestHelpers.ElevationRequiredResponse(requestId),
+                "IMPORTCUSTOMRULEPACK" => isAdmin
+                    ? _rulePackManager.HandleImportCustomRulePack(requestId, request.ImportCustomRulePack, caller)
+                    : ServiceRequestHelpers.ElevationRequiredResponse(requestId),
+                "DELETECUSTOMRULEPACK" => isAdmin
+                    ? _rulePackManager.HandleDeleteCustomRulePack(requestId, request.DeleteCustomRulePack)
+                    : ServiceRequestHelpers.ElevationRequiredResponse(requestId),
+                "LISTMODELPROFILES" =>
+                    _modelVaultStore.HandleListModelProfiles(requestId, caller),
+                "SAVEMODELPROFILE" =>
+                    _modelVaultStore.HandleSaveModelProfile(requestId, request.SaveModelProfile, caller, isAdmin),
+                "DELETEMODELPROFILE" =>
+                    _modelVaultStore.HandleDeleteModelProfile(requestId, request.DeleteModelProfile, caller),
+                "TESTMODELCONNECTION" =>
+                    await _modelVaultStore.HandleTestModelConnectionAsync(requestId, request.TestModelConnection, caller, isAdmin, cancellationToken).ConfigureAwait(false),
+                "GETUSERAIPREFERENCES" =>
+                    _modelVaultStore.HandleGetUserAiPreferences(requestId, caller),
+                "SAVEUSERAIPREFERENCES" =>
+                    _modelVaultStore.HandleSaveUserAiPreferences(requestId, request.SaveUserAiPreferences, caller, isAdmin),
                 "RUNOFFLINEDISKSCAN" =>
                     await _telemetryCoordinator.HandleRunOfflineDiskScanAsync(requestId, request.SandboxId, caller, cancellationToken).ConfigureAwait(false),
                 "EXTRACTARTIFACTS" =>
@@ -1523,6 +1588,13 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             or "GETSANDBOXTELEMETRYSUMMARY"
             or "GETTELEMETRYOVERVIEW"
             or "QUERYSANDBOXTELEMETRYPAGE"
+            or "GETPROCESSICONS"
+            or "QUERYSANDBOXTIMELINE"
+            or "GETDETECTIONANALYSIS"
+            or "GETDETECTIONREPORT"
+            or "LISTRULEPACKS"
+            or "LISTMODELPROFILES"
+            or "GETUSERAIPREFERENCES"
             or "ENUMERATEHOSTADAPTERS"
             or "ENUMERATEHOSTVPNADAPTERS" => true,
             _ => false,

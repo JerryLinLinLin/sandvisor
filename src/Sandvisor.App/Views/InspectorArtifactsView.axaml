@@ -1,0 +1,303 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:appControls="clr-namespace:Sandvisor.App.Controls"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Name="ArtifactsRoot"
+             x:Class="Sandvisor.App.Views.InspectorArtifactsView"
+             x:DataType="vm:InspectorViewModel">
+
+  <UserControl.Resources>
+    <DataTemplate x:Key="ArtifactsActiveFilterChipTemplate" x:DataType="vm:InspectorActiveFilterChip">
+      <StackPanel Orientation="Horizontal"
+                  Spacing="6"
+                  Margin="0,0,6,4"
+                  VerticalAlignment="Center">
+        <Button Classes="FilterLogicPill"
+                IsVisible="{Binding ShowLogicSeparator}"
+                Command="{Binding #ArtifactsRoot.((vm:InspectorViewModel)DataContext).ToggleActiveTabFilterLogicCommand}"
+                Content="{Binding LogicLabel}"
+                ToolTip.Tip="{Binding InspectorFilterLogicToggleTooltip, Source={x:Static loc:Loc.Instance}}" />
+        <Border Classes="ActiveFilterChip">
+          <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+            <TextBlock Text="{Binding DisplayText}"
+                       FontSize="12"
+                       FontWeight="Medium"
+                       Foreground="{DynamicResource AccentTextBrush}"
+                       VerticalAlignment="Center" />
+            <Button Classes="FilterChipRemoveBtn"
+                    Command="{Binding #ArtifactsRoot.((vm:InspectorViewModel)DataContext).RemoveFilterChipCommand}"
+                    CommandParameter="{Binding}"
+                    ToolTip.Tip="{Binding InspectorFilterRemoveChipTooltip, Source={x:Static loc:Loc.Instance}}">
+              <controls:SvgIcon Kind="Close" IconSize="11" />
+            </Button>
+          </StackPanel>
+        </Border>
+      </StackPanel>
+    </DataTemplate>
+  </UserControl.Resources>
+
+  <Grid RowDefinitions="Auto,Auto,*" Margin="24,14,24,0">
+    <!-- TOOLBAR: SEARCH + FILTER + LIVE-TAIL CHIP + EXPORT ALL ARTIFACTS -->
+    <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Margin="0,0,0,10">
+      <StackPanel Grid.Column="0"
+                  Orientation="Horizontal"
+                  Spacing="8"
+                  VerticalAlignment="Center">
+        <TextBox Classes="Field"
+                 Width="260"
+                 PlaceholderText="{Binding InspectorSearchPlaceholder, Source={x:Static loc:Loc.Instance}}"
+                 Text="{Binding ArtifactSearchText}" />
+        <Button x:Name="ArtifactFilterButton"
+                Classes="BtnSecondary"
+                Command="{Binding OpenGlobalFilterDialogCommand}">
+          <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+            <controls:SvgIcon Kind="Filter" IconSize="13.5" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding InspectorFilterButton, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+            <Border Classes="FilterCountBadge"
+                    IsVisible="{Binding HasActiveTabFilters}">
+              <TextBlock Text="{Binding ActiveTabFilterCountText}" />
+            </Border>
+          </StackPanel>
+        </Button>
+        <Button x:Name="ArtifactsLiveTailChip"
+                Classes="LiveTailChip"
+                IsVisible="{Binding ShowLiveTailJumpChip}"
+                Command="{Binding JumpToLatestEventsCommand}"
+                ToolTip.Tip="{Binding InspectorLiveTailJumpTooltip, Source={x:Static loc:Loc.Instance}}">
+          <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+            <controls:SvgIcon Kind="ArrowUp" IconSize="12" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding LiveTailNewCountText}" VerticalAlignment="Center" />
+          </StackPanel>
+        </Button>
+      </StackPanel>
+
+      <Button x:Name="ExportAllArtifactsButton"
+              Grid.Column="1"
+              Classes="BtnPrimary"
+              VerticalAlignment="Center"
+              IsEnabled="{Binding CanExtractAllArtifacts}"
+              Command="{Binding ExtractAllArtifactsCommand}"
+              ToolTip.Tip="{Binding ExportAllTooltip}"
+              ToolTip.ShowOnDisabled="True">
+        <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+          <controls:SvgIcon Kind="Download" IconSize="14" VerticalAlignment="Center" />
+          <TextBlock Text="{Binding InspectorExportAllArtifacts, Source={x:Static loc:Loc.Instance}}"
+                     VerticalAlignment="Center" />
+        </StackPanel>
+      </Button>
+    </Grid>
+
+    <!-- ACTIVE FILTER CHIPS BAR -->
+    <Border Grid.Row="1"
+            IsVisible="{Binding HasActiveTabFilters}"
+            Margin="0,0,0,6">
+      <Grid ColumnDefinitions="*,Auto">
+        <ItemsControl Grid.Column="0"
+                      ItemsSource="{Binding ActiveTabFilterChips}"
+                      ItemTemplate="{StaticResource ArtifactsActiveFilterChipTemplate}">
+          <ItemsControl.ItemsPanel>
+            <ItemsPanelTemplate>
+              <WrapPanel Orientation="Horizontal" />
+            </ItemsPanelTemplate>
+          </ItemsControl.ItemsPanel>
+        </ItemsControl>
+        <StackPanel Grid.Column="1"
+                    Orientation="Horizontal"
+                    Spacing="4"
+                    Margin="8,0,0,4"
+                    VerticalAlignment="Top">
+          <Button Classes="IconBtn Bordered"
+                  Width="24"
+                  Height="24"
+                  Command="{Binding OpenGlobalFilterDialogCommand}"
+                  ToolTip.Tip="{Binding InspectorFilterAddConditionTooltip, Source={x:Static loc:Loc.Instance}}">
+            <controls:SvgIcon Kind="Plus" IconSize="12.5" />
+          </Button>
+          <Button Classes="IconBtn Bordered"
+                  Width="24"
+                  Height="24"
+                  Command="{Binding ClearActiveTabFiltersCommand}"
+                  ToolTip.Tip="{Binding InspectorFilterClearTooltip, Source={x:Static loc:Loc.Instance}}">
+            <controls:SvgIcon Kind="Trash" IconSize="12.5" />
+          </Button>
+        </StackPanel>
+      </Grid>
+    </Border>
+
+    <!-- VIRTUALIZED 500-ROW ARTIFACTS TABLE -->
+    <Grid x:Name="ArtifactTableHost" Grid.Row="2" RowDefinitions="Auto,*">
+      <ScrollViewer x:Name="ArtifactHeaderScroller"
+                    Grid.Row="0"
+                    HorizontalScrollBarVisibility="Hidden"
+                    VerticalScrollBarVisibility="Disabled">
+        <Border Background="{DynamicResource SubtleBgBrush}"
+                BorderBrush="{DynamicResource LineBrush}"
+                BorderThickness="0,1,0,1"
+                Padding="10,2,24,2"
+                MinWidth="{Binding #ArtifactTableHost.Bounds.Width}">
+          <StackPanel Orientation="Horizontal">
+            <appControls:InspectorColumnHeader Width="{Binding ArtifactColumns.Col0}"
+                                               Title="{Binding ArtifactHeaderName}"
+                                               IsSortActive="{Binding IsArtifactSortName}"
+                                               SortCommand="{Binding SortArtifactsByCommand}"
+                                               SortCommandParameter="Name"
+                                               ShowFilterButton="True"
+                                               IsFilterActive="{Binding IsArtColNameFiltered}"
+                                               FilterTag="Artifact:FileName"
+                                               ResizeTag="Artifact:0" />
+            <appControls:InspectorColumnHeader Width="{Binding ArtifactColumns.Col1}"
+                                               Title="{Binding ArtifactHeaderPath}"
+                                               IsSortActive="{Binding IsArtifactSortPath}"
+                                               SortCommand="{Binding SortArtifactsByCommand}"
+                                               SortCommandParameter="Path"
+                                               ShowFilterButton="True"
+                                               IsFilterActive="{Binding IsArtColPathFiltered}"
+                                               FilterTag="Artifact:Path"
+                                               ResizeTag="Artifact:1" />
+            <appControls:InspectorColumnHeader Width="{Binding ArtifactColumns.Col2}"
+                                               Title="{Binding ArtifactHeaderProcess}"
+                                               IsSortActive="{Binding IsArtifactSortProcess}"
+                                               SortCommand="{Binding SortArtifactsByCommand}"
+                                               SortCommandParameter="Process"
+                                               ShowFilterButton="True"
+                                               IsFilterActive="{Binding IsArtColProcessFiltered}"
+                                               FilterTag="Artifact:Process"
+                                               ResizeTag="Artifact:2" />
+            <appControls:InspectorColumnHeader Width="{Binding ArtifactColumns.Col3}"
+                                               Title="{Binding ArtifactHeaderSize}"
+                                               IsSortActive="{Binding IsArtifactSortSize}"
+                                               SortCommand="{Binding SortArtifactsByCommand}"
+                                               SortCommandParameter="Size"
+                                               ShowFilterButton="True"
+                                               IsFilterActive="{Binding IsArtColSizeFiltered}"
+                                               FilterTag="Artifact:Size"
+                                               ResizeTag="Artifact:3" />
+            <appControls:InspectorColumnHeader Width="{Binding ArtifactColumns.Col4}"
+                                               Title="{Binding ArtifactHeaderLastWrite}"
+                                               IsSortActive="{Binding IsArtifactSortLastWrite}"
+                                               SortCommand="{Binding SortArtifactsByCommand}"
+                                               SortCommandParameter="LastWrite"
+                                               ResizeTag="Artifact:4" />
+            <appControls:InspectorColumnHeader Width="{Binding ArtifactColumns.Col5}"
+                                               Title="{Binding ArtifactHeaderAction}"
+                                               IsSortActive="{Binding IsArtifactSortAction}"
+                                               SortCommand="{Binding SortArtifactsByCommand}"
+                                               SortCommandParameter="Action"
+                                               ShowFilterButton="True"
+                                               IsFilterActive="{Binding IsArtColExtractFiltered}"
+                                               FilterTag="Artifact:Extractable"
+                                               ResizeTag="Artifact:5" />
+          </StackPanel>
+        </Border>
+      </ScrollViewer>
+
+      <Panel Grid.Row="1">
+        <TextBlock Text="{Binding InspectorTableEmpty, Source={x:Static loc:Loc.Instance}}"
+                   FontSize="13"
+                   Foreground="{DynamicResource InkMutedBrush}"
+                   Padding="8,24"
+                   IsVisible="{Binding HasNoPagedArtifacts}" />
+
+        <ListBox x:Name="ArtifactItemsList"
+                 Classes="VirtualizedFlatList InspectorTableList"
+                 ItemsSource="{Binding PagedArtifacts}"
+                 SelectedItem="{Binding SelectedArtifactRow, Mode=TwoWay}"
+                 IsVisible="{Binding HasPagedArtifacts}"
+                 ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                 ScrollViewer.VerticalScrollBarVisibility="Auto">
+          <ListBox.ItemsPanel>
+            <ItemsPanelTemplate>
+              <VirtualizingStackPanel CacheLength="1.0" />
+            </ItemsPanelTemplate>
+          </ListBox.ItemsPanel>
+          <ListBox.ItemTemplate>
+            <DataTemplate x:DataType="vm:InspectorArtifactRow">
+              <Border Classes="InspectorRow"
+                      Classes.Selected="{Binding IsSelected}"
+                      Height="38"
+                      Padding="10,0"
+                      MinWidth="{Binding #ArtifactTableHost.Bounds.Width}">
+                <StackPanel Orientation="Horizontal">
+                  <Border Width="{Binding #ArtifactsRoot.((vm:InspectorViewModel)DataContext).ArtifactColumns.Col0}"
+                          Padding="0,0,10,0"
+                          ClipToBounds="True">
+                    <Grid ColumnDefinitions="*,Auto" VerticalAlignment="Center">
+                      <TextBlock Grid.Column="0"
+                                 Text="{Binding FileName}"
+                                 FontSize="13"
+                                 FontWeight="Medium"
+                                 Foreground="{DynamicResource InkBrush}"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center" />
+                      <Border Grid.Column="1"
+                              Classes="ProvenanceBadge Info"
+                              Margin="6,0,0,0"
+                              VerticalAlignment="Center"
+                              IsVisible="{Binding IsMemoryCapture}">
+                        <TextBlock Text="{Binding InspectorArtifactMemoryCaptureBadge, Source={x:Static loc:Loc.Instance}}"
+                                   FontSize="10.5"
+                                   FontWeight="Medium" />
+                      </Border>
+                    </Grid>
+                  </Border>
+                  <Border Width="{Binding #ArtifactsRoot.((vm:InspectorViewModel)DataContext).ArtifactColumns.Col1}"
+                          Padding="0,0,10,0"
+                          ClipToBounds="True">
+                    <TextBlock Text="{Binding Path}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="12"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                  </Border>
+                  <Border Width="{Binding #ArtifactsRoot.((vm:InspectorViewModel)DataContext).ArtifactColumns.Col2}"
+                          Padding="0,0,10,0"
+                          ClipToBounds="True">
+                    <TextBlock Text="{Binding ProcessDisplay}"
+                               FontSize="12.5"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                  </Border>
+                  <Border Width="{Binding #ArtifactsRoot.((vm:InspectorViewModel)DataContext).ArtifactColumns.Col3}"
+                          Padding="0,0,10,0"
+                          ClipToBounds="True">
+                    <TextBlock Classes="MonoMeta"
+                               Text="{Binding SizeText}"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                  </Border>
+                  <Border Width="{Binding #ArtifactsRoot.((vm:InspectorViewModel)DataContext).ArtifactColumns.Col4}"
+                          Padding="0,0,10,0"
+                          ClipToBounds="True">
+                    <TextBlock Classes="MonoMeta"
+                               Text="{Binding LastWriteText}"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                  </Border>
+                  <Border Width="{Binding #ArtifactsRoot.((vm:InspectorViewModel)DataContext).ArtifactColumns.Col5}"
+                          Padding="0,0,4,0"
+                          ClipToBounds="True">
+                    <Button Classes="BtnSecondary Compact"
+                            Height="26"
+                            Padding="10,0"
+                            HorizontalAlignment="Left"
+                            VerticalAlignment="Center"
+                            Command="{Binding #ArtifactsRoot.((vm:InspectorViewModel)DataContext).ExtractSingleArtifactRowCommand}"
+                            CommandParameter="{Binding}"
+                            ToolTip.Tip="{Binding #ArtifactsRoot.((vm:InspectorViewModel)DataContext).ExtractSingleArtifactTooltip}"
+                            ToolTip.ShowOnDisabled="True"
+                            Content="{Binding InspectorArtifactExtractButton, Source={x:Static loc:Loc.Instance}}" />
+                  </Border>
+                </StackPanel>
+              </Border>
+            </DataTemplate>
+          </ListBox.ItemTemplate>
+        </ListBox>
+      </Panel>
+    </Grid>
+  </Grid>
+</UserControl>

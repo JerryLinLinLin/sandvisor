@@ -65,8 +65,18 @@ public sealed partial class KernelTelemetryCollector
     private const int WatchdogRingCapacityBytes = 256 * 1024;
 
     private const ulong KeywordKernelProcess = 0x10ul | 0x20ul; // Process + Thread
+    private const ulong KeywordKernelFileIo = 0x20ul;
     private const ulong KeywordKernelFileCreate = 0x80ul;
-    private const ulong KeywordKernelFile = 0x10ul | KeywordKernelFileCreate | 0x200ul | 0x400ul | 0x800ul | 0x1000ul;
+    private const ulong KeywordKernelFileRead = 0x100ul;
+    private const ulong KeywordKernelFile =
+        0x10ul
+        | KeywordKernelFileIo
+        | KeywordKernelFileCreate
+        | KeywordKernelFileRead
+        | 0x200ul
+        | 0x400ul
+        | 0x800ul
+        | 0x1000ul;
     private const ulong KeywordKernelRegistry = 0x1ul | 0x100ul | 0x200ul | 0x1000ul | 0x2000ul | 0x4000ul;
     private const ulong KeywordKernelNetwork = 0x10ul | 0x20ul;
     private const ulong KeywordDnsClientAll = 0ul;
@@ -107,7 +117,8 @@ public sealed partial class KernelTelemetryCollector
     private static readonly Guid s_dotNetRuntimeProviderId = new("E13C0D23-CCBC-4E12-931B-D9CC2EEE27E4");
 
     private static ReadOnlySpan<ushort> KernelProcessEventIds => [1, 2, 3];
-    private static ReadOnlySpan<ushort> KernelFileEventIds => [10, 11, 12, 16, 26, 27, 30];
+    private static ReadOnlySpan<ushort> KernelFileEventIds => [10, 11, 12, 14, 15, 16, 26, 27, 30];
+    private static ReadOnlySpan<ushort> KernelFileShedEventIds => [10, 11, 14, 16, 26, 27, 30];
     private static ReadOnlySpan<ushort> KernelRegistryEventIds => [1, 2, 3, 5, 6, 13];
     private static ReadOnlySpan<ushort> KernelNetworkEventIds => [12, 28, 42, 58];
     private static ReadOnlySpan<ushort> DnsClientEventIds => [3008, 3020];
@@ -474,18 +485,25 @@ public sealed partial class KernelTelemetryCollector
         return true;
     }
 
-    private void EnableBulkSessionProviders(ulong sessionHandle)
+    private void EnableBulkFileProvider(ulong sessionHandle, bool shedding)
     {
-        ulong fileKeywords = Volatile.Read(ref _bulkSheddingActive) != 0
-            ? (KeywordKernelFile & ~KeywordKernelFileCreate)
+        ulong fileKeywords = shedding
+            ? (KeywordKernelFile & ~(KeywordKernelFileCreate | KeywordKernelFileRead))
             : KeywordKernelFile;
+        ReadOnlySpan<ushort> eventIds = shedding ? KernelFileShedEventIds : KernelFileEventIds;
         EnableProviderWithEventFilterBestEffort(
             sessionHandle,
             s_kernelFileProviderId,
             fileKeywords,
-            KernelFileEventIds,
+            eventIds,
             optionalProvider: false,
+            level: TraceLevelInformation,
             enableProperty: EventEnablePropertyProcessStartKey);
+    }
+
+    private void EnableBulkSessionProviders(ulong sessionHandle)
+    {
+        EnableBulkFileProvider(sessionHandle, Volatile.Read(ref _bulkSheddingActive) != 0);
         EnableProviderWithEventFilterBestEffort(
             sessionHandle,
             s_kernelRegistryProviderId,
@@ -778,7 +796,10 @@ public sealed partial class KernelTelemetryCollector
         _fileObjects.Clear();
         _fileKeys.Clear();
         _registryKeyObjects.Clear();
-        _recentFileWriteTicks.Clear();
+        lock (_stateLock)
+        {
+            _recentFileWriteTicks.Clear();
+        }
     }
 
     private unsafe void RunProcessTraceLoop(
@@ -1321,7 +1342,7 @@ public sealed partial class KernelTelemetryCollector
         }
         else if (providerId == s_kernelNetworkProviderId)
         {
-            HandleKernelNetworkEvent(eventId, headerPid, payload, rawTimestamp);
+            HandleKernelNetworkEvent(eventId, headerPid, header.ProcessStartKey, payload, rawTimestamp);
         }
         else if (providerId == s_dnsClientProviderId)
         {
@@ -1521,7 +1542,7 @@ public sealed partial class KernelTelemetryCollector
         }
     }
 
-    private void HandleKernelFileEvent(
+    internal void HandleKernelFileEvent(
         ushort eventId,
         byte version,
         int headerPid,
@@ -1535,8 +1556,13 @@ public sealed partial class KernelTelemetryCollector
         switch (eventId)
         {
             case 10: // NameCreate: FileKey (ptr) + FileName (UnicodeString)
-                if (reader.TryReadPointer(pointerSize, out ulong nameCreateKey)
-                    && reader.TryReadUnicodeString(out string createdKeyName)
+                if (!reader.TryReadPointer(pointerSize, out ulong nameCreateKey))
+                {
+                    return;
+                }
+
+                _fileKeys.Remove(nameCreateKey);
+                if (reader.TryReadUnicodeString(out string createdKeyName)
                     && !string.IsNullOrWhiteSpace(createdKeyName)
                     && !ShouldFilterRawDevicePrefix(createdKeyName))
                 {
@@ -1579,6 +1605,7 @@ public sealed partial class KernelTelemetryCollector
                     }
                 }
 
+                _fileObjects.Remove(fileObject);
                 if (!reader.TryReadUInt32(out uint createOptions)
                     || !reader.TrySkip(8) // CreateAttributes + ShareAccess
                     || !reader.TryReadUnicodeString(out string rawFileName)
@@ -1642,15 +1669,30 @@ public sealed partial class KernelTelemetryCollector
                     return;
                 }
 
-                long throttleTicks = rawTimestamp > 0 ? rawTimestamp : DateTimeOffset.UtcNow.UtcTicks;
-                if (ShouldEmitFileAction(headerPid, action, normalizedPath, throttleTicks))
+                RecordFileEvent(
+                    action,
+                    normalizedPath,
+                    headerPid,
+                    sizeBytes: 0,
+                    ConvertFileTimeTimestamp(rawTimestamp),
+                    coalesce: true,
+                    headerStartKey: processStartKey);
+
+                break;
+            }
+
+            case 14: // Close (FILE_OBJECT address can be recycled immediately after close; FileKey may remain shared).
+            {
+                if (reader.TrySkip(version == 0 ? 2 * pointerSize : pointerSize)
+                    && reader.TryReadPointer(pointerSize, out ulong closedObject))
                 {
-                    RecordFileEvent(action, normalizedPath, headerPid, sizeBytes: 0, ConvertFileTimeTimestamp(rawTimestamp));
+                    _fileObjects.Remove(closedObject);
                 }
 
                 break;
             }
 
+            case 15: // Read
             case 16: // Write
             {
                 if (headerPid <= 0 || IsExcludedProcessId(headerPid) || !_trackedPidSet.ContainsKey(headerPid))
@@ -1670,8 +1712,8 @@ public sealed partial class KernelTelemetryCollector
                     return;
                 }
 
-                if (!reader.TryReadPointer(pointerSize, out ulong writeFileObject)
-                    || !reader.TryReadPointer(pointerSize, out ulong writeFileKey))
+                if (!reader.TryReadPointer(pointerSize, out ulong ioFileObject)
+                    || !reader.TryReadPointer(pointerSize, out ulong ioFileKey))
                 {
                     return;
                 }
@@ -1681,13 +1723,13 @@ public sealed partial class KernelTelemetryCollector
                     return;
                 }
 
-                if (!reader.TryReadUInt32(out uint ioSize))
+                if (!reader.TryReadUInt32(out uint ioSize) || ioSize == 0u)
                 {
                     return;
                 }
 
-                bool fromObjectCache = _fileObjects.TryGetValue(writeFileObject, out string? resolvedPath);
-                bool fromKeyCache = !fromObjectCache && _fileKeys.TryGetValue(writeFileKey, out resolvedPath);
+                bool fromObjectCache = _fileObjects.TryGetValue(ioFileObject, out string? resolvedPath);
+                bool fromKeyCache = !fromObjectCache && _fileKeys.TryGetValue(ioFileKey, out resolvedPath);
                 if ((!fromObjectCache && !fromKeyCache) || string.IsNullOrWhiteSpace(resolvedPath))
                 {
                     return;
@@ -1699,11 +1741,11 @@ public sealed partial class KernelTelemetryCollector
                     resolvedPath = NormalizeDevicePath(resolvedPath);
                     if (fromObjectCache)
                     {
-                        _fileObjects.Set(writeFileObject, resolvedPath);
+                        _fileObjects.Set(ioFileObject, resolvedPath);
                     }
                     else
                     {
-                        _fileKeys.Set(writeFileKey, resolvedPath);
+                        _fileKeys.Set(ioFileKey, resolvedPath);
                     }
                 }
 
@@ -1712,11 +1754,15 @@ public sealed partial class KernelTelemetryCollector
                     return;
                 }
 
-                long throttleTicks = rawTimestamp > 0 ? rawTimestamp : DateTimeOffset.UtcNow.UtcTicks;
-                if (ShouldEmitFileAction(headerPid, "Modified", resolvedPath, throttleTicks))
-                {
-                    RecordFileEvent("Modified", resolvedPath, headerPid, ioSize, ConvertFileTimeTimestamp(rawTimestamp));
-                }
+                string action = eventId == 15 ? FileReadAction : "Modified";
+                RecordFileEvent(
+                    action,
+                    resolvedPath,
+                    headerPid,
+                    ioSize,
+                    ConvertFileTimeTimestamp(rawTimestamp),
+                    coalesce: true,
+                    headerStartKey: processStartKey);
 
                 break;
             }
@@ -1724,11 +1770,6 @@ public sealed partial class KernelTelemetryCollector
             case 26: // DeletePath
             case 27: // RenamePath
             {
-                if (headerPid <= 0 || IsExcludedProcessId(headerPid) || !_trackedPidSet.ContainsKey(headerPid))
-                {
-                    return;
-                }
-
                 // v0: Irp(ptr), ThreadId(ptr), FileObject(ptr), FileKey(ptr), ExtraInformation(ptr), InfoClass(4), FilePath
                 // v1: Irp(ptr), FileObject(ptr), FileKey(ptr), ExtraInformation(ptr), IssuingThreadId(4), InfoClass(4), FilePath
                 if (!reader.TrySkip(pointerSize))
@@ -1754,38 +1795,64 @@ public sealed partial class KernelTelemetryCollector
                     return;
                 }
 
-                _ = reader.TryReadUnicodeString(out string rawPath);
-                string resolvedPath;
-                if (!string.IsNullOrWhiteSpace(rawPath))
-                {
-                    if (ShouldFilterRawDevicePrefix(rawPath))
-                    {
-                        return;
-                    }
+                // Retire stale cached paths even when the rename/delete was issued by an untracked actor.
+                string? previous = _fileObjects.TryGetValue(fileObject, out string? byObject)
+                    ? byObject
+                    : (_fileKeys.TryGetValue(fileKey, out string? byKey) ? byKey : null);
+                _fileObjects.Remove(fileObject);
+                _fileKeys.Remove(fileKey);
 
-                    resolvedPath = NormalizeDevicePath(rawPath);
+                if (headerPid <= 0 || IsExcludedProcessId(headerPid) || !_trackedPidSet.ContainsKey(headerPid))
+                {
+                    return;
                 }
-                else
+
+                _ = reader.TryReadUnicodeString(out string rawPath);
+                bool isRename = eventId == 27;
+                if (string.IsNullOrWhiteSpace(rawPath))
                 {
-                    resolvedPath = _fileObjects.TryGetValue(fileObject, out string? byObj)
-                        ? byObj
-                        : (_fileKeys.TryGetValue(fileKey, out string? byKey) ? byKey : string.Empty);
-                    if (string.IsNullOrWhiteSpace(resolvedPath))
+                    if (isRename || string.IsNullOrWhiteSpace(previous))
                     {
+                        // A cached source path alone cannot establish a rename destination.
                         return;
                     }
 
-                    if (resolvedPath.StartsWith(@"\Device\", StringComparison.OrdinalIgnoreCase)
-                        || resolvedPath.StartsWith(@"\??\", StringComparison.Ordinal))
+                    rawPath = previous;
+                }
+
+                if (ShouldFilterRawDevicePrefix(rawPath))
+                {
+                    return;
+                }
+
+                string resolvedPath = NormalizeDevicePath(rawPath);
+                string? oldPath = null;
+                if (isRename)
+                {
+                    CacheFilePath(_fileObjects, fileObject, resolvedPath);
+                    CacheFilePath(_fileKeys, fileKey, resolvedPath);
+                    if (!string.IsNullOrWhiteSpace(previous))
                     {
-                        resolvedPath = NormalizeDevicePath(resolvedPath);
+                        string prior = NormalizeDevicePath(previous);
+                        if (!ShouldFilterNoisyFilePath(prior)
+                            && !string.Equals(prior, resolvedPath, StringComparison.OrdinalIgnoreCase))
+                        {
+                            oldPath = prior;
+                        }
                     }
                 }
 
                 if (!string.IsNullOrWhiteSpace(resolvedPath) && !ShouldFilterNoisyFilePath(resolvedPath))
                 {
-                    string action = eventId == 26 ? "Deleted" : "Renamed";
-                    RecordFileEvent(action, resolvedPath, headerPid, sizeBytes: 0, ConvertFileTimeTimestamp(rawTimestamp));
+                    string action = isRename ? "Renamed" : "Deleted";
+                    RecordFileEvent(
+                        action,
+                        resolvedPath,
+                        headerPid,
+                        sizeBytes: 0,
+                        ConvertFileTimeTimestamp(rawTimestamp),
+                        oldPath: oldPath,
+                        headerStartKey: processStartKey);
                 }
 
                 break;
@@ -1793,7 +1860,7 @@ public sealed partial class KernelTelemetryCollector
         }
     }
 
-    private void HandleKernelRegistryEvent(
+    internal void HandleKernelRegistryEvent(
         ushort eventId,
         int headerPid,
         ulong processStartKey,
@@ -1850,7 +1917,8 @@ public sealed partial class KernelTelemetryCollector
                         valueName: null,
                         valueData: null,
                         headerPid,
-                        ConvertFileTimeTimestamp(rawTimestamp));
+                        ConvertFileTimeTimestamp(rawTimestamp),
+                        headerStartKey: processStartKey);
                 }
 
                 break;
@@ -1887,7 +1955,8 @@ public sealed partial class KernelTelemetryCollector
                         valueName: null,
                         valueData: null,
                         headerPid,
-                        ConvertFileTimeTimestamp(rawTimestamp));
+                        ConvertFileTimeTimestamp(rawTimestamp),
+                        headerStartKey: processStartKey);
                 }
 
                 break;
@@ -1929,7 +1998,8 @@ public sealed partial class KernelTelemetryCollector
                         valueName,
                         valueData,
                         headerPid,
-                        ConvertFileTimeTimestamp(rawTimestamp));
+                        ConvertFileTimeTimestamp(rawTimestamp),
+                        headerStartKey: processStartKey);
                 }
 
                 break;
@@ -1961,7 +2031,8 @@ public sealed partial class KernelTelemetryCollector
                         valueName,
                         valueData: null,
                         headerPid,
-                        ConvertFileTimeTimestamp(rawTimestamp));
+                        ConvertFileTimeTimestamp(rawTimestamp),
+                        headerStartKey: processStartKey);
                 }
 
                 break;
@@ -1977,9 +2048,10 @@ public sealed partial class KernelTelemetryCollector
         }
     }
 
-    private void HandleKernelNetworkEvent(
+    internal void HandleKernelNetworkEvent(
         ushort eventId,
         int headerPid,
+        ulong headerStartKey,
         ReadOnlySpan<byte> payload,
         long rawTimestamp)
     {
@@ -2046,7 +2118,8 @@ public sealed partial class KernelTelemetryCollector
             destPort,
             effectivePid,
             sizeBytes,
-            ConvertFileTimeTimestamp(rawTimestamp));
+            ConvertFileTimeTimestamp(rawTimestamp),
+            headerStartKey: effectivePid == headerPid ? headerStartKey : 0ul);
     }
 
     private void HandleDnsClientEvent(ushort eventId, ReadOnlySpan<byte> payload)

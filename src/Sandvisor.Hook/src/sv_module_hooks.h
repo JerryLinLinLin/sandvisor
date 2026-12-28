@@ -247,6 +247,15 @@ void SvHooksScriptComGetSpecs(_In_ SvModuleId mod_id,
 // Unhook, ETW, AMSI & HWBP integrity verifiers implemented in sv_hooks_evasion_unhook.c.
 void SvVerifyHookIntegrity(_In_ const SvCallerInfo* caller, _In_ bool force);
 
+// Time-paced / cooldown-deduped integrity sweep triggers implemented in sv_module_hooks.c.
+void SvHookTriggerIntegrityCheck(_In_ const SvCallerInfo* caller);
+
+void SvHookTriggerIntegrityCheckSysRelock(_In_ const SvCallerInfo* caller);
+
+bool SvHookIsExitIntegrityChecked(void);
+
+void SvHookTriggerIntegrityCheckBeforeExit(_In_ const SvCallerInfo* caller);
+
 void SvCheckContextHwbpTamper(_In_opt_ const CONTEXT* context, _In_ bool is_self_proc,
                               _In_ const void* ret_addr);
 

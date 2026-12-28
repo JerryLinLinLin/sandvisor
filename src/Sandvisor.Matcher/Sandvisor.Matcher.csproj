@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Rules\Sandvisor.Community.json" LogicalName="Sandvisor.Matcher.Rules.Sandvisor.Community.json" />
+    <EmbeddedResource Include="Rules\Sandvisor.System.json" LogicalName="Sandvisor.Matcher.Rules.Sandvisor.System.json" />
+    <EmbeddedResource Include="Rules\Sandvisor.Monitoring.json" LogicalName="Sandvisor.Matcher.Rules.Sandvisor.Monitoring.json" />
+    <EmbeddedResource Include="Rules\Sandvisor.Hooks.json" LogicalName="Sandvisor.Matcher.Rules.Sandvisor.Hooks.json" />
+    <EmbeddedResource Include="Rules\Sandvisor.Specific.json" LogicalName="Sandvisor.Matcher.Rules.Sandvisor.Specific.json" />
+  </ItemGroup>
+</Project>

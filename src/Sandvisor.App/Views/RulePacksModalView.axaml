@@ -1,0 +1,273 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Class="Sandvisor.App.Views.RulePacksModalView"
+             x:DataType="vm:RulePacksModalViewModel"
+             HorizontalAlignment="Stretch"
+             VerticalAlignment="Center">
+
+  <Border x:Name="RulePacksModalCard"
+          Classes="ModalCard"
+          Focusable="True"
+          HorizontalAlignment="Stretch"
+          MaxWidth="560"
+          MaxHeight="560"
+          CornerRadius="12"
+          Background="{DynamicResource MainBgBrush}"
+          BorderBrush="{DynamicResource PopBorderBrush}"
+          BorderThickness="1"
+          BoxShadow="0 16 40 -8 #380F172A"
+          ClipToBounds="True">
+    <Grid RowDefinitions="54,*,56">
+
+      <!-- HEADER (54px) -->
+      <Border Grid.Row="0"
+              Height="54"
+              Padding="18,0,12,0"
+              CornerRadius="11,11,0,0"
+              Background="{DynamicResource MainBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,0,0,1">
+        <Grid ColumnDefinitions="Auto,Auto,*,Auto" VerticalAlignment="Center">
+          <Button x:Name="RulePacksBackButton"
+                  Grid.Column="0"
+                  Classes="IconBtn"
+                  IsVisible="{Binding IsInspectingRulePack}"
+                  Command="{Binding CloseRulePackInspectorCommand}"
+                  ToolTip.Tip="{Binding RulePacksBackToListTooltip, Source={x:Static loc:Loc.Instance}}"
+                  Margin="0,0,6,0">
+            <controls:SvgIcon Kind="ChevronLeft" IconSize="16" />
+          </Button>
+          <controls:SvgIcon Grid.Column="1"
+                            Kind="Shield"
+                            IconSize="16"
+                            Foreground="{DynamicResource AccentTextBrush}"
+                            Margin="0,0,9,0"
+                            VerticalAlignment="Center" />
+          <TextBlock x:Name="RulePacksModalTitleText"
+                     Grid.Column="2"
+                     Text="{Binding ModalHeaderTitle}"
+                     FontSize="14.5"
+                     FontWeight="SemiBold"
+                     TextTrimming="CharacterEllipsis"
+                     VerticalAlignment="Center" />
+          <Button x:Name="RulePacksCloseButton"
+                  Grid.Column="3"
+                  Classes="IconBtn"
+                  IsEnabled="{Binding CanInteract}"
+                  Command="{Binding CloseCommand}"
+                  ToolTip.Tip="{Binding CommonClose, Source={x:Static loc:Loc.Instance}}">
+            <controls:SvgIcon Kind="Close" IconSize="15" />
+          </Button>
+        </Grid>
+      </Border>
+
+      <!-- BODY: ALIGNED 3-COLUMN RULE PACK TABLE (TemplatesView Standard) -->
+      <Grid Grid.Row="1" RowDefinitions="Auto,*" IsVisible="{Binding IsShowingRulePackList}">
+        <Border Grid.Row="0"
+                Padding="18,8"
+                Background="{DynamicResource SubtleBgBrush}"
+                BorderBrush="{DynamicResource LineBrush}"
+                BorderThickness="0,0,0,1">
+          <Grid ColumnDefinitions="*,96,116">
+            <TextBlock Grid.Column="0"
+                       Text="{Binding RulePacksColPack, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12"
+                       FontWeight="Medium"
+                       Foreground="{DynamicResource InkSecondaryBrush}" />
+            <TextBlock Grid.Column="1"
+                       Text="{Binding RulePacksColRules, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12"
+                       FontWeight="Medium"
+                       Foreground="{DynamicResource InkSecondaryBrush}" />
+            <TextBlock Grid.Column="2"
+                       Text="{Binding RulePacksColActions, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12"
+                       FontWeight="Medium"
+                       Foreground="{DynamicResource InkSecondaryBrush}"
+                       HorizontalAlignment="Right" />
+          </Grid>
+        </Border>
+
+        <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+          <Panel>
+            <!-- Loading Spinner -->
+            <StackPanel Orientation="Horizontal"
+                        Spacing="8"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Center"
+                        Margin="0,32"
+                        IsVisible="{Binding IsLoading}">
+              <Panel Width="14" Height="14" VerticalAlignment="Center">
+                <Ellipse Width="14"
+                         Height="14"
+                         Stroke="{DynamicResource LineStrongBrush}"
+                         StrokeThickness="1.7" />
+                <Arc Classes="OnboardingSpinner"
+                     Width="14"
+                     Height="14"
+                     StartAngle="0"
+                     SweepAngle="105"
+                     Stroke="{DynamicResource AccentTextBrush}"
+                     StrokeThickness="1.7"
+                     StrokeLineCap="Round" />
+              </Panel>
+              <TextBlock Text="{Binding RulePacksLoading, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12.5"
+                         Foreground="{DynamicResource InkMutedBrush}"
+                         VerticalAlignment="Center" />
+            </StackPanel>
+
+            <!-- Empty State -->
+            <TextBlock IsVisible="{Binding ShowEmptyState}"
+                       Text="{Binding RulePacksEmptyState, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12.5"
+                       Foreground="{DynamicResource InkMutedBrush}"
+                       HorizontalAlignment="Center"
+                       Margin="0,32" />
+
+            <!-- Aligned 3-Column Rows -->
+            <ItemsControl x:Name="RulePacksListControl"
+                          ItemsSource="{Binding RulePacks}"
+                          IsVisible="{Binding !IsLoading}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:RulePackRowViewModel">
+                  <Border Padding="18,11"
+                          BorderBrush="{DynamicResource LineBrush}"
+                          BorderThickness="0,0,0,1"
+                          Background="Transparent">
+                    <Grid ColumnDefinitions="*,96,116" VerticalAlignment="Center">
+                      <!-- Col 1: Status dot + Lucide outline icon + plain Name + InfoTip -->
+                      <Grid Grid.Column="0" ColumnDefinitions="Auto,Auto,*,Auto" ColumnSpacing="8" HorizontalAlignment="Left" Margin="0,0,10,0" VerticalAlignment="Center">
+                        <Ellipse Grid.Column="0"
+                                 Classes="StatusDot"
+                                 Classes.On="{Binding IsEnabled}"
+                                 Classes.Off="{Binding IsDisabled}"
+                                 VerticalAlignment="Center" />
+                        <controls:SvgIcon Grid.Column="1"
+                                          Kind="{Binding Icon}"
+                                          IconSize="15"
+                                          Foreground="{DynamicResource InkSecondaryBrush}"
+                                          VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="2"
+                                   Text="{Binding DisplayName}"
+                                   FontSize="13"
+                                   FontWeight="Medium"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+                        <controls:InfoTip Grid.Column="3"
+                                          Tip="{Binding InfoTooltip}"
+                                          VerticalAlignment="Center" />
+                      </Grid>
+
+                      <!-- Col 2: [Layers] active/total -->
+                      <Border Grid.Column="1"
+                              Background="Transparent"
+                              ToolTip.Tip="{Binding CountTooltip}"
+                              VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                          <controls:SvgIcon Kind="Layers"
+                                            IconSize="13"
+                                            Foreground="{DynamicResource InkMutedBrush}"
+                                            VerticalAlignment="Center" />
+                          <TextBlock Text="{Binding RuleCountText}"
+                                     FontFamily="{StaticResource MonoFontFamily}"
+                                     FontSize="12"
+                                     Foreground="{DynamicResource InkSecondaryBrush}"
+                                     VerticalAlignment="Center" />
+                        </StackPanel>
+                      </Border>
+
+                      <!-- Col 3: Fixed-slot Actions (FlatToggle + [Code] JSON Inspector + optional Custom [Trash]) -->
+                      <Grid Grid.Column="2" ColumnDefinitions="*,28,28" ColumnSpacing="6" VerticalAlignment="Center">
+                        <ToggleButton Grid.Column="0"
+                                      Classes="FlatToggle"
+                                      IsEnabled="{Binding $parent[UserControl].((vm:RulePacksModalViewModel)DataContext).CanInteract}"
+                                      IsChecked="{Binding IsEnabled}"
+                                      HorizontalAlignment="Right"
+                                      VerticalAlignment="Center" />
+                        <Button Grid.Column="1"
+                                Classes="IconBtn"
+                                Width="28"
+                                Height="28"
+                                Command="{Binding $parent[UserControl].((vm:RulePacksModalViewModel)DataContext).InspectRulePackCommand}"
+                                CommandParameter="{Binding}"
+                                ToolTip.Tip="{Binding RulePacksInspectJsonTooltip, Source={x:Static loc:Loc.Instance}}">
+                          <controls:SvgIcon Kind="Code" IconSize="14" />
+                        </Button>
+                        <Button Grid.Column="2"
+                                Classes="IconBtn Danger"
+                                Width="28"
+                                Height="28"
+                                IsVisible="{Binding IsCustom}"
+                                IsEnabled="{Binding $parent[UserControl].((vm:RulePacksModalViewModel)DataContext).CanInteract}"
+                                Command="{Binding $parent[UserControl].((vm:RulePacksModalViewModel)DataContext).DeleteRulePackCommand}"
+                                CommandParameter="{Binding}"
+                                ToolTip.Tip="{Binding RulePacksDeleteCustomTooltip, Source={x:Static loc:Loc.Instance}}">
+                          <controls:SvgIcon Kind="Trash" IconSize="14" />
+                        </Button>
+                      </Grid>
+                    </Grid>
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </Panel>
+        </ScrollViewer>
+      </Grid>
+
+      <!-- BODY: INLINE READ-ONLY RULE JSON INSPECTOR -->
+      <Grid Grid.Row="1" IsVisible="{Binding IsInspectingRulePack}" Margin="16">
+        <TextBox x:Name="RulePackJsonInspectorTextBox"
+                 FontFamily="{StaticResource MonoFontFamily}"
+                 FontSize="12"
+                 AcceptsReturn="True"
+                 IsReadOnly="True"
+                 TextWrapping="NoWrap"
+                 ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                 ScrollViewer.VerticalScrollBarVisibility="Auto"
+                 Background="{DynamicResource SubtleBgBrush}"
+                 BorderBrush="{DynamicResource LineBrush}"
+                 BorderThickness="1"
+                 CornerRadius="8"
+                 Padding="12"
+                 Text="{Binding InspectingPreviewJson, Mode=OneWay}" />
+      </Grid>
+
+      <!-- FOOTER (56px) -->
+      <Border Grid.Row="2"
+              Height="56"
+              Padding="18,0"
+              CornerRadius="0,0,11,11"
+              Background="{DynamicResource SubtleBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,1,0,0">
+        <Grid ColumnDefinitions="Auto,*,Auto" VerticalAlignment="Center">
+          <Button x:Name="RulePacksImportJsonButton"
+                  Grid.Column="0"
+                  Classes="BtnSecondary Compact"
+                  IsVisible="{Binding IsShowingRulePackList}"
+                  IsEnabled="{Binding CanImportCustomPack}"
+                  ToolTip.Tip="{Binding ImportButtonTooltip}"
+                  ToolTip.ShowOnDisabled="True"
+                  Click="OnImportCustomRulePackClick">
+            <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <controls:SvgIcon Kind="Upload" IconSize="14" VerticalAlignment="Center" />
+              <TextBlock Text="{Binding RulePacksImportJsonButton, Source={x:Static loc:Loc.Instance}}" VerticalAlignment="Center" />
+            </StackPanel>
+          </Button>
+          <Button x:Name="RulePacksDoneButton"
+                  Grid.Column="2"
+                  Classes="BtnPrimary"
+                  Height="30"
+                  Padding="16,0"
+                  IsEnabled="{Binding CanInteract}"
+                  Command="{Binding CloseCommand}"
+                  Content="{Binding RulePacksDoneButton, Source={x:Static loc:Loc.Instance}}" />
+        </Grid>
+      </Border>
+    </Grid>
+  </Border>
+</UserControl>

@@ -8,12 +8,14 @@ using System.Text;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Logging;
+using Sandvisor.Core.Detection;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Storage;
+using Sandvisor.Service.Detection;
 using Sandvisor.Service.Diagnostics;
 
 namespace Sandvisor.Service.Orchestration;
@@ -144,9 +146,57 @@ internal sealed partial class SandboxTelemetryCoordinator
                 profile.CreatedAtUtc,
                 exclusionPrefixes,
                 copiedInBaselineFiles: copiedInBaseline,
+                includeRegistryDiff: true,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
-            MergeOfflineArtifacts(profile.Id, profile.Name, diff, ownerSid: profile.OwnerSid);
+            DateTimeOffset scannedAtUtc = DateTimeOffset.UtcNow;
+            FlushHostFeedSynchronously(profile.Id);
+
+            // Use a transient pipeline on stopped sandboxes so offline disk scans never leak _pipelines entries.
+            SandboxDetectionPipeline pipeline = CreateTransientPipeline(profile.Id, profile.Name, profile.OwnerSid);
+            AsyncDecisionDispatchPlan? finalDecisionPlan = null;
+
+            lock (GetIngestLock(profile.Id))
+            {
+                _ = TryExecuteWithDatabase(
+                    profile.Id,
+                    profile.Name,
+                    createIfMissing: true,
+                    preOpenGuard: null,
+                    db =>
+                    {
+                        db.MergeOfflineArtifacts(profile.Name, diff, scannedAtUtc, profile.OwnerSid);
+                        pipeline.EnsureHydrated(db);
+                        DetectionBatchOutput detectionOutput = pipeline.EvaluateOfflineDiff(
+                            diff,
+                            scannedAtUtc,
+                            isFinalEvaluation: true);
+                        pipeline.PersistBatchOutput(db, detectionOutput);
+                        _ = db.MarkReportsStaleAfterOfflineScan();
+                        if (detectionOutput.AsyncDecisionPlan is not null
+                            && pipeline.TryReserveDecisionDispatch(detectionOutput.AsyncDecisionPlan, out JuliusStateSnapshot? dispatchState))
+                        {
+                            db.SaveDetectionSessionState(dispatchState!);
+                            finalDecisionPlan = detectionOutput.AsyncDecisionPlan;
+                        }
+
+                        return true;
+                    },
+                    out _,
+                    ownerSid: profile.OwnerSid);
+            }
+
+            if (finalDecisionPlan is not null)
+            {
+                await ExecuteReservedFinalDecisionAndBackfillAsync(
+                    profile.Id,
+                    profile.Name,
+                    profile.OwnerSid,
+                    pipeline,
+                    finalDecisionPlan,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
             LogOfflineDiskScanCompleted(_logger, profile.Id, profile.ActiveVhdxPath, diff.Files.Count);
 
             bool isMonitoringEnabled = profile.EnableBehaviorMonitoring ?? stateDoc.Settings.EnableBehaviorMonitoring;

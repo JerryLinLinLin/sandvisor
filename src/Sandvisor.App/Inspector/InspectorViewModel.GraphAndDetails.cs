@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using Sandvisor.App.Controls;
 using Sandvisor.App.Localization;
+using Sandvisor.Core.Detection;
 using Sandvisor.Core.Models;
 using Sandvisor.UI.Controls;
 
@@ -468,6 +469,12 @@ public sealed partial class InspectorViewModel
             {
                 if (pair.Key > 0 && !string.IsNullOrWhiteSpace(pair.Value))
                 {
+                    if (_processImagePathsByPid.Count >= MaxProcessImagePathsCache
+                        && !_processImagePathsByPid.ContainsKey(pair.Key))
+                    {
+                        _processImagePathsByPid.Clear();
+                    }
+
                     _processImagePathsByPid[pair.Key] = pair.Value.Trim();
                 }
             }
@@ -480,6 +487,12 @@ public sealed partial class InspectorViewModel
                 TelemetryProcessRecord proc = processes[i];
                 if (proc.ProcessId > 0 && !string.IsNullOrWhiteSpace(proc.ImagePath))
                 {
+                    if (_processImagePathsByPid.Count >= MaxProcessImagePathsCache
+                        && !_processImagePathsByPid.ContainsKey(proc.ProcessId))
+                    {
+                        _processImagePathsByPid.Clear();
+                    }
+
                     _processImagePathsByPid[proc.ProcessId] = proc.ImagePath.Trim();
                 }
             }
@@ -834,6 +847,250 @@ public sealed partial class InspectorViewModel
         UpdateRowSelectionFlags();
     }
 
+    private void OpenSignalDetail(TelemetrySecuritySignal sig)
+    {
+        string key = $"sig:{sig.Sequence}";
+        _selectedDetailSourceRecord = sig;
+        InspectorSignalTaxonomy.SignalPresentation pres = InspectorSignalTaxonomy.ClassifySignal(sig);
+
+        List<InspectorDetailField> fields =
+        [
+            new(Loc.Instance.InspectorColTime, sig.TimestampUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture), IsMonospace: true),
+            new(Loc.Instance.InspectorColSignalSeverity, FormatSeverityLabel(sig.Severity)),
+            new(Loc.Instance.InspectorColSignalCode, sig.SignalCode, IsMonospace: true),
+            new(Loc.Instance.InspectorColSignalCategory, string.IsNullOrWhiteSpace(sig.Category) ? "—" : sig.Category),
+            new(Loc.Instance.InspectorColSignalTrust, sig.TrustLevel == TelemetryTrustLevel.HostVerified ? Loc.Instance.InspectorTrustHostVerified : Loc.Instance.InspectorTrustGuestReported),
+            new(Loc.Instance.InspectorColSourceProcess, FormatSourceProcess(sig.ProcessName, sig.ProcessId, sig.Source)),
+        ];
+
+        string? procPath = ResolveProcessImagePath(sig.ProcessId);
+        if (!string.IsNullOrWhiteSpace(procPath))
+        {
+            fields.Add(new(Loc.Instance.InspectorDetailProcessPathLabel, procPath, IsMonospace: true));
+        }
+
+        IReadOnlyList<string> attckIds = !string.IsNullOrWhiteSpace(pres.AttackId) ? [pres.AttackId] : [];
+        IReadOnlyList<string> evidence = !string.IsNullOrWhiteSpace(sig.Detail) ? [sig.Detail] : [];
+
+        SelectedGraphNodeId = null;
+        SelectedDetail = new InspectorDetailViewModel
+        {
+            Kind = BehaviorGraphNodeKind.Signal,
+            ItemKey = key,
+            HeaderTitle = Loc.Instance.InspectorDetailSignalTitle,
+            Title = !string.IsNullOrWhiteSpace(pres.Label) ? pres.Label : sig.SignalCode,
+            HeaderIcon = IconKind.Shield,
+            IconState = sig.Severity >= TelemetrySignalSeverity.High
+                ? StatusIconState.Error
+                : sig.Severity == TelemetrySignalSeverity.Medium
+                    ? StatusIconState.Warning
+                    : StatusIconState.Neutral,
+            Metadata = fields,
+            DetectionRuleId = sig.SignalCode,
+            DetectionAttckIds = attckIds,
+            DetectionEvidenceItems = evidence,
+            MonospaceLabel = !string.IsNullOrWhiteSpace(sig.Summary) ? Loc.Instance.InspectorColSignalSummary : null,
+            MonospaceText = sig.Summary,
+            CanViewProcessApiCalls = sig.ProcessId > 0,
+            CanLocateProcessInTree = sig.ProcessId > 0,
+            CanLocateProcessInGraph = sig.ProcessId > 0,
+            TargetProcessId = sig.ProcessId > 0 ? sig.ProcessId : null,
+            TargetProcessStartKey = sig.ProcessStartKey,
+            TargetProcessName = sig.ProcessName,
+        };
+
+        UpdateRowSelectionFlags();
+    }
+
+    private void OpenFindingDetail(DetectionFindingDto finding)
+    {
+        _selectedDetailSourceRecord = finding;
+        List<InspectorDetailField> fields =
+        [
+            new(Loc.Instance.InspectorColSignalSeverity, FormatSeverityLabel(finding.Severity)),
+            new(Loc.Instance.InspectorDetailRuleLayerLabel, FormatRuleLayerLabel(finding.Layer)),
+            new(Loc.Instance.InspectorColSignalTrust, finding.TrustLevel == TelemetryTrustLevel.HostVerified ? Loc.Instance.InspectorTrustHostVerified : Loc.Instance.InspectorTrustGuestReported),
+            new(Loc.Instance.InspectorColTime, finding.FirstUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture), IsMonospace: true),
+            new(Loc.Instance.InspectorColSourceProcess, FormatSourceProcess(finding.LeadActor, finding.LeadPid)),
+        ];
+
+        SelectedGraphNodeId = null;
+        SelectedDetail = new InspectorDetailViewModel
+        {
+            Kind = BehaviorGraphNodeKind.Finding,
+            ItemKey = $"finding:{finding.FindingId}",
+            HeaderTitle = Loc.Instance.InspectorDetailFindingTitle,
+            Title = finding.Title,
+            HeaderIcon = IconKind.Shield,
+            IconState = finding.Severity >= TelemetrySignalSeverity.High
+                ? StatusIconState.Error
+                : finding.Severity == TelemetrySignalSeverity.Medium
+                    ? StatusIconState.Warning
+                    : StatusIconState.Neutral,
+            Metadata = fields,
+            DetectionRuleId = finding.RuleId,
+            DetectionRuleLayer = FormatRuleLayerLabel(finding.Layer),
+            DetectionAttckIds = finding.AttckIds ?? [],
+            DetectionEvidenceItems = finding.EvidenceSummaries ?? [],
+            MonospaceLabel = !string.IsNullOrWhiteSpace(finding.Detail) ? Loc.Instance.InspectorDetailApiDetailLabel : null,
+            MonospaceText = finding.Detail,
+            CanViewProcessApiCalls = finding.LeadPid > 0,
+            CanLocateProcessInTree = finding.LeadPid > 0,
+            CanLocateProcessInGraph = finding.LeadPid > 0,
+            TargetProcessId = finding.LeadPid > 0 ? finding.LeadPid : null,
+            TargetProcessName = finding.LeadActor,
+        };
+
+        UpdateRowSelectionFlags();
+    }
+
+    private void OpenSliceDriverDetail(DetectionSliceDriverDto driver, DetectionFindingDto? matchedFinding)
+    {
+        if (matchedFinding is not null)
+        {
+            OpenFindingDetail(matchedFinding);
+            return;
+        }
+
+        _selectedDetailSourceRecord = driver;
+        List<InspectorDetailField> fields =
+        [
+            new(Loc.Instance.InspectorColSignalSeverity, FormatSeverityLabel(driver.Severity)),
+            new(Loc.Instance.InspectorDetailRuleLayerLabel, FormatRuleLayerLabel(driver.Layer)),
+            new(Loc.Instance.InspectorAnalysisSafetyScore, string.Create(CultureInfo.InvariantCulture, $"-{Math.Round(driver.WeightDelta):0}"), IsMonospace: true),
+        ];
+
+        SelectedGraphNodeId = null;
+        SelectedDetail = new InspectorDetailViewModel
+        {
+            Kind = BehaviorGraphNodeKind.Finding,
+            ItemKey = $"driver:{driver.RuleId}",
+            HeaderTitle = Loc.Instance.InspectorDetailFindingTitle,
+            Title = !string.IsNullOrWhiteSpace(driver.Title) ? driver.Title : driver.RuleId,
+            HeaderIcon = IconKind.Shield,
+            IconState = driver.Severity >= TelemetrySignalSeverity.High
+                ? StatusIconState.Error
+                : driver.Severity == TelemetrySignalSeverity.Medium
+                    ? StatusIconState.Warning
+                    : StatusIconState.Neutral,
+            Metadata = fields,
+            DetectionRuleId = driver.RuleId,
+            DetectionRuleLayer = FormatRuleLayerLabel(driver.Layer),
+        };
+
+        UpdateRowSelectionFlags();
+    }
+
+    private void OpenAttckHitDetailCore(DetectionAttckHitDto hit)
+    {
+        _selectedDetailSourceRecord = hit;
+        List<string> evidence = [];
+        if (hit.FindingIds is not null)
+        {
+            for (int i = 0; i < hit.FindingIds.Count; i++)
+            {
+                if (_analysisFindingsById.TryGetValue(hit.FindingIds[i], out DetectionFindingDto? f))
+                {
+                    evidence.Add(string.IsNullOrWhiteSpace(f.Detail) ? $"{f.Title} ({f.RuleId})" : $"{f.Title}: {f.Detail}");
+                }
+            }
+        }
+
+        List<InspectorDetailField> fields =
+        [
+            new(Loc.Instance.InspectorDetailAttckLabel, hit.TechniqueId, IsMonospace: true),
+            new(Loc.Instance.InspectorColSignalCategory, string.IsNullOrWhiteSpace(hit.Tactic) ? "—" : hit.Tactic),
+            new(Loc.Instance.InspectorColSignalSeverity, FormatSeverityLabel(hit.MaxSeverity)),
+            new(Loc.Instance.InspectorReportKpiFindings, hit.FindingCount.ToString(CultureInfo.InvariantCulture), IsMonospace: true),
+        ];
+
+        SelectedGraphNodeId = null;
+        SelectedDetail = new InspectorDetailViewModel
+        {
+            Kind = BehaviorGraphNodeKind.Finding,
+            ItemKey = $"attck:{hit.TechniqueId}",
+            HeaderTitle = Loc.Instance.InspectorAnalysisAttckTitle,
+            Title = string.IsNullOrWhiteSpace(hit.Tactic) ? hit.TechniqueId : $"{hit.TechniqueId} ({hit.Tactic})",
+            HeaderIcon = IconKind.Shield,
+            IconState = hit.MaxSeverity >= TelemetrySignalSeverity.High
+                ? StatusIconState.Error
+                : hit.MaxSeverity == TelemetrySignalSeverity.Medium
+                    ? StatusIconState.Warning
+                    : StatusIconState.Neutral,
+            Metadata = fields,
+            DetectionAttckIds = [hit.TechniqueId],
+            DetectionEvidenceItems = evidence,
+        };
+
+        UpdateRowSelectionFlags();
+    }
+
+    private void OpenTimelineEventDetail(TimelineEventDto ev)
+    {
+        string key = $"tl:{ev.Sequence}";
+        _selectedDetailSourceRecord = ev;
+        List<InspectorDetailField> fields =
+        [
+            new(Loc.Instance.InspectorColSeq, ev.Sequence.ToString(CultureInfo.InvariantCulture), IsMonospace: true),
+            new(Loc.Instance.InspectorColTime, ev.TimestampUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture), IsMonospace: true),
+            new(Loc.Instance.InspectorColSignalCategory, FormatTimelineCategoryLabel(ev.Category)),
+            new(Loc.Instance.InspectorColAction, ev.Action),
+            new(Loc.Instance.InspectorColSourceProcess, FormatSourceProcess(ev.ProcessName, ev.ProcessId, ev.Source)),
+        ];
+
+        string? procPath = ResolveProcessImagePath(ev.ProcessId);
+        if (!string.IsNullOrWhiteSpace(procPath))
+        {
+            fields.Add(new(Loc.Instance.InspectorDetailProcessPathLabel, procPath, IsMonospace: true));
+        }
+
+        var monoSb = new StringBuilder(ev.Target);
+        if (!string.IsNullOrWhiteSpace(ev.Detail))
+        {
+            monoSb.AppendLine();
+            monoSb.AppendLine();
+            monoSb.Append(ev.Detail);
+        }
+
+        SelectedGraphNodeId = null;
+        SelectedDetail = new InspectorDetailViewModel
+        {
+            Kind = BehaviorGraphNodeKind.TimelineEvent,
+            ItemKey = key,
+            HeaderTitle = Loc.Instance.InspectorDetailTimelineEventTitle,
+            Title = !string.IsNullOrWhiteSpace(ev.Action) ? $"{ev.Action}: {ev.Target}" : ev.Target,
+            HeaderIcon = IconKind.Clock,
+            IconState = ev.Severity >= TelemetrySignalSeverity.High
+                ? StatusIconState.Error
+                : ev.Severity == TelemetrySignalSeverity.Medium
+                    ? StatusIconState.Warning
+                    : StatusIconState.Neutral,
+            Metadata = fields,
+            MonospaceLabel = Loc.Instance.InspectorDetailApiDetailLabel,
+            MonospaceText = monoSb.ToString(),
+            CanViewProcessApiCalls = ev.ProcessId > 0,
+            CanLocateProcessInTree = ev.ProcessId > 0,
+            CanLocateProcessInGraph = ev.ProcessId > 0,
+            TargetProcessId = ev.ProcessId > 0 ? ev.ProcessId : null,
+            TargetProcessStartKey = ev.ProcessStartKey,
+            TargetProcessName = ev.ProcessName,
+        };
+
+        UpdateRowSelectionFlags();
+    }
+
+    public async Task LocateGraphNodeInEventsAsync(BehaviorGraphNode node)
+    {
+        SelectGraphNode(node);
+        await ViewSelectedDetailInTableAsync();
+    }
+
+    public async Task CopyGraphNodeDetailAsync(BehaviorGraphNode node)
+    {
+        SelectGraphNode(node);
+        await CopySelectedDetailAsync();
+    }
+
     private void RebuildSelectedDetailIfOpen()
     {
         if (SelectedDetail is null || _selectedDetailSourceRecord is null)
@@ -866,6 +1123,27 @@ public sealed partial class InspectorViewModel
 
             case TelemetryApiEvent api:
                 OpenApiDetail(api);
+                break;
+
+            case TelemetrySecuritySignal sig:
+                OpenSignalDetail(sig);
+                break;
+
+            case DetectionFindingDto finding:
+                OpenFindingDetail(finding);
+                break;
+
+            case DetectionSliceDriverDto driver:
+                _analysisFindingsByRuleId.TryGetValue(driver.RuleId, out DetectionFindingDto? matched);
+                OpenSliceDriverDetail(driver, matched);
+                break;
+
+            case DetectionAttckHitDto hit:
+                OpenAttckHitDetailCore(hit);
+                break;
+
+            case TimelineEventDto tlEv:
+                OpenTimelineEventDetail(tlEv);
                 break;
         }
     }
@@ -901,6 +1179,16 @@ public sealed partial class InspectorViewModel
         for (int i = 0; i < PagedApiEvents.Count; i++)
         {
             PagedApiEvents[i].IsSelected = string.Equals($"api:{PagedApiEvents[i].Sequence}", key, StringComparison.Ordinal);
+        }
+
+        for (int i = 0; i < PagedSignals.Count; i++)
+        {
+            PagedSignals[i].IsSelected = string.Equals($"sig:{PagedSignals[i].Sequence}", key, StringComparison.Ordinal);
+        }
+
+        for (int i = 0; i < TimelineEvents.Count; i++)
+        {
+            TimelineEvents[i].IsSelected = string.Equals($"tl:{TimelineEvents[i].Sequence}", key, StringComparison.Ordinal);
         }
     }
 

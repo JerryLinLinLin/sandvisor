@@ -1,0 +1,1719 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using Microsoft.Extensions.Logging;
+using Sandvisor.Core.Detection;
+using Sandvisor.Core.Interop;
+using Sandvisor.Core.Localization;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Protocols;
+using Sandvisor.Service.Detection;
+
+namespace Sandvisor.Service.Orchestration;
+
+internal sealed partial class SandboxTelemetryCoordinator
+{
+    private const int HostCoalesceDelayMs = 100;
+    private const int MaxCoalescedHostNetworkEvents = 2_048;
+    private const int MaxCoalescedHostSecuritySignals = 512;
+    private const int MaxProcessIconLookupPaths = 256;
+
+    private sealed class HostFeedCoalescer : IDisposable
+    {
+        public Lock SyncRoot { get; } = new();
+
+        public List<TelemetryNetworkEvent> PendingNetwork { get; } = [];
+
+        public List<TelemetrySecuritySignal> PendingSignals { get; } = [];
+
+        public string? LastSandboxName;
+
+        public string? LastOwnerSid;
+
+        public bool FlushScheduled;
+
+        public bool Disposed;
+
+        public Timer? Timer;
+
+        public bool HasPending
+        {
+            get
+            {
+                lock (SyncRoot)
+                {
+                    return PendingNetwork.Count > 0 || PendingSignals.Count > 0;
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            Timer? timer;
+            lock (SyncRoot)
+            {
+                if (Disposed)
+                {
+                    return;
+                }
+
+                Disposed = true;
+                FlushScheduled = false;
+                timer = Timer;
+                Timer = null;
+                PendingNetwork.Clear();
+                PendingSignals.Clear();
+            }
+
+            timer?.Dispose();
+        }
+    }
+
+    private sealed record StopDetectionFinalizationPlan(
+        SandboxDetectionPipeline? Pipeline,
+        AsyncDecisionDispatchPlan? FinalDecisionPlan,
+        string SandboxName,
+        string? OwnerSid,
+        bool GenerateFinalReport,
+        bool HasRemoteAnalysisModel);
+
+    private readonly RulePackManager _rulePackManager;
+    private readonly ModelVaultStore _modelVaultStore;
+    private readonly ModelProtocolClients _modelProtocolClients;
+    private readonly NeroReportEngine _neroReportEngine;
+    private readonly CancellationTokenSource _detectionCts = new();
+    private readonly ConcurrentDictionary<string, Lock> _ingestLocks =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, SandboxDetectionPipeline> _pipelines =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, HostFeedCoalescer> _hostCoalescers =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, byte> _stoppedReportGenerationInFlight =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    internal RulePackManager RulePackManager => _rulePackManager;
+
+    internal ModelVaultStore ModelVaultStore => _modelVaultStore;
+
+    internal Lock GetIngestLock(string sandboxId) =>
+        _ingestLocks.GetOrAdd(sandboxId.Trim(), static _ => new Lock());
+
+    internal SandboxDetectionPipeline GetOrCreatePipeline(
+        string sandboxId,
+        string? sandboxName = null,
+        string? ownerSid = null)
+    {
+        string trimmedId = sandboxId.Trim();
+        SandboxDetectionPipeline pipeline = _pipelines.GetOrAdd(
+            trimmedId,
+            id => new SandboxDetectionPipeline(
+                id,
+                sandboxName ?? id,
+                ownerSid,
+                _rulePackManager,
+                _modelVaultStore,
+                _modelProtocolClients,
+                _neroReportEngine,
+                _logger));
+
+        pipeline.UpdateMetadata(sandboxName, ownerSid);
+        return pipeline;
+    }
+
+    private SandboxDetectionPipeline CreateTransientPipeline(
+        string sandboxId,
+        string? sandboxName = null,
+        string? ownerSid = null)
+    {
+        string trimmedId = sandboxId.Trim();
+        return new SandboxDetectionPipeline(
+            trimmedId,
+            string.IsNullOrWhiteSpace(sandboxName) ? trimmedId : sandboxName.Trim(),
+            ownerSid,
+            _rulePackManager,
+            _modelVaultStore,
+            _modelProtocolClients,
+            _neroReportEngine,
+            _logger);
+    }
+
+    /// <summary>
+    /// Flushes any coalesced host telemetry and buffered detection pipeline state (dirty Asta start
+    /// markers, pending findings, and current active-time slice) before <c>.vmrs</c> hibernation save
+    /// without marking the session finalized or processes exited, then releases in-memory runtime timers.
+    /// </summary>
+    public void FlushDetectionStateForSaveState(string sandboxId)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId) || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        string trimmedId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return;
+        }
+
+        FlushHostFeedSynchronously(trimmedId);
+
+        lock (GetIngestLock(trimmedId))
+        {
+            if (_pipelines.TryGetValue(trimmedId, out SandboxDetectionPipeline? pipeline))
+            {
+                _ = TryExecuteWithDatabase(
+                    trimmedId,
+                    fallbackName: null,
+                    createIfMissing: false,
+                    preOpenGuard: null,
+                    db =>
+                    {
+                        pipeline.EnsureHydrated(db);
+                        DetectionBatchOutput flushOut = pipeline.EvaluateHostFeedBatch(null, null, forceFlush: true);
+                        pipeline.PersistBatchOutput(db, flushOut);
+                        return true;
+                    },
+                    out _);
+            }
+        }
+
+        ClearDetectionRuntimeState(trimmedId);
+    }
+
+    public void RecordForensicHold(string sandboxId, string? reason)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId) || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        string trimmedId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return;
+        }
+
+        string? sandboxName = null;
+        string? ownerSid = null;
+        if (_runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? running) && running is not null)
+        {
+            sandboxName = running.Name;
+            ownerSid = running.OwnerSid;
+        }
+
+        lock (GetIngestLock(trimmedId))
+        {
+            _ = TryExecuteWithDatabase(
+                trimmedId,
+                fallbackName: sandboxName,
+                createIfMissing: true,
+                preOpenGuard: null,
+                db =>
+                {
+                    db.SetForensicHold(true, reason);
+                    return true;
+                },
+                out _,
+                ownerSid: ownerSid);
+        }
+    }
+
+    /// <summary>
+    /// Strictly invoked AFTER <c>RunPostExitForensicOfflineAuditBestEffortAsync</c> completes on a
+    /// forensic-held sandbox: merges offline artifacts, feeds <c>disk.file</c> (with Shannon entropy)
+    /// and <c>disk.registry</c> into <c>Asta</c>/<c>Julius</c>, locks <c>final_safety_score</c>, and
+    /// persists the <see cref="DetectionReportKind.ForensicHoldFinal"/> report before teardown closes/copies the DB.
+    /// </summary>
+    public async Task CompleteForensicOfflineAuditAsync(
+        string sandboxId,
+        string sandboxName,
+        string? ownerSid,
+        OfflineDiffResult diff,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId) || diff is null || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        string trimmedId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return;
+        }
+
+        FlushHostFeedSynchronously(trimmedId);
+
+        SandboxDetectionPipeline pipeline = GetOrCreatePipeline(trimmedId, sandboxName, ownerSid);
+        DateTimeOffset scannedAtUtc = DateTimeOffset.UtcNow;
+        AsyncDecisionDispatchPlan? finalDecisionPlan = null;
+
+        lock (GetIngestLock(trimmedId))
+        {
+            _ = TryExecuteWithDatabase(
+                trimmedId,
+                fallbackName: sandboxName,
+                createIfMissing: true,
+                preOpenGuard: null,
+                db =>
+                {
+                    db.MergeOfflineArtifacts(sandboxName, diff, scannedAtUtc, ownerSid);
+                    pipeline.EnsureHydrated(db);
+                    DetectionBatchOutput output = pipeline.EvaluateOfflineDiff(
+                        diff,
+                        scannedAtUtc,
+                        isFinalEvaluation: true);
+                    pipeline.PersistBatchOutput(db, output);
+                    if (output.AsyncDecisionPlan is not null
+                        && pipeline.TryReserveDecisionDispatch(output.AsyncDecisionPlan, out JuliusStateSnapshot? dispatchState))
+                    {
+                        db.SaveDetectionSessionState(dispatchState!);
+                        finalDecisionPlan = output.AsyncDecisionPlan;
+                    }
+
+                    return true;
+                },
+                out _,
+                ownerSid: ownerSid);
+        }
+
+        if (finalDecisionPlan is not null)
+        {
+            await ExecuteReservedFinalDecisionAndBackfillAsync(
+                trimmedId,
+                sandboxName,
+                ownerSid,
+                pipeline,
+                finalDecisionPlan,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        await TryGenerateLifecycleReportBestEffortAsync(
+            trimmedId,
+            sandboxName,
+            ownerSid,
+            DetectionReportKind.ForensicHoldFinal,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Finalizes a forensic-held sandbox when offline VHDX diffing could not run (e.g., non-elevated
+    /// test harness or missing VHDX), ensuring final safety score and forensic report are persisted.
+    /// </summary>
+    public async Task FinalizeForensicHoldWithoutOfflineAuditAsync(
+        string sandboxId,
+        string sandboxName,
+        string? ownerSid,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId) || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        string trimmedId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return;
+        }
+
+        FlushHostFeedSynchronously(trimmedId);
+
+        SandboxDetectionPipeline pipeline = GetOrCreatePipeline(trimmedId, sandboxName, ownerSid);
+        AsyncDecisionDispatchPlan? finalDecisionPlan = null;
+        lock (GetIngestLock(trimmedId))
+        {
+            _ = TryExecuteWithDatabase(
+                trimmedId,
+                fallbackName: sandboxName,
+                createIfMissing: false,
+                preOpenGuard: null,
+                db =>
+                {
+                    pipeline.EnsureHydrated(db);
+                    DetectionBatchOutput output = pipeline.FinalizeSessionEvaluation(DateTimeOffset.UtcNow);
+                    pipeline.PersistBatchOutput(db, output);
+                    if (output.AsyncDecisionPlan is not null
+                        && pipeline.TryReserveDecisionDispatch(output.AsyncDecisionPlan, out JuliusStateSnapshot? dispatchState))
+                    {
+                        db.SaveDetectionSessionState(dispatchState!);
+                        finalDecisionPlan = output.AsyncDecisionPlan;
+                    }
+
+                    return true;
+                },
+                out _,
+                ownerSid: ownerSid);
+        }
+
+        if (finalDecisionPlan is not null)
+        {
+            await ExecuteReservedFinalDecisionAndBackfillAsync(
+                trimmedId,
+                sandboxName,
+                ownerSid,
+                pipeline,
+                finalDecisionPlan,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        await TryGenerateLifecycleReportBestEffortAsync(
+            trimmedId,
+            sandboxName,
+            ownerSid,
+            DetectionReportKind.ForensicHoldFinal,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<IpcResponse> HandleGetProcessIconsAsync(
+        string requestId,
+        GetProcessIconsRequest? iconRequest,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        if (iconRequest is null || string.IsNullOrWhiteSpace(iconRequest.SandboxId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"),
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        string trimmedId = iconRequest.SandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedId);
+        }
+
+        (bool authorized, bool exists, string? knownName, string? ownerSid, _) =
+            await ResolveSandboxAccessAsync(trimmedId, caller, cancellationToken).ConfigureAwait(false);
+        if (!authorized)
+        {
+            return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+        }
+
+        if (!exists)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId),
+                ErrorCode: IpcErrorCodes.NotFound);
+        }
+
+        IReadOnlyList<string> rawPaths = iconRequest.ImagePaths ?? [];
+        var boundedPaths = new List<string>(Math.Min(rawPaths.Count, MaxProcessIconLookupPaths));
+        for (int i = 0; i < rawPaths.Count && boundedPaths.Count < MaxProcessIconLookupPaths; i++)
+        {
+            if (!string.IsNullOrWhiteSpace(rawPaths[i]))
+            {
+                boundedPaths.Add(rawPaths[i].Trim());
+            }
+        }
+
+        Dictionary<string, string> icons = TryExecuteWithDatabase(
+            trimmedId,
+            knownName,
+            createIfMissing: false,
+            preOpenGuard: null,
+            db => db.GetProcessIcons(boundedPaths),
+            out Dictionary<string, string> loaded,
+            ownerSid: ownerSid)
+            ? loaded
+            : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            ProcessIcons: new GetProcessIconsResponse(trimmedId, icons));
+    }
+
+    public async Task<IpcResponse> HandleQuerySandboxTimelineAsync(
+        string requestId,
+        SandboxTimelineRequest? timelineRequest,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        if (timelineRequest is null || string.IsNullOrWhiteSpace(timelineRequest.SandboxId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"),
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        string trimmedId = timelineRequest.SandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedId);
+        }
+
+        (bool authorized, bool exists, string? knownName, string? ownerSid, ActiveSandboxSession? runningSession) =
+            await ResolveSandboxAccessAsync(trimmedId, caller, cancellationToken).ConfigureAwait(false);
+        if (!authorized)
+        {
+            return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+        }
+
+        if (!exists)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId),
+                ErrorCode: IpcErrorCodes.NotFound);
+        }
+
+        if (runningSession is not null
+            && runningSession.IsTelemetryEnabled
+            && !_activeStreamSandboxIds.ContainsKey(trimmedId))
+        {
+            await PollRunningSessionAsync(runningSession, cancellationToken).ConfigureAwait(false);
+        }
+
+        FlushHostFeedIfPending(trimmedId);
+
+        bool hasDb = TryExecuteWithDatabase(
+            trimmedId,
+            knownName,
+            createIfMissing: false,
+            preOpenGuard: null,
+            db => db.QueryTimeline(timelineRequest),
+            out SandboxTimelineResponse timeline,
+            ownerSid: ownerSid);
+
+        if (!hasDb)
+        {
+            int pageSize = Math.Clamp(timelineRequest.PageSize <= 0 ? 500 : timelineRequest.PageSize, 1, 1_000);
+            timeline = new SandboxTimelineResponse(
+                SandboxId: trimmedId,
+                Page: 1,
+                PageSize: pageSize,
+                TotalCount: 0,
+                TotalPages: 1,
+                LastSequence: 0,
+                SessionStartUtc: null,
+                SessionEndUtc: null,
+                ProcessSpans: [],
+                DensityBuckets: [],
+                Events: []);
+        }
+
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            SandboxTimeline: timeline);
+    }
+
+    public async Task<IpcResponse> HandleGetDetectionAnalysisAsync(
+        string requestId,
+        DetectionAnalysisRequest? analysisRequest,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        if (analysisRequest is null || string.IsNullOrWhiteSpace(analysisRequest.SandboxId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"),
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        string trimmedId = analysisRequest.SandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedId);
+        }
+
+        (bool authorized, bool exists, string? knownName, string? ownerSid, ActiveSandboxSession? runningSession) =
+            await ResolveSandboxAccessAsync(trimmedId, caller, cancellationToken).ConfigureAwait(false);
+        if (!authorized)
+        {
+            return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+        }
+
+        if (!exists)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId),
+                ErrorCode: IpcErrorCodes.NotFound);
+        }
+
+        if (runningSession is not null
+            && runningSession.IsTelemetryEnabled
+            && !_activeStreamSandboxIds.ContainsKey(trimmedId))
+        {
+            await PollRunningSessionAsync(runningSession, cancellationToken).ConfigureAwait(false);
+        }
+
+        FlushHostFeedIfPending(trimmedId);
+
+        (ModelProfileSummaryDto? activeModel, _) = _modelVaultStore.GetActiveDecisionMetadata(ownerSid);
+        string activeDecisionModelName = activeModel?.DisplayName ?? "Offline Baseline";
+        bool isUsingOfflineBaseline = activeModel is null;
+
+        bool hasDb = TryExecuteWithDatabase(
+            trimmedId,
+            knownName,
+            createIfMissing: false,
+            preOpenGuard: null,
+            db => db.GetDetectionAnalysis(
+                analysisRequest,
+                activeDecisionModelName,
+                isUsingOfflineBaseline,
+                JuliusScoringEngine.DefaultDecisionCallBudget),
+            out DetectionAnalysisResponse analysis,
+            ownerSid: ownerSid);
+
+        if (!hasDb)
+        {
+            analysis = BuildEmptyDetectionAnalysisResponse(
+                trimmedId,
+                analysisRequest.BootSeq ?? 1,
+                activeDecisionModelName,
+                isUsingOfflineBaseline);
+        }
+
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            DetectionAnalysis: analysis);
+    }
+
+    public async Task<IpcResponse> HandleGetDetectionReportAsync(
+        string requestId,
+        DetectionReportRequest? reportRequest,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        if (reportRequest is null || string.IsNullOrWhiteSpace(reportRequest.SandboxId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"),
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        string trimmedId = reportRequest.SandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedId);
+        }
+
+        (bool authorized, bool exists, string? knownName, string? ownerSid, ActiveSandboxSession? runningSession) =
+            await ResolveSandboxAccessAsync(trimmedId, caller, cancellationToken).ConfigureAwait(false);
+        if (!authorized)
+        {
+            return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+        }
+
+        if (!exists)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId),
+                ErrorCode: IpcErrorCodes.NotFound);
+        }
+
+        bool isRunning = runningSession is not null;
+        _pipelines.TryGetValue(trimmedId, out SandboxDetectionPipeline? pipeline);
+        int cooldown = isRunning && pipeline is not null ? pipeline.GetInterimCooldownRemainingSeconds() : 0;
+        bool inProgress = (pipeline?.IsReportGenerationInProgress ?? false)
+            || _stoppedReportGenerationInFlight.ContainsKey(trimmedId);
+
+        bool hasDb = TryExecuteWithDatabase(
+            trimmedId,
+            knownName,
+            createIfMissing: false,
+            preOpenGuard: null,
+            db => db.GetDetectionReport(
+                reportRequest,
+                canGenerateInterim: isRunning,
+                cooldownRemainingSeconds: cooldown,
+                isGenerationInProgress: inProgress),
+            out DetectionReportResponse reportResponse,
+            ownerSid: ownerSid);
+
+        if (!hasDb)
+        {
+            reportResponse = new DetectionReportResponse(
+                SandboxId: trimmedId,
+                ReportRevision: 0,
+                HasReport: false,
+                CanGenerateInterim: isRunning,
+                CooldownRemainingSeconds: cooldown,
+                IsGenerationInProgress: inProgress,
+                LatestReport: null,
+                History: []);
+        }
+
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            DetectionReport: reportResponse);
+    }
+
+    public async Task<IpcResponse> HandleGenerateReportAsync(
+        string requestId,
+        DetectionReportRequest? reportRequest,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        if (reportRequest is null || string.IsNullOrWhiteSpace(reportRequest.SandboxId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"),
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        string trimmedId = reportRequest.SandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedId);
+        }
+
+        (bool authorized, bool exists, string? knownName, string? ownerSid, ActiveSandboxSession? runningSession) =
+            await ResolveSandboxAccessAsync(trimmedId, caller, cancellationToken).ConfigureAwait(false);
+        if (!authorized)
+        {
+            return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+        }
+
+        if (!exists)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId),
+                ErrorCode: IpcErrorCodes.NotFound);
+        }
+
+        bool isRunning = runningSession is not null;
+        if (isRunning
+            && runningSession!.IsTelemetryEnabled
+            && !_activeStreamSandboxIds.ContainsKey(trimmedId))
+        {
+            await PollRunningSessionAsync(runningSession, cancellationToken).ConfigureAwait(false);
+        }
+
+        FlushHostFeedIfPending(trimmedId);
+
+        SandboxDetectionPipeline pipeline = isRunning
+            ? GetOrCreatePipeline(trimmedId, knownName ?? trimmedId, ownerSid)
+            : (_pipelines.TryGetValue(trimmedId, out SandboxDetectionPipeline? cachedStopped)
+                ? cachedStopped
+                : CreateTransientPipeline(trimmedId, knownName ?? trimmedId, ownerSid));
+
+        // Flush any buffered slice so the generated report reflects the latest observed behavior.
+        if (isRunning)
+        {
+            lock (GetIngestLock(trimmedId))
+            {
+                _ = TryExecuteWithDatabase(
+                    trimmedId,
+                    knownName,
+                    createIfMissing: false,
+                    preOpenGuard: null,
+                    db =>
+                    {
+                        pipeline.EnsureHydrated(db);
+                        DetectionBatchOutput flushOut = pipeline.EvaluateHostFeedBatch(null, null, forceFlush: true);
+                        pipeline.PersistBatchOutput(db, flushOut);
+                        return true;
+                    },
+                    out _,
+                    ownerSid: ownerSid);
+            }
+        }
+
+        // Open database handle strictly for report generation; if no DB exists yet, cannot generate report.
+        bool isForensicHold = false;
+        bool hasDb = TryExecuteWithDatabase(
+            trimmedId,
+            knownName,
+            createIfMissing: false,
+            preOpenGuard: null,
+            db =>
+            {
+                isForensicHold = db.IsForensicHoldActive;
+                return true;
+            },
+            out _,
+            ownerSid: ownerSid);
+
+        if (!hasDb)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: "No telemetry data has been recorded for this sandbox yet.",
+                ErrorCode: IpcErrorCodes.PreconditionFailed);
+        }
+
+        DetectionReportKind kind = isRunning
+            ? DetectionReportKind.InterimSnapshot
+            : (isForensicHold ? DetectionReportKind.ForensicHoldFinal : DetectionReportKind.Final);
+
+        bool trackStoppedInFlight = !isRunning;
+        if (trackStoppedInFlight && !_stoppedReportGenerationInFlight.TryAdd(trimmedId, 0))
+        {
+            _ = TryExecuteWithDatabase(
+                trimmedId,
+                knownName,
+                createIfMissing: false,
+                preOpenGuard: null,
+                db => db.GetDetectionReport(reportRequest, isRunning, 0, isGenerationInProgress: true),
+                out DetectionReportResponse busyState,
+                ownerSid: ownerSid);
+
+            return new IpcResponse(
+                RequestId: requestId,
+                Success: false,
+                ErrorMessage: "Report generation is already in progress for this sandbox.",
+                ErrorCode: IpcErrorCodes.Conflict,
+                DetectionReport: busyState);
+        }
+
+        (bool accepted, string? errorCode, string? errorMessage, DetectionReportDto? generatedReport) reportResult;
+        try
+        {
+            // Execute report generation (which may perform up to 90s remote LLM HTTP I/O) outside SQLite locks.
+            reportResult = await GenerateReportWithDatabaseAsync(
+                trimmedId,
+                knownName ?? trimmedId,
+                ownerSid,
+                pipeline,
+                kind,
+                reportRequest.BootSeq,
+                reportRequest.LanguageCode,
+                modelProfileIdOverride: reportRequest.ModelProfileId,
+                enforceInterimCooldown: isRunning,
+                cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (trackStoppedInFlight)
+            {
+                _stoppedReportGenerationInFlight.TryRemove(trimmedId, out _);
+            }
+        }
+
+        (bool accepted, string? errorCode, string? errorMessage, DetectionReportDto? generatedReport) = reportResult;
+
+        if (!accepted)
+        {
+            int cooldown = isRunning ? pipeline.GetInterimCooldownRemainingSeconds() : 0;
+            bool inProgress = pipeline.IsReportGenerationInProgress;
+            _ = TryExecuteWithDatabase(
+                trimmedId,
+                knownName,
+                createIfMissing: false,
+                preOpenGuard: null,
+                db => db.GetDetectionReport(reportRequest, isRunning, cooldown, inProgress),
+                out DetectionReportResponse currentState,
+                ownerSid: ownerSid);
+
+            return new IpcResponse(
+                RequestId: requestId,
+                Success: false,
+                ErrorMessage: errorMessage ?? "Report generation could not be started.",
+                ErrorCode: errorCode ?? IpcErrorCodes.Conflict,
+                DetectionReport: currentState);
+        }
+
+        DetectionReportResponse? finalResponse = null;
+        _ = TryExecuteWithDatabase(
+            trimmedId,
+            knownName,
+            createIfMissing: false,
+            preOpenGuard: null,
+            db => db.GetDetectionReport(
+                new DetectionReportRequest(trimmedId, reportRequest.BootSeq, generatedReport?.ReportId),
+                canGenerateInterim: isRunning,
+                cooldownRemainingSeconds: isRunning ? pipeline.GetInterimCooldownRemainingSeconds() : 0,
+                isGenerationInProgress: false),
+            out finalResponse,
+            ownerSid: ownerSid);
+
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            DetectionReport: finalResponse);
+    }
+
+    internal void IngestGuestBatchWithDetectionLocked(
+        SandboxTelemetryDatabase db,
+        string sandboxId,
+        string sandboxName,
+        GuestTelemetryBatch batch,
+        Guid? runtimeVmId,
+        long maxStorageBytes,
+        string? ownerSid,
+        bool isResumingSavedState)
+    {
+        if (runtimeVmId.HasValue && runtimeVmId.Value != Guid.Empty)
+        {
+            _ = db.PreparePollCursor(
+                sandboxName,
+                runtimeVmId.Value,
+                batch.AgentInstanceId,
+                ownerSid,
+                isResumingSavedState);
+        }
+
+        SandboxDetectionPipeline pipeline = GetOrCreatePipeline(sandboxId, sandboxName, ownerSid ?? db.OwnerSid);
+        pipeline.EnsureHydrated(db);
+
+        // Run Asta + Julius in memory BEFORE SQLite write transaction.
+        DetectionBatchOutput detectionOutput = pipeline.EvaluateGuestBatch(batch);
+
+        // Commit raw telemetry batch and detection artifacts sequentially inside per-sandbox ingest lock.
+        db.MergeGuestBatch(
+            sandboxName,
+            batch,
+            runtimeVmId,
+            maxStorageBytes,
+            ownerSid,
+            isResumingSavedState);
+        pipeline.PersistBatchOutput(db, detectionOutput);
+
+        AsyncDecisionDispatchPlan? reservedPlan = null;
+        if (detectionOutput.AsyncDecisionPlan is not null
+            && pipeline.TryReserveDecisionDispatch(detectionOutput.AsyncDecisionPlan, out JuliusStateSnapshot? dispatchState))
+        {
+            db.SaveDetectionSessionState(dispatchState!);
+            reservedPlan = detectionOutput.AsyncDecisionPlan;
+        }
+
+        if (reservedPlan is not null)
+        {
+            LaunchReservedAsyncDecisionBackfill(sandboxId, sandboxName, ownerSid ?? db.OwnerSid, pipeline, reservedPlan);
+        }
+    }
+
+    private void EnqueueCoalescedHostNetworkEvent(
+        string sandboxId,
+        string? sandboxName,
+        string? ownerSid,
+        TelemetryNetworkEvent hostEvent)
+    {
+        HostFeedCoalescer coalescer = _hostCoalescers.GetOrAdd(sandboxId, static _ => new HostFeedCoalescer());
+        bool shouldStartTimer = false;
+
+        lock (coalescer.SyncRoot)
+        {
+            if (coalescer.Disposed)
+            {
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(sandboxName))
+            {
+                coalescer.LastSandboxName = sandboxName;
+            }
+
+            if (!string.IsNullOrWhiteSpace(ownerSid))
+            {
+                coalescer.LastOwnerSid = ownerSid;
+            }
+
+            if (coalescer.PendingNetwork.Count < MaxCoalescedHostNetworkEvents)
+            {
+                coalescer.PendingNetwork.Add(hostEvent);
+            }
+
+            if (!coalescer.FlushScheduled)
+            {
+                coalescer.FlushScheduled = true;
+                shouldStartTimer = true;
+                coalescer.Timer ??= new Timer(
+                    static state =>
+                    {
+                        (SandboxTelemetryCoordinator coord, string id) = ((SandboxTelemetryCoordinator, string))state!;
+                        coord.FlushHostFeedSynchronously(id);
+                    },
+                    (this, sandboxId),
+                    Timeout.Infinite,
+                    Timeout.Infinite);
+            }
+        }
+
+        if (shouldStartTimer)
+        {
+            try
+            {
+                coalescer.Timer?.Change(HostCoalesceDelayMs, Timeout.Infinite);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    private void EnqueueCoalescedHostSecuritySignal(
+        string sandboxId,
+        string? sandboxName,
+        string? ownerSid,
+        TelemetrySecuritySignal hostSignal)
+    {
+        HostFeedCoalescer coalescer = _hostCoalescers.GetOrAdd(sandboxId, static _ => new HostFeedCoalescer());
+        bool immediateFlush = hostSignal.Severity >= TelemetrySignalSeverity.Critical;
+        bool shouldStartTimer = false;
+
+        lock (coalescer.SyncRoot)
+        {
+            if (coalescer.Disposed)
+            {
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(sandboxName))
+            {
+                coalescer.LastSandboxName = sandboxName;
+            }
+
+            if (!string.IsNullOrWhiteSpace(ownerSid))
+            {
+                coalescer.LastOwnerSid = ownerSid;
+            }
+
+            if (coalescer.PendingSignals.Count < MaxCoalescedHostSecuritySignals)
+            {
+                coalescer.PendingSignals.Add(hostSignal);
+            }
+
+            if (immediateFlush)
+            {
+                coalescer.FlushScheduled = false;
+                try
+                {
+                    coalescer.Timer?.Change(Timeout.Infinite, Timeout.Infinite);
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+            else if (!coalescer.FlushScheduled)
+            {
+                coalescer.FlushScheduled = true;
+                shouldStartTimer = true;
+                coalescer.Timer ??= new Timer(
+                    static state =>
+                    {
+                        (SandboxTelemetryCoordinator coord, string id) = ((SandboxTelemetryCoordinator, string))state!;
+                        coord.FlushHostFeedSynchronously(id);
+                    },
+                    (this, sandboxId),
+                    Timeout.Infinite,
+                    Timeout.Infinite);
+            }
+        }
+
+        if (immediateFlush)
+        {
+            FlushHostFeedSynchronously(sandboxId);
+        }
+        else if (shouldStartTimer)
+        {
+            try
+            {
+                coalescer.Timer?.Change(HostCoalesceDelayMs, Timeout.Infinite);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    private void FlushHostFeedIfPending(string sandboxId)
+    {
+        if (_hostCoalescers.TryGetValue(sandboxId, out HostFeedCoalescer? coalescer) && coalescer.HasPending)
+        {
+            FlushHostFeedSynchronously(sandboxId);
+        }
+    }
+
+    private void FlushHostFeedSynchronously(string sandboxId)
+    {
+        if (Volatile.Read(ref _disposed) != 0
+            || !_hostCoalescers.TryGetValue(sandboxId, out HostFeedCoalescer? coalescer))
+        {
+            return;
+        }
+
+        List<TelemetryNetworkEvent>? networkBatch = null;
+        List<TelemetrySecuritySignal>? signalBatch = null;
+        string? sandboxName;
+        string? ownerSid;
+
+        lock (coalescer.SyncRoot)
+        {
+            coalescer.FlushScheduled = false;
+            if (coalescer.PendingNetwork.Count == 0 && coalescer.PendingSignals.Count == 0)
+            {
+                return;
+            }
+
+            if (coalescer.PendingNetwork.Count > 0)
+            {
+                networkBatch = [.. coalescer.PendingNetwork];
+                coalescer.PendingNetwork.Clear();
+            }
+
+            if (coalescer.PendingSignals.Count > 0)
+            {
+                signalBatch = [.. coalescer.PendingSignals];
+                coalescer.PendingSignals.Clear();
+            }
+
+            sandboxName = coalescer.LastSandboxName;
+            ownerSid = coalescer.LastOwnerSid;
+        }
+
+        if (!HasSufficientTelemetryDiskSpace())
+        {
+            return;
+        }
+
+        lock (GetIngestLock(sandboxId))
+        {
+            SandboxDetectionPipeline pipeline = GetOrCreatePipeline(sandboxId, sandboxName, ownerSid);
+            long maxStorageBytes = Volatile.Read(ref _maxStorageBytes);
+            AsyncDecisionDispatchPlan? reservedPlan = null;
+
+            bool persisted = TryExecuteWithDatabase(
+                sandboxId,
+                fallbackName: sandboxName,
+                createIfMissing: true,
+                preOpenGuard: null,
+                db =>
+                {
+                    pipeline.EnsureHydrated(db);
+
+                    // Evaluate Asta + Julius in memory BEFORE SQLite write transaction.
+                    DetectionBatchOutput detectionOutput = pipeline.EvaluateHostFeedBatch(
+                        networkBatch,
+                        signalBatch,
+                        forceFlush: signalBatch is { Count: > 0 });
+
+                    if (networkBatch is not null)
+                    {
+                        for (int i = 0; i < networkBatch.Count; i++)
+                        {
+                            db.InsertHostNetworkEvent(networkBatch[i], maxStorageBytes);
+                        }
+                    }
+
+                    if (signalBatch is not null)
+                    {
+                        for (int i = 0; i < signalBatch.Count; i++)
+                        {
+                            db.InsertHostSecuritySignal(signalBatch[i]);
+                        }
+                    }
+
+                    pipeline.PersistBatchOutput(db, detectionOutput);
+                    if (detectionOutput.AsyncDecisionPlan is not null
+                        && pipeline.TryReserveDecisionDispatch(detectionOutput.AsyncDecisionPlan, out JuliusStateSnapshot? dispatchState))
+                    {
+                        db.SaveDetectionSessionState(dispatchState!);
+                        reservedPlan = detectionOutput.AsyncDecisionPlan;
+                    }
+
+                    return true;
+                },
+                out _,
+                ownerSid: ownerSid);
+
+            if (reservedPlan is not null)
+            {
+                if (persisted)
+                {
+                    LaunchReservedAsyncDecisionBackfill(sandboxId, sandboxName ?? sandboxId, ownerSid, pipeline, reservedPlan);
+                }
+                else
+                {
+                    pipeline.ReleaseReservedDecisionDispatchSlot();
+                }
+            }
+        }
+    }
+
+    private void RecordHostMemoryUnmappedPeDetectionSignal(
+        string sandboxId,
+        string sandboxName,
+        string? ownerSid,
+        int processId,
+        string hostFilePath,
+        MemoryArtifactIngestResult result)
+    {
+        if (!result.IsPe)
+        {
+            return;
+        }
+
+        var signal = new TelemetrySecuritySignal(
+            Sequence: 0,
+            TimestampUtc: DateTimeOffset.UtcNow,
+            SignalCode: "HostUnmappedPeDetected",
+            Category: "Memory",
+            Severity: TelemetrySignalSeverity.High,
+            TrustLevel: TelemetryTrustLevel.HostVerified,
+            Score: 85,
+            Summary: "Host memory inspection reconstructed an unbacked PE image from guest memory",
+            Detail: string.Create(
+                CultureInfo.InvariantCulture,
+                $"pid={processId}, sections={result.SectionCount}, is64={result.Is64Bit}, isDotNet={result.IsDotNet}, sha256={result.Sha256Hex}, file={Path.GetFileName(hostFilePath)}"),
+            ProcessName: null,
+            ProcessId: 0,
+            ProcessStartKey: 0,
+            Source: TelemetrySource.HostAudit);
+
+        EnqueueCoalescedHostSecuritySignal(sandboxId, sandboxName, ownerSid, signal);
+    }
+
+    private StopDetectionFinalizationPlan FinalizeDetectionOnPersistentStopLocked(
+        SandboxTelemetryDatabase db,
+        string sandboxId,
+        bool deferFinalReport)
+    {
+        if (db.IsForensicHoldActive && deferFinalReport)
+        {
+            return new StopDetectionFinalizationPlan(null, null, db.SandboxName, db.OwnerSid, false, false);
+        }
+
+        SandboxDetectionPipeline pipeline = GetOrCreatePipeline(sandboxId, db.SandboxName, db.OwnerSid);
+        pipeline.EnsureHydrated(db);
+
+        DetectionBatchOutput finalOutput = pipeline.FinalizeSessionEvaluation(DateTimeOffset.UtcNow);
+        pipeline.PersistBatchOutput(db, finalOutput);
+
+        AsyncDecisionDispatchPlan? reservedFinalPlan = null;
+        if (finalOutput.AsyncDecisionPlan is not null
+            && pipeline.TryReserveDecisionDispatch(finalOutput.AsyncDecisionPlan, out JuliusStateSnapshot? dispatchState))
+        {
+            db.SaveDetectionSessionState(dispatchState!);
+            reservedFinalPlan = finalOutput.AsyncDecisionPlan;
+        }
+
+        bool shouldGenerateReport = !deferFinalReport && !db.IsForensicHoldActive;
+        UserAiPreferences ownerPrefs = _modelVaultStore.GetUserAiPreferences(db.OwnerSid);
+        bool hasRemoteAnalysisModel = !string.IsNullOrWhiteSpace(ownerPrefs.ActiveAnalysisModelProfileId)
+            && !string.Equals(
+                ownerPrefs.ActiveAnalysisModelProfileId,
+                ModelVaultStore.BuiltInOfflineProfileId,
+                StringComparison.OrdinalIgnoreCase);
+
+        if (shouldGenerateReport && reservedFinalPlan is null && !hasRemoteAnalysisModel)
+        {
+            // Fast path: built-in offline decision + built-in offline report -> persist immediately (< 2 ms).
+            GenerateDeterministicFinalReportSynchronouslyLocked(db, pipeline, DetectionReportKind.Final);
+            return new StopDetectionFinalizationPlan(pipeline, null, db.SandboxName, db.OwnerSid, false, false);
+        }
+
+        return new StopDetectionFinalizationPlan(
+            pipeline,
+            reservedFinalPlan,
+            db.SandboxName,
+            db.OwnerSid,
+            shouldGenerateReport,
+            hasRemoteAnalysisModel);
+    }
+
+    internal async Task ExecuteReservedFinalDecisionAndBackfillAsync(
+        string sandboxId,
+        string sandboxName,
+        string? ownerSid,
+        SandboxDetectionPipeline pipeline,
+        AsyncDecisionDispatchPlan plan,
+        CancellationToken cancellationToken)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        JuliusModelAnswer? answer = await pipeline
+            .QueryReservedFinalDecisionAsync(plan, cancellationToken)
+            .ConfigureAwait(false);
+        if (answer is null || Volatile.Read(ref _disposed) != 0 || cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        lock (GetIngestLock(sandboxId))
+        {
+            _ = TryExecuteWithDatabase(
+                sandboxId,
+                fallbackName: sandboxName,
+                createIfMissing: false,
+                preOpenGuard: null,
+                db =>
+                {
+                    (int preLowest, double preLowestElapsed) = db.GetPreTargetLowestSafetyScore(
+                        plan.BootSeq,
+                        plan.TargetSliceIndex);
+                    JuliusBackfillResult? backfill = pipeline.ApplyAsyncDecisionBackfill(
+                        plan.BootSeq,
+                        plan.TargetSliceIndex,
+                        plan.PreviousScoreBeforeTarget,
+                        answer,
+                        isFinalEvaluationBackfill: true,
+                        preTargetLowestSafetyScore: preLowest,
+                        preTargetLowestElapsedSec: preLowestElapsed);
+                    if (backfill is null)
+                    {
+                        return false;
+                    }
+
+                    db.ApplyAsyncModelBackfill(plan.BootSeq, backfill);
+                    return true;
+                },
+                out _,
+                ownerSid: ownerSid);
+        }
+    }
+
+    private void GenerateDeterministicFinalReportSynchronouslyLocked(
+        SandboxTelemetryDatabase db,
+        SandboxDetectionPipeline pipeline,
+        DetectionReportKind reportKind)
+    {
+        try
+        {
+            DetectionAnalysisResponse analysis = db.GetDetectionAnalysis(
+                new DetectionAnalysisRequest(db.SandboxId, null, MaxSlices: 64, MaxFindings: 128));
+            if (!analysis.HasData)
+            {
+                return;
+            }
+
+            TelemetrySummaryResponse summary = db.GetSummary(
+                db.SandboxName,
+                isRunning: false,
+                isMonitoringEnabled: true,
+                canOfflineScan: false);
+            TelemetrySandboxOverviewItem overview = db.GetOverviewItem(
+                isMonitoringEnabled: true,
+                includePrimaryProcessIcon: false);
+
+            int finalScore = analysis.CurrentSafetyScore ?? 100;
+            int lowestScore = analysis.LowestSafetyScore ?? finalScore;
+            DetectionVerdict verdict = analysis.Verdict;
+
+            int highCritCount = 0;
+            for (int i = 0; i < analysis.Findings.Count; i++)
+            {
+                if (analysis.Findings[i].Severity is TelemetrySignalSeverity.High or TelemetrySignalSeverity.Critical)
+                {
+                    highCritCount++;
+                }
+            }
+
+            var kpi = new DetectionReportKpiDto(
+                FinalSafetyScore: finalScore,
+                LowestSafetyScore: lowestScore,
+                LowestSafetyScoreElapsedSec: analysis.LowestSafetyScoreElapsedSec,
+                ActiveElapsedSec: analysis.ActiveElapsedSec,
+                ProcessCount: summary.ProcessCount,
+                ArtifactCount: summary.ArtifactCount,
+                FindingCount: analysis.Findings.Count,
+                HighCriticalFindingCount: highCritCount,
+                AttckTechniqueCount: analysis.AttckHits.Count,
+                BlockedNetworkCount: overview.BlockedNetworkCount,
+                PersistenceCount: overview.PersistenceCount,
+                HasOfflineScan: summary.HasOfflineScan,
+                IsForensicHold: summary.IsForensicHoldActive);
+
+            var neroInput = new NeroReportInput(
+                SandboxId: db.SandboxId,
+                SandboxName: db.SandboxName,
+                BootSeq: analysis.BootSeq,
+                ReportKind: reportKind,
+                LanguageCode: SandvisorLocalizer.EffectiveLanguage,
+                StrictRedaction: true,
+                FinalSafetyScore: finalScore,
+                LowestSafetyScore: lowestScore,
+                LowestSafetyScoreElapsedSec: analysis.LowestSafetyScoreElapsedSec,
+                Verdict: verdict,
+                HardCeiling: analysis.HardCeiling,
+                ActiveElapsedSec: analysis.ActiveElapsedSec,
+                HasCoverageGap: analysis.HasCoverageGap,
+                CoverageGapReason: analysis.CoverageGapReason,
+                BenignRadarAxes: analysis.BenignRadarAxes,
+                MaliciousRadarAxes: analysis.MaliciousRadarAxes,
+                Kpi: kpi,
+                Findings: analysis.Findings,
+                AttckHits: analysis.AttckHits,
+                RecentSlices: analysis.Slices);
+
+            NeroReportOutput output = NeroReportEngine.BuildDeterministicFallbackReport(
+                neroInput,
+                fallbackReason: null);
+
+            var reportDto = new DetectionReportDto(
+                ReportId: 0,
+                BootSeq: analysis.BootSeq,
+                GeneratedUtc: DateTimeOffset.UtcNow,
+                ReportKind: reportKind,
+                IsInterim: false,
+                IsStaleAfterOfflineScan: false,
+                ModelProfileId: null,
+                ModelDisplayName: output.ModelDisplayName,
+                IsDeterministicFallback: true,
+                FallbackReason: null,
+                FinalSafetyScore: output.FinalSafetyScore,
+                LowestSafetyScore: output.LowestSafetyScore,
+                Verdict: output.Verdict,
+                Kpi: kpi,
+                ExecutiveSummary: output.ExecutiveSummary,
+                Sections: output.Sections,
+                SummaryParagraphs: output.SummaryParagraphs,
+                CitedFindingIds: output.CitedFindingIds,
+                RecommendedActions: output.RecommendedActions);
+
+            _ = db.SaveDetectionReport(reportDto);
+            _ = pipeline;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogLifecycleReportGenerationWarning(_logger, db.SandboxId, reportKind, ex);
+        }
+    }
+
+    private async Task TryGenerateLifecycleReportBestEffortAsync(
+        string sandboxId,
+        string sandboxName,
+        string? ownerSid,
+        DetectionReportKind reportKind,
+        CancellationToken cancellationToken)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        string trimmedId = sandboxId.Trim();
+        bool hasLivePipeline = _pipelines.TryGetValue(trimmedId, out SandboxDetectionPipeline? existing);
+        bool reservedStoppedSlot = false;
+        if (!hasLivePipeline)
+        {
+            if (!_stoppedReportGenerationInFlight.TryAdd(trimmedId, 0))
+            {
+                return;
+            }
+
+            reservedStoppedSlot = true;
+        }
+
+        try
+        {
+            // Never insert a brand-new cached pipeline into _pipelines for a stopped sandbox.
+            SandboxDetectionPipeline pipeline = existing
+                ?? CreateTransientPipeline(trimmedId, sandboxName, ownerSid);
+            _ = await GenerateReportWithDatabaseAsync(
+                trimmedId,
+                sandboxName,
+                ownerSid,
+                pipeline,
+                reportKind,
+                requestedBootSeq: null,
+                languageCode: null,
+                modelProfileIdOverride: null,
+                enforceInterimCooldown: false,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogLifecycleReportGenerationWarning(_logger, trimmedId, reportKind, ex);
+        }
+        finally
+        {
+            if (reservedStoppedSlot)
+            {
+                _stoppedReportGenerationInFlight.TryRemove(trimmedId, out _);
+            }
+        }
+    }
+
+    private Task<(bool Accepted, string? ErrorCode, string? ErrorMessage, DetectionReportDto? Report)>
+        GenerateReportWithDatabaseAsync(
+            string sandboxId,
+            string sandboxName,
+            string? ownerSid,
+            SandboxDetectionPipeline pipeline,
+            DetectionReportKind reportKind,
+            int? requestedBootSeq,
+            string? languageCode,
+            string? modelProfileIdOverride,
+            bool enforceInterimCooldown,
+            CancellationToken cancellationToken)
+    {
+        return pipeline.GenerateReportAsync(
+            readSnapshot: () =>
+            {
+                if (!TryExecuteWithDatabase(
+                    sandboxId,
+                    fallbackName: sandboxName,
+                    createIfMissing: false,
+                    preOpenGuard: null,
+                    db => (
+                        Analysis: db.GetDetectionAnalysis(
+                            new DetectionAnalysisRequest(sandboxId, requestedBootSeq, MaxSlices: 64, MaxFindings: 128)),
+                        Summary: db.GetSummary(
+                            sandboxName,
+                            isRunning: reportKind == DetectionReportKind.InterimSnapshot,
+                            isMonitoringEnabled: true,
+                            canOfflineScan: false),
+                        Overview: db.GetOverviewItem(
+                            isMonitoringEnabled: true,
+                            includePrimaryProcessIcon: false),
+                        DbOwnerSid: db.OwnerSid),
+                    out (DetectionAnalysisResponse Analysis, TelemetrySummaryResponse Summary, TelemetrySandboxOverviewItem Overview, string? DbOwnerSid) snap,
+                    ownerSid: ownerSid))
+                {
+                    return null;
+                }
+
+                return snap;
+            },
+            saveReport: draft =>
+            {
+                if (!TryExecuteWithDatabase(
+                    sandboxId,
+                    fallbackName: sandboxName,
+                    createIfMissing: false,
+                    preOpenGuard: null,
+                    db => db.SaveDetectionReport(draft),
+                    out long reportId,
+                    ownerSid: ownerSid))
+                {
+                    return null;
+                }
+
+                return reportId;
+            },
+            reportKind: reportKind,
+            languageCode: languageCode,
+            modelProfileIdOverride: modelProfileIdOverride,
+            enforceInterimCooldown: enforceInterimCooldown,
+            cancellationToken: cancellationToken);
+    }
+
+    private void LaunchReservedAsyncDecisionBackfill(
+        string sandboxId,
+        string sandboxName,
+        string? ownerSid,
+        SandboxDetectionPipeline pipeline,
+        AsyncDecisionDispatchPlan plan)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || _detectionCts.IsCancellationRequested)
+        {
+            pipeline.ReleaseReservedDecisionDispatchSlot();
+            return;
+        }
+
+        pipeline.LaunchReservedAsyncDecisionCall(
+            plan,
+            (bootSeq, targetSliceIdx, prevScore, modelAnswer, ct) =>
+            {
+                if (Volatile.Read(ref _disposed) != 0 || ct.IsCancellationRequested)
+                {
+                    return Task.CompletedTask;
+                }
+
+                lock (GetIngestLock(sandboxId))
+                {
+                    if (!_pipelines.TryGetValue(sandboxId, out SandboxDetectionPipeline? activePipeline)
+                        || !ReferenceEquals(activePipeline, pipeline)
+                        || activePipeline.IsFinalized)
+                    {
+                        return Task.CompletedTask;
+                    }
+
+                    _ = TryExecuteWithDatabase(
+                        sandboxId,
+                        fallbackName: sandboxName,
+                        createIfMissing: false,
+                        preOpenGuard: null,
+                        db =>
+                        {
+                            (int preLowest, double preLowestElapsed) = db.GetPreTargetLowestSafetyScore(
+                                bootSeq,
+                                targetSliceIdx);
+                            JuliusBackfillResult? backfill = activePipeline.ApplyAsyncDecisionBackfill(
+                                bootSeq,
+                                targetSliceIdx,
+                                prevScore,
+                                modelAnswer,
+                                isFinalEvaluationBackfill: false,
+                                preTargetLowestSafetyScore: preLowest,
+                                preTargetLowestElapsedSec: preLowestElapsed);
+                            if (backfill is null)
+                            {
+                                return false;
+                            }
+
+                            db.ApplyAsyncModelBackfill(bootSeq, backfill);
+                            return true;
+                        },
+                        out _,
+                        ownerSid: ownerSid);
+                }
+
+                return Task.CompletedTask;
+            },
+            _detectionCts.Token);
+    }
+
+    private async Task<(bool Authorized, bool Exists, string? KnownName, string? OwnerSid, ActiveSandboxSession? RunningSession)>
+        ResolveSandboxAccessAsync(
+            string trimmedId,
+            CallerIdentityInfo caller,
+            CancellationToken cancellationToken)
+    {
+        bool isRunning = _runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? runningSession)
+            && runningSession is not null;
+        SandboxProfile? profile = await _configStore.GetSandboxAsync(trimmedId, cancellationToken).ConfigureAwait(false);
+
+        if (isRunning)
+        {
+            if (!IsAuthorizedForSession(caller, runningSession!))
+            {
+                return (false, true, runningSession!.Name, runningSession.OwnerSid, runningSession);
+            }
+
+            return (true, true, runningSession!.Name, runningSession.OwnerSid, runningSession);
+        }
+
+        if (profile is not null)
+        {
+            if (!IsAuthorizedForSandbox(caller, profile.OwnerSid))
+            {
+                return (false, true, profile.Name, profile.OwnerSid, null);
+            }
+
+            return (true, true, profile.Name, profile.OwnerSid, null);
+        }
+
+        if (TryGetDatabaseOwnerSid(trimmedId, out string? dbOwnerSid))
+        {
+            if (!IsAuthorizedForSandbox(caller, dbOwnerSid))
+            {
+                return (false, true, null, dbOwnerSid, null);
+            }
+
+            return (true, true, null, dbOwnerSid, null);
+        }
+
+        string dbPath = SandboxTelemetryDatabase.GetDatabasePath(_configStore.DataRootPath, trimmedId);
+        if (File.Exists(dbPath))
+        {
+            return (IsAuthorizedForSandbox(caller, null), true, null, null, null);
+        }
+
+        return (true, false, null, null, null);
+    }
+
+    private void ClearDetectionRuntimeState(string sandboxId)
+    {
+        if (_hostCoalescers.TryRemove(sandboxId, out HostFeedCoalescer? coalescer))
+        {
+            coalescer.Dispose();
+        }
+
+        lock (GetIngestLock(sandboxId))
+        {
+            if (_pipelines.TryRemove(sandboxId, out SandboxDetectionPipeline? removed))
+            {
+                removed.MarkFinalized();
+            }
+        }
+    }
+
+    private void DisposeDetectionResources()
+    {
+        try
+        {
+            _detectionCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        foreach (HostFeedCoalescer coalescer in _hostCoalescers.Values)
+        {
+            coalescer.Dispose();
+        }
+
+        _hostCoalescers.Clear();
+        _pipelines.Clear();
+        _stoppedReportGenerationInFlight.Clear();
+        _ingestLocks.Clear();
+        _detectionCts.Dispose();
+    }
+
+    private static DetectionAnalysisResponse BuildEmptyDetectionAnalysisResponse(
+        string sandboxId,
+        int bootSeq,
+        string activeDecisionModelName,
+        bool isUsingOfflineBaseline)
+    {
+        var benign = new DetectionRadarAxisDto[DetectionRadarAxes.BenignKeys.Count];
+        for (int i = 0; i < DetectionRadarAxes.BenignKeys.Count; i++)
+        {
+            benign[i] = new DetectionRadarAxisDto(DetectionRadarAxes.BenignKeys[i], 0);
+        }
+
+        var malicious = new DetectionRadarAxisDto[DetectionRadarAxes.MaliciousKeys.Count];
+        for (int i = 0; i < DetectionRadarAxes.MaliciousKeys.Count; i++)
+        {
+            malicious[i] = new DetectionRadarAxisDto(DetectionRadarAxes.MaliciousKeys[i], 0);
+        }
+
+        return new DetectionAnalysisResponse(
+            SandboxId: sandboxId,
+            BootSeq: Math.Max(1, bootSeq),
+            AnalysisRevision: 0,
+            HasData: false,
+            IsLegacyUnscored: false,
+            CurrentSafetyScore: null,
+            LowestSafetyScore: null,
+            LowestSafetyScoreElapsedSec: 0.0,
+            Verdict: DetectionVerdict.Unknown,
+            HardCeiling: 100,
+            HasCoverageGap: false,
+            CoverageGapReason: null,
+            ActiveElapsedSec: 0.0,
+            BenignRadarAxes: benign,
+            MaliciousRadarAxes: malicious,
+            AttckHits: [],
+            Slices: [],
+            Findings: [],
+            ActiveDecisionModelName: activeDecisionModelName,
+            IsUsingOfflineBaseline: isUsingOfflineBaseline,
+            DecisionCallsUsed: 0,
+            DecisionCallBudget: JuliusScoringEngine.DefaultDecisionCallBudget);
+    }
+
+    [LoggerMessage(
+        EventId = 2631,
+        Level = LogLevel.Warning,
+        Message = "Lifecycle report generation ({ReportKind}) failed for sandbox {SandboxId}.")]
+    private static partial void LogLifecycleReportGenerationWarning(
+        ILogger logger,
+        string sandboxId,
+        DetectionReportKind reportKind,
+        Exception exception);
+}

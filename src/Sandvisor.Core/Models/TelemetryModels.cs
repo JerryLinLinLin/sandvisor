@@ -17,6 +17,13 @@ public enum TelemetryPageTab
     Registry = 3,
     Network = 4,
     Api = 5,
+    SecuritySignals = 6,
+}
+
+public static class TelemetryCursorDirections
+{
+    public const string Next = "next";
+    public const string Previous = "prev";
 }
 
 public enum TelemetryTrustLevel
@@ -78,7 +85,9 @@ public sealed record TelemetryFileEvent(
     long SizeBytes = 0,
     string? Sha256 = null,
     bool CanExtract = false,
-    TelemetrySource Source = TelemetrySource.LiveKernel);
+    TelemetrySource Source = TelemetrySource.LiveKernel,
+    string? OldPath = null,
+    ulong ProcessStartKey = 0);
 
 public sealed record TelemetryRegistryEvent(
     long Sequence,
@@ -90,7 +99,8 @@ public sealed record TelemetryRegistryEvent(
     string? ProcessName,
     int ProcessId,
     bool IsPersistence = false,
-    TelemetrySource Source = TelemetrySource.LiveKernel);
+    TelemetrySource Source = TelemetrySource.LiveKernel,
+    ulong ProcessStartKey = 0);
 
 public sealed record TelemetryNetworkEvent(
     long Sequence,
@@ -103,7 +113,24 @@ public sealed record TelemetryNetworkEvent(
     int ProcessId,
     bool IsBlocked = false,
     long BytesSent = 0,
-    TelemetrySource Source = TelemetrySource.LiveKernel);
+    TelemetrySource Source = TelemetrySource.LiveKernel,
+    ulong ProcessStartKey = 0);
+
+public sealed record TelemetryProcessCpuDelta(
+    int ProcessId,
+    ulong ProcessStartKey,
+    double CpuPercent,
+    long KernelTicksDelta,
+    long UserTicksDelta,
+    int SampleWindowMs);
+
+public sealed record TelemetryCategoryDropDelta(
+    long FileReadDropped = 0,
+    long FileMutationDropped = 0,
+    long RegistryDropped = 0,
+    long NetworkDropped = 0,
+    long ApiDropped = 0,
+    long SignalDropped = 0);
 
 public sealed record TelemetryApiEvent(
     long Sequence,
@@ -196,7 +223,19 @@ public sealed record TelemetrySummaryResponse(
     int ApiCount = 0,
     int SecuritySignalCount = 0,
     IReadOnlyList<TelemetrySecuritySignal>? SecuritySignals = null,
-    IReadOnlyList<TelemetryHealthMetric>? LatestHealthMetrics = null);
+    IReadOnlyList<TelemetryHealthMetric>? LatestHealthMetrics = null,
+    string? Etag = null,
+    bool NotModified = false,
+    bool IsForensicHoldActive = false,
+    string? ForensicHoldReason = null,
+    long ProcessRevision = 0,
+    long AnalysisRevision = 0,
+    long ReportRevision = 0,
+    int? SafetyScore = null,
+    string? Verdict = null,
+    int DetectionAlertCount = 0,
+    bool HasCoverageGap = false,
+    string? CoverageGapReason = null);
 
 public sealed record TelemetrySandboxOverviewItem(
     string SandboxId,
@@ -207,10 +246,16 @@ public sealed record TelemetrySandboxOverviewItem(
     int PersistenceCount,
     int BlockedNetworkCount,
     DateTimeOffset? LastEventUtc = null,
-    string? PrimaryProcessIconBase64 = null);
+    string? PrimaryProcessIconBase64 = null,
+    int? SafetyScore = null,
+    string? Verdict = null,
+    int DetectionAlertCount = 0,
+    bool IsForensicHoldActive = false);
 
 public sealed record TelemetryOverviewResponse(
-    IReadOnlyList<TelemetrySandboxOverviewItem> Items);
+    IReadOnlyList<TelemetrySandboxOverviewItem> Items,
+    string? Etag = null,
+    bool NotModified = false);
 
 public sealed record TelemetryPageQueryRequest(
     string SandboxId,
@@ -223,7 +268,9 @@ public sealed record TelemetryPageQueryRequest(
     bool SortDescending = false,
     string? LocateItemKey = null,
     bool IncludeIcons = true,
-    TelemetryFilterGroup? FilterGroup = null);
+    TelemetryFilterGroup? FilterGroup = null,
+    long? CursorSequence = null,
+    string? CursorDirection = null);
 
 public sealed record TelemetryPageResponse(
     string SandboxId,
@@ -242,7 +289,8 @@ public sealed record TelemetryPageResponse(
     IReadOnlyList<TelemetryNetworkEvent>? Network = null,
     IReadOnlyDictionary<int, string>? ProcessImagePathsByPid = null,
     IReadOnlyDictionary<string, string>? ProcessIconsBase64 = null,
-    IReadOnlyList<TelemetryApiEvent>? ApiEvents = null);
+    IReadOnlyList<TelemetryApiEvent>? ApiEvents = null,
+    IReadOnlyList<TelemetrySecuritySignal>? SecuritySignals = null);
 
 public sealed record GuestTelemetryBatch(
     long LastSequence,
@@ -255,7 +303,90 @@ public sealed record GuestTelemetryBatch(
     long? ProcessRevision = null,
     IReadOnlyList<TelemetryApiEvent>? ApiEvents = null,
     IReadOnlyList<TelemetrySecuritySignal>? SecuritySignals = null,
-    IReadOnlyList<TelemetryHealthMetric>? HealthMetrics = null);
+    IReadOnlyList<TelemetryHealthMetric>? HealthMetrics = null,
+    TelemetryCategoryDropDelta? CategoryDropDelta = null,
+    IReadOnlyList<TelemetryProcessCpuDelta>? ProcessCpuDeltas = null);
+
+public sealed record GetProcessIconsRequest(
+    string SandboxId,
+    IReadOnlyList<string> ImagePaths);
+
+public sealed record GetProcessIconsResponse(
+    string SandboxId,
+    IReadOnlyDictionary<string, string> ProcessIconsBase64);
+
+public sealed record SandboxTimelineRequest(
+    string SandboxId,
+    int Page = 1,
+    int PageSize = 500,
+    long? CursorSequence = null,
+    string? CursorDirection = null,
+    DateTimeOffset? WindowStartUtc = null,
+    DateTimeOffset? WindowEndUtc = null,
+    int? ProcessId = null,
+    ulong? ProcessStartKey = null,
+    IReadOnlyList<string>? Categories = null,
+    TelemetrySignalSeverity? MinSeverity = null,
+    string? SearchText = null,
+    int BucketCount = 128,
+    bool IncludeProcessSpans = true,
+    bool IncludeDensityBuckets = true);
+
+public sealed record TimelineProcessSpanDto(
+    string InstanceKey,
+    int ProcessId,
+    int ParentProcessId,
+    ulong ProcessStartKey,
+    string ImageName,
+    string? ImagePath,
+    DateTimeOffset StartedAtUtc,
+    DateTimeOffset? ExitedAtUtc,
+    bool IsAlive,
+    bool IsTrackedRoot,
+    int Depth,
+    TelemetrySignalSeverity MaxSeverity = TelemetrySignalSeverity.Info,
+    int SignalCount = 0,
+    int EventCount = 0);
+
+public sealed record TimelineDensityBucketDto(
+    int BucketIndex,
+    DateTimeOffset StartUtc,
+    DateTimeOffset EndUtc,
+    int TotalCount,
+    int FileCount,
+    int RegistryCount,
+    int NetworkCount,
+    int ApiCount,
+    int SignalCount,
+    TelemetrySignalSeverity MaxSeverity = TelemetrySignalSeverity.Info);
+
+public sealed record TimelineEventDto(
+    long Sequence,
+    DateTimeOffset TimestampUtc,
+    string Category,
+    string Action,
+    string Target,
+    string? Detail,
+    int ProcessId,
+    ulong ProcessStartKey,
+    string? ProcessName,
+    TelemetrySignalSeverity Severity = TelemetrySignalSeverity.Info,
+    TelemetryTrustLevel TrustLevel = TelemetryTrustLevel.GuestReported,
+    TelemetrySource Source = TelemetrySource.LiveKernel,
+    bool IsHighlighted = false);
+
+public sealed record SandboxTimelineResponse(
+    string SandboxId,
+    int Page,
+    int PageSize,
+    int TotalCount,
+    int TotalPages,
+    long LastSequence,
+    DateTimeOffset? SessionStartUtc,
+    DateTimeOffset? SessionEndUtc,
+    IReadOnlyList<TimelineProcessSpanDto> ProcessSpans,
+    IReadOnlyList<TimelineDensityBucketDto> DensityBuckets,
+    IReadOnlyList<TimelineEventDto> Events);
 
 public sealed record ExtractArtifactsRequest(
     string SandboxId,

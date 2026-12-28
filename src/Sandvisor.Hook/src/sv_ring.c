@@ -155,6 +155,21 @@ static void CloseHandleIfValid(_In_opt_ HANDLE handle) {
   }
 }
 
+// Opt-in Dekker edge-triggered wakeup for bulk API and inline memory payload publishes.
+// Caller MUST have release-stored `commit_pos` immediately before invoking this helper.
+static void MaybeSignalDataReady(void) {
+  if (g_data_ready_event == NULL) {
+    return;
+  }
+  SvAtomicMemoryBarrier();
+  if (g_control_page != NULL &&
+      (SvAtomicLoadU32(&g_control_page->flags) & kSvControlFlagEdgeWakeup) != 0u &&
+      SvAtomicLoadU32(&g_control_page->consumer_sleeping) == 0u) {
+    return;
+  }
+  (void)NtSetEvent(g_data_ready_event, NULL);
+}
+
 _Use_decl_annotations_ NTSTATUS SvRingInit(const SvBootstrapBlock* block) {
   if (block == NULL) {
     return STATUS_INVALID_PARAMETER;
@@ -405,10 +420,7 @@ static bool PublishApiEventInternal(
   rec_hdr->sequence = seq;
 
   SvAtomicStoreU64(&rec_hdr->commit_pos, record_pos + 1u);
-
-  if (g_data_ready_event != NULL) {
-    (void)NtSetEvent(g_data_ready_event, NULL);
-  }
+  MaybeSignalDataReady();
   return true;
 }
 
@@ -572,10 +584,7 @@ _Use_decl_annotations_ bool SvRingPublishMemoryPayload(SvMemoryPayloadReason rea
   rec_hdr->sequence = seq;
 
   SvAtomicStoreU64(&rec_hdr->commit_pos, record_pos + 1u);
-
-  if (g_data_ready_event != NULL) {
-    (void)NtSetEvent(g_data_ready_event, NULL);
-  }
+  MaybeSignalDataReady();
   return true;
 }
 

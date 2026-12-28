@@ -95,7 +95,7 @@ public sealed partial class InspectorViewModel
         _isProcessTreeHierarchical = !_processExplicitSort
             && !IsProcessSignalsOnly
             && string.IsNullOrWhiteSpace(ProcessSearchText)
-            && !HasActiveFilterForTab(InspectorTab.ProcessTree);
+            && !HasActiveFilterForTab(TelemetryPageTab.ProcessTree);
 
         // If locating a specific process from Graph, ensure none of its ancestors remain collapsed.
         if (_isProcessTreeHierarchical
@@ -150,38 +150,168 @@ public sealed partial class InspectorViewModel
 
     private int? RebuildVisibleProcessTreeRows(string? activeSelectionKey, string? locateItemKey = null)
     {
-        PagedProcesses.Clear();
-        _processParentKeys.Clear();
-
-        int? locatedVisibleIndex = null;
-        ProcessLocateKey? locateKey = TryParseProcessLocateKey(locateItemKey);
-
-        if (_rawProcessPageItems.Count == 0)
+        bool prevSyncing = _syncingListSelection;
+        _syncingListSelection = true;
+        try
         {
-            OnPropertyChanged(nameof(HasPagedProcesses));
-            OnPropertyChanged(nameof(HasNoPagedProcesses));
-            NotifyProcessTreeControlsChanged();
-            return null;
-        }
+            PagedProcesses.Clear();
+            _processParentKeys.Clear();
 
-        if (!_isProcessTreeHierarchical || IsProcessSignalsOnly)
-        {
+            int? locatedVisibleIndex = null;
+            InspectorProcessRow? matchedSelected = null;
+            ProcessLocateKey? locateKey = TryParseProcessLocateKey(locateItemKey);
+
+            if (_rawProcessPageItems.Count == 0)
+            {
+                SelectedProcessRow = null;
+                OnPropertyChanged(nameof(HasPagedProcesses));
+                OnPropertyChanged(nameof(HasNoPagedProcesses));
+                NotifyProcessTreeControlsChanged();
+                return null;
+            }
+
+            if (!_isProcessTreeHierarchical || IsProcessSignalsOnly)
+            {
+                for (int i = 0; i < _rawProcessPageItems.Count; i++)
+                {
+                    TelemetryProcessRecord proc = _rawProcessPageItems[i];
+                    IReadOnlyList<TelemetrySecuritySignal> procSignals = GetSignalsForProcess(proc);
+                    string itemKey = GetProcessItemKey(proc);
+                    Bitmap? icon = _iconCache.TryGet(proc.ImagePath);
+                    var row = new InspectorProcessRow(
+                        record: proc,
+                        depth: 0,
+                        iconBitmap: icon,
+                        nodeKey: itemKey,
+                        showTreeToggleSlot: false,
+                        signals: procSignals)
+                    {
+                        IsSelected = string.Equals(itemKey, activeSelectionKey, StringComparison.Ordinal)
+                            || (locateKey.HasValue && MatchesProcessLocateKey(proc, locateKey.Value)),
+                    };
+
+                    if (locateKey.HasValue && MatchesProcessLocateKey(proc, locateKey.Value) && !locatedVisibleIndex.HasValue)
+                    {
+                        locatedVisibleIndex = PagedProcesses.Count;
+                    }
+
+                    if (matchedSelected is null && row.IsSelected)
+                    {
+                        matchedSelected = row;
+                    }
+
+                    PagedProcesses.Add(row);
+                }
+
+                SelectedProcessRow = matchedSelected;
+                OnPropertyChanged(nameof(HasPagedProcesses));
+                OnPropertyChanged(nameof(HasNoPagedProcesses));
+                NotifyProcessTreeControlsChanged();
+                return locatedVisibleIndex;
+            }
+
+            BuildProcessLookup(
+                _rawProcessPageItems,
+                out Dictionary<string, TelemetryProcessRecord> byKey,
+                out Dictionary<string, string?> parentKeyByNodeKey,
+                out Dictionary<string, List<string>> childrenByParentKey);
+
+            List<string> roots = [];
             for (int i = 0; i < _rawProcessPageItems.Count; i++)
             {
-                TelemetryProcessRecord proc = _rawProcessPageItems[i];
-                IReadOnlyList<TelemetrySecuritySignal> procSignals = GetSignalsForProcess(proc);
-                string itemKey = GetProcessItemKey(proc);
+                string key = GetProcessItemKey(_rawProcessPageItems[i]);
+                if (!parentKeyByNodeKey.TryGetValue(key, out string? parentKey) || parentKey is null)
+                {
+                    roots.Add(key);
+                }
+            }
+
+            int CompareKeys(string aKey, string bKey)
+            {
+                TelemetryProcessRecord a = byKey[aKey];
+                TelemetryProcessRecord b = byKey[bKey];
+                int rootCmp = b.IsTrackedRoot.CompareTo(a.IsTrackedRoot);
+                if (rootCmp != 0)
+                {
+                    return rootCmp;
+                }
+
+                int timeCmp = a.StartedAtUtc.CompareTo(b.StartedAtUtc);
+                return timeCmp != 0 ? timeCmp : a.ProcessId.CompareTo(b.ProcessId);
+            }
+
+            roots.Sort(CompareKeys);
+            foreach (KeyValuePair<string, List<string>> pair in childrenByParentKey)
+            {
+                pair.Value.Sort(CompareKeys);
+                if (pair.Value.Count > 0)
+                {
+                    _processParentKeys.Add(pair.Key);
+                }
+            }
+
+            // Prune stale collapsed keys that no longer have children in the current page.
+            _collapsedProcessKeys.RemoveWhere(key => !_processParentKeys.Contains(key));
+
+            bool anyParentExists = _processParentKeys.Count > 0;
+            Dictionary<string, int> descendantCountCache = new(StringComparer.Ordinal);
+            HashSet<string> countGuard = new(StringComparer.Ordinal);
+
+            int CountDescendants(string key)
+            {
+                if (descendantCountCache.TryGetValue(key, out int cached))
+                {
+                    return cached;
+                }
+
+                if (!countGuard.Add(key))
+                {
+                    return 0;
+                }
+
+                int total = 0;
+                if (childrenByParentKey.TryGetValue(key, out List<string>? kids))
+                {
+                    for (int i = 0; i < kids.Count; i++)
+                    {
+                        total += 1 + CountDescendants(kids[i]);
+                    }
+                }
+
+                countGuard.Remove(key);
+                descendantCountCache[key] = total;
+                return total;
+            }
+
+            HashSet<string> visited = new(StringComparer.Ordinal);
+
+            void Walk(string key, int depth, bool isLastSibling, ulong ancestorMask)
+            {
+                if (!visited.Add(key) || !byKey.TryGetValue(key, out TelemetryProcessRecord? proc))
+                {
+                    return;
+                }
+
+                bool hasChildren = childrenByParentKey.TryGetValue(key, out List<string>? kids) && kids.Count > 0;
+                bool isCollapsed = hasChildren && _collapsedProcessKeys.Contains(key);
+                int hiddenCount = isCollapsed ? CountDescendants(key) : 0;
+
                 Bitmap? icon = _iconCache.TryGet(proc.ImagePath);
+                IReadOnlyList<TelemetrySecuritySignal> procSignals = GetSignalsForProcess(proc);
                 var row = new InspectorProcessRow(
                     record: proc,
-                    depth: 0,
+                    depth: depth,
                     iconBitmap: icon,
-                    nodeKey: itemKey,
-                    showTreeToggleSlot: false,
+                    nodeKey: key,
+                    isLastSibling: isLastSibling,
+                    ancestorContinuesMask: ancestorMask,
+                    hasChildren: hasChildren,
+                    isCollapsed: isCollapsed,
+                    hiddenDescendantCount: hiddenCount,
+                    showTreeToggleSlot: anyParentExists,
                     signals: procSignals)
                 {
-                    IsSelected = string.Equals(itemKey, activeSelectionKey, StringComparison.Ordinal)
-                        || (locateKey.HasValue && MatchesProcessLocateKey(proc, locateKey.Value)),
+                    IsSelected = string.Equals(key, activeSelectionKey, StringComparison.Ordinal),
                 };
 
                 if (locateKey.HasValue && MatchesProcessLocateKey(proc, locateKey.Value) && !locatedVisibleIndex.HasValue)
@@ -189,168 +319,61 @@ public sealed partial class InspectorViewModel
                     locatedVisibleIndex = PagedProcesses.Count;
                 }
 
+                if (matchedSelected is null && row.IsSelected)
+                {
+                    matchedSelected = row;
+                }
+
                 PagedProcesses.Add(row);
+
+                if (!hasChildren || kids is null)
+                {
+                    return;
+                }
+
+                if (isCollapsed)
+                {
+                    MarkDescendantsVisited(kids, childrenByParentKey, visited);
+                    return;
+                }
+
+                ulong childMask = ancestorMask;
+                if (depth > 0 && depth <= 63 && !isLastSibling)
+                {
+                    childMask |= 1UL << (depth - 1);
+                }
+
+                for (int i = 0; i < kids.Count; i++)
+                {
+                    Walk(kids[i], depth + 1, isLastSibling: i == kids.Count - 1, childMask);
+                }
             }
 
+            for (int i = 0; i < roots.Count; i++)
+            {
+                Walk(roots[i], depth: 0, isLastSibling: i == roots.Count - 1, ancestorMask: 0UL);
+            }
+
+            // Cycle-safe fallback for any disconnected cycle nodes.
+            for (int i = 0; i < _rawProcessPageItems.Count; i++)
+            {
+                string key = GetProcessItemKey(_rawProcessPageItems[i]);
+                if (!visited.Contains(key))
+                {
+                    Walk(key, depth: 0, isLastSibling: true, ancestorMask: 0UL);
+                }
+            }
+
+            SelectedProcessRow = matchedSelected;
             OnPropertyChanged(nameof(HasPagedProcesses));
             OnPropertyChanged(nameof(HasNoPagedProcesses));
             NotifyProcessTreeControlsChanged();
             return locatedVisibleIndex;
         }
-
-        BuildProcessLookup(
-            _rawProcessPageItems,
-            out Dictionary<string, TelemetryProcessRecord> byKey,
-            out Dictionary<string, string?> parentKeyByNodeKey,
-            out Dictionary<string, List<string>> childrenByParentKey);
-
-        List<string> roots = [];
-        for (int i = 0; i < _rawProcessPageItems.Count; i++)
+        finally
         {
-            string key = GetProcessItemKey(_rawProcessPageItems[i]);
-            if (!parentKeyByNodeKey.TryGetValue(key, out string? parentKey) || parentKey is null)
-            {
-                roots.Add(key);
-            }
+            _syncingListSelection = prevSyncing;
         }
-
-        int CompareKeys(string aKey, string bKey)
-        {
-            TelemetryProcessRecord a = byKey[aKey];
-            TelemetryProcessRecord b = byKey[bKey];
-            int rootCmp = b.IsTrackedRoot.CompareTo(a.IsTrackedRoot);
-            if (rootCmp != 0)
-            {
-                return rootCmp;
-            }
-
-            int timeCmp = a.StartedAtUtc.CompareTo(b.StartedAtUtc);
-            return timeCmp != 0 ? timeCmp : a.ProcessId.CompareTo(b.ProcessId);
-        }
-
-        roots.Sort(CompareKeys);
-        foreach (KeyValuePair<string, List<string>> pair in childrenByParentKey)
-        {
-            pair.Value.Sort(CompareKeys);
-            if (pair.Value.Count > 0)
-            {
-                _processParentKeys.Add(pair.Key);
-            }
-        }
-
-        // Prune stale collapsed keys that no longer have children in the current page.
-        _collapsedProcessKeys.RemoveWhere(key => !_processParentKeys.Contains(key));
-
-        bool anyParentExists = _processParentKeys.Count > 0;
-        Dictionary<string, int> descendantCountCache = new(StringComparer.Ordinal);
-        HashSet<string> countGuard = new(StringComparer.Ordinal);
-
-        int CountDescendants(string key)
-        {
-            if (descendantCountCache.TryGetValue(key, out int cached))
-            {
-                return cached;
-            }
-
-            if (!countGuard.Add(key))
-            {
-                return 0;
-            }
-
-            int total = 0;
-            if (childrenByParentKey.TryGetValue(key, out List<string>? kids))
-            {
-                for (int i = 0; i < kids.Count; i++)
-                {
-                    total += 1 + CountDescendants(kids[i]);
-                }
-            }
-
-            countGuard.Remove(key);
-            descendantCountCache[key] = total;
-            return total;
-        }
-
-        HashSet<string> visited = new(StringComparer.Ordinal);
-
-        void Walk(string key, int depth, bool isLastSibling, ulong ancestorMask)
-        {
-            if (!visited.Add(key) || !byKey.TryGetValue(key, out TelemetryProcessRecord? proc))
-            {
-                return;
-            }
-
-            bool hasChildren = childrenByParentKey.TryGetValue(key, out List<string>? kids) && kids.Count > 0;
-            bool isCollapsed = hasChildren && _collapsedProcessKeys.Contains(key);
-            int hiddenCount = isCollapsed ? CountDescendants(key) : 0;
-
-            Bitmap? icon = _iconCache.TryGet(proc.ImagePath);
-            IReadOnlyList<TelemetrySecuritySignal> procSignals = GetSignalsForProcess(proc);
-            var row = new InspectorProcessRow(
-                record: proc,
-                depth: depth,
-                iconBitmap: icon,
-                nodeKey: key,
-                isLastSibling: isLastSibling,
-                ancestorContinuesMask: ancestorMask,
-                hasChildren: hasChildren,
-                isCollapsed: isCollapsed,
-                hiddenDescendantCount: hiddenCount,
-                showTreeToggleSlot: anyParentExists,
-                signals: procSignals)
-            {
-                IsSelected = string.Equals(key, activeSelectionKey, StringComparison.Ordinal),
-            };
-
-            if (locateKey.HasValue && MatchesProcessLocateKey(proc, locateKey.Value) && !locatedVisibleIndex.HasValue)
-            {
-                locatedVisibleIndex = PagedProcesses.Count;
-            }
-
-            PagedProcesses.Add(row);
-
-            if (!hasChildren || kids is null)
-            {
-                return;
-            }
-
-            if (isCollapsed)
-            {
-                MarkDescendantsVisited(kids, childrenByParentKey, visited);
-                return;
-            }
-
-            ulong childMask = ancestorMask;
-            if (depth > 0 && depth <= 63 && !isLastSibling)
-            {
-                childMask |= 1UL << (depth - 1);
-            }
-
-            for (int i = 0; i < kids.Count; i++)
-            {
-                Walk(kids[i], depth + 1, isLastSibling: i == kids.Count - 1, childMask);
-            }
-        }
-
-        for (int i = 0; i < roots.Count; i++)
-        {
-            Walk(roots[i], depth: 0, isLastSibling: i == roots.Count - 1, ancestorMask: 0UL);
-        }
-
-        // Cycle-safe fallback for any disconnected cycle nodes.
-        for (int i = 0; i < _rawProcessPageItems.Count; i++)
-        {
-            string key = GetProcessItemKey(_rawProcessPageItems[i]);
-            if (!visited.Contains(key))
-            {
-                Walk(key, depth: 0, isLastSibling: true, ancestorMask: 0UL);
-            }
-        }
-
-        OnPropertyChanged(nameof(HasPagedProcesses));
-        OnPropertyChanged(nameof(HasNoPagedProcesses));
-        NotifyProcessTreeControlsChanged();
-        return locatedVisibleIndex;
     }
 
     private static void MarkDescendantsVisited(

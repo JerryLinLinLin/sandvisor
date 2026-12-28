@@ -23,6 +23,8 @@ internal static class TelemetryFilterSqlBuilder
         ApiCategory = 6,
         ApiFlagged = 7,
         ArtifactSource = 8,
+        SignalSeverity = 9,
+        TrustLevel = 10,
     }
 
     private enum BoolDomain
@@ -128,6 +130,28 @@ internal static class TelemetryFilterSqlBuilder
         ["callertier"] = new("caller_trust_tier", FieldKind.Integer),
         ["callertrusttier"] = new("caller_trust_tier", FieldKind.Integer),
         ["flagged"] = new("caller_trust_tier", FieldKind.ApiFlagged),
+        ["source"] = new("source", FieldKind.TelemetrySource),
+    };
+
+    private static readonly Dictionary<string, FieldSpec> s_securitySignalFields = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["seq"] = new("sequence", FieldKind.Integer),
+        ["sequence"] = new("sequence", FieldKind.Integer),
+        ["time"] = new("timestamp_utc", FieldKind.Text),
+        ["timestamp"] = new("timestamp_utc", FieldKind.Text),
+        ["code"] = new("signal_code", FieldKind.Text),
+        ["signalcode"] = new("signal_code", FieldKind.Text),
+        ["category"] = new("category", FieldKind.Text),
+        ["severity"] = new("severity", FieldKind.SignalSeverity),
+        ["trust"] = new("trust_level", FieldKind.TrustLevel),
+        ["trustlevel"] = new("trust_level", FieldKind.TrustLevel),
+        ["score"] = new("score", FieldKind.Integer),
+        ["summary"] = new("summary", FieldKind.Text),
+        ["detail"] = new("detail", FieldKind.Text),
+        ["process"] = new("process_name", FieldKind.Text),
+        ["processname"] = new("process_name", FieldKind.Text),
+        ["pid"] = new("process_id", FieldKind.Integer),
+        ["processid"] = new("process_id", FieldKind.Integer),
         ["source"] = new("source", FieldKind.TelemetrySource),
     };
 
@@ -291,6 +315,7 @@ internal static class TelemetryFilterSqlBuilder
             TelemetryPageTab.Registry => s_registryFields,
             TelemetryPageTab.Network => s_networkFields,
             TelemetryPageTab.Api => s_apiFields,
+            TelemetryPageTab.SecuritySignals => s_securitySignalFields,
             _ => null,
         };
     }
@@ -313,6 +338,8 @@ internal static class TelemetryFilterSqlBuilder
             FieldKind.ApiCategory => BuildApiCategoryClause(op, value, paramName, parameters),
             FieldKind.ApiFlagged => BuildApiFlaggedClause(op, value),
             FieldKind.ArtifactSource => BuildArtifactSourceClause(op, value),
+            FieldKind.SignalSeverity => BuildSignalSeverityClause(spec.ColumnExpression, op, value, paramName, parameters),
+            FieldKind.TrustLevel => BuildTrustLevelClause(spec.ColumnExpression, op, value, paramName, parameters),
             _ => "1 = 0",
         };
     }
@@ -575,6 +602,16 @@ internal static class TelemetryFilterSqlBuilder
         };
     }
 
+    internal const int ApiCategoryCodeLegacy = 0;
+    internal const int ApiCategoryCodeProcess = 1;
+    internal const int ApiCategoryCodeMemory = 2;
+    internal const int ApiCategoryCodeFile = 3;
+    internal const int ApiCategoryCodeRegistry = 4;
+    internal const int ApiCategoryCodeNetwork = 5;
+    internal const int ApiCategoryCodeCrypto = 6;
+    internal const int ApiCategoryCodeScript = 7;
+    internal const int ApiCategoryCodeSystem = 8;
+
     private const string NormalizedCategoryExpr =
         "REPLACE(REPLACE(REPLACE(REPLACE(LOWER(COALESCE(category, '')), '-', ''), '_', ''), '/', ''), ' ', '')";
 
@@ -602,43 +639,116 @@ internal static class TelemetryFilterSqlBuilder
     private const string ScriptCanonicalPredicate =
         $"({NormalizedCategoryExpr} IN ('script', 'scriptdecompression'))";
 
+    private const string SystemCanonicalPredicate =
+        $"(NOT ({ProcessCanonicalPredicate} OR {MemoryCanonicalPredicate} OR {FileCanonicalPredicate} OR {RegistryCanonicalPredicate} OR {NetworkCanonicalPredicate} OR {CryptoCanonicalPredicate} OR {ScriptCanonicalPredicate}))";
+
     internal const string ApiFlaggedSqlPredicate =
         $"(caller_trust_tier >= 2 OR {NormalizedCategoryExpr} IN ('antievasion', 'evasion', 'integrity', 'unhook', 'tamper', 'syscallmonitor') OR UPPER(COALESCE(return_status, '')) LIKE '%TAMPER%')";
 
+    internal static int ComputeApiCategoryCode(string? category, string? moduleName)
+    {
+        string normalizedCat = NormalizeApiCategoryToken(category);
+        string normalizedMod = string.IsNullOrWhiteSpace(moduleName)
+            ? string.Empty
+            : moduleName.Trim().ToLowerInvariant();
+
+        if (normalizedCat is "process" or "processthread" or "lifecycle"
+            || (normalizedCat == "goruntime" && normalizedMod == "go:os/exec"))
+        {
+            return ApiCategoryCodeProcess;
+        }
+
+        if (normalizedCat is "memory" or "memoryloader")
+        {
+            return ApiCategoryCodeMemory;
+        }
+
+        if (normalizedCat is "file" or "filesystem")
+        {
+            return ApiCategoryCodeFile;
+        }
+
+        if (normalizedCat == "registry")
+        {
+            return ApiCategoryCodeRegistry;
+        }
+
+        if (normalizedCat == "network"
+            || (normalizedCat == "goruntime" && normalizedMod is "go:net" or "go:net/http"))
+        {
+            return ApiCategoryCodeNetwork;
+        }
+
+        if (normalizedCat is "crypto" or "cryptotls"
+            || (normalizedCat == "goruntime" && normalizedMod == "go:crypto/tls"))
+        {
+            return ApiCategoryCodeCrypto;
+        }
+
+        if (normalizedCat is "script" or "scriptdecompression")
+        {
+            return ApiCategoryCodeScript;
+        }
+
+        return ApiCategoryCodeSystem;
+    }
+
     internal static bool TryBuildCanonicalApiCategoryPredicate(string rawValue, out string predicate)
     {
+        // Uses indexed category_code = <code> for all v6 rows while preserving O(1)-migrated
+        // legacy v5 rows (category_code = 0) via exact fallback predicate evaluation.
         switch (rawValue.Trim().ToLowerInvariant())
         {
             case "process":
-                predicate = ProcessCanonicalPredicate;
+                predicate = $"(category_code = {ApiCategoryCodeProcess} OR (category_code = {ApiCategoryCodeLegacy} AND {ProcessCanonicalPredicate}))";
                 return true;
             case "memory":
-                predicate = MemoryCanonicalPredicate;
+                predicate = $"(category_code = {ApiCategoryCodeMemory} OR (category_code = {ApiCategoryCodeLegacy} AND {MemoryCanonicalPredicate}))";
                 return true;
             case "file":
-                predicate = FileCanonicalPredicate;
+                predicate = $"(category_code = {ApiCategoryCodeFile} OR (category_code = {ApiCategoryCodeLegacy} AND {FileCanonicalPredicate}))";
                 return true;
             case "registry":
-                predicate = RegistryCanonicalPredicate;
+                predicate = $"(category_code = {ApiCategoryCodeRegistry} OR (category_code = {ApiCategoryCodeLegacy} AND {RegistryCanonicalPredicate}))";
                 return true;
             case "network":
-                predicate = NetworkCanonicalPredicate;
+                predicate = $"(category_code = {ApiCategoryCodeNetwork} OR (category_code = {ApiCategoryCodeLegacy} AND {NetworkCanonicalPredicate}))";
                 return true;
             case "crypto":
-                predicate = CryptoCanonicalPredicate;
+                predicate = $"(category_code = {ApiCategoryCodeCrypto} OR (category_code = {ApiCategoryCodeLegacy} AND {CryptoCanonicalPredicate}))";
                 return true;
             case "script":
-                predicate = ScriptCanonicalPredicate;
+                predicate = $"(category_code = {ApiCategoryCodeScript} OR (category_code = {ApiCategoryCodeLegacy} AND {ScriptCanonicalPredicate}))";
                 return true;
             case "system":
-                // Exact complement of the 7 specific canonical categories so every non-matching
-                // or future category displayed as "System" in the UI matches "System" in SQLite.
-                predicate = $"(NOT ({ProcessCanonicalPredicate} OR {MemoryCanonicalPredicate} OR {FileCanonicalPredicate} OR {RegistryCanonicalPredicate} OR {NetworkCanonicalPredicate} OR {CryptoCanonicalPredicate} OR {ScriptCanonicalPredicate}))";
+                predicate = $"(category_code = {ApiCategoryCodeSystem} OR (category_code = {ApiCategoryCodeLegacy} AND {SystemCanonicalPredicate}))";
                 return true;
             default:
                 predicate = string.Empty;
                 return false;
         }
+    }
+
+    private static string NormalizeApiCategoryToken(string? category)
+    {
+        if (string.IsNullOrWhiteSpace(category))
+        {
+            return string.Empty;
+        }
+
+        var sb = new StringBuilder(category.Length);
+        for (int i = 0; i < category.Length; i++)
+        {
+            char c = category[i];
+            if (c is '-' or '_' or '/' or ' ')
+            {
+                continue;
+            }
+
+            sb.Append(char.ToLowerInvariant(c));
+        }
+
+        return sb.ToString();
     }
 
     private static string BuildApiCategoryClause(
@@ -697,6 +807,129 @@ internal static class TelemetryFilterSqlBuilder
         return op is TelemetryFilterOperator.NotEquals or TelemetryFilterOperator.NotContains
             ? $"NOT ({predicate})"
             : predicate;
+    }
+
+    private static string BuildSignalSeverityClause(
+        string column,
+        TelemetryFilterOperator op,
+        string value,
+        string paramName,
+        List<SqliteParameter> parameters)
+    {
+        if (!TryParseSignalSeverityValue(value, out int severityValue))
+        {
+            return op is TelemetryFilterOperator.NotEquals or TelemetryFilterOperator.NotContains
+                ? "1 = 1"
+                : "1 = 0";
+        }
+
+        parameters.Add(new SqliteParameter(paramName, severityValue));
+        return op switch
+        {
+            TelemetryFilterOperator.Equals
+                or TelemetryFilterOperator.Contains
+                or TelemetryFilterOperator.StartsWith => $"{column} = {paramName}",
+            TelemetryFilterOperator.NotEquals
+                or TelemetryFilterOperator.NotContains => $"{column} <> {paramName}",
+            TelemetryFilterOperator.GreaterThan => $"{column} > {paramName}",
+            TelemetryFilterOperator.LessThan => $"{column} < {paramName}",
+            _ => "1 = 0",
+        };
+    }
+
+    private static string BuildTrustLevelClause(
+        string column,
+        TelemetryFilterOperator op,
+        string value,
+        string paramName,
+        List<SqliteParameter> parameters)
+    {
+        if (!TryParseTrustLevelValue(value, out int trustValue))
+        {
+            return op is TelemetryFilterOperator.NotEquals or TelemetryFilterOperator.NotContains
+                ? "1 = 1"
+                : "1 = 0";
+        }
+
+        parameters.Add(new SqliteParameter(paramName, trustValue));
+        return op switch
+        {
+            TelemetryFilterOperator.Equals
+                or TelemetryFilterOperator.Contains
+                or TelemetryFilterOperator.StartsWith => $"{column} = {paramName}",
+            TelemetryFilterOperator.NotEquals
+                or TelemetryFilterOperator.NotContains => $"{column} <> {paramName}",
+            TelemetryFilterOperator.GreaterThan => $"{column} > {paramName}",
+            TelemetryFilterOperator.LessThan => $"{column} < {paramName}",
+            _ => "1 = 0",
+        };
+    }
+
+    private static bool TryParseSignalSeverityValue(string rawValue, out int severityValue)
+    {
+        severityValue = 0;
+        string trimmed = rawValue.Trim();
+        if (trimmed.Length == 0)
+        {
+            return false;
+        }
+
+        if (int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out int numeric)
+            && numeric is >= 0 and <= 4)
+        {
+            severityValue = numeric;
+            return true;
+        }
+
+        switch (trimmed.ToLowerInvariant())
+        {
+            case "info" or "informational":
+                severityValue = (int)TelemetrySignalSeverity.Info;
+                return true;
+            case "low":
+                severityValue = (int)TelemetrySignalSeverity.Low;
+                return true;
+            case "medium" or "med":
+                severityValue = (int)TelemetrySignalSeverity.Medium;
+                return true;
+            case "high":
+                severityValue = (int)TelemetrySignalSeverity.High;
+                return true;
+            case "critical" or "crit":
+                severityValue = (int)TelemetrySignalSeverity.Critical;
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static bool TryParseTrustLevelValue(string rawValue, out int trustValue)
+    {
+        trustValue = 0;
+        string trimmed = rawValue.Trim();
+        if (trimmed.Length == 0)
+        {
+            return false;
+        }
+
+        if (int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out int numeric)
+            && numeric is 0 or 1)
+        {
+            trustValue = numeric;
+            return true;
+        }
+
+        switch (trimmed.ToLowerInvariant())
+        {
+            case "host" or "hostverified" or "host_verified" or "verified":
+                trustValue = (int)TelemetryTrustLevel.HostVerified;
+                return true;
+            case "guest" or "guestreported" or "guest_reported" or "reported":
+                trustValue = (int)TelemetryTrustLevel.GuestReported;
+                return true;
+            default:
+                return false;
+        }
     }
 
     private static bool TryParseTelemetrySourceValue(string rawValue, out int sourceValue)

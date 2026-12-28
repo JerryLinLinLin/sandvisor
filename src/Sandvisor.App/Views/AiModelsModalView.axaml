@@ -1,0 +1,647 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Class="Sandvisor.App.Views.AiModelsModalView"
+             x:DataType="vm:AiModelsModalViewModel"
+             HorizontalAlignment="Stretch"
+             VerticalAlignment="Center">
+
+  <UserControl.Styles>
+    <!-- Strictly view-scoped styles (never mutates shared Sandvisor.UI themes) -->
+    <Style Selector="Border.AiModelListRow">
+      <Setter Property="MinHeight" Value="42" />
+      <Setter Property="Padding" Value="12,7" />
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="Background" Value="Transparent" />
+    </Style>
+    <Style Selector="Border.AiModelListRow:pointerover">
+      <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+    </Style>
+    <Style Selector="Border.AiModelRoleTag">
+      <Setter Property="CornerRadius" Value="5" />
+      <Setter Property="Padding" Value="7,2" />
+      <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+    <Style Selector="Border.AiModelRoleTag TextBlock">
+      <Setter Property="FontSize" Value="11.5" />
+      <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+    </Style>
+    <Style Selector="Button.AiModelDiscloseBtn">
+      <Setter Property="Height" Value="32" />
+      <Setter Property="Padding" Value="10,0" />
+      <Setter Property="CornerRadius" Value="7" />
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+      <Setter Property="FontSize" Value="12.5" />
+      <Setter Property="FontWeight" Value="Medium" />
+    </Style>
+    <Style Selector="Button.AiModelDiscloseBtn:pointerover">
+      <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+      <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+    </Style>
+    <Style Selector="Button.AiModelDiscloseBtn TextBlock">
+      <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+    </Style>
+    <Style Selector="Button.AiModelDiscloseBtn:pointerover TextBlock">
+      <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+    </Style>
+  </UserControl.Styles>
+
+  <Border x:Name="AiModelsModalCard"
+          Classes="ModalCard"
+          Focusable="True"
+          HorizontalAlignment="Stretch"
+          MaxWidth="544"
+          MaxHeight="620"
+          CornerRadius="12"
+          Background="{DynamicResource MainBgBrush}"
+          BorderBrush="{DynamicResource PopBorderBrush}"
+          BorderThickness="1"
+          BoxShadow="0 16 40 -8 #380F172A"
+          ClipToBounds="True">
+    <Grid RowDefinitions="54,*,56">
+
+      <!-- HEADER (54px, exact AgentSkillModalView cadence) -->
+      <Border Grid.Row="0"
+              Height="54"
+              Padding="18,0,12,0"
+              CornerRadius="11,11,0,0"
+              Background="{DynamicResource MainBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,0,0,1">
+        <Grid ColumnDefinitions="Auto,Auto,*,Auto" VerticalAlignment="Center">
+          <Button x:Name="AiModelsBackButton"
+                  Grid.Column="0"
+                  Classes="IconBtn"
+                  IsVisible="{Binding IsEditingModelForm}"
+                  IsEnabled="{Binding CanInteract}"
+                  Command="{Binding CancelEditModelCommand}"
+                  ToolTip.Tip="{Binding AiModelsBackToListTooltip, Source={x:Static loc:Loc.Instance}}"
+                  Margin="0,0,6,0">
+            <controls:SvgIcon Kind="ChevronLeft" IconSize="16" />
+          </Button>
+          <controls:SvgIcon Grid.Column="1"
+                            Kind="Sparkles"
+                            IconSize="16"
+                            Foreground="{DynamicResource AccentTextBrush}"
+                            Margin="0,0,9,0"
+                            VerticalAlignment="Center" />
+          <TextBlock x:Name="AiModelsModalTitleText"
+                     Grid.Column="2"
+                     Text="{Binding ModalHeaderTitle}"
+                     FontSize="14.5"
+                     FontWeight="SemiBold"
+                     TextTrimming="CharacterEllipsis"
+                     VerticalAlignment="Center" />
+          <Button x:Name="AiModelsCloseButton"
+                  Grid.Column="3"
+                  Classes="IconBtn"
+                  IsEnabled="{Binding CanInteract}"
+                  Command="{Binding CloseCommand}"
+                  ToolTip.Tip="{Binding CommonClose, Source={x:Static loc:Loc.Instance}}">
+            <controls:SvgIcon Kind="Close" IconSize="15" />
+          </Button>
+        </Grid>
+      </Border>
+
+      <!-- BODY: LIST VIEW (Icon-led + Collapsed-by-default Network & Privacy Disclosure) -->
+      <ScrollViewer Grid.Row="1"
+                    IsVisible="{Binding IsShowingList}"
+                    HorizontalScrollBarVisibility="Disabled"
+                    VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="10,10,10,14" Spacing="4">
+          <!-- Loading State -->
+          <StackPanel Orientation="Horizontal"
+                      Spacing="8"
+                      HorizontalAlignment="Center"
+                      Margin="0,24"
+                      IsVisible="{Binding IsLoading}">
+            <Panel Width="14" Height="14" VerticalAlignment="Center">
+              <Ellipse Width="14"
+                       Height="14"
+                       Stroke="{DynamicResource LineStrongBrush}"
+                       StrokeThickness="1.7" />
+              <Arc Classes="OnboardingSpinner"
+                   Width="14"
+                   Height="14"
+                   StartAngle="0"
+                   SweepAngle="105"
+                   Stroke="{DynamicResource AccentTextBrush}"
+                   StrokeThickness="1.7"
+                   StrokeLineCap="Round" />
+            </Panel>
+            <TextBlock Text="{Binding AiModelsLoading, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12.5"
+                       Foreground="{DynamicResource InkMutedBrush}"
+                       VerticalAlignment="Center" />
+          </StackPanel>
+
+          <!-- Model Rows -->
+          <ItemsControl x:Name="AiModelsListControl"
+                        ItemsSource="{Binding Models}"
+                        IsVisible="{Binding !IsLoading}">
+            <ItemsControl.ItemTemplate>
+              <DataTemplate x:DataType="vm:AiModelRowViewModel">
+                <Border Classes="AiModelListRow">
+                  <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="10">
+                    <!-- Cloud vs Local Lucide outline icon (zero tile box, endpoint URL in tooltip only) -->
+                    <Border Grid.Column="0"
+                            Background="Transparent"
+                            ToolTip.Tip="{Binding TransportTooltip}"
+                            VerticalAlignment="Center"
+                            Margin="2,0,0,0">
+                      <controls:SvgIcon Kind="{Binding TransportIcon}"
+                                        IconSize="16"
+                                        Foreground="{DynamicResource InkSecondaryBrush}"
+                                        VerticalAlignment="Center" />
+                    </Border>
+
+                    <!-- Model display name + compact role tag -->
+                    <Grid Grid.Column="1" ColumnDefinitions="*,Auto" ColumnSpacing="8" HorizontalAlignment="Left" VerticalAlignment="Center">
+                      <TextBlock Grid.Column="0"
+                                 Text="{Binding DisplayName}"
+                                 FontSize="13"
+                                 FontWeight="Medium"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center" />
+                      <Border Grid.Column="1"
+                              Classes="AiModelRoleTag"
+                              ToolTip.Tip="{Binding RoleTooltip}">
+                        <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                          <controls:SvgIcon Kind="{Binding RoleIcon}"
+                                            IconSize="11.5"
+                                            Foreground="{DynamicResource InkSecondaryBrush}"
+                                            VerticalAlignment="Center" />
+                          <TextBlock Text="{Binding RoleShortLabel}" VerticalAlignment="Center" />
+                        </StackPanel>
+                      </Border>
+                    </Grid>
+
+                    <!-- Quiet verification status dot / inline spinner (latency strictly in tooltip) -->
+                    <Panel Grid.Column="2" Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,4,0">
+                      <Panel Width="13" Height="13" IsVisible="{Binding IsTesting}" VerticalAlignment="Center" HorizontalAlignment="Center">
+                        <Ellipse Width="13"
+                                 Height="13"
+                                 Stroke="{DynamicResource LineStrongBrush}"
+                                 StrokeThickness="1.7" />
+                        <Arc Classes="OnboardingSpinner"
+                             Width="13"
+                             Height="13"
+                             StartAngle="0"
+                             SweepAngle="105"
+                             Stroke="{DynamicResource AccentTextBrush}"
+                             StrokeThickness="1.7"
+                             StrokeLineCap="Round" />
+                      </Panel>
+                      <Ellipse Classes="StatusDot On"
+                               IsVisible="{Binding ShowVerifiedDot}"
+                               ToolTip.Tip="{Binding StatusTooltip}"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center" />
+                      <Ellipse Classes="StatusDot Danger"
+                               IsVisible="{Binding ShowFailedDot}"
+                               ToolTip.Tip="{Binding StatusTooltip}"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center" />
+                    </Panel>
+
+                    <!-- Fixed-width aligned right action icons: [Zap] [Edit] [Trash] -->
+                    <Grid Grid.Column="3" ColumnDefinitions="28,28,28" ColumnSpacing="2" VerticalAlignment="Center">
+                      <Button Grid.Column="0"
+                              Classes="IconBtn"
+                              Width="28"
+                              Height="28"
+                              IsEnabled="{Binding CanTest}"
+                              Command="{Binding $parent[UserControl].((vm:AiModelsModalViewModel)DataContext).TestExistingModelCommand}"
+                              CommandParameter="{Binding}"
+                              ToolTip.Tip="{Binding AiModelsTestTooltip, Source={x:Static loc:Loc.Instance}}">
+                        <controls:SvgIcon Kind="Zap" IconSize="14" />
+                      </Button>
+                      <Button Grid.Column="1"
+                              Classes="IconBtn"
+                              Width="28"
+                              Height="28"
+                              IsVisible="{Binding CanModify}"
+                              Command="{Binding $parent[UserControl].((vm:AiModelsModalViewModel)DataContext).BeginEditModelCommand}"
+                              CommandParameter="{Binding}"
+                              ToolTip.Tip="{Binding AiModelsEditTooltip, Source={x:Static loc:Loc.Instance}}">
+                        <controls:SvgIcon Kind="Edit" IconSize="14" />
+                      </Button>
+                      <Button Grid.Column="2"
+                              Classes="IconBtn Danger"
+                              Width="28"
+                              Height="28"
+                              IsVisible="{Binding CanModify}"
+                              Command="{Binding $parent[UserControl].((vm:AiModelsModalViewModel)DataContext).DeleteModelCommand}"
+                              CommandParameter="{Binding}"
+                              ToolTip.Tip="{Binding AiModelsDeleteTooltip, Source={x:Static loc:Loc.Instance}}">
+                        <controls:SvgIcon Kind="Trash" IconSize="14" />
+                      </Button>
+                    </Grid>
+                  </Grid>
+                </Border>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+
+          <!-- Subtle hint when only built-in baseline exists -->
+          <TextBlock IsVisible="{Binding ShowEmptyCustomHint}"
+                     Text="{Binding AiModelsEmptyCustomHint, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="12"
+                     Foreground="{DynamicResource InkMutedBrush}"
+                     TextWrapping="Wrap"
+                     Margin="14,6,14,4" />
+
+          <!-- Hairline divider before Network & Privacy disclosure -->
+          <Border Height="1"
+                  Background="{DynamicResource LineBrush}"
+                  Margin="8,8,8,4" />
+
+          <!-- Collapsed-by-Default Network & Privacy Disclosure (Per-SID Proxy & Strict Redaction) -->
+          <StackPanel Spacing="8" Margin="4,0">
+            <Button x:Name="AiModelsNetworkPrivacyToggleButton"
+                    Classes="AiModelDiscloseBtn"
+                    Command="{Binding ToggleNetworkPrivacySectionCommand}">
+              <Grid ColumnDefinitions="Auto,*,Auto" VerticalAlignment="Center">
+                <controls:SvgIcon Grid.Column="0"
+                                  Kind="Lock"
+                                  IconSize="13.5"
+                                  Margin="0,0,8,0"
+                                  VerticalAlignment="Center" />
+                <TextBlock Grid.Column="1"
+                           Text="{Binding AiModelsNetworkPrivacyTitle, Source={x:Static loc:Loc.Instance}}"
+                           VerticalAlignment="Center" />
+                <Panel Grid.Column="2" VerticalAlignment="Center">
+                  <controls:SvgIcon Kind="ChevronDown"
+                                    IconSize="14"
+                                    IsVisible="{Binding IsNetworkPrivacyExpanded}" />
+                  <controls:SvgIcon Kind="ChevronRight"
+                                    IconSize="14"
+                                    IsVisible="{Binding !IsNetworkPrivacyExpanded}" />
+                </Panel>
+              </Grid>
+            </Button>
+
+            <Border x:Name="AiModelsNetworkPrivacyPanel"
+                    IsVisible="{Binding IsNetworkPrivacyExpanded}"
+                    CornerRadius="8"
+                    Padding="14,12"
+                    Margin="4,0,4,2"
+                    Background="{DynamicResource SubtleBgBrush}"
+                    BorderBrush="{DynamicResource LineBrush}"
+                    BorderThickness="1">
+              <StackPanel Spacing="12">
+                <!-- Per-SID Model Proxy URL -->
+                <StackPanel Spacing="5">
+                  <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                    <TextBlock Text="{Binding AiModelsProxyUrlLabel, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="12"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               VerticalAlignment="Center" />
+                    <controls:InfoTip Tip="{Binding AiModelsProxyUrlTip, Source={x:Static loc:Loc.Instance}}" />
+                  </StackPanel>
+                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+                    <TextBox x:Name="AiModelsProxyUrlTextBox"
+                             Grid.Column="0"
+                             Classes="Field"
+                             FontFamily="{StaticResource MonoFontFamily}"
+                             PlaceholderText="{Binding AiModelsProxyUrlPlaceholder, Source={x:Static loc:Loc.Instance}}"
+                             Text="{Binding ProxyUrl}"
+                             KeyDown="OnProxyUrlKeyDown" />
+                    <Button x:Name="AiModelsProxySaveButton"
+                            Grid.Column="1"
+                            Classes="BtnSecondary Compact"
+                            Height="29"
+                            IsEnabled="{Binding CanSaveProxy}"
+                            Command="{Binding SaveProxyUrlCommand}"
+                            Content="{Binding AiModelsProxySaveButton, Source={x:Static loc:Loc.Instance}}" />
+                  </Grid>
+                  <TextBlock IsVisible="{Binding HasProxyError}"
+                             Text="{Binding ProxyErrorMessage}"
+                             FontSize="11.5"
+                             Foreground="{DynamicResource DangerBrush}"
+                             TextWrapping="Wrap" />
+                </StackPanel>
+
+                <!-- Per-SID Strict Redaction Toggle -->
+                <Grid ColumnDefinitions="*,Auto" VerticalAlignment="Center">
+                  <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                    <TextBlock Text="{Binding AiModelsStrictRedactionLabel, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="12.5"
+                               Foreground="{DynamicResource InkBrush}"
+                               VerticalAlignment="Center" />
+                    <controls:InfoTip Tip="{Binding AiModelsStrictRedactionTip, Source={x:Static loc:Loc.Instance}}" />
+                  </StackPanel>
+                  <ToggleButton x:Name="AiModelsStrictRedactionToggle"
+                                Grid.Column="1"
+                                Classes="FlatToggle"
+                                IsEnabled="{Binding !IsSavingPreferences}"
+                                IsChecked="{Binding StrictRedaction}" />
+                </Grid>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </StackPanel>
+      </ScrollViewer>
+
+      <!-- BODY: ADD / EDIT CUSTOM ENDPOINT & API KEY FORM -->
+      <ScrollViewer Grid.Row="1"
+                    IsVisible="{Binding IsEditingModelForm}"
+                    HorizontalScrollBarVisibility="Disabled"
+                    VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="20,16" Spacing="12">
+
+          <!-- Connection (Cloud | Local) & Purpose (Live decision | Analysis) -->
+          <Grid ColumnDefinitions="*,14,*">
+            <StackPanel Grid.Column="0" Spacing="5">
+              <TextBlock Text="{Binding AiModelsFieldTransport, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12"
+                         Foreground="{DynamicResource InkSecondaryBrush}" />
+              <Border Classes="SegTrack" HorizontalAlignment="Stretch">
+                <Grid ColumnDefinitions="*,*">
+                  <Button x:Name="AiModelTransportCloudButton"
+                          Grid.Column="0"
+                          Classes="SegBtn"
+                          Classes.Active="{Binding FormIsCloud}"
+                          Command="{Binding SetFormTransportCommand}"
+                          CommandParameter="cloud">
+                    <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                      <controls:SvgIcon Kind="Cloud" IconSize="13" VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding AiModelsTransportCloud, Source={x:Static loc:Loc.Instance}}" VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Button>
+                  <Button x:Name="AiModelTransportLocalButton"
+                          Grid.Column="1"
+                          Classes="SegBtn"
+                          Classes.Active="{Binding FormIsLocal}"
+                          Command="{Binding SetFormTransportCommand}"
+                          CommandParameter="local">
+                    <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                      <controls:SvgIcon Kind="Monitor" IconSize="13" VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding AiModelsTransportLocal, Source={x:Static loc:Loc.Instance}}" VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Button>
+                </Grid>
+              </Border>
+            </StackPanel>
+
+            <StackPanel Grid.Column="2" Spacing="5">
+              <TextBlock Text="{Binding AiModelsFieldRole, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12"
+                         Foreground="{DynamicResource InkSecondaryBrush}" />
+              <Border Classes="SegTrack" HorizontalAlignment="Stretch">
+                <Grid ColumnDefinitions="*,*">
+                  <Button x:Name="AiModelRoleDecisionButton"
+                          Grid.Column="0"
+                          Classes="SegBtn"
+                          Classes.Active="{Binding FormIsDecisionRole}"
+                          Command="{Binding SetFormRoleCommand}"
+                          CommandParameter="decision">
+                    <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                      <controls:SvgIcon Kind="Activity" IconSize="13" VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding AiModelsRoleDecisionShort, Source={x:Static loc:Loc.Instance}}" VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Button>
+                  <Button x:Name="AiModelRoleAnalysisButton"
+                          Grid.Column="1"
+                          Classes="SegBtn"
+                          Classes.Active="{Binding FormIsAnalysisRole}"
+                          Command="{Binding SetFormRoleCommand}"
+                          CommandParameter="analysis">
+                    <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                      <controls:SvgIcon Kind="Sparkles" IconSize="13" VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding AiModelsRoleAnalysisShort, Source={x:Static loc:Loc.Instance}}" VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Button>
+                </Grid>
+              </Border>
+            </StackPanel>
+          </Grid>
+
+          <!-- Protocol + Display Name -->
+          <Grid ColumnDefinitions="*,14,*">
+            <StackPanel Grid.Column="0" Spacing="5">
+              <TextBlock Text="{Binding AiModelsFieldProtocol, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12"
+                         Foreground="{DynamicResource InkSecondaryBrush}" />
+              <ComboBox x:Name="AiModelProtocolComboBox"
+                        Classes="SelectField"
+                        HorizontalAlignment="Stretch"
+                        ItemsSource="{Binding AvailableProtocols}"
+                        SelectedItem="{Binding FormSelectedProtocol}">
+                <ComboBox.ItemTemplate>
+                  <DataTemplate x:DataType="vm:ModelProtocolOptionItem">
+                    <TextBlock Text="{Binding Label}" />
+                  </DataTemplate>
+                </ComboBox.ItemTemplate>
+              </ComboBox>
+            </StackPanel>
+            <StackPanel Grid.Column="2" Spacing="5">
+              <TextBlock Text="{Binding AiModelsFieldName, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12"
+                         Foreground="{DynamicResource InkSecondaryBrush}" />
+              <TextBox x:Name="AiModelNameTextBox"
+                       Classes="Field"
+                       PlaceholderText="{Binding AiModelsFieldNamePlaceholder, Source={x:Static loc:Loc.Instance}}"
+                       Text="{Binding FormDisplayName}" />
+            </StackPanel>
+          </Grid>
+
+          <!-- Model ID -->
+          <StackPanel Spacing="5">
+            <TextBlock Text="{Binding AiModelsFieldModelId, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12"
+                       Foreground="{DynamicResource InkSecondaryBrush}" />
+            <TextBox x:Name="AiModelIdTextBox"
+                     Classes="Field"
+                     FontFamily="{StaticResource MonoFontFamily}"
+                     PlaceholderText="{Binding FormModelIdPlaceholder}"
+                     Text="{Binding FormModelId}" />
+          </StackPanel>
+
+          <!-- Endpoint URL -->
+          <StackPanel Spacing="5">
+            <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+              <TextBlock Text="{Binding AiModelsFieldEndpointUrl, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         VerticalAlignment="Center" />
+              <controls:InfoTip Tip="{Binding AiModelsFieldEndpointUrlTip, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+            <TextBox x:Name="AiModelEndpointTextBox"
+                     Classes="Field"
+                     FontFamily="{StaticResource MonoFontFamily}"
+                     PlaceholderText="{Binding AiModelsFieldEndpointUrlPlaceholder, Source={x:Static loc:Loc.Instance}}"
+                     Text="{Binding FormEndpointUrl}" />
+          </StackPanel>
+
+          <!-- API Key with DPAPI Lock Icon & Reveal Toggle -->
+          <StackPanel Spacing="5">
+            <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <TextBlock Text="{Binding AiModelsFieldApiKey, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         VerticalAlignment="Center" />
+              <Border Background="Transparent"
+                      ToolTip.Tip="{Binding AiModelsFieldApiKeyDpapiTip, Source={x:Static loc:Loc.Instance}}"
+                      VerticalAlignment="Center">
+                <controls:SvgIcon Kind="Lock"
+                                  IconSize="12"
+                                  Foreground="{DynamicResource InkMutedBrush}"
+                                  VerticalAlignment="Center" />
+              </Border>
+            </StackPanel>
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+              <TextBox x:Name="AiModelApiKeyTextBox"
+                       Grid.Column="0"
+                       Classes="Field"
+                       FontFamily="{StaticResource MonoFontFamily}"
+                       PasswordChar="{Binding FormApiKeyPasswordChar}"
+                       PlaceholderText="{Binding FormApiKeyPlaceholder}"
+                       Text="{Binding FormApiKey}" />
+              <Button x:Name="AiModelRevealApiKeyButton"
+                      Grid.Column="1"
+                      Classes="IconBtn"
+                      Width="29"
+                      Height="29"
+                      Command="{Binding ToggleRevealApiKeyCommand}"
+                      ToolTip.Tip="{Binding FormRevealApiKeyTooltip}">
+                <controls:SvgIcon Kind="{Binding FormRevealApiKeyIcon}" IconSize="14" />
+              </Button>
+            </Grid>
+            <CheckBox IsVisible="{Binding ShowClearApiKeyOption}"
+                      IsChecked="{Binding FormClearApiKey}"
+                      Content="{Binding AiModelsFieldApiKeyClearCheckbox, Source={x:Static loc:Loc.Instance}}"
+                      FontSize="12"
+                      Margin="0,2,0,0" />
+          </StackPanel>
+
+          <!-- Admin-gated Private LAN Gateway Authorization -->
+          <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+            <CheckBox x:Name="AiModelAllowLanCheckBox"
+                      IsChecked="{Binding FormAllowPrivateLanGateway}"
+                      Content="{Binding AiModelsAllowLanGatewayLabel, Source={x:Static loc:Loc.Instance}}"
+                      FontSize="12.5"
+                      VerticalAlignment="Center" />
+            <controls:InfoTip Tip="{Binding AiModelsAllowLanGatewayTip, Source={x:Static loc:Loc.Instance}}" />
+          </StackPanel>
+
+          <!-- Live Test / Validation Feedback Pill -->
+          <Border IsVisible="{Binding HasFormTestFeedback}"
+                  CornerRadius="7"
+                  Padding="10,7"
+                  Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1">
+            <Grid ColumnDefinitions="Auto,*" ColumnSpacing="7" VerticalAlignment="Center">
+              <Panel Grid.Column="0" VerticalAlignment="Center">
+                <controls:SvgIcon Kind="Check"
+                                  IconSize="14"
+                                  Foreground="{DynamicResource DotOnBrush}"
+                                  IsVisible="{Binding FormTestSucceeded}" />
+                <controls:SvgIcon Kind="AlertTriangle"
+                                  IconSize="14"
+                                  Foreground="{DynamicResource DangerBrush}"
+                                  IsVisible="{Binding IsFormTestError}" />
+              </Panel>
+              <TextBlock Grid.Column="1"
+                         Text="{Binding FormTestFeedback}"
+                         FontSize="12"
+                         Foreground="{DynamicResource InkBrush}"
+                         TextWrapping="Wrap"
+                         VerticalAlignment="Center" />
+            </Grid>
+          </Border>
+        </StackPanel>
+      </ScrollViewer>
+
+      <!-- FOOTER (56px) -->
+      <Border Grid.Row="2"
+              Height="56"
+              Padding="18,0"
+              CornerRadius="0,0,11,11"
+              Background="{DynamicResource SubtleBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,1,0,0">
+        <Panel>
+          <!-- List Mode Footer -->
+          <Grid ColumnDefinitions="Auto,*,Auto" IsVisible="{Binding IsShowingList}" VerticalAlignment="Center">
+            <Button x:Name="AiModelsAddButton"
+                    Grid.Column="0"
+                    Classes="BtnSecondary Compact"
+                    IsEnabled="{Binding CanInteract}"
+                    Command="{Binding BeginAddModelCommand}">
+              <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <controls:SvgIcon Kind="Plus" IconSize="14" VerticalAlignment="Center" />
+                <TextBlock Text="{Binding AiModelsAddModelButton, Source={x:Static loc:Loc.Instance}}" VerticalAlignment="Center" />
+              </StackPanel>
+            </Button>
+            <Button x:Name="AiModelsDoneButton"
+                    Grid.Column="2"
+                    Classes="BtnPrimary"
+                    Height="30"
+                    Padding="16,0"
+                    IsEnabled="{Binding CanInteract}"
+                    Command="{Binding CloseCommand}"
+                    Content="{Binding AiModelsDoneButton, Source={x:Static loc:Loc.Instance}}" />
+          </Grid>
+
+          <!-- Form Mode Footer -->
+          <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="8" IsVisible="{Binding IsEditingModelForm}" VerticalAlignment="Center">
+            <Button x:Name="AiModelsTestFormButton"
+                    Grid.Column="0"
+                    Classes="BtnSecondary Compact"
+                    IsEnabled="{Binding CanTestForm}"
+                    Command="{Binding TestModelFormConnectionCommand}">
+              <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <Panel Width="13.5" Height="13.5" VerticalAlignment="Center">
+                  <controls:SvgIcon Kind="Zap"
+                                    IconSize="13.5"
+                                    IsVisible="{Binding !IsTestingForm}"
+                                    VerticalAlignment="Center" />
+                  <Panel Width="13" Height="13" IsVisible="{Binding IsTestingForm}" VerticalAlignment="Center">
+                    <Ellipse Width="13"
+                             Height="13"
+                             Stroke="{DynamicResource LineStrongBrush}"
+                             StrokeThickness="1.7" />
+                    <Arc Classes="OnboardingSpinner"
+                         Width="13"
+                         Height="13"
+                         StartAngle="0"
+                         SweepAngle="105"
+                         Stroke="{DynamicResource AccentTextBrush}"
+                         StrokeThickness="1.7"
+                         StrokeLineCap="Round" />
+                  </Panel>
+                </Panel>
+                <TextBlock Text="{Binding FormTestButtonText}" VerticalAlignment="Center" />
+              </StackPanel>
+            </Button>
+            <Button x:Name="AiModelsCancelFormButton"
+                    Grid.Column="2"
+                    Classes="BtnSecondary Compact"
+                    IsEnabled="{Binding CanInteract}"
+                    Command="{Binding CancelEditModelCommand}"
+                    Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
+            <Button x:Name="AiModelsSaveFormButton"
+                    Grid.Column="3"
+                    Classes="BtnPrimary"
+                    Height="30"
+                    Padding="16,0"
+                    IsEnabled="{Binding CanSaveForm}"
+                    Command="{Binding SaveModelFormCommand}"
+                    Content="{Binding SettingsSave, Source={x:Static loc:Loc.Instance}}" />
+          </Grid>
+        </Panel>
+      </Border>
+    </Grid>
+  </Border>
+</UserControl>

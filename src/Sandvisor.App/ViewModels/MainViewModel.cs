@@ -163,7 +163,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             NavigateSettings,
             NavigateHome,
             OpenSandboxGeneralSettings,
-            launchIconCache);
+            launchIconCache,
+            OpenAiModelsModal);
 
         Library = new LibraryViewModel(
             _backend,
@@ -204,6 +205,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             uiCallbacks,
             () => Settings.RefreshAgentSkillSummaryAsync(),
             CloseAgentSkillModal);
+
+        AiModelsModal = new AiModelsModalViewModel(
+            _backend,
+            uiCallbacks,
+            (profiles, prefs) => Settings.ApplyDetectionModelsAndPreferences(profiles, prefs),
+            CloseAiModelsModal);
+
+        RulePacksModal = new RulePacksModalViewModel(
+            _backend,
+            uiCallbacks,
+            packs => Settings.ApplyDetectionRulePacks(packs),
+            CloseRulePacksModal);
 
         Activity = new ActivityViewModel(
             _backend,
@@ -255,6 +268,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Settings.RequestOpenTemplateCustomNetworkDialog += OnSettingsRequestOpenTemplateCustomNetworkDialogAsync;
         Settings.RequestOpenLicensesDialog += OpenLicensesDialog;
         Settings.RequestOpenAgentSkillModal += OpenAgentSkillModal;
+        Settings.RequestOpenAiModelsModal += OpenAiModelsModal;
+        Settings.RequestOpenRulePacksModal += OpenRulePacksModal;
+        Settings.DetectionAiPreferencesChanged += OnSettingsDetectionAiPreferencesChanged;
+        Inspector.ReportAnalysisModelChanged += OnInspectorReportAnalysisModelChanged;
         Settings.SandboxDefaultsChanged += OnSettingsSandboxDefaultsChanged;
         Settings.SettingsPersisted += OnSettingsPersisted;
         Settings.SettingsReverted += OnSettingsReverted;
@@ -297,6 +314,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public SettingsViewModel Settings { get; }
 
     public AgentSkillModalViewModel AgentSkillModal { get; }
+
+    public AiModelsModalViewModel AiModelsModal { get; }
+
+    public RulePacksModalViewModel RulePacksModal { get; }
 
     public CustomNetworkDialogViewModel CustomNetworkDialog { get; }
 
@@ -667,6 +688,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     public partial bool IsAgentSkillModalOpen { get; set; }
 
+    [ObservableProperty]
+    public partial bool IsAiModelsModalOpen { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsRulePacksModalOpen { get; set; }
+
     public string ThirdPartyLicensesText => s_embeddedLicensesNotice.Value ?? Loc.Instance.SettingsLicensesUnavailable;
 
     [ObservableProperty]
@@ -685,6 +712,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         || IsCustomNetworkDialogOpen
         || IsLicensesDialogOpen
         || IsAgentSkillModalOpen
+        || IsAiModelsModalOpen
+        || IsRulePacksModalOpen
         || Library.IsCreateTemplateOpen
         || Library.IsImportIsoOpen;
 
@@ -1127,6 +1156,22 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    partial void OnIsAiModelsModalOpenChanged(bool value)
+    {
+        if (value)
+        {
+            IsStatusPopoverOpen = false;
+        }
+    }
+
+    partial void OnIsRulePacksModalOpenChanged(bool value)
+    {
+        if (value)
+        {
+            IsStatusPopoverOpen = false;
+        }
+    }
+
     partial void OnCurrentSectionChanged(NavigationSection oldValue, NavigationSection newValue)
     {
         IsStatusPopoverOpen = false;
@@ -1158,6 +1203,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         else if (newValue == NavigationSection.Settings)
         {
             _ = Settings.RefreshAgentSkillSummaryAsync();
+            _ = Settings.RefreshDetectionConfigSummaryAsync();
         }
     }
 
@@ -1517,6 +1563,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Settings.RequestOpenTemplateCustomNetworkDialog -= OnSettingsRequestOpenTemplateCustomNetworkDialogAsync;
         Settings.RequestOpenLicensesDialog -= OpenLicensesDialog;
         Settings.RequestOpenAgentSkillModal -= OpenAgentSkillModal;
+        Settings.RequestOpenAiModelsModal -= OpenAiModelsModal;
+        Settings.RequestOpenRulePacksModal -= OpenRulePacksModal;
+        Settings.DetectionAiPreferencesChanged -= OnSettingsDetectionAiPreferencesChanged;
+        Inspector.ReportAnalysisModelChanged -= OnInspectorReportAnalysisModelChanged;
         Settings.SandboxDefaultsChanged -= OnSettingsSandboxDefaultsChanged;
         Settings.SettingsPersisted -= OnSettingsPersisted;
         Settings.SettingsReverted -= OnSettingsReverted;
@@ -1537,6 +1587,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Sandboxes.Dispose();
         Inspector.Dispose();
         Settings.Dispose();
+        AiModelsModal.Dispose();
+        RulePacksModal.Dispose();
         Library.Dispose();
         TemplateSoftwareModal.Dispose();
         if (_ownsSoftwareCatalog)
@@ -1716,6 +1768,42 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private void CloseAgentSkillModal()
     {
         IsAgentSkillModalOpen = false;
+    }
+
+    [RelayCommand]
+    private void OpenAiModelsModal()
+    {
+        if (IsAiModelsModalOpen)
+        {
+            return;
+        }
+
+        IsAiModelsModalOpen = true;
+        _ = AiModelsModal.OpenAsync();
+    }
+
+    [RelayCommand]
+    private void CloseAiModelsModal()
+    {
+        IsAiModelsModalOpen = false;
+    }
+
+    [RelayCommand]
+    private void OpenRulePacksModal()
+    {
+        if (IsRulePacksModalOpen)
+        {
+            return;
+        }
+
+        IsRulePacksModalOpen = true;
+        _ = RulePacksModal.OpenAsync();
+    }
+
+    [RelayCommand]
+    private void CloseRulePacksModal()
+    {
+        IsRulePacksModalOpen = false;
     }
 
     [RelayCommand]
@@ -2161,6 +2249,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _railController.SetDebugLoggingEnabled(debugEnabled);
     }
 
+    private void OnSettingsDetectionAiPreferencesChanged(
+        Sandvisor.Core.Detection.UserAiPreferencesDto preferences,
+        IReadOnlyList<Sandvisor.Core.Detection.ModelProfileSummaryDto> profiles)
+    {
+        Inspector.SyncAiModelOptionsFromSettings(preferences, profiles);
+    }
+
+    private void OnInspectorReportAnalysisModelChanged(string? profileId)
+    {
+        _ = Settings.SelectAnalysisModelByIdAsync(profileId);
+    }
+
     private void OnLanguageChanged()
     {
         RunOnUiThread(() =>
@@ -2203,6 +2303,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             Activity.RefreshLocalizedText();
             Settings.RefreshLocalizedText();
             AgentSkillModal.RefreshLocalization();
+            AiModelsModal.RefreshLocalizedText();
+            RulePacksModal.RefreshLocalizedText();
             CustomNetworkDialog.RefreshLocalizedText();
             NewSandboxWizard.RefreshLocalizedText();
             LaunchOptions.RefreshLocalizedText();

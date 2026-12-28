@@ -48,7 +48,7 @@ enum {
   kSvFsctlLockVolume = 0x00090018u,
   kSvFsctlDismountVolume = 0x00090020u,
   kSvFsctlSetSparse = 0x000900C4u,
-  kSvFsctlDeleteUsnJournal = 0x000900EBu,
+  kSvFsctlDeleteUsnJournal = 0x000900F8u,
 };
 
 static bool IsSuspiciousFsctl(_In_ ULONG code) {

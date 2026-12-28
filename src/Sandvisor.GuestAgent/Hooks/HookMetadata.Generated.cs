@@ -419,7 +419,7 @@ internal static class HookMetadataGenerated
     private const int MaxTlvEntries = 32;
     private const byte MaxValidTlvSlotExclusive = 240;
 
-    public const ulong GeneratedAbiHash = 0x76A3D0BBB4EB6208UL;
+    public const ulong GeneratedAbiHash = 0xF9711DA2B89FBBA2UL;
     public const int SpecCategoryCount = 15;
     public const int SpecApiCount = 279;
     public const int SpecSignalCount = 38;
@@ -4586,11 +4586,13 @@ internal static class HookMetadataGenerated
             0x900A4UL => "FSCTL_SET_REPARSE_POINT",
             0x900A8UL => "FSCTL_GET_REPARSE_POINT",
             0x900ACUL => "FSCTL_DELETE_REPARSE_POINT",
+            0x900BBUL => "FSCTL_READ_USN_JOURNAL",
             0x900C4UL => "FSCTL_SET_SPARSE",
             0x900C8UL => "FSCTL_SET_ZERO_DATA",
             0x900D7UL => "FSCTL_SET_ENCRYPTION",
-            0x900EBUL => "FSCTL_DELETE_USN_JOURNAL",
+            0x900EBUL => "FSCTL_READ_FILE_USN_DATA",
             0x900F4UL => "FSCTL_QUERY_USN_JOURNAL",
+            0x900F8UL => "FSCTL_DELETE_USN_JOURNAL",
             _ => string.Create(CultureInfo.InvariantCulture, $"0x{value:X}"),
         };
     }

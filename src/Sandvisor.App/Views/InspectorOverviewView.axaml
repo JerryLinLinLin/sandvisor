@@ -61,6 +61,80 @@
                     VerticalAlignment="Center"
                     IsVisible="{Binding ShowMicroMetricsRow}">
           <Border Background="Transparent"
+                  IsVisible="{Binding ShowForensicHoldBadge}"
+                  ToolTip.Tip="{Binding InspectorForensicHoldBadge, Source={x:Static loc:Loc.Instance}}">
+            <controls:SvgIcon Kind="Lock"
+                              IconSize="11.5"
+                              StrokeThickness="1.75"
+                              Foreground="{DynamicResource DotWarnBrush}"
+                              VerticalAlignment="Center" />
+          </Border>
+
+          <Border Background="Transparent"
+                  IsVisible="{Binding HasSafetyScore}"
+                  ToolTip.Tip="{Binding SafetyScoreTooltipText}">
+            <StackPanel Orientation="Horizontal" Spacing="2.5" VerticalAlignment="Center">
+              <controls:SvgIcon Kind="Shield"
+                                IconSize="11.5"
+                                StrokeThickness="1.75"
+                                Foreground="{DynamicResource DotOnBrush}"
+                                IsVisible="{Binding IsSafetyScoreGood}"
+                                VerticalAlignment="Center" />
+              <controls:SvgIcon Kind="Shield"
+                                IconSize="11.5"
+                                StrokeThickness="1.75"
+                                Foreground="{DynamicResource DotWarnBrush}"
+                                IsVisible="{Binding IsSafetyScoreWarn}"
+                                VerticalAlignment="Center" />
+              <controls:SvgIcon Kind="Shield"
+                                IconSize="11.5"
+                                StrokeThickness="1.75"
+                                Foreground="{DynamicResource DangerBrush}"
+                                IsVisible="{Binding IsSafetyScoreDanger}"
+                                VerticalAlignment="Center" />
+              <TextBlock Text="{Binding SafetyScoreNumberText}"
+                         FontFamily="{StaticResource MonoFontFamily}"
+                         FontSize="11.5"
+                         FontWeight="Medium"
+                         Foreground="{DynamicResource DotOnBrush}"
+                         IsVisible="{Binding IsSafetyScoreGood}"
+                         VerticalAlignment="Center" />
+              <TextBlock Text="{Binding SafetyScoreNumberText}"
+                         FontFamily="{StaticResource MonoFontFamily}"
+                         FontSize="11.5"
+                         FontWeight="Medium"
+                         Foreground="{DynamicResource DotWarnBrush}"
+                         IsVisible="{Binding IsSafetyScoreWarn}"
+                         VerticalAlignment="Center" />
+              <TextBlock Text="{Binding SafetyScoreNumberText}"
+                         FontFamily="{StaticResource MonoFontFamily}"
+                         FontSize="11.5"
+                         FontWeight="Medium"
+                         Foreground="{DynamicResource DangerBrush}"
+                         IsVisible="{Binding IsSafetyScoreDanger}"
+                         VerticalAlignment="Center" />
+            </StackPanel>
+          </Border>
+
+          <Border Background="Transparent"
+                  IsVisible="{Binding HasDetectionAlerts}"
+                  ToolTip.Tip="{Binding DetectionAlertsText}">
+            <StackPanel Orientation="Horizontal" Spacing="2.5" VerticalAlignment="Center">
+              <controls:SvgIcon Kind="AlertTriangle"
+                                IconSize="12"
+                                StrokeThickness="1.75"
+                                Foreground="{DynamicResource DangerBrush}"
+                                VerticalAlignment="Center" />
+              <TextBlock Text="{Binding DetectionAlertCountNumberText}"
+                         FontFamily="{StaticResource MonoFontFamily}"
+                         FontSize="11.5"
+                         FontWeight="Medium"
+                         Foreground="{DynamicResource DangerBrush}"
+                         VerticalAlignment="Center" />
+            </StackPanel>
+          </Border>
+
+          <Border Background="Transparent"
                   IsVisible="{Binding HasProcesses}"
                   ToolTip.Tip="{Binding ProcessCountText}">
             <StackPanel Orientation="Horizontal" Spacing="2.5" VerticalAlignment="Center">
