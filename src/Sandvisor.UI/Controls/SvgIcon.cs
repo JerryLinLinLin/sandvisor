@@ -73,6 +73,7 @@ public enum IconKind
     Film,
     Palette,
     Cloud,
+    History,
 }
 
 /// <summary>
@@ -639,6 +640,15 @@ public sealed class SvgIcon : Control
             IconKind.Cloud => new(
                 [
                     "M17.5 19H9A7 7 0 1 1 15.71 10H17.5A4.5 4.5 0 1 1 17.5 19Z",
+                ],
+                [],
+                []),
+
+            IconKind.History => new(
+                [
+                    "M3 12A9 9 0 1 0 12 3A9.75 9.75 0 0 0 5.26 5.74L3 8",
+                    "M3 3V8H8",
+                    "M12 7V12L16 14",
                 ],
                 [],
                 []),

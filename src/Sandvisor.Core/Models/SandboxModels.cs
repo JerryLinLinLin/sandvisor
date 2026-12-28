@@ -450,7 +450,8 @@ public sealed record SandvisorGlobalSettings(
     bool EnableApiHooking = false,
     bool DefaultDisableWindowsSecurity = true,
     bool TemplateTrimBackgroundServices = true,
-    bool TemplateDisableSmartAppControl = true);
+    bool TemplateDisableSmartAppControl = true,
+    int MaxRetainedEphemeralTelemetryCount = 50);
 
 public sealed record UserSettingsOverride(
     string? DefaultTemplateId = null,

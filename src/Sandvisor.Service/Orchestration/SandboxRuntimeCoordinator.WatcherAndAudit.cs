@@ -1685,6 +1685,29 @@ internal sealed partial class SandboxRuntimeCoordinator
         }
     }
 
+    private void InvokeTelemetryArchiveBestEffort(ActiveSandboxSession session)
+    {
+        try
+        {
+            _onSandboxTelemetryArchive?.Invoke(new TelemetryArchiveMetadata(
+                SandboxId: session.SandboxId,
+                SandboxName: session.Name,
+                LifecycleMode: session.LifecycleMode,
+                OwnerSid: session.OwnerSid,
+                TemplateName: session.Template?.Name,
+                LaunchTargetPath: session.LaunchTargetPath,
+                LaunchTargetIsDirectory: session.LaunchTargetIsDirectory == true,
+                StartedAtUtc: session.StartedAtUtc,
+                ArchivedAtUtc: DateTimeOffset.UtcNow,
+                IsMonitoringEnabled: session.IsTelemetryEnabled,
+                IsForensicHold: session.IsForensicHoldActive));
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogTelemetryLifecycleHookWarning(_logger, session.SandboxId, "archive", ex);
+        }
+    }
+
     private void InvokeTelemetrySandboxStoppedBestEffort(string sandboxId)
     {
         try

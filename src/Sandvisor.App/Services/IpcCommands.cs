@@ -44,6 +44,9 @@ public static class IpcCommands
     public const string RunOfflineDiskScan = IpcCommandNames.RunOfflineDiskScan;
     public const string ExtractArtifacts = IpcCommandNames.ExtractArtifacts;
     public const string DumpProcessMemory = IpcCommandNames.DumpProcessMemory;
+    public const string DeleteSandboxTelemetry = IpcCommandNames.DeleteSandboxTelemetry;
+    public const string RenameSandboxTelemetry = IpcCommandNames.RenameSandboxTelemetry;
+    public const string ExportBehaviorReport = IpcCommandNames.ExportBehaviorReport;
     public const string GrantAdminSession = IpcCommandNames.GrantAdminSession;
     public const string RevokeAdminSession = IpcCommandNames.RevokeAdminSession;
     public const string StageVerifiedUpdatePackage = IpcCommandNames.StageVerifiedUpdatePackage;

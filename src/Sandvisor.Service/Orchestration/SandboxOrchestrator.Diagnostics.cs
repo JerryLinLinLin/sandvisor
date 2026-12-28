@@ -260,6 +260,7 @@ public sealed partial class SandboxOrchestrator
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"EnableBehaviorMonitoring: {state.Settings.EnableBehaviorMonitoring}"));
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"EnableApiHooking: {state.Settings.EnableApiHooking}"));
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"MaxTelemetryStorageMb: {state.Settings.MaxTelemetryStorageMb}"));
+        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"MaxRetainedEphemeralTelemetryCount: {state.Settings.MaxRetainedEphemeralTelemetryCount}"));
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"MaxActivityStorageMb: {state.Settings.MaxActivityStorageMb}"));
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"ModernContextMenuInstalled: {state.Settings.ModernContextMenuInstalled}"));
         sb.AppendLine();

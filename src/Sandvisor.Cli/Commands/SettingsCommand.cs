@@ -3,6 +3,7 @@ using Sandvisor.Cli.Infrastructure;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
+using Sandvisor.Core.Protocols;
 
 namespace Sandvisor.Cli.Commands;
 
@@ -18,6 +19,7 @@ internal static class SettingsCommand
         "behavior-monitoring",
         "api-hooking",
         "max-telemetry-mb",
+        "max-ephemeral-history",
         "max-activity-mb",
         "template-cpu",
         "template-memory-mb",
@@ -290,6 +292,20 @@ internal static class SettingsCommand
                 scope = "admin";
                 return current with { MaxTelemetryStorageMb = ParseIntRange(rawValue, 64, 16384, key) };
 
+            case "max-ephemeral-history":
+            {
+                scope = "admin";
+                string trimmed = rawValue.Trim();
+                int count = string.Equals(trimmed, "unlimited", StringComparison.OrdinalIgnoreCase)
+                    ? SandvisorSettingsBounds.UnlimitedRetainedEphemeralTelemetryCount
+                    : ParseIntRange(
+                        trimmed,
+                        SandvisorSettingsBounds.UnlimitedRetainedEphemeralTelemetryCount,
+                        SandvisorSettingsBounds.MaxRetainedEphemeralTelemetryCountLimit,
+                        key);
+                return current with { MaxRetainedEphemeralTelemetryCount = count };
+            }
+
             case "max-activity-mb":
                 scope = "admin";
                 return current with { MaxActivityStorageMb = ParseIntRange(rawValue, 64, 16384, key) };
@@ -537,6 +553,7 @@ internal static class SettingsCommand
         new("behavior-monitoring", s.EnableBehaviorMonitoring ? "true" : "false", "admin", true),
         new("api-hooking", s.EnableApiHooking ? "true" : "false", "admin", true),
         new("max-telemetry-mb", s.MaxTelemetryStorageMb.ToString(CultureInfo.InvariantCulture), "admin", true),
+        new("max-ephemeral-history", s.MaxRetainedEphemeralTelemetryCount.ToString(CultureInfo.InvariantCulture), "admin", true),
         new("max-activity-mb", s.MaxActivityStorageMb.ToString(CultureInfo.InvariantCulture), "admin", true),
         new("template-cpu", s.TemplateProcessorCount.ToString(CultureInfo.InvariantCulture), "admin", true),
         new("template-memory-mb", s.TemplateMemoryLimitMb.ToString(CultureInfo.InvariantCulture), "admin", true),

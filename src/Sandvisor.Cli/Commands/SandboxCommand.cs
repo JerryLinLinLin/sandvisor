@@ -88,6 +88,7 @@ internal static partial class SandboxCommand
     private static readonly CliOptionSpec[] s_deleteOptions =
     [
         new("yes", ShortName: "y"),
+        new("keep-telemetry"),
     ];
 
     private static readonly CliOptionSpec[] s_shareAddOptions =
@@ -661,20 +662,27 @@ internal static partial class SandboxCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, s_deleteOptions, "sandbox delete");
         if (parsed.Positionals.Count != 1 || string.IsNullOrWhiteSpace(parsed.Positionals[0]))
         {
-            throw CliException.Usage("Usage: sandvisor sandbox delete <id-or-name> [--yes]", command: "sandbox delete");
+            throw CliException.Usage("Usage: sandvisor sandbox delete <id-or-name> [--keep-telemetry] [--yes]", command: "sandbox delete");
         }
 
         string sandboxId = await ResourceResolver
             .ResolveSandboxIdForDirectCommandAsync(parsed.Positionals[0], ctx.Ipc, "sandbox delete", cancellationToken)
             .ConfigureAwait(false);
+        bool keepTelemetry = parsed.HasFlag("keep-telemetry");
 
         ctx.Output.EnsureConfirmed(
             parsed.HasFlag("yes"),
-            $"permanently deleting sandbox '{sandboxId}' and its VHDX disk/snapshots",
+            keepTelemetry
+                ? $"permanently deleting sandbox '{sandboxId}' and its VHDX disk/snapshots (retaining behavior history)"
+                : $"permanently deleting sandbox '{sandboxId}' and its VHDX disk/snapshots",
             "sandbox delete");
 
         IpcResponse response = await ctx.Ipc.SendAsync(
-            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.DeleteSandbox, SandboxId: sandboxId),
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.DeleteSandbox,
+                SandboxId: sandboxId,
+                KeepTelemetry: keepTelemetry ? true : null),
             "sandbox delete",
             cancellationToken).ConfigureAwait(false);
 
@@ -683,7 +691,7 @@ internal static partial class SandboxCommand
             throw CliException.FromIpcResponse(response, "Failed to delete sandbox.", "sandbox delete");
         }
 
-        var dto = new CliSandboxActionDto(sandboxId, "deleted");
+        var dto = new CliSandboxActionDto(sandboxId, "deleted", TelemetryKept: keepTelemetry ? true : null);
         if (ctx.Output.IsJson)
         {
             ctx.Output.WriteJsonSuccess("sandbox delete", dto, CliJsonContext.Default.CliSandboxActionDto);
@@ -694,7 +702,9 @@ internal static partial class SandboxCommand
         }
         else
         {
-            ctx.Output.Stdout.WriteLine($"Sandbox {sandboxId} deleted.");
+            ctx.Output.Stdout.WriteLine(keepTelemetry
+                ? $"Sandbox {sandboxId} deleted (behavior history retained)."
+                : $"Sandbox {sandboxId} deleted.");
         }
 
         return CliExitCodes.Success;

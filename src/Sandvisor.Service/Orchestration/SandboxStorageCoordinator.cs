@@ -35,6 +35,7 @@ internal sealed partial class SandboxStorageCoordinator
     private readonly ILogger _logger;
     private readonly Func<CallerIdentityInfo, bool>? _isEffectiveAdmin;
     private Action<string>? _deleteSandboxTelemetry;
+    private Action<TelemetryArchiveMetadata>? _archiveSandboxTelemetry;
     private TemplateSoftwareIconStore? _templateIconStore;
     private Func<string, bool>? _hasActiveSoftwareJob;
     private Func<SoftwareTemplateRecord, ActiveSandboxSession, CancellationToken, Task<SoftwareTemplateRecord>>? _scanInventoryBeforeSealAsync;
@@ -64,6 +65,12 @@ internal sealed partial class SandboxStorageCoordinator
     {
         ArgumentNullException.ThrowIfNull(deleteSandboxTelemetry);
         _deleteSandboxTelemetry = deleteSandboxTelemetry;
+    }
+
+    internal void AttachTelemetryArchive(Action<TelemetryArchiveMetadata> archiveSandboxTelemetry)
+    {
+        ArgumentNullException.ThrowIfNull(archiveSandboxTelemetry);
+        _archiveSandboxTelemetry = archiveSandboxTelemetry;
     }
 
     internal void AttachTemplateSoftwareHooks(
@@ -1818,7 +1825,8 @@ internal sealed partial class SandboxStorageCoordinator
         string requestId,
         string? sandboxId,
         CallerIdentityInfo caller,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool keepTelemetry = false)
     {
         if (string.IsNullOrWhiteSpace(sandboxId))
         {
@@ -1897,7 +1905,8 @@ internal sealed partial class SandboxStorageCoordinator
             await DeleteStoppedSandboxResourcesAsync(
                 profile,
                 waitForExclusiveAccess: wasRunning,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                keepTelemetry: keepTelemetry).ConfigureAwait(false);
             SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
 
             return new IpcResponse(RequestId: requestId, Success: true, State: state);
@@ -2663,8 +2672,18 @@ internal sealed partial class SandboxStorageCoordinator
     private async Task DeleteStoppedSandboxResourcesAsync(
         SandboxProfile profile,
         bool waitForExclusiveAccess,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool keepTelemetry = false)
     {
+        string? templateName = null;
+        bool effectiveMonitoring = profile.EnableBehaviorMonitoring ?? true;
+        if (keepTelemetry)
+        {
+            SandvisorStateDocument preDeleteState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+            templateName = ServiceRequestHelpers.FindTemplate(preDeleteState, profile.TemplateId)?.Name;
+            effectiveMonitoring = profile.EnableBehaviorMonitoring ?? preDeleteState.Settings.EnableBehaviorMonitoring;
+        }
+
         if (IsManagedPath(profile.ActiveVhdxPath))
         {
             if (waitForExclusiveAccess && File.Exists(profile.ActiveVhdxPath))
@@ -2710,7 +2729,24 @@ internal sealed partial class SandboxStorageCoordinator
         }
 
         await _configStore.DeleteSandboxAsync(profile.Id, cancellationToken).ConfigureAwait(false);
-        _deleteSandboxTelemetry?.Invoke(profile.Id);
+        if (keepTelemetry && _archiveSandboxTelemetry is not null)
+        {
+            _archiveSandboxTelemetry.Invoke(new TelemetryArchiveMetadata(
+                SandboxId: profile.Id,
+                SandboxName: profile.Name,
+                LifecycleMode: profile.LifecycleMode,
+                OwnerSid: profile.OwnerSid,
+                TemplateName: templateName,
+                LaunchTargetPath: profile.LaunchTargetPath,
+                LaunchTargetIsDirectory: profile.LaunchTargetIsDirectory == true,
+                StartedAtUtc: profile.CreatedAtUtc,
+                ArchivedAtUtc: DateTimeOffset.UtcNow,
+                IsMonitoringEnabled: effectiveMonitoring));
+        }
+        else
+        {
+            _deleteSandboxTelemetry?.Invoke(profile.Id);
+        }
     }
 
     private bool IsEffectiveAdmin(CallerIdentityInfo caller)

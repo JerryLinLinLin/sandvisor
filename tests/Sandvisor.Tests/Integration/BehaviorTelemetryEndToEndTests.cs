@@ -2823,9 +2823,9 @@ public sealed partial class BehaviorTelemetryEndToEndTests
             Assert.True(File.Exists(siblingDb));
             Assert.True(File.Exists(siblingBak));
 
-            // 4. R3-10: SweepOrphanedTelemetryDatabasesBestEffortAsync sweeps eph-*/maint-* unconditionally,
-            //    sweeps persistent orphans when state is healthy (preserving known persistent DB + .bak-*),
-            //    and preserves ALL persistent DBs when state.json recovered from corruption.
+            // 4. R3-10 + Stopped history retention: SweepOrphanedTelemetryDatabasesBestEffortAsync preserves eph-*.db
+            //    and archived persistent DBs (meta.is_archived = 1), sweeps maint-*.db unconditionally, sweeps
+            //    un-archived persistent orphans when state is healthy, and preserves persistent DBs on corrupt recovery.
             string healthyRoot = Path.Combine(workspace, "healthy-sweep");
             Directory.CreateDirectory(healthyRoot);
             using var healthyStore = new SandvisorConfigStore(healthyRoot);
@@ -2854,22 +2854,52 @@ public sealed partial class BehaviorTelemetryEndToEndTests
             string knownBak = Path.Combine(healthyTelDir, "sbx-known.db.bak-v1");
             string orphanPersistDb = Path.Combine(healthyTelDir, "sbx-deleted.db");
             string orphanPersistCorrupt = Path.Combine(healthyTelDir, "sbx-deleted.db.corrupt-1");
-            string orphanEphDb = Path.Combine(healthyTelDir, "eph-dead.db");
+            string retainedEphDb = Path.Combine(healthyTelDir, "eph-retained.db");
             string orphanMaintDb = Path.Combine(healthyTelDir, "maint-tpl1.db");
-            foreach (string f in new[] { knownDb, knownBak, orphanPersistDb, orphanPersistCorrupt, orphanEphDb, orphanMaintDb })
+            foreach (string f in new[] { knownDb, knownBak, orphanPersistDb, orphanPersistCorrupt, retainedEphDb, orphanMaintDb })
             {
                 await File.WriteAllTextAsync(f, "x", ct);
             }
 
+            // Create a real archived persistent DB (meta.is_archived = 1) that must survive orphan sweep.
+            string archivedPersistId = "sbx-archived-1";
+            string archivedPersistDb = SandboxTelemetryDatabase.GetDatabasePath(healthyRoot, archivedPersistId);
+            using (var archivedDb = new SandboxTelemetryDatabase(archivedPersistId, "Kept Persistent", archivedPersistDb))
+            {
+                archivedDb.MarkArchived(new TelemetryArchiveMetadata(
+                    SandboxId: archivedPersistId,
+                    SandboxName: "Kept Persistent",
+                    LifecycleMode: LifecycleMode.Persistent,
+                    OwnerSid: null,
+                    TemplateName: "Default",
+                    LaunchTargetPath: null,
+                    LaunchTargetIsDirectory: false,
+                    StartedAtUtc: DateTimeOffset.UtcNow.AddMinutes(-10),
+                    ArchivedAtUtc: DateTimeOffset.UtcNow,
+                    IsMonitoringEnabled: true,
+                    IsForensicHold: false));
+            }
+
+            string memCapturesRoot = Path.Combine(healthyTelDir, "memcaptures");
+            string retainedMemDir = Path.Combine(memCapturesRoot, "eph-retained");
+            string orphanMemDir = Path.Combine(memCapturesRoot, "sbx-deleted");
+            Directory.CreateDirectory(retainedMemDir);
+            Directory.CreateDirectory(orphanMemDir);
+            await File.WriteAllTextAsync(Path.Combine(retainedMemDir, "payload.bin"), "keep", ct);
+            await File.WriteAllTextAsync(Path.Combine(orphanMemDir, "stale.bin"), "sweep", ct);
+
             await HostEnvironmentService.SweepOrphanedTelemetryDatabasesBestEffortAsync(healthyStore, NullLogger.Instance, ct);
             Assert.True(File.Exists(knownDb));
             Assert.True(File.Exists(knownBak));
+            Assert.True(File.Exists(archivedPersistDb));
+            Assert.True(File.Exists(retainedEphDb));
+            Assert.True(Directory.Exists(retainedMemDir));
             Assert.False(File.Exists(orphanPersistDb));
             Assert.False(File.Exists(orphanPersistCorrupt));
-            Assert.False(File.Exists(orphanEphDb));
             Assert.False(File.Exists(orphanMaintDb));
+            Assert.False(Directory.Exists(orphanMemDir));
 
-            // Corrupt state.json recovery: MUST still sweep eph-*/maint-* while preserving persistent DBs!
+            // Corrupt state.json recovery: MUST still sweep maint-* while preserving persistent & ephemeral DBs!
             string corruptRoot = Path.Combine(workspace, "corrupt-sweep");
             Directory.CreateDirectory(corruptRoot);
             await File.WriteAllTextAsync(Path.Combine(corruptRoot, SandvisorConfigStore.StateFileName), "{corrupt-json", ct);
@@ -2877,9 +2907,9 @@ public sealed partial class BehaviorTelemetryEndToEndTests
             string corruptTelDir = Path.Combine(corruptRoot, "telemetry");
             Directory.CreateDirectory(corruptTelDir);
             string preservedPersistDb = Path.Combine(corruptTelDir, "sbx-userbox.db");
-            string sweptEphDb = Path.Combine(corruptTelDir, "eph-crash.db");
+            string preservedEphDb = Path.Combine(corruptTelDir, "eph-crash.db");
             string sweptMaintDb = Path.Combine(corruptTelDir, "maint-crash.db");
-            foreach (string f in new[] { preservedPersistDb, sweptEphDb, sweptMaintDb })
+            foreach (string f in new[] { preservedPersistDb, preservedEphDb, sweptMaintDb })
             {
                 await File.WriteAllTextAsync(f, "x", ct);
             }
@@ -2887,7 +2917,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
             await HostEnvironmentService.SweepOrphanedTelemetryDatabasesBestEffortAsync(corruptStore, NullLogger.Instance, ct);
             Assert.True(corruptStore.RecoveredFromCorruptState);
             Assert.True(File.Exists(preservedPersistDb), "Persistent telemetry DB must be preserved after corrupt state.json recovery.");
-            Assert.False(File.Exists(sweptEphDb));
+            Assert.True(File.Exists(preservedEphDb), "Ephemeral telemetry DB must be preserved for crash-recovery reconciliation.");
             Assert.False(File.Exists(sweptMaintDb));
         }
         finally
@@ -3023,6 +3053,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
 
             await configStore.UpsertSandboxAsync(sbA, ct);
             await configStore.UpsertSandboxAsync(sbB, ct);
+            await File.WriteAllBytesAsync(sbA.ActiveVhdxPath, [0x01, 0x02], ct);
 
             // Seed real SQLite telemetry for User A's sandbox with process, extractable artifact, persistence, and blocked net.
             string dbPathA = SandboxTelemetryDatabase.GetDatabasePath(workspace, sbA.Id);
@@ -4754,5 +4785,540 @@ public sealed partial class BehaviorTelemetryEndToEndTests
         GuestTelemetryBatch exactDirBatch = collector.DrainOrGetSince(0);
         Assert.NotNull(exactDirBatch.SecuritySignals);
         Assert.Contains(exactDirBatch.SecuritySignals, s => s.SignalCode == "AgentPipeOrPathProbed" && s.ProcessId == 5003);
+    }
+
+    [Fact]
+    public async Task StoppedSandboxHistoryRetentionDeleteRenameExportAndQuotaEndToEndAsync()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string workspace = Path.Combine(Path.GetTempPath(), $"SandvisorHistoryRetention_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+        string dataRoot = Path.Combine(workspace, "data");
+        string exportDir = Path.Combine(workspace, "exports");
+        Directory.CreateDirectory(dataRoot);
+        Directory.CreateDirectory(exportDir);
+
+        string ownerSid = ProcessTokenHelper.GetCurrentUserSid();
+        var ownerCaller = new CallerIdentityInfo(Environment.ProcessId, ownerSid, IsElevatedAdmin: false);
+        var otherStandardCaller = new CallerIdentityInfo(1234, "S-1-5-21-999999999-111111111-222222222-1099", IsElevatedAdmin: false);
+        var adminCaller = new CallerIdentityInfo(Environment.ProcessId, ownerSid, IsElevatedAdmin: true);
+
+        using var configStore = new SandvisorConfigStore(dataRoot);
+        var vhdxManager = new VhdxManager();
+        var baseImageBuilder = new BaseImageBuilder(vhdxManager);
+        var hcsComputeManager = new HcsComputeManager();
+        var hcnNetworkManager = new HcnNetworkManager();
+        var warmStandbyPool = new WarmStandbyPool(configStore, hcsComputeManager, hcnNetworkManager, vhdxManager);
+
+        await using var orchestrator = new SandboxOrchestrator(
+            configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            vhdxManager,
+            baseImageBuilder,
+            warmStandbyPool,
+            templateProvisioningHook: null,
+            logger: NullLogger<SandboxOrchestrator>.Instance,
+            ownsDependencies: true,
+            hostPrerequisiteProbe: FakeHostPrerequisiteProbe.CreateReady());
+
+        try
+        {
+            await orchestrator.InitializeAsync(ct);
+
+            DateTimeOffset t0 = DateTimeOffset.UtcNow.AddMinutes(-15);
+            string ephId = "eph-0001aaaa";
+            string ephDbPath = SandboxTelemetryDatabase.GetDatabasePath(dataRoot, ephId);
+            string memDir = Path.Combine(dataRoot, "telemetry", "memcaptures", ephId);
+            Directory.CreateDirectory(memDir);
+            string memFile = Path.Combine(memDir, "unpacked-stage.bin");
+            byte[] memBytes = "MZ-TEST-MEMORY-PAYLOAD"u8.ToArray();
+            await File.WriteAllBytesAsync(memFile, memBytes, ct);
+
+            // Seed ephemeral DB with an alive process, a guest-disk artifact, a host MemoryCapture artifact, and XSS-containing text.
+            using (var db = new SandboxTelemetryDatabase(ephId, "<script>alert(1)</script>Sample.exe", ephDbPath))
+            {
+                db.MergeGuestBatch("<script>alert(1)</script>Sample.exe", new GuestTelemetryBatch(
+                    LastSequence: 3,
+                    Processes:
+                    [
+                        new TelemetryProcessRecord(
+                            ProcessId: 4100,
+                            ParentProcessId: 1000,
+                            ImageName: "sample.exe",
+                            ImagePath: @"C:\SandvisorIncoming\sample.exe",
+                            CommandLine: "\"sample.exe\" <img src=x onerror=alert(1)>",
+                            StartedAtUtc: t0,
+                            ExitedAtUtc: null,
+                            ExitCode: null,
+                            IsTrackedRoot: true,
+                            IsAlive: true,
+                            Source: TelemetrySource.LiveKernel),
+                    ],
+                    Files:
+                    [
+                        new TelemetryFileEvent(
+                            Sequence: 1,
+                            TimestampUtc: t0.AddSeconds(2),
+                            Action: "Created",
+                            Path: @"C:\Users\admin\AppData\Local\dropped.dll",
+                            ProcessName: "sample.exe",
+                            ProcessId: 4100,
+                            SizeBytes: 4096,
+                            Sha256: null,
+                            CanExtract: true,
+                            Source: TelemetrySource.LiveKernel),
+                        // Guest-forged MemoryCapture (is_host_verified = 0) must NOT be treated as extractable after disk destruction.
+                        new TelemetryFileEvent(
+                            Sequence: 2,
+                            TimestampUtc: t0.AddSeconds(3),
+                            Action: "MemoryCapture",
+                            Path: @"C:\Users\admin\AppData\Local\forged-memcapture.bin",
+                            ProcessName: "sample.exe",
+                            ProcessId: 4100,
+                            SizeBytes: 512,
+                            Sha256: "forged",
+                            CanExtract: true,
+                            Source: TelemetrySource.UserApiHook),
+                    ],
+                    Registry: [],
+                    Network: []), ownerSid: ownerSid);
+
+                // Genuine host-verified memory capture (is_host_verified = 1) staged in host memcaptures/.
+                db.InsertHostMemoryCaptureEvent(new TelemetryFileEvent(
+                    Sequence: 0,
+                    TimestampUtc: t0.AddSeconds(4),
+                    Action: "MemoryCapture",
+                    Path: memFile,
+                    ProcessName: "sample.exe",
+                    ProcessId: 4100,
+                    SizeBytes: memBytes.Length,
+                    Sha256: "abc123",
+                    CanExtract: true,
+                    Source: TelemetrySource.UserApiHook));
+            }
+
+            // Archive the ephemeral sandbox via ArchiveSandboxTelemetry.
+            orchestrator.TelemetryCoordinator.ArchiveSandboxTelemetry(new TelemetryArchiveMetadata(
+                SandboxId: ephId,
+                SandboxName: "<script>alert(1)</script>Sample.exe",
+                LifecycleMode: LifecycleMode.Ephemeral,
+                OwnerSid: ownerSid,
+                TemplateName: "Default Template",
+                LaunchTargetPath: @"C:\Downloads\sample.exe",
+                LaunchTargetIsDirectory: false,
+                StartedAtUtc: t0,
+                ArchivedAtUtc: t0.AddMinutes(1),
+                IsMonitoringEnabled: true,
+                IsForensicHold: false));
+
+            // 1. Overview returns archived record with HasDisk=false, ONLY host-verified memory capture counted as extractable,
+            //    and releases archived DB connections promptly (no connection pinning).
+            IpcResponse overviewResp = await orchestrator.HandleRequestAsync(
+                new IpcRequest("ov-1", IpcCommandNames.GetTelemetryOverview),
+                ownerCaller,
+                ct);
+            Assert.True(overviewResp.Success, overviewResp.ErrorMessage);
+            Assert.Equal(0, orchestrator.TelemetryCoordinator.OpenDatabaseCount);
+            TelemetrySandboxOverviewItem archivedOverview = Assert.Single(
+                overviewResp.TelemetryOverview!.Items,
+                i => i.SandboxId == ephId);
+            Assert.True(archivedOverview.IsArchived);
+            Assert.False(archivedOverview.HasDisk);
+            Assert.Equal(LifecycleMode.Ephemeral, archivedOverview.LifecycleMode);
+            Assert.Equal(3, archivedOverview.ArtifactCount);
+            Assert.Equal(1, archivedOverview.ExtractableArtifactCount);
+            Assert.True(archivedOverview.StorageSizeBytes > memBytes.Length);
+
+            // Other standard user MUST NOT see owner's archived record in Overview.
+            IpcResponse otherOverviewResp = await orchestrator.HandleRequestAsync(
+                new IpcRequest("ov-other", IpcCommandNames.GetTelemetryOverview),
+                otherStandardCaller,
+                ct);
+            Assert.True(otherOverviewResp.Success);
+            Assert.DoesNotContain(otherOverviewResp.TelemetryOverview!.Items, i => i.SandboxId == ephId);
+
+            // 2. Summary & paged Artifacts reflect archived state (processes marked exited, disk-only CanExtract=false, memcapture CanExtract=true).
+            IpcResponse summaryResp = await orchestrator.HandleRequestAsync(
+                new IpcRequest("sum-1", IpcCommandNames.GetSandboxTelemetrySummary, SandboxId: ephId),
+                ownerCaller,
+                ct);
+            Assert.True(summaryResp.Success, summaryResp.ErrorMessage);
+            Assert.True(summaryResp.TelemetrySummary!.IsArchived);
+            Assert.False(summaryResp.TelemetrySummary.HasDisk);
+            Assert.False(summaryResp.TelemetrySummary.CanOfflineScan);
+            Assert.True(summaryResp.TelemetrySummary.HasExtractableArtifacts);
+            Assert.All(summaryResp.TelemetrySummary.GraphProcesses, p => Assert.False(p.IsAlive));
+
+            IpcResponse pageResp = await orchestrator.HandleRequestAsync(
+                new IpcRequest(
+                    "page-1",
+                    IpcCommandNames.QuerySandboxTelemetryPage,
+                    SandboxId: ephId,
+                    TelemetryPageQuery: new TelemetryPageQueryRequest(ephId, TelemetryPageTab.Artifacts)),
+                ownerCaller,
+                ct);
+            Assert.True(pageResp.Success, pageResp.ErrorMessage);
+            TelemetryArtifactRecord diskRow = Assert.Single(pageResp.TelemetryPage!.Artifacts!, a => a.FileName == "dropped.dll");
+            TelemetryArtifactRecord forgedMemRow = Assert.Single(pageResp.TelemetryPage.Artifacts!, a => a.FileName == "forged-memcapture.bin");
+            TelemetryArtifactRecord memRow = Assert.Single(pageResp.TelemetryPage.Artifacts!, a => a.FileName == "unpacked-stage.bin");
+            Assert.False(diskRow.CanExtract);
+            Assert.False(forgedMemRow.CanExtract);
+            Assert.True(memRow.CanExtract);
+
+            // Files tab must likewise only mark host-verified memory captures as extractable when disk is destroyed.
+            IpcResponse filesPageResp = await orchestrator.HandleRequestAsync(
+                new IpcRequest(
+                    "files-page-1",
+                    IpcCommandNames.QuerySandboxTelemetryPage,
+                    SandboxId: ephId,
+                    TelemetryPageQuery: new TelemetryPageQueryRequest(ephId, TelemetryPageTab.Files)),
+                ownerCaller,
+                ct);
+            Assert.True(filesPageResp.Success, filesPageResp.ErrorMessage);
+            TelemetryFileEvent forgedFileEvent = Assert.Single(filesPageResp.TelemetryPage!.Files!, f => f.Path.EndsWith("forged-memcapture.bin", StringComparison.OrdinalIgnoreCase));
+            TelemetryFileEvent verifiedFileEvent = Assert.Single(filesPageResp.TelemetryPage.Files!, f => f.Path.EndsWith("unpacked-stage.bin", StringComparison.OrdinalIgnoreCase));
+            Assert.False(forgedFileEvent.CanExtract);
+            Assert.True(verifiedFileEvent.CanExtract);
+
+            // 3. Offline scan on destroyed-disk archived record returns PreconditionFailed.
+            IpcResponse scanResp = await orchestrator.HandleRequestAsync(
+                new IpcRequest("scan-1", IpcCommandNames.RunOfflineDiskScan, SandboxId: ephId),
+                ownerCaller,
+                ct);
+            Assert.False(scanResp.Success);
+            Assert.Equal(IpcErrorCodes.PreconditionFailed, scanResp.ErrorCode);
+
+            // 4. ExtractArtifacts succeeds on archived record by staging the host memcapture file!
+            string extractZip = Path.Combine(exportDir, "mem-extract.zip");
+            IpcResponse extractResp = await orchestrator.HandleRequestAsync(
+                new IpcRequest(
+                    "ext-1",
+                    IpcCommandNames.ExtractArtifacts,
+                    SandboxId: ephId,
+                    ExtractArtifacts: new ExtractArtifactsRequest(ephId, null, extractZip)),
+                ownerCaller,
+                ct);
+            Assert.True(extractResp.Success, extractResp.ErrorMessage);
+            Assert.True(File.Exists(extractZip));
+            using (ZipArchive zip = ZipFile.OpenRead(extractZip))
+            {
+                Assert.Contains(zip.Entries, e => e.FullName.Contains("unpacked-stage.bin", StringComparison.OrdinalIgnoreCase));
+            }
+
+            // 5. ExportBehaviorReport (HTML XSS-encoded + JSON + multi-sandbox ZIP).
+            string htmlPath = Path.Combine(exportDir, "single.html");
+            IpcResponse htmlResp = await orchestrator.HandleRequestAsync(
+                new IpcRequest(
+                    "exp-html",
+                    IpcCommandNames.ExportBehaviorReport,
+                    ExportBehaviorReport: new ExportBehaviorReportRequest([ephId], OutputPath: htmlPath, Format: "html")),
+                ownerCaller,
+                ct);
+            Assert.True(htmlResp.Success, htmlResp.ErrorMessage);
+            string htmlContent = await File.ReadAllTextAsync(htmlPath, ct);
+            Assert.DoesNotContain("<script>alert(1)</script>", htmlContent, StringComparison.Ordinal);
+            Assert.Contains("&lt;script&gt;alert(1)&lt;/script&gt;", htmlContent, StringComparison.Ordinal);
+            Assert.DoesNotContain("<img src=x onerror=alert(1)>", htmlContent, StringComparison.Ordinal);
+
+            string jsonPath = Path.Combine(exportDir, "single.json");
+            IpcResponse jsonResp = await orchestrator.HandleRequestAsync(
+                new IpcRequest(
+                    "exp-json",
+                    IpcCommandNames.ExportBehaviorReport,
+                    ExportBehaviorReport: new ExportBehaviorReportRequest([ephId], OutputPath: jsonPath, Format: "json")),
+                ownerCaller,
+                ct);
+            Assert.True(jsonResp.Success, jsonResp.ErrorMessage);
+            BehaviorReportDocument? parsedDoc = System.Text.Json.JsonSerializer.Deserialize(
+                await File.ReadAllTextAsync(jsonPath, ct),
+                BehaviorReportJsonContext.Default.BehaviorReportDocument);
+            Assert.NotNull(parsedDoc);
+            Assert.Equal(ephId, parsedDoc.SandboxId);
+            Assert.True(parsedDoc.IsArchived);
+            Assert.Equal(1, parsedDoc.ExtractableArtifactCount);
+
+            // 6. RenameSandboxTelemetry works on archived record and rejects unauthorized caller.
+            IpcResponse unauthRename = await orchestrator.HandleRequestAsync(
+                new IpcRequest(
+                    "ren-unauth",
+                    IpcCommandNames.RenameSandboxTelemetry,
+                    SandboxId: ephId,
+                    RenameTelemetry: new RenameTelemetryRequest(ephId, "Hijacked")),
+                otherStandardCaller,
+                ct);
+            Assert.False(unauthRename.Success);
+            Assert.Equal(IpcErrorCodes.ElevationRequired, unauthRename.ErrorCode);
+
+            IpcResponse renameResp = await orchestrator.HandleRequestAsync(
+                new IpcRequest(
+                    "ren-ok",
+                    IpcCommandNames.RenameSandboxTelemetry,
+                    SandboxId: ephId,
+                    RenameTelemetry: new RenameTelemetryRequest(ephId, "Renamed Malware Trace")),
+                ownerCaller,
+                ct);
+            Assert.True(renameResp.Success, renameResp.ErrorMessage);
+
+            // 7. Empty unmonitored ephemeral DB is deleted on archive (no empty stub left behind).
+            string emptyEphId = "eph-0000eeee";
+            string emptyEphDbPath = SandboxTelemetryDatabase.GetDatabasePath(dataRoot, emptyEphId);
+            using (var emptyDb = new SandboxTelemetryDatabase(emptyEphId, "Empty Run", emptyEphDbPath))
+            {
+            }
+
+            orchestrator.TelemetryCoordinator.ArchiveSandboxTelemetry(new TelemetryArchiveMetadata(
+                SandboxId: emptyEphId,
+                SandboxName: "Empty Run",
+                LifecycleMode: LifecycleMode.Ephemeral,
+                OwnerSid: ownerSid,
+                TemplateName: null,
+                LaunchTargetPath: null,
+                LaunchTargetIsDirectory: false,
+                StartedAtUtc: t0,
+                ArchivedAtUtc: t0.AddSeconds(5),
+                IsMonitoringEnabled: false,
+                IsForensicHold: false));
+            Assert.False(File.Exists(emptyEphDbPath));
+
+            // 7b. Corrupt ephemeral DB quarantine during startup reconciliation preserves .corrupt-* and memcaptures/
+            //     and leaves zero open archived DB connections behind.
+            string corruptEphId = "eph-corrupt01";
+            string corruptEphDbPath = SandboxTelemetryDatabase.GetDatabasePath(dataRoot, corruptEphId);
+            Directory.CreateDirectory(Path.GetDirectoryName(corruptEphDbPath)!);
+            await File.WriteAllBytesAsync(corruptEphDbPath, "NOT-A-VALID-SQLITE-DATABASE-FILE"u8.ToArray(), ct);
+            string corruptMemDir = Path.Combine(dataRoot, "telemetry", "memcaptures", corruptEphId);
+            Directory.CreateDirectory(corruptMemDir);
+            string corruptMemFile = Path.Combine(corruptMemDir, "preserved.bin");
+            await File.WriteAllTextAsync(corruptMemFile, "FORENSIC-CAPTURE", ct);
+
+            orchestrator.TelemetryCoordinator.ReconcileUnclosedEphemeralDatabasesOnStartup();
+            Assert.Equal(0, orchestrator.TelemetryCoordinator.OpenDatabaseCount);
+            Assert.False(File.Exists(corruptEphDbPath));
+            Assert.True(SandboxTelemetryDatabase.HasQuarantinedDatabaseFiles(corruptEphDbPath));
+            Assert.True(File.Exists(corruptMemFile));
+
+            // Surviving orphan sweep also preserves companion memcaptures/ for quarantined DBs.
+            await HostEnvironmentService.SweepOrphanedTelemetryDatabasesBestEffortAsync(configStore, NullLogger.Instance, ct);
+            Assert.True(File.Exists(corruptMemFile));
+
+            // 8. Persistent sandbox DeleteSandbox with KeepTelemetry=true archives telemetry instead of deleting it!
+            string keepPersistId = "sbx-keep-1111";
+            string keepVhdx = Path.Combine(dataRoot, "sandboxes", keepPersistId, "active.vhdx");
+            Directory.CreateDirectory(Path.GetDirectoryName(keepVhdx)!);
+            await File.WriteAllBytesAsync(keepVhdx, [0x01, 0x02], ct);
+            await configStore.UpsertSandboxAsync(new SandboxProfile(
+                Id: keepPersistId,
+                Name: "Persistent Keep",
+                TemplateId: "tpl-1",
+                LifecycleMode: LifecycleMode.Persistent,
+                ActiveVhdxPath: keepVhdx,
+                SavedStateFilePath: null,
+                Resources: new ResourceQuotaSettings(),
+                Gpu: new GpuSettings(GpuMode.Disabled),
+                Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+                Redirection: new DeviceRedirectionSettings(),
+                SharedFolders: [],
+                Snapshots: [],
+                BorderAccentHex: "#0066CC",
+                PinnedOnHome: false,
+                CreatedAtUtc: t0,
+                LastUsedAtUtc: t0,
+                OwnerSid: ownerSid), ct);
+
+            string keepPersistDbPath = SandboxTelemetryDatabase.GetDatabasePath(dataRoot, keepPersistId);
+            using (var pDb = new SandboxTelemetryDatabase(keepPersistId, "Persistent Keep", keepPersistDbPath))
+            {
+                pDb.MergeGuestBatch("Persistent Keep", new GuestTelemetryBatch(
+                    LastSequence: 1,
+                    Processes:
+                    [
+                        new TelemetryProcessRecord(2222, 1000, "tool.exe", @"C:\tool.exe", null, t0, t0.AddSeconds(10), 0, true, false),
+                    ],
+                    Files: [],
+                    Registry: [],
+                    Network: []), ownerSid: ownerSid);
+            }
+
+            IpcResponse delKeepResp = await orchestrator.HandleRequestAsync(
+                new IpcRequest("del-keep", IpcCommandNames.DeleteSandbox, SandboxId: keepPersistId, KeepTelemetry: true),
+                ownerCaller,
+                ct);
+            Assert.True(delKeepResp.Success, delKeepResp.ErrorMessage);
+            Assert.False(File.Exists(keepVhdx));
+            Assert.True(File.Exists(keepPersistDbPath));
+
+            // Surviving orphan sweep confirms archived persistent DB stays retained.
+            await HostEnvironmentService.SweepOrphanedTelemetryDatabasesBestEffortAsync(configStore, NullLogger.Instance, ct);
+            Assert.True(File.Exists(keepPersistDbPath));
+
+            // Multi-sandbox ZIP report export across both archived records.
+            string batchZip = Path.Combine(exportDir, "batch.zip");
+            IpcResponse zipResp = await orchestrator.HandleRequestAsync(
+                new IpcRequest(
+                    "exp-zip",
+                    IpcCommandNames.ExportBehaviorReport,
+                    ExportBehaviorReport: new ExportBehaviorReportRequest([ephId, keepPersistId], OutputPath: batchZip, Format: "zip")),
+                ownerCaller,
+                ct);
+            Assert.True(zipResp.Success, zipResp.ErrorMessage);
+            using (ZipArchive batchArchive = ZipFile.OpenRead(batchZip))
+            {
+                Assert.Equal(4, batchArchive.Entries.Count); // 2 * (report.html + report.json)
+            }
+
+            // 9. Ephemeral retention quota (= 2) evicts oldest ephemeral record while sparing ForensicHold,
+            //    unarchived mid-teardown eph-*.db, and archived persistent records!
+            void SeedArchivedEphemeral(string id, DateTimeOffset archivedAt, bool forensicHold)
+            {
+                string path = SandboxTelemetryDatabase.GetDatabasePath(dataRoot, id);
+                using var d = new SandboxTelemetryDatabase(id, id, path);
+                d.MergeGuestBatch(id, new GuestTelemetryBatch(
+                    LastSequence: 1,
+                    Processes: [new TelemetryProcessRecord(3000, 1000, "p.exe", @"C:\p.exe", null, archivedAt.AddMinutes(-1), archivedAt, 0, true, false)],
+                    Files: [],
+                    Registry: [],
+                    Network: []), ownerSid: ownerSid);
+                d.MarkArchived(new TelemetryArchiveMetadata(
+                    id, id, LifecycleMode.Ephemeral, ownerSid, null, null, false, archivedAt.AddMinutes(-1), archivedAt, true, forensicHold));
+            }
+
+            string ephOldest = "eph-00001111";
+            string ephForensic = "eph-00002222";
+            string ephNewest = "eph-00003333";
+            string ephMidTeardown = "eph-00004444";
+            SeedArchivedEphemeral(ephOldest, t0.AddMinutes(-5), forensicHold: false);
+            SeedArchivedEphemeral(ephForensic, t0.AddMinutes(-10), forensicHold: true);
+            SeedArchivedEphemeral(ephNewest, t0.AddMinutes(5), forensicHold: false);
+            using (var midDb = new SandboxTelemetryDatabase(ephMidTeardown, ephMidTeardown, SandboxTelemetryDatabase.GetDatabasePath(dataRoot, ephMidTeardown)))
+            {
+                midDb.MergeGuestBatch(ephMidTeardown, new GuestTelemetryBatch(
+                    LastSequence: 1,
+                    Processes: [new TelemetryProcessRecord(3001, 1000, "p.exe", @"C:\p.exe", null, t0.AddMinutes(-20), null, null, true, true)],
+                    Files: [],
+                    Registry: [],
+                    Network: []), ownerSid: ownerSid);
+            }
+
+            SandvisorStateDocument currentState = await configStore.GetStateAsync(ct);
+            IpcResponse quotaResp = await orchestrator.HandleRequestAsync(
+                new IpcRequest(
+                    "set-quota",
+                    IpcCommandNames.UpdateSettings,
+                    Settings: currentState.Settings with { MaxRetainedEphemeralTelemetryCount = 2 }),
+                adminCaller,
+                ct);
+            Assert.True(quotaResp.Success, quotaResp.ErrorMessage);
+            Assert.False(File.Exists(SandboxTelemetryDatabase.GetDatabasePath(dataRoot, ephOldest)));
+            Assert.True(File.Exists(SandboxTelemetryDatabase.GetDatabasePath(dataRoot, ephForensic)));
+            Assert.True(File.Exists(SandboxTelemetryDatabase.GetDatabasePath(dataRoot, ephMidTeardown)));
+            Assert.True(File.Exists(SandboxTelemetryDatabase.GetDatabasePath(dataRoot, ephId)));
+            Assert.True(File.Exists(SandboxTelemetryDatabase.GetDatabasePath(dataRoot, ephNewest)));
+            Assert.True(File.Exists(keepPersistDbPath));
+
+            // Orphaned memcaptures/<id> with no .db requires admin to delete in batch mode.
+            string orphanMemId = "eph-orphanmem1";
+            string orphanMemDir = Path.Combine(dataRoot, "telemetry", "memcaptures", orphanMemId);
+            Directory.CreateDirectory(orphanMemDir);
+            await File.WriteAllTextAsync(Path.Combine(orphanMemDir, "dump.bin"), "secret", ct);
+            IpcResponse unauthOrphanMemResp = await orchestrator.HandleRequestAsync(
+                new IpcRequest(
+                    "del-orphan-mem-unauth",
+                    IpcCommandNames.DeleteSandboxTelemetry,
+                    DeleteTelemetry: new DeleteTelemetryRequest([ephNewest, orphanMemId])),
+                otherStandardCaller,
+                ct);
+            Assert.False(unauthOrphanMemResp.Success);
+            Assert.Equal(IpcErrorCodes.ElevationRequired, unauthOrphanMemResp.ErrorCode);
+            Assert.True(Directory.Exists(orphanMemDir));
+
+            // 10. DeleteSandboxTelemetry batch: unauthorized rejected pre-flight; authorized deletes archived + clears existing persistent.
+            string livePersistId = "sbx-live-2222";
+            await configStore.UpsertSandboxAsync(new SandboxProfile(
+                Id: livePersistId,
+                Name: "Existing Persistent",
+                TemplateId: "tpl-1",
+                LifecycleMode: LifecycleMode.Persistent,
+                ActiveVhdxPath: Path.Combine(dataRoot, "sandboxes", livePersistId, "active.vhdx"),
+                SavedStateFilePath: null,
+                Resources: new ResourceQuotaSettings(),
+                Gpu: new GpuSettings(GpuMode.Disabled),
+                Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+                Redirection: new DeviceRedirectionSettings(),
+                SharedFolders: [],
+                Snapshots: [],
+                BorderAccentHex: "#0066CC",
+                PinnedOnHome: false,
+                CreatedAtUtc: t0,
+                LastUsedAtUtc: t0,
+                OwnerSid: ownerSid), ct);
+            string livePersistDbPath = SandboxTelemetryDatabase.GetDatabasePath(dataRoot, livePersistId);
+            using (var lpDb = new SandboxTelemetryDatabase(livePersistId, "Existing Persistent", livePersistDbPath))
+            {
+                lpDb.MergeGuestBatch("Existing Persistent", new GuestTelemetryBatch(
+                    LastSequence: 1,
+                    Processes: [new TelemetryProcessRecord(5000, 1000, "app.exe", @"C:\app.exe", null, t0, t0.AddSeconds(5), 0, true, false)],
+                    Files: [],
+                    Registry: [],
+                    Network: []), ownerSid: ownerSid);
+            }
+
+            // Rename existing persistent via telemetry rename must be rejected with PreconditionFailed.
+            IpcResponse renamePersistResp = await orchestrator.HandleRequestAsync(
+                new IpcRequest(
+                    "ren-persist",
+                    IpcCommandNames.RenameSandboxTelemetry,
+                    SandboxId: livePersistId,
+                    RenameTelemetry: new RenameTelemetryRequest(livePersistId, "Nope")),
+                ownerCaller,
+                ct);
+            Assert.False(renamePersistResp.Success);
+            Assert.Equal(IpcErrorCodes.PreconditionFailed, renamePersistResp.ErrorCode);
+
+            // Unauthorized delete must fail pre-flight without touching any file.
+            IpcResponse unauthDelResp = await orchestrator.HandleRequestAsync(
+                new IpcRequest(
+                    "del-unauth",
+                    IpcCommandNames.DeleteSandboxTelemetry,
+                    DeleteTelemetry: new DeleteTelemetryRequest([ephId, livePersistId])),
+                otherStandardCaller,
+                ct);
+            Assert.False(unauthDelResp.Success);
+            Assert.Equal(IpcErrorCodes.ElevationRequired, unauthDelResp.ErrorCode);
+            Assert.True(File.Exists(ephDbPath));
+
+            // Authorized batch delete deletes archived DB+memcaptures and clears existing persistent DB while keeping profile.
+            IpcResponse batchDelResp = await orchestrator.HandleRequestAsync(
+                new IpcRequest(
+                    "del-batch",
+                    IpcCommandNames.DeleteSandboxTelemetry,
+                    DeleteTelemetry: new DeleteTelemetryRequest([ephId, livePersistId])),
+                ownerCaller,
+                ct);
+            Assert.True(batchDelResp.Success, batchDelResp.ErrorMessage);
+            Assert.Contains(ephId, batchDelResp.DeleteTelemetryResult!.DeletedSandboxIds);
+            Assert.Contains(livePersistId, batchDelResp.DeleteTelemetryResult.ClearedSandboxIds);
+            Assert.True(batchDelResp.DeleteTelemetryResult.FreedBytes > 0);
+            Assert.False(File.Exists(ephDbPath));
+            Assert.False(Directory.Exists(memDir));
+            Assert.False(File.Exists(livePersistDbPath));
+            Assert.NotNull(await configStore.GetSandboxAsync(livePersistId, ct));
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                try
+                {
+                    Directory.Delete(workspace, recursive: true);
+                }
+                catch (IOException)
+                {
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
+            }
+        }
     }
 }

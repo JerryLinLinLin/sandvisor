@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Security.Principal;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
 using Microsoft.Win32;
 using Sandvisor.Core.Interop;
@@ -368,6 +369,40 @@ internal static partial class HostEnvironmentService
 
         try
         {
+            var archivedSanitizedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string filePath in Directory.EnumerateFiles(telemetryDir, "*.db", SearchOption.TopDirectoryOnly))
+            {
+                string sanitizedId = Path.GetFileNameWithoutExtension(filePath);
+                if (string.IsNullOrWhiteSpace(sanitizedId)
+                    || sanitizedId.StartsWith("maint-", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (sanitizedId.StartsWith("eph-", StringComparison.OrdinalIgnoreCase)
+                    || (knownSanitizedIds is not null && knownSanitizedIds.Contains(sanitizedId))
+                    || TryProbeIsArchivedTelemetryDatabase(filePath))
+                {
+                    archivedSanitizedIds.Add(sanitizedId);
+                }
+            }
+
+            foreach (string filePath in Directory.EnumerateFiles(telemetryDir, "*.db.corrupt-*", SearchOption.TopDirectoryOnly))
+            {
+                string fileName = Path.GetFileName(filePath);
+                int dbMarkerIndex = fileName.IndexOf(".db", StringComparison.OrdinalIgnoreCase);
+                if (dbMarkerIndex <= 0)
+                {
+                    continue;
+                }
+
+                string sanitizedId = fileName[..dbMarkerIndex];
+                if (sanitizedId.StartsWith("eph-", StringComparison.OrdinalIgnoreCase))
+                {
+                    archivedSanitizedIds.Add(sanitizedId);
+                }
+            }
+
             foreach (string filePath in Directory.EnumerateFiles(telemetryDir, "*", SearchOption.TopDirectoryOnly))
             {
                 string fileName = Path.GetFileName(filePath);
@@ -389,25 +424,159 @@ internal static partial class HostEnvironmentService
                     continue;
                 }
 
-                // Ephemeral and template-maintenance sandboxes never survive service restart.
-                if (sanitizedId.StartsWith("eph-", StringComparison.OrdinalIgnoreCase)
-                    || sanitizedId.StartsWith("maint-", StringComparison.OrdinalIgnoreCase))
+                // Template-maintenance sessions never produce user-retained history.
+                if (sanitizedId.StartsWith("maint-", StringComparison.OrdinalIgnoreCase))
                 {
                     TryDeleteFileBestEffort(filePath, logger);
                     continue;
                 }
 
+                // Retain ephemeral history DBs (eph-*) across restarts; crash-recovery reconciliation
+                // marks any unclosed ephemeral DB as archived and enforces the retention quota.
+                if (sanitizedId.StartsWith("eph-", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
                 // Only sweep persistent orphan DBs when state.json loaded cleanly (no corruption recovery),
-                // and preserve .bak-* pre-migration backups belonging to existing persistent sandboxes.
-                if (knownSanitizedIds is not null && !knownSanitizedIds.Contains(sanitizedId))
+                // preserving existing persistent sandboxes AND deleted persistent sandboxes explicitly
+                // archived with is_archived=1.
+                if (knownSanitizedIds is not null
+                    && !knownSanitizedIds.Contains(sanitizedId)
+                    && !archivedSanitizedIds.Contains(sanitizedId))
                 {
                     TryDeleteFileBestEffort(filePath, logger);
+                }
+            }
+
+            string memCapturesRoot = Path.Combine(telemetryDir, "memcaptures");
+            if (Directory.Exists(memCapturesRoot)
+                && (File.GetAttributes(memCapturesRoot) & FileAttributes.ReparsePoint) == 0)
+            {
+                foreach (string captureDir in Directory.EnumerateDirectories(memCapturesRoot, "*", SearchOption.TopDirectoryOnly))
+                {
+                    string dirName = Path.GetFileName(captureDir);
+                    if (string.IsNullOrWhiteSpace(dirName))
+                    {
+                        continue;
+                    }
+
+                    if (dirName.StartsWith("maint-", StringComparison.OrdinalIgnoreCase)
+                        || (knownSanitizedIds is not null
+                            && !knownSanitizedIds.Contains(dirName)
+                            && !archivedSanitizedIds.Contains(dirName)))
+                    {
+                        TryDeleteDirectoryBestEffort(captureDir, logger);
+                    }
                 }
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             LogOrphanCleanupWarning(logger, telemetryDir, ex);
+        }
+    }
+
+    private static ReadOnlySpan<byte> SqliteHeaderMagic => "SQLite format 3\0"u8;
+
+    private static bool TryProbeIsArchivedTelemetryDatabase(string dbPath)
+    {
+        try
+        {
+            var fi = new FileInfo(dbPath);
+            if (!fi.Exists || fi.Length < 16 || (fi.Attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                return false;
+            }
+
+            if (HasReparsePointIfExists(dbPath + "-wal") || HasReparsePointIfExists(dbPath + "-shm"))
+            {
+                return false;
+            }
+
+            // Confirm the file actually starts with the SQLite 3 header before treating errors as fail-safe preserve.
+            Span<byte> header = stackalloc byte[16];
+            using (var fs = new FileStream(dbPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                if (fs.Read(header) < 16 || !header.SequenceEqual(SqliteHeaderMagic))
+                {
+                    return false;
+                }
+            }
+
+            SqliteDatabaseSupport.EnsureSqliteInitialized();
+            if (SqliteDatabaseSupport.TryProbeFutureSchemaVersion(
+                dbPath,
+                SandboxTelemetryDatabase.CurrentSchemaVersionNumber,
+                out _))
+            {
+                return true;
+            }
+
+            bool hasWal = File.Exists(dbPath + "-wal");
+            if (!hasWal && TryQueryArchivedFlag(dbPath, SqliteOpenMode.ReadOnly, out bool readOnlyArchived))
+            {
+                return readOnlyArchived;
+            }
+
+            // If a WAL sidecar exists (or ReadOnly failed WAL crash recovery), probe in ReadWrite mode
+            // after confirming non-future schema & zero reparse points so WAL recovery can complete.
+            if (TryQueryArchivedFlag(dbPath, SqliteOpenMode.ReadWrite, out bool readWriteArchived))
+            {
+                return readWriteArchived;
+            }
+
+            // Fail-safe preserve on inconclusive SQLite/I/O probe errors for valid SQLite files.
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return true;
+        }
+    }
+
+    private static bool TryQueryArchivedFlag(string dbPath, SqliteOpenMode mode, out bool isArchived)
+    {
+        isArchived = false;
+        try
+        {
+            var csb = new SqliteConnectionStringBuilder
+            {
+                DataSource = dbPath,
+                Mode = mode,
+                Cache = SqliteCacheMode.Default,
+                Pooling = false,
+            };
+            using var conn = new SqliteConnection(csb.ToString());
+            conn.Open();
+            using SqliteCommand cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT value FROM meta WHERE key = 'is_archived' LIMIT 1;";
+            object? scalar = cmd.ExecuteScalar();
+            isArchived = scalar is string raw
+                && (string.Equals(raw, "1", StringComparison.Ordinal)
+                    || string.Equals(raw, "true", StringComparison.OrdinalIgnoreCase));
+            return true;
+        }
+        catch (SqliteException)
+        {
+            return false;
+        }
+    }
+
+    private static bool HasReparsePointIfExists(string path)
+    {
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return false;
+            }
+
+            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return true;
         }
     }
 
@@ -770,6 +939,34 @@ internal static partial class HostEnvironmentService
         {
             return -1;
         }
+    }
+
+    public static string FormatByteSize(long bytes)
+    {
+        if (bytes < 0)
+        {
+            bytes = 0;
+        }
+
+        if (bytes >= 1024L * 1024L * 1024L)
+        {
+            double gb = bytes / (1024.0 * 1024.0 * 1024.0);
+            return string.Create(CultureInfo.InvariantCulture, $"{gb:F2} GB");
+        }
+
+        if (bytes >= 1024L * 1024L)
+        {
+            double mb = bytes / (1024.0 * 1024.0);
+            return string.Create(CultureInfo.InvariantCulture, $"{mb:F1} MB");
+        }
+
+        if (bytes >= 1024L)
+        {
+            double kb = bytes / 1024.0;
+            return string.Create(CultureInfo.InvariantCulture, $"{kb:F1} KB");
+        }
+
+        return string.Create(CultureInfo.InvariantCulture, $"{bytes} B");
     }
 
     public static string FormatFileSizeForTrace(string? filePath)

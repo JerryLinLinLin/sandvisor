@@ -265,6 +265,14 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
 
             IpcCommands.StartTemplateMaintenance when !string.IsNullOrWhiteSpace(request.TemplateId) => HandleStartTemplateMaintenance(request),
 
+            IpcCommands.DeleteSandbox when !string.IsNullOrWhiteSpace(request.SandboxId) => HandleDeleteSandbox(request),
+
+            IpcCommands.DeleteSandboxTelemetry => HandleDeleteSandboxTelemetry(request),
+
+            IpcCommands.RenameSandboxTelemetry => HandleRenameSandboxTelemetry(request),
+
+            IpcCommands.ExportBehaviorReport => HandleExportBehaviorReport(request),
+
             IpcCommands.SaveSandbox when request.Profile is not null => HandleSaveSandbox(request),
 
             IpcCommands.RenameSandbox when !string.IsNullOrWhiteSpace(request.SandboxId) => HandleRenameSandbox(request),
@@ -661,7 +669,7 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
                 continue;
             }
 
-            items.Add(BuildOverviewItem(r.SandboxId, r.IsTelemetryEnabled));
+            items.Add(BuildOverviewItem(r.SandboxId, r.IsTelemetryEnabled, isRunning: true));
         }
 
         foreach (SandboxProfile p in _state.Sandboxes)
@@ -672,7 +680,15 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             }
 
             bool monitoringEnabled = p.EnableBehaviorMonitoring ?? _state.Settings.EnableBehaviorMonitoring;
-            items.Add(BuildOverviewItem(p.Id, monitoringEnabled));
+            items.Add(BuildOverviewItem(p.Id, monitoringEnabled, isRunning: false));
+        }
+
+        foreach (KeyValuePair<string, SandboxTelemetrySnapshot> kvp in _telemetryBySandboxId)
+        {
+            if (kvp.Value.IsArchived && seen.Add(kvp.Key))
+            {
+                items.Add(BuildOverviewItem(kvp.Key, kvp.Value.IsMonitoringEnabled, isRunning: false));
+            }
         }
 
         return new IpcResponse(
@@ -681,7 +697,7 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             TelemetryOverview: new TelemetryOverviewResponse(items));
     }
 
-    private TelemetrySandboxOverviewItem BuildOverviewItem(string sandboxId, bool defaultMonitoringEnabled)
+    private TelemetrySandboxOverviewItem BuildOverviewItem(string sandboxId, bool defaultMonitoringEnabled, bool isRunning)
     {
         SandboxTelemetrySnapshot snap = ResolveSnapshot(sandboxId);
         List<TelemetryArtifactRecord> artifacts = BuildTestArtifacts(snap);
@@ -726,6 +742,11 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             ? snap.ProcessIconsBase64.Values.FirstOrDefault(static v => !string.IsNullOrWhiteSpace(v))
             : null;
 
+        bool isArchived = !isRunning && snap.IsArchived;
+        long storageBytes = snap.DatabaseSizeBytes > 0
+            ? snap.DatabaseSizeBytes
+            : (_telemetryBySandboxId.ContainsKey(sandboxId) ? 512 * 1024 : 0);
+
         return new TelemetrySandboxOverviewItem(
             SandboxId: sandboxId,
             IsMonitoringEnabled: _telemetryBySandboxId.ContainsKey(sandboxId) ? snap.IsMonitoringEnabled : defaultMonitoringEnabled,
@@ -735,7 +756,112 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             PersistenceCount: persistenceCount,
             BlockedNetworkCount: blockedCount,
             LastEventUtc: lastEvent,
-            PrimaryProcessIconBase64: primaryIcon);
+            PrimaryProcessIconBase64: primaryIcon,
+            SandboxName: snap.SandboxName,
+            IsArchived: isArchived,
+            LifecycleMode: sandboxId.StartsWith("eph-", StringComparison.OrdinalIgnoreCase)
+                ? LifecycleMode.Ephemeral
+                : LifecycleMode.Persistent,
+            HasDisk: snap.HasDisk,
+            StorageSizeBytes: storageBytes,
+            ArchivedAtUtc: snap.ArchivedAtUtc);
+    }
+
+    private IpcResponse HandleDeleteSandbox(IpcRequest request)
+    {
+        string id = request.SandboxId!;
+        SandboxProfile? profile = _state.Sandboxes.FirstOrDefault(s => string.Equals(s.Id, id, StringComparison.OrdinalIgnoreCase));
+        if (profile is not null)
+        {
+            _state = _state with
+            {
+                Sandboxes = _state.Sandboxes.Where(s => !string.Equals(s.Id, id, StringComparison.OrdinalIgnoreCase)).ToList(),
+            };
+        }
+
+        if (request.KeepTelemetry == true)
+        {
+            if (_telemetryBySandboxId.TryGetValue(id, out SandboxTelemetrySnapshot? existing))
+            {
+                _telemetryBySandboxId[id] = existing with
+                {
+                    IsRunning = false,
+                    IsArchived = true,
+                    HasDisk = false,
+                    CanOfflineScan = false,
+                    ArchivedAtUtc = DateTimeOffset.UtcNow,
+                };
+            }
+        }
+        else
+        {
+            _telemetryBySandboxId.Remove(id);
+        }
+
+        return new IpcResponse(request.RequestId, Success: true, State: _state);
+    }
+
+    private IpcResponse HandleDeleteSandboxTelemetry(IpcRequest request)
+    {
+        IReadOnlyList<string> ids = request.DeleteTelemetry?.SandboxIds ?? [];
+        var deleted = new List<string>();
+        var cleared = new List<string>();
+        var skipped = new List<string>();
+        long freedBytes = 0;
+
+        for (int i = 0; i < ids.Count; i++)
+        {
+            string id = ids[i];
+            if (_running.Any(r => string.Equals(r.SandboxId, id, StringComparison.OrdinalIgnoreCase)))
+            {
+                skipped.Add(id);
+                continue;
+            }
+
+            if (_telemetryBySandboxId.TryGetValue(id, out SandboxTelemetrySnapshot? snap))
+            {
+                freedBytes += snap.DatabaseSizeBytes > 0 ? snap.DatabaseSizeBytes : 512 * 1024;
+                _telemetryBySandboxId.Remove(id);
+            }
+
+            bool isExistingPersistent = _state.Sandboxes.Any(s => string.Equals(s.Id, id, StringComparison.OrdinalIgnoreCase));
+            if (isExistingPersistent)
+            {
+                cleared.Add(id);
+            }
+            else
+            {
+                deleted.Add(id);
+            }
+        }
+
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            DeleteTelemetryResult: new DeleteTelemetryResult(deleted, cleared, skipped, freedBytes));
+    }
+
+    private IpcResponse HandleRenameSandboxTelemetry(IpcRequest request)
+    {
+        RenameTelemetryRequest? req = request.RenameTelemetry;
+        if (req is null || string.IsNullOrWhiteSpace(req.SandboxId) || string.IsNullOrWhiteSpace(req.Name))
+        {
+            return new IpcResponse(request.RequestId, Success: false, ErrorMessage: "Invalid rename payload.");
+        }
+
+        if (_telemetryBySandboxId.TryGetValue(req.SandboxId, out SandboxTelemetrySnapshot? existing))
+        {
+            _telemetryBySandboxId[req.SandboxId] = existing with { SandboxName = req.Name.Trim() };
+            return new IpcResponse(request.RequestId, Success: true);
+        }
+
+        return new IpcResponse(request.RequestId, Success: false, ErrorMessage: "Record not found.", ErrorCode: IpcErrorCodes.NotFound);
+    }
+
+    private static IpcResponse HandleExportBehaviorReport(IpcRequest request)
+    {
+        string path = request.ExportBehaviorReport?.OutputPath ?? @"C:\Users\Test\Desktop\Sandvisor-Report.html";
+        return new IpcResponse(request.RequestId, Success: true, ExportedReportPath: path);
     }
 
     private IpcResponse HandleQuerySandboxTelemetryPage(IpcRequest request)
@@ -860,7 +986,14 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             ApiCount: snap.ApiEvents?.Count ?? 0,
             SecuritySignalCount: snap.SecuritySignals?.Count ?? 0,
             SecuritySignals: snap.SecuritySignals,
-            LatestHealthMetrics: snap.HealthMetrics);
+            LatestHealthMetrics: snap.HealthMetrics,
+            IsArchived: snap.IsArchived,
+            LifecycleMode: snap.SandboxId.StartsWith("eph-", StringComparison.OrdinalIgnoreCase)
+                ? LifecycleMode.Ephemeral
+                : LifecycleMode.Persistent,
+            HasDisk: snap.HasDisk,
+            ArchivedAtUtc: snap.ArchivedAtUtc,
+            TotalStorageBytes: snap.DatabaseSizeBytes > 0 ? snap.DatabaseSizeBytes : 65536);
     }
 
     private enum FilterBoolDomain
@@ -1995,7 +2128,7 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
                 continue;
             }
 
-            if (action is not ("CREATED" or "CREATE" or "MODIFIED" or "MODIFY" or "WRITE" or "RENAMED" or "RENAME"))
+            if (action is not ("CREATED" or "CREATE" or "MODIFIED" or "MODIFY" or "WRITE" or "RENAMED" or "RENAME" or "MEMORYCAPTURE"))
             {
                 continue;
             }

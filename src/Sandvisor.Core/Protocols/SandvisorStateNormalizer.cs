@@ -18,6 +18,9 @@ public static class SandvisorSettingsBounds
     public const int DefaultStorageLimitMb = 1024;
     public const int MinStorageLimitMb = 64;
     public const int MaxStorageLimitMb = 16384;
+    public const int DefaultMaxRetainedEphemeralTelemetryCount = 50;
+    public const int MaxRetainedEphemeralTelemetryCountLimit = 1000;
+    public const int UnlimitedRetainedEphemeralTelemetryCount = -1;
     public const int MaxUserSettingsEntries = 64;
 }
 
@@ -401,6 +404,14 @@ public static class SandvisorStateNormalizer
             return false;
         }
 
+        if (settings.MaxRetainedEphemeralTelemetryCount != SandvisorSettingsBounds.UnlimitedRetainedEphemeralTelemetryCount
+            && (settings.MaxRetainedEphemeralTelemetryCount < 0
+                || settings.MaxRetainedEphemeralTelemetryCount > SandvisorSettingsBounds.MaxRetainedEphemeralTelemetryCountLimit))
+        {
+            errorMessage = $"Max retained ephemeral history count must be {SandvisorSettingsBounds.UnlimitedRetainedEphemeralTelemetryCount} (unlimited) or between 0 and {SandvisorSettingsBounds.MaxRetainedEphemeralTelemetryCountLimit}.";
+            return false;
+        }
+
         if (settings.MaxActivityStorageMb < SandvisorSettingsBounds.MinStorageLimitMb
             || settings.MaxActivityStorageMb > SandvisorSettingsBounds.MaxStorageLimitMb)
         {
@@ -543,6 +554,14 @@ public static class SandvisorStateNormalizer
                 settings.MaxTelemetryStorageMb,
                 SandvisorSettingsBounds.MinStorageLimitMb,
                 SandvisorSettingsBounds.MaxStorageLimitMb);
+        int resolvedMaxRetainedEphemeral = settings.MaxRetainedEphemeralTelemetryCount < SandvisorSettingsBounds.UnlimitedRetainedEphemeralTelemetryCount
+            ? SandvisorSettingsBounds.DefaultMaxRetainedEphemeralTelemetryCount
+            : settings.MaxRetainedEphemeralTelemetryCount == SandvisorSettingsBounds.UnlimitedRetainedEphemeralTelemetryCount
+                ? SandvisorSettingsBounds.UnlimitedRetainedEphemeralTelemetryCount
+                : Math.Clamp(
+                    settings.MaxRetainedEphemeralTelemetryCount,
+                    0,
+                    SandvisorSettingsBounds.MaxRetainedEphemeralTelemetryCountLimit);
         int resolvedMaxActivityMb = settings.MaxActivityStorageMb <= 0
             ? SandvisorSettingsBounds.DefaultStorageLimitMb
             : Math.Clamp(
@@ -580,6 +599,7 @@ public static class SandvisorStateNormalizer
             && resolvedTemplateCpu == settings.TemplateProcessorCount
             && resolvedTemplateMemoryMb == settings.TemplateMemoryLimitMb
             && resolvedMaxTelemetryMb == settings.MaxTelemetryStorageMb
+            && resolvedMaxRetainedEphemeral == settings.MaxRetainedEphemeralTelemetryCount
             && resolvedMaxActivityMb == settings.MaxActivityStorageMb
             && (settings.EnableBehaviorMonitoring || !settings.EnableApiHooking)
             && string.Equals(resolvedHomeTargetMode, settings.HomeTargetMode, StringComparison.Ordinal)
@@ -607,6 +627,7 @@ public static class SandvisorStateNormalizer
             TemplateProcessorCount = resolvedTemplateCpu,
             TemplateMemoryLimitMb = resolvedTemplateMemoryMb,
             MaxTelemetryStorageMb = resolvedMaxTelemetryMb,
+            MaxRetainedEphemeralTelemetryCount = resolvedMaxRetainedEphemeral,
             MaxActivityStorageMb = resolvedMaxActivityMb,
             EnableApiHooking = settings.EnableBehaviorMonitoring && settings.EnableApiHooking,
             HomeTargetMode = resolvedHomeTargetMode,

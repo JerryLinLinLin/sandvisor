@@ -166,6 +166,120 @@ internal static class ResourceResolver
         throw CliException.NotFound($"Sandbox '{trimmed}' was not found.", hint: hint, command: commandContext);
     }
 
+    public static async Task<string> ResolveTelemetrySandboxIdAsync(
+        string idOrName,
+        CliIpcClient ipc,
+        string commandContext,
+        CancellationToken cancellationToken)
+    {
+        string trimmed = idOrName.Trim();
+        if (IsGeneratedCanonicalSandboxId(trimmed))
+        {
+            return trimmed;
+        }
+
+        IpcResponse status = await FetchStatusAsync(ipc, commandContext, cancellationToken).ConfigureAwait(false);
+        string? resolved = TryResolveSandboxIdFromStatus(trimmed, status, commandContext);
+        if (resolved is not null)
+        {
+            return resolved;
+        }
+
+        string? archivedMatch = await TryResolveTelemetrySandboxIdFromOverviewAsync(
+            trimmed,
+            ipc,
+            commandContext,
+            cancellationToken).ConfigureAwait(false);
+        if (archivedMatch is not null)
+        {
+            return archivedMatch;
+        }
+
+        bool hasHiddenResources = !status.HasAdminAccess
+            && (status.HasOtherUsersResources || status.HasOtherUsersRunningSandboxes || status.HasActiveTemplateMaintenance);
+        if (hasHiddenResources && await ipc.TryEnsureAdminLeaseAsync(commandContext, cancellationToken).ConfigureAwait(false))
+        {
+            status = await FetchStatusAsync(ipc, commandContext, cancellationToken).ConfigureAwait(false);
+            resolved = TryResolveSandboxIdFromStatus(trimmed, status, commandContext);
+            if (resolved is not null)
+            {
+                return resolved;
+            }
+
+            archivedMatch = await TryResolveTelemetrySandboxIdFromOverviewAsync(
+                trimmed,
+                ipc,
+                commandContext,
+                cancellationToken).ConfigureAwait(false);
+            if (archivedMatch is not null)
+            {
+                return archivedMatch;
+            }
+        }
+
+        if (hasHiddenResources && IsCanonicalSandboxId(trimmed))
+        {
+            return trimmed;
+        }
+
+        string hint = hasHiddenResources
+            ? "Run 'sandvisor telemetry list' to see available sandboxes and behavior history, or pass --elevate for other users' records."
+            : "Run 'sandvisor telemetry list' to see available sandboxes and behavior history.";
+        throw CliException.NotFound($"Sandbox or behavior record '{trimmed}' was not found.", hint: hint, command: commandContext);
+    }
+
+    private static async Task<string?> TryResolveTelemetrySandboxIdFromOverviewAsync(
+        string trimmed,
+        CliIpcClient ipc,
+        string commandContext,
+        CancellationToken cancellationToken)
+    {
+        IpcResponse overviewResponse = await ipc.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.GetTelemetryOverview),
+            commandContext,
+            cancellationToken).ConfigureAwait(false);
+        if (!overviewResponse.Success || overviewResponse.TelemetryOverview?.Items is null)
+        {
+            return null;
+        }
+
+        IReadOnlyList<TelemetrySandboxOverviewItem> items = overviewResponse.TelemetryOverview.Items;
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (string.Equals(items[i].SandboxId, trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                return items[i].SandboxId;
+            }
+        }
+
+        var matched = new List<(string Id, string Name)>();
+        for (int i = 0; i < items.Count; i++)
+        {
+            string? name = items[i].SandboxName;
+            if (!string.IsNullOrWhiteSpace(name)
+                && string.Equals(name, trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                matched.Add((items[i].SandboxId, name));
+            }
+        }
+
+        if (matched.Count == 1)
+        {
+            return matched[0].Id;
+        }
+
+        if (matched.Count > 1)
+        {
+            string candidates = string.Join(", ", matched.Select(static m => $"{m.Id} ({m.Name})"));
+            throw CliException.Usage(
+                $"Behavior record name '{trimmed}' is ambiguous. Matching records: {candidates}.",
+                hint: "Specify an exact sandbox ID instead.",
+                command: commandContext);
+        }
+
+        return null;
+    }
+
     public static string ResolveSandboxIdFromStatus(
         string idOrName,
         IpcResponse status,

@@ -418,6 +418,13 @@ internal static class CliArgumentParser
 
                 if (!byShort.TryGetValue(shortKey, out CliOptionSpec spec))
                 {
+                    // Allow negative numeric literals (e.g., '-1') as positional values when not a defined short flag.
+                    if (inlineVal is null && char.IsAsciiDigit(token[1]))
+                    {
+                        positionals.Add(token);
+                        continue;
+                    }
+
                     string? suggestion = SuggestClosest(token, knownNames);
                     string hint = suggestion is not null
                         ? $"Did you mean '{suggestion}'? Run 'sandvisor {commandName} --help' to see valid options."

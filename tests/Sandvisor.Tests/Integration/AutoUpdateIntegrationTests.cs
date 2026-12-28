@@ -790,7 +790,7 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(37, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(38, viewModel.Settings.Search.MatchCount);
 
             // 7. P1 Service Offline strictly beats P4 Manual Download & P5 ReadyToRestart.
             backend.IsServiceConnected = false;
