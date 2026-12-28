@@ -112,7 +112,12 @@ public sealed partial class InspectorSandboxOption : ObservableObject
         bool launchTargetIsDirectory = false,
         DateTimeOffset? lastUsedAtUtc = null,
         bool isMonitoringEnabled = true,
-        bool isRestarting = false)
+        bool isRestarting = false,
+        bool isArchived = false,
+        LifecycleMode lifecycleMode = LifecycleMode.Persistent,
+        bool hasDisk = true,
+        long storageSizeBytes = 0,
+        DateTimeOffset? archivedAtUtc = null)
     {
         SandboxId = sandboxId;
         Name = name;
@@ -125,6 +130,12 @@ public sealed partial class InspectorSandboxOption : ObservableObject
         LastUsedAtUtc = lastUsedAtUtc ?? DateTimeOffset.UtcNow;
         IsMonitoringEnabled = isMonitoringEnabled;
         IsRestarting = isRestarting;
+        IsArchived = isArchived;
+        LifecycleMode = lifecycleMode;
+        HasDisk = hasDisk;
+        StorageSizeBytes = Math.Max(0L, storageSizeBytes);
+        ArchivedAtUtc = archivedAtUtc;
+        RenameDraftText = name;
         _lastEmittedRelativeTimeText = LastActiveRelativeText;
     }
 
@@ -273,6 +284,46 @@ public sealed partial class InspectorSandboxOption : ObservableObject
     [NotifyPropertyChangedFor(nameof(HasNoLaunchIcon))]
     public partial Bitmap? LaunchIconBitmap { get; set; }
 
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanRenameArchived))]
+    [NotifyPropertyChangedFor(nameof(DeleteMenuLabel))]
+    [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
+    public partial bool IsArchived { get; set; }
+
+    [ObservableProperty]
+    public partial LifecycleMode LifecycleMode { get; set; }
+
+    [ObservableProperty]
+    public partial bool HasDisk { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
+    public partial long StorageSizeBytes { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(EffectiveActivityUtc))]
+    [NotifyPropertyChangedFor(nameof(LastActiveRelativeText))]
+    [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
+    public partial DateTimeOffset? ArchivedAtUtc { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsSelectedForEdit { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowNameText))]
+    public partial bool IsRenaming { get; set; }
+
+    [ObservableProperty]
+    public partial string RenameDraftText { get; set; } = string.Empty;
+
+    public bool ShowNameText => !IsRenaming;
+
+    public bool CanRenameArchived => IsArchived && !IsRunning;
+
+    public string DeleteMenuLabel => IsArchived
+        ? Loc.Instance.SandboxesDelete
+        : Loc.Instance.InspectorClearRecordAction;
+
     public bool HasLaunchIcon => LaunchIconBitmap is not null;
 
     public bool HasNoLaunchIcon => LaunchIconBitmap is null;
@@ -321,9 +372,24 @@ public sealed partial class InspectorSandboxOption : ObservableObject
         && !HasAnyMicroMetrics
         && !string.IsNullOrEmpty(LastActiveRelativeText);
 
-    public DateTimeOffset EffectiveActivityUtc => LastEventUtc.HasValue && LastEventUtc.Value > LastUsedAtUtc
-        ? LastEventUtc.Value
-        : LastUsedAtUtc;
+    public DateTimeOffset EffectiveActivityUtc
+    {
+        get
+        {
+            DateTimeOffset latest = LastUsedAtUtc;
+            if (LastEventUtc.HasValue && LastEventUtc.Value > latest)
+            {
+                latest = LastEventUtc.Value;
+            }
+
+            if (ArchivedAtUtc.HasValue && ArchivedAtUtc.Value > latest)
+            {
+                latest = ArchivedAtUtc.Value;
+            }
+
+            return latest;
+        }
+    }
 
     public string ProcessCountNumberText => FormatCompactMetricCount(ProcessCount);
 
@@ -419,6 +485,16 @@ public sealed partial class InspectorSandboxOption : ObservableObject
                 }
             }
 
+            if (IsArchived)
+            {
+                details.Add(Loc.Instance.InspectorStatusArchived);
+            }
+
+            if (StorageSizeBytes > 0)
+            {
+                details.Add(InspectorViewModel.FormatByteSize(StorageSizeBytes));
+            }
+
             string timeText = LastActiveRelativeText;
             if (!string.IsNullOrEmpty(timeText))
             {
@@ -463,6 +539,7 @@ public sealed partial class InspectorSandboxOption : ObservableObject
         OnPropertyChanged(nameof(SafetyScoreTooltipText));
         OnPropertyChanged(nameof(DetectionAlertsText));
         OnPropertyChanged(nameof(LastActiveRelativeText));
+        OnPropertyChanged(nameof(DeleteMenuLabel));
         OnPropertyChanged(nameof(SpecimenTooltip));
     }
 
@@ -825,12 +902,15 @@ public sealed partial class InspectorProcessRow : ObservableObject
 
 public sealed partial class InspectorArtifactRow : ObservableObject
 {
-    public InspectorArtifactRow(TelemetryArtifactRecord item)
+    public InspectorArtifactRow(TelemetryArtifactRecord item, bool sandboxHasDisk = true)
     {
         Item = item;
+        SandboxHasDisk = sandboxHasDisk;
     }
 
     public TelemetryArtifactRecord Item { get; }
+
+    public bool SandboxHasDisk { get; }
 
     public string ItemKey => Item.ItemKey;
 
@@ -865,12 +945,21 @@ public sealed partial class InspectorArtifactRow : ObservableObject
     public bool IsMemoryCapture => Item.Source == TelemetrySource.UserApiHook;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ExtractButtonTooltip))]
+    public partial string? RuntimeUnavailableTooltip { get; set; }
+
+    public string? ExtractButtonTooltip => !string.IsNullOrWhiteSpace(RuntimeUnavailableTooltip)
+        ? RuntimeUnavailableTooltip
+        : (!CanExtract && !SandboxHasDisk ? Loc.Instance.InspectorArtifactDiskDestroyedTooltip : null);
+
+    [ObservableProperty]
     public partial bool IsSelected { get; set; }
 
     public void RefreshLocalizedText()
     {
         OnPropertyChanged(nameof(ActionDisplay));
         OnPropertyChanged(nameof(ProcessDisplay));
+        OnPropertyChanged(nameof(ExtractButtonTooltip));
     }
 }
 

@@ -303,7 +303,8 @@ internal sealed record CliSandboxActionDto(
     string Action,
     bool? Attached = null,
     long? CompactedSavedBytes = null,
-    CliRunningSandboxDto? Sandbox = null);
+    CliRunningSandboxDto? Sandbox = null,
+    bool? TelemetryKept = null);
 
 internal sealed record CliShareListDto(
     string SandboxId,
@@ -360,7 +361,24 @@ internal sealed record CliTelemetrySummaryDto(
     int ApiCount = 0,
     int SecuritySignalCount = 0,
     IReadOnlyList<TelemetrySecuritySignal>? SecuritySignals = null,
-    IReadOnlyList<TelemetryHealthMetric>? LatestHealthMetrics = null);
+    IReadOnlyList<TelemetryHealthMetric>? LatestHealthMetrics = null,
+    bool IsArchived = false,
+    bool HasDisk = true,
+    LifecycleMode? LifecycleMode = null,
+    long? TotalStorageBytes = null);
+
+internal sealed record CliTelemetryListDto(
+    IReadOnlyList<TelemetrySandboxOverviewItem> Items,
+    int Count);
+
+internal sealed record CliTelemetryRenameDto(
+    string SandboxId,
+    string Name);
+
+internal sealed record CliBehaviorReportExportDto(
+    IReadOnlyList<string> SandboxIds,
+    string Format,
+    string OutputPath);
 
 internal sealed record CliTelemetrySignalsDto(
     string SandboxId,

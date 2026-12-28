@@ -61,7 +61,7 @@
           VerticalAlignment="Stretch"
           HorizontalAlignment="Stretch">
 
-      <!-- ROW 0: FULL-WIDTH TOP BAR (BACK + SANDBOX SELECTOR + STATUS + REFRESH + OFFLINE SCAN) -->
+      <!-- ROW 0: FULL-WIDTH TOP BAR (BACK + SANDBOX SELECTOR + STATUS + REFRESH + OFFLINE SCAN + REPORT + DELETE) -->
       <Border Grid.Row="0"
               Padding="24,14,24,10"
               BorderBrush="{DynamicResource LineBrush}"
@@ -87,43 +87,62 @@
             <controls:SvgIcon Kind="ChevronLeft" IconSize="15" />
           </Button>
 
-          <ComboBox x:Name="InspectorSandboxComboBox"
-                    Grid.Column="1"
-                    Classes="SelectField"
-                    HorizontalAlignment="Stretch"
-                    MinWidth="116"
-                    MaxWidth="260"
-                    IsEnabled="{Binding HasSandboxes}"
-                    PlaceholderText="{Binding InspectorSandboxPlaceholder, Source={x:Static loc:Loc.Instance}}"
-                    ItemsSource="{Binding Sandboxes}"
-                    SelectedItem="{Binding SelectedSandbox}">
-            <ComboBox.ItemTemplate>
-              <DataTemplate x:DataType="vm:InspectorSandboxOption">
-                <Grid ColumnDefinitions="Auto,*" ColumnSpacing="7" VerticalAlignment="Center">
-                  <Panel Grid.Column="0" Width="16" Height="16" VerticalAlignment="Center">
-                    <Image Source="{Binding LaunchIconBitmap}"
-                           Width="16"
-                           Height="16"
-                           Stretch="Uniform"
-                           RenderOptions.BitmapInterpolationMode="HighQuality"
-                           IsVisible="{Binding HasLaunchIcon}"
-                           HorizontalAlignment="Center"
-                           VerticalAlignment="Center" />
-                    <controls:SvgIcon Kind="Monitor"
-                                      IconSize="14"
-                                      Foreground="{DynamicResource InkMutedBrush}"
-                                      IsVisible="{Binding HasNoLaunchIcon}"
-                                      HorizontalAlignment="Center"
-                                      VerticalAlignment="Center" />
-                  </Panel>
-                  <TextBlock Grid.Column="1"
-                             Text="{Binding Name}"
-                             TextTrimming="CharacterEllipsis"
+          <Panel Grid.Column="1" MinWidth="116" MaxWidth="260">
+            <ComboBox x:Name="InspectorSandboxComboBox"
+                      Classes="SelectField"
+                      HorizontalAlignment="Stretch"
+                      IsVisible="{Binding ShowDetailSandboxComboBox}"
+                      IsEnabled="{Binding HasSandboxes}"
+                      PlaceholderText="{Binding InspectorSandboxPlaceholder, Source={x:Static loc:Loc.Instance}}"
+                      ItemsSource="{Binding Sandboxes}"
+                      SelectedItem="{Binding SelectedSandbox}">
+              <ComboBox.ItemTemplate>
+                <DataTemplate x:DataType="vm:InspectorSandboxOption">
+                  <Grid ColumnDefinitions="Auto,*" ColumnSpacing="7" VerticalAlignment="Center">
+                    <Panel Grid.Column="0" Width="16" Height="16" VerticalAlignment="Center">
+                      <Image Source="{Binding LaunchIconBitmap}"
+                             Width="16"
+                             Height="16"
+                             Stretch="Uniform"
+                             RenderOptions.BitmapInterpolationMode="HighQuality"
+                             IsVisible="{Binding HasLaunchIcon}"
+                             HorizontalAlignment="Center"
                              VerticalAlignment="Center" />
-                </Grid>
-              </DataTemplate>
-            </ComboBox.ItemTemplate>
-          </ComboBox>
+                      <controls:SvgIcon Kind="Monitor"
+                                        IconSize="14"
+                                        Foreground="{DynamicResource InkMutedBrush}"
+                                        IsVisible="{Binding HasNoLaunchIcon}"
+                                        HorizontalAlignment="Center"
+                                        VerticalAlignment="Center" />
+                    </Panel>
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding Name}"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                  </Grid>
+                </DataTemplate>
+              </ComboBox.ItemTemplate>
+            </ComboBox>
+
+            <Grid IsVisible="{Binding IsRenamingDetailArchived}"
+                  ColumnDefinitions="*,Auto"
+                  ColumnSpacing="4">
+              <TextBox x:Name="InspectorDetailRenameBox"
+                       Grid.Column="0"
+                       Classes="Field"
+                       Text="{Binding DetailRenameDraftText, Mode=TwoWay}"
+                       KeyDown="OnDetailRenameKeyDown"
+                       LostFocus="OnDetailRenameLostFocus" />
+              <Button Grid.Column="1"
+                      Classes="IconBtn Bordered"
+                      Width="29"
+                      Height="29"
+                      Command="{Binding CommitDetailArchivedRenameCommand}"
+                      ToolTip.Tip="{Binding CommonRenameConfirmTooltip, Source={x:Static loc:Loc.Instance}}">
+                <controls:SvgIcon Kind="Check" IconSize="13.5" />
+              </Button>
+            </Grid>
+          </Panel>
 
           <StackPanel Grid.Column="2"
                       Orientation="Horizontal"
@@ -137,6 +156,14 @@
                      Classes.Danger="{Binding IsSelectedAgentTampered}"
                      Classes.Off="{Binding IsSelectedStopped}"
                      IsVisible="{Binding ShowSelectedStatusDot}" />
+            <controls:SvgIcon x:Name="InspectorHeaderArchivedIcon"
+                              Kind="History"
+                              IconSize="13.5"
+                              StrokeThickness="1.75"
+                              Foreground="{DynamicResource InkMutedBrush}"
+                              VerticalAlignment="Center"
+                              ToolTip.Tip="{Binding SelectedStatusTooltip}"
+                              IsVisible="{Binding ShowSelectedStatusHistoryIcon}" />
             <controls:SvgIcon x:Name="InspectorHeaderRestartIcon"
                               Classes="RestartSpinIcon"
                               Kind="Refresh"
@@ -148,6 +175,7 @@
                        FontSize="12.5"
                        Foreground="{DynamicResource InkSecondaryBrush}"
                        VerticalAlignment="Center"
+                       ToolTip.Tip="{Binding SelectedStatusTooltip}"
                        IsVisible="{Binding ShowSelectedStatusNormal}" />
             <TextBlock x:Name="InspectorHeaderStatusRestarting"
                        Text="{Binding SelectedStatusLabel}"
@@ -168,6 +196,15 @@
                        Foreground="{DynamicResource DangerBrush}"
                        VerticalAlignment="Center"
                        IsVisible="{Binding IsSelectedAgentTampered}" />
+            <Button x:Name="InspectorHeaderRenameArchivedButton"
+                    Classes="IconBtn"
+                    Width="26"
+                    Height="26"
+                    IsVisible="{Binding ShowRenameDetailArchivedButton}"
+                    Command="{Binding BeginDetailArchivedRenameCommand}"
+                    ToolTip.Tip="{Binding CommonRenameTooltip, Source={x:Static loc:Loc.Instance}}">
+              <controls:SvgIcon Kind="Edit" IconSize="13" />
+            </Button>
             <Button Classes="IconBtn"
                     Width="28"
                     Height="28"
@@ -178,36 +215,61 @@
             </Button>
           </StackPanel>
 
-          <Button x:Name="OfflineScanButton"
-                  Grid.Column="4"
-                  Classes="BtnSecondary"
-                  VerticalAlignment="Center"
-                  IsEnabled="{Binding CanRunOfflineScan}"
-                  Command="{Binding OfflineScanCommand}"
-                  ToolTip.Tip="{Binding OfflineScanTooltip}"
-                  ToolTip.ShowOnDisabled="True">
-            <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
-              <Panel Width="14" Height="14" IsVisible="{Binding IsScanningOffline}" VerticalAlignment="Center">
-                <Ellipse Width="14"
-                         Height="14"
-                         Stroke="{DynamicResource LineStrongBrush}"
-                         StrokeThickness="1.8" />
-                <Arc Classes="OnboardingSpinner"
-                     Width="14"
-                     Height="14"
-                     StartAngle="0"
-                     SweepAngle="100"
-                     Stroke="{DynamicResource AccentTextBrush}"
-                     StrokeThickness="1.8"
-                     StrokeLineCap="Round" />
-              </Panel>
-              <controls:SvgIcon Kind="Search"
-                                IconSize="14"
-                                IsVisible="{Binding !IsScanningOffline}"
-                                VerticalAlignment="Center" />
-              <TextBlock Text="{Binding OfflineScanButtonLabel}" VerticalAlignment="Center" />
-            </StackPanel>
-          </Button>
+          <StackPanel Grid.Column="4"
+                      Orientation="Horizontal"
+                      Spacing="6"
+                      VerticalAlignment="Center">
+            <Button x:Name="OfflineScanButton"
+                    Classes="BtnSecondary"
+                    Classes.CompactIconOnly="{Binding IsCompactDetailTopBar}"
+                    IsEnabled="{Binding CanRunOfflineScan}"
+                    Command="{Binding OfflineScanCommand}"
+                    ToolTip.Tip="{Binding OfflineScanTooltip}"
+                    ToolTip.ShowOnDisabled="True">
+              <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+                <Panel Width="14" Height="14" IsVisible="{Binding IsScanningOffline}" VerticalAlignment="Center">
+                  <Ellipse Width="14"
+                           Height="14"
+                           Stroke="{DynamicResource LineStrongBrush}"
+                           StrokeThickness="1.8" />
+                  <Arc Classes="OnboardingSpinner"
+                       Width="14"
+                       Height="14"
+                       StartAngle="0"
+                       SweepAngle="100"
+                       Stroke="{DynamicResource AccentTextBrush}"
+                       StrokeThickness="1.8"
+                       StrokeLineCap="Round" />
+                </Panel>
+                <controls:SvgIcon Kind="Search"
+                                  IconSize="14"
+                                  IsVisible="{Binding !IsScanningOffline}"
+                                  VerticalAlignment="Center" />
+                <TextBlock Text="{Binding OfflineScanButtonLabel}"
+                           IsVisible="{Binding ShowDetailTopBarActionLabels}"
+                           VerticalAlignment="Center" />
+              </StackPanel>
+            </Button>
+
+            <Button x:Name="ExportDetailReportButton"
+                    Classes="IconBtn Bordered"
+                    Width="30"
+                    Height="29"
+                    Command="{Binding ExportSelectedDetailReportCommand}"
+                    ToolTip.Tip="{Binding InspectorExportReportButton, Source={x:Static loc:Loc.Instance}}">
+              <controls:SvgIcon Kind="FileText" IconSize="14" />
+            </Button>
+
+            <Button x:Name="DeleteDetailTelemetryButton"
+                    Classes="IconBtn Bordered DangerIconBtn"
+                    Width="30"
+                    Height="29"
+                    IsVisible="{Binding ShowDeleteDetailTelemetryButton}"
+                    Command="{Binding RequestDeleteSelectedDetailTelemetryCommand}"
+                    ToolTip.Tip="{Binding DeleteDetailTelemetryTooltip}">
+              <controls:SvgIcon Kind="Trash" IconSize="14" />
+            </Button>
+          </StackPanel>
         </Grid>
       </Border>
 
@@ -314,6 +376,7 @@
             <Button x:Name="OpenSettingsFromBannerButton"
                     Grid.Column="1"
                     Classes="BtnQuietLink"
+                    IsVisible="{Binding CanOpenSelectedSandboxSettings}"
                     Command="{Binding OpenSelectedSandboxSettingsCommand}"
                     Content="{Binding InspectorMonitoringOpenSandbox, Source={x:Static loc:Loc.Instance}}" />
           </Grid>

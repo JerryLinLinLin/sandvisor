@@ -5235,4 +5235,476 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             window.Close();
         }
     }
+
+    [AvaloniaFact]
+    public async Task StoppedSandboxHistoryRetentionEditModeDetailAndScreenshotsAsync()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        SandvisorStateDocument seed = CreateSeedState(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        List<RunningSandboxInfo> seedRunning = CreateSeedRunning();
+        var backend = new RecordingBackendClient(seed, seedRunning);
+
+        // Seed rich telemetry for running and persistent stopped sandboxes.
+        backend.SetTelemetry(ReviewSandboxId, CreateRichTelemetrySnapshot(ReviewSandboxId, "7-Zip Review Lab", isRunning: true));
+        backend.SetTelemetry(DevSandboxId, CreateStoppedTelemetrySnapshot(DevSandboxId, "Dev Workspace"));
+
+        // Seed 3 archived ephemeral sandboxes (one with host memory capture + guest-disk artifact, two others).
+        const string EphMemId = "eph-a91f4401";
+        const string EphDropId = "eph-b82e5502";
+        const string EphNetId = "eph-c73d6603";
+
+        backend.SetTelemetry(EphMemId, new SandboxTelemetrySnapshot(
+            SandboxId: EphMemId,
+            SandboxName: "invoice_macro_2026.exe",
+            IsRunning: false,
+            CanOfflineScan: false,
+            HasOfflineScan: false,
+            LastOfflineScanUtc: null,
+            Processes:
+            [
+                new TelemetryProcessRecord(4100, 1000, "invoice_macro_2026.exe", @"C:\SandvisorIncoming\invoice_macro_2026.exe", "\"invoice_macro_2026.exe\" /silent", now.AddMinutes(-18), now.AddMinutes(-15), 0, true, false),
+                new TelemetryProcessRecord(4240, 4100, "powershell.exe", @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", "powershell.exe -enc SQBFAFgA...", now.AddMinutes(-17), now.AddMinutes(-15), 0, false, false),
+            ],
+            Files:
+            [
+                new TelemetryFileEvent(1, now.AddMinutes(-17), "MemoryCapture", @"C:\ProgramData\Sandvisor\telemetry\memcaptures\eph-a91f4401\unpacked_payload.dll", "invoice_macro_2026.exe", 4100, 184320, "e3b0c44298fc1c14", CanExtract: true, Source: TelemetrySource.UserApiHook),
+                new TelemetryFileEvent(2, now.AddMinutes(-16), "Created", @"C:\Users\admin\AppData\Local\Temp\stage2.dat", "powershell.exe", 4240, 24576, null, CanExtract: false, Source: TelemetrySource.LiveKernel),
+            ],
+            Registry:
+            [
+                new TelemetryRegistryEvent(3, now.AddMinutes(-16), "SetValue", @"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "UpdaterSvc", @"C:\Users\admin\AppData\Local\Temp\stage2.dat", "powershell.exe", 4240, IsPersistence: true),
+            ],
+            Network:
+            [
+                new TelemetryNetworkEvent(4, now.AddMinutes(-16), "TCP", "185.220.101.45", "cdn-update.example", 443, "powershell.exe", 4240, IsBlocked: true),
+            ],
+            LastSequence: 4,
+            DatabaseSizeBytes: 1_900_000,
+            IsMonitoringEnabled: true,
+            IsArchived: true,
+            HasDisk: false,
+            ArchivedAtUtc: now.AddMinutes(-15)));
+
+        backend.SetTelemetry(EphDropId, new SandboxTelemetrySnapshot(
+            SandboxId: EphDropId,
+            SandboxName: "Keygen_v3.2_Portable.exe",
+            IsRunning: false,
+            CanOfflineScan: false,
+            HasOfflineScan: false,
+            LastOfflineScanUtc: null,
+            Processes:
+            [
+                new TelemetryProcessRecord(5100, 1000, "Keygen_v3.2_Portable.exe", @"C:\SandvisorIncoming\Keygen_v3.2_Portable.exe", null, now.AddHours(-2), now.AddHours(-2).AddMinutes(1), 0, true, false),
+            ],
+            Files:
+            [
+                new TelemetryFileEvent(1, now.AddHours(-2), "Created", @"C:\Users\admin\AppData\Roaming\patch.tmp", "Keygen_v3.2_Portable.exe", 5100, 8192, null, CanExtract: false, Source: TelemetrySource.LiveKernel),
+            ],
+            Registry: [],
+            Network: [],
+            LastSequence: 1,
+            DatabaseSizeBytes: 840_000,
+            IsMonitoringEnabled: true,
+            IsArchived: true,
+            HasDisk: false,
+            ArchivedAtUtc: now.AddHours(-2)));
+
+        backend.SetTelemetry(EphNetId, new SandboxTelemetrySnapshot(
+            SandboxId: EphNetId,
+            SandboxName: "WeChatSetup_3.9.exe",
+            IsRunning: false,
+            CanOfflineScan: false,
+            HasOfflineScan: false,
+            LastOfflineScanUtc: null,
+            Processes:
+            [
+                new TelemetryProcessRecord(6100, 1000, "WeChatSetup_3.9.exe", @"C:\SandvisorIncoming\WeChatSetup_3.9.exe", null, now.AddHours(-5), now.AddHours(-5).AddMinutes(2), 0, true, false),
+            ],
+            Files: [],
+            Registry: [],
+            Network: [],
+            LastSequence: 1,
+            DatabaseSizeBytes: 620_000,
+            IsMonitoringEnabled: true,
+            IsArchived: true,
+            HasDisk: false,
+            ArchivedAtUtc: now.AddHours(-5)));
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        viewModel.Inspector.SearchDebounceDelay = TimeSpan.Zero;
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            viewModel.NavigateInspectorCommand.Execute(null);
+            await viewModel.Inspector.RefreshOverviewCoreAsync();
+            PumpUi(window);
+
+            // 1. Overview Browse Mode: Running + Stopped (persistent + 3 archived ephemeral), ZERO horizontal divider!
+            Assert.True(viewModel.Inspector.IsOverviewMode);
+            Assert.Equal(2, viewModel.Inspector.RunningOverviewSandboxes.Count);
+            Assert.Equal(4, viewModel.Inspector.StoppedOverviewSandboxes.Count);
+
+            InspectorOverviewView overviewView = FindSingleDescendant<InspectorOverviewView>(window);
+            Assert.DoesNotContain(
+                overviewView.GetVisualDescendants().OfType<Border>(),
+                b => Math.Abs(b.Height - 1.0) < 0.01 && b.Bounds.Width > 100);
+
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "stopped-history-overview-browse-light.png");
+
+            // 2. Enter Edit Mode -> Running section dims, checkboxes appear, floating bottom bar appears on selection.
+            viewModel.Inspector.EnterOverviewEditModeCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.IsOverviewEditMode);
+            Assert.False(viewModel.Inspector.ShowOverviewEditActionBar);
+            StackPanel? runningSection = overviewView.FindControl<StackPanel>("OverviewRunningSection");
+            Assert.NotNull(runningSection);
+            Assert.Contains("EditDimmed", runningSection.Classes);
+
+            InspectorSandboxOption ephMemOpt = Assert.Single(viewModel.Inspector.StoppedOverviewSandboxes, s => s.SandboxId == EphMemId);
+            InspectorSandboxOption devOpt = Assert.Single(viewModel.Inspector.StoppedOverviewSandboxes, s => s.SandboxId == DevSandboxId);
+
+            // Real Avalonia mouse Shift+Click range select through Button + tunnel handler!
+            List<Button> stoppedButtons = overviewView
+                .FindControl<ItemsControl>("OverviewStoppedItemsControl")!
+                .GetVisualDescendants()
+                .OfType<Button>()
+                .Where(b => b.Classes.Contains("OverviewSpecimen"))
+                .ToList();
+            Assert.Equal(4, stoppedButtons.Count);
+            viewModel.Inspector.ClearOverviewSelectionCommand.Execute(null);
+            PumpUi(window);
+
+            Point? firstTilePos = stoppedButtons[0].TranslatePoint(new Point(20, 20), window);
+            Point? thirdTilePos = stoppedButtons[2].TranslatePoint(new Point(20, 20), window);
+            Assert.NotNull(firstTilePos);
+            Assert.NotNull(thirdTilePos);
+            window.MouseDown(firstTilePos.Value, MouseButton.Left, RawInputModifiers.None);
+            window.MouseUp(firstTilePos.Value, MouseButton.Left, RawInputModifiers.None);
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Inspector.SelectedEditCount);
+
+            window.MouseDown(thirdTilePos.Value, MouseButton.Left, RawInputModifiers.Shift);
+            window.MouseUp(thirdTilePos.Value, MouseButton.Left, RawInputModifiers.Shift);
+            PumpUi(window);
+            Assert.Equal(3, viewModel.Inspector.SelectedEditCount);
+
+            // Searching with 0 stopped matches in Edit Mode keeps Done button visible, disables Select All,
+            // keeps Stopped header above the empty state (when 0 total matches), and preserves selections across 4s poll!
+            viewModel.Inspector.OverviewSearchText = "7-Zip Review Lab";
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.ShowOverviewStoppedSection);
+            Button? editDoneBtn = overviewView.FindControl<Button>("OverviewEditDoneButton");
+            Button? selectAllBtn = overviewView.FindControl<Button>("OverviewSelectAllButton");
+            StackPanel? stoppedSection = overviewView.FindControl<StackPanel>("OverviewStoppedSection");
+            StackPanel? searchEmptyState = overviewView.FindControl<StackPanel>("OverviewSearchEmptyState");
+            Assert.NotNull(editDoneBtn);
+            Assert.NotNull(selectAllBtn);
+            Assert.NotNull(stoppedSection);
+            Assert.NotNull(searchEmptyState);
+            Assert.True(editDoneBtn.IsVisible);
+            Assert.False(selectAllBtn.IsEnabled);
+
+            viewModel.Inspector.OverviewSearchText = "zzz-no-such-sandbox";
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.ShowOverviewStoppedSection);
+            Assert.True(searchEmptyState.IsVisible);
+            Assert.False(selectAllBtn.IsEnabled);
+            Point? stoppedTop = stoppedSection.TranslatePoint(new Point(0, 0), overviewView);
+            Point? emptyTop = searchEmptyState.TranslatePoint(new Point(0, 0), overviewView);
+            Assert.NotNull(stoppedTop);
+            Assert.NotNull(emptyTop);
+            Assert.True(stoppedTop.Value.Y < emptyTop.Value.Y, $"Expected Stopped header above search empty state ({stoppedTop.Value.Y:F1} < {emptyTop.Value.Y:F1}).");
+            await viewModel.Inspector.RefreshOverviewCoreAsync();
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.IsOverviewEditMode);
+            Assert.Equal(3, viewModel.Inspector.SelectedEditCount);
+            viewModel.Inspector.OverviewSearchText = string.Empty;
+            viewModel.Inspector.ClearOverviewSelectionCommand.Execute(null);
+            PumpUi(window);
+
+            // Verify selecting a single archived item then filtering it out disables rename (preventing hidden-TextBox deadlock).
+            viewModel.Inspector.HandleStoppedSpecimenActivated(ephMemOpt, isShiftHeld: false);
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.CanRenameSingleSelectedEditItem);
+            viewModel.Inspector.OverviewSearchText = "Dev Workspace";
+            PumpUi(window);
+            Assert.False(viewModel.Inspector.CanRenameSingleSelectedEditItem);
+            viewModel.Inspector.BeginInlineRenameCommand.Execute(null);
+            Assert.False(viewModel.Inspector.HasActiveInlineRename);
+            viewModel.Inspector.OverviewSearchText = string.Empty;
+            viewModel.Inspector.ClearOverviewSelectionCommand.Execute(null);
+            PumpUi(window);
+
+            // Select 1 archived + 1 persistent stopped item -> floating action bar visible!
+            viewModel.Inspector.HandleStoppedSpecimenActivated(ephMemOpt, isShiftHeld: false);
+            viewModel.Inspector.HandleStoppedSpecimenActivated(devOpt, isShiftHeld: false);
+            PumpUi(window);
+
+            Assert.Equal(2, viewModel.Inspector.SelectedEditCount);
+            Assert.True(viewModel.Inspector.ShowOverviewEditActionBar);
+            Assert.True(viewModel.Inspector.CanExtractSelectedEditItems);
+            Assert.True(viewModel.Inspector.CanExportSelectedEditReports);
+            Assert.False(viewModel.Inspector.CanRenameSingleSelectedEditItem); // 2 items selected -> rename icon hidden
+            Border? actionBar = overviewView.FindControl<Border>("OverviewEditActionBar");
+            Button? batchExtractBtn = overviewView.FindControl<Button>("OverviewBatchExtractButton");
+            Button? batchDeleteBtn = overviewView.FindControl<Button>("OverviewBatchDeleteButton");
+            Assert.NotNull(actionBar);
+            Assert.NotNull(batchExtractBtn);
+            Assert.NotNull(batchDeleteBtn);
+            Assert.True(actionBar.IsVisible);
+            Assert.Equal(batchExtractBtn.Bounds.Height, batchDeleteBtn.Bounds.Height, 0.5);
+
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "stopped-history-overview-edit-light.png");
+
+            // Dark mode screenshot of Edit Mode + Floating Action Bar!
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "stopped-history-overview-edit-dark.png");
+
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            // Deselect persistent -> single archived selected -> rename button becomes visible; test inline rename!
+            viewModel.Inspector.HandleStoppedSpecimenActivated(devOpt, isShiftHeld: false);
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.CanRenameSingleSelectedEditItem);
+
+            viewModel.Inspector.BeginInlineRenameCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(ephMemOpt.IsRenaming);
+            ephMemOpt.RenameDraftText = "Invoice Macro Analysis";
+            Assert.True(await viewModel.Inspector.CommitInlineRenameAsync(ephMemOpt));
+            Assert.Equal("Invoice Macro Analysis", ephMemOpt.Name);
+
+            // Test batch report export.
+            await viewModel.Inspector.ExportSelectedOverviewReportsCommand.ExecuteAsync(null);
+            Assert.Contains(backend.SentRequests, r => r.Command == IpcCommands.ExportBehaviorReport);
+
+            // Exit edit mode via Escape key!
+            window.KeyPress(Key.Escape, RawInputModifiers.None, PhysicalKey.Escape, null);
+            PumpUi(window);
+            Assert.False(viewModel.Inspector.IsOverviewEditMode);
+            Assert.Equal(0, viewModel.Inspector.SelectedEditCount);
+
+            // 3. Level 2 Archived Detail View: History icon + "历史记录", NO archived banner, Offline Scan disabled,
+            //    host memory capture extractable while guest-disk artifact disabled!
+            viewModel.Inspector.OpenSandboxDetailCommand.Execute(ephMemOpt);
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            viewModel.Inspector.SelectTabArtifactsCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+
+            Assert.True(viewModel.Inspector.IsDetailMode);
+            Assert.True(viewModel.Inspector.IsSelectedArchived);
+            Assert.False(viewModel.Inspector.IsSelectedHasDisk);
+            Assert.True(viewModel.Inspector.ShowSelectedStatusHistoryIcon);
+            Assert.False(viewModel.Inspector.ShowSelectedStatusDot);
+            Assert.Equal(Loc.Instance.InspectorStatusArchived, viewModel.Inspector.SelectedStatusLabel);
+            Assert.False(viewModel.Inspector.CanRunOfflineScan);
+            Assert.Equal(Loc.Instance.InspectorOfflineScanDiskDestroyedTooltip, viewModel.Inspector.OfflineScanTooltip);
+            Assert.True(viewModel.Inspector.CanExtractAllArtifacts); // Memory capture available!
+            Assert.True(viewModel.Inspector.ShowDeleteDetailTelemetryButton);
+            Assert.False(viewModel.Inspector.CanOpenSelectedSandboxSettings);
+
+            // Post-merge M2-1 regression: AnalysisUnmonitoredSettingsButton stays hidden for archived
+            // sandboxes and OpenSelectedSandboxSettingsCommand is a no-op (never jumps away to Settings).
+            viewModel.Inspector.SelectTabAnalysisCommand.Execute(null);
+            PumpUi(window);
+            InspectorAnalysisView analysisView = FindSingleDescendant<InspectorAnalysisView>(window);
+            Button? unmonitoredSettingsBtn = analysisView.FindControl<Button>("AnalysisUnmonitoredSettingsButton");
+            Assert.NotNull(unmonitoredSettingsBtn);
+            Assert.False(unmonitoredSettingsBtn.IsVisible);
+            viewModel.Inspector.OpenSelectedSandboxSettingsCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(NavigationSection.Inspector, viewModel.CurrentSection);
+            viewModel.Inspector.SelectTabArtifactsCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+
+            InspectorArtifactRow memArtifactRow = Assert.Single(viewModel.Inspector.PagedArtifacts, a => a.FileName == "unpacked_payload.dll");
+            InspectorArtifactRow diskArtifactRow = Assert.Single(viewModel.Inspector.PagedArtifacts, a => a.FileName == "stage2.dat");
+            Assert.True(memArtifactRow.CanExtract);
+            Assert.False(diskArtifactRow.CanExtract);
+            Assert.Equal(Loc.Instance.InspectorArtifactDiskDestroyedTooltip, diskArtifactRow.ExtractButtonTooltip);
+
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "stopped-history-detail-archived-light.png");
+
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "stopped-history-detail-archived-dark.png");
+
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            // Verify compact 820x560 Detail Top Bar (both expanded and collapsed sidebar) has ZERO clipping in en-US and ja-JP!
+            InspectorView detailView = FindSingleDescendant<InspectorView>(window);
+            Button? deleteDetailBtn = detailView.FindControl<Button>("DeleteDetailTelemetryButton");
+            Assert.NotNull(deleteDetailBtn);
+            window.Width = 820;
+            window.Height = 560;
+            foreach (bool collapsedSidebar in new[] { false, true })
+            {
+                viewModel.IsSidebarExpanded = !collapsedSidebar;
+                foreach (string lang in new[] { SandvisorLocalizer.EnglishLanguageCode, SandvisorLocalizer.JapaneseLanguageCode })
+                {
+                    SandvisorLocalizer.SetLanguage(lang);
+                    viewModel.Inspector.RefreshLocalizedText();
+                    PumpUi(window);
+                    Assert.True(viewModel.Inspector.IsCompactDetailTopBar);
+                    Point? delRight = deleteDetailBtn.TranslatePoint(new Point(deleteDetailBtn.Bounds.Width, 0), detailView);
+                    Assert.NotNull(delRight);
+                    Assert.True(
+                        delRight.Value.X <= detailView.Bounds.Width + 0.5,
+                        $"DeleteDetailTelemetryButton clipped at 820x560 (collapsed={collapsedSidebar}, {lang}): right={delRight.Value.X:F1}, viewWidth={detailView.Bounds.Width:F1}");
+                }
+            }
+
+            viewModel.IsSidebarExpanded = true;
+
+            window.Width = 1160;
+            window.Height = 700;
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            viewModel.Inspector.RefreshLocalizedText();
+            PumpUi(window);
+
+            // Verify stopping a transient running ephemeral sandbox (not in state.Sandboxes) while viewing Detail
+            // keeps Detail open and transitions it immediately to archived (no kick-out to Overview!).
+            const string TransientEphId = "eph-live9999";
+            var transientRunning = new RunningSandboxInfo(
+                SandboxId: TransientEphId,
+                ComputeSystemId: "vm-eph-live",
+                Name: "transient_probe.exe",
+                LifecycleMode: LifecycleMode.Ephemeral,
+                State: SandboxInstanceState.Running,
+                ActiveWindowCount: 1,
+                ActiveProcessCount: 1,
+                LocalRdpTunnelPort: 54099,
+                BorderAccentHex: "#0066CC",
+                GuestUsername: SandvisorConstants.DefaultGuestUsername,
+                ProtectedPasswordBase64: null,
+                StartedAtUtc: now);
+            List<RunningSandboxInfo> withTransientEph = [.. seedRunning, transientRunning];
+            backend.SetRunningSandboxes(withTransientEph);
+            viewModel.Inspector.UpdateSandboxes(backend.CurrentState, withTransientEph);
+            InspectorSandboxOption liveEphOpt = Assert.Single(viewModel.Inspector.Sandboxes, s => s.SandboxId == TransientEphId);
+            viewModel.Inspector.OpenSandboxDetailCommand.Execute(liveEphOpt);
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.IsDetailMode);
+            Assert.True(viewModel.Inspector.IsSelectedRunning);
+
+            // Ephemeral sandbox stops -> disappears from runningSandboxes (and isn't in state.Sandboxes).
+            backend.SetRunningSandboxes(seedRunning);
+            viewModel.Inspector.UpdateSandboxes(backend.CurrentState, seedRunning);
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.IsDetailMode);
+            Assert.Equal(TransientEphId, viewModel.Inspector.SelectedSandbox?.SandboxId);
+            Assert.True(viewModel.Inspector.IsSelectedArchived);
+            Assert.False(viewModel.Inspector.IsSelectedRunning);
+
+            // Post-merge M2-2 regression: MarkSandboxArchivedLocally patches loaded _summary immediately
+            // when a selected active sandbox is archived while Detail is open.
+            InspectorSandboxOption triageOpt = Assert.Single(viewModel.Inspector.Sandboxes, s => s.SandboxId == TriageSandboxId);
+            viewModel.Inspector.OpenSandboxDetailCommand.Execute(triageOpt);
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.IsSelectedRunning);
+            viewModel.Inspector.MarkSandboxArchivedLocally(TriageSandboxId);
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.IsSelectedArchived);
+            Assert.False(viewModel.Inspector.IsSelectedRunning);
+            Assert.False(viewModel.Inspector.CanRunOfflineScan);
+            Assert.False(viewModel.Inspector.CanOpenSelectedSandboxSettings);
+            // Restore triageOpt to live running state via UpdateSandboxes for remaining assertions.
+            viewModel.Inspector.UpdateSandboxes(backend.CurrentState, seedRunning);
+            PumpUi(window);
+
+            // 4. Delete confirmation modal from Overview Edit Mode (mixed archived + persistent).
+            viewModel.Inspector.ReturnToOverviewCommand.Execute(null);
+            await viewModel.Inspector.RefreshOverviewCoreAsync();
+            viewModel.Inspector.EnterOverviewEditModeCommand.Execute(null);
+            InspectorSandboxOption ephDropOpt = Assert.Single(viewModel.Inspector.StoppedOverviewSandboxes, s => s.SandboxId == EphDropId);
+            viewModel.Inspector.HandleStoppedSpecimenActivated(ephDropOpt, isShiftHeld: false);
+            viewModel.Inspector.HandleStoppedSpecimenActivated(devOpt, isShiftHeld: false);
+            viewModel.Inspector.RequestDeleteSelectedOverviewCommand.Execute(null);
+            PumpUi(window);
+
+            Assert.True(viewModel.HasActiveDialog);
+            Assert.True(viewModel.ActiveDialog!.IsPrimaryDanger);
+            await viewModel.ActiveDialog.ExecutePrimaryCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Assert.DoesNotContain(viewModel.Inspector.Sandboxes, s => s.SandboxId == EphDropId);
+            Assert.Contains(viewModel.Inspector.Sandboxes, s => s.SandboxId == DevSandboxId);
+            Assert.Equal(0, devOpt.ProcessCount);
+
+            // Verify UpdateSandboxes exits Edit Mode when the last stopped sandbox disappears/starts.
+            viewModel.Inspector.EnterOverviewEditModeCommand.Execute(null);
+            Assert.True(viewModel.Inspector.IsOverviewEditMode);
+            var runningOnlyState = backend.CurrentState with
+            {
+                Sandboxes = [backend.CurrentState.Sandboxes.First(s => s.Id == TriageSandboxId)],
+            };
+            // Temporarily clear archived items from collection via UpdateSandboxes after keeping only running sandboxes.
+            foreach (InspectorSandboxOption arch in viewModel.Inspector.Sandboxes.Where(s => s.IsArchived).ToList())
+            {
+                viewModel.Inspector.Sandboxes.Remove(arch);
+            }
+
+            viewModel.Inspector.UpdateSandboxes(runningOnlyState, seedRunning);
+            PumpUi(window);
+            Assert.False(viewModel.Inspector.IsOverviewEditMode);
+            viewModel.Inspector.UpdateSandboxes(backend.CurrentState, seedRunning);
+            await viewModel.Inspector.RefreshOverviewCoreAsync();
+            PumpUi(window);
+
+            // 5. Sandboxes page Delete dialog has default-unchecked "保留行为监视记录" checkbox and forwards KeepTelemetry=true.
+            viewModel.NavigateSandboxesCommand.Execute(null);
+            PumpUi(window);
+            viewModel.Sandboxes.RequestDeleteSandboxById(DevSandboxId, "Dev Workspace");
+            PumpUi(window);
+
+            Assert.True(viewModel.HasActiveDialog);
+            Assert.True(viewModel.ActiveDialog!.HasCheckbox);
+            Assert.False(viewModel.ActiveDialog.IsCheckboxChecked);
+            Assert.Equal(Loc.Instance.DialogDeleteSandboxKeepTelemetry, viewModel.ActiveDialog.CheckboxLabel);
+
+            viewModel.ActiveDialog.IsCheckboxChecked = true;
+            await viewModel.ActiveDialog.ExecutePrimaryCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            IpcRequest deleteSandboxReq = backend.SentRequests.Last(r => r.Command == IpcCommands.DeleteSandbox);
+            Assert.Equal(DevSandboxId, deleteSandboxReq.SandboxId);
+            Assert.True(deleteSandboxReq.KeepTelemetry);
+
+            // 6. Settings -> Max Retained Ephemeral Telemetry updates & persists cleanly.
+            viewModel.NavigateSettingsCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(50, viewModel.Settings.SelectedMaxRetainedEphemeralTelemetry?.Value);
+            viewModel.Settings.SelectedMaxRetainedEphemeralTelemetry =
+                viewModel.Settings.EphemeralRetentionOptions.Single(o => o.Value == 100);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            SandvisorGlobalSettings savedSettings = backend.SentRequests.Last(r => r.Command == IpcCommands.UpdateSettings).Settings!;
+            Assert.Equal(100, savedSettings.MaxRetainedEphemeralTelemetryCount);
+        }
+        finally
+        {
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
 }

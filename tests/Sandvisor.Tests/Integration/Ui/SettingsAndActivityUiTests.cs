@@ -468,7 +468,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             Assert.True(searchHeader.IsEffectivelyVisible);
             Assert.False(emptyState.IsEffectivelyVisible);
             Assert.False(viewModel.Settings.HasSearchQuery);
-            Assert.Equal(41, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(42, viewModel.Settings.Search.MatchCount);
 
             if (!string.IsNullOrWhiteSpace(captureDir))
             {
@@ -564,7 +564,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             Assert.True(viewModel.Settings.Search.ShowSectionAbout);
             Assert.True(viewModel.Settings.Search.IsAboutFirstVisible);
 
-            // Non-matching query displays empty state and ClearSearch restores all 41 rows.
+            // Non-matching query displays empty state and ClearSearch restores all 42 rows.
             viewModel.Settings.SearchQuery = "nonexistent-setting-xyz";
             PumpUi(window);
             Assert.True(viewModel.Settings.Search.HasNoMatches);
@@ -574,7 +574,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             PumpUi(window);
             Assert.False(viewModel.Settings.HasSearchQuery);
             Assert.False(emptyState.IsEffectivelyVisible);
-            Assert.Equal(41, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(42, viewModel.Settings.Search.MatchCount);
             Assert.True(viewModel.Settings.Search.IsGeneralFirstVisible);
 
             // Ctrl+F focuses the search input cleanly.
@@ -770,7 +770,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(41, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(42, viewModel.Settings.Search.MatchCount);
 
             // 3. Privacy Policy button opens exact Policy 10.5.1 repository PRIVACY.md URL.
             string? openedUrl = null;
@@ -1386,7 +1386,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(41, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(42, viewModel.Settings.Search.MatchCount);
 
             // 3. Direct "Update all (1)" updates outdated Antigravity in place and shows a properly formatted Status Toast.
             await viewModel.Settings.UpdateAllAgentSkillsCommand.ExecuteAsync(null);
@@ -1922,7 +1922,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(41, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(42, viewModel.Settings.Search.MatchCount);
 
             if (!string.IsNullOrWhiteSpace(captureDir))
             {
@@ -2244,7 +2244,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(41, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(42, viewModel.Settings.Search.MatchCount);
 
             // 4. Non-admin edits to Template Defaults optimization toggles hit ElevationRequired and revert cleanly,
             //    while keeping the user's DefaultDisableWindowsSecurity preference intact.
@@ -2303,8 +2303,8 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             SettingsView settingsView = FindSingleDescendant<SettingsView>(window);
 
-            // 1. All 4 S2 Behavior Analysis rows render cleanly and total Settings search row count is 41.
-            Assert.Equal(41, viewModel.Settings.Search.MatchCount);
+            // 1. All 4 S2 Behavior Analysis rows render cleanly and total Settings search row count is 42.
+            Assert.Equal(42, viewModel.Settings.Search.MatchCount);
             Border detectionRulesRow = Assert.IsType<Border>(settingsView.FindControl<Border>("DetectionRulesSettingsRow"));
             Border liveDecisionRow = Assert.IsType<Border>(settingsView.FindControl<Border>("LiveDecisionModelSettingsRow"));
             Border analysisModelRow = Assert.IsType<Border>(settingsView.FindControl<Border>("AnalysisModelSettingsRow"));
@@ -2349,7 +2349,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(41, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(42, viewModel.Settings.Search.MatchCount);
 
             // 3. Open RulePacksModalView via Manage button, inspect JSON preview, toggle a pack, and close.
             Button manageRulesBtn = Assert.IsType<Button>(settingsView.FindControl<Button>("ManageDetectionRulesButton"));

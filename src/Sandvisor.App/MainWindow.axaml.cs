@@ -908,6 +908,31 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
+            if (_viewModel.IsInspectorSelected && _viewModel.Inspector.IsRenamingDetailArchived)
+            {
+                _viewModel.Inspector.CancelDetailArchivedRenameCommand.Execute(null);
+                e.Handled = true;
+                return;
+            }
+
+            if (_viewModel.IsInspectorSelected
+                && _viewModel.Inspector.IsOverviewMode
+                && _viewModel.Inspector.HasActiveInlineRename)
+            {
+                _viewModel.Inspector.CancelInlineRenameCommand.Execute(null);
+                e.Handled = true;
+                return;
+            }
+
+            if (_viewModel.IsInspectorSelected
+                && _viewModel.Inspector.IsOverviewMode
+                && _viewModel.Inspector.IsOverviewEditMode)
+            {
+                _viewModel.Inspector.ExitOverviewEditModeCommand.Execute(null);
+                e.Handled = true;
+                return;
+            }
+
             if (_viewModel.IsInspectorSelected
                 && _viewModel.Inspector.IsOverviewMode
                 && _viewModel.Inspector.HasOverviewSearchText)

@@ -117,6 +117,9 @@ public static class IpcCommandNames
     public const string RunOfflineDiskScan = "RunOfflineDiskScan";
     public const string ExtractArtifacts = "ExtractArtifacts";
     public const string DumpProcessMemory = "DumpProcessMemory";
+    public const string DeleteSandboxTelemetry = "DeleteSandboxTelemetry";
+    public const string RenameSandboxTelemetry = "RenameSandboxTelemetry";
+    public const string ExportBehaviorReport = "ExportBehaviorReport";
     public const string GrantAdminSession = "GrantAdminSession";
     public const string RevokeAdminSession = "RevokeAdminSession";
     public const string StageVerifiedUpdatePackage = "StageVerifiedUpdatePackage";
@@ -300,7 +303,11 @@ public sealed record IpcRequest(
     SaveModelProfileRequest? SaveModelProfile = null,
     DeleteModelProfileRequest? DeleteModelProfile = null,
     TestModelConnectionRequest? TestModelConnection = null,
-    SaveUserAiPreferencesRequest? SaveUserAiPreferences = null);
+    SaveUserAiPreferencesRequest? SaveUserAiPreferences = null,
+    bool? KeepTelemetry = null,
+    DeleteTelemetryRequest? DeleteTelemetry = null,
+    RenameTelemetryRequest? RenameTelemetry = null,
+    ExportBehaviorReportRequest? ExportBehaviorReport = null);
 
 public sealed record RecordClientActivityRequest(
     ActivityCategory Category,
@@ -536,7 +543,9 @@ public sealed record IpcResponse(
     ListModelProfilesResponse? ModelProfiles = null,
     ModelProfileSummaryDto? ModelProfile = null,
     TestModelConnectionResponse? ModelConnectionTest = null,
-    UserAiPreferencesDto? UserAiPreferences = null);
+    UserAiPreferencesDto? UserAiPreferences = null,
+    DeleteTelemetryResult? DeleteTelemetryResult = null,
+    string? ExportedReportPath = null);
 
 public sealed record BuildProgressInfo(
     string OperationId,
@@ -702,6 +711,10 @@ public sealed record GuestSessionPrimeResult(
 [JsonSerializable(typeof(UpdateNetworkAclRequest))]
 [JsonSerializable(typeof(ExtractArtifactsRequest))]
 [JsonSerializable(typeof(DumpProcessMemoryRequest))]
+[JsonSerializable(typeof(DeleteTelemetryRequest))]
+[JsonSerializable(typeof(DeleteTelemetryResult))]
+[JsonSerializable(typeof(RenameTelemetryRequest))]
+[JsonSerializable(typeof(ExportBehaviorReportRequest))]
 [JsonSerializable(typeof(BuildProgressInfo))]
 [JsonSerializable(typeof(BuildStepProgress))]
 [JsonSerializable(typeof(IReadOnlyList<BuildStepProgress>))]

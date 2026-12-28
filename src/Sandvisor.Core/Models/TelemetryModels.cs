@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Sandvisor.Core.Models;
 
 public enum TelemetrySource
@@ -195,7 +197,10 @@ public sealed record SandboxTelemetrySnapshot(
     GuestAgentHealth AgentHealth = GuestAgentHealth.Healthy,
     IReadOnlyList<TelemetryApiEvent>? ApiEvents = null,
     IReadOnlyList<TelemetrySecuritySignal>? SecuritySignals = null,
-    IReadOnlyList<TelemetryHealthMetric>? HealthMetrics = null);
+    IReadOnlyList<TelemetryHealthMetric>? HealthMetrics = null,
+    bool IsArchived = false,
+    bool HasDisk = true,
+    DateTimeOffset? ArchivedAtUtc = null);
 
 public sealed record TelemetrySummaryResponse(
     string SandboxId,
@@ -235,7 +240,12 @@ public sealed record TelemetrySummaryResponse(
     string? Verdict = null,
     int DetectionAlertCount = 0,
     bool HasCoverageGap = false,
-    string? CoverageGapReason = null);
+    string? CoverageGapReason = null,
+    bool IsArchived = false,
+    LifecycleMode LifecycleMode = LifecycleMode.Persistent,
+    bool HasDisk = true,
+    DateTimeOffset? ArchivedAtUtc = null,
+    long TotalStorageBytes = 0);
 
 public sealed record TelemetrySandboxOverviewItem(
     string SandboxId,
@@ -250,7 +260,17 @@ public sealed record TelemetrySandboxOverviewItem(
     int? SafetyScore = null,
     string? Verdict = null,
     int DetectionAlertCount = 0,
-    bool IsForensicHoldActive = false);
+    bool IsForensicHoldActive = false,
+    string? SandboxName = null,
+    bool IsArchived = false,
+    LifecycleMode LifecycleMode = LifecycleMode.Persistent,
+    bool HasDisk = true,
+    long StorageSizeBytes = 0,
+    string? TemplateName = null,
+    string? LaunchTargetPath = null,
+    bool LaunchTargetIsDirectory = false,
+    DateTimeOffset? ArchivedAtUtc = null,
+    DateTimeOffset? StartedAtUtc = null);
 
 public sealed record TelemetryOverviewResponse(
     IReadOnlyList<TelemetrySandboxOverviewItem> Items,
@@ -397,3 +417,60 @@ public sealed record DumpProcessMemoryRequest(
     string SandboxId,
     int ProcessId,
     string? OutputFilePath = null);
+
+public sealed record DeleteTelemetryRequest(
+    IReadOnlyList<string> SandboxIds);
+
+public sealed record DeleteTelemetryResult(
+    IReadOnlyList<string> DeletedSandboxIds,
+    IReadOnlyList<string> ClearedSandboxIds,
+    IReadOnlyList<string> SkippedSandboxIds,
+    long FreedBytes);
+
+public sealed record RenameTelemetryRequest(
+    string SandboxId,
+    string Name);
+
+public sealed record ExportBehaviorReportRequest(
+    IReadOnlyList<string> SandboxIds,
+    string? OutputPath = null,
+    string? Format = null);
+
+public sealed record BehaviorReportDocument(
+    string SchemaVersion,
+    DateTimeOffset ExportedAtUtc,
+    string SandboxId,
+    string SandboxName,
+    LifecycleMode LifecycleMode,
+    bool IsRunning,
+    bool IsArchived,
+    bool HasDisk,
+    string? TemplateName,
+    DateTimeOffset? StartedAtUtc,
+    DateTimeOffset? ArchivedAtUtc,
+    bool HasOfflineScan,
+    DateTimeOffset? LastOfflineScanUtc,
+    long StorageSizeBytes,
+    int ProcessCount,
+    int ArtifactCount,
+    int ExtractableArtifactCount,
+    int FileCount,
+    int RegistryCount,
+    int NetworkCount,
+    int ApiCount,
+    int SecuritySignalCount,
+    IReadOnlyList<TelemetrySecuritySignal> SecuritySignals,
+    IReadOnlyList<TelemetryProcessRecord> Processes,
+    IReadOnlyList<TelemetryArtifactRecord> Artifacts,
+    IReadOnlyList<TelemetryFileEvent> Files,
+    IReadOnlyList<TelemetryRegistryEvent> Registry,
+    IReadOnlyList<TelemetryNetworkEvent> Network,
+    IReadOnlyList<TelemetryApiEvent> ApiEvents);
+
+[JsonSourceGenerationOptions(
+    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+    WriteIndented = true,
+    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    UseStringEnumConverter = true)]
+[JsonSerializable(typeof(BehaviorReportDocument))]
+public sealed partial class BehaviorReportJsonContext : JsonSerializerContext;

@@ -2054,6 +2054,28 @@ public sealed class HostSecurityHardeningIntegrationTests : IAsyncDisposable
         Assert.Equal(72, encodedSwitchBytes);
         Assert.Equal("790E58B4-7939-4434-9358-89AE7DDBE87E", Encoding.Unicode.GetString(vSwitchBlob));
 
+        // Verify shared-vSwitch WFP weight hierarchy and cross-sandbox source-IP attribution:
+        // Weight 10 pins per-sandbox subnet blocks, Weight 9 preserves unscoped anti-spoof defense,
+        // and TryResolveSharedVSwitchEndpoint prevents peer/standby subnet packets from being
+        // misattributed to another sandbox sharing the same Hyper-V vSwitch GUID.
+        Assert.True(WfpIsolationManager.WeightBlockIsolation > WfpIsolationManager.WeightBlockSpoofFallback);
+        Guid epA = Guid.NewGuid();
+        Guid epB = Guid.NewGuid();
+        Assert.True(NetworkProfilePolicyValidator.TryParseIpv4Cidr("172.24.128.0/20", out Ipv4Cidr subnetA));
+        Assert.True(NetworkProfilePolicyValidator.TryParseIpv4Cidr("172.21.144.0/20", out Ipv4Cidr subnetB));
+        var sharedSwitchSubnets = new Dictionary<Guid, Ipv4Cidr>
+        {
+            [epA] = subnetA,
+            [epB] = subnetB,
+        };
+        uint peerStandbySrc = (172u << 24) | (21u << 16) | (150u << 8) | 42u;
+        uint spoofedSrc = (1u << 24) | (2u << 16) | (3u << 8) | 4u;
+        Assert.True(WfpIsolationManager.TryResolveSharedVSwitchEndpoint(sharedSwitchSubnets, epA, peerStandbySrc, out Guid resolvedPeer));
+        Assert.Equal(epB, resolvedPeer);
+        Assert.True(WfpIsolationManager.TryResolveSharedVSwitchEndpoint(sharedSwitchSubnets, epA, spoofedSrc, out Guid resolvedSpoof));
+        Assert.Equal(epA, resolvedSpoof);
+        Assert.False(WfpIsolationManager.TryResolveSharedVSwitchEndpoint(sharedSwitchSubnets, epA, 0u, out _));
+
         // Verify HcnNetworkManager.TryExtractVSwitchId extracts SwitchGuid from nested Health.Extra (object & JSON string).
         using (var healthObjDoc = System.Text.Json.JsonDocument.Parse(
             """{"Extra":{"Resources":{"Allocators":[{"SwitchGuid":"790e58b4-7939-4434-9358-89ae7ddbe87e"}]}}}"""))

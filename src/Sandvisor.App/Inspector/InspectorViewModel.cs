@@ -39,6 +39,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     private readonly ISandvisorBackendClient _backend;
     private readonly Action<string, string, bool> _showToast;
     private readonly Action<string> _showErrorDialog;
+    private readonly Action<ModalDialogViewModel> _showDialog;
+    private readonly Action _closeDialog;
     private readonly Action? _openSettings;
     private readonly Action? _openHome;
     private readonly Action<string>? _openSelectedSandboxGeneral;
@@ -96,6 +98,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         _backend = backend;
         _showToast = ui.ShowToastWithErrorFlag;
         _showErrorDialog = ui.ShowErrorDialog;
+        _showDialog = ui.ShowDialog;
+        _closeDialog = ui.CloseDialog;
         _openSettings = openSettings;
         _openHome = openHome;
         _openSelectedSandboxGeneral = openSelectedSandboxGeneral;
@@ -336,6 +340,9 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(ShowForensicHoldBanner))]
     [NotifyPropertyChangedFor(nameof(IsSelectedRunning))]
     [NotifyPropertyChangedFor(nameof(IsSelectedRestarting))]
+    [NotifyPropertyChangedFor(nameof(IsSelectedArchived))]
+    [NotifyPropertyChangedFor(nameof(IsSelectedHasDisk))]
+    [NotifyPropertyChangedFor(nameof(ShowSelectedStatusHistoryIcon))]
     [NotifyPropertyChangedFor(nameof(ShowSelectedStatusDot))]
     [NotifyPropertyChangedFor(nameof(ShowSelectedStatusNormal))]
     [NotifyPropertyChangedFor(nameof(IsSelectedRunningHealthy))]
@@ -344,6 +351,11 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsSelectedAgentDegraded))]
     [NotifyPropertyChangedFor(nameof(IsSelectedStopped))]
     [NotifyPropertyChangedFor(nameof(SelectedStatusLabel))]
+    [NotifyPropertyChangedFor(nameof(SelectedStatusTooltip))]
+    [NotifyPropertyChangedFor(nameof(CanOpenSelectedSandboxSettings))]
+    [NotifyPropertyChangedFor(nameof(ShowDeleteDetailTelemetryButton))]
+    [NotifyPropertyChangedFor(nameof(DeleteDetailTelemetryTooltip))]
+    [NotifyPropertyChangedFor(nameof(ShowRenameDetailArchivedButton))]
     [NotifyPropertyChangedFor(nameof(CanOfflineScan))]
     [NotifyPropertyChangedFor(nameof(CanRunOfflineScan))]
     [NotifyPropertyChangedFor(nameof(OfflineScanTooltip))]
@@ -366,9 +378,25 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
     public bool IsSelectedRestarting => SelectedSandbox?.IsRestarting ?? false;
 
-    public bool ShowSelectedStatusDot => !IsSelectedRestarting;
+    public bool IsSelectedArchived => !IsSelectedRunning && (_summary?.IsArchived ?? SelectedSandbox?.IsArchived ?? false);
+
+    public bool IsSelectedHasDisk => _summary?.HasDisk ?? SelectedSandbox?.HasDisk ?? !IsSelectedArchived;
+
+    public bool ShowSelectedStatusHistoryIcon => HasSelectedSandbox && !IsSelectedRestarting && !IsSelectedRunning && IsSelectedArchived;
+
+    public bool ShowSelectedStatusDot => !IsSelectedRestarting && !ShowSelectedStatusHistoryIcon;
 
     public bool ShowSelectedStatusNormal => !IsSelectedRestarting && !IsSelectedAgentDegraded;
+
+    public bool CanOpenSelectedSandboxSettings => HasSelectedSandbox && !IsSelectedArchived;
+
+    public bool ShowDeleteDetailTelemetryButton => HasSelectedSandbox && !IsSelectedRunning;
+
+    public string DeleteDetailTelemetryTooltip => IsSelectedArchived
+        ? Loc.Instance.InspectorDeleteRecordTooltip
+        : Loc.Instance.InspectorClearRecordTooltip;
+
+    public bool ShowRenameDetailArchivedButton => HasSelectedSandbox && IsSelectedArchived && !IsSelectedRunning && !IsRenamingDetailArchived;
 
     private GuestAgentHealth EffectiveAgentHealth
     {
@@ -408,9 +436,27 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 ? Loc.Instance.AgentUnresponsiveShort
                 : IsSelectedRunning
                     ? Loc.Instance.SandboxesStatusRunning
-                    : Loc.Instance.SandboxesStatusSaved;
+                    : IsSelectedArchived
+                        ? Loc.Instance.InspectorStatusArchived
+                        : Loc.Instance.SandboxesStatusSaved;
 
-    public bool CanOfflineScan => _summary?.CanOfflineScan ?? SelectedSandbox?.CanOfflineScan ?? false;
+    public string? SelectedStatusTooltip
+    {
+        get
+        {
+            if (!IsSelectedArchived)
+            {
+                return null;
+            }
+
+            DateTimeOffset? ts = _summary?.ArchivedAtUtc ?? SelectedSandbox?.ArchivedAtUtc ?? SelectedSandbox?.LastEventUtc;
+            return ts.HasValue
+                ? ts.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)
+                : Loc.Instance.InspectorStatusArchived;
+        }
+    }
+
+    public bool CanOfflineScan => !IsSelectedArchived && (_summary?.CanOfflineScan ?? SelectedSandbox?.CanOfflineScan ?? false);
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanRunOfflineScan))]
@@ -419,6 +465,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
     public bool CanRunOfflineScan => SelectedSandbox is not null
         && !IsSelectedRunning
+        && !IsSelectedArchived
+        && IsSelectedHasDisk
         && CanOfflineScan
         && !IsScanningOffline;
 
@@ -426,11 +474,19 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         ? Loc.Instance.InspectorOfflineScanning
         : Loc.Instance.InspectorOfflineScan;
 
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowDetailTopBarActionLabels))]
+    public partial bool IsCompactDetailTopBar { get; set; }
+
+    public bool ShowDetailTopBarActionLabels => !IsCompactDetailTopBar;
+
     public string OfflineScanTooltip => IsSelectedRunning
         ? Loc.Instance.InspectorOfflineScanStopFirstTooltip
-        : !CanOfflineScan
-            ? Loc.Instance.InspectorOfflineScanUnavailableTooltip
-            : Loc.Instance.InspectorOfflineScanTooltip;
+        : IsSelectedArchived
+            ? Loc.Instance.InspectorOfflineScanDiskDestroyedTooltip
+            : !CanOfflineScan
+                ? Loc.Instance.InspectorOfflineScanUnavailableTooltip
+                : Loc.Instance.InspectorOfflineScanTooltip;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanExtractAllArtifacts))]
@@ -440,6 +496,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanExtractAllArtifacts))]
     [NotifyPropertyChangedFor(nameof(CanExtractSelectedArtifact))]
+    [NotifyPropertyChangedFor(nameof(CanExtractSelectedEditItems))]
     [NotifyCanExecuteChangedFor(nameof(ExtractSingleArtifactRowCommand))]
     public partial bool IsExtracting { get; set; }
 
@@ -454,8 +511,12 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         : IsSelectedAgentDegraded
             ? Loc.Instance.AgentUnavailableControlTooltip
             : HasExtractableFiles
-                ? Loc.Instance.InspectorExportAllTooltip
-                : Loc.Instance.InspectorNoExtractableArtifactsTooltip;
+                ? (IsSelectedArchived && !IsSelectedHasDisk
+                    ? Loc.Instance.InspectorExportMemoryCapturesTooltip
+                    : Loc.Instance.InspectorExportAllTooltip)
+                : (IsSelectedArchived && !IsSelectedHasDisk
+                    ? Loc.Instance.InspectorNoExtractableDiskDestroyedTooltip
+                    : Loc.Instance.InspectorNoExtractableArtifactsTooltip);
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanDumpSelectedProcess))]
@@ -1136,6 +1197,52 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
     // ---------- Public Synchronization & Entry Points ----------
 
+    public void MarkSandboxArchivedLocally(string sandboxId)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return;
+        }
+
+        InspectorSandboxOption? option = FindSandboxOption(sandboxId);
+        if (option is null)
+        {
+            return;
+        }
+
+        option.IsRunning = false;
+        option.IsRestarting = false;
+        option.IsArchived = true;
+        option.HasDisk = false;
+        option.CanOfflineScan = false;
+        option.ArchivedAtUtc = DateTimeOffset.UtcNow;
+
+        if (SelectedSandbox is not null
+            && string.Equals(SelectedSandbox.SandboxId, option.SandboxId, StringComparison.OrdinalIgnoreCase))
+        {
+            _loadedPageTab = null;
+            _lastSummaryEtag = null;
+            _loadedReportRevision = -1;
+            if (_summary is not null
+                && string.Equals(_summary.SandboxId, option.SandboxId, StringComparison.OrdinalIgnoreCase))
+            {
+                _summary = _summary with
+                {
+                    IsRunning = false,
+                    IsArchived = true,
+                    HasDisk = false,
+                    CanOfflineScan = false,
+                    ArchivedAtUtc = option.ArchivedAtUtc,
+                };
+            }
+        }
+
+        RebuildOverviewGroups();
+        NotifySelectedSandboxRuntimeProperties();
+        NotifyReportPropertiesChanged();
+        NotifyOverviewEditStateChanged();
+    }
+
     public void UpdateSandboxes(
         SandvisorStateDocument state,
         IReadOnlyList<RunningSandboxInfo> runningSandboxes)
@@ -1163,7 +1270,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             string? LaunchTargetPath,
             bool LaunchTargetIsDirectory,
             DateTimeOffset LastUsedAtUtc,
-            bool IsMonitoringEnabled)> desired = [];
+            bool IsMonitoringEnabled,
+            LifecycleMode LifecycleMode)> desired = [];
         HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
 
         for (int i = 0; i < runningSandboxes.Count; i++)
@@ -1202,7 +1310,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 launchTargetPath,
                 launchTargetIsDir,
                 lastUsed,
-                r.IsTelemetryEnabled));
+                r.IsTelemetryEnabled,
+                r.LifecycleMode));
         }
 
         for (int i = 0; i < state.Sandboxes.Count; i++)
@@ -1231,21 +1340,53 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 p.LaunchTargetPath,
                 p.LaunchTargetIsDirectory == true,
                 p.LastUsedAtUtc,
-                isMonitoringEnabled));
+                isMonitoringEnabled,
+                p.LifecycleMode));
         }
 
         string? previousSelectedId = SelectedSandbox?.SandboxId;
-        bool selectedSandboxRemoved = previousSelectedId is not null && !seen.Contains(previousSelectedId);
         bool selectedRunningStateChanged = false;
+        HashSet<string> retainedIds = new(seen, StringComparer.OrdinalIgnoreCase);
         _suppressSelectionFetch = true;
         try
         {
             for (int i = Sandboxes.Count - 1; i >= 0; i--)
             {
-                if (!seen.Contains(Sandboxes[i].SandboxId))
+                InspectorSandboxOption existing = Sandboxes[i];
+                if (seen.Contains(existing.SandboxId))
                 {
-                    Sandboxes.RemoveAt(i);
+                    continue;
                 }
+
+                // Preserve archived history items across 4s GetStatus polls; ApplyOverviewResponse
+                // reconciles their additions, renames, and deletions from GetTelemetryOverview.
+                if (existing.IsArchived)
+                {
+                    retainedIds.Add(existing.SandboxId);
+                    continue;
+                }
+
+                // When a running ephemeral sandbox stops, transition it directly to archived in place
+                // so Overview never flickers and a user inspecting Detail isn't kicked back to Overview.
+                if (existing.IsRunning && existing.LifecycleMode == LifecycleMode.Ephemeral)
+                {
+                    existing.IsRunning = false;
+                    existing.IsRestarting = false;
+                    existing.IsArchived = true;
+                    existing.HasDisk = false;
+                    existing.CanOfflineScan = false;
+                    existing.ArchivedAtUtc = DateTimeOffset.UtcNow;
+                    if (previousSelectedId is not null
+                        && string.Equals(existing.SandboxId, previousSelectedId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        selectedRunningStateChanged = true;
+                    }
+
+                    retainedIds.Add(existing.SandboxId);
+                    continue;
+                }
+
+                Sandboxes.RemoveAt(i);
             }
 
             for (int i = 0; i < desired.Count; i++)
@@ -1271,6 +1412,9 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                     item.Name = entry.Name;
                     item.IsRunning = entry.IsRunning;
                     item.IsRestarting = entry.IsRestarting;
+                    item.IsArchived = false;
+                    item.LifecycleMode = entry.LifecycleMode;
+                    item.HasDisk = entry.IsRunning || entry.CanOfflineScan;
                     item.CanOfflineScan = entry.CanOfflineScan;
                     item.AgentHealth = entry.AgentHealth;
                     item.TemplateName = entry.TemplateName;
@@ -1278,6 +1422,10 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                     item.LaunchTargetIsDirectory = entry.LaunchTargetIsDirectory;
                     item.LastUsedAtUtc = entry.LastUsedAtUtc;
                     item.IsMonitoringEnabled = entry.IsMonitoringEnabled;
+                    if (entry.IsRunning && item.IsSelectedForEdit)
+                    {
+                        item.IsSelectedForEdit = false;
+                    }
 
                     if (existingIdx != i)
                     {
@@ -1302,12 +1450,16 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                         entry.LaunchTargetIsDirectory,
                         entry.LastUsedAtUtc,
                         entry.IsMonitoringEnabled,
-                        entry.IsRestarting);
+                        entry.IsRestarting,
+                        isArchived: false,
+                        lifecycleMode: entry.LifecycleMode,
+                        hasDisk: entry.IsRunning || entry.CanOfflineScan);
                     Sandboxes.Insert(i, item);
                     RequestLaunchIconForOption(item);
                 }
             }
 
+            bool selectedSandboxRemoved = previousSelectedId is not null && !retainedIds.Contains(previousSelectedId);
             InspectorSandboxOption? next = previousSelectedId is not null
                 ? FindSandboxOption(previousSelectedId)
                 : null;
@@ -1322,6 +1474,19 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 _loadedPageTab = null;
                 _lastSummaryEtag = null;
                 _loadedReportRevision = -1;
+                if (_summary is not null
+                    && next is not null
+                    && string.Equals(_summary.SandboxId, next.SandboxId, StringComparison.OrdinalIgnoreCase))
+                {
+                    _summary = _summary with
+                    {
+                        IsRunning = next.IsRunning,
+                        IsArchived = next.IsArchived,
+                        HasDisk = next.HasDisk,
+                        CanOfflineScan = next.CanOfflineScan,
+                        ArchivedAtUtc = next.ArchivedAtUtc ?? _summary.ArchivedAtUtc,
+                    };
+                }
             }
 
             if (selectedSandboxRemoved)
@@ -1341,7 +1506,16 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         RebuildOverviewGroups();
         NotifySelectedSandboxRuntimeProperties();
         NotifyReportPropertiesChanged();
-        ScheduleIconCachePruneIfNeeded(seen);
+        if (IsOverviewEditMode && !HasAnyStoppedSandboxes)
+        {
+            ExitOverviewEditMode();
+        }
+        else
+        {
+            NotifyOverviewEditStateChanged();
+        }
+
+        ScheduleIconCachePruneIfNeeded(retainedIds);
     }
 
     public void SelectSandboxById(string sandboxId)
@@ -1406,6 +1580,33 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         else if (!response.Success)
         {
             AppDiagnostics.Debug("Inspector", $"GetSandboxTelemetrySummary failed for '{sandboxId}': {response.ErrorMessage}");
+            if (string.Equals(response.ErrorCode, IpcErrorCodes.NotFound, StringComparison.OrdinalIgnoreCase)
+                && SelectedSandbox is { IsArchived: true } missingArchived
+                && string.Equals(missingArchived.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+            {
+                _suppressSelectionFetch = true;
+                try
+                {
+                    Sandboxes.Remove(missingArchived);
+                    SelectedSandbox = Sandboxes.Count > 0 ? Sandboxes[0] : null;
+                    ResetDetailOverlaysAndSelection();
+                    ClearTelemetryViews();
+                    if (!IsOverviewMode)
+                    {
+                        IsOverviewMode = true;
+                    }
+                }
+                finally
+                {
+                    _suppressSelectionFetch = false;
+                }
+
+                RebuildOverviewGroups();
+                NotifySelectedSandboxRuntimeProperties();
+                NotifyOverviewEditStateChanged();
+                return;
+            }
+
             if (_summary is not null
                 && !string.Equals(_summary.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
             {
@@ -1472,6 +1673,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         }
 
         NotifySelectedSandboxRuntimeProperties();
+        NotifyOverviewEditStateChanged();
         NotifyAllSortHeaders();
         NotifyPaginationChanged();
         OnPropertyChanged(nameof(LiveTailNewCountText));
@@ -2188,6 +2390,11 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void OpenSelectedSandboxSettings()
     {
+        if (!CanOpenSelectedSandboxSettings)
+        {
+            return;
+        }
+
         if (SelectedSandbox is not null && _openSelectedSandboxGeneral is not null)
         {
             _openSelectedSandboxGeneral(SelectedSandbox.SandboxId);
@@ -3072,6 +3279,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         if (!string.Equals(left.SandboxId, right.SandboxId, StringComparison.OrdinalIgnoreCase)
             || !string.Equals(left.Etag, right.Etag, StringComparison.Ordinal)
             || left.IsRunning != right.IsRunning
+            || left.IsArchived != right.IsArchived
+            || left.HasDisk != right.HasDisk
             || left.AgentHealth != right.AgentHealth
             || left.IsMonitoringEnabled != right.IsMonitoringEnabled
             || left.IsForensicHoldActive != right.IsForensicHoldActive
@@ -3893,9 +4102,10 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                     for (int i = 0; i < items.Count; i++)
                     {
                         TelemetryArtifactRecord artifact = items[i];
-                        var row = new InspectorArtifactRow(artifact)
+                        var row = new InspectorArtifactRow(artifact, sandboxHasDisk: IsSelectedHasDisk)
                         {
                             IsSelected = string.Equals(artifact.ItemKey, activeSelectionKey, StringComparison.Ordinal),
+                            RuntimeUnavailableTooltip = ExtractSingleArtifactTooltip,
                         };
                         if (row.IsSelected)
                         {
@@ -4392,6 +4602,9 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(ShowMonitoringDisabledBanner));
         OnPropertyChanged(nameof(IsSelectedRunning));
         OnPropertyChanged(nameof(IsSelectedRestarting));
+        OnPropertyChanged(nameof(IsSelectedArchived));
+        OnPropertyChanged(nameof(IsSelectedHasDisk));
+        OnPropertyChanged(nameof(ShowSelectedStatusHistoryIcon));
         OnPropertyChanged(nameof(ShowSelectedStatusDot));
         OnPropertyChanged(nameof(ShowSelectedStatusNormal));
         OnPropertyChanged(nameof(IsSelectedRunningHealthy));
@@ -4400,6 +4613,12 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(IsSelectedAgentDegraded));
         OnPropertyChanged(nameof(IsSelectedStopped));
         OnPropertyChanged(nameof(SelectedStatusLabel));
+        OnPropertyChanged(nameof(SelectedStatusTooltip));
+        OnPropertyChanged(nameof(CanOpenSelectedSandboxSettings));
+        OnPropertyChanged(nameof(ShowDeleteDetailTelemetryButton));
+        OnPropertyChanged(nameof(DeleteDetailTelemetryTooltip));
+        OnPropertyChanged(nameof(ShowRenameDetailArchivedButton));
+        OnPropertyChanged(nameof(ShowDetailSandboxComboBox));
         OnPropertyChanged(nameof(CanOfflineScan));
         OnPropertyChanged(nameof(CanRunOfflineScan));
         OnPropertyChanged(nameof(OfflineScanButtonLabel));
@@ -4412,6 +4631,12 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(ExtractSingleArtifactTooltip));
         OnPropertyChanged(nameof(CanJumpToSelectedDetailTable));
         OnPropertyChanged(nameof(CanJumpToNonProcessDetailTable));
+        string? runtimeUnavailableTooltip = ExtractSingleArtifactTooltip;
+        for (int i = 0; i < PagedArtifacts.Count; i++)
+        {
+            PagedArtifacts[i].RuntimeUnavailableTooltip = runtimeUnavailableTooltip;
+        }
+
         ExtractSingleArtifactRowCommand.NotifyCanExecuteChanged();
     }
 

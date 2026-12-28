@@ -226,191 +226,354 @@
     </DataTemplate>
   </UserControl.Resources>
 
-  <ScrollViewer x:Name="InspectorOverviewStage"
-                HorizontalScrollBarVisibility="Disabled"
-                VerticalScrollBarVisibility="Auto"
-                VerticalAlignment="Stretch"
-                HorizontalAlignment="Stretch">
-    <Panel Margin="32,24,32,32">
-      <!-- Single Persistent Inline Search + Refresh Bar Anchored on Top-Right Baseline (Retains Focus Across Filter Transitions) -->
-      <StackPanel HorizontalAlignment="Right"
-                  VerticalAlignment="Top"
-                  Orientation="Horizontal"
-                  Spacing="6"
-                  ZIndex="2">
-        <Panel Width="204" Height="29">
-          <TextBox x:Name="OverviewSearchBox"
-                   Classes="OverviewSearchField"
-                   Text="{Binding OverviewSearchText}"
-                   PlaceholderText="{Binding InspectorOverviewSearchPlaceholder, Source={x:Static loc:Loc.Instance}}" />
-          <controls:SvgIcon Kind="Search"
-                            IconSize="13.5"
-                            Foreground="{DynamicResource InkMutedBrush}"
-                            HorizontalAlignment="Left"
-                            VerticalAlignment="Center"
-                            Margin="9,0,0,0"
-                            IsHitTestVisible="False" />
-        </Panel>
-        <Button x:Name="OverviewRefreshButton"
-                Classes="IconBtn"
-                Width="29"
-                Height="29"
-                Command="{Binding RefreshOverviewCommand}"
-                ToolTip.Tip="{Binding CommonRefresh, Source={x:Static loc:Loc.Instance}}">
-          <controls:SvgIcon Kind="Refresh" IconSize="14" />
-        </Button>
-      </StackPanel>
-
-      <StackPanel Spacing="0">
-        <!-- Search Empty State (Centered Below Persistent Top-Right Search Bar) -->
-        <StackPanel IsVisible="{Binding ShowOverviewSearchEmpty}"
-                    HorizontalAlignment="Center"
-                    Margin="0,101,0,0"
-                    Spacing="12">
-          <TextBlock Text="{Binding InspectorOverviewSearchEmpty, Source={x:Static loc:Loc.Instance}}"
-                     FontSize="13.5"
-                     Foreground="{DynamicResource InkSecondaryBrush}"
-                     HorizontalAlignment="Center" />
-          <Button x:Name="OverviewClearSearchButton"
-                  Classes="BtnSecondary"
-                  HorizontalAlignment="Center"
-                  Command="{Binding ClearOverviewSearchCommand}"
-                  Content="{Binding InspectorOverviewClearSearch, Source={x:Static loc:Loc.Instance}}" />
+  <Panel VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
+    <ScrollViewer x:Name="InspectorOverviewStage"
+                  HorizontalScrollBarVisibility="Disabled"
+                  VerticalScrollBarVisibility="Auto"
+                  VerticalAlignment="Stretch"
+                  HorizontalAlignment="Stretch">
+      <Panel Margin="32,24,32,84">
+        <!-- Single Persistent Inline Search + Refresh Bar Anchored on Top-Right Baseline (Retains Focus Across Filter Transitions) -->
+        <StackPanel HorizontalAlignment="Right"
+                    VerticalAlignment="Top"
+                    Orientation="Horizontal"
+                    Spacing="6"
+                    ZIndex="2">
+          <Panel Width="204" Height="29">
+            <TextBox x:Name="OverviewSearchBox"
+                     Classes="OverviewSearchField"
+                     Text="{Binding OverviewSearchText}"
+                     PlaceholderText="{Binding InspectorOverviewSearchPlaceholder, Source={x:Static loc:Loc.Instance}}" />
+            <controls:SvgIcon Kind="Search"
+                              IconSize="13.5"
+                              Foreground="{DynamicResource InkMutedBrush}"
+                              HorizontalAlignment="Left"
+                              VerticalAlignment="Center"
+                              Margin="9,0,0,0"
+                              IsHitTestVisible="False" />
+          </Panel>
+          <Button x:Name="OverviewRefreshButton"
+                  Classes="IconBtn"
+                  Width="29"
+                  Height="29"
+                  Command="{Binding RefreshOverviewCommand}"
+                  ToolTip.Tip="{Binding CommonRefresh, Source={x:Static loc:Loc.Instance}}">
+            <controls:SvgIcon Kind="Refresh" IconSize="14" />
+          </Button>
         </StackPanel>
 
-        <!-- RUNNING SECTION (Bare 52px Explorer Icons, Single Section Dot Only) -->
-        <StackPanel x:Name="OverviewRunningSection"
-                    IsVisible="{Binding HasRunningOverviewSandboxes}"
-                    Spacing="16">
-          <StackPanel Orientation="Horizontal"
-                      Spacing="7"
-                      MinHeight="29"
-                      Margin="0,0,252,0"
-                      VerticalAlignment="Center">
-            <Panel Width="15" Height="15" VerticalAlignment="Center">
-              <Ellipse x:Name="OverviewRunningPulseRing"
-                       Classes="StatusPulseRing"
-                       Fill="{DynamicResource DotOnBrush}"
-                       IsVisible="{Binding IsAnimationEnabled}" />
-              <Ellipse Classes="StatusDot On" />
-            </Panel>
-            <TextBlock Text="{Binding InspectorOverviewRunningHeading, Source={x:Static loc:Loc.Instance}}"
-                       FontSize="13"
-                       FontWeight="SemiBold"
-                       Foreground="{DynamicResource InkBrush}"
-                       VerticalAlignment="Center" />
+        <StackPanel Spacing="0">
+          <!-- RUNNING SECTION (Bare 52px Explorer Icons, Single Section Dot Only, Silently Dimmed During Edit Mode) -->
+          <StackPanel x:Name="OverviewRunningSection"
+                      Classes="OverviewRunningSection"
+                      Classes.EditDimmed="{Binding IsOverviewEditMode}"
+                      IsVisible="{Binding HasRunningOverviewSandboxes}"
+                      Spacing="16">
+            <StackPanel Orientation="Horizontal"
+                        Spacing="7"
+                        MinHeight="29"
+                        Margin="0,0,252,0"
+                        VerticalAlignment="Center">
+              <Panel Width="15" Height="15" VerticalAlignment="Center">
+                <Ellipse x:Name="OverviewRunningPulseRing"
+                         Classes="StatusPulseRing"
+                         Fill="{DynamicResource DotOnBrush}"
+                         IsVisible="{Binding IsAnimationEnabled}" />
+                <Ellipse Classes="StatusDot On" />
+              </Panel>
+              <TextBlock Text="{Binding InspectorOverviewRunningHeading, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="13"
+                         FontWeight="SemiBold"
+                         Foreground="{DynamicResource InkBrush}"
+                         VerticalAlignment="Center" />
+            </StackPanel>
+
+            <ItemsControl x:Name="OverviewRunningItemsControl"
+                          ItemsSource="{Binding RunningOverviewSandboxes}">
+              <ItemsControl.ItemsPanel>
+                <ItemsPanelTemplate>
+                  <WrapPanel Orientation="Horizontal" />
+                </ItemsPanelTemplate>
+              </ItemsControl.ItemsPanel>
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:InspectorSandboxOption">
+                  <Button Classes="OverviewSpecimen"
+                          Classes.Unmonitored="{Binding IsUnmonitored}"
+                          Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).OpenSandboxDetailCommand}"
+                          CommandParameter="{Binding}"
+                          ToolTip.Tip="{Binding SpecimenTooltip}">
+                    <StackPanel Spacing="0" HorizontalAlignment="Stretch">
+                      <Panel Classes="SpecimenIconHost"
+                             HorizontalAlignment="Center"
+                             VerticalAlignment="Center">
+                        <Image Source="{Binding LaunchIconBitmap}"
+                               Width="52"
+                               Height="52"
+                               Stretch="Uniform"
+                               RenderOptions.BitmapInterpolationMode="HighQuality"
+                               IsVisible="{Binding HasLaunchIcon}"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center" />
+                        <controls:SvgIcon Kind="Monitor"
+                                          IconSize="38"
+                                          StrokeThickness="1.5"
+                                          Foreground="{DynamicResource InkSecondaryBrush}"
+                                          IsVisible="{Binding HasNoLaunchIcon}"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center" />
+                      </Panel>
+                      <TextBlock Classes="SpecimenName"
+                                 Margin="0,10,0,0"
+                                 Text="{Binding Name}" />
+                      <ContentControl Content="{Binding}"
+                                      ContentTemplate="{StaticResource SpecimenMicroMetricsTemplate}" />
+                    </StackPanel>
+                  </Button>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
           </StackPanel>
 
-          <ItemsControl x:Name="OverviewRunningItemsControl"
-                        ItemsSource="{Binding RunningOverviewSandboxes}">
-            <ItemsControl.ItemsPanel>
-              <ItemsPanelTemplate>
-                <WrapPanel Orientation="Horizontal" />
-              </ItemsPanelTemplate>
-            </ItemsControl.ItemsPanel>
-            <ItemsControl.ItemTemplate>
-              <DataTemplate x:DataType="vm:InspectorSandboxOption">
-                <Button Classes="OverviewSpecimen"
-                        Classes.Unmonitored="{Binding IsUnmonitored}"
-                        Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).OpenSandboxDetailCommand}"
-                        CommandParameter="{Binding}"
-                        ToolTip.Tip="{Binding SpecimenTooltip}">
-                  <StackPanel Spacing="0" HorizontalAlignment="Stretch">
-                    <Panel Classes="SpecimenIconHost"
-                           HorizontalAlignment="Center"
-                           VerticalAlignment="Center">
-                      <Image Source="{Binding LaunchIconBitmap}"
-                             Width="52"
-                             Height="52"
-                             Stretch="Uniform"
-                             RenderOptions.BitmapInterpolationMode="HighQuality"
-                             IsVisible="{Binding HasLaunchIcon}"
-                             HorizontalAlignment="Center"
-                             VerticalAlignment="Center" />
-                      <controls:SvgIcon Kind="Monitor"
-                                        IconSize="38"
-                                        StrokeThickness="1.5"
-                                        Foreground="{DynamicResource InkSecondaryBrush}"
-                                        IsVisible="{Binding HasNoLaunchIcon}"
-                                        HorizontalAlignment="Center"
-                                        VerticalAlignment="Center" />
-                    </Panel>
-                    <TextBlock Classes="SpecimenName"
-                               Margin="0,10,0,0"
-                               Text="{Binding Name}" />
-                    <ContentControl Content="{Binding}"
-                                    ContentTemplate="{StaticResource SpecimenMicroMetricsTemplate}" />
-                  </StackPanel>
-                </Button>
-              </DataTemplate>
-            </ItemsControl.ItemTemplate>
-          </ItemsControl>
-        </StackPanel>
+          <!-- STOPPED SECTION (Pure Borderless C1, Clean Vertical Spacing Without Hairline Divider) -->
+          <StackPanel x:Name="OverviewStoppedSection"
+                      Classes="OverviewStoppedSection"
+                      Classes.HasRunningAbove="{Binding ShowStoppedSectionTopSpacing}"
+                      IsVisible="{Binding ShowOverviewStoppedSection}"
+                      Spacing="14">
+            <Grid Classes="OverviewStoppedHeader"
+                  Classes.IsTopSection="{Binding IsStoppedFirstSection}"
+                  MinHeight="29"
+                  ColumnDefinitions="*,Auto">
+              <TextBlock Grid.Column="0"
+                         Text="{Binding InspectorOverviewStoppedHeading, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="13"
+                         FontWeight="Medium"
+                         Foreground="{DynamicResource InkMutedBrush}"
+                         VerticalAlignment="Center" />
 
-        <!-- HAIRLINE DIVIDER BETWEEN RUNNING & STOPPED SECTIONS -->
-        <Border Height="1"
-                Margin="0,18,0,20"
+              <StackPanel Grid.Column="1"
+                          Orientation="Horizontal"
+                          Spacing="6"
+                          VerticalAlignment="Center">
+                <Button x:Name="OverviewEditButton"
+                        Classes="BtnQuiet Compact"
+                        IsVisible="{Binding ShowOverviewEditEnterButton}"
+                        Command="{Binding EnterOverviewEditModeCommand}"
+                        Content="{Binding InspectorEditButton, Source={x:Static loc:Loc.Instance}}" />
+
+                <Button x:Name="OverviewSelectAllButton"
+                        Classes="BtnQuiet Compact"
+                        IsVisible="{Binding ShowOverviewEditHeaderControls}"
+                        IsEnabled="{Binding HasStoppedOverviewSandboxes}"
+                        Command="{Binding ToggleSelectAllStoppedCommand}"
+                        Content="{Binding SelectAllEditButtonText}" />
+
+                <Button x:Name="OverviewEditDoneButton"
+                        Classes="BtnSecondary Compact"
+                        IsVisible="{Binding ShowOverviewEditHeaderControls}"
+                        Command="{Binding ExitOverviewEditModeCommand}"
+                        Content="{Binding InspectorEditDoneButton, Source={x:Static loc:Loc.Instance}}" />
+              </StackPanel>
+            </Grid>
+
+            <ItemsControl x:Name="OverviewStoppedItemsControl"
+                          ItemsSource="{Binding StoppedOverviewSandboxes}">
+              <ItemsControl.ItemsPanel>
+                <ItemsPanelTemplate>
+                  <WrapPanel Orientation="Horizontal" />
+                </ItemsPanelTemplate>
+              </ItemsControl.ItemsPanel>
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:InspectorSandboxOption">
+                  <Button Classes="OverviewSpecimen Stopped"
+                          Classes.Unmonitored="{Binding IsUnmonitored}"
+                          Classes.EditSelected="{Binding IsSelectedForEdit}"
+                          Click="OnStoppedSpecimenClick"
+                          ToolTip.Tip="{Binding SpecimenTooltip}">
+                    <Button.ContextMenu>
+                      <ContextMenu>
+                        <MenuItem Header="{Binding InspectorMenuOpen, Source={x:Static loc:Loc.Instance}}"
+                                  Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).OpenSandboxDetailCommand}"
+                                  CommandParameter="{Binding}" />
+                        <MenuItem Header="{Binding InspectorMenuExtractArtifacts, Source={x:Static loc:Loc.Instance}}"
+                                  IsEnabled="{Binding HasExtractableArtifacts}"
+                                  Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).ExtractSingleOverviewArtifactsCommand}"
+                                  CommandParameter="{Binding}" />
+                        <MenuItem Header="{Binding InspectorExportReportButton, Source={x:Static loc:Loc.Instance}}"
+                                  Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).ExportSingleOverviewReportCommand}"
+                                  CommandParameter="{Binding}" />
+                        <MenuItem Header="{Binding InspectorMenuRename, Source={x:Static loc:Loc.Instance}}"
+                                  IsVisible="{Binding CanRenameArchived}"
+                                  Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).BeginInlineRenameCommand}"
+                                  CommandParameter="{Binding}" />
+                        <Separator />
+                        <MenuItem Classes="DangerMenuItem"
+                                  Header="{Binding DeleteMenuLabel}"
+                                  Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).RequestDeleteSingleOverviewCommand}"
+                                  CommandParameter="{Binding}" />
+                      </ContextMenu>
+                    </Button.ContextMenu>
+                    <Panel HorizontalAlignment="Stretch">
+                      <Border Classes="OverviewEditCheckBox"
+                              Classes.Checked="{Binding IsSelectedForEdit}"
+                              HorizontalAlignment="Right"
+                              VerticalAlignment="Top"
+                              Margin="0,-2,-1,0"
+                              ZIndex="2"
+                              IsHitTestVisible="False"
+                              IsVisible="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).IsOverviewEditMode}">
+                        <controls:SvgIcon Kind="Check"
+                                          IconSize="10.5"
+                                          StrokeThickness="2.2"
+                                          Foreground="{DynamicResource AccentFgBrush}"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center"
+                                          IsVisible="{Binding IsSelectedForEdit}" />
+                      </Border>
+
+                      <StackPanel Spacing="0" HorizontalAlignment="Stretch">
+                        <Panel Classes="SpecimenIconHost"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center">
+                          <Image Source="{Binding LaunchIconBitmap}"
+                                 Width="42"
+                                 Height="42"
+                                 Stretch="Uniform"
+                                 RenderOptions.BitmapInterpolationMode="HighQuality"
+                                 IsVisible="{Binding HasLaunchIcon}"
+                                 HorizontalAlignment="Center"
+                                 VerticalAlignment="Center" />
+                          <controls:SvgIcon Kind="Monitor"
+                                            IconSize="30"
+                                            StrokeThickness="1.5"
+                                            Foreground="{DynamicResource InkSecondaryBrush}"
+                                            IsVisible="{Binding HasNoLaunchIcon}"
+                                            HorizontalAlignment="Center"
+                                            VerticalAlignment="Center" />
+                        </Panel>
+                        <TextBlock Classes="SpecimenName"
+                                   Margin="0,9,0,0"
+                                   IsVisible="{Binding ShowNameText}"
+                                   Text="{Binding Name}" />
+                        <TextBox Classes="SpecimenInlineRename"
+                                 Margin="0,7,0,0"
+                                 IsVisible="{Binding IsRenaming}"
+                                 Text="{Binding RenameDraftText, Mode=TwoWay}"
+                                 KeyDown="OnInlineRenameKeyDown"
+                                 LostFocus="OnInlineRenameLostFocus" />
+                        <ContentControl Content="{Binding}"
+                                        ContentTemplate="{StaticResource SpecimenMicroMetricsTemplate}" />
+                      </StackPanel>
+                    </Panel>
+                  </Button>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </StackPanel>
+
+          <!-- Search Empty State (Below Stopped Header When Active in Edit Mode; Centered in Browse Mode) -->
+          <StackPanel x:Name="OverviewSearchEmptyState"
+                      IsVisible="{Binding ShowOverviewSearchEmpty}"
+                      HorizontalAlignment="Center"
+                      Margin="0,101,0,0"
+                      Spacing="12">
+            <TextBlock Text="{Binding InspectorOverviewSearchEmpty, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="13.5"
+                       Foreground="{DynamicResource InkSecondaryBrush}"
+                       HorizontalAlignment="Center" />
+            <Button x:Name="OverviewClearSearchButton"
+                    Classes="BtnSecondary"
+                    HorizontalAlignment="Center"
+                    Command="{Binding ClearOverviewSearchCommand}"
+                    Content="{Binding InspectorOverviewClearSearch, Source={x:Static loc:Loc.Instance}}" />
+          </StackPanel>
+        </StackPanel>
+      </Panel>
+    </ScrollViewer>
+
+    <!-- FLOATING BOTTOM ACTION BAR (Appears Only When EditMode && SelectedCount > 0) -->
+    <Border x:Name="OverviewEditActionBar"
+            Classes="OverviewEditActionBar"
+            HorizontalAlignment="Center"
+            VerticalAlignment="Bottom"
+            Margin="24,0,24,20"
+            ZIndex="20"
+            IsVisible="{Binding ShowOverviewEditActionBar}">
+      <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+        <TextBlock Text="{Binding SelectedEditCountText}"
+                   FontSize="12.5"
+                   FontWeight="SemiBold"
+                   Foreground="{DynamicResource InkBrush}"
+                   VerticalAlignment="Center" />
+        <TextBlock Text="{Binding SelectedEditSizeText}"
+                   IsVisible="{Binding HasSelectedEditSize}"
+                   FontFamily="{StaticResource MonoFontFamily}"
+                   FontSize="11.5"
+                   Foreground="{DynamicResource InkMutedBrush}"
+                   VerticalAlignment="Center"
+                   Margin="2,0,0,0" />
+
+        <Border Width="1"
+                Height="16"
+                Margin="4,0"
                 Background="{DynamicResource LineBrush}"
-                IsVisible="{Binding ShowOverviewSectionDivider}" />
+                VerticalAlignment="Center" />
 
-        <!-- STOPPED SECTION (Quieter 42px Bare Explorer Icons, Zero Redundant Dot) -->
-        <StackPanel x:Name="OverviewStoppedSection"
-                    IsVisible="{Binding HasStoppedOverviewSandboxes}"
-                    Spacing="14">
-          <Grid MinHeight="29" Margin="0,0,252,0">
-            <TextBlock Text="{Binding InspectorOverviewStoppedHeading, Source={x:Static loc:Loc.Instance}}"
-                       FontSize="13"
-                       FontWeight="Medium"
-                       Foreground="{DynamicResource InkMutedBrush}"
+        <Button x:Name="OverviewBatchExtractButton"
+                Classes="BtnQuiet Compact"
+                IsEnabled="{Binding CanExtractSelectedEditItems}"
+                Command="{Binding ExtractSelectedOverviewArtifactsCommand}"
+                ToolTip.Tip="{Binding ExtractSelectedEditTooltip}"
+                ToolTip.ShowOnDisabled="True">
+          <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+            <controls:SvgIcon Kind="Download" IconSize="13.5" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding InspectorEditExtractButton, Source={x:Static loc:Loc.Instance}}"
                        VerticalAlignment="Center" />
-          </Grid>
+          </StackPanel>
+        </Button>
 
-          <ItemsControl x:Name="OverviewStoppedItemsControl"
-                        ItemsSource="{Binding StoppedOverviewSandboxes}">
-            <ItemsControl.ItemsPanel>
-              <ItemsPanelTemplate>
-                <WrapPanel Orientation="Horizontal" />
-              </ItemsPanelTemplate>
-            </ItemsControl.ItemsPanel>
-            <ItemsControl.ItemTemplate>
-              <DataTemplate x:DataType="vm:InspectorSandboxOption">
-                <Button Classes="OverviewSpecimen Stopped"
-                        Classes.Unmonitored="{Binding IsUnmonitored}"
-                        Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).OpenSandboxDetailCommand}"
-                        CommandParameter="{Binding}"
-                        ToolTip.Tip="{Binding SpecimenTooltip}">
-                  <StackPanel Spacing="0" HorizontalAlignment="Stretch">
-                    <Panel Classes="SpecimenIconHost"
-                           HorizontalAlignment="Center"
-                           VerticalAlignment="Center">
-                      <Image Source="{Binding LaunchIconBitmap}"
-                             Width="42"
-                             Height="42"
-                             Stretch="Uniform"
-                             RenderOptions.BitmapInterpolationMode="HighQuality"
-                             IsVisible="{Binding HasLaunchIcon}"
-                             HorizontalAlignment="Center"
-                             VerticalAlignment="Center" />
-                      <controls:SvgIcon Kind="Monitor"
-                                        IconSize="30"
-                                        StrokeThickness="1.5"
-                                        Foreground="{DynamicResource InkSecondaryBrush}"
-                                        IsVisible="{Binding HasNoLaunchIcon}"
-                                        HorizontalAlignment="Center"
-                                        VerticalAlignment="Center" />
-                    </Panel>
-                    <TextBlock Classes="SpecimenName"
-                               Margin="0,9,0,0"
-                               Text="{Binding Name}" />
-                    <ContentControl Content="{Binding}"
-                                    ContentTemplate="{StaticResource SpecimenMicroMetricsTemplate}" />
-                  </StackPanel>
-                </Button>
-              </DataTemplate>
-            </ItemsControl.ItemTemplate>
-          </ItemsControl>
-        </StackPanel>
+        <Button x:Name="OverviewBatchExportButton"
+                Classes="BtnQuiet Compact"
+                IsEnabled="{Binding CanExportSelectedEditReports}"
+                Command="{Binding ExportSelectedOverviewReportsCommand}">
+          <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+            <controls:SvgIcon Kind="FileText" IconSize="13.5" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding InspectorExportReportButton, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+          </StackPanel>
+        </Button>
+
+        <Button x:Name="OverviewBatchRenameButton"
+                Classes="IconBtn"
+                Width="28"
+                Height="28"
+                IsVisible="{Binding CanRenameSingleSelectedEditItem}"
+                Command="{Binding BeginInlineRenameCommand}"
+                ToolTip.Tip="{Binding CommonRenameTooltip, Source={x:Static loc:Loc.Instance}}">
+          <controls:SvgIcon Kind="Edit" IconSize="13.5" />
+        </Button>
+
+        <Button x:Name="OverviewBatchDeleteButton"
+                Classes="BtnDanger Compact"
+                IsEnabled="{Binding CanDeleteSelectedEditItems}"
+                Command="{Binding RequestDeleteSelectedOverviewCommand}">
+          <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+            <controls:SvgIcon Kind="Trash" IconSize="13.5" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding SandboxesDelete, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+          </StackPanel>
+        </Button>
+
+        <Button x:Name="OverviewClearSelectionButton"
+                Classes="IconBtn"
+                Width="26"
+                Height="26"
+                Margin="2,0,0,0"
+                Command="{Binding ClearOverviewSelectionCommand}"
+                ToolTip.Tip="{Binding InspectorEditClearSelectionTooltip, Source={x:Static loc:Loc.Instance}}">
+          <controls:SvgIcon Kind="Close" IconSize="13" />
+        </Button>
       </StackPanel>
-    </Panel>
-  </ScrollViewer>
+    </Border>
+  </Panel>
 </UserControl>

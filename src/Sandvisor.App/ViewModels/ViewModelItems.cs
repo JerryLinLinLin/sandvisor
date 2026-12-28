@@ -2304,6 +2304,32 @@ public sealed class StorageQuotaOptionItem
     }
 }
 
+public sealed partial class EphemeralRetentionOptionItem : ObservableObject
+{
+    public EphemeralRetentionOptionItem(int value)
+    {
+        Value = value;
+    }
+
+    public int Value { get; }
+
+    public string Label => Value < 0
+        ? Loc.Instance.SettingsEphemeralRetentionUnlimited
+        : Value == 0
+            ? Loc.Instance.SettingsEphemeralRetentionNone
+            : Loc.FormatApp("Settings.EphemeralRetentionCountFormat", Value);
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(Label));
+    }
+
+    public override string ToString()
+    {
+        return Label;
+    }
+}
+
 public sealed partial class ProtocolOptionItem : ObservableObject
 {
     public ProtocolOptionItem(string value)

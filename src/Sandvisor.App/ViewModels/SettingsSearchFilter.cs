@@ -10,7 +10,7 @@ namespace Sandvisor.App.ViewModels;
 /// </summary>
 public sealed partial class SettingsSearchFilter : ObservableObject
 {
-    private const int TotalSettingsRowCount = 41;
+    private const int TotalSettingsRowCount = 42;
 
     // Section 1: General & Appearance
     [ObservableProperty] public partial bool ShowLanguage { get; set; } = true;
@@ -51,6 +51,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
     [ObservableProperty] public partial bool ShowBehaviorMonitoring { get; set; } = true;
     [ObservableProperty] public partial bool ShowApiHooking { get; set; } = true;
     [ObservableProperty] public partial bool ShowMaxTelemetryStorage { get; set; } = true;
+    [ObservableProperty] public partial bool ShowMaxRetainedEphemeralTelemetry { get; set; } = true;
     [ObservableProperty] public partial bool ShowDetectionRules { get; set; } = true;
     [ObservableProperty] public partial bool ShowLiveDecisionModel { get; set; } = true;
     [ObservableProperty] public partial bool ShowAnalysisModel { get; set; } = true;
@@ -183,6 +184,11 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         ShowBehaviorMonitoring = Matches(terms, secBehavior, loc.SettingsEnableBehaviorMonitoringLabel, $"{loc.TipSettingsBehaviorMonitoring} monitoring process file registry network 进程 文件 注册表");
         ShowApiHooking = Matches(terms, secBehavior, loc.SettingsEnableApiHookingLabel, $"{loc.TipSettingsApiHooking} api deep tracing hook tls memory syscall payload 深度 追踪 追蹤 トレース");
         ShowMaxTelemetryStorage = Matches(terms, secBehavior, loc.SettingsMaxTelemetryStorageLabel, $"{loc.TipSettingsMaxTelemetryStorage} storage quota limit trace sqlite 容量 上限 记录");
+        ShowMaxRetainedEphemeralTelemetry = Matches(
+            terms,
+            secBehavior,
+            loc.SettingsMaxRetainedEphemeralTelemetryLabel,
+            $"{loc.TipSettingsMaxRetainedEphemeralTelemetry} ephemeral history retention archive keep stopped auto clean 临时沙盒 历史 保留 上限 归档 暫存 履歴 保持");
         ShowDetectionRules = Matches(
             terms,
             secBehavior,
@@ -206,6 +212,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         ShowSectionBehaviorAnalysis = ShowBehaviorMonitoring
             || ShowApiHooking
             || ShowMaxTelemetryStorage
+            || ShowMaxRetainedEphemeralTelemetry
             || ShowDetectionRules
             || ShowLiveDecisionModel
             || ShowAnalysisModel
@@ -284,6 +291,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         if (ShowBehaviorMonitoring) { matches++; }
         if (ShowApiHooking) { matches++; }
         if (ShowMaxTelemetryStorage) { matches++; }
+        if (ShowMaxRetainedEphemeralTelemetry) { matches++; }
         if (ShowDetectionRules) { matches++; }
         if (ShowLiveDecisionModel) { matches++; }
         if (ShowAnalysisModel) { matches++; }
@@ -345,6 +353,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         ShowBehaviorMonitoring = true;
         ShowApiHooking = true;
         ShowMaxTelemetryStorage = true;
+        ShowMaxRetainedEphemeralTelemetry = true;
         ShowDetectionRules = true;
         ShowLiveDecisionModel = true;
         ShowAnalysisModel = true;

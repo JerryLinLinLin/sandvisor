@@ -163,7 +163,8 @@ internal static class TelemetryFilterSqlBuilder
         TelemetryPageTab tab,
         TelemetryFilterGroup? filterGroup,
         List<SqliteParameter> parameters,
-        out string sqlFragment)
+        out string sqlFragment,
+        bool hasDiskBacking = true)
     {
         sqlFragment = string.Empty;
         if (filterGroup?.Conditions is null || filterGroup.Conditions.Count == 0)
@@ -200,6 +201,15 @@ internal static class TelemetryFilterSqlBuilder
                 // Fail-closed for unknown or injected field names without touching SQL text.
                 clauses.Add("1 = 0");
                 continue;
+            }
+
+            if (!hasDiskBacking
+                && string.Equals(field, "extractable", StringComparison.OrdinalIgnoreCase))
+            {
+                string effectiveExpr = tab == TelemetryPageTab.Artifacts
+                    ? "(CASE WHEN can_extract = 1 AND source = 4 AND UPPER(initial_action) = 'MEMORYCAPTURE' AND is_host_verified = 1 THEN 1 ELSE 0 END)"
+                    : "(CASE WHEN can_extract = 1 AND source = 4 AND UPPER(action) = 'MEMORYCAPTURE' AND EXISTS (SELECT 1 FROM artifacts a WHERE a.normalized_path = file_events.path AND a.is_host_verified = 1 AND a.can_extract = 1) THEN 1 ELSE 0 END)";
+                spec = spec with { ColumnExpression = effectiveExpr };
             }
 
             string paramName = string.Create(CultureInfo.InvariantCulture, $"@fg{parameterIndex++}");

@@ -162,7 +162,7 @@ internal static class HelpCommand
                 stdout.WriteLine("  get <id-or-name>");
                 stdout.WriteLine("  create --name <name> [--template <id-or-name>] [config flags]");
                 stdout.WriteLine("  update <id-or-name> [config flags] [--remove-share <id-or-path>]");
-                stdout.WriteLine("  delete <id-or-name> [--yes]");
+                stdout.WriteLine("  delete <id-or-name> [--keep-telemetry] [--yes]");
                 stdout.WriteLine("  start <id-or-name> [--no-attach] [--network ...] [--vpn-adapter ...] [--bridge-adapter ...] [--api-hook|--no-api-hook]");
                 stdout.WriteLine("  launch [--template <id-or-name>] [--network ...] [--monitoring|--no-monitoring] [--api-hook|--no-api-hook] [--no-attach] [path...]");
                 stdout.WriteLine("  stop <id-or-name>                             (alias: sandvisor stop)");
@@ -211,10 +211,11 @@ internal static class HelpCommand
                 return 0;
 
             case "telemetry":
-                stdout.WriteLine("Usage: sandvisor telemetry <summary|query|api|signals|analysis|report|rules|events|scan|extract|dump-memory> ...");
+                stdout.WriteLine("Usage: sandvisor telemetry <list|summary|query|api|signals|analysis|report|rules|events|scan|extract|dump-memory|rename|delete|export> ...");
                 stdout.WriteLine("Privilege: [Owner or Admin] (rules mutations: [Admin / UAC])");
                 stdout.WriteLine();
                 stdout.WriteLine("Subcommands:");
+                stdout.WriteLine("  list [--archived | --running | --stopped]");
                 stdout.WriteLine("  summary <sandbox-id-or-name> [--include-graph] [--include-icons]");
                 stdout.WriteLine("  query <sandbox-id-or-name> --tab <processes|artifacts|files|registry|network|api|signals> [--page N] [--page-size N] [--search text] [--filter field:op:value] [--logic and|or] [--sort col] [--desc] [--include-icons]");
                 stdout.WriteLine("  api <sandbox-id-or-name> [--category <cat>] [--flagged] [--pid N] [--search text] [--page N] [--page-size N]");
@@ -226,6 +227,9 @@ internal static class HelpCommand
                 stdout.WriteLine("  scan <sandbox-id-or-name>");
                 stdout.WriteLine("  extract <sandbox-id-or-name> [--path <guest-path>...] [-o|--output <zip-path>]");
                 stdout.WriteLine("  dump-memory <sandbox-id-or-name> --pid <guest-pid> [-o|--output <dmp-path>]");
+                stdout.WriteLine("  rename <sandbox-id-or-name> <new-name>");
+                stdout.WriteLine("  delete <sandbox-id-or-name>... [--yes]");
+                stdout.WriteLine("  export <sandbox-id-or-name>... [--format html|json|zip] [-o|--output <path>]");
                 return 0;
 
             case "template":

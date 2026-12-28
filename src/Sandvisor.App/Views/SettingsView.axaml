@@ -838,6 +838,30 @@
                   </Grid>
                 </Border>
 
+                <!-- Max Retained Ephemeral History Records -->
+                <Border Classes="PropRow" IsVisible="{Binding Search.ShowMaxRetainedEphemeralTelemetry}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding SettingsMaxRetainedEphemeralTelemetryLabel, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <controls:InfoTip Tip="{Binding TipSettingsMaxRetainedEphemeralTelemetry, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                    <ComboBox x:Name="MaxRetainedEphemeralTelemetryComboBox"
+                              Grid.Column="1"
+                              Classes="SelectField"
+                              Width="210"
+                              ItemsSource="{Binding EphemeralRetentionOptions}"
+                              SelectedItem="{Binding SelectedMaxRetainedEphemeralTelemetry}">
+                      <ComboBox.ItemTemplate>
+                        <DataTemplate x:DataType="vm:EphemeralRetentionOptionItem">
+                          <TextBlock Text="{Binding Label}" />
+                        </DataTemplate>
+                      </ComboBox.ItemTemplate>
+                    </ComboBox>
+                  </Grid>
+                </Border>
+
                 <!-- Detection Rules (Tier 2: summary count + Manage rules… modal button) -->
                 <Border x:Name="DetectionRulesSettingsRow"
                         Classes="PropRow"

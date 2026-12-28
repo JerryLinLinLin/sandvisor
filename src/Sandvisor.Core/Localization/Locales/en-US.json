@@ -417,5 +417,10 @@
   "Activity.SandboxRebootLoopStoppedDetail": "The sandbox restarted too many times in a short period and was stopped automatically",
   "Activity.SandboxGuestCrashed": "{0} stopped unexpectedly",
   "Activity.SandboxGuestCrashedDetail": "Windows inside the sandbox crashed or encountered a fatal error",
-  "Activity.RebootPlan9ShareSkipped": "Skipped unavailable shared folder '{0}' after restarting {1}"
+  "Activity.RebootPlan9ShareSkipped": "Skipped unavailable shared folder '{0}' after restarting {1}",
+  "ServiceErr.InvalidArgument": "One or more request parameters are invalid.",
+  "ServiceErr.OfflineScanDiskDestroyed": "This sandbox's disk has been destroyed, so an offline disk scan is unavailable.",
+  "ServiceErr.RenameTelemetryArchivedOnly": "Rename existing sandboxes on the Sandboxes page instead.",
+  "Activity.TelemetryHistoryDeleted": "Removed {0} behavior history record(s)",
+  "Activity.BehaviorReportExported": "Exported behavior report ({0})"
 }

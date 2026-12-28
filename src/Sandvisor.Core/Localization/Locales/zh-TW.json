@@ -417,5 +417,10 @@
   "Activity.SandboxRebootLoopStoppedDetail": "該沙盒短時間內連續重新啟動次數過多，已自動停止",
   "Activity.SandboxGuestCrashed": "{0} 意外停止",
   "Activity.SandboxGuestCrashedDetail": "沙盒內的 Windows 系統發生當機或嚴重錯誤",
-  "Activity.RebootPlan9ShareSkipped": "重新啟動 {1} 後已略過無法使用的共用資料夾「{0}」"
+  "Activity.RebootPlan9ShareSkipped": "重新啟動 {1} 後已略過無法使用的共用資料夾「{0}」",
+  "ServiceErr.InvalidArgument": "請求參數無效。",
+  "ServiceErr.OfflineScanDiskDestroyed": "此沙盒磁碟已銷毀，無法執行離線掃描。",
+  "ServiceErr.RenameTelemetryArchivedOnly": "現有沙盒請在「沙盒」頁面中重新命名。",
+  "Activity.TelemetryHistoryDeleted": "已清理 {0} 筆行為紀錄",
+  "Activity.BehaviorReportExported": "已匯出行為報告（{0}）"
 }

@@ -103,37 +103,57 @@ internal sealed partial class SandboxTelemetryDatabase
         bool isRunning,
         bool isMonitoringEnabled,
         bool canOfflineScan,
-        GuestAgentHealth agentHealth)
+        GuestAgentHealth agentHealth,
+        bool isArchived = false,
+        bool hasDiskBacking = true,
+        string? sandboxName = null)
     {
         int flags =
             (hasOfflineScan ? 1 : 0)
             | (isForensicHoldActive ? 2 : 0)
             | (isRunning ? 4 : 0)
             | (isMonitoringEnabled ? 8 : 0)
-            | (canOfflineScan ? 16 : 0);
+            | (canOfflineScan ? 16 : 0)
+            | (isArchived ? 32 : 0)
+            | (hasDiskBacking ? 64 : 0);
 
+        if (string.IsNullOrEmpty(sandboxName))
+        {
+            return string.Create(
+                CultureInfo.InvariantCulture,
+                $"v6:{lastSequence}:{processRevision}:{analysisRevision}:{reportRevision}:{pruneRevision}:{flags}:{(int)agentHealth}");
+        }
+
+        byte[] nameHash = SHA256.HashData(Encoding.UTF8.GetBytes(sandboxName));
+        string nameTag = Convert.ToHexStringLower(nameHash.AsSpan(0, 6));
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"v6:{lastSequence}:{processRevision}:{analysisRevision}:{reportRevision}:{pruneRevision}:{flags}:{(int)agentHealth}");
+            $"v6:{lastSequence}:{processRevision}:{analysisRevision}:{reportRevision}:{pruneRevision}:{flags}:{(int)agentHealth}:{nameTag}");
     }
 
     public static string ComputeOverviewEtag(IReadOnlyList<TelemetrySandboxOverviewItem> items)
     {
         ArgumentNullException.ThrowIfNull(items);
 
-        var sb = new StringBuilder(items.Count * 64 + 16);
+        var sb = new StringBuilder(items.Count * 96 + 16);
         sb.Append("ov6:");
         for (int i = 0; i < items.Count; i++)
         {
             TelemetrySandboxOverviewItem item = items[i];
             sb.Append(item.SandboxId).Append('|')
+              .Append(item.SandboxName ?? string.Empty).Append('|')
               .Append(item.IsMonitoringEnabled ? '1' : '0').Append('|')
+              .Append(item.IsArchived ? '1' : '0').Append('|')
+              .Append((int)item.LifecycleMode).Append('|')
+              .Append(item.HasDisk ? '1' : '0').Append('|')
+              .Append(item.StorageSizeBytes).Append('|')
               .Append(item.ProcessCount).Append('|')
               .Append(item.ArtifactCount).Append('|')
               .Append(item.ExtractableArtifactCount).Append('|')
               .Append(item.PersistenceCount).Append('|')
               .Append(item.BlockedNetworkCount).Append('|')
               .Append(item.LastEventUtc?.UtcTicks ?? 0L).Append('|')
+              .Append(item.ArchivedAtUtc?.UtcTicks ?? 0L).Append('|')
               .Append(item.SafetyScore?.ToString(CultureInfo.InvariantCulture) ?? string.Empty).Append('|')
               .Append(item.Verdict ?? string.Empty).Append('|')
               .Append(item.DetectionAlertCount).Append('|')
@@ -156,6 +176,7 @@ internal sealed partial class SandboxTelemetryDatabase
 
             using SqliteTransaction tx = _connection.BeginTransaction();
             UpsertMetaLocked(tx, MetaKeyForensicHoldActive, active ? "1" : "0");
+            UpsertMetaLocked(tx, MetaKeyIsForensicHold, active ? "1" : "0");
             UpsertMetaLocked(tx, MetaKeyForensicHoldReason, normalizedReason);
             tx.Commit();
 
@@ -1092,6 +1113,7 @@ internal sealed partial class SandboxTelemetryDatabase
                               'last_event_utc',
                               'last_offline_scan_utc',
                               'forensic_hold_active',
+                              'is_forensic_hold',
                               'forensic_hold_reason',
                               'has_coverage_gap',
                               'coverage_gap_reason'
@@ -1119,6 +1141,7 @@ internal sealed partial class SandboxTelemetryDatabase
                               'last_event_utc',
                               'last_offline_scan_utc',
                               'forensic_hold_active',
+                              'is_forensic_hold',
                               'forensic_hold_reason',
                               'has_coverage_gap',
                               'coverage_gap_reason'

@@ -152,6 +152,8 @@ internal sealed partial class SandboxRuntimeCoordinator
 
     private Action<string>? _onSandboxTelemetryCleanup;
 
+    private Action<TelemetryArchiveMetadata>? _onSandboxTelemetryArchive;
+
     private Action<string>? _onSandboxStopped;
 
     private Action<string>? _onSandboxRebooting;
@@ -323,6 +325,12 @@ internal sealed partial class SandboxRuntimeCoordinator
     {
         ArgumentNullException.ThrowIfNull(cleanupSandboxTelemetry);
         _onSandboxTelemetryCleanup = cleanupSandboxTelemetry;
+    }
+
+    internal void AttachTelemetryArchive(Action<TelemetryArchiveMetadata> archiveSandboxTelemetry)
+    {
+        ArgumentNullException.ThrowIfNull(archiveSandboxTelemetry);
+        _onSandboxTelemetryArchive = archiveSandboxTelemetry;
     }
 
     internal void AttachSoftwareJobGuard(Func<string, bool> hasActiveSoftwareJobForTemplate)
@@ -1759,12 +1767,20 @@ internal sealed partial class SandboxRuntimeCoordinator
                         preserveEphemeralArtifacts: true,
                         existingHoldDir: forensicHoldDir,
                         emergencyVmrsPath: emergencyVmrsPath).ConfigureAwait(false);
+                    InvokeTelemetryArchiveBestEffort(session);
                 }
                 else
                 {
                     HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, session.VhdxPath);
                     HostEnvironmentService.TryDeleteFileBestEffort(session.VmgsPath);
-                    InvokeTelemetryCleanupBestEffort(session.SandboxId);
+                    if (_onSandboxTelemetryArchive is not null)
+                    {
+                        InvokeTelemetryArchiveBestEffort(session);
+                    }
+                    else
+                    {
+                        InvokeTelemetryCleanupBestEffort(session.SandboxId);
+                    }
                 }
             }
             else if (session.IsTemplateMaintenance)

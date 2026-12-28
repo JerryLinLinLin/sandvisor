@@ -77,6 +77,7 @@ public enum IconKind
     ArrowUp,
     ChevronsLeft,
     ChevronsRight,
+    History,
 }
 
 /// <summary>
@@ -674,6 +675,15 @@ public sealed class SvgIcon : Control
                 [
                     "M6 17L11 12L6 7",
                     "M13 17L18 12L13 7",
+                ],
+                [],
+                []),
+
+            IconKind.History => new(
+                [
+                    "M3 12A9 9 0 1 0 12 3A9.75 9.75 0 0 0 5.26 5.74L3 8",
+                    "M3 3V8H8",
+                    "M12 7V12L16 14",
                 ],
                 [],
                 []),

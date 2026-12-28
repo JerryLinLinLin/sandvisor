@@ -141,6 +141,15 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             new StorageQuotaOptionItem(4096),
         ];
 
+        EphemeralRetentionOptions =
+        [
+            new EphemeralRetentionOptionItem(0),
+            new EphemeralRetentionOptionItem(20),
+            new EphemeralRetentionOptionItem(50),
+            new EphemeralRetentionOptionItem(100),
+            new EphemeralRetentionOptionItem(SandvisorSettingsBounds.UnlimitedRetainedEphemeralTelemetryCount),
+        ];
+
         ActivityStorageQuotaOptions =
         [
             new StorageQuotaOptionItem(128),
@@ -185,6 +194,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             EnableBehaviorMonitoring = true;
             EnableApiHooking = false;
             SelectedMaxTelemetryStorage = TelemetryStorageQuotaOptions[2];
+            SelectedMaxRetainedEphemeralTelemetry = EphemeralRetentionOptions[2];
             SelectedMaxActivityStorage = ActivityStorageQuotaOptions[3];
             IsServiceConnected = backend.IsServiceConnected;
             SelectedLanguageOption = FindLanguageOption(SandvisorLocalizer.ConfiguredLanguage);
@@ -238,6 +248,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     public IReadOnlyList<MemoryGbOptionItem> MemoryGbOptions { get; }
 
     public IReadOnlyList<StorageQuotaOptionItem> TelemetryStorageQuotaOptions { get; }
+
+    public IReadOnlyList<EphemeralRetentionOptionItem> EphemeralRetentionOptions { get; }
 
     public IReadOnlyList<StorageQuotaOptionItem> ActivityStorageQuotaOptions { get; }
 
@@ -469,6 +481,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     public partial StorageQuotaOptionItem? SelectedMaxTelemetryStorage { get; set; }
+
+    [ObservableProperty]
+    public partial EphemeralRetentionOptionItem? SelectedMaxRetainedEphemeralTelemetry { get; set; }
 
     [ObservableProperty]
     public partial StorageQuotaOptionItem? SelectedMaxActivityStorage { get; set; }
@@ -842,6 +857,11 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         for (int i = 0; i < TemplateOptions.Count; i++)
         {
             TemplateOptions[i].RefreshLocalizedText();
+        }
+
+        for (int i = 0; i < EphemeralRetentionOptions.Count; i++)
+        {
+            EphemeralRetentionOptions[i].RefreshLocalizedText();
         }
 
         OnPropertyChanged(nameof(ContextMenuDisabledTooltip));
@@ -1429,6 +1449,17 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         TriggerAutoSave(debounce: false);
     }
 
+    partial void OnSelectedMaxRetainedEphemeralTelemetryChanged(EphemeralRetentionOptionItem? value)
+    {
+        if (_suppressAutoSave || value is null)
+        {
+            return;
+        }
+
+        MarkAdminFieldEdited(nameof(SandvisorGlobalSettings.MaxRetainedEphemeralTelemetryCount));
+        TriggerAutoSave(debounce: false);
+    }
+
     partial void OnSelectedMaxActivityStorageChanged(StorageQuotaOptionItem? value)
     {
         if (_suppressAutoSave || value is null)
@@ -1949,6 +1980,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         EnableBehaviorMonitoring = settings.EnableBehaviorMonitoring;
         EnableApiHooking = settings.EnableBehaviorMonitoring && settings.EnableApiHooking;
         SelectedMaxTelemetryStorage = FindNearestStorageQuotaOption(TelemetryStorageQuotaOptions, settings.MaxTelemetryStorageMb);
+        SelectedMaxRetainedEphemeralTelemetry = FindNearestEphemeralRetentionOption(settings.MaxRetainedEphemeralTelemetryCount);
         SelectedMaxActivityStorage = FindNearestStorageQuotaOption(ActivityStorageQuotaOptions, settings.MaxActivityStorageMb);
 
         string previousLogLevel = SelectedLogLevel;
@@ -2085,6 +2117,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             MaxTelemetryStorageMb = editedFields.Contains(nameof(SandvisorGlobalSettings.MaxTelemetryStorageMb))
                 ? (SelectedMaxTelemetryStorage?.ValueMb ?? 1024)
                 : _loadedSettings.MaxTelemetryStorageMb,
+            MaxRetainedEphemeralTelemetryCount = editedFields.Contains(nameof(SandvisorGlobalSettings.MaxRetainedEphemeralTelemetryCount))
+                ? (SelectedMaxRetainedEphemeralTelemetry?.Value ?? SandvisorSettingsBounds.DefaultMaxRetainedEphemeralTelemetryCount)
+                : _loadedSettings.MaxRetainedEphemeralTelemetryCount,
             MaxActivityStorageMb = editedFields.Contains(nameof(SandvisorGlobalSettings.MaxActivityStorageMb))
                 ? (SelectedMaxActivityStorage?.ValueMb ?? 1024)
                 : _loadedSettings.MaxActivityStorageMb,
@@ -2133,6 +2168,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             && left.EnableBehaviorMonitoring == right.EnableBehaviorMonitoring
             && left.EnableApiHooking == right.EnableApiHooking
             && left.MaxTelemetryStorageMb == right.MaxTelemetryStorageMb
+            && left.MaxRetainedEphemeralTelemetryCount == right.MaxRetainedEphemeralTelemetryCount
             && left.MaxActivityStorageMb == right.MaxActivityStorageMb
             && string.Equals(NormalizeHomeTargetMode(left.HomeTargetMode), NormalizeHomeTargetMode(right.HomeTargetMode), StringComparison.Ordinal)
             && string.Equals(NormalizeOptionalId(left.HomeSelectedSandboxId), NormalizeOptionalId(right.HomeSelectedSandboxId), StringComparison.OrdinalIgnoreCase)
@@ -2222,6 +2258,33 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             if (diff < bestDiff)
             {
                 best = options[i];
+                bestDiff = diff;
+            }
+        }
+
+        return best;
+    }
+
+    private EphemeralRetentionOptionItem FindNearestEphemeralRetentionOption(int targetCount)
+    {
+        if (targetCount < 0)
+        {
+            return EphemeralRetentionOptions[^1];
+        }
+
+        if (targetCount == 0)
+        {
+            return EphemeralRetentionOptions[0];
+        }
+
+        EphemeralRetentionOptionItem best = EphemeralRetentionOptions[1];
+        int bestDiff = Math.Abs(best.Value - targetCount);
+        for (int i = 2; i < EphemeralRetentionOptions.Count - 1; i++)
+        {
+            int diff = Math.Abs(EphemeralRetentionOptions[i].Value - targetCount);
+            if (diff < bestDiff)
+            {
+                best = EphemeralRetentionOptions[i];
                 bestDiff = diff;
             }
         }

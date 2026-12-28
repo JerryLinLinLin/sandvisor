@@ -736,6 +736,7 @@ internal sealed partial class SandboxTelemetryCoordinator
 
         // Open database handle strictly for report generation; if no DB exists yet, cannot generate report.
         bool isForensicHold = false;
+        string? dbSandboxName = null;
         bool hasDb = TryExecuteWithDatabase(
             trimmedId,
             knownName,
@@ -744,6 +745,7 @@ internal sealed partial class SandboxTelemetryCoordinator
             db =>
             {
                 isForensicHold = db.IsForensicHoldActive;
+                dbSandboxName = db.SandboxName;
                 return true;
             },
             out _,
@@ -758,6 +760,11 @@ internal sealed partial class SandboxTelemetryCoordinator
                 ErrorCode: IpcErrorCodes.PreconditionFailed);
         }
 
+        string effectiveSandboxName = !string.IsNullOrWhiteSpace(knownName)
+            ? knownName
+            : (!string.IsNullOrWhiteSpace(dbSandboxName) ? dbSandboxName : trimmedId);
+        pipeline.UpdateMetadata(effectiveSandboxName, ownerSid);
+
         DetectionReportKind kind = isRunning
             ? DetectionReportKind.InterimSnapshot
             : (isForensicHold ? DetectionReportKind.ForensicHoldFinal : DetectionReportKind.Final);
@@ -767,7 +774,7 @@ internal sealed partial class SandboxTelemetryCoordinator
         {
             _ = TryExecuteWithDatabase(
                 trimmedId,
-                knownName,
+                effectiveSandboxName,
                 createIfMissing: false,
                 preOpenGuard: null,
                 db => db.GetDetectionReport(reportRequest, isRunning, 0, isGenerationInProgress: true),
@@ -788,7 +795,7 @@ internal sealed partial class SandboxTelemetryCoordinator
             // Execute report generation (which may perform up to 90s remote LLM HTTP I/O) outside SQLite locks.
             reportResult = await GenerateReportWithDatabaseAsync(
                 trimmedId,
-                knownName ?? trimmedId,
+                effectiveSandboxName,
                 ownerSid,
                 pipeline,
                 kind,
@@ -1275,6 +1282,7 @@ internal sealed partial class SandboxTelemetryCoordinator
                     }
 
                     db.ApplyAsyncModelBackfill(plan.BootSeq, backfill);
+                    _archivedOverviewCache.TryRemove(sandboxId.Trim(), out _);
                     return true;
                 },
                 out _,
@@ -1502,6 +1510,7 @@ internal sealed partial class SandboxTelemetryCoordinator
                     return null;
                 }
 
+                _archivedOverviewCache.TryRemove(sandboxId.Trim(), out _);
                 return reportId;
             },
             reportKind: reportKind,
@@ -1518,7 +1527,7 @@ internal sealed partial class SandboxTelemetryCoordinator
         SandboxDetectionPipeline pipeline,
         AsyncDecisionDispatchPlan plan)
     {
-        if (Volatile.Read(ref _disposed) != 0 || _detectionCts.IsCancellationRequested)
+        if (!TryGetDetectionToken(out CancellationToken detectionToken))
         {
             pipeline.ReleaseReservedDecisionDispatchSlot();
             return;
@@ -1574,7 +1583,27 @@ internal sealed partial class SandboxTelemetryCoordinator
 
                 return Task.CompletedTask;
             },
-            _detectionCts.Token);
+            detectionToken);
+    }
+
+    private bool TryGetDetectionToken(out CancellationToken token)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            token = default;
+            return false;
+        }
+
+        try
+        {
+            token = _detectionCts.Token;
+            return !token.IsCancellationRequested;
+        }
+        catch (ObjectDisposedException)
+        {
+            token = default;
+            return false;
+        }
     }
 
     private async Task<(bool Authorized, bool Exists, string? KnownName, string? OwnerSid, ActiveSandboxSession? RunningSession)>

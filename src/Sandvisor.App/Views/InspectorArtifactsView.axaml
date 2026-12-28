@@ -288,7 +288,7 @@
                             VerticalAlignment="Center"
                             Command="{Binding #ArtifactsRoot.((vm:InspectorViewModel)DataContext).ExtractSingleArtifactRowCommand}"
                             CommandParameter="{Binding}"
-                            ToolTip.Tip="{Binding #ArtifactsRoot.((vm:InspectorViewModel)DataContext).ExtractSingleArtifactTooltip}"
+                            ToolTip.Tip="{Binding ExtractButtonTooltip}"
                             ToolTip.ShowOnDisabled="True"
                             Content="{Binding InspectorArtifactExtractButton, Source={x:Static loc:Loc.Instance}}" />
                   </Border>

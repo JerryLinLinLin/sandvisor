@@ -32,9 +32,11 @@
                  TextWrapping="Wrap"
                  HorizontalAlignment="Center"
                  TextAlignment="Center" />
-      <Button Classes="BtnSecondary"
+      <Button x:Name="AnalysisUnmonitoredSettingsButton"
+              Classes="BtnSecondary"
               Margin="0,6,0,0"
               HorizontalAlignment="Center"
+              IsVisible="{Binding CanOpenSelectedSandboxSettings}"
               Command="{Binding OpenSelectedSandboxSettingsCommand}"
               Content="{Binding InspectorUnmonitoredAction, Source={x:Static loc:Loc.Instance}}" />
     </StackPanel>

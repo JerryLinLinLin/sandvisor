@@ -417,5 +417,10 @@
   "Activity.SandboxRebootLoopStoppedDetail": "短時間に再起動が繰り返されたため、自動的に停止しました",
   "Activity.SandboxGuestCrashed": "{0} が予期せず停止しました",
   "Activity.SandboxGuestCrashedDetail": "サンドボックス内の Windows でクラッシュまたは重大なエラーが発生しました",
-  "Activity.RebootPlan9ShareSkipped": "{1} の再起動後に利用できない共有フォルダー「{0}」をスキップしました"
+  "Activity.RebootPlan9ShareSkipped": "{1} の再起動後に利用できない共有フォルダー「{0}」をスキップしました",
+  "ServiceErr.InvalidArgument": "リクエストパラメータが無効です。",
+  "ServiceErr.OfflineScanDiskDestroyed": "このサンドボックスのディスクは破棄されているため、オフラインスキャンは実行できません。",
+  "ServiceErr.RenameTelemetryArchivedOnly": "既存のサンドボックスは「サンドボックス」ページで名前を変更してください。",
+  "Activity.TelemetryHistoryDeleted": "{0} 件の動作履歴を削除しました",
+  "Activity.BehaviorReportExported": "動作レポートをエクスポートしました（{0}）"
 }

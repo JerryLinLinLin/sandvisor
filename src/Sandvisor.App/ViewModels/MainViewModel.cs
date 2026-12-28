@@ -285,6 +285,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Settings.RequestUpdatePreferencesChanged += UpdatePreferencesFromSettingsAsync;
         Library.ActivityStatusChanged += OnChildActivityStatusChanged;
         Sandboxes.ActivityStatusChanged += OnChildActivityStatusChanged;
+        Sandboxes.SandboxDeletedWithKeepTelemetry += Inspector.MarkSandboxArchivedLocally;
 
         InitializeUpdateService(updateService, ownsUpdateService);
     }
@@ -1580,6 +1581,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Settings.RequestUpdatePreferencesChanged -= UpdatePreferencesFromSettingsAsync;
         Library.ActivityStatusChanged -= OnChildActivityStatusChanged;
         Sandboxes.ActivityStatusChanged -= OnChildActivityStatusChanged;
+        Sandboxes.SandboxDeletedWithKeepTelemetry -= Inspector.MarkSandboxArchivedLocally;
 
         DisposeUpdateService();
 

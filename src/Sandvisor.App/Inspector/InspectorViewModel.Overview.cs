@@ -15,6 +15,7 @@ public sealed partial class InspectorViewModel
     private long _overviewRequestVersion;
     private string? _lastOverviewEtag;
     private HashSet<string>? _lastPrunedSandboxIds;
+    private bool _hasLoadedOverviewOnce;
 
     public ObservableCollection<InspectorSandboxOption> RunningOverviewSandboxes { get; } = [];
 
@@ -49,7 +50,27 @@ public sealed partial class InspectorViewModel
 
     public bool HasStoppedOverviewSandboxes => StoppedOverviewSandboxes.Count > 0;
 
-    public bool ShowOverviewSectionDivider => HasRunningOverviewSandboxes && HasStoppedOverviewSandboxes;
+    public bool HasAnyStoppedSandboxes
+    {
+        get
+        {
+            for (int i = 0; i < Sandboxes.Count; i++)
+            {
+                if (!Sandboxes[i].IsRunning)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    public bool ShowOverviewStoppedSection => HasStoppedOverviewSandboxes || (IsOverviewEditMode && HasAnyStoppedSandboxes);
+
+    public bool ShowStoppedSectionTopSpacing => HasRunningOverviewSandboxes && ShowOverviewStoppedSection;
+
+    public bool IsStoppedFirstSection => !HasRunningOverviewSandboxes;
 
     public bool ShowOverviewSearchEmpty => HasSandboxes
         && HasOverviewSearchText
@@ -61,11 +82,18 @@ public sealed partial class InspectorViewModel
     [RelayCommand]
     private void OpenSandboxDetail(InspectorSandboxOption? option)
     {
-        if (option is null)
+        if (option is null || option.IsRenaming)
         {
             return;
         }
 
+        if (IsOverviewEditMode)
+        {
+            ExitOverviewEditMode();
+        }
+
+        CancelInlineRename();
+        CancelDetailArchivedRename();
         IsOverviewMode = false;
 
         if (ReferenceEquals(SelectedSandbox, option))
@@ -81,6 +109,7 @@ public sealed partial class InspectorViewModel
     [RelayCommand]
     private void ReturnToOverview()
     {
+        CancelDetailArchivedRename();
         ResetDetailOverlaysAndSelection();
 
         if (!IsOverviewMode)
@@ -123,7 +152,7 @@ public sealed partial class InspectorViewModel
 
     public async Task RefreshOverviewCoreAsync(CancellationToken cancellationToken = default)
     {
-        if (_disposed || Sandboxes.Count == 0)
+        if (_disposed)
         {
             return;
         }
@@ -165,54 +194,204 @@ public sealed partial class InspectorViewModel
 
     partial void OnOverviewSearchTextChanged(string value)
     {
+        CancelInlineRename();
         RebuildOverviewGroups();
+        NotifyOverviewEditStateChanged();
     }
 
     private void ApplyOverviewResponse(TelemetryOverviewResponse overview)
     {
-        if (overview.Items is null || overview.Items.Count == 0)
+        _hasLoadedOverviewOnce = true;
+        IReadOnlyList<TelemetrySandboxOverviewItem> items = overview.Items ?? [];
+        var overviewById = new Dictionary<string, TelemetrySandboxOverviewItem>(items.Count, StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < items.Count; i++)
         {
-            return;
+            overviewById[items[i].SandboxId] = items[i];
         }
 
         bool orderDirty = false;
-        for (int i = 0; i < overview.Items.Count; i++)
+        bool archivedListChanged = false;
+        string? previousSelectedId = SelectedSandbox?.SandboxId;
+        bool selectedArchivedRemoved = false;
+
+        _suppressSelectionFetch = true;
+        try
         {
-            TelemetrySandboxOverviewItem item = overview.Items[i];
-            InspectorSandboxOption? option = FindSandboxOption(item.SandboxId);
-            if (option is null)
+            // Remove archived records that were deleted externally or evicted by retention quota.
+            for (int i = Sandboxes.Count - 1; i >= 0; i--)
             {
-                continue;
+                InspectorSandboxOption existing = Sandboxes[i];
+                if (existing.IsArchived && !overviewById.ContainsKey(existing.SandboxId))
+                {
+                    if (previousSelectedId is not null
+                        && string.Equals(existing.SandboxId, previousSelectedId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        selectedArchivedRemoved = true;
+                    }
+
+                    if (ReferenceEquals(RenamingOption, existing))
+                    {
+                        CancelInlineRename();
+                    }
+
+                    Sandboxes.RemoveAt(i);
+                    archivedListChanged = true;
+                    orderDirty = true;
+                }
             }
 
-            DateTimeOffset prevActivity = option.EffectiveActivityUtc;
-            option.IsMonitoringEnabled = item.IsMonitoringEnabled;
-            option.ProcessCount = item.ProcessCount;
-            option.ExtractableArtifactCount = item.ExtractableArtifactCount;
-            option.PersistenceCount = item.PersistenceCount;
-            option.BlockedNetworkCount = item.BlockedNetworkCount;
-            option.LastEventUtc = item.LastEventUtc;
-            option.SafetyScore = item.SafetyScore;
-            option.Verdict = item.Verdict;
-            option.DetectionAlertCount = item.DetectionAlertCount;
-            option.IsForensicHoldActive = item.IsForensicHoldActive;
-
-            if (option.EffectiveActivityUtc != prevActivity)
+            for (int i = 0; i < items.Count; i++)
             {
-                orderDirty = true;
+                TelemetrySandboxOverviewItem item = items[i];
+                InspectorSandboxOption? option = FindSandboxOption(item.SandboxId);
+                if (option is null)
+                {
+                    if (!item.IsArchived)
+                    {
+                        continue;
+                    }
+
+                    DateTimeOffset activityTs = item.ArchivedAtUtc
+                        ?? item.LastEventUtc
+                        ?? item.StartedAtUtc
+                        ?? DateTimeOffset.UtcNow;
+
+                    option = new InspectorSandboxOption(
+                        sandboxId: item.SandboxId,
+                        name: !string.IsNullOrWhiteSpace(item.SandboxName) ? item.SandboxName : item.SandboxId,
+                        isRunning: false,
+                        canOfflineScan: false,
+                        agentHealth: GuestAgentHealth.Healthy,
+                        templateName: item.TemplateName,
+                        launchTargetPath: item.LaunchTargetPath,
+                        launchTargetIsDirectory: item.LaunchTargetIsDirectory == true,
+                        lastUsedAtUtc: activityTs,
+                        isMonitoringEnabled: item.IsMonitoringEnabled,
+                        isRestarting: false,
+                        isArchived: true,
+                        lifecycleMode: item.LifecycleMode,
+                        hasDisk: item.HasDisk,
+                        storageSizeBytes: item.StorageSizeBytes,
+                        archivedAtUtc: item.ArchivedAtUtc)
+                    {
+                        ProcessCount = item.ProcessCount,
+                        ExtractableArtifactCount = item.ExtractableArtifactCount,
+                        PersistenceCount = item.PersistenceCount,
+                        BlockedNetworkCount = item.BlockedNetworkCount,
+                        LastEventUtc = item.LastEventUtc,
+                        SafetyScore = item.SafetyScore,
+                        Verdict = item.Verdict,
+                        DetectionAlertCount = item.DetectionAlertCount,
+                        IsForensicHoldActive = item.IsForensicHoldActive,
+                    };
+
+                    Sandboxes.Add(option);
+                    RequestLaunchIconForOption(option, item.PrimaryProcessIconBase64);
+                    archivedListChanged = true;
+                    orderDirty = true;
+                    continue;
+                }
+
+                DateTimeOffset prevActivity = option.EffectiveActivityUtc;
+                option.IsMonitoringEnabled = item.IsMonitoringEnabled;
+                option.ProcessCount = item.ProcessCount;
+                option.ExtractableArtifactCount = item.ExtractableArtifactCount;
+                option.PersistenceCount = item.PersistenceCount;
+                option.BlockedNetworkCount = item.BlockedNetworkCount;
+                option.LastEventUtc = item.LastEventUtc;
+                option.SafetyScore = item.SafetyScore;
+                option.Verdict = item.Verdict;
+                option.DetectionAlertCount = item.DetectionAlertCount;
+                option.IsForensicHoldActive = item.IsForensicHoldActive;
+                option.StorageSizeBytes = Math.Max(0L, item.StorageSizeBytes);
+                if (!option.IsRunning)
+                {
+                    option.HasDisk = item.HasDisk;
+                }
+
+                option.LifecycleMode = item.LifecycleMode;
+
+                if (item.ArchivedAtUtc.HasValue)
+                {
+                    option.ArchivedAtUtc = item.ArchivedAtUtc;
+                }
+
+                if (item.IsArchived && !option.IsRunning)
+                {
+                    option.IsArchived = true;
+                    option.CanOfflineScan = false;
+                    if (!option.IsRenaming && !string.IsNullOrWhiteSpace(item.SandboxName))
+                    {
+                        option.Name = item.SandboxName;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(item.TemplateName))
+                    {
+                        option.TemplateName = item.TemplateName;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(item.LaunchTargetPath)
+                        && string.IsNullOrWhiteSpace(option.LaunchTargetPath))
+                    {
+                        option.LaunchTargetPath = item.LaunchTargetPath;
+                        option.LaunchTargetIsDirectory = item.LaunchTargetIsDirectory == true;
+                        RequestLaunchIconForOption(option, item.PrimaryProcessIconBase64);
+                    }
+                }
+
+                if (option.EffectiveActivityUtc != prevActivity)
+                {
+                    orderDirty = true;
+                }
+
+                if (!string.IsNullOrWhiteSpace(item.PrimaryProcessIconBase64)
+                    && string.IsNullOrWhiteSpace(option.LaunchTargetPath))
+                {
+                    RequestLaunchIconForOption(option, item.PrimaryProcessIconBase64);
+                }
             }
 
-            if (!string.IsNullOrWhiteSpace(item.PrimaryProcessIconBase64)
-                && string.IsNullOrWhiteSpace(option.LaunchTargetPath))
+            if (selectedArchivedRemoved)
             {
-                RequestLaunchIconForOption(option, item.PrimaryProcessIconBase64);
+                SelectedSandbox = Sandboxes.Count > 0 ? Sandboxes[0] : null;
+                ResetDetailOverlaysAndSelection();
+                if (!IsOverviewMode)
+                {
+                    IsOverviewMode = true;
+                }
+            }
+            else if (SelectedSandbox is null && Sandboxes.Count > 0)
+            {
+                SelectedSandbox = Sandboxes[0];
             }
         }
+        finally
+        {
+            _suppressSelectionFetch = false;
+        }
 
-        if (orderDirty)
+        if (orderDirty || archivedListChanged)
         {
             RebuildOverviewGroups();
+            NotifySelectedSandboxRuntimeProperties();
         }
+
+        if (IsOverviewEditMode && !HasAnyStoppedSandboxes)
+        {
+            ExitOverviewEditMode();
+        }
+        else
+        {
+            NotifyOverviewEditStateChanged();
+        }
+
+        var allIds = new HashSet<string>(Sandboxes.Count, StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < Sandboxes.Count; i++)
+        {
+            allIds.Add(Sandboxes[i].SandboxId);
+        }
+
+        ScheduleIconCachePruneIfNeeded(allIds);
     }
 
     private void RequestLaunchIconForOption(
@@ -265,7 +444,7 @@ public sealed partial class InspectorViewModel
 
     private void ScheduleIconCachePruneIfNeeded(HashSet<string> currentActiveIds)
     {
-        if (currentActiveIds.Count == 0)
+        if (!_hasLoadedOverviewOnce || currentActiveIds.Count == 0)
         {
             return;
         }
@@ -403,7 +582,12 @@ public sealed partial class InspectorViewModel
         OnPropertyChanged(nameof(IsGraphCanvasVisible));
         OnPropertyChanged(nameof(HasRunningOverviewSandboxes));
         OnPropertyChanged(nameof(HasStoppedOverviewSandboxes));
-        OnPropertyChanged(nameof(ShowOverviewSectionDivider));
+        OnPropertyChanged(nameof(HasAnyStoppedSandboxes));
+        OnPropertyChanged(nameof(ShowOverviewStoppedSection));
+        OnPropertyChanged(nameof(ShowStoppedSectionTopSpacing));
+        OnPropertyChanged(nameof(IsStoppedFirstSection));
         OnPropertyChanged(nameof(ShowOverviewSearchEmpty));
+        OnPropertyChanged(nameof(ShowOverviewEditEnterButton));
+        OnPropertyChanged(nameof(ShowOverviewEditHeaderControls));
     }
 }
