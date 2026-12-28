@@ -59,6 +59,8 @@ internal sealed record OpenStep(
 /// </summary>
 internal sealed class OpenSequenceState
 {
+    private const long MaxBoundedClockSkewTicks = 2L * TimeSpan.TicksPerSecond;
+
     private readonly record struct Prefix(int Next, int Pid, ulong Key, ulong Artifact, ulong Version);
 
     private readonly record struct Window(long First, long Last, long Order);
@@ -258,11 +260,19 @@ internal sealed class OpenSequenceState
             return false;
         }
 
-        if (_starts.TryGetValue(key, out ProcessLifetime start)
-            && (pid != start.Pid || ticks < start.Started || ticks > start.Exited))
+        if (_starts.TryGetValue(key, out ProcessLifetime start))
         {
-            HasGap = true;
-            return false;
+            if (pid != start.Pid)
+            {
+                HasGap = true;
+                return false;
+            }
+
+            if (ticks < start.Started - MaxBoundedClockSkewTicks || ticks > start.Exited + MaxBoundedClockSkewTicks)
+            {
+                HasGap = true;
+                return false;
+            }
         }
 
         return true;
@@ -374,8 +384,11 @@ internal sealed class OpenSequenceState
     {
         if (prior.Last > now)
         {
-            HasGap = true;
-            return false;
+            if (prior.Last - now > MaxBoundedClockSkewTicks)
+            {
+                HasGap = true;
+                return false;
+            }
         }
 
         return prior.First >= earliest && ValidActor(source.Pid, source.Key, prior.Last, isHostAudit);
@@ -385,7 +398,11 @@ internal sealed class OpenSequenceState
     {
         if (paths.TryGetValue(key, out Window saved))
         {
-            HasGap |= incoming.Last < saved.Last;
+            if (incoming.Last < saved.Last - MaxBoundedClockSkewTicks)
+            {
+                HasGap = true;
+            }
+
             if (saved.First >= incoming.First)
             {
                 return;
@@ -412,4 +429,6 @@ internal sealed class OpenSequenceState
 
         paths[key] = incoming;
     }
+
+    internal void ClearBatchGap() => HasGap = false;
 }

@@ -28,6 +28,8 @@ internal sealed class OpenGraphState
 
     internal bool Partial => HasGap || _missingFields || _graphs.Values.Any(static graph => graph.MissingLink);
 
+    internal void ClearBatchGap() => HasGap = _disabled;
+
     internal void Gap()
     {
         HasGap = true;

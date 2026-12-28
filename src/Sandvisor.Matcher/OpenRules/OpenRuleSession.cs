@@ -87,6 +87,7 @@ public sealed class OpenRuleSession
     private readonly OpenActivityState? _activities;
 
     private long _gapNumber;
+    private const long MaxBoundedClockSkewTicks = 2L * TimeSpan.TicksPerSecond;
     private long _lastSequence;
     private long _lastInfoSequence;
     private long _lastSignalSequence;
@@ -94,7 +95,8 @@ public sealed class OpenRuleSession
     private long _lastCpuSequence;
     private long _lastInfoCpuSequence;
     private long _lastHostSequence;
-    private bool _hasGap;
+    private bool _hasCategoryGap;
+    private bool _hasRuntimeGap;
     private bool _missingFields;
     private EventCategoryMask _gappedCategories;
 
@@ -117,14 +119,16 @@ public sealed class OpenRuleSession
 
     public EventCategoryMask GappedCategories => _gappedCategories;
 
+    public bool HasRuntimeGap => _hasRuntimeGap || _sequences?.HasGap == true || _graphs?.HasGap == true
+        || _rates?.Partial == true || _activities?.HasGap == true;
+
     public bool Partial => HasGap || _missingFields || _sequences?.Partial == true
         || _graphs?.Partial == true || _activities?.Partial == true;
 
     public bool HasGap
     {
-        get => _hasGap || _sequences?.HasGap == true || _graphs?.HasGap == true
-            || _rates?.Partial == true || _activities?.HasGap == true;
-        private set => _hasGap = value;
+        get => _hasCategoryGap || HasRuntimeGap;
+        private set => _hasRuntimeGap = value;
     }
 
     internal OpenRuleSet RuleSet => _rules;
@@ -195,7 +199,8 @@ public sealed class OpenRuleSession
             }
         }
 
-        Gap();
+        // Advance epoch cleanly so pre-restore pending bits stay scoped without falsely flagging a telemetry gap.
+        _gapNumber++;
         foreach (StartMarker marker in markers)
         {
             _starts.Add((marker.Pid, marker.Key), new StartState(marker.Ticks, _gapNumber, marker.Fields)
@@ -230,13 +235,14 @@ public sealed class OpenRuleSession
             return;
         }
 
-        _gappedCategories |= guestCategories;
-        if ((guestCategories & _rules.UsedCategories) == EventCategoryMask.None)
+        EventCategoryMask relevant = guestCategories & _rules.UsedCategories;
+        if (relevant == EventCategoryMask.None)
         {
             return;
         }
 
-        HasGap = true;
+        _gappedCategories |= relevant;
+        _hasCategoryGap = true;
 
         if ((guestCategories & EventCategoryMask.Process) != EventCategoryMask.None)
         {
@@ -293,6 +299,21 @@ public sealed class OpenRuleSession
 
     /// <summary>Hook loss invalidates only correlations that consume hook evidence.</summary>
     public void GapApi() => GapCategory(EventCategoryMask.ApiCall | EventCategoryMask.ApiSignal);
+
+    /// <summary>
+    /// Clears transient per-batch gap latches after the batch evaluator captures them so a
+    /// single-slice drop does not permanently poison every subsequent clean slice.
+    /// </summary>
+    public void ClearBatchGapFlags()
+    {
+        _hasCategoryGap = false;
+        _hasRuntimeGap = false;
+        _gappedCategories = EventCategoryMask.None;
+        _sequences?.ClearBatchGap();
+        _graphs?.ClearBatchGap();
+        _activities?.ClearBatchGap();
+        _rates?.ClearBatchPartial();
+    }
 
     /// <summary>Signal IDs advance independently of operations. A signal can only satisfy a single event.</summary>
     public IReadOnlyList<OpenHit> ObserveSignal(OpenEvent item) =>
@@ -474,12 +495,8 @@ public sealed class OpenRuleSession
                         return null;
                     }
 
-                    if (_sequences is not null && (newFields || lateParent)
-                        && plan.Current.Any(static r => r.Sequence is not null || r.ActivityGraph is not null))
-                    {
-                        HasGap = true;
-                    }
-
+                    // Routine process.start enrichment (CommandLine / late ParentStartKey / exit time)
+                    // is normal ETW metadata completion, never a telemetry coverage gap.
                     if (newFields && start.GapNumber == _gapNumber)
                     {
                         StartRevision++;
@@ -675,8 +692,8 @@ public sealed class OpenRuleSession
 
         if (enrichment && rule.WithinSeconds > 0)
         {
-            // Late evidence cannot retroactively seed, refresh or count a temporal event.
-            HasGap = true;
+            // Late process metadata enrichment cannot retroactively seed or count a temporal rule,
+            // and must not trigger a false coverage gap.
             return false;
         }
 
@@ -804,14 +821,29 @@ public sealed class OpenRuleSession
         if (_windows.TryGetValue(key, out LinkedListNode<Window>? node))
         {
             _recent.Remove(node);
-            if (now < node.Value.LastTicks || node.Value.LastTicks < earliest)
+            if (now < node.Value.LastTicks)
             {
-                // A late record must never match a future prerequisite.
-                if (!hostAudit)
+                long skew = node.Value.LastTicks - now;
+                if (skew <= MaxBoundedClockSkewTicks)
                 {
-                    HasGap |= now < node.Value.LastTicks;
+                    // Bounded cross-stream skew (ETW Bulk 1s flush vs immediate Hook/Critical):
+                    // preserve the active temporal window and clamp to the high-water timestamp.
+                    now = node.Value.LastTicks;
                 }
+                else
+                {
+                    // Genuine rollback > 2s invalidates this window and marks a gap.
+                    if (!hostAudit)
+                    {
+                        HasGap = true;
+                    }
 
+                    _windows.Remove(key);
+                    node = null;
+                }
+            }
+            else if (node.Value.LastTicks < earliest)
+            {
                 _windows.Remove(key);
                 node = null;
             }

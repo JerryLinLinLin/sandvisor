@@ -71,6 +71,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
     private CancellationTokenSource? _pageQueryCts;
     private CancellationTokenSource? _searchDebounceCts;
+    private CancellationTokenSource? _drawerEvidenceCts;
+    private string? _loadedEvidenceDetailKey;
     private Task _activePageQueryTask = Task.CompletedTask;
 
     private readonly Dictionary<TelemetryPageTab, TablePaginationState> _paginationByTab = new()
@@ -123,27 +125,30 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             new InspectorColumnSpec(102, 84, 0));
 
         FileColumns = new InspectorTableColumnWidths(
-            new InspectorColumnSpec(54, 40, 0),
-            new InspectorColumnSpec(72, 58, 0),
-            new InspectorColumnSpec(98, 82, 0),
-            new InspectorColumnSpec(300, 150, 2.5),
-            new InspectorColumnSpec(160, 110, 1.2),
-            new InspectorColumnSpec(98, 78, 0));
+            new InspectorColumnSpec(48, 40, 0),
+            new InspectorColumnSpec(66, 56, 0),
+            new InspectorColumnSpec(78, 68, 0),
+            new InspectorColumnSpec(182, 120, 2.2),
+            new InspectorColumnSpec(114, 90, 1.0),
+            new InspectorColumnSpec(66, 58, 0),
+            new InspectorColumnSpec(84, 78, 0));
 
         RegistryColumns = new InspectorTableColumnWidths(
-            new InspectorColumnSpec(54, 40, 0),
-            new InspectorColumnSpec(74, 58, 0),
-            new InspectorColumnSpec(114, 88, 0),
-            new InspectorColumnSpec(330, 150, 2.4),
-            new InspectorColumnSpec(160, 110, 1.1));
+            new InspectorColumnSpec(48, 40, 0),
+            new InspectorColumnSpec(66, 56, 0),
+            new InspectorColumnSpec(92, 76, 0),
+            new InspectorColumnSpec(212, 126, 2.2),
+            new InspectorColumnSpec(116, 92, 1.0),
+            new InspectorColumnSpec(84, 78, 0));
 
         NetworkColumns = new InspectorTableColumnWidths(
-            new InspectorColumnSpec(54, 40, 0),
-            new InspectorColumnSpec(74, 58, 0),
-            new InspectorColumnSpec(102, 84, 0),
-            new InspectorColumnSpec(270, 140, 2.0),
-            new InspectorColumnSpec(160, 110, 1.1),
-            new InspectorColumnSpec(110, 86, 0));
+            new InspectorColumnSpec(48, 40, 0),
+            new InspectorColumnSpec(66, 56, 0),
+            new InspectorColumnSpec(80, 68, 0),
+            new InspectorColumnSpec(176, 118, 2.0),
+            new InspectorColumnSpec(114, 90, 1.0),
+            new InspectorColumnSpec(78, 66, 0),
+            new InspectorColumnSpec(84, 78, 0));
 
         ApiColumns = new InspectorTableColumnWidths(
             new InspectorColumnSpec(74, 58, 0),
@@ -205,6 +210,11 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 isActive: string.Equals(catKey, InspectorSignalTaxonomy.CategoryAll, StringComparison.Ordinal)));
         }
 
+        EventsSourceFilterOptions.Add(new UnifiedSourceFilterOption("all", () => Loc.Instance.InspectorSourceFilterAll));
+        EventsSourceFilterOptions.Add(new UnifiedSourceFilterOption("etw", () => Loc.Instance.InspectorSourceFilterEtwOnly));
+        EventsSourceFilterOptions.Add(new UnifiedSourceFilterOption("api", () => Loc.Instance.InspectorSourceFilterApiOnly));
+        SelectedEventsSourceFilter = EventsSourceFilterOptions[0];
+
         AnalysisVerdictLabel = Loc.Instance.InspectorVerdictUnknown;
         ActiveDecisionModelDisplayName = Loc.Instance.SettingsBuiltinOfflineModel;
 
@@ -251,6 +261,56 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     public ObservableCollection<InspectorSignalRow> PagedSignals { get; } = [];
 
     public ObservableCollection<InspectorApiCategoryChip> ApiCategoryChips { get; } = [];
+
+    public ObservableCollection<UnifiedSourceFilterOption> EventsSourceFilterOptions { get; } = [];
+
+    public ObservableCollection<InspectorDetailEvidenceItem> DrawerEvidenceItems { get; } = [];
+
+    [ObservableProperty]
+    public partial UnifiedSourceFilterOption? SelectedEventsSourceFilter { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasEventsProcessScope))]
+    [NotifyPropertyChangedFor(nameof(ShowEventsProcessScopeChip))]
+    [NotifyPropertyChangedFor(nameof(EventsProcessScopeChipText))]
+    public partial int? EventsScopedProcessId { get; set; }
+
+    [ObservableProperty]
+    public partial ulong? EventsScopedProcessStartKey { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(EventsProcessScopeChipText))]
+    public partial string? EventsScopedProcessName { get; set; }
+
+    public bool HasEventsProcessScope => EventsScopedProcessId is > 0;
+
+    public bool ShowEventsProcessScopeChip => HasEventsProcessScope && !IsTabProcessTree;
+
+    public string EventsProcessScopeChipText => !string.IsNullOrWhiteSpace(EventsScopedProcessName) && EventsScopedProcessId is > 0
+        ? string.Create(CultureInfo.InvariantCulture, $"{EventsScopedProcessName} ({EventsScopedProcessId.Value})")
+        : EventsScopedProcessId is > 0
+            ? string.Create(CultureInfo.InvariantCulture, $"PID {EventsScopedProcessId.Value}")
+            : string.Empty;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsDrawerOverviewTab))]
+    public partial bool IsDrawerRawRecordsTab { get; set; }
+
+    public bool IsDrawerOverviewTab => !IsDrawerRawRecordsTab;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowDrawerEvidenceEmpty))]
+    public partial bool IsLoadingDrawerEvidence { get; set; }
+
+    public bool HasDrawerEvidenceItems => DrawerEvidenceItems.Count > 0;
+
+    public bool ShowDrawerEvidenceEmpty => !IsLoadingDrawerEvidence && DrawerEvidenceItems.Count == 0;
+
+    public bool ShowDrawerTabs => SelectedDetail is { HasRawRecordsTab: true };
+
+    public string DrawerRawRecordsTabLabel => Loc.FormatApp(
+        "Inspector.DrawerTabRawRecordsFormat",
+        Math.Max(1, SelectedDetail?.LinkedRecordCount ?? 1));
 
     // Two-way ListBox.SelectedItem bindings for virtualized keyboard + mouse selection
     [ObservableProperty]
@@ -557,6 +617,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsTabReport))]
     [NotifyPropertyChangedFor(nameof(IsTabEvents))]
     [NotifyPropertyChangedFor(nameof(IsTabProcessTree))]
+    [NotifyPropertyChangedFor(nameof(ShowEventsProcessScopeChip))]
     [NotifyPropertyChangedFor(nameof(IsTabFiles))]
     [NotifyPropertyChangedFor(nameof(IsTabRegistry))]
     [NotifyPropertyChangedFor(nameof(IsTabNetwork))]
@@ -588,6 +649,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsEventsSubApi))]
     [NotifyPropertyChangedFor(nameof(IsEventsSubSignals))]
     [NotifyPropertyChangedFor(nameof(IsTabProcessTree))]
+    [NotifyPropertyChangedFor(nameof(ShowEventsProcessScopeChip))]
     [NotifyPropertyChangedFor(nameof(IsTabFiles))]
     [NotifyPropertyChangedFor(nameof(IsTabRegistry))]
     [NotifyPropertyChangedFor(nameof(IsTabNetwork))]
@@ -836,12 +898,14 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsFileSortPath))]
     [NotifyPropertyChangedFor(nameof(IsFileSortProcess))]
     [NotifyPropertyChangedFor(nameof(IsFileSortSize))]
+    [NotifyPropertyChangedFor(nameof(IsFileSortSource))]
     [NotifyPropertyChangedFor(nameof(FileHeaderSeq))]
     [NotifyPropertyChangedFor(nameof(FileHeaderTime))]
     [NotifyPropertyChangedFor(nameof(FileHeaderAction))]
     [NotifyPropertyChangedFor(nameof(FileHeaderPath))]
     [NotifyPropertyChangedFor(nameof(FileHeaderProcess))]
     [NotifyPropertyChangedFor(nameof(FileHeaderSize))]
+    [NotifyPropertyChangedFor(nameof(FileHeaderSource))]
     public partial FileSortColumn FileSortColumn { get; set; }
 
     [ObservableProperty]
@@ -851,6 +915,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(FileHeaderPath))]
     [NotifyPropertyChangedFor(nameof(FileHeaderProcess))]
     [NotifyPropertyChangedFor(nameof(FileHeaderSize))]
+    [NotifyPropertyChangedFor(nameof(FileHeaderSource))]
     public partial bool FileSortDescending { get; set; }
 
     public bool IsFileSortSeq => FileSortColumn == FileSortColumn.Sequence;
@@ -865,6 +930,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
     public bool IsFileSortSize => FileSortColumn == FileSortColumn.Size;
 
+    public bool IsFileSortSource => FileSortColumn == FileSortColumn.Source;
+
     public string FileHeaderSeq => FormatSortHeader(Loc.Instance.InspectorColSeq, IsFileSortSeq, FileSortDescending);
 
     public string FileHeaderTime => FormatSortHeader(Loc.Instance.InspectorColTime, IsFileSortTime, FileSortDescending);
@@ -876,6 +943,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     public string FileHeaderProcess => FormatSortHeader(Loc.Instance.InspectorColSourceProcess, IsFileSortProcess, FileSortDescending);
 
     public string FileHeaderSize => FormatSortHeader(Loc.Instance.InspectorColSize, IsFileSortSize, FileSortDescending);
+
+    public string FileHeaderSource => FormatSortHeader(Loc.Instance.InspectorColSource, IsFileSortSource, FileSortDescending);
 
     public bool HasPagedFiles => PagedFiles.Count > 0;
 
@@ -890,11 +959,13 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsRegSortAction))]
     [NotifyPropertyChangedFor(nameof(IsRegSortKey))]
     [NotifyPropertyChangedFor(nameof(IsRegSortProcess))]
+    [NotifyPropertyChangedFor(nameof(IsRegSortSource))]
     [NotifyPropertyChangedFor(nameof(RegHeaderSeq))]
     [NotifyPropertyChangedFor(nameof(RegHeaderTime))]
     [NotifyPropertyChangedFor(nameof(RegHeaderAction))]
     [NotifyPropertyChangedFor(nameof(RegHeaderKey))]
     [NotifyPropertyChangedFor(nameof(RegHeaderProcess))]
+    [NotifyPropertyChangedFor(nameof(RegHeaderSource))]
     public partial RegistrySortColumn RegistrySortColumn { get; set; }
 
     [ObservableProperty]
@@ -903,6 +974,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(RegHeaderAction))]
     [NotifyPropertyChangedFor(nameof(RegHeaderKey))]
     [NotifyPropertyChangedFor(nameof(RegHeaderProcess))]
+    [NotifyPropertyChangedFor(nameof(RegHeaderSource))]
     public partial bool RegistrySortDescending { get; set; }
 
     public bool IsRegSortSeq => RegistrySortColumn == RegistrySortColumn.Sequence;
@@ -915,6 +987,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
     public bool IsRegSortProcess => RegistrySortColumn == RegistrySortColumn.Process;
 
+    public bool IsRegSortSource => RegistrySortColumn == RegistrySortColumn.Source;
+
     public string RegHeaderSeq => FormatSortHeader(Loc.Instance.InspectorColSeq, IsRegSortSeq, RegistrySortDescending);
 
     public string RegHeaderTime => FormatSortHeader(Loc.Instance.InspectorColTime, IsRegSortTime, RegistrySortDescending);
@@ -924,6 +998,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     public string RegHeaderKey => FormatSortHeader(Loc.Instance.InspectorColRegistryKey, IsRegSortKey, RegistrySortDescending);
 
     public string RegHeaderProcess => FormatSortHeader(Loc.Instance.InspectorColSourceProcess, IsRegSortProcess, RegistrySortDescending);
+
+    public string RegHeaderSource => FormatSortHeader(Loc.Instance.InspectorColSource, IsRegSortSource, RegistrySortDescending);
 
     public bool HasPagedRegistry => PagedRegistry.Count > 0;
 
@@ -939,12 +1015,14 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsNetSortDestination))]
     [NotifyPropertyChangedFor(nameof(IsNetSortProcess))]
     [NotifyPropertyChangedFor(nameof(IsNetSortStatus))]
+    [NotifyPropertyChangedFor(nameof(IsNetSortSource))]
     [NotifyPropertyChangedFor(nameof(NetHeaderSeq))]
     [NotifyPropertyChangedFor(nameof(NetHeaderTime))]
     [NotifyPropertyChangedFor(nameof(NetHeaderProtocol))]
     [NotifyPropertyChangedFor(nameof(NetHeaderDestination))]
     [NotifyPropertyChangedFor(nameof(NetHeaderProcess))]
     [NotifyPropertyChangedFor(nameof(NetHeaderStatus))]
+    [NotifyPropertyChangedFor(nameof(NetHeaderSource))]
     public partial NetworkSortColumn NetworkSortColumn { get; set; }
 
     [ObservableProperty]
@@ -954,6 +1032,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(NetHeaderDestination))]
     [NotifyPropertyChangedFor(nameof(NetHeaderProcess))]
     [NotifyPropertyChangedFor(nameof(NetHeaderStatus))]
+    [NotifyPropertyChangedFor(nameof(NetHeaderSource))]
     public partial bool NetworkSortDescending { get; set; }
 
     public bool IsNetSortSeq => NetworkSortColumn == NetworkSortColumn.Sequence;
@@ -968,6 +1047,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
     public bool IsNetSortStatus => NetworkSortColumn == NetworkSortColumn.Status;
 
+    public bool IsNetSortSource => NetworkSortColumn == NetworkSortColumn.Source;
+
     public string NetHeaderSeq => FormatSortHeader(Loc.Instance.InspectorColSeq, IsNetSortSeq, NetworkSortDescending);
 
     public string NetHeaderTime => FormatSortHeader(Loc.Instance.InspectorColTime, IsNetSortTime, NetworkSortDescending);
@@ -979,6 +1060,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     public string NetHeaderProcess => FormatSortHeader(Loc.Instance.InspectorColSourceProcess, IsNetSortProcess, NetworkSortDescending);
 
     public string NetHeaderStatus => FormatSortHeader(Loc.Instance.InspectorColStatus, IsNetSortStatus, NetworkSortDescending);
+
+    public string NetHeaderSource => FormatSortHeader(Loc.Instance.InspectorColSource, IsNetSortSource, NetworkSortDescending);
 
     public bool HasPagedNetwork => PagedNetwork.Count > 0;
 
@@ -1159,7 +1242,180 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(CanJumpToNonProcessDetailTable))]
     [NotifyPropertyChangedFor(nameof(CanDumpSelectedProcess))]
     [NotifyPropertyChangedFor(nameof(CanExtractSelectedArtifact))]
+    [NotifyPropertyChangedFor(nameof(ShowDrawerTabs))]
+    [NotifyPropertyChangedFor(nameof(DrawerRawRecordsTabLabel))]
     public partial InspectorDetailViewModel? SelectedDetail { get; set; }
+
+    partial void OnSelectedDetailChanged(InspectorDetailViewModel? value)
+    {
+        CancelPendingDrawerEvidenceQuery();
+        _loadedEvidenceDetailKey = null;
+        IsDrawerRawRecordsTab = false;
+        IsLoadingDrawerEvidence = false;
+        DrawerEvidenceItems.Clear();
+        OnPropertyChanged(nameof(HasDrawerEvidenceItems));
+        OnPropertyChanged(nameof(ShowDrawerEvidenceEmpty));
+    }
+
+    partial void OnSelectedEventsSourceFilterChanged(UnifiedSourceFilterOption? value)
+    {
+        if (_suppressTableQuery || value is null)
+        {
+            return;
+        }
+
+        if (ActiveTableTab is TelemetryPageTab tab
+            && tab is TelemetryPageTab.Files or TelemetryPageTab.Registry or TelemetryPageTab.Network)
+        {
+            ResetPageForTab(tab);
+            _activePageQueryTask = LoadTabPageAsync(tab);
+        }
+    }
+
+    [RelayCommand]
+    private void ClearEventsProcessScope()
+    {
+        if (!HasEventsProcessScope)
+        {
+            return;
+        }
+
+        EventsScopedProcessId = null;
+        EventsScopedProcessStartKey = null;
+        EventsScopedProcessName = null;
+
+        if (ActiveTableTab is TelemetryPageTab tab
+            && tab is TelemetryPageTab.Files or TelemetryPageTab.Registry or TelemetryPageTab.Network or TelemetryPageTab.Api or TelemetryPageTab.SecuritySignals)
+        {
+            ResetPageForTab(tab);
+            _activePageQueryTask = LoadTabPageAsync(tab);
+        }
+    }
+
+    [RelayCommand]
+    private void SelectDrawerOverviewTab()
+    {
+        IsDrawerRawRecordsTab = false;
+    }
+
+    [RelayCommand]
+    private async Task SelectDrawerRawRecordsTabAsync()
+    {
+        InspectorDetailViewModel? detail = SelectedDetail;
+        if (detail is null || !detail.HasRawRecordsTab)
+        {
+            return;
+        }
+
+        IsDrawerRawRecordsTab = true;
+        if (string.Equals(_loadedEvidenceDetailKey, detail.ItemKey, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        await LoadDrawerEvidenceForDetailAsync(detail);
+    }
+
+    private async Task LoadDrawerEvidenceForDetailAsync(InspectorDetailViewModel detail)
+    {
+        string? sandboxId = SelectedSandbox?.SandboxId;
+        if (_disposed || string.IsNullOrWhiteSpace(sandboxId) || detail.UnifiedSeq is not long uSeq)
+        {
+            return;
+        }
+
+        var cts = new CancellationTokenSource();
+        ReplaceDrawerEvidenceCts(cts);
+        CancellationToken ct = cts.Token;
+
+        IsLoadingDrawerEvidence = true;
+        DrawerEvidenceItems.Clear();
+        OnPropertyChanged(nameof(HasDrawerEvidenceItems));
+        OnPropertyChanged(nameof(ShowDrawerEvidenceEmpty));
+
+        try
+        {
+            IpcResponse response = await _backend.GetUnifiedBehaviorEvidenceAsync(
+                new UnifiedBehaviorEvidenceRequest(
+                    SandboxId: sandboxId,
+                    UnifiedSeq: uSeq,
+                    FallbackTable: detail.FallbackEvidenceTable,
+                    FallbackSeq: detail.FallbackEvidenceSeq),
+                ct);
+
+            if (_disposed
+                || ct.IsCancellationRequested
+                || !ReferenceEquals(SelectedDetail, detail))
+            {
+                return;
+            }
+
+            RunOnUiThread(() =>
+            {
+                if (_disposed || ct.IsCancellationRequested || !ReferenceEquals(SelectedDetail, detail))
+                {
+                    return;
+                }
+
+                DrawerEvidenceItems.Clear();
+                if (response.Success)
+                {
+                    if (response.UnifiedBehaviorEvidence?.Records is { Count: > 0 } records)
+                    {
+                        for (int i = 0; i < records.Count; i++)
+                        {
+                            UnifiedBehaviorEvidenceRef rec = records[i];
+                            DrawerEvidenceItems.Add(new InspectorDetailEvidenceItem(
+                                SourceKind: rec.SourceKind,
+                                SourceTable: rec.SourceTable,
+                                SourceSeq: rec.SourceSeq,
+                                TimestampUtc: rec.TimestampUtc,
+                                Summary: rec.Summary,
+                                Detail: rec.Detail));
+                        }
+                    }
+
+                    _loadedEvidenceDetailKey = detail.ItemKey;
+                }
+
+                OnPropertyChanged(nameof(HasDrawerEvidenceItems));
+                OnPropertyChanged(nameof(ShowDrawerEvidenceEmpty));
+            });
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Warning("Inspector", $"GetUnifiedBehaviorEvidence failed for '{sandboxId}' seq={uSeq}.", ex);
+        }
+        finally
+        {
+            if (ReferenceEquals(_drawerEvidenceCts, cts) && ReferenceEquals(SelectedDetail, detail))
+            {
+                IsLoadingDrawerEvidence = false;
+            }
+        }
+    }
+
+    private void CancelPendingDrawerEvidenceQuery() => ReplaceDrawerEvidenceCts(null);
+
+    private void ReplaceDrawerEvidenceCts(CancellationTokenSource? next)
+    {
+        CancellationTokenSource? prev = Interlocked.Exchange(ref _drawerEvidenceCts, next);
+        if (prev is not null)
+        {
+            try
+            {
+                prev.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            prev.Dispose();
+        }
+    }
 
     public bool HasDetailDrawer => SelectedDetail is not null;
 
@@ -1667,6 +1923,13 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             ApiCategoryChips[i].RefreshLocalizedText();
         }
 
+        for (int i = 0; i < EventsSourceFilterOptions.Count; i++)
+        {
+            EventsSourceFilterOptions[i].RefreshLocalizedText();
+        }
+
+        OnPropertyChanged(nameof(DrawerRawRecordsTabLabel));
+
         for (int i = 0; i < Sandboxes.Count; i++)
         {
             Sandboxes[i].RefreshLocalizedText();
@@ -1727,6 +1990,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         _disposed = true;
         CancelPendingPageQuery();
         CancelPendingSearchDebounce();
+        CancelPendingDrawerEvidenceQuery();
         CancelPendingAnalysisQuery();
         CancelPendingTimelineQuery();
         CancelPendingTimelineDebounce();
@@ -1771,6 +2035,21 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             IsProcessSignalsOnly = false;
             IsApiFlaggedOnly = false;
             SetActiveApiCategorySilent(InspectorSignalTaxonomy.CategoryAll);
+            EventsScopedProcessId = null;
+            EventsScopedProcessStartKey = null;
+            EventsScopedProcessName = null;
+            if (EventsSourceFilterOptions.Count > 0)
+            {
+                _suppressTableQuery = true;
+                try
+                {
+                    SelectedEventsSourceFilter = EventsSourceFilterOptions[0];
+                }
+                finally
+                {
+                    _suppressTableQuery = false;
+                }
+            }
             GraphZoomScale = 1.0;
             GraphLayoutResetVersion++;
             ResetProcessTreeCollapseState();
@@ -1831,7 +2110,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 break;
 
             case InspectorTab.Timeline:
-                _ = LoadTimelineAsync();
+                _ = LoadTimelineAsync(seekTimestampUtc: _activeTimelineSeekUtc);
                 break;
 
             case InspectorTab.Report:
@@ -2179,6 +2458,9 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         try
         {
             ClearTabFilterStateSilent(TelemetryPageTab.Api);
+            EventsScopedProcessId = null;
+            EventsScopedProcessStartKey = null;
+            EventsScopedProcessName = null;
             ApiSearchText = string.Empty;
             SetActiveApiCategorySilent(InspectorSignalTaxonomy.CategorySystem);
             IsApiFlaggedOnly = true;
@@ -2200,7 +2482,13 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             return;
         }
 
-        NavigateToApiTabForProcess(pid, searchText: null);
+        NavigateToEventsWithProcessScope(
+            TelemetryPageTab.Api,
+            pid,
+            SelectedDetail.TargetProcessStartKey,
+            SelectedDetail.TargetProcessName,
+            apiCategoryKey: InspectorSignalTaxonomy.CategoryAll,
+            searchText: null);
     }
 
     [RelayCommand]
@@ -2214,8 +2502,21 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         int pid = item.Signal.ProcessId > 0
             ? item.Signal.ProcessId
             : (SelectedDetail?.TargetProcessId ?? 0);
-        string? searchHint = InspectorSignalTaxonomy.ResolvePreferredApiSearchForSignal(item.Signal);
-        NavigateToApiTabForProcess(pid, searchHint);
+        ulong psk = item.Signal.ProcessStartKey != 0
+            ? item.Signal.ProcessStartKey
+            : (SelectedDetail?.TargetProcessStartKey ?? 0);
+        string? procName = !string.IsNullOrWhiteSpace(item.Signal.ProcessName)
+            ? item.Signal.ProcessName
+            : SelectedDetail?.TargetProcessName;
+
+        InspectorSignalTaxonomy.SignalJumpTarget target = InspectorSignalTaxonomy.ResolvePreferredTargetForSignal(item.Signal);
+        NavigateToEventsWithProcessScope(
+            target.TargetTab,
+            pid,
+            psk,
+            procName,
+            apiCategoryKey: target.ApiCategoryKey,
+            searchText: target.SearchHint);
     }
 
     [RelayCommand]
@@ -2226,7 +2527,13 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             return;
         }
 
-        NavigateToApiTabForProcess(pid, searchText: null);
+        NavigateToEventsWithProcessScope(
+            TelemetryPageTab.Api,
+            pid,
+            SelectedDetail.TargetProcessStartKey,
+            SelectedDetail.TargetProcessName,
+            apiCategoryKey: InspectorSignalTaxonomy.CategoryAll,
+            searchText: null);
     }
 
     [RelayCommand]
@@ -2340,28 +2647,62 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         }
     }
 
-    private void NavigateToApiTabForProcess(int pid, string? searchText)
+    private void NavigateToEventsWithProcessScope(
+        TelemetryPageTab targetTab,
+        int pid,
+        ulong processStartKey,
+        string? processName,
+        string? apiCategoryKey,
+        string? searchText)
     {
         CancelPendingSearchDebounce();
         _suppressTableQuery = true;
         try
         {
-            SetActiveApiCategorySilent(InspectorSignalTaxonomy.CategoryAll);
-            IsApiFlaggedOnly = false;
-            ApiSearchText = searchText ?? string.Empty;
-            ResetPageForTab(TelemetryPageTab.Api);
-
             if (pid > 0)
             {
-                SetTabFilterGroupSilent(
-                    TelemetryPageTab.Api,
-                    new TelemetryFilterGroup(
-                        TelemetryFilterLogic.And,
-                        [new TelemetryFilterCondition("Pid", TelemetryFilterOperator.Equals, pid.ToString(CultureInfo.InvariantCulture))]));
+                EventsScopedProcessId = pid;
+                EventsScopedProcessStartKey = processStartKey != 0 ? processStartKey : null;
+                EventsScopedProcessName = processName;
             }
             else
             {
-                ClearTabFilterStateSilent(TelemetryPageTab.Api);
+                EventsScopedProcessId = null;
+                EventsScopedProcessStartKey = null;
+                EventsScopedProcessName = null;
+            }
+
+            if (EventsSourceFilterOptions.Count > 0)
+            {
+                SelectedEventsSourceFilter = EventsSourceFilterOptions[0];
+            }
+
+            ClearTabFilterStateSilent(targetTab);
+            ResetPageForTab(targetTab);
+
+            switch (targetTab)
+            {
+                case TelemetryPageTab.Files:
+                    FileSearchText = searchText ?? string.Empty;
+                    break;
+
+                case TelemetryPageTab.Registry:
+                    RegistrySearchText = searchText ?? string.Empty;
+                    break;
+
+                case TelemetryPageTab.Network:
+                    NetworkSearchText = searchText ?? string.Empty;
+                    break;
+
+                case TelemetryPageTab.Api:
+                    SetActiveApiCategorySilent(apiCategoryKey ?? InspectorSignalTaxonomy.CategoryAll);
+                    IsApiFlaggedOnly = false;
+                    ApiSearchText = searchText ?? string.Empty;
+                    break;
+
+                case TelemetryPageTab.SecuritySignals:
+                    SignalSearchText = searchText ?? string.Empty;
+                    break;
             }
         }
         finally
@@ -2369,7 +2710,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             _suppressTableQuery = false;
         }
 
-        NavigateToTableTab(TelemetryPageTab.Api, triggerQuery: true);
+        NavigateToTableTab(targetTab, triggerQuery: true);
     }
 
     private void SetActiveApiCategorySilent(string categoryKey)
@@ -2476,6 +2817,14 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         try
         {
             ClearTabFilterStateSilent(targetTab.Value);
+            EventsScopedProcessId = null;
+            EventsScopedProcessStartKey = null;
+            EventsScopedProcessName = null;
+            if (EventsSourceFilterOptions.Count > 0)
+            {
+                SelectedEventsSourceFilter = EventsSourceFilterOptions[0];
+            }
+
             ResetPageForTab(targetTab.Value);
             switch (targetTab.Value)
             {
@@ -2891,8 +3240,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             return;
         }
 
-        _highlightedRowKey = $"file:{row.Sequence}";
-        OpenFileDetail(row.Record, setGraphSelection: false);
+        _highlightedRowKey = row.ItemKey;
+        OpenFileDetail(row.Record, setGraphSelection: false, row.UnifiedRecord);
     }
 
     [RelayCommand]
@@ -2903,8 +3252,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             return;
         }
 
-        _highlightedRowKey = $"reg:{row.Sequence}";
-        OpenRegistryDetail(row.Record, setGraphSelection: false);
+        _highlightedRowKey = row.ItemKey;
+        OpenRegistryDetail(row.Record, setGraphSelection: false, row.UnifiedRecord);
     }
 
     [RelayCommand]
@@ -2915,8 +3264,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             return;
         }
 
-        _highlightedRowKey = $"net:{row.Sequence}";
-        OpenNetworkDetail(row.Record, setGraphSelection: false);
+        _highlightedRowKey = row.ItemKey;
+        OpenNetworkDetail(row.Record, setGraphSelection: false, row.UnifiedRecord);
     }
 
     [RelayCommand]
@@ -2927,8 +3276,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             return;
         }
 
-        _highlightedRowKey = $"api:{row.Sequence}";
-        OpenApiDetail(row.Record);
+        _highlightedRowKey = row.ItemKey;
+        OpenApiDetail(row.Record, row.UnifiedRecord);
     }
 
     [RelayCommand]
@@ -3427,7 +3776,10 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 break;
 
             case InspectorTab.Timeline:
-                await LoadTimelineAsync(forceRefresh: forcePageRefresh, externalToken: cancellationToken);
+                await LoadTimelineAsync(
+                    forceRefresh: forcePageRefresh,
+                    seekTimestampUtc: _activeTimelineSeekUtc,
+                    externalToken: cancellationToken);
                 break;
 
             case InspectorTab.Report:
@@ -3681,6 +4033,20 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             : new CancellationTokenSource();
         ReplacePendingPageQueryCts(linkedCts);
         CancellationToken ct = linkedCts.Token;
+
+        if (TryMapUnifiedDomain(tab, out UnifiedBehaviorDomain unifiedDomain))
+        {
+            await QueryUnifiedBehaviorPageCoreAsync(
+                sandboxId,
+                tab,
+                unifiedDomain,
+                pageOverride,
+                locateItemKey,
+                cursorSequence,
+                cursorDirection,
+                ct);
+            return;
+        }
 
         TelemetryPageQueryRequest query = BuildPageQueryRequest(
             sandboxId,
@@ -4019,7 +4385,9 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 IncludeIcons: false,
                 FilterGroup: filterGroup,
                 CursorSequence: cursorSequence,
-                CursorDirection: cursorDirection),
+                CursorDirection: cursorDirection,
+                ProcessId: EventsScopedProcessId ?? 0,
+                ProcessStartKey: EventsScopedProcessStartKey ?? 0UL),
 
             _ => new TelemetryPageQueryRequest(
                 SandboxId: sandboxId,
@@ -4034,7 +4402,9 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 IncludeIcons: false,
                 FilterGroup: filterGroup,
                 CursorSequence: cursorSequence,
-                CursorDirection: cursorDirection),
+                CursorDirection: cursorDirection,
+                ProcessId: EventsScopedProcessId ?? 0,
+                ProcessStartKey: EventsScopedProcessStartKey ?? 0UL),
         };
     }
 
@@ -4302,6 +4672,327 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
         NotifyPaginationChanged();
         return locatedRowIndex;
+    }
+
+    private static bool TryMapUnifiedDomain(TelemetryPageTab tab, out UnifiedBehaviorDomain domain)
+    {
+        switch (tab)
+        {
+            case TelemetryPageTab.Files:
+                domain = UnifiedBehaviorDomain.Files;
+                return true;
+
+            case TelemetryPageTab.Registry:
+                domain = UnifiedBehaviorDomain.Registry;
+                return true;
+
+            case TelemetryPageTab.Network:
+                domain = UnifiedBehaviorDomain.Network;
+                return true;
+
+            case TelemetryPageTab.Api:
+                domain = UnifiedBehaviorDomain.Api;
+                return true;
+
+            default:
+                domain = default;
+                return false;
+        }
+    }
+
+    private async Task QueryUnifiedBehaviorPageCoreAsync(
+        string sandboxId,
+        TelemetryPageTab tab,
+        UnifiedBehaviorDomain domain,
+        int? pageOverride,
+        string? locateItemKey,
+        long? cursorSequence,
+        string? cursorDirection,
+        CancellationToken ct)
+    {
+        int requestedPage = Math.Max(
+            1,
+            pageOverride ?? (_paginationByTab.TryGetValue(tab, out TablePaginationState? pagination) ? pagination.Page : 1));
+
+        string searchText = tab switch
+        {
+            TelemetryPageTab.Files => FileSearchText.Trim(),
+            TelemetryPageTab.Registry => RegistrySearchText.Trim(),
+            TelemetryPageTab.Network => NetworkSearchText.Trim(),
+            _ => ApiSearchText.Trim(),
+        };
+
+        string sortColumn = tab switch
+        {
+            TelemetryPageTab.Files => FileSortColumn.ToString(),
+            TelemetryPageTab.Registry => RegistrySortColumn.ToString(),
+            TelemetryPageTab.Network => NetworkSortColumn.ToString(),
+            _ => ApiSortColumn.ToString(),
+        };
+
+        bool sortDesc = tab switch
+        {
+            TelemetryPageTab.Files => FileSortDescending,
+            TelemetryPageTab.Registry => RegistrySortDescending,
+            TelemetryPageTab.Network => NetworkSortDescending,
+            _ => ApiSortDescending,
+        };
+
+        string? sourceFilter = tab is TelemetryPageTab.Files or TelemetryPageTab.Registry or TelemetryPageTab.Network
+            ? (SelectedEventsSourceFilter?.Key ?? "all")
+            : "all";
+
+        string? subcategoryFilter = tab == TelemetryPageTab.Api
+            && !string.IsNullOrWhiteSpace(ActiveApiCategoryKey)
+            && !string.Equals(ActiveApiCategoryKey, InspectorSignalTaxonomy.CategoryAll, StringComparison.OrdinalIgnoreCase)
+                ? ActiveApiCategoryKey.ToLowerInvariant()
+                : null;
+
+        var request = new UnifiedBehaviorPageRequest(
+            SandboxId: sandboxId,
+            Domain: domain,
+            Page: requestedPage,
+            PageSize: PageSize,
+            SearchText: searchText.Length > 0 ? searchText : null,
+            SourceFilter: sourceFilter,
+            SubcategoryFilter: subcategoryFilter,
+            ProcessId: EventsScopedProcessId,
+            ProcessStartKey: EventsScopedProcessStartKey,
+            FlaggedOnly: tab == TelemetryPageTab.Api && IsApiFlaggedOnly,
+            SortColumn: sortColumn,
+            SortDescending: sortDesc,
+            LocateItemKey: locateItemKey,
+            CursorSequence: cursorSequence,
+            CursorDirection: cursorDirection,
+            FilterGroup: GetTabFilterGroup(tab));
+
+        IpcResponse response;
+        try
+        {
+            response = await _backend.QueryUnifiedBehaviorPageAsync(request, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        if (_disposed
+            || ct.IsCancellationRequested
+            || !string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase)
+            || ActiveTableTab != tab)
+        {
+            return;
+        }
+
+        if (!response.Success || response.UnifiedBehaviorPage is not UnifiedBehaviorPageResponse page)
+        {
+            if (!response.Success)
+            {
+                AppDiagnostics.Debug("Inspector", $"QueryUnifiedBehaviorPage failed for '{sandboxId}' domain={domain}: {response.ErrorMessage}");
+            }
+
+            return;
+        }
+
+        _loadedPageSandboxId = sandboxId;
+        _loadedPageTab = tab;
+        _loadedPageSequence = page.LastSequence;
+        if (_summary is not null)
+        {
+            _loadedSummaryTabCount = GetSummaryCountForTab(_summary, tab);
+        }
+
+        RunOnUiThread(() =>
+        {
+            if (_disposed
+                || !string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase)
+                || ActiveTableTab != tab)
+            {
+                return;
+            }
+
+            PendingLiveTailNewCount = 0;
+            MergeProcessImagePaths(page.ProcessImagePathsByPid, processes: null);
+            int? scrollIndex = ApplyUnifiedPageResponseOnUiThread(tab, page);
+            List<string>? missingIconPaths = tab == TelemetryPageTab.Api
+                ? CollectMissingIconPathsForUnifiedApiPage(page)
+                : null;
+
+            if (!string.IsNullOrWhiteSpace(locateItemKey) && scrollIndex is int rowIdx)
+            {
+                ScrollToTableRowRequested?.Invoke(tab, rowIdx);
+            }
+
+            if (missingIconPaths is { Count: > 0 })
+            {
+                _ = FetchMissingProcessIconsAsync(sandboxId, missingIconPaths, ct);
+            }
+        });
+    }
+
+    private int? ApplyUnifiedPageResponseOnUiThread(
+        TelemetryPageTab tab,
+        UnifiedBehaviorPageResponse page)
+    {
+        string? activeSelectionKey = SelectedDetail?.ItemKey ?? _highlightedRowKey;
+        int safeTotalPages = Math.Max(1, page.TotalPages);
+        int safePage = Math.Clamp(page.Page, 1, safeTotalPages);
+        int? locatedRowIndex = page.LocatedRowIndexOnPage;
+        TablePaginationState? pagination = _paginationByTab.GetValueOrDefault(tab);
+        if (pagination is not null)
+        {
+            pagination.TotalCount = page.TotalCount;
+            pagination.TotalPages = safeTotalPages;
+            pagination.Page = safePage;
+            pagination.EffectivePageSize = page.PageSize > 0 ? page.PageSize : PageSize;
+            pagination.FirstSequence = null;
+            pagination.LastSequence = null;
+        }
+
+        IReadOnlyList<UnifiedBehaviorEventDto> items = page.Items ?? [];
+        if (items.Count > 0 && pagination is not null)
+        {
+            pagination.FirstSequence = items[0].UnifiedSeq;
+            pagination.LastSequence = items[^1].UnifiedSeq;
+        }
+
+        _syncingListSelection = true;
+        try
+        {
+            switch (tab)
+            {
+                case TelemetryPageTab.Files:
+                {
+                    PagedFiles.Clear();
+                    InspectorFileRow? selected = null;
+                    for (int i = 0; i < items.Count; i++)
+                    {
+                        var row = new InspectorFileRow(items[i]);
+                        row.IsSelected = string.Equals(row.ItemKey, activeSelectionKey, StringComparison.Ordinal)
+                            || string.Equals($"file:{row.Sequence}", activeSelectionKey, StringComparison.Ordinal);
+                        if (row.IsSelected)
+                        {
+                            selected = row;
+                        }
+
+                        PagedFiles.Add(row);
+                    }
+
+                    SelectedFileRow = selected;
+                    OnPropertyChanged(nameof(HasPagedFiles));
+                    OnPropertyChanged(nameof(HasNoPagedFiles));
+                    break;
+                }
+
+                case TelemetryPageTab.Registry:
+                {
+                    PagedRegistry.Clear();
+                    InspectorRegistryRow? selected = null;
+                    for (int i = 0; i < items.Count; i++)
+                    {
+                        var row = new InspectorRegistryRow(items[i]);
+                        row.IsSelected = string.Equals(row.ItemKey, activeSelectionKey, StringComparison.Ordinal)
+                            || string.Equals($"reg:{row.Sequence}", activeSelectionKey, StringComparison.Ordinal);
+                        if (row.IsSelected)
+                        {
+                            selected = row;
+                        }
+
+                        PagedRegistry.Add(row);
+                    }
+
+                    SelectedRegistryRow = selected;
+                    OnPropertyChanged(nameof(HasPagedRegistry));
+                    OnPropertyChanged(nameof(HasNoPagedRegistry));
+                    break;
+                }
+
+                case TelemetryPageTab.Network:
+                {
+                    PagedNetwork.Clear();
+                    InspectorNetworkRow? selected = null;
+                    for (int i = 0; i < items.Count; i++)
+                    {
+                        var row = new InspectorNetworkRow(items[i]);
+                        row.IsSelected = string.Equals(row.ItemKey, activeSelectionKey, StringComparison.Ordinal)
+                            || string.Equals($"net:{row.Sequence}", activeSelectionKey, StringComparison.Ordinal);
+                        if (row.IsSelected)
+                        {
+                            selected = row;
+                        }
+
+                        PagedNetwork.Add(row);
+                    }
+
+                    SelectedNetworkRow = selected;
+                    OnPropertyChanged(nameof(HasPagedNetwork));
+                    OnPropertyChanged(nameof(HasNoPagedNetwork));
+                    break;
+                }
+
+                case TelemetryPageTab.Api:
+                {
+                    PagedApiEvents.Clear();
+                    InspectorApiRow? selected = null;
+                    for (int i = 0; i < items.Count; i++)
+                    {
+                        UnifiedBehaviorEventDto ev = items[i];
+                        Bitmap? icon = _iconCache.TryGet(ResolveProcessImagePath(ev.ProcessId));
+                        var row = new InspectorApiRow(ev, icon);
+                        row.IsSelected = string.Equals(row.ItemKey, activeSelectionKey, StringComparison.Ordinal)
+                            || string.Equals($"api:{row.Sequence}", activeSelectionKey, StringComparison.Ordinal);
+                        if (row.IsSelected)
+                        {
+                            selected = row;
+                        }
+
+                        PagedApiEvents.Add(row);
+                    }
+
+                    SelectedApiRow = selected;
+                    OnPropertyChanged(nameof(HasPagedApiEvents));
+                    OnPropertyChanged(nameof(HasNoPagedApiEvents));
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            _syncingListSelection = false;
+        }
+
+        NotifyPaginationChanged();
+        return locatedRowIndex;
+    }
+
+    private List<string>? CollectMissingIconPathsForUnifiedApiPage(UnifiedBehaviorPageResponse page)
+    {
+        if (page.Items is not { Count: > 0 } items)
+        {
+            return null;
+        }
+
+        HashSet<string>? needed = null;
+        for (int i = 0; i < items.Count; i++)
+        {
+            string? path = ResolveProcessImagePath(items[i].ProcessId);
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                continue;
+            }
+
+            string trimmed = path.Trim();
+            if (_iconCache.TryGet(trimmed) is null && !_missingIconPaths.Contains(trimmed))
+            {
+                needed ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (needed.Count < 64)
+                {
+                    needed.Add(trimmed);
+                }
+            }
+        }
+
+        return needed is { Count: > 0 } ? [.. needed] : null;
     }
 
     private void ResetPageForTab(TelemetryPageTab tab)
@@ -4687,17 +5378,20 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(FileHeaderPath));
         OnPropertyChanged(nameof(FileHeaderProcess));
         OnPropertyChanged(nameof(FileHeaderSize));
+        OnPropertyChanged(nameof(FileHeaderSource));
         OnPropertyChanged(nameof(RegHeaderSeq));
         OnPropertyChanged(nameof(RegHeaderTime));
         OnPropertyChanged(nameof(RegHeaderAction));
         OnPropertyChanged(nameof(RegHeaderKey));
         OnPropertyChanged(nameof(RegHeaderProcess));
+        OnPropertyChanged(nameof(RegHeaderSource));
         OnPropertyChanged(nameof(NetHeaderSeq));
         OnPropertyChanged(nameof(NetHeaderTime));
         OnPropertyChanged(nameof(NetHeaderProtocol));
         OnPropertyChanged(nameof(NetHeaderDestination));
         OnPropertyChanged(nameof(NetHeaderProcess));
         OnPropertyChanged(nameof(NetHeaderStatus));
+        OnPropertyChanged(nameof(NetHeaderSource));
         OnPropertyChanged(nameof(ApiHeaderTime));
         OnPropertyChanged(nameof(ApiHeaderProcess));
         OnPropertyChanged(nameof(ApiHeaderCategory));

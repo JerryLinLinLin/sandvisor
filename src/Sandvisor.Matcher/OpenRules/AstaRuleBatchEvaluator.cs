@@ -294,6 +294,7 @@ public sealed class AstaRuleBatchEvaluator
 
         int totalChecksUsed = Math.Max(0, _maxChecksPerBatch - Math.Max(0, remainingBudget));
         ComputePartialFlags(out bool anyPartial, out bool anyHighPriorityPartial);
+        ClearAllBatchGapFlags();
         return new AstaBatchEvaluationResult(
             matches,
             totalChecksUsed,
@@ -308,7 +309,16 @@ public sealed class AstaRuleBatchEvaluator
     private AstaBatchEvaluationResult BuildEmptyResult()
     {
         ComputePartialFlags(out bool anyPartial, out bool anyHighPriorityPartial);
+        ClearAllBatchGapFlags();
         return new AstaBatchEvaluationResult([], 0, 0, false, null, [], anyPartial, anyHighPriorityPartial);
+    }
+
+    private void ClearAllBatchGapFlags()
+    {
+        for (int i = 0; i < _allSlots.Length; i++)
+        {
+            _allSlots[i].Session.ClearBatchGapFlags();
+        }
     }
 
     private void ComputePartialFlags(out bool anyPartial, out bool anyHighPriorityPartial)
@@ -318,10 +328,14 @@ public sealed class AstaRuleBatchEvaluator
         for (int i = 0; i < _allSlots.Length; i++)
         {
             PackSlot slot = _allSlots[i];
-            // Only genuine telemetry loss / sequence gaps / capacity evictions indicate a coverage gap;
-            // absent optional fields on unrelated events (Session.Partial via _missingFields) must not
-            // mark clean 0-drop captures as partial.
             if (!slot.Session.HasGap)
+            {
+                continue;
+            }
+
+            // Benign FileRead-only shedding with NO runtime capacity/DoS eviction, rollback, or
+            // disabled state is intentional noise throttling, not a critical coverage gap.
+            if (!slot.Session.HasRuntimeGap && slot.Session.GappedCategories == EventCategoryMask.FileRead)
             {
                 continue;
             }
@@ -333,9 +347,8 @@ public sealed class AstaRuleBatchEvaluator
             }
             else if (slot.RuleSet.Layer == AstaRuleLayer.Generic)
             {
-                // FileRead-only shedding does not mark high-priority Generic partial.
                 EventCategoryMask criticalGaps = slot.Session.GappedCategories & ~EventCategoryMask.FileRead;
-                if (criticalGaps != EventCategoryMask.None)
+                if (slot.Session.HasRuntimeGap || criticalGaps != EventCategoryMask.None)
                 {
                     anyHighPriorityPartial = true;
                 }

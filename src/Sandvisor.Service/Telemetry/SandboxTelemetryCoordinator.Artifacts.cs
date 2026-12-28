@@ -377,7 +377,8 @@ internal sealed partial class SandboxTelemetryCoordinator
                     SandboxName: db.SandboxName,
                     Paths: ResolveArtifactGuestPaths(extractRequest.GuestPaths, db, hasDiskBacking)),
                 out (string SandboxName, List<string> Paths) dbArtifactInfo,
-                ownerSid: runningSession?.OwnerSid ?? profile?.OwnerSid);
+                ownerSid: runningSession?.OwnerSid ?? profile?.OwnerSid,
+                requireWrite: false);
 
             if (!isRunning && profile is null && !hasDb)
             {

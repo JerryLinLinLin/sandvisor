@@ -264,22 +264,26 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
                 Assert.Equal("NtCreateUserProcess", Assert.Single(procApiPage.ApiEvents!).ApiName);
             }
 
-            // Verify raw SQLite state: schema_version='6', user_version=6, sandbox_counters backfilled, legacy category_code=0.
+            // Verify raw SQLite state: schema_version='7', user_version=7, sandbox_counters backfilled, legacy category_code=0.
             using (var verify = new SqliteConnection(v5Builder.ToString()))
             {
                 verify.Open();
-                using (SqliteCommand cmd = verify.CreateCommand())
-                {
-                    cmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                    Assert.Equal("6", Convert.ToString(cmd.ExecuteScalar(), CultureInfo.InvariantCulture));
-                }
+                using SqliteCommand cmd = verify.CreateCommand();
+                cmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
+                Assert.Equal("7", Convert.ToString(cmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+            }
 
-                using (SqliteCommand cmd = verify.CreateCommand())
-                {
-                    cmd.CommandText = "PRAGMA user_version;";
-                    Assert.Equal(6L, Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture));
-                }
+            using (var verify = new SqliteConnection(v5Builder.ToString()))
+            {
+                verify.Open();
+                using SqliteCommand cmd = verify.CreateCommand();
+                cmd.CommandText = "PRAGMA user_version;";
+                Assert.Equal(7L, Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+            }
 
+            using (var verify = new SqliteConnection(v5Builder.ToString()))
+            {
+                verify.Open();
                 using (SqliteCommand cmd = verify.CreateCommand())
                 {
                     cmd.CommandText = "SELECT COUNT(*) FROM api_events WHERE category_code = 0;";
@@ -299,7 +303,7 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
                 }
             }
 
-            // 3. Future v7 schema downgrade guard must fail closed without touching sentinel rows.
+            // 3. Future v8 schema downgrade guard must fail closed without touching sentinel rows.
             var v7Builder = new SqliteConnectionStringBuilder
             {
                 DataSource = v7DbPath,
@@ -312,9 +316,9 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
                 v7Conn.Open();
                 using SqliteCommand cmd = v7Conn.CreateCommand();
                 cmd.CommandText = """
-                    PRAGMA user_version = 7;
+                    PRAGMA user_version = 8;
                     CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
-                    INSERT INTO meta (key, value) VALUES ('schema_version', '7'), ('sandbox_name', 'Future V7');
+                    INSERT INTO meta (key, value) VALUES ('schema_version', '8'), ('sandbox_name', 'Future V8');
                     CREATE TABLE sentinel (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
                     INSERT INTO sentinel VALUES (1, 'INTACT_V7');
                     """;
@@ -322,8 +326,8 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
             }
 
             SqliteException ex = Assert.Throws<SqliteException>(
-                () => _ = new SandboxTelemetryDatabase("sbx-v7", "Future V7", v7DbPath, NullLogger.Instance));
-            Assert.Contains("7", ex.Message, StringComparison.Ordinal);
+                () => _ = new SandboxTelemetryDatabase("sbx-v8", "Future V8", v7DbPath, NullLogger.Instance));
+            Assert.Contains("8", ex.Message, StringComparison.Ordinal);
 
             using (var checkV7 = new SqliteConnection(v7Builder.ToString()))
             {

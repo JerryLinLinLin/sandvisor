@@ -24,15 +24,16 @@ internal static class InspectorSignalTaxonomy
     public static readonly IReadOnlyList<string> StandardCategoryKeys =
     [
         CategoryAll,
-        CategoryProcess,
         CategoryMemory,
-        CategoryFile,
-        CategoryRegistry,
-        CategoryNetwork,
         CategoryCrypto,
         CategoryScript,
         CategorySystem,
     ];
+
+    public readonly record struct SignalJumpTarget(
+        TelemetryPageTab TargetTab,
+        string? ApiCategoryKey,
+        string? SearchHint);
 
     public readonly record struct SignalPresentation(
         string GroupKey,
@@ -46,8 +47,49 @@ internal static class InspectorSignalTaxonomy
         IReadOnlyList<InspectorDetailField> Pairs,
         string? PreviewText);
 
-    public static string NormalizeApiCategoryKey(string? category, string? moduleName = null)
+    public static bool IsMemoryOrInjectionApi(string? apiName)
     {
+        if (string.IsNullOrWhiteSpace(apiName))
+        {
+            return false;
+        }
+
+        string name = apiName.Trim();
+        return name.Equals("TpAllocWork", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("TpAllocWait", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("TpAllocTimer", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("TpAllocIoCompletion", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("TpSetTimer", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("NtCreateThreadEx", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("CreateRemoteThread", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("CreateRemoteThreadEx", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("NtQueueApcThread", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("NtQueueApcThreadEx", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("QueueUserAPC", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("SetThreadContext", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("NtSetContextThread", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("NtOpenProcess", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("OpenProcess", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("NtSuspendThread", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("NtResumeThread", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("NtUnmapViewOfSection", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("NtMapViewOfSection", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("NtWriteVirtualMemory", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("WriteProcessMemory", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("NtAllocateVirtualMemory", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("VirtualAllocEx", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("NtProtectVirtualMemory", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("VirtualProtectEx", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("NtCreateSection", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static string NormalizeApiCategoryKey(string? category, string? moduleName = null, string? apiName = null)
+    {
+        if (IsMemoryOrInjectionApi(apiName))
+        {
+            return CategoryMemory;
+        }
+
         if (string.IsNullOrWhiteSpace(category))
         {
             return CategorySystem;
@@ -79,7 +121,7 @@ internal static class InspectorSignalTaxonomy
         return normalized switch
         {
             "PROCESS" or "PROCESSTHREAD" or "LIFECYCLE" => CategoryProcess,
-            "MEMORY" or "MEMORYLOADER" => CategoryMemory,
+            "MEMORY" or "MEMORYLOADER" or "MEMORYINJECTION" or "INJECTION" => CategoryMemory,
             "FILE" or "FILESYSTEM" => CategoryFile,
             "REGISTRY" => CategoryRegistry,
             "NETWORK" => CategoryNetwork,
@@ -89,17 +131,17 @@ internal static class InspectorSignalTaxonomy
         };
     }
 
-    public static string FormatCategoryLabel(string? category, string? moduleName = null)
+    public static string FormatCategoryLabel(string? category, string? moduleName = null, string? apiName = null)
     {
-        if (string.IsNullOrWhiteSpace(category))
+        if (string.IsNullOrWhiteSpace(category) && string.IsNullOrWhiteSpace(apiName))
         {
             return "—";
         }
 
-        return NormalizeApiCategoryKey(category, moduleName) switch
+        return NormalizeApiCategoryKey(category, moduleName, apiName) switch
         {
             CategoryProcess => Loc.Instance.InspectorApiCatProcess,
-            CategoryMemory => Loc.Instance.InspectorApiCatMemory,
+            CategoryMemory => Loc.Instance.InspectorApiCatMemoryInjection,
             CategoryFile => Loc.Instance.InspectorApiCatFile,
             CategoryRegistry => Loc.Instance.InspectorApiCatRegistry,
             CategoryNetwork => Loc.Instance.InspectorApiCatNetwork,
@@ -115,7 +157,7 @@ internal static class InspectorSignalTaxonomy
         {
             CategoryAll => Loc.Instance.InspectorFilterAll,
             CategoryProcess => Loc.Instance.InspectorApiCatProcess,
-            CategoryMemory => Loc.Instance.InspectorApiCatMemory,
+            CategoryMemory => Loc.Instance.InspectorApiCatMemoryInjection,
             CategoryFile => Loc.Instance.InspectorApiCatFile,
             CategoryRegistry => Loc.Instance.InspectorApiCatRegistry,
             CategoryNetwork => Loc.Instance.InspectorApiCatNetwork,
@@ -267,34 +309,39 @@ internal static class InspectorSignalTaxonomy
         return new SignalPresentation(fallbackLabel, fallbackLabel, string.Empty, isDanger, !isDanger, false);
     }
 
-    public static string? ResolvePreferredApiSearchForSignal(TelemetrySecuritySignal signal)
+    public static SignalJumpTarget ResolvePreferredTargetForSignal(TelemetrySecuritySignal signal)
     {
         string code = signal.SignalCode?.Trim() ?? string.Empty;
         return code switch
         {
-            "DirectSyscallDetected" => "DirectSyscall",
-            "IndirectSyscallBypass" => "IndirectSyscall",
-            "PoolPartyInjection" => "TpAlloc",
-            "EarlyCascadeInjection" => "NtWriteVirtualMemory",
-            "WaitingThreadHijacking" => "NtWriteVirtualMemory",
-            "ProcessHollowing" => "NtUnmapViewOfSection",
-            "ProcessGhosting" => "NtSetInformationFile",
-            "ProcessHerpaderping" => "NtCreateSection",
-            "RwToRxUnpack" => "NtProtectVirtualMemory",
-            "EtwEventWritePatched" => "EtwEventWrite",
-            "AmsiTampered" => "AmsiScanBuffer",
-            "ChromiumAbeAttempt" => "CoCreateInstance",
-            "RansomwareRestartManager" => "RmShutdown",
-            "VssShadowCopyDelete" => "DeleteSnapshots",
-            "DotNetInMemoryAssembly" => null,
-            "AntiDebugHideThread" => "NtSetInformationThread",
-            "AntiVmFirmware" => "GetSystemFirmwareTable",
-            "AntiRdpProbe" => "GetSystemMetrics",
-            "KeyloggerOrHook" => "SetWindowsHookEx",
-            "ScreenCapture" => "BitBlt",
-            _ => null,
+            "DirectSyscallDetected" => new(TelemetryPageTab.Api, CategorySystem, "DirectSyscall"),
+            "IndirectSyscallBypass" => new(TelemetryPageTab.Api, CategorySystem, "IndirectSyscall"),
+            "PoolPartyInjection" => new(TelemetryPageTab.Api, CategoryMemory, "TpAlloc"),
+            "EarlyCascadeInjection" => new(TelemetryPageTab.Api, CategoryMemory, "NtWriteVirtualMemory"),
+            "WaitingThreadHijacking" => new(TelemetryPageTab.Api, CategoryMemory, "NtWriteVirtualMemory"),
+            "ProcessHollowing" => new(TelemetryPageTab.Api, CategoryMemory, "NtUnmapViewOfSection"),
+            "ProcessGhosting" => new(TelemetryPageTab.Api, CategoryAll, "NtSetInformationFile"),
+            "ProcessHerpaderping" => new(TelemetryPageTab.Api, CategoryMemory, "NtCreateSection"),
+            "RwToRxUnpack" => new(TelemetryPageTab.Api, CategoryMemory, "NtProtectVirtualMemory"),
+            "EtwEventWritePatched" => new(TelemetryPageTab.Api, CategorySystem, "EtwEventWrite"),
+            "AmsiTampered" => new(TelemetryPageTab.Api, CategoryScript, "AmsiScanBuffer"),
+            "ChromiumAbeAttempt" => new(TelemetryPageTab.Api, CategoryScript, "CoCreateInstance"),
+            "RansomwareRestartManager" => new(TelemetryPageTab.Api, CategorySystem, "RmShutdown"),
+            "VssShadowCopyDelete" => new(TelemetryPageTab.Api, CategorySystem, "DeleteSnapshots"),
+            "DotNetInMemoryAssembly" => new(TelemetryPageTab.Api, CategoryScript, null),
+            "AntiDebugHideThread" => new(TelemetryPageTab.Api, CategorySystem, "NtSetInformationThread"),
+            "AntiVmFirmware" => new(TelemetryPageTab.Api, CategorySystem, "GetSystemFirmwareTable"),
+            "AntiRdpProbe" => new(TelemetryPageTab.Api, CategorySystem, "GetSystemMetrics"),
+            "KeyloggerOrHook" => new(TelemetryPageTab.Api, CategoryMemory, "SetWindowsHookEx"),
+            "ScreenCapture" => new(TelemetryPageTab.Api, CategorySystem, "BitBlt"),
+            "RogueRootCertInstall" => new(TelemetryPageTab.Registry, null, "Certificates"),
+            "ComTaskScheduler" or "ComWmiLateralOrExec" => new(TelemetryPageTab.Api, CategoryScript, null),
+            _ => new(TelemetryPageTab.Api, CategoryAll, null),
         };
     }
+
+    public static string? ResolvePreferredApiSearchForSignal(TelemetrySecuritySignal signal) =>
+        ResolvePreferredTargetForSignal(signal).SearchHint;
 
     /// <summary>
     /// Splits structured TLV summaries (<c>key=value, key2="quoted, value"</c>) into

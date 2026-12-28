@@ -916,6 +916,17 @@ public sealed partial class MainWindow : Window
             }
 
             if (_viewModel.IsInspectorSelected
+                && _viewModel.Inspector.ShowDetailStage
+                && _viewModel.Inspector.IsTabTimeline
+                && _viewModel.Inspector.IsTimelineScoped
+                && FocusManager?.GetFocusedElement() is not TextBox)
+            {
+                _viewModel.Inspector.ResetTimelineToOverviewCommand.Execute(null);
+                e.Handled = true;
+                return;
+            }
+
+            if (_viewModel.IsInspectorSelected
                 && _viewModel.Inspector.IsOverviewMode
                 && _viewModel.Inspector.HasActiveInlineRename)
             {

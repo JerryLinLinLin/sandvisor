@@ -418,7 +418,8 @@ internal sealed partial class SandboxTelemetryCoordinator
             preOpenGuard: null,
             db => db.GetProcessIcons(boundedPaths),
             out Dictionary<string, string> loaded,
-            ownerSid: ownerSid)
+            ownerSid: ownerSid,
+            requireWrite: false)
             ? loaded
             : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
@@ -481,7 +482,8 @@ internal sealed partial class SandboxTelemetryCoordinator
             preOpenGuard: null,
             db => db.QueryTimeline(timelineRequest),
             out SandboxTimelineResponse timeline,
-            ownerSid: ownerSid);
+            ownerSid: ownerSid,
+            requireWrite: false);
 
         if (!hasDb)
         {
@@ -567,7 +569,8 @@ internal sealed partial class SandboxTelemetryCoordinator
                 isUsingOfflineBaseline,
                 JuliusScoringEngine.DefaultDecisionCallBudget),
             out DetectionAnalysisResponse analysis,
-            ownerSid: ownerSid);
+            ownerSid: ownerSid,
+            requireWrite: false);
 
         if (!hasDb)
         {
@@ -638,7 +641,8 @@ internal sealed partial class SandboxTelemetryCoordinator
                 cooldownRemainingSeconds: cooldown,
                 isGenerationInProgress: inProgress),
             out DetectionReportResponse reportResponse,
-            ownerSid: ownerSid);
+            ownerSid: ownerSid,
+            requireWrite: false);
 
         if (!hasDb)
         {

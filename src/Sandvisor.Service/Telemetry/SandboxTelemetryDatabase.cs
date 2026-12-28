@@ -126,8 +126,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     private const double WalEscalateQuotaRatio = 0.15;
     private const long BackupFreeSpaceReserveBytes = 1024L * 1024L * 1024L;
 
-    internal const int CurrentSchemaVersionNumber = 6;
-    private const string CurrentSchemaVersion = "6";
+    internal const int CurrentSchemaVersionNumber = 7;
+    private const string CurrentSchemaVersion = "7";
     private const string MetaKeySchemaVersion = "schema_version";
     private const string MetaKeySandboxName = "sandbox_name";
     private const string MetaKeyLastRuntimeVmId = "last_runtime_vm_id";
@@ -224,7 +224,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
     private readonly Lock _syncLock = new();
     private readonly Lock _readLock = new();
-    private readonly SqliteConnection _connection;
+    private readonly SqliteConnection _connection = null!;
     private readonly SqliteConnection _readConnection;
     private readonly ILogger _logger;
 
@@ -281,7 +281,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         string sandboxId,
         string sandboxName,
         string dbPath,
-        ILogger? logger = null)
+        ILogger? logger = null,
+        bool readOnly = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sandboxId);
         ArgumentException.ThrowIfNullOrWhiteSpace(dbPath);
@@ -290,6 +291,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
         SandboxId = sandboxId.Trim();
         DbPath = Path.GetFullPath(dbPath);
+        IsReadOnly = readOnly;
         _sandboxName = string.IsNullOrWhiteSpace(sandboxName) ? SandboxId : sandboxName.Trim();
         _logger = logger ?? NullLogger.Instance;
 
@@ -297,8 +299,11 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         if (!string.IsNullOrWhiteSpace(parentDir))
         {
             SqliteDatabaseSupport.EnsurePathsNotReparsePoints(parentDir, DbPath, "Telemetry");
-            Directory.CreateDirectory(parentDir);
-            SqliteDatabaseSupport.EnsurePathsNotReparsePoints(parentDir, DbPath, "Telemetry");
+            if (!readOnly)
+            {
+                Directory.CreateDirectory(parentDir);
+                SqliteDatabaseSupport.EnsurePathsNotReparsePoints(parentDir, DbPath, "Telemetry");
+            }
         }
 
         bool existedBeforeOpen = File.Exists(DbPath);
@@ -313,6 +318,30 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                     $"Telemetry database '{DbPath}' has unsupported future PRAGMA user_version {detectedVersion} (max supported {CurrentSchemaVersionNumber}).",
                     SQLitePCL.raw.SQLITE_SCHEMA);
             }
+        }
+
+        if (readOnly)
+        {
+            if (!existedBeforeOpen || existingFileLength == 0)
+            {
+                throw new FileNotFoundException($"Telemetry database '{DbPath}' does not exist.", DbPath);
+            }
+
+            _readConnection = OpenReadOnlyConnectionWithDirtyWalRecovery(DbPath);
+            try
+            {
+                LoadedSchemaVersion = ValidateReadOnlySchemaVersionLocked(_readConnection);
+                HasUnifiedEventsTable = TableExistsOnConnection(_readConnection, "unified_events");
+                HasTimelineDensityTable = TableExistsOnConnection(_readConnection, "timeline_density_1s");
+                LoadMetaReadOnlyLocked(_readConnection);
+            }
+            catch
+            {
+                _readConnection.Dispose();
+                throw;
+            }
+
+            return;
         }
 
         var writerConnectionBuilder = new SqliteConnectionStringBuilder
@@ -339,6 +368,9 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             ConfigurePragmasLocked();
             int? priorSchemaVersion = ValidateExistingSchemaVersionLocked();
             bool migratedFromLegacy = EnsureSchemaLocked(priorSchemaVersion, isBrandNew);
+            LoadedSchemaVersion = CurrentSchemaVersionNumber;
+            HasUnifiedEventsTable = true;
+            HasTimelineDensityTable = true;
             LoadOrInitializeMetaLocked();
             if (migratedFromLegacy)
             {
@@ -369,6 +401,176 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             _connection.Dispose();
             throw;
         }
+    }
+
+    public bool IsReadOnly { get; }
+
+    public int LoadedSchemaVersion { get; }
+
+    public bool HasUnifiedEventsTable { get; }
+
+    public bool HasTimelineDensityTable { get; }
+
+    private void ThrowIfReadOnly()
+    {
+        if (IsReadOnly || _connection is null)
+        {
+            throw new InvalidOperationException("Cannot mutate a read-only telemetry database.");
+        }
+    }
+
+    private static SqliteConnection OpenReadOnlyConnectionWithDirtyWalRecovery(string dbPath)
+    {
+        var readerConnectionBuilder = new SqliteConnectionStringBuilder
+        {
+            DataSource = dbPath,
+            Mode = SqliteOpenMode.ReadOnly,
+            Cache = SqliteCacheMode.Default,
+            Pooling = false,
+        };
+
+        SqliteConnection? conn = null;
+        try
+        {
+            conn = new SqliteConnection(readerConnectionBuilder.ToString());
+            conn.Open();
+            ConfigureReadPragmasLocked(conn);
+            // Force header/WAL validation immediately so SQLITE_READONLY_RECOVERY (264) triggers here.
+            using SqliteCommand probeCmd = conn.CreateCommand();
+            probeCmd.CommandText = "PRAGMA user_version;";
+            _ = probeCmd.ExecuteScalar();
+            return conn;
+        }
+        catch (SqliteException ex) when (ex.SqliteExtendedErrorCode is 264 or 776 or 1288
+            || (ex.SqliteErrorCode == SQLitePCL.raw.SQLITE_READONLY
+                && (File.Exists(dbPath + "-wal")
+                    || File.Exists(dbPath + "-journal")
+                    || File.Exists(dbPath + "-shm"))))
+        {
+            conn?.Dispose();
+            RecoverDirtyWalForReadOnly(dbPath);
+
+            var retryConn = new SqliteConnection(readerConnectionBuilder.ToString());
+            try
+            {
+                retryConn.Open();
+                ConfigureReadPragmasLocked(retryConn);
+                using SqliteCommand probeCmd = retryConn.CreateCommand();
+                probeCmd.CommandText = "PRAGMA user_version;";
+                _ = probeCmd.ExecuteScalar();
+                return retryConn;
+            }
+            catch
+            {
+                retryConn.Dispose();
+                throw;
+            }
+        }
+        catch
+        {
+            conn?.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Recovers a pre-existing dirty WAL database into a clean single-file DELETE-journal database
+    /// WITHOUT running schema migrations, WITHOUT writing .bak copies, and WITHOUT bumping user_version.
+    /// </summary>
+    private static void RecoverDirtyWalForReadOnly(string dbPath)
+    {
+        var recoverBuilder = new SqliteConnectionStringBuilder
+        {
+            DataSource = dbPath,
+            Mode = SqliteOpenMode.ReadWrite,
+            Cache = SqliteCacheMode.Default,
+            Pooling = false,
+        };
+
+        using var recoverConn = new SqliteConnection(recoverBuilder.ToString());
+        recoverConn.Open();
+        using SqliteCommand cmd = recoverConn.CreateCommand();
+        cmd.CommandText = """
+            PRAGMA busy_timeout = 5000;
+            PRAGMA mmap_size = 0;
+            PRAGMA wal_checkpoint(TRUNCATE);
+            PRAGMA journal_mode = DELETE;
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
+    private static bool TableExistsOnConnection(SqliteConnection conn, string tableName)
+    {
+        using SqliteCommand cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = @name LIMIT 1;";
+        cmd.Parameters.AddWithValue("@name", tableName);
+        return cmd.ExecuteScalar() is not null and not DBNull;
+    }
+
+    private int ValidateReadOnlySchemaVersionLocked(SqliteConnection conn)
+    {
+        long userVersion;
+        using (SqliteCommand uvCmd = conn.CreateCommand())
+        {
+            uvCmd.CommandText = "PRAGMA user_version;";
+            object? scalar = uvCmd.ExecuteScalar();
+            userVersion = scalar is null or DBNull ? 0L : Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+        }
+
+        if (userVersion > CurrentSchemaVersionNumber)
+        {
+            string versionText = userVersion.ToString(CultureInfo.InvariantCulture);
+            LogUnsupportedSchemaVersion(_logger, SandboxId, DbPath, versionText);
+            throw new SqliteException(
+                $"Telemetry database '{DbPath}' has unsupported future PRAGMA user_version {userVersion} (max supported {CurrentSchemaVersionNumber}).",
+                SQLitePCL.raw.SQLITE_SCHEMA);
+        }
+
+        if (TableExistsOnConnection(conn, "meta"))
+        {
+            using SqliteCommand verCmd = conn.CreateCommand();
+            verCmd.CommandText = "SELECT value FROM meta WHERE key = @key LIMIT 1;";
+            verCmd.Parameters.AddWithValue("@key", MetaKeySchemaVersion);
+            object? val = verCmd.ExecuteScalar();
+            if (val is string raw && !string.IsNullOrWhiteSpace(raw)
+                && int.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int storedVer))
+            {
+                if (storedVer > CurrentSchemaVersionNumber)
+                {
+                    LogUnsupportedSchemaVersion(_logger, SandboxId, DbPath, raw);
+                    throw new SqliteException(
+                        $"Telemetry database '{DbPath}' has unsupported future schema version {storedVer} (max supported {CurrentSchemaVersionNumber}).",
+                        SQLitePCL.raw.SQLITE_SCHEMA);
+                }
+
+                return Math.Max((int)userVersion, storedVer);
+            }
+        }
+
+        return (int)Math.Clamp(userVersion, 0L, CurrentSchemaVersionNumber);
+    }
+
+    private void LoadMetaReadOnlyLocked(SqliteConnection conn)
+    {
+        if (!TableExistsOnConnection(conn, "meta"))
+        {
+            return;
+        }
+
+        var meta = new Dictionary<string, string?>(StringComparer.Ordinal);
+        using (SqliteCommand cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT key, value FROM meta;";
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                string key = reader.GetString(0);
+                string? value = reader.IsDBNull(1) ? null : reader.GetString(1);
+                meta[key] = value;
+            }
+        }
+
+        ApplyLoadedMetaDictionary(meta, conn);
     }
 
     public string SandboxId { get; }
@@ -472,7 +674,9 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         string trimmed = sandboxName.Trim();
         lock (_syncLock)
         {
-            if (IsDisposed || string.Equals(_sandboxName, trimmed, StringComparison.Ordinal))
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
+            if (string.Equals(_sandboxName, trimmed, StringComparison.Ordinal))
             {
                 return;
             }
@@ -691,6 +895,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
 
             long txGlobalSeq = _globalSequence;
             bool processRevisionDirty = false;
@@ -752,6 +957,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
 
             string effectiveName = string.IsNullOrWhiteSpace(metadata.SandboxName)
                 ? _sandboxName
@@ -839,6 +1045,37 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             {
                 _ = Interlocked.Increment(ref _processRevision);
             }
+
+            // Convert archived DB cleanly from WAL -> DELETE single-file mode while holding _syncLock -> _readLock
+            // so future SqliteOpenMode.ReadOnly opens never encounter SQLITE_READONLY_RECOVERY (264) or orphan -shm files.
+            lock (_readLock)
+            {
+                if (!IsDisposed)
+                {
+                    try
+                    {
+                        _readConnection.Close();
+                        ExecuteNonQueryLocked("PRAGMA wal_checkpoint(TRUNCATE);");
+                        ExecuteNonQueryLocked("PRAGMA journal_mode = DELETE;");
+                    }
+                    catch (SqliteException ex)
+                    {
+                        LogDatabaseCloseWarning(_logger, SandboxId, DbPath, ex);
+                    }
+                    finally
+                    {
+                        try
+                        {
+                            _readConnection.Open();
+                            ConfigureReadPragmasLocked(_readConnection);
+                        }
+                        catch (SqliteException ex)
+                        {
+                            LogDatabaseCloseWarning(_logger, SandboxId, DbPath, ex);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -847,6 +1084,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
 
             string normalizedAgentId = GuestControlClient.TryNormalizeAgentInstanceId(newAgentInstanceId, out string? safeAgentId)
                 && !string.IsNullOrEmpty(safeAgentId)
@@ -897,6 +1135,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
 
             string normalizedAgentId = GuestControlClient.TryNormalizeAgentInstanceId(agentInstanceId, out string? safeAgentId)
                 && !string.IsNullOrEmpty(safeAgentId)
@@ -1050,6 +1289,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
 
             string nowUtc = FormatUtc(DateTimeOffset.UtcNow);
             string? nextOwnerSid = _ownerSid;
@@ -1792,12 +2032,28 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
 
             long txGlobalSeq = _globalSequence + 1;
             long txLastEventTicks = _lastEventUtcTicks;
             using (SqliteTransaction tx = _connection.BeginTransaction())
             {
                 InsertNetworkEventRowLocked(tx, ev, txGlobalSeq, TelemetrySource.HostNetwork, ref estimatedBytes);
+                ProjectNetworkEventToUnifiedLocked(
+                    tx,
+                    txGlobalSeq,
+                    ev.TimestampUtc,
+                    TruncateNonNull(ev.Protocol, MaxCreationMethodChars),
+                    TruncateNonNull(ev.RemoteEndpoint, MaxImageNameChars),
+                    TruncateNullable(ev.DomainName, MaxImageNameChars),
+                    ev.RemotePort,
+                    TruncateNullable(ev.ProcessName, MaxImageNameChars),
+                    ev.ProcessId,
+                    ev.ProcessStartKey,
+                    ev.IsBlocked,
+                    ev.BytesSent,
+                    TelemetrySource.HostNetwork);
+                IncrementTimelineDensityLocked(tx, ev.TimestampUtc, networkDelta: 1, severity: ev.IsBlocked ? 2 : 0);
                 IncrementCounterLocked(tx, CounterMetricNetwork, 1);
                 if (ev.IsBlocked)
                 {
@@ -1829,6 +2085,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
 
             long txGlobalSeq = _globalSequence + 1;
             long txLastEventTicks = _lastEventUtcTicks;
@@ -1840,6 +2097,11 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                     txGlobalSeq,
                     TelemetryTrustLevel.HostVerified,
                     TelemetrySource.HostAudit);
+                IncrementTimelineDensityLocked(
+                    tx,
+                    signal.TimestampUtc,
+                    signalDelta: 1,
+                    severity: Enum.IsDefined(signal.Severity) ? (int)signal.Severity : 0);
                 TrimSecuritySignalsToCapLocked(tx);
                 UpdateLastEventUtcIfNewerLocked(tx, signal.TimestampUtc.UtcTicks, ref txLastEventTicks);
                 UpsertMetaLocked(tx, MetaKeyGlobalSequence, txGlobalSeq.ToString(CultureInfo.InvariantCulture));
@@ -1865,6 +2127,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
 
             long txGlobalSeq = _globalSequence + 1;
             long txLastEventTicks = _lastEventUtcTicks;
@@ -1899,6 +2162,21 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                     cmd.Transaction = null;
                 }
 
+                ProjectFileEventToUnifiedLocked(
+                    tx,
+                    txGlobalSeq,
+                    ev.TimestampUtc,
+                    action,
+                    path,
+                    oldPath,
+                    procName,
+                    ev.ProcessId,
+                    ev.ProcessStartKey,
+                    ev.SizeBytes,
+                    sha256,
+                    ev.CanExtract,
+                    ev.Source);
+                IncrementTimelineDensityLocked(tx, ev.TimestampUtc, fileDelta: 1);
                 IncrementCounterLocked(tx, CounterMetricFiles, 1);
 
                 Dictionary<string, CoalescedArtifactMutation>? artifactMutations = null;
@@ -1952,6 +2230,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
 
             string nextSandboxName = _sandboxName;
             string? nextOwnerSid = _ownerSid;
@@ -2155,10 +2434,12 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                         tx,
                         batch.ApiEvents!,
                         baseGuestSequence,
+                        nextBootSeq,
                         ref maxMergedSequence,
                         ref txGlobalSeq,
                         ref estimatedBatchBytes,
-                        ref maxBatchEventTicks);
+                        ref maxBatchEventTicks,
+                        ref processRevisionDirty);
                 }
 
                 long maxMergedSignalSequence = baseSignalSequence;
@@ -2274,6 +2555,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
 
             string nextSandboxName = !string.IsNullOrWhiteSpace(sandboxName)
                 ? sandboxName.Trim()
@@ -2367,6 +2649,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
             _insertsSinceQuotaCheck = 0;
             _bytesSinceQuotaCheck = 0;
             _lastQuotaCheckUtc = DateTimeOffset.UtcNow;
@@ -2387,8 +2670,12 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
                 try
                 {
-                    ExecuteNonQueryLocked("PRAGMA wal_checkpoint(PASSIVE);");
-                    ExecuteNonQueryLocked("PRAGMA shrink_memory;");
+                    if (!IsReadOnly && _connection is not null)
+                    {
+                        ExecuteNonQueryLocked("PRAGMA wal_checkpoint(PASSIVE);");
+                        ExecuteNonQueryLocked("PRAGMA shrink_memory;");
+                    }
+
                     using SqliteCommand readShrink = _readConnection.CreateCommand();
                     readShrink.CommandText = "PRAGMA shrink_memory;";
                     readShrink.ExecuteNonQuery();
@@ -2425,17 +2712,20 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
                 _readConnection.Dispose();
 
-                try
+                if (!IsReadOnly && _connection is not null)
                 {
-                    _connection.Close();
-                }
-                catch (SqliteException ex)
-                {
-                    // Best-effort close on shutdown.
-                    LogDatabaseCloseWarning(_logger, SandboxId, DbPath, ex);
-                }
+                    try
+                    {
+                        _connection.Close();
+                    }
+                    catch (SqliteException ex)
+                    {
+                        // Best-effort close on shutdown.
+                        LogDatabaseCloseWarning(_logger, SandboxId, DbPath, ex);
+                    }
 
-                _connection.Dispose();
+                    _connection.Dispose();
+                }
             }
         }
     }
@@ -2470,7 +2760,9 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         if (!isBrandNew
             && priorSchemaVersion == CurrentSchemaVersionNumber
             && TableExistsLocked("sandbox_counters")
-            && TableExistsLocked("detection_reports"))
+            && TableExistsLocked("detection_reports")
+            && TableExistsLocked("unified_events")
+            && TableExistsLocked("timeline_density_1s"))
         {
             return false;
         }
@@ -2736,6 +3028,64 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                         summary_paragraphs_json TEXT,
                         cited_finding_ids_json TEXT
                     );
+
+                    -- v7 tables: 1s timeline density rollup + materialized ETW/API unified event projection
+                    CREATE TABLE IF NOT EXISTS timeline_density_1s (
+                        epoch_sec INTEGER PRIMARY KEY,
+                        file_count INTEGER NOT NULL DEFAULT 0,
+                        registry_count INTEGER NOT NULL DEFAULT 0,
+                        network_count INTEGER NOT NULL DEFAULT 0,
+                        api_count INTEGER NOT NULL DEFAULT 0,
+                        signal_count INTEGER NOT NULL DEFAULT 0,
+                        max_severity INTEGER NOT NULL DEFAULT 0
+                    );
+
+                    CREATE TABLE IF NOT EXISTS unified_events (
+                        unified_seq INTEGER PRIMARY KEY,
+                        timestamp_utc_ticks INTEGER NOT NULL,
+                        timestamp_utc TEXT NOT NULL,
+                        domain INTEGER NOT NULL,
+                        subcategory TEXT,
+                        sources_mask INTEGER NOT NULL,
+                        linked_count INTEGER NOT NULL DEFAULT 1,
+                        action TEXT NOT NULL,
+                        target TEXT NOT NULL,
+                        detail TEXT,
+                        process_id INTEGER NOT NULL DEFAULT 0,
+                        process_start_key INTEGER NOT NULL DEFAULT 0,
+                        process_name TEXT,
+                        severity INTEGER NOT NULL DEFAULT 0,
+                        trust_level INTEGER NOT NULL DEFAULT 1,
+                        is_highlighted INTEGER NOT NULL DEFAULT 0,
+                        api_name TEXT,
+                        return_status TEXT,
+                        size_or_bytes INTEGER NOT NULL DEFAULT 0,
+                        can_extract INTEGER NOT NULL DEFAULT 0,
+                        sha256 TEXT,
+                        old_path TEXT,
+                        value_name TEXT,
+                        value_data TEXT,
+                        is_persistence INTEGER NOT NULL DEFAULT 0,
+                        protocol TEXT,
+                        remote_port INTEGER NOT NULL DEFAULT 0,
+                        domain_name TEXT,
+                        is_blocked INTEGER NOT NULL DEFAULT 0,
+                        module_name TEXT,
+                        caller_module TEXT,
+                        caller_trust_tier INTEGER NOT NULL DEFAULT 0,
+                        thread_id INTEGER NOT NULL DEFAULT 0,
+                        anchor_table TEXT NOT NULL,
+                        anchor_seq INTEGER NOT NULL,
+                        match_key TEXT
+                    );
+
+                    CREATE TABLE IF NOT EXISTS unified_event_links (
+                        unified_seq INTEGER NOT NULL,
+                        source_table TEXT NOT NULL,
+                        source_seq INTEGER NOT NULL,
+                        source_kind INTEGER NOT NULL,
+                        PRIMARY KEY (unified_seq, source_table, source_seq)
+                    );
                     """;
                 ddlCmd.ExecuteNonQuery();
             }
@@ -2785,9 +3135,19 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                     CREATE INDEX IF NOT EXISTS idx_api_category_code_seq ON api_events(category_code, sequence DESC);
 
                     CREATE INDEX IF NOT EXISTS idx_security_signals_severity_seq ON security_signals(severity DESC, sequence DESC);
+                    CREATE INDEX IF NOT EXISTS idx_security_signals_ts_sev ON security_signals(timestamp_utc, severity);
+                    CREATE INDEX IF NOT EXISTS idx_api_events_ts_tier ON api_events(timestamp_utc, caller_trust_tier);
                     CREATE INDEX IF NOT EXISTS idx_telemetry_health_ts ON telemetry_health_metrics(timestamp_utc DESC);
                     CREATE INDEX IF NOT EXISTS idx_detection_findings_boot_sev ON detection_findings(boot_seq, severity DESC, last_utc DESC);
                     CREATE INDEX IF NOT EXISTS idx_detection_reports_boot_id ON detection_reports(boot_seq, report_id DESC);
+
+                    CREATE INDEX IF NOT EXISTS idx_unified_domain_seq ON unified_events(domain, unified_seq DESC);
+                    CREATE INDEX IF NOT EXISTS idx_unified_domain_src_seq ON unified_events(domain, sources_mask, unified_seq DESC);
+                    CREATE INDEX IF NOT EXISTS idx_unified_domain_sub_seq ON unified_events(domain, subcategory, unified_seq DESC);
+                    CREATE INDEX IF NOT EXISTS idx_unified_domain_pid_seq ON unified_events(domain, process_id, unified_seq DESC);
+                    CREATE INDEX IF NOT EXISTS idx_unified_domain_psk_seq ON unified_events(domain, process_start_key, unified_seq DESC);
+                    CREATE INDEX IF NOT EXISTS idx_unified_match_lookup ON unified_events(domain, process_start_key, match_key, timestamp_utc_ticks DESC);
+                    CREATE INDEX IF NOT EXISTS idx_unified_links_src ON unified_event_links(source_table, source_seq);
 
                     CREATE TRIGGER IF NOT EXISTS trg_processes_ai AFTER INSERT ON processes
                     BEGIN
@@ -2872,6 +3232,11 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             }
             else
             {
+                if (priorSchemaVersion is null or < 7)
+                {
+                    BackfillV7TablesOnMigrationLocked(tx);
+                }
+
                 BackfillCountersLocked(tx);
                 seededLastEventUtcTicks = SeedLastEventUtcFromExistingTablesLocked(tx);
             }
@@ -2950,7 +3315,11 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 ('api', 0),
                 ('security_signals', 0),
                 ('detection_findings', 0),
-                ('detection_alerts', 0);
+                ('detection_alerts', 0),
+                ('unified_files', 0),
+                ('unified_registry', 0),
+                ('unified_network', 0),
+                ('unified_api', 0);
             """;
         cmd.ExecuteNonQuery();
     }
@@ -2972,7 +3341,11 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             UNION ALL SELECT 'api', COUNT(*) FROM api_events
             UNION ALL SELECT 'security_signals', COUNT(*) FROM security_signals
             UNION ALL SELECT 'detection_findings', COUNT(*) FROM detection_findings
-            UNION ALL SELECT 'detection_alerts', COUNT(*) FROM detection_findings WHERE severity > 0;
+            UNION ALL SELECT 'detection_alerts', COUNT(*) FROM detection_findings WHERE severity > 0
+            UNION ALL SELECT 'unified_files', COUNT(*) FROM unified_events WHERE domain = 0
+            UNION ALL SELECT 'unified_registry', COUNT(*) FROM unified_events WHERE domain = 1
+            UNION ALL SELECT 'unified_network', COUNT(*) FROM unified_events WHERE domain = 2
+            UNION ALL SELECT 'unified_api', COUNT(*) FROM unified_events WHERE domain = 3;
             """;
         cmd.ExecuteNonQuery();
     }
@@ -3468,6 +3841,48 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             }
         }
 
+        ApplyLoadedMetaDictionary(meta, _connection);
+
+        int existingSchemaVersion = 0;
+        bool hasStoredSchemaVersion = meta.TryGetValue(MetaKeySchemaVersion, out string? schemaVersion)
+            && !string.IsNullOrWhiteSpace(schemaVersion)
+            && int.TryParse(schemaVersion.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out existingSchemaVersion);
+
+        long currentUserVersion = ExecuteScalarLongLocked("PRAGMA user_version;");
+        bool shouldUpdateSchemaVersion = !hasStoredSchemaVersion
+            || existingSchemaVersion < CurrentSchemaVersionNumber
+            || currentUserVersion < CurrentSchemaVersionNumber;
+        bool needsInit = !meta.ContainsKey(MetaKeySandboxName) || shouldUpdateSchemaVersion;
+
+        if (needsInit)
+        {
+            using SqliteTransaction tx = _connection.BeginTransaction();
+            if (shouldUpdateSchemaVersion)
+            {
+                UpsertMetaLocked(tx, MetaKeySchemaVersion, CurrentSchemaVersion);
+                using SqliteCommand userVerCmd = _connection.CreateCommand();
+                userVerCmd.Transaction = tx;
+                userVerCmd.CommandText = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"PRAGMA user_version = {CurrentSchemaVersionNumber};");
+                userVerCmd.ExecuteNonQuery();
+            }
+
+            UpsertMetaLocked(tx, MetaKeySandboxName, _sandboxName);
+            UpsertMetaLocked(tx, MetaKeyLastRuntimeVmId, _lastRuntimeVmId.ToString("D"));
+            UpsertMetaLocked(tx, MetaKeyCurrentBootSeq, Math.Max(1, _currentBootSeq).ToString(CultureInfo.InvariantCulture));
+            UpsertMetaLocked(tx, MetaKeyBootInstanceScope, _bootInstanceScope);
+            UpsertMetaLocked(tx, MetaKeyLastAgentInstanceId, _lastAgentInstanceId);
+            UpsertMetaLocked(tx, MetaKeyLastGuestSequence, _lastGuestSequence.ToString(CultureInfo.InvariantCulture));
+            UpsertMetaLocked(tx, MetaKeyLastGuestSignalSequence, _lastGuestSignalSequence.ToString(CultureInfo.InvariantCulture));
+            UpsertMetaLocked(tx, MetaKeyGlobalSequence, CurrentGlobalSequence.ToString(CultureInfo.InvariantCulture));
+            UpsertMetaLocked(tx, MetaKeyHasOfflineScan, HasOfflineScanSnapshot ? "1" : "0");
+            tx.Commit();
+        }
+    }
+
+    private void ApplyLoadedMetaDictionary(Dictionary<string, string?> meta, SqliteConnection conn)
+    {
         if (meta.TryGetValue(MetaKeySandboxName, out string? storedName) && !string.IsNullOrWhiteSpace(storedName))
         {
             Volatile.Write(ref _sandboxName, storedName.Trim());
@@ -3485,9 +3900,12 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         {
             Volatile.Write(ref _currentBootSeq, parsedBootSeq);
         }
-        else
+        else if (TableExistsOnConnection(conn, "processes"))
         {
-            long maxBootSeq = ExecuteScalarLongLocked("SELECT COALESCE(MAX(boot_seq), 1) FROM processes;");
+            using SqliteCommand bootCmd = conn.CreateCommand();
+            bootCmd.CommandText = "SELECT COALESCE(MAX(boot_seq), 1) FROM processes;";
+            object? scalar = bootCmd.ExecuteScalar();
+            long maxBootSeq = scalar is null or DBNull ? 1L : Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
             Volatile.Write(ref _currentBootSeq, (int)Math.Clamp(maxBootSeq, 1L, int.MaxValue));
         }
 
@@ -3667,43 +4085,6 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             {
                 Volatile.Write(ref _forensicHoldActiveFlag, 1);
             }
-        }
-
-        int existingSchemaVersion = 0;
-        bool hasStoredSchemaVersion = meta.TryGetValue(MetaKeySchemaVersion, out string? schemaVersion)
-            && !string.IsNullOrWhiteSpace(schemaVersion)
-            && int.TryParse(schemaVersion.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out existingSchemaVersion);
-
-        long currentUserVersion = ExecuteScalarLongLocked("PRAGMA user_version;");
-        bool shouldUpdateSchemaVersion = !hasStoredSchemaVersion
-            || existingSchemaVersion < CurrentSchemaVersionNumber
-            || currentUserVersion < CurrentSchemaVersionNumber;
-        bool needsInit = !meta.ContainsKey(MetaKeySandboxName) || shouldUpdateSchemaVersion;
-
-        if (needsInit)
-        {
-            using SqliteTransaction tx = _connection.BeginTransaction();
-            if (shouldUpdateSchemaVersion)
-            {
-                UpsertMetaLocked(tx, MetaKeySchemaVersion, CurrentSchemaVersion);
-                using SqliteCommand userVerCmd = _connection.CreateCommand();
-                userVerCmd.Transaction = tx;
-                userVerCmd.CommandText = string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"PRAGMA user_version = {CurrentSchemaVersionNumber};");
-                userVerCmd.ExecuteNonQuery();
-            }
-
-            UpsertMetaLocked(tx, MetaKeySandboxName, _sandboxName);
-            UpsertMetaLocked(tx, MetaKeyLastRuntimeVmId, _lastRuntimeVmId.ToString("D"));
-            UpsertMetaLocked(tx, MetaKeyCurrentBootSeq, Math.Max(1, _currentBootSeq).ToString(CultureInfo.InvariantCulture));
-            UpsertMetaLocked(tx, MetaKeyBootInstanceScope, _bootInstanceScope);
-            UpsertMetaLocked(tx, MetaKeyLastAgentInstanceId, _lastAgentInstanceId);
-            UpsertMetaLocked(tx, MetaKeyLastGuestSequence, _lastGuestSequence.ToString(CultureInfo.InvariantCulture));
-            UpsertMetaLocked(tx, MetaKeyLastGuestSignalSequence, _lastGuestSignalSequence.ToString(CultureInfo.InvariantCulture));
-            UpsertMetaLocked(tx, MetaKeyGlobalSequence, CurrentGlobalSequence.ToString(CultureInfo.InvariantCulture));
-            UpsertMetaLocked(tx, MetaKeyHasOfflineScan, HasOfflineScanSnapshot ? "1" : "0");
-            tx.Commit();
         }
     }
 
@@ -3931,10 +4312,13 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         _insertHealthMetricCmd.Parameters.Add("@bulkShedding", SqliteType.Integer);
         _insertHealthMetricCmd.Parameters.Add("@detail", SqliteType.Text);
         _insertHealthMetricCmd.Prepare();
+
+        InitializeUnifiedPreparedCommandsLocked();
     }
 
     private void DisposePreparedCommandsLocked()
     {
+        DisposeUnifiedPreparedCommandsLocked();
         _upsertMetaCmd?.Dispose();
         _upsertMetaCmd = null;
         _incrementCounterCmd?.Dispose();
@@ -4637,6 +5021,22 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 cmd.Parameters[11].Value = unchecked((long)ev.ProcessStartKey);
                 cmd.ExecuteNonQuery();
 
+                ProjectFileEventToUnifiedLocked(
+                    tx,
+                    globalSeq,
+                    ev.TimestampUtc,
+                    action,
+                    path,
+                    oldPath,
+                    procName,
+                    ev.ProcessId,
+                    ev.ProcessStartKey,
+                    ev.SizeBytes,
+                    sha256,
+                    ev.CanExtract,
+                    clampedSource);
+                IncrementTimelineDensityLocked(tx, ev.TimestampUtc, fileDelta: 1);
+
                 CoalesceLiveArtifactMutation(
                     ref artifactMutations,
                     action,
@@ -4922,6 +5322,21 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 cmd.Parameters[10].Value = unchecked((long)ev.ProcessStartKey);
                 cmd.ExecuteNonQuery();
 
+                ProjectRegistryEventToUnifiedLocked(
+                    tx,
+                    globalSeq,
+                    ev.TimestampUtc,
+                    action,
+                    keyPath,
+                    valueName,
+                    valueData,
+                    procName,
+                    ev.ProcessId,
+                    ev.ProcessStartKey,
+                    ev.IsPersistence,
+                    ClampGuestTelemetrySource(ev.Source));
+                IncrementTimelineDensityLocked(tx, ev.TimestampUtc, registryDelta: 1, severity: ev.IsPersistence ? 2 : 0);
+
                 if (ev.IsPersistence)
                 {
                     persistenceInserted++;
@@ -4984,12 +5399,28 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 maxMergedSequence = ev.Sequence;
             }
 
+            TelemetrySource clampedNetSrc = ClampGuestTelemetrySource(ev.Source);
             InsertNetworkEventRowLocked(
                 tx,
                 ev,
                 globalSeq,
-                ClampGuestTelemetrySource(ev.Source),
+                clampedNetSrc,
                 ref estimatedBatchBytes);
+            ProjectNetworkEventToUnifiedLocked(
+                tx,
+                globalSeq,
+                ev.TimestampUtc,
+                TruncateNonNull(ev.Protocol, MaxCreationMethodChars),
+                TruncateNonNull(ev.RemoteEndpoint, MaxImageNameChars),
+                TruncateNullable(ev.DomainName, MaxImageNameChars),
+                ev.RemotePort,
+                TruncateNullable(ev.ProcessName, MaxImageNameChars),
+                ev.ProcessId,
+                ev.ProcessStartKey,
+                ev.IsBlocked,
+                ev.BytesSent,
+                clampedNetSrc);
+            IncrementTimelineDensityLocked(tx, ev.TimestampUtc, networkDelta: 1, severity: ev.IsBlocked ? 2 : 0);
             if (ev.IsBlocked)
             {
                 blockedInserted++;
@@ -5061,10 +5492,12 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         SqliteTransaction tx,
         IReadOnlyList<TelemetryApiEvent> apiEvents,
         long previousGuestSequence,
+        int effectiveBootSeq,
         ref long maxMergedSequence,
         ref long txGlobalSeq,
         ref long estimatedBatchBytes,
-        ref long maxBatchEventTicks)
+        ref long maxBatchEventTicks,
+        ref bool processRevisionDirty)
     {
         SqliteCommand cmd = _insertApiEventCmd!;
         cmd.Transaction = tx;
@@ -5116,6 +5549,9 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 cmd.Parameters[16].Value = (int)ClampGuestTelemetrySource(ev.Source);
                 cmd.Parameters[17].Value = categoryCode;
                 cmd.ExecuteNonQuery();
+
+                ProjectApiEventToUnifiedLocked(tx, globalSeq, ev, effectiveBootSeq, ref processRevisionDirty);
+                IncrementTimelineDensityLocked(tx, ev.TimestampUtc, apiDelta: 1, severity: ev.CallerTrustTier >= 2 ? 3 : 0);
 
                 if (ev.TimestampUtc.UtcTicks > maxBatchEventTicks)
                 {
@@ -5180,6 +5616,11 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 globalSeq,
                 TelemetryTrustLevel.GuestReported,
                 ClampGuestTelemetrySource(sig.Source));
+            IncrementTimelineDensityLocked(
+                tx,
+                sig.TimestampUtc,
+                signalDelta: 1,
+                severity: Enum.IsDefined(sig.Severity) ? (int)sig.Severity : 0);
 
             if (sig.TimestampUtc.UtcTicks > maxBatchEventTicks)
             {
@@ -5600,10 +6041,42 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             using (SqliteTransaction tx = _connection.BeginTransaction())
             {
                 int eventDeleted = 0;
-                eventDeleted += DeleteOldestRowsFractionLocked(tx, "file_events", CounterMetricFiles, flagColumn: null, flagCounterMetric: null, pruneFraction);
-                eventDeleted += DeleteOldestRowsFractionLocked(tx, "registry_events", CounterMetricRegistry, flagColumn: "is_persistence", flagCounterMetric: CounterMetricPersistenceReg, pruneFraction);
-                eventDeleted += DeleteOldestRowsFractionLocked(tx, "network_events", CounterMetricNetwork, flagColumn: "is_blocked", flagCounterMetric: CounterMetricBlockedNet, pruneFraction);
-                eventDeleted += DeleteOldestRowsFractionLocked(tx, "api_events", CounterMetricApi, flagColumn: null, flagCounterMetric: null, pruneFraction);
+                var prunedTables = new List<(string TableName, long CutoffSequence)>(4);
+
+                (int fDel, long fCut) = DeleteOldestRowsFractionLocked(tx, "file_events", CounterMetricFiles, flagColumn: null, flagCounterMetric: null, pruneFraction);
+                eventDeleted += fDel;
+                if (fDel > 0)
+                {
+                    prunedTables.Add(("file_events", fCut));
+                }
+
+                (int rDel, long rCut) = DeleteOldestRowsFractionLocked(tx, "registry_events", CounterMetricRegistry, flagColumn: "is_persistence", flagCounterMetric: CounterMetricPersistenceReg, pruneFraction);
+                eventDeleted += rDel;
+                if (rDel > 0)
+                {
+                    prunedTables.Add(("registry_events", rCut));
+                }
+
+                (int nDel, long nCut) = DeleteOldestRowsFractionLocked(tx, "network_events", CounterMetricNetwork, flagColumn: "is_blocked", flagCounterMetric: CounterMetricBlockedNet, pruneFraction);
+                eventDeleted += nDel;
+                if (nDel > 0)
+                {
+                    prunedTables.Add(("network_events", nCut));
+                }
+
+                (int aDel, long aCut) = DeleteOldestRowsFractionLocked(tx, "api_events", CounterMetricApi, flagColumn: null, flagCounterMetric: null, pruneFraction);
+                eventDeleted += aDel;
+                if (aDel > 0)
+                {
+                    prunedTables.Add(("api_events", aCut));
+                }
+
+                if (prunedTables.Count > 0)
+                {
+                    CascadePruneUnifiedEventsLocked(tx, prunedTables);
+                    PruneTimelineDensityBeforeOldestSurvivingLocked(tx);
+                }
+
                 // security_signals (10k cap), telemetry_health_metrics (5k cap), detection_findings (512 cap),
                 // detection_slices (8,640 cap), and detection_reports (16 cap) are exempt from rolling event
                 // quota eviction so floods can never erase security alerts or detection verdicts.
@@ -5714,7 +6187,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         return deleted;
     }
 
-    private int DeleteOldestRowsFractionLocked(
+    private (int Deleted, long CutoffSequence) DeleteOldestRowsFractionLocked(
         SqliteTransaction tx,
         string tableName,
         string counterMetric,
@@ -5725,29 +6198,39 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         long count = ReadCounterInTxLocked(tx, counterMetric, $"SELECT COUNT(*) FROM {tableName};");
         if (count <= 0)
         {
-            return 0;
+            return (0, 0);
         }
 
         long dropCount = Math.Max(1L, (long)Math.Ceiling(count * pruneFraction));
         long offset = Math.Min(count - 1L, dropCount - 1L);
+
+        long cutoffSeq;
+        using (SqliteCommand cutoffCmd = _connection.CreateCommand())
+        {
+            cutoffCmd.Transaction = tx;
+            cutoffCmd.CommandText = $"SELECT sequence FROM {tableName} ORDER BY sequence ASC LIMIT 1 OFFSET @offset;";
+            cutoffCmd.Parameters.AddWithValue("@offset", offset);
+            object? scalar = cutoffCmd.ExecuteScalar();
+            if (scalar is null or DBNull)
+            {
+                return (0, 0);
+            }
+
+            cutoffSeq = Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+        }
 
         int deleted = 0;
         int deletedFlagged = 0;
 
         using SqliteCommand deleteCmd = _connection.CreateCommand();
         deleteCmd.Transaction = tx;
-        deleteCmd.Parameters.AddWithValue("@offset", offset);
+        deleteCmd.Parameters.AddWithValue("@cutoff", cutoffSeq);
 
         if (!string.IsNullOrEmpty(flagColumn) && !string.IsNullOrEmpty(flagCounterMetric))
         {
             deleteCmd.CommandText = $"""
                 DELETE FROM {tableName}
-                WHERE sequence <= (
-                    SELECT sequence
-                    FROM {tableName}
-                    ORDER BY sequence ASC
-                    LIMIT 1 OFFSET @offset
-                )
+                WHERE sequence <= @cutoff
                 RETURNING {flagColumn};
                 """;
             using SqliteDataReader reader = deleteCmd.ExecuteReader();
@@ -5762,15 +6245,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         }
         else
         {
-            deleteCmd.CommandText = $"""
-                DELETE FROM {tableName}
-                WHERE sequence <= (
-                    SELECT sequence
-                    FROM {tableName}
-                    ORDER BY sequence ASC
-                    LIMIT 1 OFFSET @offset
-                );
-                """;
+            deleteCmd.CommandText = $"DELETE FROM {tableName} WHERE sequence <= @cutoff;";
             deleted = deleteCmd.ExecuteNonQuery();
         }
 
@@ -5783,7 +6258,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             }
         }
 
-        return deleted;
+        return (deleted, cutoffSeq);
     }
 
     private int DeleteOldestByRowIdFractionLocked(SqliteTransaction tx, string tableName, double pruneFraction)
@@ -5867,9 +6342,16 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         return value.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
     }
 
-    private static DateTimeOffset ParseUtc(string raw)
+    private static DateTimeOffset ParseUtc(string? raw)
     {
-        return DateTimeOffset.Parse(raw, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return DateTimeOffset.UnixEpoch;
+        }
+
+        return DateTimeOffset.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTimeOffset parsed)
+            ? parsed
+            : DateTimeOffset.UnixEpoch;
     }
 
     private static DateTimeOffset FromUtcTicks(long ticks)

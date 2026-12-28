@@ -151,7 +151,9 @@ public sealed record TelemetryApiEvent(
     string? CallerModule = null,
     uint Flags = 0,
     string? Detail = null,
-    TelemetrySource Source = TelemetrySource.UserApiHook);
+    TelemetrySource Source = TelemetrySource.UserApiHook,
+    int TargetProcessId = 0,
+    ushort AuxPort = 0);
 
 public sealed record TelemetrySecuritySignal(
     long Sequence,
@@ -290,7 +292,9 @@ public sealed record TelemetryPageQueryRequest(
     bool IncludeIcons = true,
     TelemetryFilterGroup? FilterGroup = null,
     long? CursorSequence = null,
-    string? CursorDirection = null);
+    string? CursorDirection = null,
+    int ProcessId = 0,
+    ulong ProcessStartKey = 0);
 
 public sealed record TelemetryPageResponse(
     string SandboxId,
@@ -350,7 +354,8 @@ public sealed record SandboxTimelineRequest(
     string? SearchText = null,
     int BucketCount = 128,
     bool IncludeProcessSpans = true,
-    bool IncludeDensityBuckets = true);
+    bool IncludeDensityBuckets = true,
+    DateTimeOffset? SeekTimestampUtc = null);
 
 public sealed record TimelineProcessSpanDto(
     string InstanceKey,
@@ -407,6 +412,107 @@ public sealed record SandboxTimelineResponse(
     IReadOnlyList<TimelineProcessSpanDto> ProcessSpans,
     IReadOnlyList<TimelineDensityBucketDto> DensityBuckets,
     IReadOnlyList<TimelineEventDto> Events);
+
+public enum UnifiedBehaviorDomain
+{
+    Files = 0,
+    Registry = 1,
+    Network = 2,
+    Api = 3,
+}
+
+[Flags]
+public enum UnifiedSourceMask
+{
+    None = 0,
+    Etw = 1,
+    Api = 2,
+    EtwAndApi = Etw | Api,
+}
+
+public sealed record UnifiedBehaviorEventDto(
+    long UnifiedSeq,
+    UnifiedBehaviorDomain Domain,
+    string? Subcategory,
+    string AnchorTable,
+    long AnchorSeq,
+    DateTimeOffset TimestampUtc,
+    UnifiedSourceMask Sources,
+    string Action,
+    string Target,
+    string? DetailSummary,
+    bool IsFlagged,
+    int ProcessId,
+    ulong ProcessStartKey,
+    string? ProcessName,
+    string? PrimaryApiName,
+    string? ReturnStatus,
+    uint CallerTrustTier,
+    int LinkedRecordCount,
+    long SizeOrBytes = 0,
+    bool CanExtract = false,
+    string? Sha256 = null,
+    string? OldPath = null,
+    string? ValueName = null,
+    string? ValueData = null,
+    bool IsPersistence = false,
+    string? Protocol = null,
+    int RemotePort = 0,
+    string? DomainName = null,
+    bool IsBlocked = false,
+    string? ModuleName = null,
+    string? CallerModule = null,
+    int ThreadId = 0);
+
+public sealed record UnifiedBehaviorEvidenceRef(
+    string SourceTable,
+    long SourceSeq,
+    string SourceKind,
+    DateTimeOffset TimestampUtc,
+    string Summary,
+    string? Detail = null);
+
+public sealed record UnifiedBehaviorPageRequest(
+    string SandboxId,
+    UnifiedBehaviorDomain Domain,
+    int Page = 1,
+    int PageSize = 50,
+    string? SearchText = null,
+    string? SourceFilter = null,
+    string? SubcategoryFilter = null,
+    int? ProcessId = null,
+    ulong? ProcessStartKey = null,
+    bool FlaggedOnly = false,
+    string? SortColumn = null,
+    bool SortDescending = true,
+    string? LocateItemKey = null,
+    long? CursorSequence = null,
+    string? CursorDirection = null,
+    TelemetryFilterGroup? FilterGroup = null);
+
+public sealed record UnifiedBehaviorPageResponse(
+    string SandboxId,
+    UnifiedBehaviorDomain Domain,
+    int Page,
+    int PageSize,
+    int TotalCount,
+    int TotalPages,
+    long LastSequence,
+    IReadOnlyList<UnifiedBehaviorEventDto> Items,
+    int? LocatedRowIndexOnPage = null,
+    bool IsLegacyReadOnlyFallback = false,
+    IReadOnlyDictionary<int, string>? ProcessImagePathsByPid = null);
+
+public sealed record UnifiedBehaviorEvidenceRequest(
+    string SandboxId,
+    long UnifiedSeq,
+    string? FallbackTable = null,
+    long FallbackSeq = 0);
+
+public sealed record UnifiedBehaviorEvidenceResponse(
+    string SandboxId,
+    long UnifiedSeq,
+    IReadOnlyList<UnifiedBehaviorEvidenceRef> Records);
 
 public sealed record ExtractArtifactsRequest(
     string SandboxId,

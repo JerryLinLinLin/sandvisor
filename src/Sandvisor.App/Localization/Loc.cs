@@ -1459,6 +1459,26 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string InspectorClearRecordTooltip => GetApp("Inspector.ClearRecordTooltip");
     public string InspectorDeleteConfirmTitle => GetApp("Inspector.DeleteConfirmTitle");
     public string InspectorClearConfirmTitle => GetApp("Inspector.ClearConfirmTitle");
+    public string InspectorSourceFilterAll => GetApp("Inspector.SourceFilterAll");
+    public string InspectorSourceFilterEtwOnly => GetApp("Inspector.SourceFilterEtwOnly");
+    public string InspectorSourceFilterApiOnly => GetApp("Inspector.SourceFilterApiOnly");
+    public string InspectorColSource => GetApp("Inspector.ColSource");
+    public string InspectorApiCatMemoryInjection => GetApp("Inspector.ApiCatMemoryInjection");
+    public string InspectorDrawerTabOverview => GetApp("Inspector.DrawerTabOverview");
+    public string InspectorDrawerRawRecordsEmpty => GetApp("Inspector.DrawerRawRecordsEmpty");
+    public string InspectorChartModePanTooltip => GetApp("Inspector.ChartModePanTooltip");
+    public string InspectorChartModeBoxZoomTooltip => GetApp("Inspector.ChartModeBoxZoomTooltip");
+    public string InspectorChartAutoFitYTooltip => GetApp("Inspector.ChartAutoFitYTooltip");
+    public string InspectorChartFollowLiveTooltip => GetApp("Inspector.ChartFollowLiveTooltip");
+    public string InspectorChartResetZoomTooltip => GetApp("Inspector.ChartResetZoomTooltip");
+    public string InspectorChartShortcutsTip => GetApp("Inspector.ChartShortcutsTip");
+    public string InspectorGraphShortcutsTip => GetApp("Inspector.GraphShortcutsTip");
+    public string InspectorTimelineShortcutsTip => GetApp("Inspector.TimelineShortcutsTip");
+    public string InspectorTimelineResetOverviewTooltip => GetApp("Inspector.TimelineResetOverviewTooltip");
+    public string InspectorTimelineLoadFailedFallback => GetApp("Inspector.TimelineLoadFailedFallback");
+    public string InspectorTimelineRetryButton => GetApp("Inspector.TimelineRetryButton");
+    public string InspectorReportTelemetryComplete => GetApp("Inspector.ReportTelemetryComplete");
+    public string InspectorReportTelemetryPartial => GetApp("Inspector.ReportTelemetryPartial");
 
     public static bool HasAppKey(string? key) => AppStrings.HasKey(key);
 

@@ -8,7 +8,8 @@ namespace Sandvisor.App.Controls;
 
 /// <summary>
 /// Lightweight per-row Gantt lifespan bar rendered inside a virtualized
-/// <c>ListBox.VirtualizedFlatList</c> process row (zero unbounded canvas height, zero O(N) hit-test, zero PushOpacity).
+/// <c>ListBox.VirtualizedFlatList</c> process row, mapped onto the zoomed <see cref="ViewFromSeconds"/>..
+/// <see cref="ViewToSeconds"/> viewport in lockstep with the top ruler and playhead needle.
 /// </summary>
 public sealed class TimelineGanttRowControl : Control
 {
@@ -21,11 +22,11 @@ public sealed class TimelineGanttRowControl : Control
     public static readonly StyledProperty<double> DurationSecondsProperty =
         AvaloniaProperty.Register<TimelineGanttRowControl, double>(nameof(DurationSeconds), 60.0);
 
-    public static readonly StyledProperty<double> FromSecondsProperty =
-        AvaloniaProperty.Register<TimelineGanttRowControl, double>(nameof(FromSeconds), 0.0);
+    public static readonly StyledProperty<double> ViewFromSecondsProperty =
+        AvaloniaProperty.Register<TimelineGanttRowControl, double>(nameof(ViewFromSeconds), 0.0);
 
-    public static readonly StyledProperty<double> ToSecondsProperty =
-        AvaloniaProperty.Register<TimelineGanttRowControl, double>(nameof(ToSeconds), 60.0);
+    public static readonly StyledProperty<double> ViewToSecondsProperty =
+        AvaloniaProperty.Register<TimelineGanttRowControl, double>(nameof(ViewToSeconds), 60.0);
 
     public static readonly StyledProperty<TelemetrySignalSeverity> MaxSeverityProperty =
         AvaloniaProperty.Register<TimelineGanttRowControl, TelemetrySignalSeverity>(nameof(MaxSeverity));
@@ -35,7 +36,6 @@ public sealed class TimelineGanttRowControl : Control
 
     private ThemeVariant? _cachedTheme;
     private IBrush? _trackBrush;
-    private IBrush? _maskBrush;
     private IBrush? _accentFillBrush;
     private IBrush? _warnFillBrush;
     private IBrush? _dangerFillBrush;
@@ -49,8 +49,8 @@ public sealed class TimelineGanttRowControl : Control
             StartSecondsProperty,
             EndSecondsProperty,
             DurationSecondsProperty,
-            FromSecondsProperty,
-            ToSecondsProperty,
+            ViewFromSecondsProperty,
+            ViewToSecondsProperty,
             MaxSeverityProperty,
             IsAliveProperty);
     }
@@ -61,9 +61,9 @@ public sealed class TimelineGanttRowControl : Control
 
     public double DurationSeconds { get => GetValue(DurationSecondsProperty); set => SetValue(DurationSecondsProperty, value); }
 
-    public double FromSeconds { get => GetValue(FromSecondsProperty); set => SetValue(FromSecondsProperty, value); }
+    public double ViewFromSeconds { get => GetValue(ViewFromSecondsProperty); set => SetValue(ViewFromSecondsProperty, value); }
 
-    public double ToSeconds { get => GetValue(ToSecondsProperty); set => SetValue(ToSecondsProperty, value); }
+    public double ViewToSeconds { get => GetValue(ViewToSecondsProperty); set => SetValue(ViewToSecondsProperty, value); }
 
     public TelemetrySignalSeverity MaxSeverity { get => GetValue(MaxSeverityProperty); set => SetValue(MaxSeverityProperty, value); }
 
@@ -95,13 +95,22 @@ public sealed class TimelineGanttRowControl : Control
         EnsureThemeCache();
 
         double dur = Math.Max(1.0, DurationSeconds);
-        double XOf(double sec) => Math.Clamp(sec, 0.0, dur) / dur * trackW;
+        double viewFrom = Math.Clamp(ViewFromSeconds, 0.0, dur);
+        double viewTo = ViewToSeconds > viewFrom + 0.05 ? Math.Clamp(ViewToSeconds, viewFrom + 0.25, dur) : dur;
+        double viewSpan = Math.Max(0.25, viewTo - viewFrom);
+
+        double XOf(double sec) => Math.Clamp((sec - viewFrom) / viewSpan, 0.0, 1.0) * trackW;
 
         var trackRect = new Rect(0.0, 4.0, trackW, Math.Max(4.0, trackH - 8.0));
         context.DrawRectangle(_trackBrush!, null, new RoundedRect(trackRect, 4.0));
 
-        double bx0 = XOf(StartSeconds);
-        double bx1 = Math.Max(bx0 + 6.0, XOf(EndSeconds));
+        if (EndSeconds < viewFrom || StartSeconds > viewTo)
+        {
+            return;
+        }
+
+        double bx0 = XOf(Math.Max(StartSeconds, viewFrom));
+        double bx1 = Math.Max(bx0 + 6.0, XOf(Math.Min(EndSeconds, viewTo)));
         bx1 = Math.Min(trackW, bx1);
         var barRect = new Rect(bx0, trackRect.Y + 2.0, Math.Max(4.0, bx1 - bx0), Math.Max(4.0, trackRect.Height - 4.0));
 
@@ -124,18 +133,6 @@ public sealed class TimelineGanttRowControl : Control
         }
 
         context.DrawRectangle(fillBrush, strokePen, new RoundedRect(barRect, 3.5));
-
-        if (FromSeconds > 0.1)
-        {
-            double fx = XOf(FromSeconds);
-            context.DrawRectangle(_maskBrush!, null, new Rect(0.0, trackRect.Y, fx, trackRect.Height));
-        }
-
-        if (ToSeconds < dur - 0.1)
-        {
-            double tx = XOf(ToSeconds);
-            context.DrawRectangle(_maskBrush!, null, new Rect(tx, trackRect.Y, trackW - tx, trackRect.Height));
-        }
     }
 
     private void OnThemeChanged(object? sender, EventArgs e)
@@ -153,13 +150,11 @@ public sealed class TimelineGanttRowControl : Control
 
         _cachedTheme = ActualThemeVariant;
         Color subtleBg = ResolveColor("SubtleBgBrush", Color.Parse("#F6F7FA"));
-        Color railBg = ResolveColor("RailBgBrush", Color.Parse("#F3F5F8"));
         Color accentColor = ResolveColor("AccentTextBrush", Color.Parse("#0066CC"));
         Color warnColor = ResolveColor("DotWarnBrush", Color.Parse("#D97706"));
         Color dangerColor = ResolveColor("DangerBrush", Color.Parse("#DC2626"));
 
         _trackBrush = new SolidColorBrush(subtleBg);
-        _maskBrush = new SolidColorBrush(Color.FromArgb(165, railBg.R, railBg.G, railBg.B));
         _accentFillBrush = new SolidColorBrush(Color.FromArgb(34, accentColor.R, accentColor.G, accentColor.B));
         _warnFillBrush = new SolidColorBrush(Color.FromArgb(38, warnColor.R, warnColor.G, warnColor.B));
         _dangerFillBrush = new SolidColorBrush(Color.FromArgb(40, dangerColor.R, dangerColor.G, dangerColor.B));

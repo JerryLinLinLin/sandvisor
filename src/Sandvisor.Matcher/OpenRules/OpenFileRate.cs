@@ -131,6 +131,12 @@ internal sealed class OpenFileRateSession(FileRateState state)
         state.ResetCurrentWindows();
     }
 
+    internal void ClearBatchPartial()
+    {
+        Partial = false;
+        state.ClearBatchPartial();
+    }
+
     internal IReadOnlyList<RateTrigger> Observe(OpenEvent item)
     {
         string action = item.Event switch
@@ -159,8 +165,7 @@ internal sealed class OpenFileRateSession(FileRateState state)
 
         if (action == "Renamed" && string.IsNullOrWhiteSpace(oldPath))
         {
-            // Incomplete rename evidence marks partial coverage without wiping global sliding buckets across all actors.
-            Partial = true;
+            // Uncached rename source handle is a cache miss, not a telemetry drop; skip silently without poisoning coverage.
             return [];
         }
 

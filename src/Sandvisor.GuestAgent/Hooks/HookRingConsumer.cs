@@ -856,6 +856,30 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         DateTimeOffset timestamp = ConvertFileTimeUtc(rec.TimestampFileTime);
         (string? processName, ulong processStartKey) = ResolveProcessContext(session);
 
+        // Extract deterministic target child PID packed by sv_hooks_process.c into high 32 bits of AuxValue,
+        // and server port packed by sv_hooks_network.c HookWinHttpConnect into low 16 bits of AuxValue.
+        int targetProcessId = 0;
+        ushort auxPort = 0;
+        if (string.Equals(apiName, "NtCreateUserProcess", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(apiName, "CreateProcessInternalW", StringComparison.OrdinalIgnoreCase))
+        {
+            uint packedChildPid = unchecked((uint)(rec.AuxValue >> 32));
+            if (packedChildPid > 0 && packedChildPid <= int.MaxValue)
+            {
+                targetProcessId = unchecked((int)packedChildPid);
+            }
+        }
+        else if (string.Equals(apiName, "WinHttpConnect", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(apiName, "InternetConnectW", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(apiName, "InternetConnectA", StringComparison.OrdinalIgnoreCase))
+        {
+            ulong rawPort = rec.AuxValue & 0xFFFFUL;
+            if (rawPort > 0 && rawPort <= ushort.MaxValue)
+            {
+                auxPort = unchecked((ushort)rawPort);
+            }
+        }
+
         _telemetryCollector.RecordApiEvent(new TelemetryApiEvent(
             Sequence: 0,
             TimestampUtc: timestamp,
@@ -873,7 +897,9 @@ internal sealed unsafe class HookRingConsumer : IDisposable
             CallerModule: callerModule,
             Flags: rec.EventFlags,
             Detail: detail,
-            Source: TelemetrySource.UserApiHook));
+            Source: TelemetrySource.UserApiHook,
+            TargetProcessId: targetProcessId,
+            AuxPort: auxPort));
 
         if (rec.CallerTrustTier >= (uint)SvCallerTrustTier.App
             && rec.ApiId != (uint)SvApiId.HookInitialized

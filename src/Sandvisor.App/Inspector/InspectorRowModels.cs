@@ -29,6 +29,7 @@ public enum FileSortColumn
     Path = 3,
     Process = 4,
     Size = 5,
+    Source = 6,
 }
 
 public enum ArtifactSortColumn
@@ -48,6 +49,7 @@ public enum RegistrySortColumn
     Action = 2,
     KeyPath = 3,
     Process = 4,
+    Source = 5,
 }
 
 public enum NetworkSortColumn
@@ -58,6 +60,7 @@ public enum NetworkSortColumn
     Destination = 3,
     Process = 4,
     Status = 5,
+    Source = 6,
 }
 
 public enum ApiSortColumn
@@ -622,6 +625,45 @@ public sealed record InspectorDetailSignalItem(
     public bool HasAttackId => !string.IsNullOrWhiteSpace(AttackId);
 }
 
+public sealed partial class UnifiedSourceFilterOption : ObservableObject
+{
+    private readonly Func<string> _labelFactory;
+
+    public UnifiedSourceFilterOption(string key, Func<string> labelFactory)
+    {
+        Key = key;
+        _labelFactory = labelFactory;
+    }
+
+    public string Key { get; }
+
+    public string Label => _labelFactory();
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(Label));
+    }
+
+    public override string ToString() => Label;
+}
+
+public sealed record InspectorDetailEvidenceItem(
+    string SourceKind,
+    string SourceTable,
+    long SourceSeq,
+    DateTimeOffset TimestampUtc,
+    string Summary,
+    string? Detail)
+{
+    public string TimeDisplay => TimestampUtc.ToLocalTime().ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture);
+
+    public bool HasDetail => !string.IsNullOrWhiteSpace(Detail);
+
+    public bool IsApiSource => string.Equals(SourceKind, "API", StringComparison.OrdinalIgnoreCase);
+
+    public string SequenceLabel => string.Create(CultureInfo.InvariantCulture, $"#{SourceSeq}");
+}
+
 public sealed partial class InspectorApiCategoryChip : ObservableObject
 {
     private readonly Func<string> _labelFactory;
@@ -965,12 +1007,57 @@ public sealed partial class InspectorArtifactRow : ObservableObject
 
 public sealed partial class InspectorFileRow : ObservableObject
 {
-    public InspectorFileRow(TelemetryFileEvent record)
+    public InspectorFileRow(TelemetryFileEvent record, UnifiedBehaviorEventDto? unified = null)
     {
         Record = record;
+        UnifiedRecord = unified;
+        Sources = unified?.Sources ?? (record.Source == TelemetrySource.UserApiHook ? UnifiedSourceMask.Api : UnifiedSourceMask.Etw);
+    }
+
+    public InspectorFileRow(UnifiedBehaviorEventDto unified)
+        : this(
+            new TelemetryFileEvent(
+                Sequence: unified.AnchorSeq > 0 ? unified.AnchorSeq : unified.UnifiedSeq,
+                TimestampUtc: unified.TimestampUtc,
+                Action: unified.Action,
+                Path: unified.Target,
+                ProcessName: unified.ProcessName ?? string.Empty,
+                ProcessId: unified.ProcessId,
+                SizeBytes: unified.SizeOrBytes,
+                Sha256: unified.Sha256,
+                CanExtract: unified.CanExtract,
+                Source: unified.Sources == UnifiedSourceMask.Api
+                    ? TelemetrySource.UserApiHook
+                    : (unified.ProcessId <= 0 && (string.IsNullOrWhiteSpace(unified.ProcessName) || string.Equals(unified.ProcessName, "DiskDiff", StringComparison.OrdinalIgnoreCase)))
+                        ? TelemetrySource.DiskDiff
+                        : TelemetrySource.LiveKernel,
+                OldPath: unified.OldPath,
+                ProcessStartKey: unified.ProcessStartKey),
+            unified)
+    {
     }
 
     public TelemetryFileEvent Record { get; }
+
+    public UnifiedBehaviorEventDto? UnifiedRecord { get; }
+
+    public UnifiedSourceMask Sources { get; }
+
+    public long UnifiedSeq => UnifiedRecord?.UnifiedSeq ?? Record.Sequence;
+
+    public int LinkedRecordCount => Math.Max(1, UnifiedRecord?.LinkedRecordCount ?? 1);
+
+    public string ItemKey => UnifiedRecord is not null
+        ? (string.Equals(UnifiedRecord.AnchorTable, "file_events", StringComparison.OrdinalIgnoreCase) && UnifiedRecord.AnchorSeq > 0
+            ? $"file:{UnifiedRecord.AnchorSeq}"
+            : $"unified:{UnifiedRecord.UnifiedSeq}")
+        : $"file:{Record.Sequence}";
+
+    public string SourceBadgeText => FormatSourceMaskBadge(Sources);
+
+    public bool IsDualSource => Sources == UnifiedSourceMask.EtwAndApi;
+
+    public bool IsApiOnlySource => Sources == UnifiedSourceMask.Api;
 
     public long Sequence => Record.Sequence;
 
@@ -1011,16 +1098,67 @@ public sealed partial class InspectorFileRow : ObservableObject
         OnPropertyChanged(nameof(ProcessDisplay));
         OnPropertyChanged(nameof(ArtifactText));
     }
+
+    internal static string FormatSourceMaskBadge(UnifiedSourceMask mask) => mask switch
+    {
+        UnifiedSourceMask.EtwAndApi => "ETW + API",
+        UnifiedSourceMask.Api => "API",
+        _ => "ETW",
+    };
 }
 
 public sealed partial class InspectorRegistryRow : ObservableObject
 {
-    public InspectorRegistryRow(TelemetryRegistryEvent record)
+    public InspectorRegistryRow(TelemetryRegistryEvent record, UnifiedBehaviorEventDto? unified = null)
     {
         Record = record;
+        UnifiedRecord = unified;
+        Sources = unified?.Sources ?? (record.Source == TelemetrySource.UserApiHook ? UnifiedSourceMask.Api : UnifiedSourceMask.Etw);
+    }
+
+    public InspectorRegistryRow(UnifiedBehaviorEventDto unified)
+        : this(
+            new TelemetryRegistryEvent(
+                Sequence: unified.AnchorSeq > 0 ? unified.AnchorSeq : unified.UnifiedSeq,
+                TimestampUtc: unified.TimestampUtc,
+                Action: unified.Action,
+                KeyPath: unified.Target,
+                ValueName: unified.ValueName,
+                ValueData: unified.ValueData ?? unified.DetailSummary,
+                ProcessName: unified.ProcessName ?? string.Empty,
+                ProcessId: unified.ProcessId,
+                IsPersistence: unified.IsPersistence,
+                Source: unified.Sources == UnifiedSourceMask.Api
+                    ? TelemetrySource.UserApiHook
+                    : (unified.ProcessId <= 0 && (string.IsNullOrWhiteSpace(unified.ProcessName) || string.Equals(unified.ProcessName, "DiskDiff", StringComparison.OrdinalIgnoreCase)))
+                        ? TelemetrySource.DiskDiff
+                        : TelemetrySource.LiveKernel,
+                ProcessStartKey: unified.ProcessStartKey),
+            unified)
+    {
     }
 
     public TelemetryRegistryEvent Record { get; }
+
+    public UnifiedBehaviorEventDto? UnifiedRecord { get; }
+
+    public UnifiedSourceMask Sources { get; }
+
+    public long UnifiedSeq => UnifiedRecord?.UnifiedSeq ?? Record.Sequence;
+
+    public int LinkedRecordCount => Math.Max(1, UnifiedRecord?.LinkedRecordCount ?? 1);
+
+    public string ItemKey => UnifiedRecord is not null
+        ? (string.Equals(UnifiedRecord.AnchorTable, "registry_events", StringComparison.OrdinalIgnoreCase) && UnifiedRecord.AnchorSeq > 0
+            ? $"reg:{UnifiedRecord.AnchorSeq}"
+            : $"unified:{UnifiedRecord.UnifiedSeq}")
+        : $"reg:{Record.Sequence}";
+
+    public string SourceBadgeText => InspectorFileRow.FormatSourceMaskBadge(Sources);
+
+    public bool IsDualSource => Sources == UnifiedSourceMask.EtwAndApi;
+
+    public bool IsApiOnlySource => Sources == UnifiedSourceMask.Api;
 
     public long Sequence => Record.Sequence;
 
@@ -1056,12 +1194,53 @@ public sealed partial class InspectorRegistryRow : ObservableObject
 
 public sealed partial class InspectorNetworkRow : ObservableObject
 {
-    public InspectorNetworkRow(TelemetryNetworkEvent record)
+    public InspectorNetworkRow(TelemetryNetworkEvent record, UnifiedBehaviorEventDto? unified = null)
     {
         Record = record;
+        UnifiedRecord = unified;
+        Sources = unified?.Sources ?? (record.Source == TelemetrySource.UserApiHook ? UnifiedSourceMask.Api : UnifiedSourceMask.Etw);
+    }
+
+    public InspectorNetworkRow(UnifiedBehaviorEventDto unified)
+        : this(
+            new TelemetryNetworkEvent(
+                Sequence: unified.AnchorSeq > 0 ? unified.AnchorSeq : unified.UnifiedSeq,
+                TimestampUtc: unified.TimestampUtc,
+                Protocol: !string.IsNullOrWhiteSpace(unified.Protocol) ? unified.Protocol : unified.Action,
+                RemoteEndpoint: ResolveRemoteEndpoint(unified),
+                RemotePort: (ushort)Math.Clamp(unified.RemotePort, 0, ushort.MaxValue),
+                DomainName: unified.DomainName,
+                ProcessName: unified.ProcessName ?? string.Empty,
+                ProcessId: unified.ProcessId,
+                BytesSent: unified.SizeOrBytes,
+                IsBlocked: unified.IsBlocked,
+                Source: unified.Sources == UnifiedSourceMask.Api ? TelemetrySource.UserApiHook : TelemetrySource.LiveKernel,
+                ProcessStartKey: unified.ProcessStartKey),
+            unified)
+    {
     }
 
     public TelemetryNetworkEvent Record { get; }
+
+    public UnifiedBehaviorEventDto? UnifiedRecord { get; }
+
+    public UnifiedSourceMask Sources { get; }
+
+    public long UnifiedSeq => UnifiedRecord?.UnifiedSeq ?? Record.Sequence;
+
+    public int LinkedRecordCount => Math.Max(1, UnifiedRecord?.LinkedRecordCount ?? 1);
+
+    public string ItemKey => UnifiedRecord is not null
+        ? (string.Equals(UnifiedRecord.AnchorTable, "network_events", StringComparison.OrdinalIgnoreCase) && UnifiedRecord.AnchorSeq > 0
+            ? $"net:{UnifiedRecord.AnchorSeq}"
+            : $"unified:{UnifiedRecord.UnifiedSeq}")
+        : $"net:{Record.Sequence}";
+
+    public string SourceBadgeText => InspectorFileRow.FormatSourceMaskBadge(Sources);
+
+    public bool IsDualSource => Sources == UnifiedSourceMask.EtwAndApi;
+
+    public bool IsApiOnlySource => Sources == UnifiedSourceMask.Api;
 
     public long Sequence => Record.Sequence;
 
@@ -1093,17 +1272,96 @@ public sealed partial class InspectorNetworkRow : ObservableObject
         OnPropertyChanged(nameof(StatusText));
         OnPropertyChanged(nameof(ProcessDisplay));
     }
+
+    private static string ResolveRemoteEndpoint(UnifiedBehaviorEventDto unified)
+    {
+        if (!string.IsNullOrWhiteSpace(unified.DomainName)
+            && !string.IsNullOrWhiteSpace(unified.DetailSummary))
+        {
+            string candidate = unified.DetailSummary.Trim();
+            if (System.Net.IPAddress.TryParse(candidate, out _))
+            {
+                return candidate;
+            }
+        }
+
+        return ExtractEndpointFromTarget(unified.Target);
+    }
+
+    private static string ExtractEndpointFromTarget(string target)
+    {
+        if (string.IsNullOrWhiteSpace(target))
+        {
+            return string.Empty;
+        }
+
+        if (target.StartsWith('['))
+        {
+            int close = target.IndexOf(']');
+            if (close > 1)
+            {
+                return target[1..close];
+            }
+        }
+
+        int lastColon = target.LastIndexOf(':');
+        if (lastColon > 0 && lastColon < target.Length - 1
+            && target.IndexOf(':') == lastColon
+            && ushort.TryParse(target.AsSpan(lastColon + 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
+        {
+            return target[..lastColon];
+        }
+
+        return target;
+    }
 }
 
 public sealed partial class InspectorApiRow : ObservableObject
 {
-    public InspectorApiRow(TelemetryApiEvent record, Bitmap? iconBitmap = null)
+    public InspectorApiRow(TelemetryApiEvent record, Bitmap? iconBitmap = null, UnifiedBehaviorEventDto? unified = null)
     {
         Record = record;
         IconBitmap = iconBitmap;
+        UnifiedRecord = unified;
+    }
+
+    public InspectorApiRow(UnifiedBehaviorEventDto unified, Bitmap? iconBitmap = null)
+        : this(
+            new TelemetryApiEvent(
+                Sequence: unified.AnchorSeq > 0 ? unified.AnchorSeq : unified.UnifiedSeq,
+                TimestampUtc: unified.TimestampUtc,
+                ApiId: 0,
+                Category: !string.IsNullOrWhiteSpace(unified.Subcategory) ? unified.Subcategory : "System",
+                ApiName: !string.IsNullOrWhiteSpace(unified.PrimaryApiName) ? unified.PrimaryApiName : unified.Action,
+                ModuleName: unified.ModuleName,
+                ArgumentsSummary: string.Equals(unified.Target, unified.PrimaryApiName, StringComparison.Ordinal) ? null : unified.Target,
+                ReturnStatus: unified.ReturnStatus,
+                Detail: unified.DetailSummary,
+                ProcessId: unified.ProcessId,
+                ThreadId: unified.ThreadId,
+                ProcessStartKey: unified.ProcessStartKey,
+                CallerTrustTier: unified.CallerTrustTier,
+                CallerModule: unified.CallerModule,
+                ProcessName: unified.ProcessName ?? string.Empty,
+                Source: TelemetrySource.UserApiHook),
+            iconBitmap,
+            unified)
+    {
     }
 
     public TelemetryApiEvent Record { get; }
+
+    public UnifiedBehaviorEventDto? UnifiedRecord { get; }
+
+    public long UnifiedSeq => UnifiedRecord?.UnifiedSeq ?? Record.Sequence;
+
+    public int LinkedRecordCount => Math.Max(1, UnifiedRecord?.LinkedRecordCount ?? 1);
+
+    public string ItemKey => UnifiedRecord is not null
+        ? (string.Equals(UnifiedRecord.AnchorTable, "api_events", StringComparison.OrdinalIgnoreCase) && UnifiedRecord.AnchorSeq > 0
+            ? $"api:{UnifiedRecord.AnchorSeq}"
+            : $"unified:{UnifiedRecord.UnifiedSeq}")
+        : $"api:{Record.Sequence}";
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasIcon))]
@@ -1126,7 +1384,7 @@ public sealed partial class InspectorApiRow : ObservableObject
 
     public string RawCategory => Record.Category;
 
-    public string CategoryDisplay => InspectorSignalTaxonomy.FormatCategoryLabel(Record.Category, Record.ModuleName);
+    public string CategoryDisplay => InspectorSignalTaxonomy.FormatCategoryLabel(Record.Category, Record.ModuleName, Record.ApiName);
 
     public string ApiName => Record.ApiName;
 
@@ -1142,7 +1400,7 @@ public sealed partial class InspectorApiRow : ObservableObject
 
     public bool IsFailedResult => InspectorViewModel.IsApiFailedReturnStatus(Record.ReturnStatus);
 
-    public bool IsCriticalRow => InspectorSignalTaxonomy.IsCriticalApiEvent(Record);
+    public bool IsCriticalRow => InspectorSignalTaxonomy.IsCriticalApiEvent(Record) || (UnifiedRecord?.IsFlagged == true && !IsSuspiciousCaller && !IsFailedResult);
 
     public bool IsWarnRow => !IsCriticalRow && (IsSuspiciousCaller || InspectorSignalTaxonomy.IsFlaggedApiEvent(Record));
 
@@ -1251,6 +1509,18 @@ public sealed class InspectorDetailViewModel
     public bool HasDetectionEvidence => DetectionEvidenceItems.Count > 0;
 
     public bool HasDetectionSection => HasDetectionRuleMeta || HasDetectionEvidence;
+
+    public long? UnifiedSeq { get; init; }
+
+    public string? FallbackEvidenceTable { get; init; }
+
+    public long FallbackEvidenceSeq { get; init; }
+
+    public int LinkedRecordCount { get; init; }
+
+    public UnifiedSourceMask Sources { get; init; }
+
+    public bool HasRawRecordsTab => UnifiedSeq is > 0;
 
     public string FormatForClipboard()
     {
@@ -1791,16 +2061,16 @@ public sealed partial class InspectorTimelineProcessRow : ObservableObject
         double startSeconds,
         double endSeconds,
         double durationSeconds,
-        double fromSeconds,
-        double toSeconds,
+        double viewFromSeconds,
+        double viewToSeconds,
         bool isSelected)
     {
         Span = span;
         StartSeconds = startSeconds;
         EndSeconds = endSeconds;
         DurationSeconds = durationSeconds;
-        FromSeconds = fromSeconds;
-        ToSeconds = toSeconds;
+        ViewFromSeconds = viewFromSeconds;
+        ViewToSeconds = viewToSeconds;
         IsSelected = isSelected;
     }
 
@@ -1823,10 +2093,10 @@ public sealed partial class InspectorTimelineProcessRow : ObservableObject
     public double DurationSeconds { get; }
 
     [ObservableProperty]
-    public partial double FromSeconds { get; set; }
+    public partial double ViewFromSeconds { get; set; }
 
     [ObservableProperty]
-    public partial double ToSeconds { get; set; }
+    public partial double ViewToSeconds { get; set; }
 
     public TelemetrySignalSeverity MaxSeverity => Span.MaxSeverity;
 

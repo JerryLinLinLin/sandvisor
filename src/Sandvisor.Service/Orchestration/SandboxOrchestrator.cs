@@ -688,6 +688,10 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                     await _telemetryCoordinator.HandleGetTelemetryOverviewAsync(requestId, caller, cancellationToken, request.IfNoneMatchEtag).ConfigureAwait(false),
                 "QUERYSANDBOXTELEMETRYPAGE" =>
                     await _telemetryCoordinator.HandleQuerySandboxTelemetryPageAsync(requestId, request.TelemetryPageQuery, caller, cancellationToken).ConfigureAwait(false),
+                "QUERYUNIFIEDBEHAVIORPAGE" =>
+                    await _telemetryCoordinator.HandleQueryUnifiedBehaviorPageAsync(requestId, request.UnifiedBehaviorPageQuery, caller, cancellationToken).ConfigureAwait(false),
+                "GETUNIFIEDBEHAVIOREVIDENCE" =>
+                    await _telemetryCoordinator.HandleGetUnifiedBehaviorEvidenceAsync(requestId, request.UnifiedBehaviorEvidenceQuery, caller, cancellationToken).ConfigureAwait(false),
                 "GETPROCESSICONS" =>
                     await _telemetryCoordinator.HandleGetProcessIconsAsync(requestId, request.ProcessIcons, caller, cancellationToken).ConfigureAwait(false),
                 "QUERYSANDBOXTIMELINE" =>
@@ -1604,6 +1608,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             or "GETSANDBOXTELEMETRYSUMMARY"
             or "GETTELEMETRYOVERVIEW"
             or "QUERYSANDBOXTELEMETRYPAGE"
+            or "QUERYUNIFIEDBEHAVIORPAGE"
+            or "GETUNIFIEDBEHAVIOREVIDENCE"
             or "GETPROCESSICONS"
             or "QUERYSANDBOXTIMELINE"
             or "GETDETECTIONANALYSIS"
