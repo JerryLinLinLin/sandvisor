@@ -288,7 +288,10 @@ public sealed partial class InspectorViewModel
         }
         finally
         {
-            IsLoadingAnalysis = false;
+            if (ReferenceEquals(_analysisQueryCts, linkedCts))
+            {
+                IsLoadingAnalysis = false;
+            }
         }
     }
 
@@ -313,7 +316,7 @@ public sealed partial class InspectorViewModel
         AnalysisHasCoverageGap = analysis.HasCoverageGap;
         AnalysisCoverageGapTooltip = !string.IsNullOrWhiteSpace(analysis.CoverageGapReason)
             ? analysis.CoverageGapReason
-            : Loc.Instance.InspectorAnalysisPartialCoverage;
+            : Loc.Instance.InspectorReportTelemetryPartial;
 
         IsDecisionUsingOfflineBaseline = analysis.IsUsingOfflineBaseline;
         ActiveDecisionModelDisplayName = analysis.IsUsingOfflineBaseline || string.IsNullOrWhiteSpace(analysis.ActiveDecisionModelName)

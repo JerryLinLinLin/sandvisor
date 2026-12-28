@@ -26,11 +26,14 @@ public sealed partial class NamedPipeBackendClient : ISandvisorBackendClient, ID
 
     private const int PipeConnectTimeoutMs = 1200;
     private const int MaxPooledConnections = 2;
+    private const int MaxConcurrentIdempotentReads = 6;
     private static readonly TimeSpan s_pooledConnectionIdleTimeout = TimeSpan.FromSeconds(30);
+    private static readonly int[] s_busyBackoffMs = [150, 350];
 
     private readonly string _pipeName;
     private readonly Func<CancellationToken, Task<bool>> _requestAdminElevationAsync;
     private readonly SemaphoreSlim _elevationGate = new(1, 1);
+    private readonly SemaphoreSlim _readConcurrencyGate = new(MaxConcurrentIdempotentReads, MaxConcurrentIdempotentReads);
     private readonly Lock _poolLock = new();
     private readonly List<PooledPipe> _idlePool = new(MaxPooledConnections);
     private long _elevationEpoch;
@@ -62,7 +65,7 @@ public sealed partial class NamedPipeBackendClient : ISandvisorBackendClient, ID
             : request;
 
         long elevationEpochBeforeSend = Volatile.Read(ref _elevationEpoch);
-        IpcResponse response = await SendCoreAsync(localizedRequest, cancellationToken);
+        IpcResponse response = await SendWithBackpressureAsync(localizedRequest, cancellationToken);
 
         if (!response.Success
             && string.Equals(response.ErrorCode, IpcErrorCodes.ElevationRequired, StringComparison.OrdinalIgnoreCase)
@@ -72,11 +75,46 @@ public sealed partial class NamedPipeBackendClient : ISandvisorBackendClient, ID
             bool elevated = await EnsureAdminSessionForRetryAsync(elevationEpochBeforeSend, cancellationToken);
             if (elevated)
             {
-                response = await SendCoreAsync(localizedRequest, cancellationToken);
+                response = await SendWithBackpressureAsync(localizedRequest, cancellationToken);
             }
         }
 
         return response;
+    }
+
+    private async Task<IpcResponse> SendWithBackpressureAsync(
+        IpcRequest localizedRequest,
+        CancellationToken cancellationToken)
+    {
+        bool isIdempotentRead = IsIdempotentReadCommand(localizedRequest.Command);
+        if (isIdempotentRead)
+        {
+            await _readConcurrencyGate.WaitAsync(cancellationToken);
+        }
+
+        try
+        {
+            IpcResponse response = await SendCoreAsync(localizedRequest, cancellationToken);
+            if (isIdempotentRead)
+            {
+                for (int attempt = 0; attempt < s_busyBackoffMs.Length
+                    && !response.Success
+                    && string.Equals(response.ErrorCode, IpcErrorCodes.Busy, StringComparison.OrdinalIgnoreCase); attempt++)
+                {
+                    await Task.Delay(s_busyBackoffMs[attempt], cancellationToken);
+                    response = await SendCoreAsync(localizedRequest, cancellationToken);
+                }
+            }
+
+            return response;
+        }
+        finally
+        {
+            if (isIdempotentRead)
+            {
+                _readConcurrencyGate.Release();
+            }
+        }
     }
 
     public async Task<IReadOnlyList<HostVpnAdapterInfo>> EnumerateHostVpnAdaptersAsync(
@@ -413,6 +451,7 @@ public sealed partial class NamedPipeBackendClient : ISandvisorBackendClient, ID
         _disposed = true;
         CloseIdleConnections();
         _elevationGate.Dispose();
+        _readConcurrencyGate.Dispose();
     }
 
     private async Task<bool> EnsureAdminSessionForRetryAsync(
@@ -544,8 +583,12 @@ public sealed partial class NamedPipeBackendClient : ISandvisorBackendClient, ID
 
                 if (pooledResponse is not null)
                 {
-                    ReturnPipeToPool(rented);
-                    rented = null;
+                    if (ShouldKeepPipeInPool(pooledResponse))
+                    {
+                        ReturnPipeToPool(rented);
+                        rented = null;
+                    }
+
                     return pooledResponse;
                 }
 
@@ -586,7 +629,7 @@ public sealed partial class NamedPipeBackendClient : ISandvisorBackendClient, ID
                 SandvisorIpcJsonContext.Default.IpcResponse,
                 cancellationToken);
 
-            if (response is not null && freshPipe.IsConnected)
+            if (response is not null && freshPipe.IsConnected && ShouldKeepPipeInPool(response))
             {
                 ReturnPipeToPool(freshPipe);
                 returned = true;
@@ -601,6 +644,17 @@ public sealed partial class NamedPipeBackendClient : ISandvisorBackendClient, ID
                 await freshPipe.DisposeAsync();
             }
         }
+    }
+
+    private static bool ShouldKeepPipeInPool(IpcResponse response)
+    {
+        if (response.Success)
+        {
+            return true;
+        }
+
+        return !string.Equals(response.ErrorCode, IpcErrorCodes.Busy, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(response.ErrorCode, IpcErrorCodes.UnauthorizedClient, StringComparison.OrdinalIgnoreCase);
     }
 
     private NamedPipeClientStream? TryRentPipe()
@@ -676,6 +730,8 @@ public sealed partial class NamedPipeBackendClient : ISandvisorBackendClient, ID
             || string.Equals(command, IpcCommands.GetSandboxTelemetrySummary, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.GetTelemetryOverview, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.QuerySandboxTelemetryPage, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, IpcCommands.QueryUnifiedBehaviorPage, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, IpcCommands.GetUnifiedBehaviorEvidence, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.GetProcessIcons, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.QuerySandboxTimeline, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.GetDetectionAnalysis, StringComparison.OrdinalIgnoreCase)

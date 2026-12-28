@@ -58,7 +58,26 @@ internal sealed partial class SandboxTelemetryDatabase
     private const int MaxTimelineBucketCount = 256;
     private const int DefaultTimelineBucketCount = 128;
     private const int MaxTimelineProcessSpans = 500;
+    private const int TimelineMaxPayloadBytes = 8 * 1024 * 1024;
     private const string DefaultOfflineDecisionModelName = "Offline Baseline";
+    private static readonly DateTimeOffset s_minSaneTimelineUtc = new(2020, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+    private readonly record struct CachedOverviewDensityKey(
+        long Sequence,
+        long PruneRevision,
+        int BucketCount,
+        int CategoryMask,
+        long StartTicks,
+        long EndTicks);
+
+    private CachedOverviewDensityKey _cachedOverviewDensityKey;
+    private List<TimelineDensityBucketDto>? _cachedOverviewDensityBuckets;
+
+    internal static bool IsSaneTimelineTimestamp(DateTimeOffset utc)
+    {
+        DateTimeOffset maxSane = DateTimeOffset.UtcNow.AddDays(1);
+        return utc >= s_minSaneTimelineUtc && utc <= maxSane;
+    }
 
     private readonly record struct TimelineBucketAccumulator(
         int FileCount,
@@ -173,6 +192,7 @@ internal sealed partial class SandboxTelemetryDatabase
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
 
             using SqliteTransaction tx = _connection.BeginTransaction();
             UpsertMetaLocked(tx, MetaKeyForensicHoldActive, active ? "1" : "0");
@@ -195,6 +215,7 @@ internal sealed partial class SandboxTelemetryDatabase
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
 
             using SqliteTransaction tx = _connection.BeginTransaction();
             UpsertMetaLocked(tx, MetaKeyHasCoverageGap, hasGap ? "1" : "0");
@@ -220,6 +241,7 @@ internal sealed partial class SandboxTelemetryDatabase
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
 
             using SqliteTransaction tx = _connection.BeginTransaction();
             UpsertMetaLocked(tx, MetaKeyActiveDecisionModelName, normalizedName);
@@ -282,6 +304,7 @@ internal sealed partial class SandboxTelemetryDatabase
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
 
             using SqliteTransaction tx = _connection.BeginTransaction();
             using (SqliteCommand cmd = _connection.CreateCommand())
@@ -335,6 +358,7 @@ internal sealed partial class SandboxTelemetryDatabase
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
 
             using SqliteTransaction tx = _connection.BeginTransaction();
             using SqliteCommand cmd = _connection.CreateCommand();
@@ -370,6 +394,7 @@ internal sealed partial class SandboxTelemetryDatabase
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
 
             using SqliteTransaction tx = _connection.BeginTransaction();
             SaveDetectionSessionStateLocked(tx, state);
@@ -398,6 +423,7 @@ internal sealed partial class SandboxTelemetryDatabase
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
 
             using SqliteTransaction tx = _connection.BeginTransaction();
             UpsertDetectionFindingsLocked(tx, findings, additiveOccurrences);
@@ -428,6 +454,7 @@ internal sealed partial class SandboxTelemetryDatabase
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
 
             using SqliteTransaction tx = _connection.BeginTransaction();
             UpsertDetectionSliceLocked(tx, effectiveBootSeq, slice);
@@ -461,6 +488,7 @@ internal sealed partial class SandboxTelemetryDatabase
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
 
             // Atomic transaction: update target slice k, all trailing slices k+1..N, and session state together.
             using SqliteTransaction tx = _connection.BeginTransaction();
@@ -617,6 +645,7 @@ internal sealed partial class SandboxTelemetryDatabase
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
 
             using SqliteTransaction tx = _connection.BeginTransaction();
             using SqliteCommand cmd = _connection.CreateCommand();
@@ -674,6 +703,7 @@ internal sealed partial class SandboxTelemetryDatabase
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
 
             long reportId;
             using (SqliteTransaction tx = _connection.BeginTransaction())
@@ -740,6 +770,7 @@ internal sealed partial class SandboxTelemetryDatabase
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
 
             int updated;
             using (SqliteTransaction tx = _connection.BeginTransaction())
@@ -954,6 +985,7 @@ internal sealed partial class SandboxTelemetryDatabase
 
             bool hasFilters = request.WindowStartUtc.HasValue
                 || request.WindowEndUtc.HasValue
+                || request.SeekTimestampUtc.HasValue
                 || request.ProcessId is > 0
                 || request.ProcessStartKey is > 0
                 || (request.MinSeverity.HasValue && request.MinSeverity.Value > TelemetrySignalSeverity.Info)
@@ -1045,6 +1077,8 @@ internal sealed partial class SandboxTelemetryDatabase
                 mergedEvents = MergeTimelineStreams(streams, skip, pageSize, isPrev);
             }
 
+            mergedEvents = ApplyTimelinePayloadBudget(mergedEvents, TimelineMaxPayloadBytes);
+
             (DateTimeOffset? sessionStartUtc, DateTimeOffset? sessionEndUtc) = QuerySessionTimeBoundsLocked();
 
             List<TimelineProcessSpanDto> processSpans = request.IncludeProcessSpans
@@ -1085,6 +1119,7 @@ internal sealed partial class SandboxTelemetryDatabase
         lock (_syncLock)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
 
             using (SqliteTransaction tx = _connection.BeginTransaction())
             {
@@ -1109,6 +1144,9 @@ internal sealed partial class SandboxTelemetryDatabase
                           DELETE FROM detection_slices;
                           DELETE FROM detection_findings;
                           DELETE FROM detection_reports;
+                          DELETE FROM timeline_density_1s;
+                          DELETE FROM unified_events;
+                          DELETE FROM unified_event_links;
                           DELETE FROM meta WHERE key IN (
                               'last_event_utc',
                               'last_offline_scan_utc',
@@ -1137,6 +1175,9 @@ internal sealed partial class SandboxTelemetryDatabase
                           DELETE FROM detection_slices;
                           DELETE FROM detection_findings;
                           DELETE FROM detection_reports;
+                          DELETE FROM timeline_density_1s;
+                          DELETE FROM unified_events;
+                          DELETE FROM unified_event_links;
                           DELETE FROM meta WHERE key IN (
                               'last_event_utc',
                               'last_offline_scan_utc',
@@ -2372,7 +2413,8 @@ internal sealed partial class SandboxTelemetryDatabase
         string searchText,
         bool includeCursor,
         bool isPrev,
-        List<SqliteParameter> parameters)
+        List<SqliteParameter> parameters,
+        bool includeTimeWindow = true)
     {
         var conditions = new List<string>(6);
 
@@ -2382,16 +2424,25 @@ internal sealed partial class SandboxTelemetryDatabase
             parameters.Add(new SqliteParameter("@cursorSeq", request.CursorSequence.Value));
         }
 
-        if (request.WindowStartUtc.HasValue)
+        if (includeTimeWindow)
         {
-            conditions.Add("timestamp_utc >= @winStart");
-            parameters.Add(new SqliteParameter("@winStart", FormatUtc(request.WindowStartUtc.Value)));
-        }
+            if (request.WindowStartUtc.HasValue)
+            {
+                conditions.Add("timestamp_utc >= @winStart");
+                parameters.Add(new SqliteParameter("@winStart", FormatUtc(request.WindowStartUtc.Value)));
+            }
 
-        if (request.WindowEndUtc.HasValue)
-        {
-            conditions.Add("timestamp_utc <= @winEnd");
-            parameters.Add(new SqliteParameter("@winEnd", FormatUtc(request.WindowEndUtc.Value)));
+            if (request.WindowEndUtc.HasValue)
+            {
+                conditions.Add("timestamp_utc <= @winEnd");
+                parameters.Add(new SqliteParameter("@winEnd", FormatUtc(request.WindowEndUtc.Value)));
+            }
+
+            if (request.SeekTimestampUtc.HasValue)
+            {
+                conditions.Add("timestamp_utc <= @seekTs");
+                parameters.Add(new SqliteParameter("@seekTs", FormatUtc(request.SeekTimestampUtc.Value)));
+            }
         }
 
         if (request.ProcessStartKey is > 0 && request.ProcessId is > 0)
@@ -3046,43 +3097,164 @@ internal sealed partial class SandboxTelemetryDatabase
         return merged;
     }
 
-    private (DateTimeOffset? StartUtc, DateTimeOffset? EndUtc) QuerySessionTimeBoundsLocked()
+    private static List<TimelineEventDto> ApplyTimelinePayloadBudget(
+        List<TimelineEventDto> events,
+        int maxPayloadBytes)
     {
-        DateTimeOffset? minUtc = null;
-        DateTimeOffset? maxUtc = LastEventUtcSnapshot;
-
-        long minProcTicks = ExecuteReadScalarLongLocked("SELECT COALESCE(MIN(started_at_ticks), 0) FROM processes WHERE started_at_ticks > 0;");
-        if (minProcTicks > 0 && minProcTicks <= DateTime.MaxValue.Ticks)
+        if (events.Count <= 1)
         {
-            minUtc = FromUtcTicks(minProcTicks);
+            return events;
         }
 
-        string[] minQueries =
-        [
-            "SELECT timestamp_utc FROM file_events ORDER BY sequence ASC LIMIT 1;",
-            "SELECT timestamp_utc FROM registry_events ORDER BY sequence ASC LIMIT 1;",
-            "SELECT timestamp_utc FROM network_events ORDER BY sequence ASC LIMIT 1;",
-            "SELECT timestamp_utc FROM api_events ORDER BY sequence ASC LIMIT 1;",
-            "SELECT timestamp_utc FROM security_signals ORDER BY sequence ASC LIMIT 1;",
-        ];
-
-        for (int i = 0; i < minQueries.Length; i++)
+        long estimatedBytes = 0;
+        for (int i = 0; i < events.Count; i++)
         {
-            using SqliteCommand cmd = _readConnection.CreateCommand();
-            cmd.CommandText = minQueries[i];
-            object? scalar = cmd.ExecuteScalar();
-            if (scalar is string raw
-                && !string.IsNullOrWhiteSpace(raw)
-                && DateTimeOffset.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTimeOffset parsed)
-                && (!minUtc.HasValue || parsed < minUtc.Value))
+            TimelineEventDto ev = events[i];
+            long rowBytes = 256L
+                + (ev.Category.Length * 2L)
+                + (ev.Action.Length * 2L)
+                + (ev.Target.Length * 2L)
+                + ((ev.Detail?.Length ?? 0) * 2L)
+                + ((ev.ProcessName?.Length ?? 0) * 2L);
+            if (i > 0 && estimatedBytes + rowBytes > maxPayloadBytes)
             {
-                minUtc = parsed;
+                return events.GetRange(0, i);
+            }
+
+            estimatedBytes += rowBytes;
+        }
+
+        return events;
+    }
+
+    private (DateTimeOffset? StartUtc, DateTimeOffset? EndUtc) QuerySessionTimeBoundsLocked()
+    {
+        DateTimeOffset maxSane = DateTimeOffset.UtcNow.AddDays(1);
+        long minSaneTicks = s_minSaneTimelineUtc.UtcTicks;
+        long maxSaneTicks = maxSane.UtcTicks;
+        long minSaneEpoch = s_minSaneTimelineUtc.ToUnixTimeSeconds();
+        long maxSaneEpoch = maxSane.ToUnixTimeSeconds();
+        string minSaneIso = FormatUtc(s_minSaneTimelineUtc);
+        string maxSaneIso = FormatUtc(maxSane);
+
+        DateTimeOffset? minUtc = null;
+        DateTimeOffset? maxUtc = LastEventUtcSnapshot is DateTimeOffset snapMax && IsSaneTimelineTimestamp(snapMax)
+            ? snapMax
+            : null;
+
+        // O(1) primary-key min/max from v7 timeline_density_1s when available (already filtered for sane bounds).
+        if (HasTimelineDensityTable)
+        {
+            using SqliteCommand densityBoundsCmd = _readConnection.CreateCommand();
+            densityBoundsCmd.CommandText = """
+                SELECT MIN(epoch_sec), MAX(epoch_sec)
+                FROM timeline_density_1s
+                WHERE epoch_sec >= @minSec AND epoch_sec <= @maxSec;
+                """;
+            densityBoundsCmd.Parameters.AddWithValue("@minSec", minSaneEpoch);
+            densityBoundsCmd.Parameters.AddWithValue("@maxSec", maxSaneEpoch);
+            using SqliteDataReader reader = densityBoundsCmd.ExecuteReader();
+            if (reader.Read())
+            {
+                if (!reader.IsDBNull(0))
+                {
+                    DateTimeOffset dMin = DateTimeOffset.FromUnixTimeSeconds(reader.GetInt64(0));
+                    if (!minUtc.HasValue || dMin < minUtc.Value)
+                    {
+                        minUtc = dMin;
+                    }
+                }
+
+                if (!reader.IsDBNull(1))
+                {
+                    DateTimeOffset dMax = DateTimeOffset.FromUnixTimeSeconds(reader.GetInt64(1));
+                    if (!maxUtc.HasValue || dMax > maxUtc.Value)
+                    {
+                        maxUtc = dMax;
+                    }
+                }
             }
         }
 
-        if (!maxUtc.HasValue)
+        using (SqliteCommand minProcCmd = _readConnection.CreateCommand())
         {
-            maxUtc = QueryLatestTelemetryTimestampLocked();
+            minProcCmd.CommandText = """
+                SELECT COALESCE(MIN(started_at_ticks), 0), COALESCE(MAX(started_at_ticks), 0)
+                FROM processes
+                WHERE started_at_ticks >= @minTicks AND started_at_ticks <= @maxTicks;
+                """;
+            minProcCmd.Parameters.AddWithValue("@minTicks", minSaneTicks);
+            minProcCmd.Parameters.AddWithValue("@maxTicks", maxSaneTicks);
+            using SqliteDataReader procReader = minProcCmd.ExecuteReader();
+            if (procReader.Read())
+            {
+                long minProcTicks = procReader.IsDBNull(0) ? 0L : procReader.GetInt64(0);
+                long maxProcTicks = procReader.IsDBNull(1) ? 0L : procReader.GetInt64(1);
+                if (minProcTicks >= minSaneTicks && minProcTicks <= maxSaneTicks)
+                {
+                    DateTimeOffset pMin = FromUtcTicks(minProcTicks);
+                    if (!minUtc.HasValue || pMin < minUtc.Value)
+                    {
+                        minUtc = pMin;
+                    }
+                }
+
+                if (maxProcTicks >= minSaneTicks && maxProcTicks <= maxSaneTicks)
+                {
+                    DateTimeOffset pMax = FromUtcTicks(maxProcTicks);
+                    if (!maxUtc.HasValue || pMax > maxUtc.Value)
+                    {
+                        maxUtc = pMax;
+                    }
+                }
+            }
+        }
+
+        // For legacy v6 DBs (no timeline_density_1s) or when either bound is still missing, query sane-bounded
+        // MIN/MAX per raw table so bogus 1601 or 2099 outlier rows never collapse or blind the session bounds.
+        if (!HasTimelineDensityTable || !minUtc.HasValue || !maxUtc.HasValue)
+        {
+            string[] tables =
+            [
+                "file_events",
+                "registry_events",
+                "network_events",
+                "api_events",
+                "security_signals",
+            ];
+
+            for (int i = 0; i < tables.Length; i++)
+            {
+                using SqliteCommand cmd = _readConnection.CreateCommand();
+                cmd.CommandText = $"""
+                    SELECT MIN(timestamp_utc), MAX(timestamp_utc)
+                    FROM {tables[i]}
+                    WHERE timestamp_utc >= @minIso AND timestamp_utc <= @maxIso;
+                    """;
+                cmd.Parameters.AddWithValue("@minIso", minSaneIso);
+                cmd.Parameters.AddWithValue("@maxIso", maxSaneIso);
+                using SqliteDataReader r = cmd.ExecuteReader();
+                if (r.Read())
+                {
+                    if (!r.IsDBNull(0)
+                        && DateTimeOffset.TryParse(r.GetString(0), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTimeOffset parsedMin)
+                        && parsedMin >= s_minSaneTimelineUtc
+                        && parsedMin <= maxSane
+                        && (!minUtc.HasValue || parsedMin < minUtc.Value))
+                    {
+                        minUtc = parsedMin;
+                    }
+
+                    if (!r.IsDBNull(1)
+                        && DateTimeOffset.TryParse(r.GetString(1), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTimeOffset parsedMax)
+                        && parsedMax >= s_minSaneTimelineUtc
+                        && parsedMax <= maxSane
+                        && (!maxUtc.HasValue || parsedMax > maxUtc.Value))
+                    {
+                        maxUtc = parsedMax;
+                    }
+                }
+            }
         }
 
         if (minUtc.HasValue && (!maxUtc.HasValue || maxUtc.Value < minUtc.Value))
@@ -3195,8 +3367,10 @@ internal sealed partial class SandboxTelemetryDatabase
         DateTimeOffset? sessionStartUtc,
         DateTimeOffset? sessionEndUtc)
     {
-        DateTimeOffset? effectiveStart = request.WindowStartUtc ?? sessionStartUtc;
-        DateTimeOffset? effectiveEnd = request.WindowEndUtc ?? sessionEndUtc;
+        // Always anchor overview density buckets to the full session span [sessionStartUtc, sessionEndUtc]
+        // so zoomed sub-windows never collapse or shift overview minimap coordinates.
+        DateTimeOffset? effectiveStart = sessionStartUtc ?? request.WindowStartUtc;
+        DateTimeOffset? effectiveEnd = sessionEndUtc ?? request.WindowEndUtc;
         if (!effectiveStart.HasValue || !effectiveEnd.HasValue)
         {
             return [];
@@ -3207,6 +3381,64 @@ internal sealed partial class SandboxTelemetryDatabase
         if (endUtc <= startUtc)
         {
             endUtc = startUtc.AddSeconds(1);
+        }
+
+        bool hasContentFilter = request.ProcessId is > 0
+            || request.ProcessStartKey is > 0
+            || (request.MinSeverity.HasValue && request.MinSeverity.Value > TelemetrySignalSeverity.Info)
+            || searchText.Length > 0;
+
+        int categoryMask = (includeFile ? 1 : 0)
+            | (includeRegistry ? 2 : 0)
+            | (includeNetwork ? 4 : 0)
+            | (includeApi ? 8 : 0)
+            | (includeSignal ? 16 : 0);
+
+        if (!hasContentFilter)
+        {
+            var cacheKey = new CachedOverviewDensityKey(
+                CurrentGlobalSequence,
+                Volatile.Read(ref _pruneRevision),
+                bucketCount,
+                categoryMask,
+                startUtc.UtcTicks,
+                endUtc.UtcTicks);
+
+            if (_cachedOverviewDensityBuckets is not null && _cachedOverviewDensityKey == cacheKey)
+            {
+                return _cachedOverviewDensityBuckets;
+            }
+
+            if (HasTimelineDensityTable)
+            {
+                List<TimelineDensityBucketDto> fastBuckets = BuildTimelineDensityFromRollupLocked(
+                    includeFile,
+                    includeRegistry,
+                    includeNetwork,
+                    includeApi,
+                    includeSignal,
+                    bucketCount,
+                    startUtc,
+                    endUtc);
+                _cachedOverviewDensityKey = cacheKey;
+                _cachedOverviewDensityBuckets = fastBuckets;
+                return fastBuckets;
+            }
+
+            // ReadOnly v6 DB fast path: single-pass C# timestamp streaming (zero SQLite julianday() / GROUP BY temp sort)
+            // cached by (CurrentGlobalSequence, bucketCount, categoryMask, bounds) so zooms/pans hit memory in <0.1ms.
+            List<TimelineDensityBucketDto> legacyBuckets = BuildTimelineDensityLegacyStreamLocked(
+                includeFile,
+                includeRegistry,
+                includeNetwork,
+                includeApi,
+                includeSignal,
+                bucketCount,
+                startUtc,
+                endUtc);
+            _cachedOverviewDensityKey = cacheKey;
+            _cachedOverviewDensityBuckets = legacyBuckets;
+            return legacyBuckets;
         }
 
         double startJd = ToSqliteJulianDay(startUtc);
@@ -3239,6 +3471,150 @@ internal sealed partial class SandboxTelemetryDatabase
             AccumulateTimelineTableBucketsLocked("security_signals", "signal", request, searchText, startJd, invSpanJd, buckets);
         }
 
+        return MaterializeDensityBuckets(buckets, startUtc, endUtc);
+    }
+
+    private List<TimelineDensityBucketDto> BuildTimelineDensityFromRollupLocked(
+        bool includeFile,
+        bool includeRegistry,
+        bool includeNetwork,
+        bool includeApi,
+        bool includeSignal,
+        int bucketCount,
+        DateTimeOffset startUtc,
+        DateTimeOffset endUtc)
+    {
+        var buckets = new TimelineBucketAccumulator[bucketCount];
+        long startSec = startUtc.ToUnixTimeSeconds();
+        long endSec = endUtc.ToUnixTimeSeconds();
+        double spanSec = Math.Max(1.0, (endUtc - startUtc).TotalSeconds);
+
+        using SqliteCommand cmd = _readConnection.CreateCommand();
+        cmd.CommandText = """
+            SELECT epoch_sec, file_count, registry_count, network_count, api_count, signal_count, max_severity
+            FROM timeline_density_1s
+            WHERE epoch_sec >= @minSec AND epoch_sec <= @maxSec;
+            """;
+        cmd.Parameters.AddWithValue("@minSec", startSec - 1);
+        cmd.Parameters.AddWithValue("@maxSec", endSec + 1);
+
+        using SqliteDataReader reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            long sec = reader.GetInt64(0);
+            int idx = (int)Math.Clamp((long)Math.Floor(((sec - startSec) / spanSec) * bucketCount), 0L, bucketCount - 1L);
+            int f = includeFile ? reader.GetInt32(1) : 0;
+            int r = includeRegistry ? reader.GetInt32(2) : 0;
+            int n = includeNetwork ? reader.GetInt32(3) : 0;
+            int a = includeApi ? reader.GetInt32(4) : 0;
+            int s = includeSignal ? reader.GetInt32(5) : 0;
+            if ((f | r | n | a | s) == 0)
+            {
+                continue;
+            }
+
+            var sev = (TelemetrySignalSeverity)Math.Clamp(reader.GetInt32(6), 0, 4);
+            TimelineBucketAccumulator current = buckets[idx];
+            buckets[idx] = new TimelineBucketAccumulator(
+                FileCount: current.FileCount + f,
+                RegistryCount: current.RegistryCount + r,
+                NetworkCount: current.NetworkCount + n,
+                ApiCount: current.ApiCount + a,
+                SignalCount: current.SignalCount + s,
+                MaxSeverity: sev > current.MaxSeverity ? sev : current.MaxSeverity);
+        }
+
+        return MaterializeDensityBuckets(buckets, startUtc, endUtc);
+    }
+
+    private List<TimelineDensityBucketDto> BuildTimelineDensityLegacyStreamLocked(
+        bool includeFile,
+        bool includeRegistry,
+        bool includeNetwork,
+        bool includeApi,
+        bool includeSignal,
+        int bucketCount,
+        DateTimeOffset startUtc,
+        DateTimeOffset endUtc)
+    {
+        var buckets = new TimelineBucketAccumulator[bucketCount];
+        long startTicks = startUtc.UtcTicks;
+        double invSpanTicks = 1.0 / Math.Max(1.0, (double)(endUtc.UtcTicks - startTicks));
+
+        if (includeFile)
+        {
+            StreamLegacyDensityTableLocked("SELECT timestamp_utc, 0 FROM file_events;", "file", startTicks, invSpanTicks, buckets);
+        }
+
+        if (includeRegistry)
+        {
+            StreamLegacyDensityTableLocked("SELECT timestamp_utc, CASE WHEN is_persistence <> 0 THEN 2 ELSE 0 END FROM registry_events;", "registry", startTicks, invSpanTicks, buckets);
+        }
+
+        if (includeNetwork)
+        {
+            StreamLegacyDensityTableLocked("SELECT timestamp_utc, CASE WHEN is_blocked <> 0 THEN 2 ELSE 0 END FROM network_events;", "network", startTicks, invSpanTicks, buckets);
+        }
+
+        if (includeApi)
+        {
+            StreamLegacyDensityTableLocked("SELECT timestamp_utc, CASE WHEN caller_trust_tier >= 2 THEN 3 ELSE 0 END FROM api_events;", "api", startTicks, invSpanTicks, buckets);
+        }
+
+        if (includeSignal)
+        {
+            StreamLegacyDensityTableLocked("SELECT timestamp_utc, severity FROM security_signals;", "signal", startTicks, invSpanTicks, buckets);
+        }
+
+        return MaterializeDensityBuckets(buckets, startUtc, endUtc);
+    }
+
+    private void StreamLegacyDensityTableLocked(
+        string sql,
+        string kind,
+        long startTicks,
+        double invSpanTicks,
+        TimelineBucketAccumulator[] buckets)
+    {
+        using SqliteCommand cmd = _readConnection.CreateCommand();
+        cmd.CommandText = sql;
+        using SqliteDataReader reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            if (reader.IsDBNull(0))
+            {
+                continue;
+            }
+
+            if (!DateTimeOffset.TryParse(reader.GetString(0), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTimeOffset ts)
+                || !IsSaneTimelineTimestamp(ts))
+            {
+                continue;
+            }
+
+            long rawIdx = (long)Math.Floor((ts.UtcTicks - startTicks) * invSpanTicks * buckets.Length);
+            int idx = (int)Math.Clamp(rawIdx, 0L, buckets.Length - 1L);
+            var sev = (TelemetrySignalSeverity)Math.Clamp(reader.IsDBNull(1) ? 0 : reader.GetInt32(1), 0, 4);
+            TimelineBucketAccumulator current = buckets[idx];
+            TelemetrySignalSeverity mergedSev = sev > current.MaxSeverity ? sev : current.MaxSeverity;
+            buckets[idx] = kind switch
+            {
+                "file" => current with { FileCount = current.FileCount + 1, MaxSeverity = mergedSev },
+                "registry" => current with { RegistryCount = current.RegistryCount + 1, MaxSeverity = mergedSev },
+                "network" => current with { NetworkCount = current.NetworkCount + 1, MaxSeverity = mergedSev },
+                "api" => current with { ApiCount = current.ApiCount + 1, MaxSeverity = mergedSev },
+                "signal" => current with { SignalCount = current.SignalCount + 1, MaxSeverity = mergedSev },
+                _ => current,
+            };
+        }
+    }
+
+    private static List<TimelineDensityBucketDto> MaterializeDensityBuckets(
+        TimelineBucketAccumulator[] buckets,
+        DateTimeOffset startUtc,
+        DateTimeOffset endUtc)
+    {
+        int bucketCount = buckets.Length;
         double bucketSpanTicks = (double)(endUtc - startUtc).Ticks / bucketCount;
         var result = new List<TimelineDensityBucketDto>(bucketCount);
         for (int i = 0; i < bucketCount; i++)
@@ -3276,7 +3652,14 @@ internal sealed partial class SandboxTelemetryDatabase
         TimelineBucketAccumulator[] buckets)
     {
         var parameters = new List<SqliteParameter>(6);
-        string whereClause = BuildTimelineTableWhereClause(kind, request, searchText, includeCursor: false, isPrev: false, parameters);
+        string whereClause = BuildTimelineTableWhereClause(
+            kind,
+            request,
+            searchText,
+            includeCursor: false,
+            isPrev: false,
+            parameters,
+            includeTimeWindow: false);
 
         string sevExpr = kind switch
         {
@@ -3309,8 +3692,9 @@ internal sealed partial class SandboxTelemetryDatabase
                 continue;
             }
 
-            int idx = Math.Clamp(reader.GetInt32(0), 0, buckets.Length - 1);
-            int count = reader.GetInt32(1);
+            long rawIdx = reader.GetInt64(0);
+            int idx = (int)Math.Clamp(rawIdx, 0L, buckets.Length - 1L);
+            int count = (int)Math.Clamp(reader.GetInt64(1), 0L, int.MaxValue);
             var maxSev = (TelemetrySignalSeverity)Math.Clamp(reader.IsDBNull(2) ? 0 : reader.GetInt32(2), 0, 4);
 
             TimelineBucketAccumulator current = buckets[idx];

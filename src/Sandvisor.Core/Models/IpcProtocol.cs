@@ -99,6 +99,8 @@ public static class IpcCommandNames
     public const string GetSandboxTelemetrySummary = "GetSandboxTelemetrySummary";
     public const string GetTelemetryOverview = "GetTelemetryOverview";
     public const string QuerySandboxTelemetryPage = "QuerySandboxTelemetryPage";
+    public const string QueryUnifiedBehaviorPage = "QueryUnifiedBehaviorPage";
+    public const string GetUnifiedBehaviorEvidence = "GetUnifiedBehaviorEvidence";
     public const string GetProcessIcons = "GetProcessIcons";
     public const string QuerySandboxTimeline = "QuerySandboxTimeline";
     public const string GetDetectionAnalysis = "GetDetectionAnalysis";
@@ -155,6 +157,7 @@ public static class IpcErrorCodes
     public const string PreconditionFailed = "PreconditionFailed";
     public const string InvalidArgument = "InvalidArgument";
     public const string Conflict = "Conflict";
+    public const string Busy = "Busy";
     public const string Timeout = "Timeout";
     public const string PayloadTooLarge = "PayloadTooLarge";
     public const string GuiSessionNotActive = "GuiSessionNotActive";
@@ -307,7 +310,9 @@ public sealed record IpcRequest(
     bool? KeepTelemetry = null,
     DeleteTelemetryRequest? DeleteTelemetry = null,
     RenameTelemetryRequest? RenameTelemetry = null,
-    ExportBehaviorReportRequest? ExportBehaviorReport = null);
+    ExportBehaviorReportRequest? ExportBehaviorReport = null,
+    UnifiedBehaviorPageRequest? UnifiedBehaviorPageQuery = null,
+    UnifiedBehaviorEvidenceRequest? UnifiedBehaviorEvidenceQuery = null);
 
 public sealed record RecordClientActivityRequest(
     ActivityCategory Category,
@@ -545,7 +550,9 @@ public sealed record IpcResponse(
     TestModelConnectionResponse? ModelConnectionTest = null,
     UserAiPreferencesDto? UserAiPreferences = null,
     DeleteTelemetryResult? DeleteTelemetryResult = null,
-    string? ExportedReportPath = null);
+    string? ExportedReportPath = null,
+    UnifiedBehaviorPageResponse? UnifiedBehaviorPage = null,
+    UnifiedBehaviorEvidenceResponse? UnifiedBehaviorEvidence = null);
 
 public sealed record BuildProgressInfo(
     string OperationId,
@@ -746,6 +753,16 @@ public sealed record GuestSessionPrimeResult(
 [JsonSerializable(typeof(TelemetryFilterCondition))]
 [JsonSerializable(typeof(IReadOnlyList<TelemetryFilterCondition>))]
 [JsonSerializable(typeof(TelemetryPageResponse))]
+[JsonSerializable(typeof(UnifiedBehaviorDomain))]
+[JsonSerializable(typeof(UnifiedSourceMask))]
+[JsonSerializable(typeof(UnifiedBehaviorEventDto))]
+[JsonSerializable(typeof(IReadOnlyList<UnifiedBehaviorEventDto>))]
+[JsonSerializable(typeof(UnifiedBehaviorEvidenceRef))]
+[JsonSerializable(typeof(IReadOnlyList<UnifiedBehaviorEvidenceRef>))]
+[JsonSerializable(typeof(UnifiedBehaviorPageRequest))]
+[JsonSerializable(typeof(UnifiedBehaviorPageResponse))]
+[JsonSerializable(typeof(UnifiedBehaviorEvidenceRequest))]
+[JsonSerializable(typeof(UnifiedBehaviorEvidenceResponse))]
 [JsonSerializable(typeof(GuestTelemetryBatch))]
 [JsonSerializable(typeof(TelemetryProcessCpuDelta))]
 [JsonSerializable(typeof(IReadOnlyList<TelemetryProcessCpuDelta>))]

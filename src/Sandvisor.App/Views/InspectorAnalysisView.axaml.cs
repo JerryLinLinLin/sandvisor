@@ -1,6 +1,8 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
+using Avalonia.Interactivity;
+using Sandvisor.App.Controls;
 
 namespace Sandvisor.App.Views;
 
@@ -12,6 +14,8 @@ public sealed partial class InspectorAnalysisView : UserControl
     public InspectorAnalysisView()
     {
         InitializeComponent();
+        AnalysisScoreTimeline.ViewStateChanged += SyncScoreChartToolbarState;
+        SyncScoreChartToolbarState();
     }
 
     protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
@@ -21,6 +25,45 @@ public sealed partial class InspectorAnalysisView : UserControl
         {
             UpdateResponsiveLayout(Bounds.Width);
         }
+    }
+
+    private void OnScoreChartPanModeClick(object? sender, RoutedEventArgs e)
+    {
+        AnalysisScoreTimeline.InteractionMode = ChartInteractionMode.Pan;
+        SyncScoreChartToolbarState();
+    }
+
+    private void OnScoreChartBoxZoomModeClick(object? sender, RoutedEventArgs e)
+    {
+        AnalysisScoreTimeline.InteractionMode = ChartInteractionMode.BoxZoom;
+        SyncScoreChartToolbarState();
+    }
+
+    private void OnScoreChartAutoFitYClick(object? sender, RoutedEventArgs e)
+    {
+        AnalysisScoreTimeline.AutoFitYToVisibleData();
+        SyncScoreChartToolbarState();
+    }
+
+    private void OnScoreChartFollowLiveClick(object? sender, RoutedEventArgs e)
+    {
+        AnalysisScoreTimeline.JumpToLive();
+        SyncScoreChartToolbarState();
+    }
+
+    private void OnScoreChartResetZoomClick(object? sender, RoutedEventArgs e)
+    {
+        AnalysisScoreTimeline.ResetZoom();
+        SyncScoreChartToolbarState();
+    }
+
+    private void SyncScoreChartToolbarState()
+    {
+        bool isPan = AnalysisScoreTimeline.InteractionMode == ChartInteractionMode.Pan;
+        ScoreChartPanModeButton.Classes.Set("Active", isPan);
+        ScoreChartBoxZoomModeButton.Classes.Set("Active", !isPan);
+        ScoreChartResetZoomButton.IsEnabled = AnalysisScoreTimeline.IsZoomed;
+        ScoreChartFollowLiveButton.IsVisible = !AnalysisScoreTimeline.IsFollowingLive;
     }
 
     private void UpdateResponsiveLayout(double width)

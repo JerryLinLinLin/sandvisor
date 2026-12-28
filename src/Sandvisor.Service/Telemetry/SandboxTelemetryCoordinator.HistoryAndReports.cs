@@ -166,6 +166,12 @@ internal sealed partial class SandboxTelemetryCoordinator
 
                     string dbPath = SandboxTelemetryDatabase.GetDatabasePath(_configStore.DataRootPath, trimmedId);
                     bool quarantined = false;
+                    if (slot.Database is not null && slot.Database.IsReadOnly)
+                    {
+                        slot.Database.Dispose();
+                        slot.Database = null;
+                    }
+
                     if (slot.Database is null)
                     {
                         if (!File.Exists(dbPath))
@@ -346,7 +352,8 @@ internal sealed partial class SandboxTelemetryCoordinator
                             return true;
                         },
                         out _,
-                        releaseIfIdleAfter: true))
+                        releaseIfIdleAfter: true,
+                        requireWrite: false))
                     {
                         if (!hasAnyData && !storedForensicHold)
                         {
@@ -942,7 +949,8 @@ internal sealed partial class SandboxTelemetryCoordinator
                     archivedAtUtcOverride: null,
                     extraStorageBytes: memBytes),
                 out BehaviorReportDocument reportDoc,
-                ownerSid: runningSession?.OwnerSid ?? profile?.OwnerSid);
+                ownerSid: runningSession?.OwnerSid ?? profile?.OwnerSid,
+                requireWrite: false);
 
             if (!hasDb)
             {
@@ -1228,7 +1236,8 @@ internal sealed partial class SandboxTelemetryCoordinator
                     return (Valid: true, OwnerSid: db.OwnerSid, IsForensicHold: db.IsForensicHold, Item: (TelemetrySandboxOverviewItem?)overviewItem);
                 },
                 out (bool Valid, string? OwnerSid, bool IsForensicHold, TelemetrySandboxOverviewItem? Item) entry,
-                releaseIfIdleAfter: true);
+                releaseIfIdleAfter: true,
+                requireWrite: false);
 
             if (!loaded || !entry.Valid || entry.Item is null)
             {

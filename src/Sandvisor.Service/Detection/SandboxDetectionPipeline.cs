@@ -1105,7 +1105,7 @@ internal sealed partial class SandboxDetectionPipeline
             }
         }
 
-        // 4. Track coverage gaps / budget shedding.
+        // 4. Track genuine coverage gaps / capacity evictions / budget shedding (for Julius anti-evasion & report metadata).
         if (evalResult.AnyPartial || evalResult.BudgetShed)
         {
             _pendingIsPartial = true;
@@ -1116,9 +1116,19 @@ internal sealed partial class SandboxDetectionPipeline
 
             if (string.IsNullOrWhiteSpace(_pendingGapReason))
             {
-                _pendingGapReason = evalResult.BudgetShed
-                    ? $"Rule evaluation budget shed at lane {evalResult.FirstShedLane}."
-                    : "Telemetry coverage gap observed during capture.";
+                EventCategoryMask criticalPreGap = preBatchGaps & ~EventCategoryMask.FileRead;
+                if (evalResult.BudgetShed)
+                {
+                    _pendingGapReason = $"Rule evaluation budget shed at lane {evalResult.FirstShedLane}.";
+                }
+                else if (criticalPreGap != EventCategoryMask.None)
+                {
+                    _pendingGapReason = $"Critical telemetry drop observed ({criticalPreGap}).";
+                }
+                else
+                {
+                    _pendingGapReason = "Rule evaluation capacity limit reached during capture.";
+                }
             }
         }
 

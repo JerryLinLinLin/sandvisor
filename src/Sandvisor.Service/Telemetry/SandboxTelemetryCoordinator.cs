@@ -535,8 +535,11 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     {
                         try
                         {
-                            _ = slot.Database.MarkRunningProcessesExited();
-                            slot.Database.CheckpointAndShrinkMemory();
+                            if (!slot.Database.IsReadOnly)
+                            {
+                                _ = slot.Database.MarkRunningProcessesExited();
+                                slot.Database.CheckpointAndShrinkMemory();
+                            }
                         }
                         catch (SqliteException ex) when (SqliteDatabaseSupport.IsCorruptionError(ex))
                         {
@@ -1633,7 +1636,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 isArchived: isArchived,
                 hasDiskBacking: hasDiskBacking),
             out SandboxTelemetrySnapshot snapshot,
-            ownerSid: runningSession?.OwnerSid ?? profile?.OwnerSid);
+            ownerSid: runningSession?.OwnerSid ?? profile?.OwnerSid,
+            requireWrite: false);
 
         if (!isRunning && profile is null && !hasDb)
         {
@@ -1759,7 +1763,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 hasDiskBacking: hasDiskBacking,
                 extraStorageBytes: memBytes),
             out TelemetrySummaryResponse summary,
-            ownerSid: runningSession?.OwnerSid ?? profile?.OwnerSid);
+            ownerSid: runningSession?.OwnerSid ?? profile?.OwnerSid,
+            requireWrite: false);
 
         if (!isRunning && profile is null && !hasDb)
         {
@@ -1881,7 +1886,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     launchTargetIsDirectoryOverride: running.LaunchTargetIsDirectory == true,
                     startedAtUtcOverride: running.StartedAtUtc),
                 out TelemetrySandboxOverviewItem item,
-                ownerSid: null);
+                ownerSid: null,
+                requireWrite: false);
 
             items.Add(hasDb
                 ? item
@@ -1936,7 +1942,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     launchTargetIsDirectoryOverride: profile.LaunchTargetIsDirectory == true,
                     startedAtUtcOverride: profile.CreatedAtUtc),
                 out TelemetrySandboxOverviewItem item,
-                ownerSid: profile.OwnerSid);
+                ownerSid: profile.OwnerSid,
+                requireWrite: false);
 
             items.Add(hasDb
                 ? item
@@ -2041,7 +2048,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             preOpenGuard: null,
             db => db.QueryPage(queryRequest, hasDiskBacking),
             out TelemetryPageResponse pageResponse,
-            ownerSid: runningSession?.OwnerSid ?? profile?.OwnerSid);
+            ownerSid: runningSession?.OwnerSid ?? profile?.OwnerSid,
+            requireWrite: false);
         if (hasDb && _logger.IsEnabled(LogLevel.Debug))
         {
             double elapsedMs = Stopwatch.GetElapsedTime(queryStartedAt).TotalMilliseconds;
@@ -2086,6 +2094,184 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             RequestId: requestId,
             Success: true,
             TelemetryPage: pageResponse);
+    }
+
+    public async Task<IpcResponse> HandleQueryUnifiedBehaviorPageAsync(
+        string requestId,
+        UnifiedBehaviorPageRequest? queryRequest,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        if (queryRequest is null || string.IsNullOrWhiteSpace(queryRequest.SandboxId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"),
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        string trimmedId = queryRequest.SandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedId);
+        }
+
+        bool isRunning = _runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? runningSession)
+            && runningSession is not null;
+        SandboxProfile? profile = await _configStore.GetSandboxAsync(trimmedId, cancellationToken).ConfigureAwait(false);
+
+        if (isRunning)
+        {
+            if (!IsAuthorizedForSession(caller, runningSession!))
+            {
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+            }
+        }
+        else if (profile is not null)
+        {
+            if (!IsAuthorizedForSandbox(caller, profile.OwnerSid))
+            {
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+            }
+        }
+        else if (TryGetDatabaseOwnerSid(trimmedId, out string? dbOwnerSid))
+        {
+            if (!IsAuthorizedForSandbox(caller, dbOwnerSid))
+            {
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+            }
+        }
+
+        if (isRunning
+            && runningSession!.IsTelemetryEnabled
+            && !_activeStreamSandboxIds.ContainsKey(trimmedId))
+        {
+            await PollRunningSessionAsync(runningSession, cancellationToken).ConfigureAwait(false);
+        }
+
+        FlushHostFeedIfPending(trimmedId);
+
+        bool hasDiskBacking = isRunning
+            || (!string.IsNullOrWhiteSpace(profile?.ActiveVhdxPath) && File.Exists(profile.ActiveVhdxPath));
+
+        bool hasDb = TryExecuteWithDatabase(
+            trimmedId,
+            profile?.Name,
+            createIfMissing: false,
+            preOpenGuard: null,
+            db => db.QueryUnifiedBehaviorPage(queryRequest, hasDiskBacking),
+            out UnifiedBehaviorPageResponse pageResponse,
+            ownerSid: runningSession?.OwnerSid ?? profile?.OwnerSid,
+            requireWrite: false);
+
+        if (!isRunning && profile is null && !hasDb)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId),
+                ErrorCode: IpcErrorCodes.NotFound);
+        }
+
+        if (!hasDb)
+        {
+            int clampedPageSize = Math.Clamp(
+                queryRequest.PageSize <= 0 ? SandboxTelemetryDatabase.DefaultPageSize : queryRequest.PageSize,
+                1,
+                SandboxTelemetryDatabase.MaxPageSize);
+            pageResponse = new UnifiedBehaviorPageResponse(
+                SandboxId: trimmedId,
+                Domain: queryRequest.Domain,
+                Page: 1,
+                PageSize: clampedPageSize,
+                TotalCount: 0,
+                TotalPages: 1,
+                LastSequence: 0,
+                Items: []);
+        }
+
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            UnifiedBehaviorPage: pageResponse);
+    }
+
+    public async Task<IpcResponse> HandleGetUnifiedBehaviorEvidenceAsync(
+        string requestId,
+        UnifiedBehaviorEvidenceRequest? evidenceRequest,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        if (evidenceRequest is null || string.IsNullOrWhiteSpace(evidenceRequest.SandboxId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"),
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        string trimmedId = evidenceRequest.SandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedId);
+        }
+
+        bool isRunning = _runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? runningSession)
+            && runningSession is not null;
+        SandboxProfile? profile = await _configStore.GetSandboxAsync(trimmedId, cancellationToken).ConfigureAwait(false);
+
+        if (isRunning)
+        {
+            if (!IsAuthorizedForSession(caller, runningSession!))
+            {
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+            }
+        }
+        else if (profile is not null)
+        {
+            if (!IsAuthorizedForSandbox(caller, profile.OwnerSid))
+            {
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+            }
+        }
+        else if (TryGetDatabaseOwnerSid(trimmedId, out string? dbOwnerSid))
+        {
+            if (!IsAuthorizedForSandbox(caller, dbOwnerSid))
+            {
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+            }
+        }
+
+        bool hasDb = TryExecuteWithDatabase(
+            trimmedId,
+            profile?.Name,
+            createIfMissing: false,
+            preOpenGuard: null,
+            db => db.GetUnifiedBehaviorEvidence(evidenceRequest),
+            out UnifiedBehaviorEvidenceResponse evidenceResponse,
+            ownerSid: runningSession?.OwnerSid ?? profile?.OwnerSid,
+            requireWrite: false);
+
+        if (!isRunning && profile is null && !hasDb)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", trimmedId),
+                ErrorCode: IpcErrorCodes.NotFound);
+        }
+
+        if (!hasDb)
+        {
+            evidenceResponse = new UnifiedBehaviorEvidenceResponse(trimmedId, evidenceRequest.UnifiedSeq, []);
+        }
+
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            UnifiedBehaviorEvidence: evidenceResponse);
     }
 
     public void Dispose()
@@ -2175,7 +2361,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         Func<SandboxTelemetryDatabase, T> action,
         out T result,
         string? ownerSid = null,
-        bool releaseIfIdleAfter = false)
+        bool releaseIfIdleAfter = false,
+        bool requireWrite = true)
     {
         string trimmedId = sandboxId.Trim();
         while (true)
@@ -2229,6 +2416,38 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     return false;
                 }
 
+                bool effectiveRequireWrite = requireWrite || createIfMissing || _runtime.IsRunning(trimmedId);
+
+                // Atomic RO -> RW slot upgrade when a write operation (e.g. GenerateReport, Rename,
+                // RunOfflineDiskScan, or sandbox restart) arrives while an archived DB is open ReadOnly.
+                if (slot.Database is not null && slot.Database.IsReadOnly && effectiveRequireWrite)
+                {
+                    slot.IsClosing = true;
+                    try
+                    {
+                        WaitForActiveUsersDrainedLocked(slot);
+                        if (slot.IsRetired || Volatile.Read(ref _disposed) != 0)
+                        {
+                            continue;
+                        }
+
+                        if (slot.Database is not null && slot.Database.IsReadOnly)
+                        {
+                            string upgradeDbPath = slot.Database.DbPath;
+                            string upgradeName = fallbackName ?? slot.Database.SandboxName;
+                            string? upgradeOwner = ownerSid ?? slot.Database.OwnerSid;
+                            slot.Database.Dispose();
+                            slot.Database = null;
+                            slot.Database = OpenOrRecoverDatabaseLocked(trimmedId, upgradeName, upgradeDbPath, upgradeOwner, out _, readOnly: false);
+                        }
+                    }
+                    finally
+                    {
+                        slot.IsClosing = false;
+                        Monitor.PulseAll(slot.SyncRoot);
+                    }
+                }
+
                 if (slot.Database is null)
                 {
                     string dbPath = SandboxTelemetryDatabase.GetDatabasePath(_configStore.DataRootPath, trimmedId);
@@ -2243,7 +2462,13 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                         return false;
                     }
 
-                    slot.Database = OpenOrRecoverDatabaseLocked(trimmedId, fallbackName ?? trimmedId, dbPath, ownerSid, out _);
+                    slot.Database = OpenOrRecoverDatabaseLocked(
+                        trimmedId,
+                        fallbackName ?? trimmedId,
+                        dbPath,
+                        ownerSid,
+                        out _,
+                        readOnly: !effectiveRequireWrite);
                 }
 
                 db = slot.Database;
@@ -2375,19 +2600,20 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         string sandboxName,
         string dbPath,
         string? ownerSid,
-        out bool quarantined)
+        out bool quarantined,
+        bool readOnly = false)
     {
         quarantined = false;
         try
         {
-            return new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath, _logger);
+            return new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath, _logger, readOnly: readOnly);
         }
         catch (SqliteException ex) when (SqliteDatabaseSupport.IsCorruptionError(ex))
         {
             quarantined = true;
             string quarantinedPath = SqliteDatabaseSupport.QuarantineDatabaseFiles(dbPath);
             RecordTelemetryDatabaseQuarantined(sandboxId, sandboxName, dbPath, quarantinedPath, ex, ownerSid);
-            return new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath, _logger);
+            return new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath, _logger, readOnly: false);
         }
     }
 
@@ -2620,7 +2846,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             createIfMissing: false,
             preOpenGuard: null,
             db => db.OwnerSid,
-            out ownerSid);
+            out ownerSid,
+            requireWrite: false);
     }
 
     [LoggerMessage(

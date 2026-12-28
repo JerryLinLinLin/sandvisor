@@ -31,6 +31,7 @@ internal sealed class OpenActivityState(OpenSequenceState lineage)
 
     private const int MaxCandidates = 64;
     private const int MaxEntries = 65_536;
+    private const long MaxBoundedClockSkewTicks = 2L * TimeSpan.TicksPerSecond;
 
     private readonly Dictionary<int, List<Row>[]> _domains = [];
     private readonly Dictionary<int, long> _windows = [];
@@ -44,6 +45,8 @@ internal sealed class OpenActivityState(OpenSequenceState lineage)
     internal bool Partial => HasGap || _missing;
 
     internal bool HasGap { get; private set; }
+
+    internal void ClearBatchGap() => HasGap = false;
 
     internal int SearchSteps => ProcessAssignment.MaxSearchSteps - Math.Max(0, _budget);
 
@@ -305,11 +308,15 @@ internal sealed class OpenActivityState(OpenSequenceState lineage)
 
     private bool Valid(in Row row)
     {
-        if (lineage.Starts.TryGetValue(row.Key, out ProcessLifetime known)
-            && (known.Pid != row.Pid || row.Ticks < known.Started || row.Ticks > known.Exited))
+        if (lineage.Starts.TryGetValue(row.Key, out ProcessLifetime known))
         {
-            HasGap = true;
-            return false;
+            if (known.Pid != row.Pid
+                || row.Ticks < known.Started - MaxBoundedClockSkewTicks
+                || row.Ticks > known.Exited + MaxBoundedClockSkewTicks)
+            {
+                HasGap = true;
+                return false;
+            }
         }
 
         return true;

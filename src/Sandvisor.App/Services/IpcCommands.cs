@@ -41,6 +41,8 @@ public static class IpcCommands
     public const string GetSandboxTelemetrySummary = IpcCommandNames.GetSandboxTelemetrySummary;
     public const string GetTelemetryOverview = IpcCommandNames.GetTelemetryOverview;
     public const string QuerySandboxTelemetryPage = IpcCommandNames.QuerySandboxTelemetryPage;
+    public const string QueryUnifiedBehaviorPage = IpcCommandNames.QueryUnifiedBehaviorPage;
+    public const string GetUnifiedBehaviorEvidence = IpcCommandNames.GetUnifiedBehaviorEvidence;
     public const string GetProcessIcons = IpcCommandNames.GetProcessIcons;
     public const string QuerySandboxTimeline = IpcCommandNames.QuerySandboxTimeline;
     public const string GetDetectionAnalysis = IpcCommandNames.GetDetectionAnalysis;

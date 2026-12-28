@@ -557,10 +557,14 @@ public sealed partial class InspectorViewModel
         UpdateRowSelectionFlags();
     }
 
-    private void OpenFileDetail(TelemetryFileEvent file, bool setGraphSelection)
+    private void OpenFileDetail(TelemetryFileEvent file, bool setGraphSelection, UnifiedBehaviorEventDto? unified = null)
     {
-        string key = $"file:{file.Sequence}";
-        _selectedDetailSourceRecord = file;
+        string key = unified is not null
+            ? (string.Equals(unified.AnchorTable, "file_events", StringComparison.OrdinalIgnoreCase) && unified.AnchorSeq > 0
+                ? $"file:{unified.AnchorSeq}"
+                : $"unified:{unified.UnifiedSeq}")
+            : $"file:{file.Sequence}";
+        _selectedDetailSourceRecord = unified is not null ? (object)unified : file;
         bool isDeleted = string.Equals(file.Action, "Deleted", StringComparison.OrdinalIgnoreCase);
 
         List<InspectorDetailField> fields =
@@ -569,6 +573,15 @@ public sealed partial class InspectorViewModel
             new(Loc.Instance.InspectorColTime, file.TimestampUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture), IsMonospace: true),
             new(Loc.Instance.InspectorColSourceProcess, FormatSourceProcess(file.ProcessName, file.ProcessId, file.Source)),
         ];
+
+        if (unified is not null)
+        {
+            fields.Add(new(Loc.Instance.InspectorColSource, InspectorFileRow.FormatSourceMaskBadge(unified.Sources), IsMonospace: true));
+            if (!string.IsNullOrWhiteSpace(unified.PrimaryApiName))
+            {
+                fields.Add(new(Loc.Instance.InspectorColApiName, unified.PrimaryApiName, IsMonospace: true));
+            }
+        }
 
         string? fileProcessPath = ResolveProcessImagePath(file.ProcessId);
         if (!string.IsNullOrWhiteSpace(fileProcessPath))
@@ -607,21 +620,44 @@ public sealed partial class InspectorViewModel
             MonospaceText = monoSb.ToString(),
             CanExtractArtifact = file.CanExtract,
             TargetGuestPath = file.Path,
+            CanLocateProcessInTree = file.ProcessId > 0,
+            CanLocateProcessInGraph = !setGraphSelection && file.ProcessId > 0,
+            TargetProcessId = file.ProcessId > 0 ? file.ProcessId : null,
+            TargetProcessStartKey = file.ProcessStartKey,
+            TargetProcessName = file.ProcessName,
+            UnifiedSeq = unified?.UnifiedSeq,
+            FallbackEvidenceTable = unified?.AnchorTable ?? "file_events",
+            FallbackEvidenceSeq = unified?.AnchorSeq > 0 ? unified.AnchorSeq : file.Sequence,
+            LinkedRecordCount = Math.Max(1, unified?.LinkedRecordCount ?? 1),
+            Sources = unified?.Sources ?? UnifiedSourceMask.Etw,
         };
 
         UpdateRowSelectionFlags();
     }
 
-    private void OpenRegistryDetail(TelemetryRegistryEvent reg, bool setGraphSelection)
+    private void OpenRegistryDetail(TelemetryRegistryEvent reg, bool setGraphSelection, UnifiedBehaviorEventDto? unified = null)
     {
-        string key = $"reg:{reg.Sequence}";
-        _selectedDetailSourceRecord = reg;
+        string key = unified is not null
+            ? (string.Equals(unified.AnchorTable, "registry_events", StringComparison.OrdinalIgnoreCase) && unified.AnchorSeq > 0
+                ? $"reg:{unified.AnchorSeq}"
+                : $"unified:{unified.UnifiedSeq}")
+            : $"reg:{reg.Sequence}";
+        _selectedDetailSourceRecord = unified is not null ? (object)unified : reg;
         List<InspectorDetailField> fields =
         [
             new(Loc.Instance.InspectorColAction, FormatRegistryAction(reg.Action)),
             new(Loc.Instance.InspectorColTime, reg.TimestampUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture), IsMonospace: true),
             new(Loc.Instance.InspectorColSourceProcess, FormatSourceProcess(reg.ProcessName, reg.ProcessId, reg.Source)),
         ];
+
+        if (unified is not null)
+        {
+            fields.Add(new(Loc.Instance.InspectorColSource, InspectorFileRow.FormatSourceMaskBadge(unified.Sources), IsMonospace: true));
+            if (!string.IsNullOrWhiteSpace(unified.PrimaryApiName))
+            {
+                fields.Add(new(Loc.Instance.InspectorColApiName, unified.PrimaryApiName, IsMonospace: true));
+            }
+        }
 
         string? regProcessPath = ResolveProcessImagePath(reg.ProcessId);
         if (!string.IsNullOrWhiteSpace(regProcessPath))
@@ -668,15 +704,29 @@ public sealed partial class InspectorViewModel
             Metadata = fields,
             MonospaceLabel = Loc.Instance.InspectorDetailRegistryValueLabel,
             MonospaceText = monoSb.ToString(),
+            CanLocateProcessInTree = reg.ProcessId > 0,
+            CanLocateProcessInGraph = !setGraphSelection && reg.ProcessId > 0,
+            TargetProcessId = reg.ProcessId > 0 ? reg.ProcessId : null,
+            TargetProcessStartKey = reg.ProcessStartKey,
+            TargetProcessName = reg.ProcessName,
+            UnifiedSeq = unified?.UnifiedSeq,
+            FallbackEvidenceTable = unified?.AnchorTable ?? "registry_events",
+            FallbackEvidenceSeq = unified?.AnchorSeq > 0 ? unified.AnchorSeq : reg.Sequence,
+            LinkedRecordCount = Math.Max(1, unified?.LinkedRecordCount ?? 1),
+            Sources = unified?.Sources ?? UnifiedSourceMask.Etw,
         };
 
         UpdateRowSelectionFlags();
     }
 
-    private void OpenNetworkDetail(TelemetryNetworkEvent net, bool setGraphSelection)
+    private void OpenNetworkDetail(TelemetryNetworkEvent net, bool setGraphSelection, UnifiedBehaviorEventDto? unified = null)
     {
-        string key = $"net:{net.Sequence}";
-        _selectedDetailSourceRecord = net;
+        string key = unified is not null
+            ? (string.Equals(unified.AnchorTable, "network_events", StringComparison.OrdinalIgnoreCase) && unified.AnchorSeq > 0
+                ? $"net:{unified.AnchorSeq}"
+                : $"unified:{unified.UnifiedSeq}")
+            : $"net:{net.Sequence}";
+        _selectedDetailSourceRecord = unified is not null ? (object)unified : net;
         List<InspectorDetailField> fields =
         [
             new(Loc.Instance.InspectorColProtocol, net.Protocol, IsMonospace: true),
@@ -685,6 +735,15 @@ public sealed partial class InspectorViewModel
             new(Loc.Instance.InspectorDetailPortLabel, net.RemotePort.ToString(CultureInfo.InvariantCulture), IsMonospace: true),
             new(Loc.Instance.InspectorColSourceProcess, FormatSourceProcess(net.ProcessName, net.ProcessId, net.Source)),
         ];
+
+        if (unified is not null)
+        {
+            fields.Add(new(Loc.Instance.InspectorColSource, InspectorFileRow.FormatSourceMaskBadge(unified.Sources), IsMonospace: true));
+            if (!string.IsNullOrWhiteSpace(unified.PrimaryApiName))
+            {
+                fields.Add(new(Loc.Instance.InspectorColApiName, unified.PrimaryApiName, IsMonospace: true));
+            }
+        }
 
         string? netProcessPath = ResolveProcessImagePath(net.ProcessId);
         if (!string.IsNullOrWhiteSpace(netProcessPath))
@@ -726,15 +785,29 @@ public sealed partial class InspectorViewModel
             Metadata = fields,
             MonospaceLabel = Loc.Instance.InspectorDetailEndpointLabel,
             MonospaceText = monoSb.ToString(),
+            CanLocateProcessInTree = net.ProcessId > 0,
+            CanLocateProcessInGraph = !setGraphSelection && net.ProcessId > 0,
+            TargetProcessId = net.ProcessId > 0 ? net.ProcessId : null,
+            TargetProcessStartKey = net.ProcessStartKey,
+            TargetProcessName = net.ProcessName,
+            UnifiedSeq = unified?.UnifiedSeq,
+            FallbackEvidenceTable = unified?.AnchorTable ?? "network_events",
+            FallbackEvidenceSeq = unified?.AnchorSeq > 0 ? unified.AnchorSeq : net.Sequence,
+            LinkedRecordCount = Math.Max(1, unified?.LinkedRecordCount ?? 1),
+            Sources = unified?.Sources ?? UnifiedSourceMask.Etw,
         };
 
         UpdateRowSelectionFlags();
     }
 
-    private void OpenApiDetail(TelemetryApiEvent api)
+    private void OpenApiDetail(TelemetryApiEvent api, UnifiedBehaviorEventDto? unified = null)
     {
-        string key = $"api:{api.Sequence}";
-        _selectedDetailSourceRecord = api;
+        string key = unified is not null
+            ? (string.Equals(unified.AnchorTable, "api_events", StringComparison.OrdinalIgnoreCase) && unified.AnchorSeq > 0
+                ? $"api:{unified.AnchorSeq}"
+                : $"unified:{unified.UnifiedSeq}")
+            : $"api:{api.Sequence}";
+        _selectedDetailSourceRecord = unified is not null ? (object)unified : api;
 
         List<InspectorDetailField> fields =
         [
@@ -752,7 +825,7 @@ public sealed partial class InspectorViewModel
             Loc.Instance.InspectorDetailThreadIdLabel,
             api.ThreadId > 0 ? api.ThreadId.ToString(CultureInfo.InvariantCulture) : "—",
             IsMonospace: true));
-        fields.Add(new(Loc.Instance.InspectorColApiCategory, InspectorSignalTaxonomy.FormatCategoryLabel(api.Category, api.ModuleName)));
+        fields.Add(new(Loc.Instance.InspectorColApiCategory, InspectorSignalTaxonomy.FormatCategoryLabel(api.Category, api.ModuleName, api.ApiName)));
         fields.Add(new(Loc.Instance.InspectorColApiName, api.ApiName, IsMonospace: true));
         fields.Add(new(
             Loc.Instance.InspectorDetailModuleLabel,
@@ -842,6 +915,11 @@ public sealed partial class InspectorViewModel
             TargetProcessId = api.ProcessId > 0 ? api.ProcessId : null,
             TargetProcessStartKey = api.ProcessStartKey,
             TargetProcessName = api.ProcessName,
+            UnifiedSeq = unified?.UnifiedSeq,
+            FallbackEvidenceTable = unified?.AnchorTable ?? "api_events",
+            FallbackEvidenceSeq = unified?.AnchorSeq > 0 ? unified.AnchorSeq : api.Sequence,
+            LinkedRecordCount = Math.Max(1, unified?.LinkedRecordCount ?? 1),
+            Sources = unified?.Sources ?? UnifiedSourceMask.Api,
         };
 
         UpdateRowSelectionFlags();
@@ -1109,6 +1187,28 @@ public sealed partial class InspectorViewModel
                 OpenArtifactDetail(artifact);
                 break;
 
+            case UnifiedBehaviorEventDto unified:
+                switch (unified.Domain)
+                {
+                    case UnifiedBehaviorDomain.Files:
+                        OpenFileDetail(new InspectorFileRow(unified).Record, setGraphSelection: isGraph, unified);
+                        break;
+
+                    case UnifiedBehaviorDomain.Registry:
+                        OpenRegistryDetail(new InspectorRegistryRow(unified).Record, setGraphSelection: isGraph, unified);
+                        break;
+
+                    case UnifiedBehaviorDomain.Network:
+                        OpenNetworkDetail(new InspectorNetworkRow(unified).Record, setGraphSelection: isGraph, unified);
+                        break;
+
+                    default:
+                        OpenApiDetail(new InspectorApiRow(unified).Record, unified);
+                        break;
+                }
+
+                break;
+
             case TelemetryFileEvent file:
                 OpenFileDetail(file, setGraphSelection: isGraph);
                 break;
@@ -1163,22 +1263,26 @@ public sealed partial class InspectorViewModel
 
         for (int i = 0; i < PagedFiles.Count; i++)
         {
-            PagedFiles[i].IsSelected = string.Equals($"file:{PagedFiles[i].Sequence}", key, StringComparison.Ordinal);
+            PagedFiles[i].IsSelected = string.Equals(PagedFiles[i].ItemKey, key, StringComparison.Ordinal)
+                || string.Equals($"file:{PagedFiles[i].Sequence}", key, StringComparison.Ordinal);
         }
 
         for (int i = 0; i < PagedRegistry.Count; i++)
         {
-            PagedRegistry[i].IsSelected = string.Equals($"reg:{PagedRegistry[i].Sequence}", key, StringComparison.Ordinal);
+            PagedRegistry[i].IsSelected = string.Equals(PagedRegistry[i].ItemKey, key, StringComparison.Ordinal)
+                || string.Equals($"reg:{PagedRegistry[i].Sequence}", key, StringComparison.Ordinal);
         }
 
         for (int i = 0; i < PagedNetwork.Count; i++)
         {
-            PagedNetwork[i].IsSelected = string.Equals($"net:{PagedNetwork[i].Sequence}", key, StringComparison.Ordinal);
+            PagedNetwork[i].IsSelected = string.Equals(PagedNetwork[i].ItemKey, key, StringComparison.Ordinal)
+                || string.Equals($"net:{PagedNetwork[i].Sequence}", key, StringComparison.Ordinal);
         }
 
         for (int i = 0; i < PagedApiEvents.Count; i++)
         {
-            PagedApiEvents[i].IsSelected = string.Equals($"api:{PagedApiEvents[i].Sequence}", key, StringComparison.Ordinal);
+            PagedApiEvents[i].IsSelected = string.Equals(PagedApiEvents[i].ItemKey, key, StringComparison.Ordinal)
+                || string.Equals($"api:{PagedApiEvents[i].Sequence}", key, StringComparison.Ordinal);
         }
 
         for (int i = 0; i < PagedSignals.Count; i++)

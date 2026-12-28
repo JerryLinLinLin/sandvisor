@@ -24,6 +24,8 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
     private readonly Dictionary<string, DetectionAnalysisResponse> _analysisBySandboxId = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DetectionReportResponse> _reportBySandboxId = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, SandboxTimelineResponse> _timelineBySandboxId = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, IReadOnlyList<UnifiedBehaviorEventDto>> _unifiedBySandboxId = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<(string SandboxId, long UnifiedSeq), IReadOnlyList<UnifiedBehaviorEvidenceRef>> _unifiedEvidenceByKey = [];
     private readonly Dictionary<string, string?> _forensicHoldReasonBySandboxId = new(StringComparer.OrdinalIgnoreCase);
     private CreateTemplateRequest? _pendingAsyncTemplateRequest;
 
@@ -85,6 +87,16 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
     public void SetTimeline(string sandboxId, SandboxTimelineResponse timeline)
     {
         _timelineBySandboxId[sandboxId] = timeline;
+    }
+
+    public void SetUnifiedEvents(string sandboxId, IReadOnlyList<UnifiedBehaviorEventDto> events)
+    {
+        _unifiedBySandboxId[sandboxId] = events;
+    }
+
+    public void SetUnifiedEvidence(string sandboxId, long unifiedSeq, IReadOnlyList<UnifiedBehaviorEvidenceRef> records)
+    {
+        _unifiedEvidenceByKey[(sandboxId.ToUpperInvariant(), unifiedSeq)] = records;
     }
 
     public void SetForensicHold(string sandboxId, string? reason)
@@ -285,6 +297,10 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             IpcCommands.GetTelemetryOverview => HandleGetTelemetryOverview(request),
 
             IpcCommands.QuerySandboxTelemetryPage => HandleQuerySandboxTelemetryPage(request),
+
+            IpcCommands.QueryUnifiedBehaviorPage => HandleQueryUnifiedBehaviorPage(request),
+
+            IpcCommands.GetUnifiedBehaviorEvidence => HandleGetUnifiedBehaviorEvidence(request),
 
             IpcCommands.GetProcessIcons => HandleGetProcessIcons(request),
 
@@ -977,6 +993,358 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             ?? new TelemetryPageQueryRequest(request.SandboxId ?? string.Empty, TelemetryPageTab.ProcessTree);
         SandboxTelemetrySnapshot snap = ResolveSnapshot(query.SandboxId);
         return new IpcResponse(request.RequestId, Success: true, TelemetryPage: ExecutePageQuery(snap, query));
+    }
+
+    private IpcResponse HandleQueryUnifiedBehaviorPage(IpcRequest request)
+    {
+        UnifiedBehaviorPageRequest req = request.UnifiedBehaviorPageQuery
+            ?? new UnifiedBehaviorPageRequest(request.SandboxId ?? string.Empty, UnifiedBehaviorDomain.Files);
+        SandboxTelemetrySnapshot snap = ResolveSnapshot(req.SandboxId);
+        int pageSize = Math.Clamp(req.PageSize <= 0 ? 500 : req.PageSize, 1, 500);
+        int requestedPage = Math.Max(1, req.Page);
+
+        Dictionary<int, string> imagePathsByPid = [];
+        for (int i = 0; i < snap.Processes.Count; i++)
+        {
+            TelemetryProcessRecord proc = snap.Processes[i];
+            if (proc.ProcessId > 0 && !string.IsNullOrWhiteSpace(proc.ImagePath))
+            {
+                imagePathsByPid[proc.ProcessId] = proc.ImagePath.Trim();
+            }
+        }
+
+        if (_unifiedBySandboxId.TryGetValue(req.SandboxId, out IReadOnlyList<UnifiedBehaviorEventDto>? custom))
+        {
+            IEnumerable<UnifiedBehaviorEventDto> q = custom.Where(e => e.Domain == req.Domain);
+
+            string src = req.SourceFilter?.Trim().ToLowerInvariant() ?? "all";
+            if (src is "etw" or "etw_only" or "kernel")
+            {
+                q = q.Where(static e => (e.Sources & UnifiedSourceMask.Etw) != 0);
+            }
+            else if (src is "api" or "api_only" or "hook")
+            {
+                q = q.Where(static e => (e.Sources & UnifiedSourceMask.Api) != 0);
+            }
+
+            if (req.Domain == UnifiedBehaviorDomain.Api
+                && !string.IsNullOrWhiteSpace(req.SubcategoryFilter)
+                && !string.Equals(req.SubcategoryFilter, "all", StringComparison.OrdinalIgnoreCase))
+            {
+                string sub = req.SubcategoryFilter.Trim();
+                q = q.Where(e => string.Equals(e.Subcategory, sub, StringComparison.OrdinalIgnoreCase));
+            }
+
+            if (req.ProcessId is > 0)
+            {
+                q = q.Where(e => e.ProcessId == req.ProcessId.Value);
+            }
+
+            if (req.FlaggedOnly)
+            {
+                q = q.Where(static e => e.IsFlagged || e.CallerTrustTier >= 2);
+            }
+
+            if (!string.IsNullOrWhiteSpace(req.SearchText))
+            {
+                string s = req.SearchText.Trim();
+                q = q.Where(e =>
+                    e.Target.Contains(s, StringComparison.OrdinalIgnoreCase)
+                    || e.Action.Contains(s, StringComparison.OrdinalIgnoreCase)
+                    || (e.ProcessName?.Contains(s, StringComparison.OrdinalIgnoreCase) ?? false)
+                    || (e.PrimaryApiName?.Contains(s, StringComparison.OrdinalIgnoreCase) ?? false)
+                    || (e.DetailSummary?.Contains(s, StringComparison.OrdinalIgnoreCase) ?? false));
+            }
+
+            List<UnifiedBehaviorEventDto> filtered = q.ToList();
+            int total = filtered.Count;
+            int totalPages = Math.Max(1, (total + pageSize - 1) / pageSize);
+            int effPage = Math.Clamp(requestedPage, 1, totalPages);
+            List<UnifiedBehaviorEventDto> slice = filtered.Skip((effPage - 1) * pageSize).Take(pageSize).ToList();
+
+            return new IpcResponse(
+                request.RequestId,
+                Success: true,
+                UnifiedBehaviorPage: new UnifiedBehaviorPageResponse(
+                    SandboxId: req.SandboxId,
+                    Domain: req.Domain,
+                    Page: effPage,
+                    PageSize: pageSize,
+                    TotalCount: total,
+                    TotalPages: totalPages,
+                    LastSequence: snap.LastSequence,
+                    Items: slice,
+                    ProcessImagePathsByPid: imagePathsByPid.Count > 0 ? imagePathsByPid : null));
+        }
+
+        // Default projection from SandboxTelemetrySnapshot via ExecutePageQuery for full filter/sort/locate parity.
+        string sourceFilter = req.SourceFilter?.Trim().ToLowerInvariant() ?? "all";
+        TelemetryPageTab mappedTab = req.Domain switch
+        {
+            UnifiedBehaviorDomain.Files => TelemetryPageTab.Files,
+            UnifiedBehaviorDomain.Registry => TelemetryPageTab.Registry,
+            UnifiedBehaviorDomain.Network => TelemetryPageTab.Network,
+            _ => TelemetryPageTab.Api,
+        };
+
+        TelemetryFilterGroup? mergedFilter = req.FilterGroup;
+        if (req.ProcessId is > 0)
+        {
+            var pidCond = new TelemetryFilterCondition(
+                "Pid",
+                TelemetryFilterOperator.Equals,
+                req.ProcessId.Value.ToString(CultureInfo.InvariantCulture));
+            mergedFilter = mergedFilter?.Conditions is { Count: > 0 } existingConds
+                ? new TelemetryFilterGroup(TelemetryFilterLogic.And, [.. existingConds, pidCond])
+                : new TelemetryFilterGroup(TelemetryFilterLogic.And, [pidCond]);
+        }
+
+        string apiFilterKey = "All";
+        if (req.Domain == UnifiedBehaviorDomain.Api)
+        {
+            bool hasSub = !string.IsNullOrWhiteSpace(req.SubcategoryFilter)
+                && !string.Equals(req.SubcategoryFilter, "all", StringComparison.OrdinalIgnoreCase);
+            if (req.FlaggedOnly)
+            {
+                apiFilterKey = hasSub ? $"Flagged:{req.SubcategoryFilter}" : "Flagged";
+            }
+            else if (hasSub)
+            {
+                apiFilterKey = req.SubcategoryFilter!;
+            }
+        }
+
+        string? mappedSort = string.Equals(req.SortColumn, "Source", StringComparison.OrdinalIgnoreCase)
+            ? "Sequence"
+            : req.SortColumn;
+
+        TelemetryPageResponse rawPage = ExecutePageQuery(
+            snap,
+            new TelemetryPageQueryRequest(
+                SandboxId: req.SandboxId,
+                Tab: mappedTab,
+                Page: requestedPage,
+                PageSize: pageSize,
+                SearchText: req.SearchText,
+                FilterKey: apiFilterKey,
+                SortColumn: mappedSort,
+                SortDescending: req.SortDescending,
+                LocateItemKey: req.LocateItemKey,
+                IncludeIcons: false,
+                FilterGroup: mergedFilter));
+
+        var items = new List<UnifiedBehaviorEventDto>();
+        switch (req.Domain)
+        {
+            case UnifiedBehaviorDomain.Files when rawPage.Files is not null:
+                foreach (TelemetryFileEvent f in rawPage.Files)
+                {
+                    UnifiedSourceMask mask = f.Source == TelemetrySource.UserApiHook ? UnifiedSourceMask.Api : UnifiedSourceMask.Etw;
+                    if (!MatchesUnifiedSourceFilter(mask, sourceFilter))
+                    {
+                        continue;
+                    }
+
+                    items.Add(new UnifiedBehaviorEventDto(
+                        UnifiedSeq: f.Sequence,
+                        Domain: UnifiedBehaviorDomain.Files,
+                        Subcategory: null,
+                        AnchorTable: "file_events",
+                        AnchorSeq: f.Sequence,
+                        TimestampUtc: f.TimestampUtc,
+                        Sources: mask,
+                        Action: f.Action,
+                        Target: f.Path,
+                        DetailSummary: !string.IsNullOrWhiteSpace(f.OldPath) ? $"From: {f.OldPath}" : null,
+                        IsFlagged: f.CanExtract || string.Equals(f.Action, "Deleted", StringComparison.OrdinalIgnoreCase),
+                        ProcessId: f.ProcessId,
+                        ProcessStartKey: f.ProcessStartKey,
+                        ProcessName: f.ProcessName,
+                        PrimaryApiName: null,
+                        ReturnStatus: null,
+                        CallerTrustTier: 0,
+                        LinkedRecordCount: 1,
+                        SizeOrBytes: f.SizeBytes,
+                        CanExtract: f.CanExtract,
+                        Sha256: f.Sha256,
+                        OldPath: f.OldPath));
+                }
+
+                break;
+
+            case UnifiedBehaviorDomain.Registry when rawPage.Registry is not null:
+                foreach (TelemetryRegistryEvent r in rawPage.Registry)
+                {
+                    UnifiedSourceMask mask = r.Source == TelemetrySource.UserApiHook ? UnifiedSourceMask.Api : UnifiedSourceMask.Etw;
+                    if (!MatchesUnifiedSourceFilter(mask, sourceFilter))
+                    {
+                        continue;
+                    }
+
+                    items.Add(new UnifiedBehaviorEventDto(
+                        UnifiedSeq: r.Sequence,
+                        Domain: UnifiedBehaviorDomain.Registry,
+                        Subcategory: null,
+                        AnchorTable: "registry_events",
+                        AnchorSeq: r.Sequence,
+                        TimestampUtc: r.TimestampUtc,
+                        Sources: mask,
+                        Action: r.Action,
+                        Target: r.KeyPath,
+                        DetailSummary: r.ValueData,
+                        IsFlagged: r.IsPersistence,
+                        ProcessId: r.ProcessId,
+                        ProcessStartKey: r.ProcessStartKey,
+                        ProcessName: r.ProcessName,
+                        PrimaryApiName: null,
+                        ReturnStatus: null,
+                        CallerTrustTier: 0,
+                        LinkedRecordCount: 1,
+                        ValueName: r.ValueName,
+                        ValueData: r.ValueData,
+                        IsPersistence: r.IsPersistence));
+                }
+
+                break;
+
+            case UnifiedBehaviorDomain.Network when rawPage.Network is not null:
+                foreach (TelemetryNetworkEvent n in rawPage.Network)
+                {
+                    UnifiedSourceMask mask = n.Source == TelemetrySource.UserApiHook ? UnifiedSourceMask.Api : UnifiedSourceMask.Etw;
+                    if (!MatchesUnifiedSourceFilter(mask, sourceFilter))
+                    {
+                        continue;
+                    }
+
+                    string host = !string.IsNullOrWhiteSpace(n.DomainName) ? n.DomainName : n.RemoteEndpoint;
+                    string tgt = n.RemotePort > 0 ? $"{host}:{n.RemotePort}" : host;
+                    items.Add(new UnifiedBehaviorEventDto(
+                        UnifiedSeq: n.Sequence,
+                        Domain: UnifiedBehaviorDomain.Network,
+                        Subcategory: null,
+                        AnchorTable: "network_events",
+                        AnchorSeq: n.Sequence,
+                        TimestampUtc: n.TimestampUtc,
+                        Sources: mask,
+                        Action: n.Protocol,
+                        Target: tgt,
+                        DetailSummary: n.IsBlocked ? "Blocked" : null,
+                        IsFlagged: n.IsBlocked,
+                        ProcessId: n.ProcessId,
+                        ProcessStartKey: n.ProcessStartKey,
+                        ProcessName: n.ProcessName,
+                        PrimaryApiName: null,
+                        ReturnStatus: null,
+                        CallerTrustTier: 0,
+                        LinkedRecordCount: 1,
+                        SizeOrBytes: n.BytesSent,
+                        Protocol: n.Protocol,
+                        RemotePort: n.RemotePort,
+                        DomainName: n.DomainName,
+                        IsBlocked: n.IsBlocked));
+                }
+
+                break;
+
+            case UnifiedBehaviorDomain.Api when rawPage.ApiEvents is not null:
+                foreach (TelemetryApiEvent a in rawPage.ApiEvents)
+                {
+                    string catKey = InspectorSignalTaxonomy.NormalizeApiCategoryKey(a.Category, a.ModuleName, a.ApiName);
+                    items.Add(new UnifiedBehaviorEventDto(
+                        UnifiedSeq: a.Sequence,
+                        Domain: UnifiedBehaviorDomain.Api,
+                        Subcategory: catKey.ToLowerInvariant(),
+                        AnchorTable: "api_events",
+                        AnchorSeq: a.Sequence,
+                        TimestampUtc: a.TimestampUtc,
+                        Sources: UnifiedSourceMask.Api,
+                        Action: a.ApiName,
+                        Target: !string.IsNullOrWhiteSpace(a.ArgumentsSummary) ? a.ArgumentsSummary : a.ApiName,
+                        DetailSummary: a.Detail,
+                        IsFlagged: InspectorSignalTaxonomy.IsFlaggedApiEvent(a),
+                        ProcessId: a.ProcessId,
+                        ProcessStartKey: a.ProcessStartKey,
+                        ProcessName: a.ProcessName,
+                        PrimaryApiName: a.ApiName,
+                        ReturnStatus: a.ReturnStatus,
+                        CallerTrustTier: a.CallerTrustTier,
+                        LinkedRecordCount: 1,
+                        ModuleName: a.ModuleName,
+                        CallerModule: a.CallerModule,
+                        ThreadId: a.ThreadId));
+                }
+
+                break;
+        }
+
+        int finalTotal = sourceFilter == "all" ? rawPage.TotalCount : items.Count;
+        int finalTotalPages = sourceFilter == "all" ? rawPage.TotalPages : Math.Max(1, (finalTotal + pageSize - 1) / pageSize);
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            UnifiedBehaviorPage: new UnifiedBehaviorPageResponse(
+                SandboxId: req.SandboxId,
+                Domain: req.Domain,
+                Page: sourceFilter == "all" ? rawPage.Page : 1,
+                PageSize: rawPage.PageSize,
+                TotalCount: finalTotal,
+                TotalPages: finalTotalPages,
+                LastSequence: rawPage.LastSequence,
+                Items: items,
+                LocatedRowIndexOnPage: rawPage.LocatedRowIndexOnPage,
+                IsLegacyReadOnlyFallback: false,
+                ProcessImagePathsByPid: rawPage.ProcessImagePathsByPid));
+    }
+
+    private IpcResponse HandleGetUnifiedBehaviorEvidence(IpcRequest request)
+    {
+        UnifiedBehaviorEvidenceRequest req = request.UnifiedBehaviorEvidenceQuery
+            ?? new UnifiedBehaviorEvidenceRequest(request.SandboxId ?? string.Empty, 0);
+        if (_unifiedEvidenceByKey.TryGetValue((req.SandboxId.ToUpperInvariant(), req.UnifiedSeq), out IReadOnlyList<UnifiedBehaviorEvidenceRef>? custom))
+        {
+            return new IpcResponse(
+                request.RequestId,
+                Success: true,
+                UnifiedBehaviorEvidence: new UnifiedBehaviorEvidenceResponse(req.SandboxId, req.UnifiedSeq, custom));
+        }
+
+        SandboxTelemetrySnapshot snap = ResolveSnapshot(req.SandboxId);
+        List<UnifiedBehaviorEvidenceRef> records = [];
+        long seq = req.FallbackSeq > 0 ? req.FallbackSeq : req.UnifiedSeq;
+        TelemetryFileEvent? f = snap.Files.FirstOrDefault(x => x.Sequence == seq);
+        if (f is not null && (string.IsNullOrWhiteSpace(req.FallbackTable) || req.FallbackTable == "file_events"))
+        {
+            records.Add(new UnifiedBehaviorEvidenceRef("file_events", f.Sequence, "ETW", f.TimestampUtc, $"{f.Action}: {f.Path}", f.Sha256));
+        }
+        else if (snap.Registry.FirstOrDefault(x => x.Sequence == seq) is { } r
+            && (string.IsNullOrWhiteSpace(req.FallbackTable) || req.FallbackTable == "registry_events"))
+        {
+            records.Add(new UnifiedBehaviorEvidenceRef("registry_events", r.Sequence, "ETW", r.TimestampUtc, $"{r.Action}: {r.KeyPath}", r.ValueData));
+        }
+        else if (snap.Network.FirstOrDefault(x => x.Sequence == seq) is { } n
+            && (string.IsNullOrWhiteSpace(req.FallbackTable) || req.FallbackTable == "network_events"))
+        {
+            records.Add(new UnifiedBehaviorEvidenceRef("network_events", n.Sequence, "ETW", n.TimestampUtc, $"{n.Protocol} {InspectorViewModel.FormatNetworkDestination(n)}", n.IsBlocked ? "Blocked" : "Allowed"));
+        }
+        else if ((snap.ApiEvents ?? []).FirstOrDefault(x => x.Sequence == seq) is { } a)
+        {
+            records.Add(new UnifiedBehaviorEvidenceRef("api_events", a.Sequence, "API", a.TimestampUtc, $"{a.ApiName} -> {a.ReturnStatus}", a.ArgumentsSummary));
+        }
+
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            UnifiedBehaviorEvidence: new UnifiedBehaviorEvidenceResponse(req.SandboxId, req.UnifiedSeq, records));
+    }
+
+    private static bool MatchesUnifiedSourceFilter(UnifiedSourceMask mask, string sourceFilter)
+    {
+        return sourceFilter switch
+        {
+            "etw" or "etw_only" or "kernel" => (mask & UnifiedSourceMask.Etw) != 0,
+            "api" or "api_only" or "hook" => (mask & UnifiedSourceMask.Api) != 0,
+            _ => true,
+        };
     }
 
     private SandboxTelemetrySnapshot ResolveSnapshot(string sandboxId)

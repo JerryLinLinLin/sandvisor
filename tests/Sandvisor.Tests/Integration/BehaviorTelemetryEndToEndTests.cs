@@ -9,6 +9,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
+using Sandvisor.App.Services;
 using Sandvisor.App.ViewModels;
 using Sandvisor.Core.Detection;
 using Sandvisor.Core.Interop;
@@ -19,6 +20,10 @@ using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
 using Sandvisor.GuestAgent.Services;
 using Sandvisor.GuestAgent.WinFsp;
+using Sandvisor.Matcher.Matching;
+using Sandvisor.Matcher.OpenRules;
+using Sandvisor.Service.Detection;
+using Sandvisor.Service.Ipc;
 using Sandvisor.Service.Orchestration;
 using Sandvisor.Tests.Helpers;
 using Xunit;
@@ -1142,14 +1147,14 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 Assert.True(migratedChild.IsAlive);
             }
 
-            // Inspect migrated SQLite table directly to confirm schema_version='6' (v1->v6) and synthesized instance_key values.
+            // Inspect migrated SQLite table directly to confirm schema_version='7' (v1->v7) and synthesized instance_key values.
             using (var verifyConn = new SqliteConnection(legacyConnBuilder.ToString()))
             {
                 verifyConn.Open();
                 using (SqliteCommand verCmd = verifyConn.CreateCommand())
                 {
                     verCmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                    Assert.Equal("6", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                    Assert.Equal("7", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
                 }
 
                 Dictionary<int, string> keysByPid = [];
@@ -1385,7 +1390,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 verifyConn.Open();
                 using SqliteCommand verCmd = verifyConn.CreateCommand();
                 verCmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                Assert.Equal("6", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                Assert.Equal("7", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
             }
 
             // 2. Run VhdxOfflineDiffer with the copied_in_files baseline:
@@ -3421,20 +3426,20 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                         ]));
             }
 
-            // Verify meta.schema_version == "6", PRAGMA user_version == 6, and PRAGMA mmap_size == 0.
+            // Verify meta.schema_version == "7", PRAGMA user_version == 7, and PRAGMA mmap_size == 0.
             using (var verifyConn = new SqliteConnection(v4Builder.ToString()))
             {
                 verifyConn.Open();
                 using (SqliteCommand schemaCmd = verifyConn.CreateCommand())
                 {
                     schemaCmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                    Assert.Equal("6", Convert.ToString(schemaCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                    Assert.Equal("7", Convert.ToString(schemaCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
                 }
 
                 using (SqliteCommand userVerCmd = verifyConn.CreateCommand())
                 {
                     userVerCmd.CommandText = "PRAGMA user_version;";
-                    Assert.Equal(6L, Convert.ToInt64(userVerCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                    Assert.Equal(7L, Convert.ToInt64(userVerCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
                 }
 
                 using (SqliteCommand mmapCmd = verifyConn.CreateCommand())
@@ -3619,11 +3624,11 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                     verifyV5.Open();
                     using SqliteCommand schemaCmd = verifyV5.CreateCommand();
                     schemaCmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                    Assert.Equal("6", Convert.ToString(schemaCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                    Assert.Equal("7", Convert.ToString(schemaCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
 
                     using SqliteCommand uvCmd = verifyV5.CreateCommand();
                     uvCmd.CommandText = "PRAGMA user_version;";
-                    Assert.Equal(6L, Convert.ToInt64(uvCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                    Assert.Equal(7L, Convert.ToInt64(uvCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
                 }
             }
             finally
@@ -3631,7 +3636,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 SandboxTelemetryDatabase.DeleteDatabaseFiles(v5DbPath);
             }
 
-            // 3. Downgrade protection: future v7 DB (both meta.schema_version='7' and PRAGMA user_version=7)
+            // 3. Downgrade protection: future v8 DB (both meta.schema_version='8' and PRAGMA user_version=8)
             //    must refuse safely via SqliteException WITHOUT truncating, wiping, or mutating existing rows!
             var v7Builder = new SqliteConnectionStringBuilder
             {
@@ -3645,9 +3650,9 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 v7Conn.Open();
                 using SqliteCommand cmd = v7Conn.CreateCommand();
                 cmd.CommandText = """
-                    PRAGMA user_version = 7;
+                    PRAGMA user_version = 8;
                     CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
-                    INSERT INTO meta (key, value) VALUES ('schema_version', '7'), ('sandbox_name', 'Future V7 Box');
+                    INSERT INTO meta (key, value) VALUES ('schema_version', '8'), ('sandbox_name', 'Future V8 Box');
                     CREATE TABLE future_sentinel (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
                     INSERT INTO future_sentinel (id, payload) VALUES (1, 'DO_NOT_WIPE_V7_DATA');
                     """;
@@ -3656,8 +3661,8 @@ public sealed partial class BehaviorTelemetryEndToEndTests
 
             long v7LengthBefore = new FileInfo(v6DbPath).Length;
             SqliteException v7Ex = Assert.Throws<SqliteException>(
-                () => _ = new SandboxTelemetryDatabase("sbx-v7-future", "Future V7 Box", v6DbPath, NullLogger.Instance));
-            Assert.Contains("7", v7Ex.Message, StringComparison.Ordinal);
+                () => _ = new SandboxTelemetryDatabase("sbx-v8-future", "Future V8 Box", v6DbPath, NullLogger.Instance));
+            Assert.Contains("8", v7Ex.Message, StringComparison.Ordinal);
 
             // Confirm file was NOT truncated/wiped and sentinel row survived intact.
             Assert.True(new FileInfo(v6DbPath).Length >= v7LengthBefore);
@@ -3666,18 +3671,18 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 verifyV7.Open();
                 using SqliteCommand checkVer = verifyV7.CreateCommand();
                 checkVer.CommandText = "PRAGMA user_version;";
-                Assert.Equal(7L, Convert.ToInt64(checkVer.ExecuteScalar(), CultureInfo.InvariantCulture));
+                Assert.Equal(8L, Convert.ToInt64(checkVer.ExecuteScalar(), CultureInfo.InvariantCulture));
 
                 using SqliteCommand checkMeta = verifyV7.CreateCommand();
                 checkMeta.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                Assert.Equal("7", Convert.ToString(checkMeta.ExecuteScalar(), CultureInfo.InvariantCulture));
+                Assert.Equal("8", Convert.ToString(checkMeta.ExecuteScalar(), CultureInfo.InvariantCulture));
 
                 using SqliteCommand checkSentinel = verifyV7.CreateCommand();
                 checkSentinel.CommandText = "SELECT payload FROM future_sentinel WHERE id = 1;";
                 Assert.Equal("DO_NOT_WIPE_V7_DATA", Convert.ToString(checkSentinel.ExecuteScalar(), CultureInfo.InvariantCulture));
             }
 
-            // Also refuse when ONLY PRAGMA user_version = 7 is set (even without meta table).
+            // Also refuse when ONLY PRAGMA user_version = 8 is set (even without meta table).
             var v7UserVerBuilder = new SqliteConnectionStringBuilder
             {
                 DataSource = v6UserVerOnlyDbPath,
@@ -3689,12 +3694,12 @@ public sealed partial class BehaviorTelemetryEndToEndTests
             {
                 v7UvConn.Open();
                 using SqliteCommand cmd = v7UvConn.CreateCommand();
-                cmd.CommandText = "PRAGMA user_version = 7; CREATE TABLE keep_me (id INTEGER PRIMARY KEY); INSERT INTO keep_me VALUES (42);";
+                cmd.CommandText = "PRAGMA user_version = 8; CREATE TABLE keep_me (id INTEGER PRIMARY KEY); INSERT INTO keep_me VALUES (42);";
                 cmd.ExecuteNonQuery();
             }
 
             _ = Assert.Throws<SqliteException>(
-                () => _ = new SandboxTelemetryDatabase("sbx-v7-uv", "Future V7 UV", v6UserVerOnlyDbPath, NullLogger.Instance));
+                () => _ = new SandboxTelemetryDatabase("sbx-v8-uv", "Future V8 UV", v6UserVerOnlyDbPath, NullLogger.Instance));
         }
         finally
         {
@@ -5515,5 +5520,648 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 }
             }
         }
+    }
+
+    [Fact]
+    public async Task BehaviorRedesignCoverageAccuracyAntiEvasionReadOnlyWalAndPipeBackpressureEndToEnd()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string workspace = Path.Combine(Path.GetTempPath(), $"SandvisorRedesignCoreE2E_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+
+        try
+        {
+            DateTimeOffset t0 = new(2026, 6, 15, 10, 0, 0, TimeSpan.Zero);
+
+            // 1. Coverage accuracy: randomized ETW session drops use monotonic counter deltas (never sticky),
+            //    1s Bulk-vs-Primary skew never triggers false partial coverage or wipes ransomware rolling FileRateState!
+            var adapter = new DetectionEventAdapter(bootSeq: 1);
+            var outEvents = new List<OpenEvent>();
+            var outCoinc = new List<HookCoincidenceSignal>();
+
+            // Repeated identical cumulative health watermark (EventsLost=5 then EventsLost=5):
+            // First batch records delta=+5 -> Primary randomized session ("SysDiagTrace_9a2f") triggers Critical drop;
+            // Second batch with identical cumulative EventsLost=5 -> delta=0 -> NO false sticky drop!
+            var primaryDropBatch = new GuestTelemetryBatch(
+                LastSequence: 10,
+                Processes: [new TelemetryProcessRecord(400, 100, "sample.exe", @"C:\sample.exe", null, t0, null, null, true, true)],
+                Files: [],
+                Registry: [],
+                Network: [],
+                HealthMetrics: [new TelemetryHealthMetric(t0, "SysDiagTrace_9a2f", EventsLost: 5, RealTimeBuffersLost: 0, RingDropped: 0, HookRingDropped: 0)]);
+            EventCategoryMask maskFirst = adapter.ComputePreBatchGapMask(primaryDropBatch);
+            Assert.True(maskFirst.HasFlag(EventCategoryMask.Process));
+            Assert.True(maskFirst.HasFlag(EventCategoryMask.Network));
+
+            EventCategoryMask maskSecondSameWatermark = adapter.ComputePreBatchGapMask(primaryDropBatch with { LastSequence = 11 });
+            Assert.Equal(EventCategoryMask.None, maskSecondSameWatermark);
+
+            // Randomized _Bulk session drop maps cleanly to File/Registry without falsely flagging Critical Process!
+            var bulkDropBatch = new GuestTelemetryBatch(
+                LastSequence: 12,
+                Processes: [],
+                Files: [],
+                Registry: [],
+                Network: [],
+                HealthMetrics: [new TelemetryHealthMetric(t0.AddSeconds(2), "PerfMonSess_7c1e_Bulk", EventsLost: 3, RealTimeBuffersLost: 0, RingDropped: 0, HookRingDropped: 0)]);
+            EventCategoryMask bulkMask = adapter.ComputePreBatchGapMask(bulkDropBatch);
+            Assert.True(bulkMask.HasFlag(EventCategoryMask.FileMutation));
+            Assert.True(bulkMask.HasFlag(EventCategoryMask.Registry));
+            Assert.False(bulkMask.HasFlag(EventCategoryMask.Process));
+
+            // Real file-rate rule via OpenRuleSet + AstaRuleBatchEvaluator: 1s Bulk clock skew MUST NOT reset
+            // the rolling ransomware file-rate counter or set AnyPartial!
+            const string FileRateRuleJson = """
+                {
+                  "version": 2,
+                  "lists": {
+                    "docExts": ["docx", "xlsx", "txt"]
+                  },
+                  "rules": [
+                    {
+                      "id": "e2e.file_rate_burst",
+                      "title": "Rapid document modification",
+                      "severity": "suspicious",
+                      "fileRate": {
+                        "activity": "write",
+                        "extensions": "docExts",
+                        "tier": 0,
+                        "count": 4,
+                        "withinMilliseconds": 10000
+                      }
+                    }
+                  ]
+                }
+                """;
+            OpenRuleSet ratePack = OpenRuleSet.Parse(Encoding.UTF8.GetBytes(FileRateRuleJson));
+            var evaluator = new AstaRuleBatchEvaluator([ratePack]);
+
+            // Deliver 3 writes at t0+6s, then 1 late-arriving Bulk write at t0+5s (1s skew backwards!).
+            // Without skew tolerance this would reset the ring and drop count to 1; with our fix it reaches 4 and fires!
+            outEvents.Clear();
+            outCoinc.Clear();
+            adapter.AdaptGuestBatch(
+                new GuestTelemetryBatch(
+                    LastSequence: 25,
+                    Processes:
+                    [
+                        new TelemetryProcessRecord(400, 100, "sample.exe", @"C:\sample.exe", null, t0, null, null, true, true, ProcessStartKey: 4001),
+                        new TelemetryProcessRecord(401, 400, "encryptor.exe", @"C:\encryptor.exe", null, t0.AddSeconds(4), null, null, true, false, ProcessStartKey: 4002),
+                    ],
+                    Files:
+                    [
+                        new TelemetryFileEvent(15, t0.AddSeconds(6), "Modified", @"C:\Users\admin\Documents\a.docx", "encryptor.exe", 401, 64, null, true, ProcessStartKey: 4002),
+                        new TelemetryFileEvent(16, t0.AddSeconds(6).AddMilliseconds(100), "Modified", @"C:\Users\admin\Documents\b.docx", "encryptor.exe", 401, 64, null, true, ProcessStartKey: 4002),
+                        new TelemetryFileEvent(17, t0.AddSeconds(6).AddMilliseconds(200), "Modified", @"C:\Users\admin\Documents\c.docx", "encryptor.exe", 401, 64, null, true, ProcessStartKey: 4002),
+                        new TelemetryFileEvent(18, t0.AddSeconds(5), "Modified", @"C:\Users\admin\Documents\d.docx", "encryptor.exe", 401, 64, null, true, ProcessStartKey: 4002),
+                    ],
+                    Registry: [],
+                    Network: []),
+                outEvents,
+                outCoinc);
+            AstaBatchEvaluationResult skewEval = evaluator.EvaluateBatch(outEvents, EventCategoryMask.None);
+            Assert.False(skewEval.AnyPartial);
+            Assert.False(skewEval.AnyHighPriorityPartial);
+            Assert.Contains(skewEval.Matches, m => m.RuleId == "e2e.file_rate_burst");
+
+            // 2. Historical v6 ReadOnly WAL recovery + outlier 1601 timestamp + full overview density cache + RO->RW upgrade!
+            string dataRoot = Path.Combine(workspace, "data");
+            string legacyId = "sbx-legacy-v6-hist";
+            string legacyDbPath = SandboxTelemetryDatabase.GetDatabasePath(dataRoot, legacyId);
+            Directory.CreateDirectory(Path.GetDirectoryName(legacyDbPath)!);
+
+            // Create an authentic v6 WAL database with an uncheckpointed -wal sidecar AND an outlier 1601 timestamp.
+            using (var seedDb = new SandboxTelemetryDatabase(legacyId, "Legacy Stopped V6", legacyDbPath, readOnly: false))
+            {
+                seedDb.MergeGuestBatch("Legacy Stopped V6", new GuestTelemetryBatch(
+                    LastSequence: 10,
+                    Processes:
+                    [
+                        new TelemetryProcessRecord(900, 100, "legacy.exe", @"C:\legacy.exe", null, t0, null, null, true, true, ProcessStartKey: 9001),
+                    ],
+                    Files:
+                    [
+                        new TelemetryFileEvent(1, new DateTimeOffset(1601, 1, 1, 0, 0, 0, TimeSpan.Zero), "Created", @"C:\outlier.tmp", "legacy.exe", 900, 16, null, false, TelemetrySource.LiveKernel, ProcessStartKey: 9001),
+                        new TelemetryFileEvent(2, t0.AddSeconds(5), "Created", @"C:\early.bin", "legacy.exe", 900, 128, null, true, TelemetrySource.LiveKernel, ProcessStartKey: 9001),
+                    ],
+                    Registry: [],
+                    Network: []));
+            }
+
+            // Downgrade cleanly to authentic v6 (drop v7-only tables, set user_version=6) and write a late event into an uncheckpointed dirty WAL!
+            using (var rawConn = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = legacyDbPath,
+                Mode = SqliteOpenMode.ReadWrite,
+                Pooling = false,
+            }.ToString()))
+            {
+                rawConn.Open();
+                using SqliteCommand downgrade = rawConn.CreateCommand();
+                downgrade.CommandText = """
+                    DROP TABLE IF EXISTS unified_event_links;
+                    DROP TABLE IF EXISTS unified_events;
+                    DROP TABLE IF EXISTS timeline_density_1s;
+                    UPDATE meta SET value = '6' WHERE key = 'schema_version';
+                    PRAGMA user_version = 6;
+                    PRAGMA wal_checkpoint(TRUNCATE);
+                    PRAGMA journal_mode = WAL;
+                    PRAGMA wal_autocheckpoint = 0;
+                    INSERT INTO file_events(sequence, timestamp_utc, action, path, process_name, process_id, process_start_key, size_bytes, can_extract, source)
+                    VALUES (3, '2026-06-15T10:00:35.0000000+00:00', 'Modified', 'C:\late.bin', 'legacy.exe', 900, 9001, 256, 1, 0);
+                    UPDATE sandbox_counters SET value = 3 WHERE metric = 'files';
+                    """;
+                downgrade.ExecuteNonQuery();
+
+                // Copy both main .db and uncheckpointed -wal to a fresh path using FileShare.ReadWrite
+                // while the writer connection is still open, simulating a crash/hard-stop leftover dirty WAL!
+                string dirtyCopyPath = legacyDbPath + ".dirty";
+                CopyFileShared(legacyDbPath, dirtyCopyPath);
+                if (File.Exists(legacyDbPath + "-wal"))
+                {
+                    CopyFileShared(legacyDbPath + "-wal", dirtyCopyPath + "-wal");
+                }
+
+                rawConn.Close();
+                SqliteConnection.ClearAllPools();
+                File.Move(dirtyCopyPath, legacyDbPath, overwrite: true);
+                if (File.Exists(dirtyCopyPath + "-wal"))
+                {
+                    File.Move(dirtyCopyPath + "-wal", legacyDbPath + "-wal", overwrite: true);
+                }
+            }
+
+            // Open strictly ReadOnly: MUST auto-recover dirty WAL without bumping user_version or creating .bak-v6!
+            using (var roDb = new SandboxTelemetryDatabase(legacyId, "Legacy Stopped V6", legacyDbPath, readOnly: true))
+            {
+                Assert.True(roDb.IsReadOnly);
+                Assert.Equal(6, roDb.LoadedSchemaVersion);
+                Assert.False(roDb.HasUnifiedEventsTable);
+                Assert.False(roDb.HasTimelineDensityTable);
+
+                // Query Timeline with narrow zoomed window -> MUST succeed, bound outlier 1601, and preserve full-session overview density!
+                SandboxTimelineResponse tlZoomed = roDb.QueryTimeline(new SandboxTimelineRequest(
+                    SandboxId: legacyId,
+                    Page: 1,
+                    PageSize: 100,
+                    WindowStartUtc: t0.AddSeconds(2),
+                    WindowEndUtc: t0.AddSeconds(12),
+                    BucketCount: 32,
+                    IncludeProcessSpans: true,
+                    IncludeDensityBuckets: true));
+
+                Assert.NotNull(tlZoomed.SessionStartUtc);
+                Assert.NotNull(tlZoomed.SessionEndUtc);
+                Assert.True(tlZoomed.SessionStartUtc!.Value.Year >= 2020, $"Outlier 1601 leaked into SessionStartUtc: {tlZoomed.SessionStartUtc}");
+                Assert.Single(tlZoomed.Events);
+                Assert.Equal(@"C:\early.bin", tlZoomed.Events[0].Target);
+                Assert.True(tlZoomed.DensityBuckets.Sum(static b => b.TotalCount) >= 2, "ReadOnly v6 overview density cache must retain full-session buckets even when zoomed.");
+
+                // SeekTimestampUtc resolves page containing the target timestamp!
+                SandboxTimelineResponse tlSeek = roDb.QueryTimeline(new SandboxTimelineRequest(
+                    SandboxId: legacyId,
+                    Page: 1,
+                    PageSize: 1,
+                    SeekTimestampUtc: t0.AddSeconds(35),
+                    IncludeProcessSpans: false,
+                    IncludeDensityBuckets: false));
+                Assert.Single(tlSeek.Events);
+                Assert.Equal(@"C:\late.bin", tlSeek.Events[0].Target);
+
+                // QueryUnifiedBehaviorPage gracefully falls back on ReadOnly v6!
+                UnifiedBehaviorPageResponse legacyUnified = roDb.QueryUnifiedBehaviorPage(
+                    new UnifiedBehaviorPageRequest(legacyId, UnifiedBehaviorDomain.Files));
+                Assert.True(legacyUnified.IsLegacyReadOnlyFallback);
+                Assert.Equal(3, legacyUnified.TotalCount);
+            }
+
+            // Verify user_version remained strictly 6 and NO .bak-v6 backup was created on ReadOnly inspection!
+            Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(legacyDbPath)!, "*.bak*"));
+            using (var checkVerConn = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = legacyDbPath,
+                Mode = SqliteOpenMode.ReadOnly,
+                Pooling = false,
+            }.ToString()))
+            {
+                checkVerConn.Open();
+                using SqliteCommand verCmd = checkVerConn.CreateCommand();
+                verCmd.CommandText = "PRAGMA user_version;";
+                Assert.Equal(6L, Convert.ToInt64(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+            }
+
+            // Now verify RW open migrates v6 -> v7 cleanly, backfills unified_events + timeline_density_1s,
+            // and MarkArchived converts journal_mode WAL -> DELETE!
+            using (var rwDb = new SandboxTelemetryDatabase(legacyId, "Legacy Stopped V6", legacyDbPath, readOnly: false))
+            {
+                Assert.False(rwDb.IsReadOnly);
+                Assert.Equal(7, rwDb.LoadedSchemaVersion);
+                Assert.True(rwDb.HasUnifiedEventsTable);
+                Assert.True(rwDb.HasTimelineDensityTable);
+
+                UnifiedBehaviorPageResponse upgradedFiles = rwDb.QueryUnifiedBehaviorPage(
+                    new UnifiedBehaviorPageRequest(legacyId, UnifiedBehaviorDomain.Files));
+                Assert.False(upgradedFiles.IsLegacyReadOnlyFallback);
+                Assert.Equal(3, upgradedFiles.TotalCount);
+
+                rwDb.MarkArchived(new TelemetryArchiveMetadata(
+                    legacyId, "Legacy Stopped V6", LifecycleMode.Persistent, null, null, null, false, t0, t0.AddSeconds(40), true, false));
+            }
+
+            using (var checkJournalConn = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = legacyDbPath,
+                Mode = SqliteOpenMode.ReadOnly,
+                Pooling = false,
+            }.ToString()))
+            {
+                checkJournalConn.Open();
+                using SqliteCommand jmCmd = checkJournalConn.CreateCommand();
+                jmCmd.CommandText = "PRAGMA journal_mode;";
+                string? mode = Convert.ToString(jmCmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+                Assert.Equal("delete", mode, ignoreCase: true);
+            }
+
+            // 3. Real Named Pipe IpcErrorCodes.Busy backpressure: client retries politely and NEVER disconnects!
+            string testPipeName = $"SandvisorRedesignBusyE2E_{Guid.NewGuid():N}";
+            int attemptCount = 0;
+            bool everDisconnectedAfterFirstConnect = false;
+            await using var pipeServer = new NamedPipeIpcServer(
+                (req, _, _) =>
+                {
+                    int attempt = Interlocked.Increment(ref attemptCount);
+                    if (attempt == 2)
+                    {
+                        return Task.FromResult(new IpcResponse(
+                            req.RequestId,
+                            Success: false,
+                            ErrorMessage: "Server busy",
+                            ErrorCode: IpcErrorCodes.Busy));
+                    }
+
+                    return Task.FromResult(new IpcResponse(req.RequestId, Success: true));
+                },
+                pipeName: testPipeName,
+                allowedUserSid: null,
+                logger: NullLogger<NamedPipeIpcServer>.Instance,
+                serviceImagePath: null,
+                serviceSignerThumbprint: null,
+                useExplicitSignerThumbprint: false);
+            pipeServer.Start();
+
+            using var pipeClient = new NamedPipeBackendClient(pipeName: testPipeName);
+            pipeClient.ConnectionStateChanged += connected =>
+            {
+                if (!connected && Volatile.Read(ref attemptCount) >= 1)
+                {
+                    everDisconnectedAfterFirstConnect = true;
+                }
+            };
+
+            IpcResponse warmResp = await pipeClient.SendAsync(new IpcRequest("warm-1", IpcCommandNames.GetStatus), ct);
+            Assert.True(warmResp.Success);
+            Assert.True(pipeClient.IsServiceConnected);
+
+            // Second logical call receives Busy on first wire attempt -> auto-retries politely -> succeeds!
+            IpcResponse busyRecoveredResp = await pipeClient.SendAsync(
+                new IpcRequest("timeline-1", IpcCommandNames.QuerySandboxTimeline, SandboxId: legacyId),
+                ct);
+            Assert.True(busyRecoveredResp.Success, busyRecoveredResp.ErrorMessage);
+            Assert.True(pipeClient.IsServiceConnected);
+            Assert.False(everDisconnectedAfterFirstConnect, "Transient IpcErrorCodes.Busy must never flip IsServiceConnected to false.");
+            Assert.True(attemptCount >= 3);
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                try
+                {
+                    Directory.Delete(workspace, recursive: true);
+                }
+                catch (IOException)
+                {
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void BehaviorRedesignUnifiedEtwApiCorrelationLateEnrichmentQuotaCascadeAndCliParityEndToEnd()
+    {
+        string workspace = Path.Combine(Path.GetTempPath(), $"SandvisorUnifiedE2E_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+
+        try
+        {
+            DateTimeOffset t0 = new(2026, 6, 15, 11, 0, 0, TimeSpan.Zero);
+            string dbPath = Path.Combine(workspace, "unified.db");
+            using var db = new SandboxTelemetryDatabase("sbx-unified-1", "Unified Correlation Lab", dbPath, readOnly: false);
+
+            // 1. Ingest Processes + ETW File/Registry/Network + API Hooks covering:
+            //    - Process child_pid enrichment via CreateProcessInternalW
+            //    - ETW + API File path fusion (ETW first, API second)
+            //    - Late ETW Network enrichment (API connect first, ETW arrives 800ms later -> SAME unified_seq!)
+            //    - Registry unique value match fusion vs ambiguous (Default) fail-safe separation
+            //    - Handle-only NtWriteFile & data-plane WSASend & TpAllocWork (Memory & Injection) staying in Api!
+            db.MergeGuestBatch("Unified Correlation Lab", new GuestTelemetryBatch(
+                LastSequence: 100,
+                Processes:
+                [
+                    new TelemetryProcessRecord(1000, 500, "loader.exe", @"C:\loader.exe", null, t0, null, null, true, true, ProcessStartKey: 10001),
+                    new TelemetryProcessRecord(1050, 1000, "child_payload.exe", @"C:\child_payload.exe", null, t0.AddSeconds(1), null, null, true, false, ProcessStartKey: 10050),
+                ],
+                Files:
+                [
+                    // Exact File ETW event that will fuse with NtCreateFile below.
+                    new TelemetryFileEvent(10, t0.AddSeconds(2), "Created", @"C:\Users\admin\AppData\Local\Temp\drop.dll", "loader.exe", 1000, 4096, null, true, TelemetrySource.LiveKernel, ProcessStartKey: 10001),
+                    // Pure ETW File event (no API counterpart).
+                    new TelemetryFileEvent(11, t0.AddSeconds(3), "Modified", @"C:\Users\admin\AppData\Local\Temp\etw_only.log", "loader.exe", 1000, 512, null, false, TelemetrySource.LiveKernel, ProcessStartKey: 10001),
+                ],
+                Registry:
+                [
+                    // Unique value name -> fuses with RegSetValueExW
+                    new TelemetryRegistryEvent(20, t0.AddSeconds(4), "SetValue", @"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "UniqueUpdaterVal", @"C:\loader.exe", "loader.exe", 1000, true, TelemetrySource.LiveKernel, ProcessStartKey: 10001),
+                    // Two ambiguous (Default) values within window -> fail-safe MUST NOT guess/merge!
+                    new TelemetryRegistryEvent(21, t0.AddSeconds(5), "SetValue", @"HKCU\Software\AppA", "(Default)", "val1", "loader.exe", 1000, false, TelemetrySource.LiveKernel, ProcessStartKey: 10001),
+                    new TelemetryRegistryEvent(22, t0.AddSeconds(5).AddMilliseconds(50), "SetValue", @"HKCU\Software\AppB", "(Default)", "val2", "loader.exe", 1000, false, TelemetrySource.LiveKernel, ProcessStartKey: 10001),
+                ],
+                Network: [],
+                ApiEvents:
+                [
+                    // Process creation enrichment via child_pid!
+                    new TelemetryApiEvent(30, t0.AddSeconds(1), 1, "Process", "CreateProcessInternalW", "kernelbase.dll", "child_pid=1050, path=\"C:\\child_payload.exe\"", "0x0", ProcessName: "loader.exe", ProcessId: 1000, ThreadId: 1001, ProcessStartKey: 10001, CallerTrustTier: 1, CallerModule: "loader.exe", TargetProcessId: 1050),
+                    // Fuses with File ETW seq 10 on normalized path!
+                    new TelemetryApiEvent(31, t0.AddSeconds(2).AddMilliseconds(120), 2, "File", "NtCreateFile", "ntdll.dll", "path=\"\\??\\C:\\Users\\admin\\AppData\\Local\\Temp\\drop.dll\"", "0x0", ProcessName: "loader.exe", ProcessId: 1000, ThreadId: 1001, ProcessStartKey: 10001, CallerTrustTier: 1, CallerModule: "loader.exe"),
+                    // API-only File event (explicit path, no ETW event yet)
+                    new TelemetryApiEvent(32, t0.AddSeconds(3).AddMilliseconds(200), 2, "File", "CreateFileW", "kernelbase.dll", "path=\"C:\\Users\\admin\\AppData\\Local\\Temp\\api_only.dat\"", "0x0", ProcessName: "loader.exe", ProcessId: 1000, ThreadId: 1001, ProcessStartKey: 10001, CallerTrustTier: 1, CallerModule: "loader.exe"),
+                    // Handle-only NtWriteFile (no path) -> fail-safe stays in Api!
+                    new TelemetryApiEvent(33, t0.AddSeconds(3).AddMilliseconds(300), 3, "File", "NtWriteFile", "ntdll.dll", "handle=0x140, len=512", "0x0", ProcessName: "loader.exe", ProcessId: 1000, ThreadId: 1001, ProcessStartKey: 10001, CallerTrustTier: 1, CallerModule: "loader.exe"),
+                    // Network API connect arriving BEFORE ETW (real Sandvisor.Hook TLV format: socket=..., endpoint=...)!
+                    new TelemetryApiEvent(34, t0.AddSeconds(6), 4, "Network", "connect", "ws2_32.dll", "socket=0x220, endpoint=203.0.113.77:443", "0", ProcessName: "loader.exe", ProcessId: 1000, ThreadId: 1001, ProcessStartKey: 10001, CallerTrustTier: 1, CallerModule: "loader.exe", AuxPort: 443),
+                    // Data-plane WSASend -> stays in Api!
+                    new TelemetryApiEvent(35, t0.AddSeconds(6).AddMilliseconds(100), 5, "Network", "WSASend", "ws2_32.dll", "socket=0x220, len=256", "0", ProcessName: "loader.exe", ProcessId: 1000, ThreadId: 1001, ProcessStartKey: 10001, CallerTrustTier: 1, CallerModule: "loader.exe"),
+                    // Registry unique value name (real Sandvisor.Hook TLV format: valueName=...) -> fuses with Registry ETW seq 20!
+                    new TelemetryApiEvent(36, t0.AddSeconds(4).AddMilliseconds(80), 6, "Registry", "RegSetValueExW", "advapi32.dll", "valueName=\"UniqueUpdaterVal\", data=\"C:\\loader.exe\"", "0", ProcessName: "loader.exe", ProcessId: 1000, ThreadId: 1001, ProcessStartKey: 10001, CallerTrustTier: 1, CallerModule: "loader.exe"),
+                    // Registry ambiguous (Default) -> MUST stay fail-safe in Api!
+                    new TelemetryApiEvent(37, t0.AddSeconds(5).AddMilliseconds(120), 6, "Registry", "RegSetValueExW", "advapi32.dll", "valueName=\"(Default)\", data=\"unknown\"", "0", ProcessName: "loader.exe", ProcessId: 1000, ThreadId: 1001, ProcessStartKey: 10001, CallerTrustTier: 1, CallerModule: "loader.exe"),
+                    // Cross-process PoolParty injection API -> MUST classify into Api subcategory "memory"!
+                    new TelemetryApiEvent(38, t0.AddSeconds(7), 7, "Process", "TpAllocWork", "ntdll.dll", "target_pid=1050", "0x0", ProcessName: "loader.exe", ProcessId: 1000, ThreadId: 1001, ProcessStartKey: 10001, CallerTrustTier: 2, CallerModule: "unbacked", TargetProcessId: 1050),
+                ]));
+
+            // Check Process Tree child_pid enrichment!
+            TelemetryPageResponse procPage = db.QueryPage(new TelemetryPageQueryRequest("sbx-unified-1", TelemetryPageTab.ProcessTree));
+            TelemetryProcessRecord childProc = Assert.Single(procPage.Processes!, p => p.ProcessId == 1050);
+            Assert.Equal("CreateProcessInternalW", childProc.CreationMethod);
+
+            // Capture Network API-only unified_seq BEFORE late ETW arrives!
+            UnifiedBehaviorPageResponse netBeforeLateEtw = db.QueryUnifiedBehaviorPage(
+                new UnifiedBehaviorPageRequest("sbx-unified-1", UnifiedBehaviorDomain.Network));
+            UnifiedBehaviorEventDto netPre = Assert.Single(netBeforeLateEtw.Items);
+            Assert.Equal(UnifiedSourceMask.Api, netPre.Sources);
+            long stableNetUnifiedSeq = netPre.UnifiedSeq;
+
+            // Now deliver LATE ETW Network event 400ms after API connect -> MUST enrich existing unified_seq IN PLACE!
+            db.MergeGuestBatch("Unified Correlation Lab", new GuestTelemetryBatch(
+                LastSequence: 120,
+                Processes: [],
+                Files: [],
+                Registry: [],
+                Network:
+                [
+                    new TelemetryNetworkEvent(101, t0.AddSeconds(6).AddMilliseconds(400), "TCP", "203.0.113.77", DomainName: "c2.example.net", RemotePort: 443, ProcessName: "loader.exe", ProcessId: 1000, IsBlocked: false, BytesSent: 1024, Source: TelemetrySource.LiveKernel, ProcessStartKey: 10001),
+                ]));
+
+            UnifiedBehaviorPageResponse netAfterLateEtw = db.QueryUnifiedBehaviorPage(
+                new UnifiedBehaviorPageRequest("sbx-unified-1", UnifiedBehaviorDomain.Network));
+            UnifiedBehaviorEventDto netPost = Assert.Single(netAfterLateEtw.Items);
+            Assert.Equal(stableNetUnifiedSeq, netPost.UnifiedSeq);
+            Assert.Equal(UnifiedSourceMask.EtwAndApi, netPost.Sources);
+            Assert.Equal(2, netPost.LinkedRecordCount);
+
+            // Check Files domain: 1 fused ETW+API (drop.dll), 1 ETW-only (etw_only.log), 1 API-only (api_only.dat) -> 3 total!
+            UnifiedBehaviorPageResponse filesAll = db.QueryUnifiedBehaviorPage(
+                new UnifiedBehaviorPageRequest("sbx-unified-1", UnifiedBehaviorDomain.Files, SourceFilter: "all"));
+            Assert.Equal(3, filesAll.TotalCount);
+            UnifiedBehaviorEventDto fusedDrop = Assert.Single(filesAll.Items, f => f.Target.EndsWith("drop.dll", StringComparison.OrdinalIgnoreCase));
+            Assert.Equal(UnifiedSourceMask.EtwAndApi, fusedDrop.Sources);
+            Assert.Equal(2, fusedDrop.LinkedRecordCount);
+
+            // Inclusive SourceFilter bit matching ("etw" returns ETW + Dual = 2; "api" returns API + Dual = 2)!
+            UnifiedBehaviorPageResponse filesEtw = db.QueryUnifiedBehaviorPage(
+                new UnifiedBehaviorPageRequest("sbx-unified-1", UnifiedBehaviorDomain.Files, SourceFilter: "etw"));
+            Assert.Equal(2, filesEtw.TotalCount);
+            Assert.All(filesEtw.Items, f => Assert.True((f.Sources & UnifiedSourceMask.Etw) != 0));
+
+            UnifiedBehaviorPageResponse filesApi = db.QueryUnifiedBehaviorPage(
+                new UnifiedBehaviorPageRequest("sbx-unified-1", UnifiedBehaviorDomain.Files, SourceFilter: "api"));
+            Assert.Equal(2, filesApi.TotalCount);
+            Assert.All(filesApi.Items, f => Assert.True((f.Sources & UnifiedSourceMask.Api) != 0));
+
+            // Lazy evidence loader returns BOTH raw ETW file_events + API api_events records for fused drop.dll!
+            UnifiedBehaviorEvidenceResponse dropEvidence = db.GetUnifiedBehaviorEvidence(
+                new UnifiedBehaviorEvidenceRequest("sbx-unified-1", fusedDrop.UnifiedSeq));
+            Assert.Equal(2, dropEvidence.Records.Count);
+            Assert.Contains(dropEvidence.Records, r => r.SourceKind == "ETW" && r.SourceTable == "file_events");
+            Assert.Contains(dropEvidence.Records, r => r.SourceKind == "API" && r.SourceTable == "api_events");
+
+            // Check Registry fusion vs fail-safe ambiguous separation!
+            UnifiedBehaviorPageResponse regAll = db.QueryUnifiedBehaviorPage(
+                new UnifiedBehaviorPageRequest("sbx-unified-1", UnifiedBehaviorDomain.Registry));
+            UnifiedBehaviorEventDto fusedReg = Assert.Single(regAll.Items, r => string.Equals(r.ValueName, "UniqueUpdaterVal", StringComparison.Ordinal));
+            Assert.Equal(UnifiedSourceMask.EtwAndApi, fusedReg.Sources);
+            Assert.Equal(2, fusedReg.LinkedRecordCount);
+            Assert.Equal(3, regAll.TotalCount); // UniqueUpdaterVal (fused) + AppA (ETW) + AppB (ETW); ambiguous API stayed in Api!
+
+            // Check Api domain: contains handle-only NtWriteFile, data-plane WSASend, ambiguous RegSetValueExW, and TpAllocWork (subcategory "memory")!
+            UnifiedBehaviorPageResponse apiAll = db.QueryUnifiedBehaviorPage(
+                new UnifiedBehaviorPageRequest("sbx-unified-1", UnifiedBehaviorDomain.Api));
+            Assert.Contains(apiAll.Items, a => a.PrimaryApiName == "NtWriteFile");
+            Assert.Contains(apiAll.Items, a => a.PrimaryApiName == "WSASend");
+            Assert.Contains(apiAll.Items, a => a.PrimaryApiName == "RegSetValueExW");
+            UnifiedBehaviorEventDto poolParty = Assert.Single(apiAll.Items, a => a.PrimaryApiName == "TpAllocWork");
+            Assert.Equal("memory", poolParty.Subcategory);
+
+            // Filter by subcategory "memory" returns TpAllocWork cleanly!
+            UnifiedBehaviorPageResponse apiMem = db.QueryUnifiedBehaviorPage(
+                new UnifiedBehaviorPageRequest("sbx-unified-1", UnifiedBehaviorDomain.Api, SubcategoryFilter: "memory"));
+            Assert.Single(apiMem.Items, a => a.PrimaryApiName == "TpAllocWork");
+
+            // Round 1 F1 Regression: TelemetryStreamProtocol binary round-trip preserves TargetProcessId & AuxPort over SVE2!
+            var wireBatch = new GuestTelemetryBatch(
+                LastSequence: 125,
+                Processes: [],
+                Files: [],
+                Registry: [],
+                Network: [],
+                ApiEvents:
+                [
+                    new TelemetryApiEvent(121, t0.AddSeconds(8), 1, "Process", "CreateProcessInternalW", "kernelbase.dll", "path=\"C:\\wire.exe\"", "0x0", ProcessName: "loader.exe", ProcessId: 1000, ThreadId: 1001, ProcessStartKey: 10001, TargetProcessId: 2050),
+                    new TelemetryApiEvent(122, t0.AddSeconds(8), 4, "Network", "WinHttpConnect", "winhttp.dll", "server=wire.example.net", "0x0", ProcessName: "loader.exe", ProcessId: 1000, ThreadId: 1001, ProcessStartKey: 10001, AuxPort: 8443),
+                ]);
+            byte[] encoded = TelemetryStreamProtocol.EncodePayload(new TelemetryStreamFrame(TelemetryStreamFrameKind.Batch, Batch: wireBatch));
+            TelemetryStreamFrame decoded = TelemetryStreamProtocol.DecodePayload(TelemetryStreamFrameKind.Batch, encoded);
+            Assert.NotNull(decoded.Batch?.ApiEvents);
+            Assert.Equal(2050, decoded.Batch!.ApiEvents![0].TargetProcessId);
+            Assert.Equal((ushort)8443, decoded.Batch.ApiEvents[1].AuxPort);
+
+            // Round 1 F2/U8 + Round 2 B3/B4 Regression: Unified Network destination Equals filter works for BOTH domain AND raw IP,
+            // late ETW fusion updates Action ("TCP") and Target ("c2.example.net:443"), and IPv6 stays bracketed without fake domain!
+            UnifiedBehaviorPageResponse netFiltered = db.QueryUnifiedBehaviorPage(
+                new UnifiedBehaviorPageRequest(
+                    "sbx-unified-1",
+                    UnifiedBehaviorDomain.Network,
+                    FilterGroup: new TelemetryFilterGroup(
+                        TelemetryFilterLogic.And,
+                        [new TelemetryFilterCondition("destination", TelemetryFilterOperator.Equals, "c2.example.net")])));
+            UnifiedBehaviorEventDto netFilteredRow = Assert.Single(netFiltered.Items);
+            Assert.Equal("TCP", netFilteredRow.Action);
+            Assert.Equal("c2.example.net:443", netFilteredRow.Target);
+
+            UnifiedBehaviorPageResponse netIpFiltered = db.QueryUnifiedBehaviorPage(
+                new UnifiedBehaviorPageRequest(
+                    "sbx-unified-1",
+                    UnifiedBehaviorDomain.Network,
+                    FilterGroup: new TelemetryFilterGroup(
+                        TelemetryFilterLogic.And,
+                        [new TelemetryFilterCondition("destination", TelemetryFilterOperator.Equals, "203.0.113.77")])));
+            Assert.Single(netIpFiltered.Items);
+
+            TelemetryCorrelationEngine.ApiClassification v6Cls = TelemetryCorrelationEngine.ClassifyApiEvent(
+                new TelemetryApiEvent(124, t0.AddSeconds(9), 4, "Network", "connect", "ws2_32.dll", "socket=0x220, endpoint=[2001:db8::1]:443", "0", ProcessName: "loader.exe", ProcessId: 1000));
+            Assert.Equal(UnifiedBehaviorDomain.Network, v6Cls.Domain);
+            Assert.Equal("[2001:db8::1]:443", v6Cls.Target);
+            Assert.Equal("HTTPS", v6Cls.Action);
+            Assert.Null(v6Cls.ExtractedDomain);
+
+            // Round 2 B6 Regression: Multi-path MoveFileWithProgressW extracts dst (not src)!
+            TelemetryCorrelationEngine.ApiClassification moveCls = TelemetryCorrelationEngine.ClassifyApiEvent(
+                new TelemetryApiEvent(125, t0.AddSeconds(9), 2, "File", "MoveFileWithProgressW", "kernel32.dll", @"C:\Temp\stage.tmp, C:\Temp\payload.exe", "1", ProcessName: "loader.exe", ProcessId: 1000));
+            Assert.Equal(UnifiedBehaviorDomain.Files, moveCls.Domain);
+            Assert.EndsWith(@"Temp\payload.exe", moveCls.Target, StringComparison.OrdinalIgnoreCase);
+
+            // Round 2 U1 Regression: Unhook/Integrity category with CallerTrustTier=1 stays in system AND is flagged!
+            TelemetryApiEvent unhookEv = new(126, t0.AddSeconds(9), 8, "Unhook", "NtOpenSection", "ntdll.dll", @"\KnownDlls\ntdll.dll", "0x0", ProcessName: "loader.exe", ProcessId: 1000, CallerTrustTier: 1);
+            Assert.Equal("system", TelemetryCorrelationEngine.ClassifyApiSubcategory(unhookEv.Category, unhookEv.ApiName, unhookEv.ModuleName));
+            Assert.True(TelemetryCorrelationEngine.IsFlaggedApiEvent(unhookEv));
+
+            // Round 2 U4 + B2 Regression: LocateItemKey "file:<apiSeq>" locates API-only file row, and keyset cursor pages cleanly!
+            UnifiedBehaviorEventDto apiOnlyFile = Assert.Single(filesAll.Items, f => f.Sources == UnifiedSourceMask.Api);
+            UnifiedBehaviorPageResponse locatedApiFile = db.QueryUnifiedBehaviorPage(
+                new UnifiedBehaviorPageRequest("sbx-unified-1", UnifiedBehaviorDomain.Files, LocateItemKey: $"file:{apiOnlyFile.AnchorSeq}"));
+            Assert.NotNull(locatedApiFile.LocatedRowIndexOnPage);
+            Assert.Equal(apiOnlyFile.UnifiedSeq, locatedApiFile.Items[locatedApiFile.LocatedRowIndexOnPage!.Value].UnifiedSeq);
+
+            UnifiedBehaviorPageResponse keysetPage1 = db.QueryUnifiedBehaviorPage(
+                new UnifiedBehaviorPageRequest("sbx-unified-1", UnifiedBehaviorDomain.Files, Page: 1, PageSize: 2, SortColumn: "Sequence", SortDescending: true));
+            Assert.Equal(2, keysetPage1.Items.Count);
+            UnifiedBehaviorPageResponse keysetPage2 = db.QueryUnifiedBehaviorPage(
+                new UnifiedBehaviorPageRequest("sbx-unified-1", UnifiedBehaviorDomain.Files, Page: 2, PageSize: 2, SortColumn: "Sequence", SortDescending: true, CursorSequence: keysetPage1.Items[^1].UnifiedSeq, CursorDirection: TelemetryCursorDirections.Next));
+            UnifiedBehaviorEventDto page2Only = Assert.Single(keysetPage2.Items);
+            Assert.True(page2Only.UnifiedSeq < keysetPage1.Items[^1].UnifiedSeq);
+
+            // Round 1 F5 Regression: _Classes hive preserves HKU\<SID>_Classes, non-TLV RegSetValueExW parses positional valueName,
+            // and TryExtractNamedField enforces delimiter boundaries (filename=foo does not match name=)!
+            Assert.Equal(
+                @"HKU\S-1-5-21-123-1001_Classes\ms-settings\Shell\Open\command",
+                TelemetryCorrelationEngine.NormalizeRegistryKeyPath(@"\REGISTRY\USER\S-1-5-21-123-1001_Classes\ms-settings\Shell\Open\command"));
+            Assert.Null(TelemetryCorrelationEngine.TryExtractNamedField("filename=foo.txt, skip=1", "name"));
+            Assert.Null(TelemetryCorrelationEngine.TryExtractNamedField("filename=foo.txt, skip=1", "ip"));
+            TelemetryCorrelationEngine.ApiClassification nonTlvReg = TelemetryCorrelationEngine.ClassifyApiEvent(
+                new TelemetryApiEvent(123, t0.AddSeconds(9), 6, "Registry", "RegSetValueExW", "advapi32.dll", "MyRunVal, C:\\payload.exe", "0", ProcessName: "loader.exe", ProcessId: 1000));
+            Assert.True(nonTlvReg.IsRegistryValueOnlyCandidate);
+            Assert.Equal("MyRunVal", nonTlvReg.ExtractedValueName);
+
+            // Round 1 U6 Regression: ProcessId scope on SecuritySignals preserves OR FilterGroup semantics!
+            db.MergeGuestBatch("Unified Correlation Lab", new GuestTelemetryBatch(
+                LastSequence: 135,
+                Processes: [],
+                Files: [],
+                Registry: [],
+                Network: [],
+                SecuritySignals:
+                [
+                    new TelemetrySecuritySignal(130, t0.AddSeconds(9), "DirectSyscallDetected", "SyscallMonitor", TelemetrySignalSeverity.Critical, TelemetryTrustLevel.GuestReported, 95, "Syscall", null, "loader.exe", 1000, 10001, TelemetrySource.UserApiHook),
+                    new TelemetrySecuritySignal(131, t0.AddSeconds(9), "PoolPartyInjection", "Injection", TelemetrySignalSeverity.High, TelemetryTrustLevel.GuestReported, 90, "PoolParty", null, "other.exe", 2000, 20002, TelemetrySource.UserApiHook),
+                ]));
+            TelemetryPageResponse scopedOrSignals = db.QueryPage(new TelemetryPageQueryRequest(
+                "sbx-unified-1",
+                TelemetryPageTab.SecuritySignals,
+                FilterGroup: new TelemetryFilterGroup(
+                    TelemetryFilterLogic.Or,
+                    [
+                        new TelemetryFilterCondition("Severity", TelemetryFilterOperator.Equals, "Critical"),
+                        new TelemetryFilterCondition("Severity", TelemetryFilterOperator.Equals, "High"),
+                    ]),
+                ProcessId: 1000,
+                ProcessStartKey: 10001));
+            TelemetrySecuritySignal onlyScopedSig = Assert.Single(scopedOrSignals.SecuritySignals!);
+            Assert.Equal(1000, onlyScopedSig.ProcessId);
+
+            // CLI Raw Parity: QueryPage(Files) & QueryPage(Api) still return untouched raw tables!
+            TelemetryPageResponse rawFiles = db.QueryPage(new TelemetryPageQueryRequest("sbx-unified-1", TelemetryPageTab.Files));
+            Assert.Equal(2, rawFiles.TotalCount);
+            TelemetryPageResponse rawApis = db.QueryPage(new TelemetryPageQueryRequest("sbx-unified-1", TelemetryPageTab.Api));
+            Assert.Equal(9, rawApis.TotalCount);
+
+            // 3-Step Rolling-Quota Cascade: insert newer filler file_events (keeping seq 10 oldest) and older filler api_events
+            // (keeping seq 31 NtCreateFile newest), then trigger EnforceRollingQuotaNow so seq 10 is pruned while seq 31 survives!
+            var fillerFiles = new List<TelemetryFileEvent>(12);
+            for (int f = 0; f < 12; f++)
+            {
+                fillerFiles.Add(new TelemetryFileEvent(
+                    200 + f, t0.AddSeconds(20 + f), "Modified",
+                    $@"C:\Users\admin\AppData\Local\Temp\filler_{f:00}.tmp",
+                    "loader.exe", 1000, 128, null, false, TelemetrySource.LiveKernel, ProcessStartKey: 10001));
+            }
+
+            db.MergeGuestBatch("Unified Correlation Lab", new GuestTelemetryBatch(
+                LastSequence: 250,
+                Processes: [],
+                Files: fillerFiles,
+                Registry: [],
+                Network: []));
+
+            // Force 1 pass of real rolling-quota eviction (maxStorageBytes=1024 guarantees currentBytes >> softThreshold).
+            db.EnforceRollingQuotaNow(maxStorageBytes: 1024);
+
+            // Verify unified_events & unified_event_links remained 100% consistent with surviving raw rows (zero dangling links!).
+            UnifiedBehaviorPageResponse filesAfterPrune = db.QueryUnifiedBehaviorPage(
+                new UnifiedBehaviorPageRequest("sbx-unified-1", UnifiedBehaviorDomain.Files));
+            Assert.True(filesAfterPrune.TotalCount < 15, "Rolling quota cascade must prune evicted unified file rows.");
+            Assert.All(filesAfterPrune.Items, item =>
+            {
+                UnifiedBehaviorEvidenceResponse ev = db.GetUnifiedBehaviorEvidence(
+                    new UnifiedBehaviorEvidenceRequest("sbx-unified-1", item.UnifiedSeq));
+                Assert.Equal(item.LinkedRecordCount, ev.Records.Count);
+                Assert.True(ev.Records.Count >= 1, "Every surviving unified_events row must have >= 1 live raw link.");
+            });
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                try
+                {
+                    Directory.Delete(workspace, recursive: true);
+                }
+                catch (IOException)
+                {
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+    }
+
+    private static void CopyFileShared(string sourcePath, string destinationPath)
+    {
+        using var src = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var dst = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None);
+        src.CopyTo(dst);
     }
 }

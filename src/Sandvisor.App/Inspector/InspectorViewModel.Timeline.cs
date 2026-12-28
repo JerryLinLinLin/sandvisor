@@ -2,7 +2,6 @@ using System.Collections.ObjectModel;
 using System.Globalization;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
-using Sandvisor.App.Controls;
 using Sandvisor.App.Localization;
 using Sandvisor.App.Services;
 using Sandvisor.Core.Models;
@@ -15,16 +14,24 @@ public sealed partial class InspectorViewModel
 
     private string? _loadedTimelineSandboxId;
     private long _loadedTimelineSequence = -1;
-    private DateTimeOffset? _timelineSessionStartUtc;
+    private bool _loadedTimelineWasArchived;
     private DateTimeOffset? _timelineSessionEndUtc;
     private long? _timelineFirstSeq;
     private long? _timelineLastSeq;
-    private bool _suppressTimelineSliderQuery;
+    private bool _suppressTimelineViewportQuery;
     private CancellationTokenSource? _timelineQueryCts;
     private CancellationTokenSource? _timelineDebounceCts;
 
+    public event Action<int>? ScrollTimelineEventRowRequested;
+
+    [ObservableProperty]
+    public partial IReadOnlyList<TimelineDensityBucketDto> TimelineOverviewDensityBuckets { get; set; } = [];
+
     [ObservableProperty]
     public partial IReadOnlyList<TimelineDensityBucketDto> TimelineDensityBuckets { get; set; } = [];
+
+    [ObservableProperty]
+    public partial DateTimeOffset? TimelineSessionStartUtc { get; set; }
 
     public ObservableCollection<InspectorTimelineProcessRow> TimelineProcessSpans { get; } = [];
 
@@ -34,23 +41,36 @@ public sealed partial class InspectorViewModel
     public partial bool IsLoadingTimeline { get; set; }
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(TimelineFromText))]
-    [NotifyPropertyChangedFor(nameof(TimelineToText))]
-    [NotifyPropertyChangedFor(nameof(HasTimelineFilter))]
+    [NotifyPropertyChangedFor(nameof(HasTimelineError))]
+    public partial string? TimelineErrorMessage { get; set; }
+
+    public bool HasTimelineError => !string.IsNullOrWhiteSpace(TimelineErrorMessage);
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(TimelineDurationText))]
+    [NotifyPropertyChangedFor(nameof(IsTimelineZoomed))]
+    [NotifyPropertyChangedFor(nameof(TimelineZoomRangeChipText))]
+    [NotifyPropertyChangedFor(nameof(IsTimelineScoped))]
     public partial double TimelineDurationSeconds { get; set; } = 60.0;
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(TimelineFromText))]
-    [NotifyPropertyChangedFor(nameof(HasTimelineFilter))]
-    public partial double TimelineFromSeconds { get; set; }
+    [NotifyPropertyChangedFor(nameof(IsTimelineZoomed))]
+    [NotifyPropertyChangedFor(nameof(TimelineZoomRangeChipText))]
+    [NotifyPropertyChangedFor(nameof(IsTimelineScoped))]
+    public partial double TimelineViewFromSeconds { get; set; }
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(TimelineToText))]
-    [NotifyPropertyChangedFor(nameof(HasTimelineFilter))]
-    public partial double TimelineToSeconds { get; set; } = 60.0;
+    [NotifyPropertyChangedFor(nameof(IsTimelineZoomed))]
+    [NotifyPropertyChangedFor(nameof(TimelineZoomRangeChipText))]
+    [NotifyPropertyChangedFor(nameof(IsTimelineScoped))]
+    public partial double TimelineViewToSeconds { get; set; } = 60.0;
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(HasTimelineFilter))]
+    [NotifyPropertyChangedFor(nameof(TimelinePlayheadText))]
+    public partial double TimelinePlayheadSeconds { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsTimelineScoped))]
     [NotifyPropertyChangedFor(nameof(IsTimelineAllEvents))]
     public partial bool TimelineNotableOnly { get; set; }
 
@@ -58,7 +78,7 @@ public sealed partial class InspectorViewModel
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasTimelineSelectedProcess))]
-    [NotifyPropertyChangedFor(nameof(HasTimelineFilter))]
+    [NotifyPropertyChangedFor(nameof(IsTimelineScoped))]
     public partial string? TimelineSelectedProcessName { get; set; }
 
     private int? _timelineSelectedProcessId;
@@ -68,7 +88,7 @@ public sealed partial class InspectorViewModel
     public bool HasTimelineSelectedProcess => !string.IsNullOrWhiteSpace(TimelineSelectedProcessName);
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(HasTimelineFilter))]
+    [NotifyPropertyChangedFor(nameof(IsTimelineScoped))]
     public partial string TimelineSearchText { get; set; } = string.Empty;
 
     [ObservableProperty]
@@ -94,17 +114,20 @@ public sealed partial class InspectorViewModel
 
     public bool HasTimelineEvents => TimelineEvents.Count > 0;
 
-    public bool HasNoTimelineEvents => TimelineEvents.Count == 0;
+    public bool HasNoTimelineEvents => TimelineEvents.Count == 0 && !HasTimelineError;
 
-    public bool TimelineHasCoverageGap => _summary?.HasCoverageGap ?? AnalysisHasCoverageGap;
+    public string TimelineDurationText => FormatElapsedMmSs(TimelineDurationSeconds);
 
-    public string TimelineCoverageGapTooltip => !string.IsNullOrWhiteSpace(_summary?.CoverageGapReason)
-        ? _summary.CoverageGapReason
-        : AnalysisCoverageGapTooltip;
+    public string TimelinePlayheadText => FormatElapsedMmSsTenths(TimelinePlayheadSeconds);
 
-    public string TimelineFromText => FormatElapsedMmSs(TimelineFromSeconds);
+    public bool IsTimelineZoomed =>
+        TimelineDurationSeconds > 1.5
+        && (TimelineViewFromSeconds > 0.25 || TimelineViewToSeconds < TimelineDurationSeconds - 0.25);
 
-    public string TimelineToText => FormatElapsedMmSs(TimelineToSeconds);
+    public string TimelineZoomRangeChipText =>
+        string.Create(
+            CultureInfo.InvariantCulture,
+            $"{FormatElapsedMmSs(TimelineViewFromSeconds)}–{FormatElapsedMmSs(TimelineViewToSeconds)}");
 
     public string TimelineEventCountText => Loc.FormatApp("Inspector.TimelineEventCountFormat", TimelineTotalCount);
 
@@ -114,62 +137,18 @@ public sealed partial class InspectorViewModel
 
     public bool CanTimelineNextPage => TimelinePage < TimelineTotalPages;
 
-    public bool HasTimelineFilter =>
-        TimelineNotableOnly
+    private DateTimeOffset? _activeTimelineSeekUtc;
+
+    public bool IsTimelineScoped =>
+        IsTimelineZoomed
+        || _activeTimelineSeekUtc.HasValue
+        || TimelineNotableOnly
         || HasTimelineSelectedProcess
-        || !string.IsNullOrWhiteSpace(TimelineSearchText)
-        || TimelineFromSeconds > 0.5
-        || TimelineToSeconds < TimelineDurationSeconds - 0.5;
-
-    partial void OnTimelineFromSecondsChanged(double value)
-    {
-        if (value > TimelineToSeconds - 0.5)
-        {
-            _suppressTimelineSliderQuery = true;
-            try
-            {
-                TimelineToSeconds = Math.Min(TimelineDurationSeconds, value + 0.5);
-            }
-            finally
-            {
-                _suppressTimelineSliderQuery = false;
-            }
-        }
-
-        UpdateGanttRowMasks();
-        if (!_suppressTimelineSliderQuery)
-        {
-            TimelinePage = 1;
-            ScheduleDebouncedTimelineQuery();
-        }
-    }
-
-    partial void OnTimelineToSecondsChanged(double value)
-    {
-        if (value < TimelineFromSeconds + 0.5)
-        {
-            _suppressTimelineSliderQuery = true;
-            try
-            {
-                TimelineFromSeconds = Math.Max(0.0, value - 0.5);
-            }
-            finally
-            {
-                _suppressTimelineSliderQuery = false;
-            }
-        }
-
-        UpdateGanttRowMasks();
-        if (!_suppressTimelineSliderQuery)
-        {
-            TimelinePage = 1;
-            ScheduleDebouncedTimelineQuery();
-        }
-    }
+        || !string.IsNullOrWhiteSpace(TimelineSearchText);
 
     partial void OnTimelineSearchTextChanged(string value)
     {
-        if (_suppressTimelineSliderQuery)
+        if (_suppressTimelineViewportQuery)
         {
             return;
         }
@@ -185,9 +164,18 @@ public sealed partial class InspectorViewModel
             return;
         }
 
+        if (TimelineSessionStartUtc is DateTimeOffset sessStart)
+        {
+            double sec = Math.Clamp((value.Record.TimestampUtc - sessStart).TotalSeconds, 0.0, TimelineDurationSeconds);
+            TimelinePlayheadSeconds = sec;
+        }
+
         _highlightedRowKey = $"tl:{value.Sequence}";
         OpenTimelineEventDetail(value.Record);
     }
+
+    [RelayCommand]
+    private Task RetryLoadTimelineAsync() => LoadTimelineAsync(forceRefresh: true, seekTimestampUtc: _activeTimelineSeekUtc);
 
     [RelayCommand]
     private void SetTimelineAllEvents()
@@ -259,6 +247,7 @@ public sealed partial class InspectorViewModel
         }
 
         _timelineSelectedProcessInstanceKey = null;
+        _activeTimelineSeekUtc = null;
         _timelineSelectedProcessId = null;
         _timelineSelectedProcessStartKey = null;
         TimelineSelectedProcessName = null;
@@ -272,14 +261,46 @@ public sealed partial class InspectorViewModel
     }
 
     [RelayCommand]
-    private void ResetTimelineFilters()
+    private void ResetTimelineZoom()
     {
+        if (!IsTimelineZoomed)
+        {
+            return;
+        }
+
         CancelPendingTimelineDebounce();
-        _suppressTimelineSliderQuery = true;
+        _suppressTimelineViewportQuery = true;
         try
         {
-            TimelineFromSeconds = 0.0;
-            TimelineToSeconds = TimelineDurationSeconds;
+            TimelineViewFromSeconds = 0.0;
+            TimelineViewToSeconds = TimelineDurationSeconds;
+            TimelinePage = 1;
+        }
+        finally
+        {
+            _suppressTimelineViewportQuery = false;
+        }
+
+        OnPropertyChanged(nameof(IsTimelineScoped));
+        UpdateGanttRowViewport();
+        _ = LoadTimelineAsync(forceRefresh: true);
+    }
+
+    [RelayCommand]
+    private void ResetTimelineToOverview()
+    {
+        if (!IsTimelineScoped)
+        {
+            return;
+        }
+
+        CancelPendingTimelineDebounce();
+        _suppressTimelineViewportQuery = true;
+        try
+        {
+            TimelineViewFromSeconds = 0.0;
+            TimelineViewToSeconds = TimelineDurationSeconds;
+            _activeTimelineSeekUtc = null;
             TimelineNotableOnly = false;
             TimelineSearchText = string.Empty;
             _timelineSelectedProcessInstanceKey = null;
@@ -294,10 +315,11 @@ public sealed partial class InspectorViewModel
         }
         finally
         {
-            _suppressTimelineSliderQuery = false;
+            _suppressTimelineViewportQuery = false;
         }
 
-        UpdateGanttRowMasks();
+        OnPropertyChanged(nameof(IsTimelineScoped));
+        UpdateGanttRowViewport();
         _ = LoadTimelineAsync(forceRefresh: true);
     }
 
@@ -313,7 +335,8 @@ public sealed partial class InspectorViewModel
         _ = LoadTimelineAsync(
             forceRefresh: true,
             cursorSequence: _timelineFirstSeq,
-            cursorDirection: TelemetryCursorDirections.Previous);
+            cursorDirection: TelemetryCursorDirections.Previous,
+            seekTimestampUtc: _activeTimelineSeekUtc);
     }
 
     [RelayCommand]
@@ -328,33 +351,175 @@ public sealed partial class InspectorViewModel
         _ = LoadTimelineAsync(
             forceRefresh: true,
             cursorSequence: _timelineLastSeq,
-            cursorDirection: TelemetryCursorDirections.Next);
+            cursorDirection: TelemetryCursorDirections.Next,
+            seekTimestampUtc: _activeTimelineSeekUtc);
+    }
+
+    /// <summary>
+    /// Updates zoomed viewport bounds immediately at 60 fps during minimap drag/resize with zero IPC.
+    /// </summary>
+    public void UpdateTimelineViewportPreview(double fromSeconds, double toSeconds)
+    {
+        double dur = Math.Max(1.0, TimelineDurationSeconds);
+        double minSpan = Math.Min(1.0, dur * 0.05);
+        double clampedFrom = Math.Clamp(fromSeconds, 0.0, Math.Max(0.0, dur - minSpan));
+        double clampedTo = Math.Clamp(toSeconds, Math.Min(dur, clampedFrom + minSpan), dur);
+
+        _suppressTimelineViewportQuery = true;
+        try
+        {
+            TimelineViewFromSeconds = clampedFrom;
+            TimelineViewToSeconds = clampedTo;
+        }
+        finally
+        {
+            _suppressTimelineViewportQuery = false;
+        }
+
+        UpdateGanttRowViewport();
+    }
+
+    /// <summary>
+    /// Commits a zoomed viewport change (from minimap release, brush zoom, or wheel zoom) and queries the backend.
+    /// </summary>
+    public void CommitTimelineViewport(double fromSeconds, double toSeconds)
+    {
+        UpdateTimelineViewportPreview(fromSeconds, toSeconds);
+        TimelinePage = 1;
+        ScheduleDebouncedTimelineQuery();
+    }
+
+    /// <summary>
+    /// Scrubs the Premiere playhead smoothly at 60 fps during drag with strictly zero IPC calls.
+    /// Highlights the nearest loaded event row in memory if it falls inside the loaded page.
+    /// </summary>
+    public void UpdateTimelinePlayheadPreview(double seconds)
+    {
+        double clamped = Math.Clamp(seconds, 0.0, Math.Max(0.0, TimelineDurationSeconds));
+        TimelinePlayheadSeconds = clamped;
+
+        if (TimelineSessionStartUtc is DateTimeOffset sessStart && TimelineEvents.Count > 0)
+        {
+            DateTimeOffset targetUtc = sessStart.AddSeconds(clamped);
+            TryHighlightLoadedTimelineEventNear(targetUtc, openDetail: false);
+        }
+    }
+
+    /// <summary>
+    /// Commits playhead position on pointer release: selects the nearest event row in memory when covered by
+    /// the current loaded page (0 IPC), or issues a single <c>SeekTimestampUtc</c> IPC when outside the page.
+    /// </summary>
+    public Task CommitTimelinePlayheadAsync(double seconds)
+    {
+        double clamped = Math.Clamp(seconds, 0.0, Math.Max(0.0, TimelineDurationSeconds));
+        TimelinePlayheadSeconds = clamped;
+
+        if (TimelineSessionStartUtc is not DateTimeOffset sessStart)
+        {
+            return Task.CompletedTask;
+        }
+
+        DateTimeOffset targetUtc = sessStart.AddSeconds(clamped);
+        if (TimelineEvents.Count > 0)
+        {
+            DateTimeOffset firstTs = TimelineEvents[0].Record.TimestampUtc;
+            DateTimeOffset lastTs = TimelineEvents[^1].Record.TimestampUtc;
+            DateTimeOffset minLoaded = firstTs <= lastTs ? firstTs : lastTs;
+            DateTimeOffset maxLoaded = firstTs >= lastTs ? firstTs : lastTs;
+
+            // TimelineEvents are sorted DESC (Page 1 = newest events, Page TotalPages = oldest events).
+            // Highlight in memory with 0 IPC when:
+            //   - the entire unseeked session fits on 1 page, OR
+            //   - targetUtc falls within the currently loaded page, OR
+            //   - user is on Page 1 (unzoomed, unseeked) and drags past the newest session event, OR
+            //   - user is on the last page (unzoomed, unseeked) and drags before the oldest session event.
+            bool isSingleUnseekedPage = TimelineTotalPages <= 1 && !_activeTimelineSeekUtc.HasValue;
+            bool isCoveredByLoadedPage = targetUtc >= minLoaded && targetUtc <= maxLoaded;
+            bool isAfterNewestOnFirstPage = TimelinePage <= 1 && targetUtc > maxLoaded && !IsTimelineZoomed && !_activeTimelineSeekUtc.HasValue;
+            bool isBeforeOldestOnLastPage = TimelinePage >= TimelineTotalPages && targetUtc < minLoaded && !IsTimelineZoomed && !_activeTimelineSeekUtc.HasValue;
+            if (isSingleUnseekedPage || isCoveredByLoadedPage || isAfterNewestOnFirstPage || isBeforeOldestOnLastPage)
+            {
+                TryHighlightLoadedTimelineEventNear(targetUtc, openDetail: false);
+                return Task.CompletedTask;
+            }
+        }
+
+        TimelinePage = 1;
+        return LoadTimelineAsync(forceRefresh: true, seekTimestampUtc: targetUtc);
     }
 
     public void SelectTimelineDensityBucket(TimelineDensityBucketDto bucket)
     {
-        if (_timelineSessionStartUtc is not DateTimeOffset startUtc)
+        if (TimelineSessionStartUtc is not DateTimeOffset startUtc)
         {
             return;
         }
 
         double bucketFrom = Math.Max(0.0, (bucket.StartUtc - startUtc).TotalSeconds);
-        double bucketTo = Math.Min(TimelineDurationSeconds, Math.Max(bucketFrom + 1.0, (bucket.EndUtc - startUtc).TotalSeconds));
+        double bucketTo = Math.Min(TimelineDurationSeconds, Math.Max(bucketFrom + 1.5, (bucket.EndUtc - startUtc).TotalSeconds));
 
-        _suppressTimelineSliderQuery = true;
+        _suppressTimelineViewportQuery = true;
         try
         {
-            TimelineFromSeconds = bucketFrom;
-            TimelineToSeconds = bucketTo;
+            TimelinePlayheadSeconds = bucketFrom;
+            TimelineViewFromSeconds = bucketFrom;
+            TimelineViewToSeconds = bucketTo;
             TimelinePage = 1;
         }
         finally
         {
-            _suppressTimelineSliderQuery = false;
+            _suppressTimelineViewportQuery = false;
         }
 
-        UpdateGanttRowMasks();
+        OnPropertyChanged(nameof(IsTimelineScoped));
+        UpdateGanttRowViewport();
         _ = LoadTimelineAsync(forceRefresh: true);
+    }
+
+    private void TryHighlightLoadedTimelineEventNear(DateTimeOffset targetUtc, bool openDetail)
+    {
+        if (TimelineEvents.Count == 0)
+        {
+            return;
+        }
+
+        int bestIdx = -1;
+        long bestDeltaTicks = long.MaxValue;
+        for (int i = 0; i < TimelineEvents.Count; i++)
+        {
+            long delta = Math.Abs(TimelineEvents[i].Record.TimestampUtc.UtcTicks - targetUtc.UtcTicks);
+            if (delta < bestDeltaTicks)
+            {
+                bestDeltaTicks = delta;
+                bestIdx = i;
+            }
+        }
+
+        if (bestIdx < 0)
+        {
+            return;
+        }
+
+        _syncingListSelection = true;
+        try
+        {
+            for (int i = 0; i < TimelineEvents.Count; i++)
+            {
+                TimelineEvents[i].IsSelected = i == bestIdx;
+            }
+
+            SelectedTimelineEventRow = TimelineEvents[bestIdx];
+        }
+        finally
+        {
+            _syncingListSelection = false;
+        }
+
+        ScrollTimelineEventRowRequested?.Invoke(bestIdx);
+        if (openDetail)
+        {
+            OpenTimelineEventDetail(TimelineEvents[bestIdx].Record);
+        }
     }
 
     private void ScheduleDebouncedTimelineQuery()
@@ -399,22 +564,24 @@ public sealed partial class InspectorViewModel
         bool forceRefresh = false,
         long? cursorSequence = null,
         string? cursorDirection = null,
+        DateTimeOffset? seekTimestampUtc = null,
         CancellationToken externalToken = default)
     {
-        string? sandboxId = SelectedSandbox?.SandboxId;
+        CancelPendingTimelineDebounce();
+
+        InspectorSandboxOption? sandbox = SelectedSandbox;
+        string? sandboxId = sandbox?.SandboxId;
         if (_disposed || string.IsNullOrWhiteSpace(sandboxId))
         {
             return;
         }
 
-        if (TimelineHasCoverageGap && AnalysisCoverageGaps.Count == 0)
-        {
-            _ = LoadAnalysisAsync(forceRefresh: false, externalToken);
-        }
-
+        bool isArchived = sandbox?.IsArchived ?? false;
         long expectedSeq = _summary?.LastSequence ?? -1;
         if (!forceRefresh
+            && !HasTimelineError
             && string.Equals(_loadedTimelineSandboxId, sandboxId, StringComparison.OrdinalIgnoreCase)
+            && _loadedTimelineWasArchived == isArchived
             && expectedSeq >= 0
             && _loadedTimelineSequence == expectedSeq)
         {
@@ -429,16 +596,16 @@ public sealed partial class InspectorViewModel
 
         DateTimeOffset? windowStart = null;
         DateTimeOffset? windowEnd = null;
-        if (_timelineSessionStartUtc is DateTimeOffset sessStart && TimelineDurationSeconds > 1.0)
+        if (TimelineSessionStartUtc is DateTimeOffset sessStart && TimelineDurationSeconds > 1.5 && IsTimelineZoomed)
         {
-            if (TimelineFromSeconds > 0.5)
+            if (TimelineViewFromSeconds > 0.25)
             {
-                windowStart = sessStart.AddSeconds(TimelineFromSeconds);
+                windowStart = sessStart.AddSeconds(TimelineViewFromSeconds);
             }
 
-            if (TimelineToSeconds < TimelineDurationSeconds - 0.5)
+            if (TimelineViewToSeconds < TimelineDurationSeconds - 0.25)
             {
-                windowEnd = sessStart.AddSeconds(TimelineToSeconds);
+                windowEnd = sessStart.AddSeconds(TimelineViewToSeconds);
             }
         }
 
@@ -457,7 +624,8 @@ public sealed partial class InspectorViewModel
             SearchText: string.IsNullOrWhiteSpace(TimelineSearchText) ? null : TimelineSearchText.Trim(),
             BucketCount: 128,
             IncludeProcessSpans: true,
-            IncludeDensityBuckets: true);
+            IncludeDensityBuckets: true,
+            SeekTimestampUtc: seekTimestampUtc);
 
         IsLoadingTimeline = true;
         try
@@ -474,26 +642,58 @@ public sealed partial class InspectorViewModel
             {
                 _loadedTimelineSandboxId = sandboxId;
                 _loadedTimelineSequence = timeline.LastSequence;
-                RunOnUiThread(() => ApplyTimelineResponse(timeline));
+                _loadedTimelineWasArchived = isArchived;
+                RunOnUiThread(() => ApplyTimelineResponse(timeline, seekTimestampUtc));
             }
-            else if (!response.Success)
+            else
             {
-                AppDiagnostics.Debug("Inspector", $"QuerySandboxTimeline failed for '{sandboxId}': {response.ErrorMessage}");
+                string err = !string.IsNullOrWhiteSpace(response.ErrorMessage)
+                    ? response.ErrorMessage
+                    : Loc.Instance.InspectorTimelineLoadFailedFallback;
+                AppDiagnostics.Warning("Inspector", $"QuerySandboxTimeline failed for '{sandboxId}': {err}");
+                RunOnUiThread(() =>
+                {
+                    TimelineErrorMessage = err;
+                    OnPropertyChanged(nameof(HasNoTimelineEvents));
+                });
             }
         }
         catch (OperationCanceledException)
         {
         }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Warning("Inspector", $"QuerySandboxTimeline exception for '{sandboxId}'.", ex);
+            if (!_disposed
+                && !ct.IsCancellationRequested
+                && string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+            {
+                RunOnUiThread(() =>
+                {
+                    TimelineErrorMessage = !string.IsNullOrWhiteSpace(ex.Message)
+                        ? ex.Message
+                        : Loc.Instance.InspectorTimelineLoadFailedFallback;
+                    OnPropertyChanged(nameof(HasNoTimelineEvents));
+                });
+            }
+        }
         finally
         {
-            IsLoadingTimeline = false;
+            if (ReferenceEquals(_timelineQueryCts, linkedCts))
+            {
+                IsLoadingTimeline = false;
+            }
         }
     }
 
-    private void ApplyTimelineResponse(SandboxTimelineResponse timeline)
+    private void ApplyTimelineResponse(SandboxTimelineResponse timeline, DateTimeOffset? seekTimestampUtc)
     {
-        bool wasFullRange = TimelineFromSeconds <= 0.5 && TimelineToSeconds >= TimelineDurationSeconds - 0.5;
-        _timelineSessionStartUtc = timeline.SessionStartUtc;
+        TimelineErrorMessage = null;
+        _activeTimelineSeekUtc = seekTimestampUtc;
+        OnPropertyChanged(nameof(IsTimelineScoped));
+
+        bool wasFullRange = !IsTimelineZoomed;
+        TimelineSessionStartUtc = timeline.SessionStartUtc;
         _timelineSessionEndUtc = timeline.SessionEndUtc;
 
         double totalDur = 60.0;
@@ -502,39 +702,34 @@ public sealed partial class InspectorViewModel
             totalDur = Math.Max(1.5, (timeline.SessionEndUtc.Value - timeline.SessionStartUtc.Value).TotalSeconds);
         }
 
-        _suppressTimelineSliderQuery = true;
+        _suppressTimelineViewportQuery = true;
         try
         {
             TimelineDurationSeconds = totalDur;
             if (wasFullRange)
             {
-                TimelineFromSeconds = 0.0;
-                TimelineToSeconds = totalDur;
+                TimelineViewFromSeconds = 0.0;
+                TimelineViewToSeconds = totalDur;
             }
             else
             {
-                TimelineFromSeconds = Math.Clamp(TimelineFromSeconds, 0.0, Math.Max(0.0, totalDur - 0.5));
-                TimelineToSeconds = Math.Clamp(TimelineToSeconds, Math.Max(0.5, TimelineFromSeconds + 0.5), totalDur);
+                TimelineViewFromSeconds = Math.Clamp(TimelineViewFromSeconds, 0.0, Math.Max(0.0, totalDur - 0.5));
+                TimelineViewToSeconds = Math.Clamp(TimelineViewToSeconds, Math.Max(0.5, TimelineViewFromSeconds + 0.5), totalDur);
             }
+
+            TimelinePlayheadSeconds = Math.Clamp(TimelinePlayheadSeconds, 0.0, totalDur);
         }
         finally
         {
-            _suppressTimelineSliderQuery = false;
+            _suppressTimelineViewportQuery = false;
         }
 
-        List<TimelineDensityBucketDto> nextBuckets = [];
-        if (timeline.DensityBuckets is not null)
-        {
-            int maxBuckets = Math.Min(timeline.DensityBuckets.Count, 256);
-            nextBuckets.Capacity = maxBuckets;
-            for (int i = 0; i < maxBuckets; i++)
-            {
-                nextBuckets.Add(timeline.DensityBuckets[i]);
-            }
-        }
+        List<TimelineDensityBucketDto> nextBuckets = CopyDensityBuckets(timeline.DensityBuckets);
 
         TimelineDensityBuckets = nextBuckets;
+        TimelineOverviewDensityBuckets = nextBuckets;
 
+        bool isRunningSandbox = SelectedSandbox?.IsRunning == true;
         TimelineProcessSpans.Clear();
         if (timeline.ProcessSpans is not null && timeline.SessionStartUtc is DateTimeOffset sessStart)
         {
@@ -542,7 +737,11 @@ public sealed partial class InspectorViewModel
             {
                 TimelineProcessSpanDto span = timeline.ProcessSpans[i];
                 double startSec = Math.Max(0.0, (span.StartedAtUtc - sessStart).TotalSeconds);
-                DateTimeOffset endUtc = span.ExitedAtUtc ?? timeline.SessionEndUtc ?? DateTimeOffset.UtcNow;
+
+                // Stopped/archived sandboxes MUST clamp unexited spans strictly to SessionEndUtc, never UtcNow.
+                DateTimeOffset endUtc = span.ExitedAtUtc
+                    ?? timeline.SessionEndUtc
+                    ?? (isRunningSandbox ? DateTimeOffset.UtcNow : span.StartedAtUtc);
                 double endSec = Math.Clamp((endUtc - sessStart).TotalSeconds, startSec, totalDur);
                 bool isSel = string.Equals(span.InstanceKey, _timelineSelectedProcessInstanceKey, StringComparison.Ordinal);
 
@@ -551,8 +750,8 @@ public sealed partial class InspectorViewModel
                     startSec,
                     endSec,
                     totalDur,
-                    TimelineFromSeconds,
-                    TimelineToSeconds,
+                    TimelineViewFromSeconds,
+                    TimelineViewToSeconds,
                     isSel));
             }
         }
@@ -592,6 +791,11 @@ public sealed partial class InspectorViewModel
             _syncingListSelection = false;
         }
 
+        if (seekTimestampUtc.HasValue && TimelineEvents.Count > 0)
+        {
+            TryHighlightLoadedTimelineEventNear(seekTimestampUtc.Value, openDetail: false);
+        }
+
         TimelineTotalCount = timeline.TotalCount;
         TimelineTotalPages = Math.Max(1, timeline.TotalPages);
         TimelinePage = Math.Clamp(timeline.Page, 1, TimelineTotalPages);
@@ -599,16 +803,30 @@ public sealed partial class InspectorViewModel
         OnPropertyChanged(nameof(HasTimelineProcessSpans));
         OnPropertyChanged(nameof(HasTimelineEvents));
         OnPropertyChanged(nameof(HasNoTimelineEvents));
-        OnPropertyChanged(nameof(TimelineHasCoverageGap));
-        OnPropertyChanged(nameof(TimelineCoverageGapTooltip));
     }
 
-    private void UpdateGanttRowMasks()
+    private static List<TimelineDensityBucketDto> CopyDensityBuckets(IReadOnlyList<TimelineDensityBucketDto>? source)
+    {
+        List<TimelineDensityBucketDto> copy = [];
+        if (source is not null)
+        {
+            int maxBuckets = Math.Min(source.Count, 256);
+            copy.Capacity = maxBuckets;
+            for (int i = 0; i < maxBuckets; i++)
+            {
+                copy.Add(source[i]);
+            }
+        }
+
+        return copy;
+    }
+
+    private void UpdateGanttRowViewport()
     {
         for (int i = 0; i < TimelineProcessSpans.Count; i++)
         {
-            TimelineProcessSpans[i].FromSeconds = TimelineFromSeconds;
-            TimelineProcessSpans[i].ToSeconds = TimelineToSeconds;
+            TimelineProcessSpans[i].ViewFromSeconds = TimelineViewFromSeconds;
+            TimelineProcessSpans[i].ViewToSeconds = TimelineViewToSeconds;
         }
     }
 
@@ -618,22 +836,26 @@ public sealed partial class InspectorViewModel
         CancelPendingTimelineDebounce();
         _loadedTimelineSandboxId = null;
         _loadedTimelineSequence = -1;
-        _timelineSessionStartUtc = null;
+        _loadedTimelineWasArchived = false;
         _timelineSessionEndUtc = null;
         _timelineFirstSeq = null;
         _timelineLastSeq = null;
         _timelineSelectedProcessInstanceKey = null;
+        _activeTimelineSeekUtc = null;
         _timelineSelectedProcessId = null;
         _timelineSelectedProcessStartKey = null;
 
         RunOnUiThread(() =>
         {
-            _suppressTimelineSliderQuery = true;
+            _suppressTimelineViewportQuery = true;
             try
             {
+                TimelineErrorMessage = null;
+                TimelineSessionStartUtc = null;
                 TimelineDurationSeconds = 60.0;
-                TimelineFromSeconds = 0.0;
-                TimelineToSeconds = 60.0;
+                TimelineViewFromSeconds = 0.0;
+                TimelineViewToSeconds = 60.0;
+                TimelinePlayheadSeconds = 0.0;
                 TimelineNotableOnly = false;
                 TimelineSelectedProcessName = null;
                 TimelineSearchText = string.Empty;
@@ -643,13 +865,15 @@ public sealed partial class InspectorViewModel
             }
             finally
             {
-                _suppressTimelineSliderQuery = false;
+                _suppressTimelineViewportQuery = false;
             }
 
+            TimelineOverviewDensityBuckets = [];
             TimelineDensityBuckets = [];
             TimelineProcessSpans.Clear();
             TimelineEvents.Clear();
             SelectedTimelineEventRow = null;
+            OnPropertyChanged(nameof(IsTimelineScoped));
             OnPropertyChanged(nameof(HasTimelineProcessSpans));
             OnPropertyChanged(nameof(HasTimelineEvents));
             OnPropertyChanged(nameof(HasNoTimelineEvents));
@@ -664,7 +888,6 @@ public sealed partial class InspectorViewModel
         }
 
         OnPropertyChanged(nameof(TimelineEventCountText));
-        OnPropertyChanged(nameof(TimelineCoverageGapTooltip));
     }
 
     private void CancelPendingTimelineQuery()
@@ -705,6 +928,14 @@ public sealed partial class InspectorViewModel
 
             cts.Dispose();
         }
+    }
+
+    private static string FormatElapsedMmSsTenths(double totalSeconds)
+    {
+        double clamped = Math.Max(0.0, totalSeconds);
+        int mins = (int)(clamped / 60.0);
+        double rem = clamped - (mins * 60.0);
+        return string.Create(CultureInfo.InvariantCulture, $"{mins:00}:{rem:00.0}");
     }
 
     internal static string FormatTimelineCategoryLabel(string? category)

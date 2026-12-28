@@ -122,33 +122,20 @@
                           HorizontalScrollBarVisibility="Disabled"
                           VerticalScrollBarVisibility="Auto">
           <StackPanel Margin="16,14" Spacing="14">
-            <!-- Score Header -->
-            <Grid ColumnDefinitions="*,Auto">
-              <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                <TextBlock Text="{Binding InspectorAnalysisSafetyScore, Source={x:Static loc:Loc.Instance}}"
-                           FontSize="12"
-                           FontWeight="Medium"
-                           Foreground="{DynamicResource InkSecondaryBrush}" />
-                <controls:InfoTip Tip="{Binding InspectorAnalysisSafetyScoreTip, Source={x:Static loc:Loc.Instance}}" />
-              </StackPanel>
-              <StackPanel Grid.Column="1"
-                          Orientation="Horizontal"
-                          Spacing="4"
-                          IsVisible="{Binding AnalysisHasCoverageGap}"
-                          VerticalAlignment="Center">
-                <controls:SvgIcon Kind="AlertTriangle" IconSize="13" Foreground="{DynamicResource DotWarnBrush}" />
-                <TextBlock Text="{Binding InspectorAnalysisPartialCoverage, Source={x:Static loc:Loc.Instance}}"
-                           FontSize="11.5"
-                           Foreground="{DynamicResource DotWarnBrush}" />
-                <controls:InfoTip Tip="{Binding AnalysisCoverageGapTooltip}" />
-              </StackPanel>
-            </Grid>
+            <!-- Score Header (P2: zero Partial Coverage badge clutter) -->
+            <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <TextBlock Text="{Binding InspectorAnalysisSafetyScore, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12"
+                         FontWeight="Medium"
+                         Foreground="{DynamicResource InkSecondaryBrush}" />
+              <controls:InfoTip Tip="{Binding InspectorAnalysisSafetyScoreTip, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
 
-            <!-- Skia Score Ring -->
+            <!-- Skia Score Ring (P2: always crisp solid ring) -->
             <appControls:ScoreRingControl HorizontalAlignment="Center"
                                           Score="{Binding AnalysisCurrentScore}"
                                           Verdict="{Binding AnalysisVerdictLabel}"
-                                          IsPartial="{Binding AnalysisHasCoverageGap}" />
+                                          IsPartial="False" />
 
             <Border Height="1" Background="{DynamicResource LineBrush}" />
 
@@ -282,59 +269,98 @@
                          FontSize="12.5"
                          FontWeight="Medium"
                          Foreground="{DynamicResource InkSecondaryBrush}" />
-              <controls:InfoTip Tip="{Binding InspectorAnalysisScoreCurveTip, Source={x:Static loc:Loc.Instance}}" />
+              <controls:InfoTip Tip="{Binding InspectorChartShortcutsTip, Source={x:Static loc:Loc.Instance}}" />
             </StackPanel>
-            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
-              <Button Classes="IconBtn"
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="3" VerticalAlignment="Center">
+              <Button x:Name="ScoreChartPanModeButton"
+                      Classes="IconBtn"
                       Width="26"
                       Height="26"
-                      IsEnabled="{Binding CanStepPreviousScorePoint}"
-                      Command="{Binding StepPreviousScorePointCommand}"
-                      ToolTip.Tip="{Binding InspectorAnalysisPrevPointTooltip, Source={x:Static loc:Loc.Instance}}">
-                <controls:SvgIcon Kind="ChevronLeft" IconSize="14" />
+                      Click="OnScoreChartPanModeClick"
+                      ToolTip.Tip="{Binding InspectorChartModePanTooltip, Source={x:Static loc:Loc.Instance}}">
+                <controls:SvgIcon Kind="Move" IconSize="13.5" />
               </Button>
-              <TextBlock Text="{Binding ActiveScorePointElapsedText}"
-                         FontFamily="{StaticResource MonoFontFamily}"
-                         FontSize="12"
-                         VerticalAlignment="Center"
-                         Margin="4,0" />
-              <Button Classes="IconBtn"
+              <Button x:Name="ScoreChartBoxZoomModeButton"
+                      Classes="IconBtn"
                       Width="26"
                       Height="26"
-                      IsEnabled="{Binding CanStepNextScorePoint}"
-                      Command="{Binding StepNextScorePointCommand}"
-                      ToolTip.Tip="{Binding InspectorAnalysisNextPointTooltip, Source={x:Static loc:Loc.Instance}}">
-                <controls:SvgIcon Kind="ChevronRight" IconSize="14" />
+                      Click="OnScoreChartBoxZoomModeClick"
+                      ToolTip.Tip="{Binding InspectorChartModeBoxZoomTooltip, Source={x:Static loc:Loc.Instance}}">
+                <controls:SvgIcon Kind="Scan" IconSize="13.5" />
+              </Button>
+              <Button x:Name="ScoreChartAutoFitYButton"
+                      Classes="IconBtn"
+                      Width="26"
+                      Height="26"
+                      Click="OnScoreChartAutoFitYClick"
+                      ToolTip.Tip="{Binding InspectorChartAutoFitYTooltip, Source={x:Static loc:Loc.Instance}}">
+                <controls:SvgIcon Kind="ChevronsUpDown" IconSize="13.5" />
+              </Button>
+              <Button x:Name="ScoreChartFollowLiveButton"
+                      Classes="IconBtn"
+                      Width="26"
+                      Height="26"
+                      IsVisible="False"
+                      Click="OnScoreChartFollowLiveClick"
+                      ToolTip.Tip="{Binding InspectorChartFollowLiveTooltip, Source={x:Static loc:Loc.Instance}}">
+                <controls:SvgIcon Kind="ChevronsRight" IconSize="13.5" />
+              </Button>
+              <Button x:Name="ScoreChartResetZoomButton"
+                      Classes="IconBtn"
+                      Width="26"
+                      Height="26"
+                      IsEnabled="False"
+                      Click="OnScoreChartResetZoomClick"
+                      ToolTip.Tip="{Binding InspectorChartResetZoomTooltip, Source={x:Static loc:Loc.Instance}}"
+                      ToolTip.ShowOnDisabled="True">
+                <controls:SvgIcon Kind="RotateCcw" IconSize="13.5" />
               </Button>
             </StackPanel>
           </Grid>
 
-          <!-- Interactive Skia Step-Line Score Curve -->
+          <!-- Interactive Slim 4px C2 Score Curve (P2: zero coverage-gap stripes) -->
           <appControls:ScoreTimelineCanvas x:Name="AnalysisScoreTimeline"
                                            Points="{Binding AnalysisScorePoints}"
                                            DurationSeconds="{Binding AnalysisDurationSeconds}"
-                                           SelectedIndex="{Binding SelectedScorePointIndex, Mode=TwoWay}"
-                                           CoverageGaps="{Binding AnalysisCoverageGaps}" />
+                                           SelectedIndex="{Binding SelectedScorePointIndex, Mode=TwoWay}" />
 
           <Border Height="1" Background="{DynamicResource LineBrush}" />
 
-          <!-- Selected Timestamp & Active Decision Model Bar -->
+          <!-- Relocated Slice Stepper + Selected Timestamp + Active Decision Model Bar -->
           <Grid ColumnDefinitions="*,Auto">
-            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <Button Classes="IconBtn"
+                      Width="24"
+                      Height="24"
+                      IsEnabled="{Binding CanStepPreviousScorePoint}"
+                      Command="{Binding StepPreviousScorePointCommand}"
+                      ToolTip.Tip="{Binding InspectorAnalysisPrevPointTooltip, Source={x:Static loc:Loc.Instance}}">
+                <controls:SvgIcon Kind="ChevronLeft" IconSize="13.5" />
+              </Button>
               <TextBlock Text="{Binding ActiveScorePointElapsedText}"
                          FontFamily="{StaticResource MonoFontFamily}"
                          FontSize="12.5"
                          FontWeight="SemiBold"
                          VerticalAlignment="Center" />
+              <Button Classes="IconBtn"
+                      Width="24"
+                      Height="24"
+                      IsEnabled="{Binding CanStepNextScorePoint}"
+                      Command="{Binding StepNextScorePointCommand}"
+                      ToolTip.Tip="{Binding InspectorAnalysisNextPointTooltip, Source={x:Static loc:Loc.Instance}}">
+                <controls:SvgIcon Kind="ChevronRight" IconSize="13.5" />
+              </Button>
               <TextBlock Text="{Binding ActiveScorePointWallText}"
                          FontFamily="{StaticResource MonoFontFamily}"
                          FontSize="12"
+                         Margin="4,0,0,0"
                          Foreground="{DynamicResource InkMutedBrush}"
                          VerticalAlignment="Center" />
               <TextBlock Text="{Binding ActiveScorePointDeltaText}"
                          IsVisible="{Binding IsActiveScorePointHeavyDrop}"
                          FontFamily="{StaticResource MonoFontFamily}"
                          FontSize="12.5"
+                         Margin="4,0,0,0"
                          FontWeight="SemiBold"
                          Foreground="{DynamicResource DangerBrush}"
                          VerticalAlignment="Center" />
@@ -342,6 +368,7 @@
                          IsVisible="{Binding !IsActiveScorePointHeavyDrop}"
                          FontFamily="{StaticResource MonoFontFamily}"
                          FontSize="12.5"
+                         Margin="4,0,0,0"
                          FontWeight="Medium"
                          Foreground="{DynamicResource InkSecondaryBrush}"
                          VerticalAlignment="Center" />

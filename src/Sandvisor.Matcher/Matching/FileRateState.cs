@@ -56,6 +56,8 @@ internal sealed class FileRateState
     internal const int BucketCount = 60;
     internal const int MaxBands = 256;
 
+    private const long MaxBoundedClockSkewTicks = 2L * TimeSpan.TicksPerSecond;
+
     private readonly int _maxActors;
     private readonly long _bucketTicks;
     private readonly CompiledBand[][] _bands;
@@ -120,6 +122,8 @@ internal sealed class FileRateState
     }
 
     internal bool Partial { get; private set; }
+
+    internal void ClearBatchPartial() => Partial = false;
 
     /// <summary>
     /// Resets only the active sliding bucket windows after a telemetry gap while keeping the
@@ -268,10 +272,20 @@ internal sealed class FileRateState
 
         if (state.LastTicks > 0 && ticks < state.LastTicks)
         {
-            // A reversed clock invalidates only the current sliding window; later forward events recover cleanly.
-            Partial = true;
-            state.ResetWindow();
-            return null;
+            long skew = state.LastTicks - ticks;
+            if (skew <= MaxBoundedClockSkewTicks)
+            {
+                // Bounded cross-stream skew (ETW Bulk 1s flush vs immediate Hook/Critical):
+                // clamp to the active bucket instead of wiping the ransomware rate window.
+                ticks = state.LastTicks;
+            }
+            else
+            {
+                // Genuine clock rollback invalidates only the current sliding window; later forward events recover cleanly.
+                Partial = true;
+                state.ResetWindow();
+                return null;
+            }
         }
 
         int[] buckets = state.Buckets ??= new int[BucketCount];

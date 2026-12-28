@@ -488,6 +488,26 @@
             </DataTemplate>
           </ItemsControl.ItemTemplate>
         </ItemsControl>
+
+        <!-- Quiet P2 Telemetry Integrity Metadata Footer -->
+        <Border Padding="0,10,0,0"
+                BorderBrush="{DynamicResource LineBrush}"
+                BorderThickness="0,1,0,0">
+          <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+            <TextBlock Text="{Binding InspectorReportTelemetryComplete, Source={x:Static loc:Loc.Instance}}"
+                       IsVisible="{Binding !AnalysisHasCoverageGap}"
+                       FontSize="11.5"
+                       Foreground="{DynamicResource InkMutedBrush}"
+                       VerticalAlignment="Center" />
+            <TextBlock Text="{Binding InspectorReportTelemetryPartial, Source={x:Static loc:Loc.Instance}}"
+                       IsVisible="{Binding AnalysisHasCoverageGap}"
+                       FontSize="11.5"
+                       Foreground="{DynamicResource InkMutedBrush}"
+                       VerticalAlignment="Center" />
+            <controls:InfoTip IsVisible="{Binding AnalysisHasCoverageGap}"
+                              Tip="{Binding AnalysisCoverageGapTooltip}" />
+          </StackPanel>
+        </Border>
       </StackPanel>
     </ScrollViewer>
   </Panel>

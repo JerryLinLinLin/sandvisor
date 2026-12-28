@@ -78,6 +78,8 @@ public enum IconKind
     ChevronsLeft,
     ChevronsRight,
     History,
+    Move,
+    Scan,
 }
 
 /// <summary>
@@ -684,6 +686,28 @@ public sealed class SvgIcon : Control
                     "M3 12A9 9 0 1 0 12 3A9.75 9.75 0 0 0 5.26 5.74L3 8",
                     "M3 3V8H8",
                     "M12 7V12L16 14",
+                ],
+                [],
+                []),
+
+            IconKind.Move => new(
+                [
+                    "M12 2V22",
+                    "M2 12H22",
+                    "M9 5L12 2L15 5",
+                    "M9 19L12 22L15 19",
+                    "M5 9L2 12L5 15",
+                    "M19 9L22 12L19 15",
+                ],
+                [],
+                []),
+
+            IconKind.Scan => new(
+                [
+                    "M3 7V5A2 2 0 0 1 5 3H7",
+                    "M17 3H19A2 2 0 0 1 21 5V7",
+                    "M21 17V19A2 2 0 0 1 19 21H17",
+                    "M7 21H5A2 2 0 0 1 3 19V17",
                 ],
                 [],
                 []),

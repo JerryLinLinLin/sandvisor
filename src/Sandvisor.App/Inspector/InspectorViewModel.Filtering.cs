@@ -870,7 +870,7 @@ public sealed partial class InspectorViewModel
                 [new TelemetryFilterCondition("Protocol", TelemetryFilterOperator.Equals, "DNS")]),
         ];
 
-        // 6. API fields & presets (8 orthogonal industry-standard categories)
+        // 6. API fields & presets (4 zero-overlap API categories: Memory & Injection, Crypto, Script, System)
         _tabFilterFields[TelemetryPageTab.Api] =
         [
             new InspectorFilterFieldOption(
@@ -878,11 +878,7 @@ public sealed partial class InspectorViewModel
                 InspectorFilterFieldKind.Enum,
                 () => Loc.Instance.InspectorColApiCategory,
                 [
-                    new InspectorFilterEnumOption("Process", () => Loc.Instance.InspectorApiCatProcess),
-                    new InspectorFilterEnumOption("Memory", () => Loc.Instance.InspectorApiCatMemory),
-                    new InspectorFilterEnumOption("File", () => Loc.Instance.InspectorApiCatFile),
-                    new InspectorFilterEnumOption("Registry", () => Loc.Instance.InspectorApiCatRegistry),
-                    new InspectorFilterEnumOption("Network", () => Loc.Instance.InspectorApiCatNetwork),
+                    new InspectorFilterEnumOption("Memory", () => Loc.Instance.InspectorApiCatMemoryInjection),
                     new InspectorFilterEnumOption("Crypto", () => Loc.Instance.InspectorApiCatCrypto),
                     new InspectorFilterEnumOption("Script", () => Loc.Instance.InspectorApiCatScript),
                     new InspectorFilterEnumOption("System", () => Loc.Instance.InspectorApiCatSystem),
@@ -903,14 +899,6 @@ public sealed partial class InspectorViewModel
                     new InspectorFilterEnumOption("1", () => Loc.Instance.InspectorApiCallerTierApp),
                     new InspectorFilterEnumOption("2", () => Loc.Instance.InspectorApiCallerTierUnbacked),
                 ]),
-            new InspectorFilterFieldOption(
-                "Source",
-                InspectorFilterFieldKind.Enum,
-                () => Loc.Instance.InspectorFilterFieldSource,
-                [
-                    new InspectorFilterEnumOption("UserApiHook", () => Loc.Instance.InspectorFilterSourceApiHook),
-                    new InspectorFilterEnumOption("LiveKernel", () => Loc.Instance.InspectorFilterSourceLive),
-                ]),
             new InspectorFilterFieldOption("Time", InspectorFilterFieldKind.Text, () => Loc.Instance.InspectorColTime),
         ];
 
@@ -923,14 +911,11 @@ public sealed partial class InspectorViewModel
                 TelemetryFilterLogic.And,
                 [new TelemetryFilterCondition("Category", TelemetryFilterOperator.Equals, "Crypto")]),
             new InspectorFilterPresetItem(
-                "ProcessMemory",
+                "MemoryInjection",
                 IconKind.Activity,
-                () => Loc.Instance.InspectorApiPresetProcessMemory,
-                TelemetryFilterLogic.Or,
-                [
-                    new TelemetryFilterCondition("Category", TelemetryFilterOperator.Equals, "Process"),
-                    new TelemetryFilterCondition("Category", TelemetryFilterOperator.Equals, "Memory"),
-                ]),
+                () => Loc.Instance.InspectorApiCatMemoryInjection,
+                TelemetryFilterLogic.And,
+                [new TelemetryFilterCondition("Category", TelemetryFilterOperator.Equals, "Memory")]),
             new InspectorFilterPresetItem(
                 "System",
                 IconKind.Shield,

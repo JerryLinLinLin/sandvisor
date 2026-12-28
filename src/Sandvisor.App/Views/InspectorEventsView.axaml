@@ -9,6 +9,10 @@
              x:DataType="vm:InspectorViewModel">
 
   <UserControl.Resources>
+    <DataTemplate x:Key="UnifiedSourceFilterTemplate" x:DataType="vm:UnifiedSourceFilterOption">
+      <TextBlock Text="{Binding Label}" VerticalAlignment="Center" />
+    </DataTemplate>
+
     <DataTemplate x:Key="EventsActiveFilterChipTemplate" x:DataType="vm:InspectorActiveFilterChip">
       <StackPanel Orientation="Horizontal"
                   Spacing="6"
@@ -39,42 +43,63 @@
   </UserControl.Resources>
 
   <Grid RowDefinitions="Auto,Auto,Auto,*" Margin="24,14,24,0">
-    <!-- ROW 0: 6-SEGMENT SUB-TAB SWITCHER + QUIET LIVE-TAIL JUMP CHIP -->
+    <!-- ROW 0: 6-SEGMENT SUB-TAB SWITCHER + SHARED PROCESS SCOPE CHIP + QUIET LIVE-TAIL JUMP CHIP -->
     <Grid Grid.Row="0" ColumnDefinitions="Auto,*,Auto" Margin="0,0,0,10">
-      <Border Grid.Column="0" Classes="SegTrack" VerticalAlignment="Center">
-        <StackPanel Orientation="Horizontal" Spacing="2">
-          <Button x:Name="EventsSubProcessesButton"
-                  Classes="SegBtn"
-                  Classes.Active="{Binding IsEventsSubProcesses}"
-                  Command="{Binding SelectEventsSubProcessesCommand}"
-                  Content="{Binding InspectorEventsSubProcess, Source={x:Static loc:Loc.Instance}}" />
-          <Button x:Name="EventsSubFilesButton"
-                  Classes="SegBtn"
-                  Classes.Active="{Binding IsEventsSubFiles}"
-                  Command="{Binding SelectEventsSubFilesCommand}"
-                  Content="{Binding InspectorEventsSubFiles, Source={x:Static loc:Loc.Instance}}" />
-          <Button x:Name="EventsSubRegistryButton"
-                  Classes="SegBtn"
-                  Classes.Active="{Binding IsEventsSubRegistry}"
-                  Command="{Binding SelectEventsSubRegistryCommand}"
-                  Content="{Binding InspectorEventsSubRegistry, Source={x:Static loc:Loc.Instance}}" />
-          <Button x:Name="EventsSubNetworkButton"
-                  Classes="SegBtn"
-                  Classes.Active="{Binding IsEventsSubNetwork}"
-                  Command="{Binding SelectEventsSubNetworkCommand}"
-                  Content="{Binding InspectorEventsSubNetwork, Source={x:Static loc:Loc.Instance}}" />
-          <Button x:Name="EventsSubApiButton"
-                  Classes="SegBtn"
-                  Classes.Active="{Binding IsEventsSubApi}"
-                  Command="{Binding SelectEventsSubApiCommand}"
-                  Content="{Binding InspectorEventsSubApi, Source={x:Static loc:Loc.Instance}}" />
-          <Button x:Name="EventsSubSignalsButton"
-                  Classes="SegBtn"
-                  Classes.Active="{Binding IsEventsSubSignals}"
-                  Command="{Binding SelectEventsSubSignalsCommand}"
-                  Content="{Binding InspectorEventsSubSignals, Source={x:Static loc:Loc.Instance}}" />
-        </StackPanel>
-      </Border>
+      <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+        <Border Classes="SegTrack" VerticalAlignment="Center">
+          <StackPanel Orientation="Horizontal" Spacing="2">
+            <Button x:Name="EventsSubProcessesButton"
+                    Classes="SegBtn"
+                    Classes.Active="{Binding IsEventsSubProcesses}"
+                    Command="{Binding SelectEventsSubProcessesCommand}"
+                    Content="{Binding InspectorEventsSubProcess, Source={x:Static loc:Loc.Instance}}" />
+            <Button x:Name="EventsSubFilesButton"
+                    Classes="SegBtn"
+                    Classes.Active="{Binding IsEventsSubFiles}"
+                    Command="{Binding SelectEventsSubFilesCommand}"
+                    Content="{Binding InspectorEventsSubFiles, Source={x:Static loc:Loc.Instance}}" />
+            <Button x:Name="EventsSubRegistryButton"
+                    Classes="SegBtn"
+                    Classes.Active="{Binding IsEventsSubRegistry}"
+                    Command="{Binding SelectEventsSubRegistryCommand}"
+                    Content="{Binding InspectorEventsSubRegistry, Source={x:Static loc:Loc.Instance}}" />
+            <Button x:Name="EventsSubNetworkButton"
+                    Classes="SegBtn"
+                    Classes.Active="{Binding IsEventsSubNetwork}"
+                    Command="{Binding SelectEventsSubNetworkCommand}"
+                    Content="{Binding InspectorEventsSubNetwork, Source={x:Static loc:Loc.Instance}}" />
+            <Button x:Name="EventsSubApiButton"
+                    Classes="SegBtn"
+                    Classes.Active="{Binding IsEventsSubApi}"
+                    Command="{Binding SelectEventsSubApiCommand}"
+                    Content="{Binding InspectorEventsSubApi, Source={x:Static loc:Loc.Instance}}" />
+            <Button x:Name="EventsSubSignalsButton"
+                    Classes="SegBtn"
+                    Classes.Active="{Binding IsEventsSubSignals}"
+                    Command="{Binding SelectEventsSubSignalsCommand}"
+                    Content="{Binding InspectorEventsSubSignals, Source={x:Static loc:Loc.Instance}}" />
+          </StackPanel>
+        </Border>
+
+        <Border x:Name="EventsProcessScopeChip"
+                Classes="ActiveFilterChip"
+                IsVisible="{Binding ShowEventsProcessScopeChip}"
+                VerticalAlignment="Center">
+          <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+            <TextBlock Text="{Binding EventsProcessScopeChipText}"
+                       FontSize="12"
+                       FontWeight="Medium"
+                       Foreground="{DynamicResource AccentTextBrush}"
+                       VerticalAlignment="Center" />
+            <Button x:Name="ClearEventsProcessScopeButton"
+                    Classes="FilterChipRemoveBtn"
+                    Command="{Binding ClearEventsProcessScopeCommand}"
+                    ToolTip.Tip="{Binding InspectorFilterRemoveChipTooltip, Source={x:Static loc:Loc.Instance}}">
+              <controls:SvgIcon Kind="Close" IconSize="11" />
+            </Button>
+          </StackPanel>
+        </Border>
+      </StackPanel>
 
       <Button x:Name="EventsLiveTailChip"
               Grid.Column="2"
@@ -151,9 +176,15 @@
       <!-- Files Toolbar -->
       <StackPanel IsVisible="{Binding IsTabFiles}" Orientation="Horizontal" Spacing="8">
         <TextBox Classes="Field"
-                 Width="250"
+                 Width="240"
                  PlaceholderText="{Binding InspectorSearchPlaceholder, Source={x:Static loc:Loc.Instance}}"
                  Text="{Binding FileSearchText}" />
+        <ComboBox x:Name="FilesSourceFilterCombo"
+                  Classes="SelectField"
+                  Width="108"
+                  ItemsSource="{Binding EventsSourceFilterOptions}"
+                  ItemTemplate="{StaticResource UnifiedSourceFilterTemplate}"
+                  SelectedItem="{Binding SelectedEventsSourceFilter, Mode=TwoWay}" />
         <Button x:Name="FileFilterButton"
                 Classes="BtnSecondary"
                 Command="{Binding OpenGlobalFilterDialogCommand}">
@@ -172,9 +203,15 @@
       <!-- Registry Toolbar -->
       <StackPanel IsVisible="{Binding IsTabRegistry}" Orientation="Horizontal" Spacing="8">
         <TextBox Classes="Field"
-                 Width="250"
+                 Width="240"
                  PlaceholderText="{Binding InspectorSearchPlaceholder, Source={x:Static loc:Loc.Instance}}"
                  Text="{Binding RegistrySearchText}" />
+        <ComboBox x:Name="RegistrySourceFilterCombo"
+                  Classes="SelectField"
+                  Width="108"
+                  ItemsSource="{Binding EventsSourceFilterOptions}"
+                  ItemTemplate="{StaticResource UnifiedSourceFilterTemplate}"
+                  SelectedItem="{Binding SelectedEventsSourceFilter, Mode=TwoWay}" />
         <Button x:Name="RegistryFilterButton"
                 Classes="BtnSecondary"
                 Command="{Binding OpenGlobalFilterDialogCommand}">
@@ -193,9 +230,15 @@
       <!-- Network Toolbar -->
       <StackPanel IsVisible="{Binding IsTabNetwork}" Orientation="Horizontal" Spacing="8">
         <TextBox Classes="Field"
-                 Width="250"
+                 Width="240"
                  PlaceholderText="{Binding InspectorSearchPlaceholder, Source={x:Static loc:Loc.Instance}}"
                  Text="{Binding NetworkSearchText}" />
+        <ComboBox x:Name="NetworkSourceFilterCombo"
+                  Classes="SelectField"
+                  Width="108"
+                  ItemsSource="{Binding EventsSourceFilterOptions}"
+                  ItemTemplate="{StaticResource UnifiedSourceFilterTemplate}"
+                  SelectedItem="{Binding SelectedEventsSourceFilter, Mode=TwoWay}" />
         <Button x:Name="NetworkFilterButton"
                 Classes="BtnSecondary"
                 Command="{Binding OpenGlobalFilterDialogCommand}">
@@ -211,7 +254,7 @@
         </Button>
       </StackPanel>
 
-      <!-- API Toolbar + 8 Category Chips -->
+      <!-- API Toolbar + 5 Zero-Overlap Category Chips -->
       <StackPanel IsVisible="{Binding IsTabApi}" Spacing="8">
         <StackPanel Orientation="Horizontal" Spacing="8">
           <TextBox Classes="Field"
@@ -647,6 +690,12 @@
                                                  IsFilterActive="{Binding IsFileColSizeFiltered}"
                                                  FilterTag="File:Size"
                                                  ResizeTag="File:5" />
+              <appControls:InspectorColumnHeader Width="{Binding FileColumns.Col6}"
+                                                 Title="{Binding FileHeaderSource}"
+                                                 IsSortActive="{Binding IsFileSortSource}"
+                                                 SortCommand="{Binding SortFilesByCommand}"
+                                                 SortCommandParameter="Source"
+                                                 ResizeTag="File:6" />
             </StackPanel>
           </Border>
         </ScrollViewer>
@@ -730,12 +779,25 @@
                                  VerticalAlignment="Center" />
                     </Border>
                     <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).FileColumns.Col5}"
-                            Padding="0,0,6,0"
+                            Padding="0,0,10,0"
                             ClipToBounds="True">
                       <TextBlock Classes="MonoMeta"
                                  Text="{Binding SizeText}"
                                  TextTrimming="CharacterEllipsis"
                                  VerticalAlignment="Center" />
+                    </Border>
+                    <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).FileColumns.Col6}"
+                            Padding="0,0,6,0"
+                            ClipToBounds="True">
+                      <Border Classes="SourceTag"
+                              Classes.Accent="{Binding IsDualSource}"
+                              Padding="5,1"
+                              HorizontalAlignment="Left"
+                              VerticalAlignment="Center">
+                        <TextBlock Text="{Binding SourceBadgeText}"
+                                   FontFamily="{StaticResource MonoFontFamily}"
+                                   FontSize="10" />
+                      </Border>
                     </Border>
                   </StackPanel>
                 </Border>
@@ -796,6 +858,12 @@
                                                  IsFilterActive="{Binding IsRegColProcessFiltered}"
                                                  FilterTag="Registry:Process"
                                                  ResizeTag="Registry:4" />
+              <appControls:InspectorColumnHeader Width="{Binding RegistryColumns.Col5}"
+                                                 Title="{Binding RegHeaderSource}"
+                                                 IsSortActive="{Binding IsRegSortSource}"
+                                                 SortCommand="{Binding SortRegistryByCommand}"
+                                                 SortCommandParameter="Source"
+                                                 ResizeTag="Registry:5" />
             </StackPanel>
           </Border>
         </ScrollViewer>
@@ -871,13 +939,26 @@
                       </Grid>
                     </Border>
                     <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).RegistryColumns.Col4}"
-                            Padding="0,0,6,0"
+                            Padding="0,0,10,0"
                             ClipToBounds="True">
                       <TextBlock Text="{Binding ProcessDisplay}"
                                  FontSize="12.5"
                                  Foreground="{DynamicResource InkSecondaryBrush}"
                                  TextTrimming="CharacterEllipsis"
                                  VerticalAlignment="Center" />
+                    </Border>
+                    <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).RegistryColumns.Col5}"
+                            Padding="0,0,6,0"
+                            ClipToBounds="True">
+                      <Border Classes="SourceTag"
+                              Classes.Accent="{Binding IsDualSource}"
+                              Padding="5,1"
+                              HorizontalAlignment="Left"
+                              VerticalAlignment="Center">
+                        <TextBlock Text="{Binding SourceBadgeText}"
+                                   FontFamily="{StaticResource MonoFontFamily}"
+                                   FontSize="10" />
+                      </Border>
                     </Border>
                   </StackPanel>
                 </Border>
@@ -947,6 +1028,12 @@
                                                  IsFilterActive="{Binding IsNetColStatusFiltered}"
                                                  FilterTag="Network:Status"
                                                  ResizeTag="Network:5" />
+              <appControls:InspectorColumnHeader Width="{Binding NetworkColumns.Col6}"
+                                                 Title="{Binding NetHeaderSource}"
+                                                 IsSortActive="{Binding IsNetSortSource}"
+                                                 SortCommand="{Binding SortNetworkByCommand}"
+                                                 SortCommandParameter="Source"
+                                                 ResizeTag="Network:6" />
             </StackPanel>
           </Border>
         </ScrollViewer>
@@ -1021,7 +1108,7 @@
                                  VerticalAlignment="Center" />
                     </Border>
                     <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).NetworkColumns.Col5}"
-                            Padding="0,0,6,0"
+                            Padding="0,0,10,0"
                             ClipToBounds="True">
                       <Grid ColumnDefinitions="Auto,*" ClipToBounds="True" VerticalAlignment="Center">
                         <Ellipse Grid.Column="0"
@@ -1043,6 +1130,19 @@
                                      IsVisible="{Binding IsAllowed}" />
                         </Panel>
                       </Grid>
+                    </Border>
+                    <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).NetworkColumns.Col6}"
+                            Padding="0,0,6,0"
+                            ClipToBounds="True">
+                      <Border Classes="SourceTag"
+                              Classes.Accent="{Binding IsDualSource}"
+                              Padding="5,1"
+                              HorizontalAlignment="Left"
+                              VerticalAlignment="Center">
+                        <TextBlock Text="{Binding SourceBadgeText}"
+                                   FontFamily="{StaticResource MonoFontFamily}"
+                                   FontSize="10" />
+                      </Border>
                     </Border>
                   </StackPanel>
                 </Border>

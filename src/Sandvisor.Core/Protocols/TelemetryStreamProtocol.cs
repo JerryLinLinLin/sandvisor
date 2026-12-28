@@ -73,6 +73,7 @@ public static class TelemetryStreamProtocol
         RegistryStartKeys = 3,
         NetworkStartKeys = 4,
         ProcessCpuDeltas = 5,
+        ApiExtensions = 6,
     }
 
     public const int ProtocolVersion = 1;
@@ -631,12 +632,22 @@ public static class TelemetryStreamProtocol
         bool hasDropDelta = batch.CategoryDropDelta is not null;
         IReadOnlyList<TelemetryProcessCpuDelta>? cpuDeltas = batch.ProcessCpuDeltas;
         bool hasCpuDeltas = cpuDeltas is { Count: > 0 };
+        bool hasApiExtensions = false;
+        for (int i = 0; i < apiEvents.Count; i++)
+        {
+            if (apiEvents[i].TargetProcessId != 0 || apiEvents[i].AuxPort != 0)
+            {
+                hasApiExtensions = true;
+                break;
+            }
+        }
 
         int subBlockCount = (hasDropDelta ? 1 : 0)
             + (hasFileExtensions ? 1 : 0)
             + (hasRegistryStartKeys ? 1 : 0)
             + (hasNetworkStartKeys ? 1 : 0)
-            + (hasCpuDeltas ? 1 : 0);
+            + (hasCpuDeltas ? 1 : 0)
+            + (hasApiExtensions ? 1 : 0);
 
         if (subBlockCount > 0)
         {
@@ -707,6 +718,19 @@ public static class TelemetryStreamProtocol
                     WriteInt64(body, c.KernelTicksDelta);
                     WriteInt64(body, c.UserTicksDelta);
                     WriteInt32(body, c.SampleWindowMs);
+                }
+            }
+
+            if (hasApiExtensions)
+            {
+                WriteByte(body, (byte)ExtensionSubBlockKind.ApiExtensions);
+                WriteInt32(body, sizeof(int) + (apiEvents.Count * (sizeof(int) + sizeof(ushort))));
+                WriteInt32(body, apiEvents.Count);
+                for (int i = 0; i < apiEvents.Count; i++)
+                {
+                    TelemetryApiEvent a = apiEvents[i];
+                    WriteInt32(body, a.TargetProcessId);
+                    WriteUInt16(body, a.AuxPort);
                 }
             }
         }
@@ -1033,6 +1057,27 @@ public static class TelemetryStreamProtocol
                                 kernelDelta,
                                 userDelta,
                                 windowMs));
+                        }
+
+                        break;
+                    }
+
+                    case ExtensionSubBlockKind.ApiExtensions:
+                    {
+                        int apiAvail = apiEvents?.Count ?? 0;
+                        int extCount = subReader.ReadBoundedCount(apiAvail, "api_extensions");
+                        for (int i = 0; i < extCount; i++)
+                        {
+                            int targetPid = subReader.ReadInt32();
+                            ushort auxPort = subReader.ReadUInt16();
+                            if (targetPid != 0 || auxPort != 0)
+                            {
+                                apiEvents![i] = apiEvents[i] with
+                                {
+                                    TargetProcessId = targetPid,
+                                    AuxPort = auxPort,
+                                };
+                            }
                         }
 
                         break;

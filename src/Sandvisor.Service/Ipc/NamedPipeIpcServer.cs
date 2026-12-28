@@ -19,12 +19,15 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
 {
     private const int MaxNonAdminConnectionsPerSid = 16;
     private const int MaxGlobalNonAdminConnections = 64;
+    private const int MaxConcurrentBusyResponders = 4;
     private const int MaxIngressLogTokenChars = 64;
     private const int RejectedClientMaxFrameBytes = 4096;
+    private const int BusyClientMaxFrameBytes = 256 * 1024;
     private const int PreBindRetryAttempts = 10;
     private const int PreBindRetryDelayMs = 150;
 
     private static readonly TimeSpan s_rejectedClientReadTimeout = TimeSpan.FromMilliseconds(500);
+    private static readonly TimeSpan s_busyClientResponseTimeout = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan s_initialFrameFirstByteTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan s_pooledIdleFirstByteTimeout = TimeSpan.FromSeconds(90);
     private static readonly TimeSpan s_frameBodyTimeout = TimeSpan.FromSeconds(30);
@@ -50,6 +53,7 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
     private NamedPipeServerStream? _preBoundInitialPipe;
     private Task? _acceptLoopTask;
     private int _globalNonAdminConnectionCount;
+    private int _activeBusyResponders;
     private long _nextClientId;
     private int _started;
     private int _stopped;
@@ -422,17 +426,8 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
                     return;
                 }
 
-                if (!caller.IsElevatedAdmin)
-                {
-                    if (!TryAcquireNonAdminConnectionSlot(caller.Sid))
-                    {
-                        LogClientConnectionQuotaExceeded(_logger, caller.ProcessId, caller.Sid);
-                        return;
-                    }
-
-                    countedNonAdminSid = caller.Sid;
-                }
-
+                // Authenticate caller image/signature BEFORE enforcing per-SID connection quotas so untrusted
+                // local executables can never probe saturation state or occupy Busy responder slots.
                 (bool gateAllowed, string gateReason) = AuthenticodeVerifier.EvaluateClientAccess(
                     caller.ProcessImagePath,
                     _serviceImagePath,
@@ -451,6 +446,18 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
                         gateReason);
                     await TrySendUnauthorizedClientResponseAsync(pipe, cancellationToken).ConfigureAwait(false);
                     return;
+                }
+
+                if (!caller.IsElevatedAdmin)
+                {
+                    if (!TryAcquireNonAdminConnectionSlot(caller.Sid))
+                    {
+                        LogClientConnectionQuotaExceeded(_logger, caller.ProcessId, caller.Sid);
+                        await TrySendBusyResponseAsync(pipe, cancellationToken).ConfigureAwait(false);
+                        return;
+                    }
+
+                    countedNonAdminSid = caller.Sid;
                 }
 
                 LogClientConnected(_logger, clientId, caller.ProcessId, caller.Sid);
@@ -758,6 +765,58 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
         catch (JsonException)
         {
             // Malformed JSON from rejected client.
+        }
+    }
+
+    private async Task TrySendBusyResponseAsync(NamedPipeServerStream pipe, CancellationToken cancellationToken)
+    {
+        if (Interlocked.Increment(ref _activeBusyResponders) > MaxConcurrentBusyResponders)
+        {
+            Interlocked.Decrement(ref _activeBusyResponders);
+            return;
+        }
+
+        try
+        {
+            using var busyCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            busyCts.CancelAfter(s_busyClientResponseTimeout);
+
+            IpcRequest? request = await IpcFraming.ReceiveAsync(
+                pipe,
+                SandvisorIpcJsonContext.Default.IpcRequest,
+                BusyClientMaxFrameBytes,
+                busyCts.Token).ConfigureAwait(false);
+
+            if (request is null)
+            {
+                return;
+            }
+
+            string requestId = string.IsNullOrWhiteSpace(request.RequestId)
+                ? Guid.NewGuid().ToString("N")
+                : TruncateIngressToken(request.RequestId, Guid.NewGuid().ToString("N"));
+
+            var busyResponse = new IpcResponse(
+                RequestId: requestId,
+                Success: false,
+                ErrorMessage: "Service IPC queue is temporarily busy. Please retry.",
+                ErrorCode: IpcErrorCodes.Busy);
+
+            using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            writeCts.CancelAfter(s_busyClientResponseTimeout);
+            await IpcFraming.SendAsync(
+                pipe,
+                busyResponse,
+                SandvisorIpcJsonContext.Default.IpcResponse,
+                writeCts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or EndOfStreamException or IOException or InvalidDataException or JsonException)
+        {
+            // Best-effort structured backpressure reply.
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _activeBusyResponders);
         }
     }
 

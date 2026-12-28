@@ -879,7 +879,9 @@ internal sealed partial class SandboxTelemetryDatabase
                     request.FilterGroup,
                     request.CursorSequence,
                     request.CursorDirection,
-                    hasDiskBacking),
+                    hasDiskBacking,
+                    request.ProcessId,
+                    request.ProcessStartKey),
                 TelemetryPageTab.Registry => QueryRegistryPageLocked(
                     requestedPage,
                     pageSize,
@@ -891,7 +893,9 @@ internal sealed partial class SandboxTelemetryDatabase
                     request.IncludeIcons,
                     request.FilterGroup,
                     request.CursorSequence,
-                    request.CursorDirection),
+                    request.CursorDirection,
+                    request.ProcessId,
+                    request.ProcessStartKey),
                 TelemetryPageTab.Network => QueryNetworkPageLocked(
                     requestedPage,
                     pageSize,
@@ -903,7 +907,9 @@ internal sealed partial class SandboxTelemetryDatabase
                     request.IncludeIcons,
                     request.FilterGroup,
                     request.CursorSequence,
-                    request.CursorDirection),
+                    request.CursorDirection,
+                    request.ProcessId,
+                    request.ProcessStartKey),
                 TelemetryPageTab.Api => QueryApiPageLocked(
                     requestedPage,
                     pageSize,
@@ -915,7 +921,9 @@ internal sealed partial class SandboxTelemetryDatabase
                     request.IncludeIcons,
                     request.FilterGroup,
                     request.CursorSequence,
-                    request.CursorDirection),
+                    request.CursorDirection,
+                    request.ProcessId,
+                    request.ProcessStartKey),
                 TelemetryPageTab.SecuritySignals => QuerySecuritySignalsPageLocked(
                     requestedPage,
                     pageSize,
@@ -927,7 +935,9 @@ internal sealed partial class SandboxTelemetryDatabase
                     request.IncludeIcons,
                     request.FilterGroup,
                     request.CursorSequence,
-                    request.CursorDirection),
+                    request.CursorDirection,
+                    request.ProcessId,
+                    request.ProcessStartKey),
                 _ => new TelemetryPageResponse(
                     SandboxId: SandboxId,
                     Tab: request.Tab,
@@ -1978,9 +1988,11 @@ internal sealed partial class SandboxTelemetryDatabase
         TelemetryFilterGroup? filterGroup,
         long? cursorSequence,
         string? cursorDirection,
-        bool hasDiskBacking)
+        bool hasDiskBacking,
+        int scopeProcessId = 0,
+        ulong scopeProcessStartKey = 0)
     {
-        var conditions = new List<string>(3);
+        var conditions = new List<string>(4);
         var parameters = new List<SqliteParameter>(8);
 
         switch (filterKey.ToUpperInvariant())
@@ -1997,7 +2009,14 @@ internal sealed partial class SandboxTelemetryDatabase
             case "EXTRACTABLE":
                 conditions.Add(hasDiskBacking ? "can_extract = 1" : HostOnlyFileExtractableSql);
                 break;
+            case "FLAGGED":
+                conditions.Add(hasDiskBacking
+                    ? "(can_extract = 1 OR UPPER(action) = 'DELETED')"
+                    : $"({HostOnlyFileExtractableSql} OR UPPER(action) = 'DELETED')");
+                break;
         }
+
+        AddProcessScopeCondition(conditions, parameters, scopeProcessId, scopeProcessStartKey);
 
         if (!string.IsNullOrEmpty(searchText))
         {
@@ -2148,10 +2167,13 @@ internal sealed partial class SandboxTelemetryDatabase
         bool includeIcons,
         TelemetryFilterGroup? filterGroup,
         long? cursorSequence,
-        string? cursorDirection)
+        string? cursorDirection,
+        int scopeProcessId = 0,
+        ulong scopeProcessStartKey = 0)
     {
-        var conditions = new List<string>(3);
+        var conditions = new List<string>(4);
         var parameters = new List<SqliteParameter>(4);
+        AddProcessScopeCondition(conditions, parameters, scopeProcessId, scopeProcessStartKey);
 
         switch (filterKey.ToUpperInvariant())
         {
@@ -2311,10 +2333,13 @@ internal sealed partial class SandboxTelemetryDatabase
         bool includeIcons,
         TelemetryFilterGroup? filterGroup,
         long? cursorSequence,
-        string? cursorDirection)
+        string? cursorDirection,
+        int scopeProcessId = 0,
+        ulong scopeProcessStartKey = 0)
     {
-        var conditions = new List<string>(3);
+        var conditions = new List<string>(4);
         var parameters = new List<SqliteParameter>(4);
+        AddProcessScopeCondition(conditions, parameters, scopeProcessId, scopeProcessStartKey);
 
         switch (filterKey.ToUpperInvariant())
         {
@@ -2477,10 +2502,13 @@ internal sealed partial class SandboxTelemetryDatabase
         bool includeIcons,
         TelemetryFilterGroup? filterGroup,
         long? cursorSequence,
-        string? cursorDirection)
+        string? cursorDirection,
+        int scopeProcessId = 0,
+        ulong scopeProcessStartKey = 0)
     {
-        var conditions = new List<string>(3);
+        var conditions = new List<string>(4);
         var parameters = new List<SqliteParameter>(4);
+        AddProcessScopeCondition(conditions, parameters, scopeProcessId, scopeProcessStartKey);
 
         if (!string.Equals(filterKey, "All", StringComparison.OrdinalIgnoreCase))
         {
@@ -2648,10 +2676,13 @@ internal sealed partial class SandboxTelemetryDatabase
         bool includeIcons,
         TelemetryFilterGroup? filterGroup,
         long? cursorSequence,
-        string? cursorDirection)
+        string? cursorDirection,
+        int scopeProcessId = 0,
+        ulong scopeProcessStartKey = 0)
     {
-        var conditions = new List<string>(3);
+        var conditions = new List<string>(4);
         var parameters = new List<SqliteParameter>(4);
+        AddProcessScopeCondition(conditions, parameters, scopeProcessId, scopeProcessStartKey);
 
         if (!string.Equals(filterKey, "All", StringComparison.OrdinalIgnoreCase))
         {
@@ -4512,5 +4543,29 @@ internal sealed partial class SandboxTelemetryDatabase
         }
 
         return TryNormalizeConcreteDrivePath(raw, out string normalized) ? normalized : raw;
+    }
+
+    private static void AddProcessScopeCondition(
+        List<string> conditions,
+        List<SqliteParameter> parameters,
+        int processId,
+        ulong processStartKey)
+    {
+        if (processStartKey > 0 && processId > 0)
+        {
+            conditions.Add("(process_start_key = @scopePsk OR (process_start_key = 0 AND process_id = @scopePid))");
+            parameters.Add(new SqliteParameter("@scopePsk", unchecked((long)processStartKey)));
+            parameters.Add(new SqliteParameter("@scopePid", processId));
+        }
+        else if (processStartKey > 0)
+        {
+            conditions.Add("process_start_key = @scopePsk");
+            parameters.Add(new SqliteParameter("@scopePsk", unchecked((long)processStartKey)));
+        }
+        else if (processId > 0)
+        {
+            conditions.Add("process_id = @scopePid");
+            parameters.Add(new SqliteParameter("@scopePid", processId));
+        }
     }
 }

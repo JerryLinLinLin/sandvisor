@@ -420,43 +420,46 @@
 
         <!-- LEFT: 6 LOCKED TABS + STAGE + SHARED PAGINATION BAR -->
         <Grid Grid.Column="0" RowDefinitions="Auto,*,Auto">
-          <!-- 6 LOCKED UNDERLINE TABS: Analysis, Graph, Timeline, Artifacts, Report, Events -->
+          <!-- 6 LOCKED UNDERLINE TABS: Live Analysis, Report, Graph, Timeline, Artifacts, Events -->
           <Border Grid.Row="0"
                   Padding="24,0,24,0"
                   BorderBrush="{DynamicResource LineBrush}"
                   BorderThickness="0,0,0,1">
-            <StackPanel Orientation="Horizontal" Spacing="20">
-              <Button x:Name="TabAnalysisButton"
-                      Classes="TabBtn"
-                      Classes.Active="{Binding IsTabAnalysis}"
-                      Command="{Binding SelectTabAnalysisCommand}"
-                      Content="{Binding InspectorTabAnalysis, Source={x:Static loc:Loc.Instance}}" />
-              <Button x:Name="TabGraphButton"
-                      Classes="TabBtn"
-                      Classes.Active="{Binding IsTabGraph}"
-                      Command="{Binding SelectTabGraphCommand}"
-                      Content="{Binding InspectorTabGraph, Source={x:Static loc:Loc.Instance}}" />
-              <Button x:Name="TabTimelineButton"
-                      Classes="TabBtn"
-                      Classes.Active="{Binding IsTabTimeline}"
-                      Command="{Binding SelectTabTimelineCommand}"
-                      Content="{Binding InspectorTabTimeline, Source={x:Static loc:Loc.Instance}}" />
-              <Button x:Name="TabArtifactsButton"
-                      Classes="TabBtn"
-                      Classes.Active="{Binding IsTabArtifacts}"
-                      Command="{Binding SelectTabArtifactsCommand}"
-                      Content="{Binding InspectorTabArtifacts, Source={x:Static loc:Loc.Instance}}" />
-              <Button x:Name="TabReportButton"
-                      Classes="TabBtn"
-                      Classes.Active="{Binding IsTabReport}"
-                      Command="{Binding SelectTabReportCommand}"
-                      Content="{Binding InspectorTabReport, Source={x:Static loc:Loc.Instance}}" />
-              <Button x:Name="TabEventsButton"
-                      Classes="TabBtn"
-                      Classes.Active="{Binding IsTabEvents}"
-                      Command="{Binding SelectTabEventsCommand}"
-                      Content="{Binding InspectorTabEvents, Source={x:Static loc:Loc.Instance}}" />
-            </StackPanel>
+            <ScrollViewer HorizontalScrollBarVisibility="Auto"
+                          VerticalScrollBarVisibility="Disabled">
+              <StackPanel x:Name="InspectorPrimaryTabsPanel" Orientation="Horizontal" Spacing="20">
+                <Button x:Name="TabAnalysisButton"
+                        Classes="TabBtn"
+                        Classes.Active="{Binding IsTabAnalysis}"
+                        Command="{Binding SelectTabAnalysisCommand}"
+                        Content="{Binding InspectorTabAnalysis, Source={x:Static loc:Loc.Instance}}" />
+                <Button x:Name="TabReportButton"
+                        Classes="TabBtn"
+                        Classes.Active="{Binding IsTabReport}"
+                        Command="{Binding SelectTabReportCommand}"
+                        Content="{Binding InspectorTabReport, Source={x:Static loc:Loc.Instance}}" />
+                <Button x:Name="TabGraphButton"
+                        Classes="TabBtn"
+                        Classes.Active="{Binding IsTabGraph}"
+                        Command="{Binding SelectTabGraphCommand}"
+                        Content="{Binding InspectorTabGraph, Source={x:Static loc:Loc.Instance}}" />
+                <Button x:Name="TabTimelineButton"
+                        Classes="TabBtn"
+                        Classes.Active="{Binding IsTabTimeline}"
+                        Command="{Binding SelectTabTimelineCommand}"
+                        Content="{Binding InspectorTabTimeline, Source={x:Static loc:Loc.Instance}}" />
+                <Button x:Name="TabArtifactsButton"
+                        Classes="TabBtn"
+                        Classes.Active="{Binding IsTabArtifacts}"
+                        Command="{Binding SelectTabArtifactsCommand}"
+                        Content="{Binding InspectorTabArtifacts, Source={x:Static loc:Loc.Instance}}" />
+                <Button x:Name="TabEventsButton"
+                        Classes="TabBtn"
+                        Classes.Active="{Binding IsTabEvents}"
+                        Command="{Binding SelectTabEventsCommand}"
+                        Content="{Binding InspectorTabEvents, Source={x:Static loc:Loc.Instance}}" />
+              </StackPanel>
+            </ScrollViewer>
           </Border>
 
           <!-- WORKSPACE STAGE (6 MODULAR VIEWS) -->
@@ -509,12 +512,15 @@
                 </StackPanel>
               </Border>
 
-              <!-- Top-Right Zoom Chip & Reset Layout Overlay -->
+              <!-- Top-Right InfoTip + Zoom Chip + Reset Icon Overlay -->
               <StackPanel HorizontalAlignment="Right"
                           VerticalAlignment="Top"
                           Margin="16,14"
                           Orientation="Horizontal"
                           Spacing="6">
+                <controls:InfoTip Tip="{Binding InspectorGraphShortcutsTip, Source={x:Static loc:Loc.Instance}}"
+                                  VerticalAlignment="Center" />
+
                 <Button x:Name="GraphZoomChipButton"
                         Classes="BtnSecondary Compact"
                         MinWidth="52"
@@ -526,13 +532,13 @@
                              VerticalAlignment="Center" />
                 </Button>
 
-                <Button Classes="BtnSecondary Compact"
-                        Command="{Binding ResetGraphLayoutCommand}">
-                  <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                    <controls:SvgIcon Kind="Restore" IconSize="13" VerticalAlignment="Center" />
-                    <TextBlock Text="{Binding InspectorGraphResetLayout, Source={x:Static loc:Loc.Instance}}"
-                               VerticalAlignment="Center" />
-                  </StackPanel>
+                <Button x:Name="GraphResetLayoutButton"
+                        Classes="IconBtn Bordered"
+                        Width="29"
+                        Height="29"
+                        Command="{Binding ResetGraphLayoutCommand}"
+                        ToolTip.Tip="{Binding InspectorGraphResetLayout, Source={x:Static loc:Loc.Instance}}">
+                  <controls:SvgIcon Kind="Restore" IconSize="13.5" />
                 </Button>
               </StackPanel>
             </Panel>

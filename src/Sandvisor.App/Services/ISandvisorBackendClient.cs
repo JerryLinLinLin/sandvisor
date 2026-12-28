@@ -108,6 +108,34 @@ public interface ISandvisorBackendClient
             cancellationToken);
     }
 
+    Task<IpcResponse> QueryUnifiedBehaviorPageAsync(
+        UnifiedBehaviorPageRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.QueryUnifiedBehaviorPage,
+                SandboxId: request.SandboxId,
+                UnifiedBehaviorPageQuery: request),
+            cancellationToken);
+    }
+
+    Task<IpcResponse> GetUnifiedBehaviorEvidenceAsync(
+        UnifiedBehaviorEvidenceRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.GetUnifiedBehaviorEvidence,
+                SandboxId: request.SandboxId,
+                UnifiedBehaviorEvidenceQuery: request),
+            cancellationToken);
+    }
+
     Task<IpcResponse> GetDetectionAnalysisAsync(
         DetectionAnalysisRequest request,
         CancellationToken cancellationToken = default)

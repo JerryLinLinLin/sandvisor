@@ -161,12 +161,20 @@ internal sealed class DetectionEventAdapter
         "stratum",
     ];
 
+    private sealed record SessionHealthWatermark(
+        ulong EventsLost,
+        ulong RealTimeBuffersLost,
+        ulong RingDropped,
+        ulong HookRingDropped);
+
     private readonly Dictionary<(int Pid, ulong Key), TrackedProcessNode> _processesByKey = [];
     private readonly Dictionary<int, TrackedProcessNode> _latestByPid = [];
     private readonly HashSet<int> _lsassPids = [];
     private readonly Queue<HookRingObservation> _hookCoincidenceRing = new();
     private readonly HashSet<(int Pid, ulong Key, string RuleId)> _coincidenceDedupe = [];
     private readonly Queue<WfpBlockedObservation> _wfpBlockedWindow = new();
+    private readonly Dictionary<string, SessionHealthWatermark> _healthWatermarks = new(StringComparer.OrdinalIgnoreCase);
+    private ulong _hookRingDroppedWatermark;
     private readonly List<string> _plan9SharePrefixes =
     [
         @"C:\Shared\",
@@ -203,6 +211,8 @@ internal sealed class DetectionEventAdapter
         _hookCoincidenceRing.Clear();
         _coincidenceDedupe.Clear();
         _wfpBlockedWindow.Clear();
+        _healthWatermarks.Clear();
+        _hookRingDroppedWatermark = 0UL;
         _nextEventSequence = 0;
         _nextSignalSequence = 0;
         _nextInsertionOrder = 0;
@@ -268,26 +278,59 @@ internal sealed class DetectionEventAdapter
             for (int i = 0; i < health.Count; i++)
             {
                 TelemetryHealthMetric metric = health[i];
-                if (metric.HookRingDropped > 0)
+                string sessionKey = string.IsNullOrWhiteSpace(metric.SessionName) ? "__default__" : metric.SessionName;
+                _healthWatermarks.TryGetValue(sessionKey, out SessionHealthWatermark? prev);
+
+                ulong curEventsLost = metric.EventsLost > 0 ? (ulong)metric.EventsLost : 0UL;
+                ulong curBuffersLost = metric.RealTimeBuffersLost > 0 ? (ulong)metric.RealTimeBuffersLost : 0UL;
+                ulong curRingDropped = metric.RingDropped > 0 ? (ulong)metric.RingDropped : 0UL;
+                ulong curHookDropped = metric.HookRingDropped > 0 ? (ulong)metric.HookRingDropped : 0UL;
+
+                ulong deltaEventsLost = ComputeMonotonicDelta(curEventsLost, prev?.EventsLost ?? 0UL);
+                ulong deltaBuffersLost = ComputeMonotonicDelta(curBuffersLost, prev?.RealTimeBuffersLost ?? 0UL);
+                ulong deltaRingDropped = ComputeMonotonicDelta(curRingDropped, prev?.RingDropped ?? 0UL);
+                // HookRingDropped is guest-wide (may be reported on primary or bulk transition notices):
+                // track monotonically with a single guest-wide high-water mark so bulk-shedding notices
+                // never double-count or regress watermarks.
+                ulong deltaHookDropped = ComputeMonotonicDelta(curHookDropped, _hookRingDroppedWatermark);
+                _hookRingDroppedWatermark = Math.Max(_hookRingDroppedWatermark, curHookDropped);
+
+                _healthWatermarks[sessionKey] = new SessionHealthWatermark(
+                    Math.Max(prev?.EventsLost ?? 0UL, curEventsLost),
+                    Math.Max(prev?.RealTimeBuffersLost ?? 0UL, curBuffersLost),
+                    Math.Max(prev?.RingDropped ?? 0UL, curRingDropped),
+                    Math.Max(prev?.HookRingDropped ?? 0UL, curHookDropped));
+
+                if (deltaHookDropped > 0UL)
                 {
                     mask |= EventCategoryMask.ApiCall | EventCategoryMask.ApiSignal;
                 }
 
-                if (metric.EventsLost > 0 || metric.RealTimeBuffersLost > 0)
+                if (deltaEventsLost > 0UL || deltaBuffersLost > 0UL || deltaRingDropped > 0UL)
                 {
-                    // Only tag the session category affected instead of blindly clearing all state.
-                    if (metric.SessionName.Contains("Bulk", StringComparison.OrdinalIgnoreCase))
+                    // Classify by known GuestEnvironmentLayout session suffixes rather than brittle "Crit" substring
+                    // matching (the 5 randomized primary session prefixes SysDiagTrace/PerfMonSess/EvtKernelLog/
+                    // DevTraceSess/DispPerfTrace carry no suffix and host Critical Kernel-Process/Network/DNS/WMI).
+                    if (sessionKey.EndsWith("_Bulk", StringComparison.OrdinalIgnoreCase)
+                        || sessionKey.Contains("Bulk", StringComparison.OrdinalIgnoreCase))
                     {
-                        mask |= EventCategoryMask.FileRead;
+                        // _Bulk hosts both Kernel-File (Create/Write/Rename/Delete) and Kernel-Registry, not only FileRead.
+                        mask |= EventCategoryMask.FileMutation | EventCategoryMask.Registry | EventCategoryMask.FileRead;
                     }
-                    else if (metric.SessionName.Contains("Crit", StringComparison.OrdinalIgnoreCase)
-                        || metric.SessionName.Contains("Watchdog", StringComparison.OrdinalIgnoreCase))
+                    else if (sessionKey.EndsWith("_SysProc", StringComparison.OrdinalIgnoreCase))
                     {
-                        mask |= EventCategoryMask.Process | EventCategoryMask.Registry | EventCategoryMask.FileMutation;
+                        mask |= EventCategoryMask.Process;
                     }
-                    else if (metric.SessionName.Contains("Sys", StringComparison.OrdinalIgnoreCase))
+                    else if (sessionKey.EndsWith("_Watchdog", StringComparison.OrdinalIgnoreCase)
+                        || sessionKey.Contains("Watchdog", StringComparison.OrdinalIgnoreCase))
                     {
-                        mask |= EventCategoryMask.Network | EventCategoryMask.FileMutation;
+                        mask |= EventCategoryMask.Process | EventCategoryMask.Network;
+                    }
+                    else
+                    {
+                        // Unsuffixed primary randomized session (or explicit Critical session):
+                        // hosts Kernel-Process, Kernel-Network, DNS, WMI, Services, TaskScheduler, AuditApiCalls.
+                        mask |= EventCategoryMask.Process | EventCategoryMask.Network;
                     }
                 }
             }
@@ -295,6 +338,9 @@ internal sealed class DetectionEventAdapter
 
         return mask;
     }
+
+    private static ulong ComputeMonotonicDelta(ulong current, ulong previous) =>
+        current > previous ? current - previous : 0UL;
 
     public void AdaptGuestBatch(
         GuestTelemetryBatch batch,
